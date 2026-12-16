@@ -6723,6 +6723,33 @@ fn quick_easing_plays_in_place_and_tracks_composition_time(cx: &mut TestAppConte
         })
     };
     assert!(sample(&mut s, 0.5, false).is_none());
+    // Hover runs in both directions, on a paused graph, even when
+    // ordinary timeline skimming is disabled. The padded edges hold.
+    let seeks = s.recorder.seeks.borrow().len();
+    let commands = s.recorder.commands.borrow().len();
+    let hover = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.easing_hover_time());
+    for (fraction, time, line_x) in [
+        (0., 0.5, spans[0].0[0].0),
+        (spans[0].0[1].0, middle, spans[0].0[1].0),
+        (1., 1.5, spans[1].0[1].0),
+        (0.5, 1., 0.5),
+    ] {
+        let position = graph.to_point((fraction, 0.45));
+        s.vcx.simulate_mouse_move(position, None, Modifiers::none());
+        s.idle(cx);
+        assert!((hover(&s).unwrap() - time).abs() < 0.00001);
+        let line = sample(&mut s, 0., false).unwrap();
+        assert!((line.center().x - graph.to_point((line_x, 0.)).x).abs() < px(0.01));
+    }
+    s.vcx.executor().advance_clock(Duration::from_millis(500));
+    s.idle(cx);
+    assert!((hover(&s).unwrap() - 1.).abs() < 0.00001);
+    assert_eq!(s.recorder.seeks.borrow().len(), seeks);
+    assert_eq!(s.recorder.commands.borrow().len(), commands);
+    s.vcx.simulate_mouse_move(button.center(), None, Modifiers::none());
+    s.idle(cx);
+    assert_eq!(hover(&s), None);
+    assert!(sample(&mut s, 0.5, false).is_none());
     s.vcx.simulate_click(button.center(), Modifiers::none());
     s.idle(cx);
     assert_eq!(s.recorder.commands.borrow().last().unwrap(), "play");
@@ -6740,6 +6767,9 @@ fn quick_easing_plays_in_place_and_tracks_composition_time(cx: &mut TestAppConte
         assert_eq!(line.size.height, graph.area.size.height);
         s.idle(cx);
     }
+    s.vcx.simulate_mouse_move(graph.area.center(), None, Modifiers::none());
+    s.idle(cx);
+    assert_eq!(hover(&s), None, "hover must not take over playback");
     assert!(sample(&mut s, 20., true).is_none());
     s.idle(cx);
     s.vcx.simulate_click(button.center(), Modifiers::none());
@@ -6752,11 +6782,16 @@ fn quick_easing_plays_in_place_and_tracks_composition_time(cx: &mut TestAppConte
     let after = s.rig.kernel.published(PROJECT).unwrap();
     assert_eq!(before.revision(), after.revision());
     assert_eq!(before.selection, after.selection);
+    s.vcx.simulate_mouse_move(graph.area.center(), None, Modifiers::none());
+    s.idle(cx);
+    assert!(hover(&s).is_some());
     let origin = s.origin();
     s.vcx.simulate_mouse_move(origin, None, Modifiers::none());
     s.idle(cx);
     assert!(s.surface.update(&mut s.vcx, |t, cx| {
-        t.easing_range().is_none() && t.easing_playback(0.75, true, cx).is_none()
+        t.easing_range().is_none()
+            && t.easing_hover_time().is_none()
+            && t.easing_playback(0.75, true, cx).is_none()
     }));
 }
 
@@ -6876,11 +6911,16 @@ fn quick_easing_moves_a_key_without_refitting_until_reopened(cx: &mut TestAppCon
     let g = graph(&s);
     let from = g.to_point(spans(&s)[0].0[1]);
     let to = g.to_point((0.62, 0.75));
+    let hover = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| t.easing_hover_time());
+    s.vcx.simulate_mouse_move(from, None, Modifiers::none());
+    s.idle(cx);
+    assert!((hover(&s).unwrap() - 1.).abs() < 0.00001);
     s.vcx
         .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
     s.vcx
         .simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
     s.idle(cx);
+    assert!((hover(&s).unwrap() - 1.).abs() < 0.00001, "dragging must not scrub");
     let live = spans(&s);
     assert_eq!(live[0].0[1], live[1].0[0]);
     assert!((live[0].0[1].1 - 0.75).abs() < 0.002);
@@ -6904,6 +6944,9 @@ fn quick_easing_moves_a_key_without_refitting_until_reopened(cx: &mut TestAppCon
     s.drag(cx, last, dest, Modifiers::none());
     assert!(key_time(&s, &ids[2]) < 1.45);
     let last_time = key_time(&s, &ids[2]);
+    s.vcx.simulate_mouse_move(last, None, Modifiers::none());
+    s.idle(cx);
+    assert_eq!(hover(&s), Some(last_time), "hold on the retimed endpoint");
     assert_eq!(
         s.surface.read_with(&s.vcx, |t, _| t.easing_range()),
         Some([0.5, last_time])

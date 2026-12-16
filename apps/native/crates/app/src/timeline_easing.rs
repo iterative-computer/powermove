@@ -27,6 +27,8 @@ struct Editor {
     // Unlike the fixed grid, the playback bounds follow retimed keys.
     key_range: [f64; 2],
     playing: bool,
+    // Keep the pointer aligned as the opening animation changes the graph bounds.
+    hover_x: Option<Pixels>,
     transport_pressed: bool,
     range: (f64, f64),
     pinned: Option<Bounds<Pixels>>,
@@ -674,6 +676,18 @@ impl TimelineSurface {
             .then_some(editor.key_range)
     }
 
+    pub(crate) fn easing_hover_time(&self) -> Option<f64> {
+        let editor = self.quick_ease.editor.as_ref()?;
+        let x = editor.hover_x?;
+        let popup = self.quick_ease.popup.as_ref()?.bounds;
+        let graph = editor.graph(popup, &self.tokens);
+        let fraction = graph.to_value(point(x, graph.area.center().y)).0;
+        let (start, duration) = editor.time_axis;
+        // The grid has some space beyond the outer keys for retiming.
+        let [first, last] = self.easing_range()?;
+        Some((start + fraction * duration).clamp(first, last))
+    }
+
     /// The native display link positions the line. Only a play/pause change
     /// needs a panel repaint, to change the button below the graph.
     pub(crate) fn easing_playback(
@@ -682,20 +696,25 @@ impl TimelineSurface {
         playing: bool,
         cx: &mut Context<Self>,
     ) -> Option<crate::playhead::EasingOverlay> {
+        let hover = self.easing_hover_time();
         let q = &mut self.quick_ease;
         let editor = q.editor.as_mut()?;
         if editor.playing != playing {
             editor.playing = playing;
+            editor.hover_x = None;
             cx.notify();
         }
         let popup = q.popup.as_ref()?.bounds;
         let (start, duration) = editor.time_axis;
-        let x = (seconds - start) / duration;
-        let line = (playing && (0. ..=1.).contains(&x)).then(|| {
-            let graph = editor.graph(popup, &self.tokens);
-            let center = point(graph.to_point((x, 0.)).x, graph.area.center().y);
-            Bounds::centered_at(center, size(px(1.5), graph.area.size.height))
-        });
+        let shown = if playing { Some(seconds) } else { hover };
+        let line = shown
+            .map(|time| (time - start) / duration)
+            .filter(|x| (0. ..=1.).contains(x))
+            .map(|x| {
+                let graph = editor.graph(popup, &self.tokens);
+                let center = point(graph.to_point((x, 0.)).x, graph.area.center().y);
+                Bounds::centered_at(center, size(px(1.5), graph.area.size.height))
+            });
         Some(crate::playhead::EasingOverlay {
             popup,
             button: q.button.as_ref().map(|h| h.bounds),
@@ -744,6 +763,7 @@ impl TimelineSurface {
             time_axis,
             key_range,
             playing: false,
+            hover_x: None,
             transport_pressed: false,
             range,
             pinned: None,
@@ -771,6 +791,17 @@ impl TimelineSurface {
                 self.close_easing(cx);
             }
             return true;
+        }
+        // A drag edits a key or handle without scrubbing at the same time.
+        if e.pressed_button.is_none() && self.quick_ease.open() {
+            let over_graph = self.quick_ease.popup_hovered(window);
+            if let Some(editor) = &mut self.quick_ease.editor {
+                let x = (over_graph && !editor.playing).then_some(e.position.x);
+                if editor.hover_x != x {
+                    editor.hover_x = x;
+                    self.refresh_playhead(cx);
+                }
+            }
         }
         // A press on empty graph space may move a few pixels. Keep it in
         // the popup without letting a drag from the timeline open one.
