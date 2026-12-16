@@ -125,7 +125,8 @@ two to four workers.
   meanwhile.
 - Pictures stay within a byte budget (`DEFAULT_BUDGET`, 512 MiB of BGRA),
   and the least recently used leave first. `forget(path)` drops a file that
-  changed.
+  changed. A decode of it already under way decodes it again, so the pixels
+  it read before the change never return to memory or reach a request.
 
 ## Other files: `files::Files`
 
