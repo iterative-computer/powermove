@@ -419,8 +419,10 @@ span and packs it. The app's `EngineHook::sound` (`span_sound` in
   before it reads the sound and gives back what it didn't hand over, so two
   watches at once never pass it.
 - **Gates.** A watch is checked as every call is (the script's time, the
-  run's grant, Pause) and its engine work stops between frame batches and
-  sound blocks when the script is stopped or runs out of time. With
+  run's grant, Pause), and its engine work stops when the script is stopped
+  or runs out of time: a frame's render or decode and the wait for a
+  window's extensions, not only the gaps between batches, and the sound
+  between blocks. With
   Composition-only access no media read takes a file by path ("No shell,
   files or web").
 - **Trace.** The call's row reads "Watched IMG_6476.MOV 0:00–0:09 · 27 frames ·

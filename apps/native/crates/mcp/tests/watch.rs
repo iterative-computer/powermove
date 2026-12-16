@@ -6,7 +6,7 @@
 //! Synthetic fixtures only: no provider, window or user's profile.
 use base64::Engine as _;
 use pm_kernel::{MediaCommand, Origin};
-use pm_mcp::media_tools::{FrameRequest, MediaSource, Probe, SheetRequest, Sound, SoundRequest, Voice};
+use pm_mcp::media_tools::{FrameRequest, MediaSource, Probe, SheetRequest, Sound, SoundRequest, Stop, Voice};
 use pm_mcp::services::{FrozenProject, Image, MediaRequest, Speech};
 use pm_mcp::{Automation, CaptureRequest, EngineHook, Error, McpSession, Result};
 use serde_json::{Value, json};
@@ -28,8 +28,9 @@ const CLAUDE: (&str, &str) = ("claude-code", "2.1.0");
 /// sound). It draws every frame asked and hears every span asked, a tone
 /// with speech 0.5–1.9 s in (none in a span shorter than the voice check's
 /// 1.6 s window), and says what plays: the clip 2–11.03 s, or the media.
-/// A slow one hears nothing until its watch is stopped; a broken one fails
-/// unexpectedly (panics) when asked for sound.
+/// A slow one hears nothing until its watch is stopped, a stalled one draws
+/// nothing until then; a broken one fails unexpectedly (panics) when asked
+/// for sound.
 #[derive(Default)]
 struct Footage {
     heard: Mutex<Vec<SoundRequest>>,
@@ -39,6 +40,9 @@ struct Footage {
     slow: AtomicBool,
     /// How long a slow sound took to be stopped.
     stopped_after: Mutex<Option<Duration>>,
+    stalled: AtomicBool,
+    /// How long each stalled draw took to be stopped.
+    stalls: Mutex<Vec<Duration>>,
     broken: AtomicBool,
     /// Called as it draws a media file's frames or sheet.
     drawing: Mutex<Option<Box<dyn Fn() + Send>>>,
@@ -48,6 +52,20 @@ fn png(width: u32, height: u32) -> String {
     let mut out = std::io::Cursor::new(vec![]);
     picture.write_to(&mut out, image::ImageFormat::Png).unwrap();
     base64::engine::general_purpose::STANDARD.encode(out.into_inner())
+}
+impl Footage {
+    /// Whether a draw stalled: it waited for its stop (12 s at most).
+    fn stall(&self, stop: &Stop) -> bool {
+        if !self.stalled.load(Ordering::Relaxed) {
+            return false;
+        }
+        let began = Instant::now();
+        while !stop.now() && began.elapsed() < Duration::from_secs(12) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.stalls.lock().unwrap().push(began.elapsed());
+        true
+    }
 }
 fn media(id: &str) -> (f64, u32, u32, f64) {
     match id {
@@ -61,6 +79,13 @@ impl EngineHook for Footage {
         self.rendered.lock().unwrap().push(r.clone());
         let data = png(r.width, r.width * 9 / 16);
         Ok(json!({"images": r.times.iter().map(|_| format!("data:image/png;base64,{data}")).collect::<Vec<_>>()}))
+    }
+    /// Stalled, it draws nothing until it is stopped.
+    fn capture_snapshot_until(&self, r: &CaptureRequest, p: &FrozenProject, stop: &Stop) -> Result<Value> {
+        if self.stall(stop) {
+            return Err(Error::invalid("The frames were stopped."));
+        }
+        self.capture_snapshot(r, p)
     }
     fn resolve_media(&self, r: &MediaRequest) -> Result<MediaSource> {
         let asset = r.asset.clone().unwrap();
@@ -80,12 +105,18 @@ impl EngineHook for Footage {
         })
     }
     fn sample(&self, r: &FrameRequest) -> Result<Vec<Image>> {
+        if self.stall(&r.stop) {
+            return Err(Error::invalid("The frames were stopped."));
+        }
         if let Some(drawing) = &*self.drawing.lock().unwrap() {
             drawing();
         }
         Ok(r.frames.iter().map(|_| Image { data: png(r.width, r.height), mime_type: "image/png".into() }).collect())
     }
     fn sheet(&self, r: &SheetRequest) -> Result<Image> {
+        if self.stall(&r.stop) {
+            return Err(Error::invalid("The frames were stopped."));
+        }
         if let Some(drawing) = &*self.drawing.lock().unwrap() {
             drawing();
         }
@@ -656,6 +687,27 @@ fn a_watch_stops_with_its_script() {
     let stopped = f.engine.stopped_after.lock().unwrap().expect("the mix was asked");
     assert!(stopped < Duration::from_secs(6), "stopped after {stopped:?}");
     assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+}
+
+/// A watch stops with its script while the engine draws: the script's time
+/// running out reaches the composition's renders and a file's decodes, one
+/// frame to an image or four to a sheet, not only the gaps between them.
+#[test]
+fn a_watch_stops_with_its_script_while_it_draws() {
+    let f = Fixture::new(None);
+    f.engine.stalled.store(true, Ordering::Relaxed);
+    for (client, of) in [(CODEX, "\"composition\""), (CODEX, "\"talk\" as MediaId"), (CLAUDE, "\"composition\""), (CLAUDE, "\"talk\" as MediaId")] {
+        let mut s = f.session(Some(client));
+        let began = Instant::now();
+        let script = format!("return await pm.watch({of}, {{ end: 10 }});");
+        let out = s.call("run_script", json!({"script": script, "timeoutSeconds": 2}));
+        let reply: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(reply["ok"], false, "{of}: {reply}");
+        let stalls = std::mem::take(&mut *f.engine.stalls.lock().unwrap());
+        assert_eq!(stalls.len(), 1, "{of} ({}): {stalls:?}", client.0);
+        assert!(stalls[0] < Duration::from_secs(6), "{of} ({}): the draw was stopped after {:?}", client.0, stalls[0]);
+        assert!(began.elapsed() < Duration::from_secs(10), "{of} ({}): {:?}", client.0, began.elapsed());
+    }
 }
 
 /// A short span is never called speechless (no 1.6 s window of the voice

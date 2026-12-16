@@ -513,8 +513,8 @@ pub struct Seen {
 }
 
 /// Renders (the composition) or decodes (a clip, media) the planned frames,
-/// one image a frame or four to a sheet, at most `images` of them; between
-/// batches it stops when `stop` says so.
+/// one image a frame or four to a sheet, at most `images` of them; it stops
+/// when `stop` says so, the engine's drawing too.
 pub fn frames(
     engine: &dyn EngineHook,
     target: &Target,
@@ -545,7 +545,7 @@ pub fn frames(
                 stopped(stop)?;
                 let times: Vec<f64> = batch.iter().map(|i| plan.times[*i]).collect();
                 let pngs: Vec<Image> = if target.kind == Kind::Composition {
-                    let out = engine.capture_snapshot(
+                    let out = engine.capture_snapshot_until(
                         &CaptureRequest {
                             project_id: snapshot.project_id.clone(),
                             revision: snapshot.revision,
@@ -553,6 +553,7 @@ pub fn frames(
                             width: w,
                         },
                         snapshot,
+                        stop,
                     )?;
                     out["images"]
                         .as_array()
@@ -569,6 +570,7 @@ pub fn frames(
                         frames: batch.iter().map(|i| cell(*i)).collect(),
                         width: w,
                         height: h,
+                        stop: stop.clone(),
                     })?;
                     if images.len() != times.len() {
                         return Err(Error::invalid("The media did not decode every frame watched."));
@@ -606,6 +608,7 @@ pub fn frames(
                         source: target.source.clone(),
                         cells: (first..first + left.len()).map(cell).collect(),
                         plan: sheet,
+                        stop: stop.clone(),
                     };
                     let (png, done) = if target.kind == Kind::Composition {
                         let out = engine.composition_sheet(&request)?;

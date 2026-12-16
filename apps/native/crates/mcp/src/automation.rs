@@ -59,6 +59,16 @@ pub trait EngineHook: Send + Sync {
     ) -> Result<Value> {
         self.capture(request)
     }
+    /// [`Self::capture_snapshot`] that stops drawing when `stop` says so
+    /// (pm.watch: the script's Stop, its time running out, the run ending).
+    fn capture_snapshot_until(
+        &self,
+        request: &CaptureRequest,
+        snapshot: &crate::services::FrozenProject,
+        _stop: &crate::media_tools::Stop,
+    ) -> Result<Value> {
+        self.capture_snapshot(request, snapshot)
+    }
     fn scene3d_assets(
         &self,
         _snapshot: &crate::services::FrozenProject,

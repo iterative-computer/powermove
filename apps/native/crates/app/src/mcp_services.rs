@@ -11,7 +11,7 @@ use pm_mcp::{
     export_jobs::Progress,
     media::{MediaRegistry, MediaState},
     media_tools::{
-        FrameRequest, MediaSource, Probe, SheetOutput, SheetPlan, SheetRequest, Waveform,
+        FrameRequest, MediaSource, Probe, SheetOutput, SheetPlan, SheetRequest, Stop, Waveform,
         WaveformRequest,
     },
     services::{
@@ -1847,7 +1847,8 @@ fn frame(
 const FRAMES_AT_ONCE: usize = 4;
 /// Frames of `published` at `times` for an agent's look, in order, rendered
 /// [`FRAMES_AT_ONCE`] at a time. Past `budget` no new frames start and those
-/// finished are returned (at least one round).
+/// finished are returned (at least one round); `stop` cancels the renders,
+/// and those finished before it are returned (an error when none are).
 #[allow(clippy::too_many_arguments)]
 fn frames_side_by_side(
     jobs: &EngineJobs,
@@ -1858,6 +1859,7 @@ fn frames_side_by_side(
     capture: Capture,
     resources: &Resources,
     budget: Option<Duration>,
+    stop: &(dyn Fn() -> bool + Sync),
 ) -> AnyResult<Vec<Vec<u8>>> {
     // For multi-frame 3D renders, reuse a single warm child process so MetalFX,
     // Studio shaders, BLAS acceleration structures, and photon maps are built
@@ -1869,12 +1871,15 @@ fn frames_side_by_side(
             &published.snapshot.render_comp(),
         )
     {
-        return frames_studio_batch(jobs, published, fps, times, size, capture, resources.clone());
+        return frames_studio_batch(jobs, published, fps, times, size, capture, resources.clone(), stop);
     }
     let started = Instant::now();
     let mut out = Vec::with_capacity(times.len());
-    for round in times.chunks(FRAMES_AT_ONCE) {
+    'rounds: for round in times.chunks(FRAMES_AT_ONCE) {
         if !out.is_empty() && budget.is_some_and(|b| started.elapsed() > b) {
+            break;
+        }
+        if stop() {
             break;
         }
         let rendered: Vec<AnyResult<Vec<u8>>> = std::thread::scope(|s| {
@@ -1883,7 +1888,7 @@ fn frames_side_by_side(
                 .map(|&time| {
                     let resources = resources.clone();
                     s.spawn(move || {
-                        frame(jobs, published, fps, time, size, MCP_LOOK, &never, capture, resources)
+                        frame(jobs, published, fps, time, size, MCP_LOOK, stop, capture, resources)
                     })
                 })
                 .collect();
@@ -1893,8 +1898,15 @@ fn frames_side_by_side(
                 .collect()
         });
         for bytes in rendered {
-            out.push(bytes?);
+            match bytes {
+                Ok(bytes) => out.push(bytes),
+                Err(_) if stop() => break 'rounds,
+                Err(error) => return Err(error),
+            }
         }
+    }
+    if out.is_empty() && stop() {
+        anyhow::bail!(CAPTURE_STOPPED);
     }
     Ok(out)
 }
@@ -1988,6 +2000,7 @@ pub(crate) fn poster_missed_media(project: &str) -> bool {
         .as_ref()
         .is_some_and(|all| all.contains(project))
 }
+#[allow(clippy::too_many_arguments)]
 fn frames_studio_batch(
     jobs: &EngineJobs,
     published: &Arc<Published>,
@@ -1996,6 +2009,7 @@ fn frames_studio_batch(
     size: Size,
     capture: Capture,
     resources: Resources,
+    stop: &(dyn Fn() -> bool + Sync),
 ) -> AnyResult<Vec<Vec<u8>>> {
     let rate = pm_time::rate_from_document(None, fps)?.rate;
     let still_ticks: Vec<i64> = times
@@ -2043,6 +2057,11 @@ fn frames_studio_batch(
         handle.status().state,
         JobState::Queued | JobState::Running | JobState::WaitingForMedia
     ) {
+        if stop() {
+            handle.cancel();
+            let _ = handle.wait();
+            anyhow::bail!(CAPTURE_STOPPED);
+        }
         std::thread::sleep(Duration::from_millis(4));
     }
     let (directory, _) = finished(handle)?;
@@ -3205,6 +3224,10 @@ impl EngineHook for EngineJobs {
         )))
     }
     fn capture_snapshot(&self, request: &CaptureRequest, frozen: &FrozenProject) -> Result<Value> {
+        self.capture_snapshot_until(request, frozen, &Stop::default())
+    }
+    fn capture_snapshot_until(&self, request: &CaptureRequest, frozen: &FrozenProject, stop: &Stop) -> Result<Value> {
+        let stop = || stop.now();
         let published = self.published(frozen)?;
         let project = &frozen.project;
         let (w, h) = (
@@ -3220,7 +3243,7 @@ impl EngineHook for EngineJobs {
         std::fs::create_dir_all(&self.cache)?;
         // render_frames is a look at the project: offline media draws the
         // Media Offline card. Nothing caches these stills.
-        let resources = self.resources(&published, true, &never).map_err(failed)?;
+        let resources = self.resources(&published, true, &stop).map_err(failed)?;
         let size = Size::new(width, height);
         let images: Vec<String> = frames_side_by_side(
             self,
@@ -3231,12 +3254,14 @@ impl EngineHook for EngineJobs {
             Capture::AgentStill,
             &resources,
             None,
+            &stop,
         )
         .map_err(failed)?
         .iter()
         .map(|bytes| format!("data:image/png;base64,{}", base64(bytes)))
         .collect();
-        Ok(json!({"times":request.times,"images":images}))
+        // Stopped: the frames finished by then, in order.
+        Ok(json!({"times":request.times[..images.len()],"images":images}))
     }
     fn resolve_media(&self, request: &MediaRequest) -> Result<MediaSource> {
         let path = self.original(request)?;
@@ -3552,7 +3577,7 @@ impl EngineHook for EngineJobs {
     }
     fn sample(&self, request: &FrameRequest) -> Result<Vec<Image>> {
         let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
-        self.source_frames(&request.request, &times, (request.width, request.height))?
+        self.source_frames_until(&request.request, &times, (request.width, request.height), &request.stop)?
             .iter()
             .map(|(pixels, w, h)| image(pixels, *w, *h))
             .collect()
@@ -3589,7 +3614,10 @@ impl EngineHook for EngineJobs {
     fn sheet(&self, request: &SheetRequest) -> Result<Image> {
         let times: Vec<f64> = request.cells.iter().map(|c| c.source).collect();
         let size = (request.plan.cell_width, request.plan.cell_height);
-        let cells = self.source_frames(&request.request, &times, size)?;
+        let cells = self.source_frames_until(&request.request, &times, size, &request.stop)?;
+        if cells.len() < times.len() {
+            return Err(Error::invalid(CAPTURE_STOPPED));
+        }
         sheet(&cells, &request.plan, &cell_labels(request))
     }
     /// Each cell is a full engine job, so a long sheet returns a finished prefix.
@@ -3599,7 +3627,8 @@ impl EngineHook for EngineJobs {
         let fps = frozen.project["fps"].as_f64().unwrap_or(30.);
         let size = Size::new(request.plan.cell_width, request.plan.cell_height);
         std::fs::create_dir_all(&self.cache)?;
-        let resources = self.resources(&published, true, &never).map_err(failed)?;
+        let stop = || request.stop.now();
+        let resources = self.resources(&published, true, &stop).map_err(failed)?;
         let times: Vec<f64> = request.cells.iter().map(|c| c.source).collect();
         let cells = frames_side_by_side(
             self,
@@ -3610,6 +3639,7 @@ impl EngineHook for EngineJobs {
             Capture::Sheet,
             &resources,
             Some(Duration::from_secs(45)),
+            &stop,
         )
         .map_err(failed)?
         .iter()
@@ -4620,8 +4650,20 @@ impl EngineJobs {
         &self,
         request: &MediaRequest,
         times: &[f64],
-        (width, height): (u32, u32),
+        size: (u32, u32),
     ) -> Result<Vec<Rgba>> {
+        self.source_frames_until(request, times, size, &Stop::default())
+    }
+    /// [`Self::source_frames`], stopped between reads when `stop` says so:
+    /// the frames read by then (an error when none were).
+    fn source_frames_until(
+        &self,
+        request: &MediaRequest,
+        times: &[f64],
+        (width, height): (u32, u32),
+        stop: &Stop,
+    ) -> Result<Vec<Rgba>> {
+        let stopped = || Error::invalid(CAPTURE_STOPPED);
         let path = self.original(request)?;
         let id = request
             .asset
@@ -4658,11 +4700,17 @@ impl EngineJobs {
         let fit = pm_protocol::snapshot::SourceFit::Stretch;
         let mut out = Vec::with_capacity(times.len());
         for chunk in times.chunks(pm_render::Renderer::source_batch_limit(size).max(1)) {
+            if stop.now() {
+                break;
+            }
             let at: Vec<Ticks> = chunk.iter().map(|t| ticks(*t)).collect();
             match renderer.source_rgba8_batch(&path, &at, size, fit, interpretation.as_ref(), sequence) {
                 Ok(frames) if frames.len() == chunk.len() => out.extend(frames.into_iter().map(unpremultiply)),
                 _ => {
                     for &time in &at {
+                        if stop.now() {
+                            break;
+                        }
                         let pixels = renderer
                             .source_rgba8_export(&path, time, size, fit, interpretation.as_ref(), sequence)
                             .map_err(failed)?;
@@ -4670,6 +4718,9 @@ impl EngineJobs {
                     }
                 }
             }
+        }
+        if out.is_empty() && stop.now() {
+            return Err(stopped());
         }
         Ok(out)
     }
@@ -5870,5 +5921,119 @@ mod relink_tests {
             .as_f64()
             .unwrap();
         assert!((dur - 1.2).abs() < 1e-3, "{dur}");
+    }
+
+    /// A watch's frames stop with its script (Stop, its time): a capture or
+    /// sheet of the composition stops waiting for extensions still loading
+    /// at once (it waited on them, two minutes at most), and no frame of a
+    /// file is read once the watch is stopped.
+    #[test]
+    fn a_watchs_frames_stop_with_its_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = clip(&root, "clip.mkv", &[]);
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        let asset = json!({"id":"a","name":"clip.mkv","kind":"video","format":"mkv","w":64,"h":64,"fps":25,"dur":1,"sourcePath":path});
+        let project = json!({"id":"p","compId":"c","w":64,"h":64,"fps":25,"dur":1,"layers":[],"assets":{"a":asset},"comps":{}});
+        kernel
+            .open(
+                "p",
+                pm_kernel::OpenSource::Untitled(
+                    pm_model::json::parse(&project.to_string()).unwrap(),
+                ),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        let jobs = EngineJobs::new(
+            kernel.clone(),
+            PathBuf::new(),
+            Default::default(),
+            root,
+            OverrideWindows::default(),
+        );
+        let (published, _) = root_of(&kernel);
+        let doc = published.snapshot.doc_id;
+        let project: Value = serde_json::from_str(&to_canonical_string(
+            &pm_model::canonical::realize_project(published.snapshot.document.to_value().unwrap()),
+        ))
+        .unwrap();
+        let frozen = FrozenProject {
+            project_id: "p".into(),
+            document_id: doc,
+            revision: published.snapshot.revision,
+            project: Arc::new(project.clone()),
+        };
+        let composition = MediaRequest {
+            operation: pm_mcp::services::MediaOperation::ContactSheet,
+            snapshot: frozen.clone(),
+            arguments: json!({"target": "composition"}),
+            asset: None,
+            layer: None,
+        };
+        let cell = |source| pm_mcp::media_tools::Frame { source, composition: None, since: None };
+        let plan = SheetPlan { columns: 2, rows: 1, cell_width: 32, cell_height: 32 };
+        // The project's window is still loading its extensions.
+        set_resources(
+            doc,
+            Some(Arc::new(pm_engine_service::resources::ResourceSnapshot {
+                generation: 1,
+                pending: true,
+                ..Default::default()
+            })),
+        );
+        let started = Instant::now();
+        let stop = Stop::new(move || started.elapsed() > Duration::from_millis(150));
+        let capture = std::thread::spawn({
+            let (jobs, frozen, stop) = (jobs.clone(), frozen.clone(), stop.clone());
+            move || {
+                let request = CaptureRequest { project_id: "p".into(), revision: frozen.revision, times: vec![0., 0.5], width: 64 };
+                jobs.capture_snapshot_until(&request, &frozen, &stop).map(|_| ())
+            }
+        });
+        let sheet = std::thread::spawn({
+            let (jobs, request, plan, stop) = (jobs.clone(), composition.clone(), plan.clone(), stop.clone());
+            move || {
+                let request = SheetRequest { request, source: None, cells: vec![cell(0.), cell(0.5)], plan, stop };
+                jobs.composition_sheet(&request).map(|_| ())
+            }
+        });
+        while !(capture.is_finished() && sheet.is_finished()) && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            capture.is_finished() && sheet.is_finished(),
+            "a stopped watch still waited for extensions after {:?}",
+            started.elapsed()
+        );
+        for done in [capture.join().unwrap(), sheet.join().unwrap()] {
+            let error = done.unwrap_err();
+            assert!(error.message.contains(CAPTURE_STOPPED), "{error:?}");
+        }
+        set_resources(doc, None);
+        // The file's frames, one to an image or on a sheet: none read.
+        let media = MediaRequest {
+            operation: pm_mcp::services::MediaOperation::SampleFrames,
+            arguments: json!({}),
+            asset: Some(project["assets"]["a"].clone()),
+            ..composition
+        };
+        let source = MediaSource { asset: project["assets"]["a"].clone(), duration: Some(1.), proxy: false, layer: None };
+        let stopped = Stop::new(|| true);
+        let frames = FrameRequest {
+            request: media.clone(),
+            source: source.clone(),
+            frames: vec![cell(0.), cell(0.5)],
+            width: 32,
+            height: 32,
+            stop: stopped.clone(),
+        };
+        let error = jobs.sample(&frames).unwrap_err();
+        assert!(error.message.contains(CAPTURE_STOPPED), "{error:?}");
+        let request = SheetRequest { request: media, source: Some(source), cells: vec![cell(0.), cell(0.5)], plan, stop: stopped };
+        let error = jobs.sheet(&request).unwrap_err();
+        assert!(error.message.contains(CAPTURE_STOPPED), "{error:?}");
+        actor.shutdown();
     }
 }
