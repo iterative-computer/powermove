@@ -1,6 +1,6 @@
 //! Durable request intent; process handles and computer grants never survive restart.
 use super::*;
-use pm_agents::launch::Request;
+use pm_agents::{context::Told, launch::Request};
 
 fn summary(record: &Value) -> String {
     let archived = record["conversation"]
@@ -52,16 +52,9 @@ fn summary(record: &Value) -> String {
 /// bytes: the newest that fit. A recovery says how many it left out
 /// (`directionsDropped`).
 const KEPT_DIRECTIONS: usize = 1024 * 1024;
-/// A direction as a saved request keeps it: its files as
-/// `pm_agents::context::kept_prompt` keeps them, with the paths their text
-/// is left at for a recovery to check (`files`).
-fn saved_direction(prompt: &str, images: &[String]) -> Value {
-    let (prompt, files) = pm_agents::context::kept_prompt(prompt);
-    let mut direction = json!({"prompt":prompt,"images":images});
-    if !files.is_empty() {
-        direction["files"] = json!(files);
-    }
-    direction
+/// A direction as a saved request keeps it (`Told::kept`).
+fn saved_direction(told: &Told) -> Value {
+    serde_json::to_value(told.kept()).unwrap_or_default()
 }
 /// Drop a saved request's oldest directions until they fit
 /// `KEPT_DIRECTIONS`, counting them; the newest always stays.
@@ -132,21 +125,14 @@ impl Panel {
     }
     /// A direction the run was given, live or by restarting its turn, as it
     /// was sent: the request saved for its recovery asks it again
-    /// (`directions`), since nothing else the thread keeps carries it. Its
-    /// files are kept as a saved request keeps them (`saved_direction`),
-    /// and only the newest directions that fit (`keep_newest`).
-    pub fn host_accepted_direction(
-        &mut self,
-        thread: &str,
-        run: &str,
-        prompt: &str,
-        images: &[String],
-        now: u64,
-    ) {
+    /// (`directions`), since nothing else the thread keeps carries it. It is
+    /// kept in its parts (`Told::kept`), and only the newest directions that
+    /// fit (`keep_newest`).
+    pub fn host_accepted_direction(&mut self, thread: &str, run: &str, told: &Told, now: u64) {
         let Some(s) = self.sessions.get_mut(thread) else {
             return;
         };
-        let direction = saved_direction(prompt, images);
+        let direction = saved_direction(told);
         let mut kept = false;
         for saved in [&mut s.admitted_request, &mut s.resume_request]
             .into_iter()
@@ -167,18 +153,11 @@ impl Panel {
     /// A direction the person was told to send again, after the run refused
     /// it and the restart that would carry it failed: a recovery doesn't ask
     /// it.
-    pub fn host_refused_direction(
-        &mut self,
-        thread: &str,
-        run: &str,
-        prompt: &str,
-        images: &[String],
-        now: u64,
-    ) {
+    pub fn host_refused_direction(&mut self, thread: &str, run: &str, told: &Told, now: u64) {
         let Some(s) = self.sessions.get_mut(thread) else {
             return;
         };
-        let direction = saved_direction(prompt, images);
+        let direction = saved_direction(told);
         let mut kept = false;
         for saved in [&mut s.admitted_request, &mut s.resume_request]
             .into_iter()
@@ -399,9 +378,9 @@ mod tests {
         let file = &p.sessions["t"].admitted_request.as_ref().unwrap()["request"]["files"][0];
         assert_eq!(file["content"], Value::Null);
         assert_eq!(file["path"], "/synthetic/notes.txt");
-        let words = |i: usize| format!("{i}{}", "b".repeat(200 * 1024));
+        let words = |i: usize| Told::words(format!("{i}{}", "b".repeat(200 * 1024)), vec![]);
         for i in 0..6 {
-            p.host_accepted_direction("t", "old", &words(i), &[], 2);
+            p.host_accepted_direction("t", "old", &words(i), 2);
         }
         let told = |p: &Panel| {
             let saved = p.sessions["t"].admitted_request.clone().unwrap();
@@ -409,12 +388,12 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|d| &d["prompt"].as_str().unwrap()[..1])
+                .map(|d| &d["words"].as_str().unwrap()[..1])
                 .collect::<String>();
             (firsts, saved["directionsDropped"].clone())
         };
         assert_eq!(told(&p), ("12345".into(), json!(1)));
-        p.host_refused_direction("t", "old", &words(4), &[], 3);
+        p.host_refused_direction("t", "old", &words(4), 3);
         assert_eq!(told(&p), ("1235".into(), json!(1)));
         p.save(&mut store, 4).unwrap();
     }

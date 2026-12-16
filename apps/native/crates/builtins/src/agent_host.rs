@@ -6,6 +6,7 @@ use crate::models::KernelStore;
 use pm_agents::{
     Provider,
     account::{Accounts, Opener, State},
+    context::Told,
     launch::{self, Environment, Request},
     runtime::Runtime,
 };
@@ -551,7 +552,55 @@ pub(crate) struct AgentState {
     /// Subagent tasks and run watches (`agent_tasks`).
     pub tasks: crate::agent_tasks::Tasks,
     pub completion: crate::agent_completion::Coordinator,
+    /// What the host kept of a run's request before each direction it sent
+    /// live: one the person is told to send again takes it back (`forget`).
+    steered: Vec<Before>,
     worker: Option<std::thread::Thread>,
+}
+pub(crate) struct Before {
+    effect: u64,
+    run: String,
+    completion: Option<Request>,
+    tasks: Option<Request>,
+}
+/// Directions forgotten together (`ProviderRuns::take_forgotten`): when they
+/// are a run's newest, what the host kept before the first of them, for its
+/// repairs and its tasks' continuations to go back to.
+fn forget(
+    steered: &mut Vec<Before>,
+    run: &str,
+    effects: &[u64],
+) -> Option<(Option<Request>, Option<Request>)> {
+    let forgotten = |before: &Before| before.run == run && effects.contains(&before.effect);
+    let first = steered.iter().position(forgotten)?;
+    let newest = steered[first..]
+        .iter()
+        .all(|before| before.run != run || forgotten(before));
+    let kept = newest.then(|| {
+        let before = &steered[first];
+        (before.completion.clone(), before.tasks.clone())
+    });
+    steered.retain(|before| !forgotten(before));
+    kept
+}
+/// Words the person is told to send again (`ProviderRuns::take_forgotten`)
+/// leave what the host keeps of the run's request too: its repairs and its
+/// tasks' continuations start from what they were before them.
+fn take_back_forgotten(state: &mut AgentState) {
+    for (run, effects) in state.runs.take_forgotten() {
+        if let Some((completion, tasks)) = forget(&mut state.steered, &run, &effects) {
+            if let Some(request) = completion {
+                state.completion.restore(&request);
+            }
+            if let Some(request) = tasks {
+                state.tasks.restore(&request);
+            }
+        }
+    }
+    let runs = &state.runs;
+    state
+        .steered
+        .retain(|before| runs.live(&before.run).is_some());
 }
 impl AgentState {
     pub fn new(panel: Panel) -> Self {
@@ -561,6 +610,7 @@ impl AgentState {
             sends: VecDeque::new(),
             tasks: Default::default(),
             completion: Default::default(),
+            steered: vec![],
             worker: None,
         }
     }
@@ -1407,10 +1457,8 @@ pub(crate) fn dispatch_effect(
                 let document = kernel
                     .published(&target.project)
                     .map_or(0, |p| p.snapshot.doc_id);
-                let prompt = steering_prompt(text, &files, attachments, &target.project, document);
-                state
-                    .runs
-                    .steer_live(&mut state.panel, effect, now(), prompt, images)
+                let told = directing(text, files, images, attachments, &target.project, document);
+                state.runs.steer_live(&mut state.panel, effect, now(), told)
             })()
         }
         EffectKind::Send {
@@ -1455,8 +1503,14 @@ pub(crate) fn dispatch_effect(
                     let document = kernel
                         .published(&effect.target.project)
                         .map_or(0, |p| p.snapshot.doc_id);
-                    let live =
-                        steering_prompt(text, &files, attached, &effect.target.project, document);
+                    let told = directing(
+                        text,
+                        files,
+                        images,
+                        attached,
+                        &effect.target.project,
+                        document,
+                    );
                     // A recovery runs its saved request again (`launch_request`),
                     // which carries what it was told before: this direction joins it.
                     if state
@@ -1464,8 +1518,9 @@ pub(crate) fn dispatch_effect(
                         .recovery_launch(&effect.target.thread, &request.run)?
                         .is_some()
                     {
-                        request.prompt = format!("{}\n\nNEW DIRECTION\n{live}", request.prompt);
-                        request.images.extend(images.iter().cloned());
+                        request.prompt =
+                            format!("{}\n\nNEW DIRECTION\n{}", request.prompt, told.prompt());
+                        request.images.extend(told.images.iter().cloned());
                     }
                     append_restart_targets(
                         &mut request.prompt,
@@ -1482,24 +1537,29 @@ pub(crate) fn dispatch_effect(
                         aero_memory_sent(&environment.profile, &request, &marks)
                             .map_err(Error::Host)?;
                     }
+                    let before = Before {
+                        effect: effect.id,
+                        run: kept.run.clone(),
+                        completion: state.completion.original_of(&kept.run),
+                        tasks: state.tasks.request_of(&kept.run),
+                    };
                     let restarted = state.runs.steer(
                         &mut state.panel,
                         &mut store,
                         effect,
                         now(),
-                        live,
-                        images,
+                        told,
                         Box::new(move || {
                             launch::launch(&environment, request).map_err(Error::Host)
                         }),
                     )?;
+                    if !restarted {
+                        state.steered.push(before);
+                    }
                     // A turn it restarted was checked or waiting to settle:
                     // the new process is checked and kept as itself.
                     state.completion.directed(&kept, marks.clone(), restarted);
                     state.tasks.directed(&kept);
-                    if effect.live_or_queue() {
-                        state.panel.settle_direction(effect, now())?;
-                    }
                     Ok(())
                 })
         }
@@ -1578,19 +1638,20 @@ fn append_restart_targets(prompt: &mut String, attached: &[Value], project: &str
     }
 }
 /// Only the new direction and its references travel over a live transport.
-fn steering_prompt(
+fn directing(
     text: &str,
-    files: &[Value],
+    files: Vec<Value>,
+    images: Vec<String>,
     attached: &[Value],
     project: &str,
     document: u64,
-) -> String {
-    let mut prompt = text.to_owned();
-    if !files.is_empty() {
-        prompt.push_str(&format!("\n\nATTACHED FILES\n{}", serde_json::json!(files)));
+) -> Told {
+    Told {
+        words: text.to_owned(),
+        files,
+        targets: pm_agents::context::targets(attached, project, document),
+        images,
     }
-    prompt.push_str(&pm_agents::context::targets(attached, project, document));
-    prompt
 }
 
 #[cfg(test)]
@@ -1603,7 +1664,7 @@ mod steering_prompt_tests {
             "compositionTime":1.5,"time":1.5,"area":{"x":10,"y":20,"width":30,"height":40}
         }})];
         let targets = pm_agents::context::targets(&attached, "p", 7);
-        let prompt = steering_prompt("Move this left", &[], &attached, "p", 7);
+        let prompt = directing("Move this left", vec![], vec![], &attached, "p", 7).prompt();
         assert!(!targets.is_empty());
         assert_eq!(prompt, format!("Move this left{targets}"));
         assert!(prompt.contains("\"sameDocument\":true"));
@@ -1749,23 +1810,30 @@ fn launch_request(
                 "The original agent workspace is unavailable. Start a new task.".into(),
             ));
         }
-        // What the turn was told since it started, live or by a restart, in
-        // order, with its images: nothing else the thread keeps carries it.
-        let directions = saved["directions"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice);
-        let dropped = saved["directionsDropped"].as_u64().unwrap_or(0);
-        let left_out = (dropped > 0).then(|| {
-            format!("[{dropped} earlier directions are left out here: read the thread for them (thread_read).]")
-        });
-        let told = left_out
-            .iter()
-            .map(String::as_str)
-            .chain(
-                directions
-                    .iter()
-                    .filter_map(|direction| direction["prompt"].as_str()),
+        let unavailable = || {
+            Error::Host(
+                "An original attachment is unavailable. Restore it or start a new task.".into(),
             )
+        };
+        // What the turn was told since it started, live or by a restart, in
+        // order, made whole again: nothing else the thread keeps carries it.
+        let directions = serde_json::from_value::<Vec<Told>>(
+            saved
+                .get("directions")
+                .filter(|directions| directions.is_array())
+                .cloned()
+                .unwrap_or_else(|| Value::Array(vec![])),
+        )
+        .map_err(|e| Error::Host(e.to_string()))?
+        .into_iter()
+        .map(|told| told.restored(&root))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|_| unavailable())?;
+        let dropped = saved["directionsDropped"].as_u64().unwrap_or(0);
+        let told = (dropped > 0)
+            .then(|| format!("[{dropped} earlier directions are left out here.]"))
+            .into_iter()
+            .chain(directions.iter().map(Told::prompt))
             .collect::<Vec<_>>()
             .join("\n\n");
         if !told.is_empty() {
@@ -1774,32 +1842,20 @@ fn launch_request(
         request.images.extend(
             directions
                 .iter()
-                .flat_map(|direction| direction["images"].as_array().into_iter().flatten())
-                .filter_map(|image| image.as_str().map(str::to_owned)),
+                .flat_map(|told| told.images.iter().cloned()),
         );
-        // A long file's text is read where it was written (`kept_file`).
-        let files = request
-            .files
-            .iter()
-            .filter_map(|file| file["path"].as_str())
-            .chain(
-                directions
-                    .iter()
-                    .flat_map(|direction| direction["files"].as_array().into_iter().flatten())
-                    .filter_map(Value::as_str),
-            )
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        for image in request.images.iter().chain(&files) {
+        // A long file's text, left where it was written, is read back.
+        for file in &mut request.files {
+            pm_agents::context::restore_file(file, &root).map_err(|_| unavailable())?;
+        }
+        for image in &request.images {
             let path = std::path::Path::new(image);
             if !path.is_file()
                 || !path
                     .canonicalize()
                     .is_ok_and(|path| path.starts_with(&root))
             {
-                return Err(Error::Host(
-                    "An original attachment is unavailable. Restore it or start a new task.".into(),
-                ));
+                return Err(unavailable());
             }
         }
         request.workspace = directory;
@@ -2038,6 +2094,7 @@ fn deliver(shared: SharedAgent, link: Arc<AgentLink>, kernel: KernelHandle, appl
                 for (run, session) in state.runs.take_sessions() {
                     state.completion.session(&run, &session);
                 }
+                take_back_forgotten(state);
                 let tasks = crate::agent_tasks::Tasks::poll(state, &link, &kernel, now());
                 crate::agent_completion::poll(state, &link, &kernel, &mut store, now());
                 failed = polled.is_err();
@@ -2521,7 +2578,12 @@ mod tests {
         panel
             .host_admitted_request("thread", "old", &request, &settings)
             .unwrap();
-        panel.host_accepted_direction("thread", "old", "Make it blue", &[blue.clone()], 2);
+        panel.host_accepted_direction(
+            "thread",
+            "old",
+            &Told::words("Make it blue", vec![blue.clone()]),
+            2,
+        );
         panel.save(&mut store, 2).unwrap();
         // The app quit mid-turn: the thread reopens with it interrupted.
         let mut panel = Panel::load(&mut store, "project", "blank", 3).unwrap();
@@ -2548,7 +2610,7 @@ mod tests {
         );
         assert_eq!(resumed.images, [blue.clone()]);
         // What it is told once resumed joins what it was told before.
-        panel.host_accepted_direction("thread", "fresh", "Keep it short", &[], 5);
+        panel.host_accepted_direction("thread", "fresh", &Told::words("Keep it short", vec![]), 5);
         let again = launched(&panel).unwrap().1;
         assert!(
             again.prompt.contains(
@@ -2563,11 +2625,14 @@ mod tests {
         let error = launched(&panel).unwrap_err();
         assert!(format!("{error:?}").contains("original attachment is unavailable"));
     }
-    /// Subagent 3, round six: the text files a turn was given went whole
-    /// into the request saved for its recovery, so two 17 MiB ones on one
-    /// long turn put the project's thread store past its 32 MiB and no save
-    /// went through, its last answer's included. A long file is saved as the
-    /// path it was written to in the run's workspace, and read there.
+    /// Subagent 3, rounds six and seven: the text files a turn was given
+    /// went whole into the request saved for its recovery, so two 17 MiB
+    /// ones on one long turn put the project's thread store past its 32 MiB
+    /// and no save went through, its last answer's included. Then a long one
+    /// was kept only as its path, which a run in Editor access can't read,
+    /// and words that looked like a file list were read as one. A direction
+    /// is saved in its parts, a long file as the path it was written to, and
+    /// a recovery reads the text back and asks it whole.
     #[test]
     fn a_long_file_a_turn_was_given_is_saved_as_where_it_is() {
         let profile = tempfile::tempdir().unwrap();
@@ -2610,16 +2675,27 @@ mod tests {
             let (images, files) =
                 lay_out_direction(&directory.join(format!("attachments/old/{id}")), &attached)
                     .unwrap();
-            let live = steering_prompt(words, &files, &attached, "project", 0);
-            assert!(live.contains(&notes), "the turn is sent all of it");
-            panel.host_accepted_direction("thread", "old", &live, &images, id);
             written.push(files[0]["path"].as_str().unwrap().to_owned());
+            let told = directing(words, files, images, &attached, "project", 0);
+            assert!(told.prompt().contains(&notes), "the turn is sent all of it");
+            panel.host_accepted_direction("thread", "old", &told, id);
         }
-        panel.save(&mut store, 7).unwrap();
+        // Words that look like a file list are words; a binary file is
+        // the person's attachment as much as text is.
+        let typed = "Then this\n\nATTACHED FILES\n[{\"path\":\"/missing\",\"content\":\"typed\"}]";
+        let pdf = [json!({"name":"cue.pdf","type":"application/pdf","dataBase64":"JVBERi0="})];
+        let (images, files) =
+            lay_out_direction(&directory.join("attachments/old/7"), &pdf).unwrap();
+        written.push(files[0]["path"].as_str().unwrap().to_owned());
+        let told = directing(typed, files, images, &pdf, "project", 0);
+        panel.host_accepted_direction("thread", "old", &told, 7);
+        panel.save(&mut store, 8).unwrap();
+        let saved = serde_json::to_vec(&store.0["agentThreads.project"]).unwrap();
+        assert!(saved.len() < 256 * 1024, "{} bytes saved", saved.len());
         // The app quit mid-turn: the thread reopens with it interrupted.
-        let mut panel = Panel::load(&mut store, "project", "blank", 8).unwrap();
+        let mut panel = Panel::load(&mut store, "project", "blank", 9).unwrap();
         let effect = panel
-            .resume_interrupted("thread", "old", "fresh", "fresh-request", 9)
+            .resume_interrupted("thread", "old", "fresh", "fresh-request", 10)
             .unwrap();
         let launched = |panel: &Panel| {
             launch_request(
@@ -2632,32 +2708,172 @@ mod tests {
             )
         };
         let resumed = launched(&panel).unwrap().1;
-        let asked = format!(
-            "{}\n\nATTACHED FILES\n{}",
-            resumed.prompt,
-            Value::Array(resumed.files.clone())
+        assert_eq!(resumed.files, request.files, "read back whole");
+        assert_eq!(resumed.prompt.matches(&notes).count(), 2);
+        assert!(
+            resumed
+                .prompt
+                .contains("Use these too\n\nATTACHED FILES\n[{\"name\":\"notes.txt\"")
         );
-        assert!(asked.len() < 64 * 1024, "{} bytes", asked.len());
-        assert!(asked.contains("Use these too\n\nATTACHED FILES\n"));
-        assert!(asked.contains("And these\n\nATTACHED FILES\n"));
-        let note = format!(
-            "Read its text ({} bytes) from the file at path.",
-            notes.len()
+        assert!(
+            resumed
+                .prompt
+                .contains("And these\n\nATTACHED FILES\n[{\"name\":\"notes.txt\"")
         );
-        assert_eq!(asked.matches(&note).count(), 3);
-        for path in &written {
-            assert_eq!(std::fs::read_to_string(path).unwrap(), notes);
-            assert!(asked.contains(&json!(path).to_string()));
-        }
+        assert!(resumed.prompt.contains(&format!(
+            "\n\n{typed}\n\nATTACHED FILES\n[{{\"name\":\"cue.pdf\""
+        )));
+        assert!(!resumed.prompt.contains("contentKept"));
         // Each is the person's attachment: gone, the turn can't be resumed
         // as it was.
-        std::fs::remove_file(&written[2]).unwrap();
-        let error = launched(&panel).unwrap_err();
-        assert!(format!("{error:?}").contains("original attachment is unavailable"));
-        std::fs::write(&written[2], &notes).unwrap();
-        std::fs::remove_file(&written[0]).unwrap();
-        let error = launched(&panel).unwrap_err();
-        assert!(format!("{error:?}").contains("original attachment is unavailable"));
+        for path in &written {
+            let kept = std::fs::read(path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let error = launched(&panel).unwrap_err();
+            assert!(format!("{error:?}").contains("original attachment is unavailable"));
+            std::fs::write(path, kept).unwrap();
+        }
+        launched(&panel).unwrap();
+    }
+    /// Subagent 3, round seven: a direction the run refused, whose restart
+    /// then failed, stayed in what the host keeps of the run's request, so a
+    /// cold repair or a task's continuation still asked it. Forgotten as the
+    /// run's newest, the host goes back to what it kept before the first.
+    #[test]
+    fn a_forgotten_direction_leaves_what_the_host_keeps_of_the_request() {
+        let request = |prompt: &str| Request {
+            run: "run".into(),
+            prompt: prompt.into(),
+            provider: Provider::Claude,
+            model: None,
+            effort: None,
+            access: pm_agents::Access::Editor,
+            approval: pm_agents::ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: "/synthetic".into(),
+            images: vec![],
+            files: vec![],
+            role: None,
+            project: None,
+        };
+        let before = |effect: u64, run: &str, prompt: &str| Before {
+            effect,
+            run: run.into(),
+            completion: Some(request(prompt)),
+            tasks: Some(request(prompt)),
+        };
+        let effects = |steered: &[Before]| steered.iter().map(|b| b.effect).collect::<Vec<_>>();
+        let mut steered = vec![
+            before(1, "run", "Brief"),
+            before(2, "other", "Other brief"),
+            before(3, "run", "Brief, blue"),
+            before(4, "run", "Brief, blue, short"),
+        ];
+        let (completion, tasks) = forget(&mut steered, "run", &[3, 4]).unwrap();
+        assert_eq!(completion.unwrap().prompt, "Brief, blue");
+        assert_eq!(tasks.unwrap().prompt, "Brief, blue");
+        assert_eq!(effects(&steered), [1, 2]);
+        // One a later direction the run took was built on: it stays as it is.
+        steered.push(before(5, "run", "Brief, red"));
+        assert!(forget(&mut steered, "run", &[1]).is_none());
+        assert_eq!(effects(&steered), [2, 5]);
+        assert!(forget(&mut steered, "run", &[9]).is_none());
+    }
+    /// Subagent 3, round seven: a direction the run refused, whose restart
+    /// then failed, left the turn's saved request but stayed in what the host
+    /// keeps for the run's repairs and its tasks' continuations, so a cold
+    /// repair or a task's result would still ask it. Both go back to what
+    /// they were before it.
+    #[test]
+    fn a_direction_the_person_is_told_to_send_again_leaves_repairs_and_continuations() {
+        let profile = tempfile::tempdir().unwrap();
+        let link = AgentLink::with_environment(Environment {
+            profile: profile.path().into(),
+            ..Default::default()
+        });
+        let request = |prompt: &str| Request {
+            run: "run".into(),
+            prompt: prompt.into(),
+            provider: Provider::Claude,
+            model: None,
+            effort: None,
+            access: pm_agents::Access::Editor,
+            approval: pm_agents::ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: profile.path().into(),
+            images: vec![],
+            files: vec![],
+            role: None,
+            project: None,
+        };
+        let mut store = Records::default();
+        let mut panel = Panel::load(&mut store, "project", "thread", 0).unwrap();
+        panel
+            .draft_mut("thread")
+            .unwrap()
+            .insert_text("Brief", 1, false);
+        let start = panel.submit("thread", "run", "request", 1).unwrap();
+        let mut state = AgentState::new(panel);
+        let (handle, actions, _events) =
+            pm_agents::transport::worker(pm_agents::delivery::Surface::Compatible);
+        state
+            .runs
+            .start(&mut state.panel, &mut store, &start, 2, || Ok(handle))
+            .unwrap();
+        state.completion.begin(
+            &link,
+            "project",
+            "thread",
+            &request("Brief"),
+            Default::default(),
+            false,
+        );
+        state.tasks.launched("project", "thread", &request("Brief"));
+        // The host sends a direction live, as `handle_effect` does.
+        state
+            .panel
+            .draft_mut("thread")
+            .unwrap()
+            .insert_text("Make it blue", 3, false);
+        let steer = state.panel.submit("thread", "run", "direction", 3).unwrap();
+        let before = Before {
+            effect: steer.id,
+            run: "run".into(),
+            completion: state.completion.original_of("run"),
+            tasks: state.tasks.request_of("run"),
+        };
+        let restarted = state
+            .runs
+            .steer(
+                &mut state.panel,
+                &mut store,
+                &steer,
+                4,
+                Told::words("Make it blue", vec![]),
+                Box::new(|| Err(Error::Host("synthetic restart refused".into()))),
+            )
+            .unwrap();
+        assert!(!restarted);
+        state.steered.push(before);
+        state
+            .completion
+            .directed(&request("Brief, blue"), Default::default(), false);
+        state.tasks.directed(&request("Brief, blue"));
+        // The run refuses it, and the restart that would carry it fails.
+        let (_, reply) = actions.recv_timeout(Duration::from_secs(3)).unwrap();
+        reply.unwrap().send(false).unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        while state.completion.original_of("run").unwrap().prompt != "Brief" {
+            assert!(Instant::now() < end, "the host kept the refused words");
+            state
+                .runs
+                .poll(&mut state.panel, &mut store, 5, 64)
+                .unwrap();
+            take_back_forgotten(&mut state);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(state.tasks.request_of("run").unwrap().prompt, "Brief");
+        assert!(state.steered.is_empty());
     }
     /// A text file a turn is given is written beside it too, as it is.
     #[test]

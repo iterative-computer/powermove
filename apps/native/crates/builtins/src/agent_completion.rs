@@ -103,6 +103,18 @@ impl Coordinator {
             entry.session = Some(id.to_owned());
         }
     }
+    /// The request a run's repairs start from (`directed`).
+    pub fn original_of(&self, run: &str) -> Option<Request> {
+        self.runs.get(run).map(|entry| entry.original.clone())
+    }
+    /// Directions the person was told to send again leave the request a
+    /// run's repairs start from: it is what it was before them
+    /// (`original_of`). Nothing else about the run changes.
+    pub fn restore(&mut self, request: &Request) {
+        if let Some(entry) = self.runs.get_mut(&request.run) {
+            entry.original = request.clone();
+        }
+    }
     /// A direction reached the run. `request` is what a restart runs, with
     /// the project's notes as they are now (`notes`), which a restart is
     /// sent. When the direction restarted the run in a new process, what was

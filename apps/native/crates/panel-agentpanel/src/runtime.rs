@@ -7,6 +7,7 @@ use crate::{
 };
 use pm_agents::{
     Event, RunResult,
+    context::Told,
     history::Receipt,
     persistence::Store,
     transport::{Action, Handle},
@@ -20,21 +21,22 @@ struct PendingAction {
     effect: Option<u64>,
     restart: Option<ContinueRun>,
     composer: Option<Effect>,
-    /// A composer direction going in live: the words and images it sent.
-    direction: Option<(String, Vec<String>)>,
+    /// A composer direction going in live, as it was sent.
+    direction: Option<Told>,
     /// A host direction going in live (`steer`).
     directed: Option<Directed>,
     pending: Receiver<bool>,
     result: Option<bool>,
 }
-/// A direction the host sent a running turn (`steer`): its words and files
-/// for the turn's continuations, its prompt and images as the request saved
-/// for recovery keeps them.
+/// A direction the host sent a running turn (`steer`): its effect and
+/// message, its words and files for the turn's continuations, and what was
+/// sent, as the request saved for recovery keeps it.
 struct Directed {
+    effect: u64,
+    message: Option<String>,
     text: String,
     attachments: Vec<serde_json::Value>,
-    prompt: String,
-    images: Vec<String>,
+    told: Told,
 }
 struct Running {
     target: Target,
@@ -77,11 +79,13 @@ impl Running {
         Ok(())
     }
     /// Refused directions no restart carried: the person is told to send
-    /// them again, so no later continuation or recovery asks them.
-    fn forget_refused(&mut self, panel: &mut Panel, now: u64) {
-        let Some(run) = self.target.run.as_deref() else {
-            return;
+    /// them again, so no later continuation or recovery asks them, and their
+    /// messages read as not delivered. Returns their effects.
+    fn forget_refused(&mut self, panel: &mut Panel, now: u64) -> Vec<u64> {
+        let Some(run) = self.target.run.clone() else {
+            return vec![];
         };
+        let mut forgotten = vec![];
         for refused in std::mem::take(&mut self.refused) {
             if let Some(at) = self
                 .directions
@@ -95,14 +99,12 @@ impl Running {
                     self.attachments.remove(at);
                 }
             }
-            panel.host_refused_direction(
-                &self.target.thread,
-                run,
-                &refused.prompt,
-                &refused.images,
-                now,
-            );
+            panel.host_refused_direction(&self.target.thread, &run, &refused.told, now);
+            let _ =
+                panel.restore_failed_send(&self.target.thread, refused.message.as_deref(), None);
+            forgotten.push(refused.effect);
         }
+        forgotten
     }
 }
 /// What the host may tell the person outside the app (S114): a run was
@@ -137,6 +139,9 @@ pub struct ProviderRuns {
     /// Provider sessions the runs reported (run, session id), for the host
     /// to continue in the thread's next run.
     sessions: Vec<(String, String)>,
+    /// Host directions the person was told to send again (run, effects),
+    /// for the host to take back from what it keeps of the run's request.
+    forgotten: Vec<(String, Vec<u64>)>,
 }
 impl ProviderRuns {
     pub fn len(&self) -> usize {
@@ -247,6 +252,11 @@ impl ProviderRuns {
     /// Provider sessions reported since the last call: (run, session id).
     pub fn take_sessions(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.sessions)
+    }
+    /// Host directions forgotten since the last call (`forget_refused`):
+    /// (run, the effects that sent them), oldest first.
+    pub fn take_forgotten(&mut self) -> Vec<(String, Vec<u64>)> {
+        std::mem::take(&mut self.forgotten)
     }
     fn live_mut(&mut self, run: &str) -> Option<&mut Running> {
         self.runs
@@ -476,8 +486,7 @@ impl ProviderRuns {
         store: &mut impl Store,
         effect: &Effect,
         now: u64,
-        prompt: String,
-        images: Vec<String>,
+        told: Told,
         restart: ContinueRun,
     ) -> Result<bool> {
         Self::validate(panel, &effect.target)?;
@@ -494,7 +503,6 @@ impl ProviderRuns {
         {
             return Err(Error::Busy);
         }
-        panel.save(store, now)?;
         let (text, attachments) = match &effect.kind {
             EffectKind::Send {
                 text, attachments, ..
@@ -502,27 +510,39 @@ impl ProviderRuns {
             _ => return Err(Error::Invalid("steering effect")),
         };
         let run = effect.target.run.clone().ok_or(Error::Stale)?;
-        let mut restarted = true;
-        let mut waiting = None;
-        if !running.handle.supports_live_steering() || running.held.is_some() {
-            running.continue_with(restart)?;
-        } else {
+        let thread = &effect.target.thread;
+        // Saved before it goes in, its message settled in the same save, so
+        // however soon the app stops, the message reads as sent and a
+        // recovery asks it. Taken back, its message failed, if it can't go
+        // in, or once the person is told to send it again (`forget_refused`).
+        if effect.live_or_queue() {
+            panel.settle_direction(effect, now)?;
+        }
+        panel.host_accepted_direction(thread, &run, &told, now);
+        let sent = panel.save(store, now).and_then(|()| {
+            if !running.handle.supports_live_steering() || running.held.is_some() {
+                return running.continue_with(restart).map(|()| None);
+            }
             match running.handle.send_checked(Action::Steer {
                 run: run.clone(),
-                prompt: prompt.clone(),
-                images: images.clone(),
+                prompt: told.prompt(),
+                images: told.images.clone(),
             }) {
-                Ok(pending) => {
-                    restarted = false;
-                    waiting = Some((pending, restart));
-                }
-                Err(TrySendError::Full(_)) => return Err(Error::Busy),
-                Err(TrySendError::Disconnected(_)) => running.continue_with(restart)?,
+                Ok(pending) => Ok(Some((pending, restart))),
+                Err(TrySendError::Full(_)) => Err(Error::Busy),
+                Err(TrySendError::Disconnected(_)) => running.continue_with(restart).map(|()| None),
             }
-        }
-        // Saved as it goes in: a recovery asks it unless the person is told
-        // to send it again (`forget_refused`).
-        panel.host_accepted_direction(&effect.target.thread, &run, &prompt, &images, now);
+        });
+        let waiting = match sent {
+            Ok(waiting) => waiting,
+            Err(error) => {
+                panel.host_refused_direction(thread, &run, &told, now);
+                let _ = panel.refused_composer_send(effect);
+                let _ = panel.save(store, now);
+                return Err(error);
+            }
+        };
+        let restarted = waiting.is_none();
         if let Some((pending, restart)) = waiting {
             running.actions.push_back(PendingAction {
                 effect: None,
@@ -532,10 +552,11 @@ impl ProviderRuns {
                 composer: None,
                 direction: None,
                 directed: Some(Directed {
+                    effect: effect.id,
+                    message: effect.message_id().map(str::to_owned),
                     text: text.clone(),
                     attachments: attachments.clone(),
-                    prompt,
-                    images,
+                    told,
                 }),
             });
         }
@@ -555,10 +576,8 @@ impl ProviderRuns {
         panel: &mut Panel,
         effect: &Effect,
         now: u64,
-        prompt: String,
-        images: Vec<String>,
+        told: Told,
     ) -> Result<()> {
-        let direction = (prompt.clone(), images.clone());
         if let Some(run) = effect.target.run.as_deref()
             && self.live_steerable(run)
             && let Some(running) = self
@@ -567,15 +586,15 @@ impl ProviderRuns {
                 .find(|running| running.target == effect.target)
             && let Ok(pending) = running.handle.send_checked(Action::Steer {
                 run: run.into(),
-                prompt,
-                images,
+                prompt: told.prompt(),
+                images: told.images.clone(),
             })
         {
             running.actions.push_back(PendingAction {
                 effect: None,
                 restart: None,
                 composer: Some(effect.clone()),
-                direction: Some(direction),
+                direction: Some(told),
                 directed: None,
                 pending,
                 result: None,
@@ -781,15 +800,14 @@ impl ProviderRuns {
                             {
                                 running.directions.push(text.clone());
                                 running.attachments.extend(attachments.clone());
-                                if let Some((prompt, images)) = action.direction.take() {
+                                if let Some(told) = action.direction.take() {
                                     panel.host_accepted_direction(
                                         &running.target.thread,
                                         running.target.run.as_deref().ok_or(Error::Stale)?,
-                                        &prompt,
-                                        &images,
+                                        &told,
                                         now,
                                     );
-                                    running.live.push((prompt, images));
+                                    running.live.push((told.prompt(), told.images));
                                 }
                             }
                             panel.settle_direction(effect, now)?;
@@ -803,23 +821,34 @@ impl ProviderRuns {
                         .actions
                         .pop_front()
                         .map_or((None, None), |action| (action.restart, action.directed));
+                    let restartable = restart.is_some();
+                    if !accepted {
+                        running.refused.extend(directed);
+                    }
+                    // A refused direction reaches the run only by a restart, made
+                    // once nothing else is in flight: a later steer's continuation
+                    // already includes all previous directions, so only the latest
+                    // one launches, even one the run took live.
+                    if !running.refused.is_empty() && running.actions.is_empty() {
+                        let restarted = match restart {
+                            Some(restart) => running.continue_with(restart),
+                            None => Err(Error::Host("the run didn't take it".into())),
+                        };
+                        if let Err(error) = restarted {
+                            let run = running.target.run.clone().ok_or(Error::Stale)?;
+                            let forgotten = running.forget_refused(panel, now);
+                            self.forgotten.push((run.clone(), forgotten));
+                            running.injected.push_back(Event::Trace {
+                                run,
+                                value: serde_json::json!({"kind":"answer","text":format!("Your direction could not be delivered: {error}. Please send it again.")}),
+                            });
+                        }
+                    }
                     if handled_direction {
                         delivered += 1;
                         continue;
                     }
-                    if !accepted && let Some(restart) = restart {
-                        // A later rejected steer's continuation already includes
-                        // all previous directions. Launch only the latest one.
-                        running.refused.extend(directed);
-                        if running.actions.is_empty()
-                            && let Err(error) = running.continue_with(restart)
-                        {
-                            running.forget_refused(panel, now);
-                            running.injected.push_back(Event::Trace {
-                                run: running.target.run.clone().ok_or(Error::Stale)?,
-                                value: serde_json::json!({"kind":"answer","text":format!("Your direction could not be delivered: {error}. Please send it again.")}),
-                            });
-                        }
+                    if !accepted && restartable {
                         continue;
                     }
                     if !accepted {

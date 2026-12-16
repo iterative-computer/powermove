@@ -238,8 +238,8 @@ impl Drop for Handle {
 }
 /// A run without a runtime process (`compatible`): its worker takes the
 /// handle's actions, each with its acceptance reply, and sends its events.
-pub(crate) type Queued = (Action, Option<SyncSender<bool>>);
-pub(crate) fn worker(surface: Surface) -> (Handle, Receiver<Queued>, SyncSender<Event>) {
+pub type Queued = (Action, Option<SyncSender<bool>>);
+pub fn worker(surface: Surface) -> (Handle, Receiver<Queued>, SyncSender<Event>) {
     let (tx, rx) = mpsc::sync_channel::<QueuedAction>(128);
     let (etx, events) = mpsc::sync_channel(EVENT_CAPACITY);
     let (atx, actions) = mpsc::sync_channel(128);

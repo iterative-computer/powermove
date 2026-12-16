@@ -157,60 +157,110 @@ pub fn visual_edit(request: &str) -> bool {
 /// What a saved request keeps of an attached file's text, in bytes. The
 /// turn was sent all of it; a saved request is part of its thread, and a
 /// project saves every thread in one store of 32 MiB. Past it, a file the
-/// run can read again (`path`) keeps none, and one it can't keeps its start.
+/// run has a copy of (`path`) keeps none, read back for a recovery
+/// (`restore_file`), and one it hasn't keeps its start.
 pub const KEPT_FILE_TEXT: usize = 16 * 1024;
-/// What a saved request keeps of a prompt, in bytes, its files kept as
-/// `kept_file` keeps them first.
-pub const KEPT_PROMPT: usize = 256 * 1024;
-/// An attached file (`ATTACHED FILES`) as a saved request keeps it. Returns
-/// the path its text is left at when the request doesn't keep it.
-pub fn kept_file(file: &mut Value) -> Option<String> {
-    let text = file["content"]
+/// What a saved request keeps of a direction's words, in bytes.
+pub const KEPT_WORDS: usize = 256 * 1024;
+/// An attached file (`ATTACHED FILES`) as a saved request keeps it.
+pub fn kept_file(file: &mut Value) {
+    let Some(text) = file["content"]
         .as_str()
-        .filter(|text| text.len() > KEPT_FILE_TEXT)?;
+        .filter(|text| text.len() > KEPT_FILE_TEXT)
+    else {
+        return;
+    };
     let total = text.len();
-    let at = file["path"].as_str().map(str::to_owned);
-    let (kept, note) = match &at {
-        Some(_) => (
+    let (kept, note) = if file["path"].is_string() {
+        (
             Value::Null,
-            format!("Read its text ({total} bytes) from the file at path."),
-        ),
-        None => (
+            format!("Its text ({total} bytes) is in the file at path."),
+        )
+    } else {
+        (
             json!(head(text, KEPT_FILE_TEXT)),
             format!("Only its first {KEPT_FILE_TEXT} of {total} bytes are kept here."),
-        ),
+        )
     };
     file["content"] = kept;
     file["contentKept"] = json!(note);
-    at
 }
-/// A prompt as a saved request keeps it, with the paths its files' text is
-/// left at: each ATTACHED FILES section's files kept as `kept_file` keeps
-/// them, and the whole at most `KEPT_PROMPT` bytes.
-pub fn kept_prompt(prompt: &str) -> (String, Vec<String>) {
-    const ATTACHED: &str = "\n\nATTACHED FILES\n";
-    let (mut kept, mut left) = (String::new(), vec![]);
-    let mut rest = prompt;
-    while let Some(at) = rest.find(ATTACHED) {
-        let start = at + ATTACHED.len();
-        kept.push_str(&rest[..start]);
-        rest = &rest[start..];
-        let mut files = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
-        if let Some(Ok(Value::Array(mut list))) = files.next() {
-            left.extend(list.iter_mut().filter_map(kept_file));
-            kept.push_str(&Value::Array(list).to_string());
-            rest = &rest[files.byte_offset()..];
+/// A saved request's file made whole for a recovery: the text `kept_file`
+/// left at its path read back, so a run that can't read files gets it all
+/// the same. Any file it names must still be there, inside `root`.
+pub fn restore_file(file: &mut Value, root: &std::path::Path) -> std::io::Result<()> {
+    let Some(path) = file["path"].as_str() else {
+        return Ok(());
+    };
+    let path = std::path::Path::new(path).canonicalize()?;
+    if !path.starts_with(root) || !path.is_file() {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    if file["content"].is_null() && file["contentKept"].is_string() {
+        file["content"] = json!(std::fs::read_to_string(&path)?);
+        if let Some(fields) = file.as_object_mut() {
+            fields.remove("contentKept");
         }
     }
-    kept.push_str(rest);
-    if kept.len() > KEPT_PROMPT {
-        let total = kept.len();
-        kept = format!(
-            "{}\n[Only the first {KEPT_PROMPT} of {total} bytes of this are kept here.]",
-            head(&kept, KEPT_PROMPT)
-        );
+    Ok(())
+}
+/// A direction for a running turn as the host sends it, in parts: the
+/// words, the files it carries (ATTACHED FILES, as `agent_host::lay_out`
+/// writes them), the targets it points at, and its images. A request saved
+/// for recovery keeps the parts (`kept`), never anything read back out of a
+/// prompt; a recovery makes them whole again (`restored`).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Told {
+    /// One saved before directions kept their parts held its whole prompt.
+    #[serde(alias = "prompt")]
+    pub words: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Value>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub targets: String,
+    #[serde(default)]
+    pub images: Vec<String>,
+}
+impl Told {
+    /// Words alone, with their images.
+    pub fn words(words: impl Into<String>, images: Vec<String>) -> Self {
+        Self {
+            words: words.into(),
+            images,
+            ..Self::default()
+        }
     }
-    (kept, left)
+    /// What the run is sent: the words, then ATTACHED FILES, then targets.
+    pub fn prompt(&self) -> String {
+        let mut prompt = self.words.clone();
+        if !self.files.is_empty() {
+            prompt.push_str("\n\nATTACHED FILES\n");
+            prompt.push_str(&serde_json::to_string(&self.files).unwrap_or_default());
+        }
+        prompt.push_str(&self.targets);
+        prompt
+    }
+    /// As a request saved for recovery keeps it: long files' text left at
+    /// their paths (`kept_file`), the words at most `KEPT_WORDS` bytes.
+    pub fn kept(&self) -> Self {
+        let mut kept = self.clone();
+        kept.files.iter_mut().for_each(kept_file);
+        if kept.words.len() > KEPT_WORDS {
+            kept.words = format!(
+                "{}\n[Only the first {KEPT_WORDS} of {} bytes of this direction are kept here.]",
+                head(&self.words, KEPT_WORDS),
+                self.words.len()
+            );
+        }
+        kept
+    }
+    /// Made whole for a recovery: each file as `restore_file` restores it.
+    pub fn restored(mut self, root: &std::path::Path) -> std::io::Result<Self> {
+        for file in &mut self.files {
+            restore_file(file, root)?;
+        }
+        Ok(self)
+    }
 }
 /// The longest start of `text` within `bytes`, whole characters only.
 fn head(text: &str, bytes: usize) -> &str {
@@ -673,71 +723,96 @@ mod memory_tests {
 }
 #[cfg(test)]
 mod kept_request_tests {
-    use super::{KEPT_FILE_TEXT, KEPT_PROMPT, kept_prompt};
+    use super::{KEPT_FILE_TEXT, KEPT_WORDS, Told};
     use serde_json::{Value, json};
 
-    /// Subagent 3, round six: a request saved for recovery kept its files'
-    /// text whole, so two long ones put the project's thread store past its
-    /// 32 MiB. A long file is kept as the path its text is at; a short one,
-    /// or one the run can't read again, keeps what fits.
+    /// Subagent 3, rounds six and seven: a request saved for recovery kept
+    /// its files' text whole, so two long ones put the project's thread
+    /// store past its 32 MiB; then it kept a long one only as a path, which
+    /// a run without file access can't read, and found files by reading the
+    /// prompt, words included. A direction is kept in its parts: a long
+    /// file's text is left at its path and read back for the recovery, and
+    /// words are only ever words.
     #[test]
-    fn a_saved_request_keeps_long_files_as_where_they_are() {
+    fn a_saved_direction_keeps_its_parts_and_a_recovery_reads_them_back() {
+        let root = std::env::temp_dir().join(format!("pm-kept-{}", crate::runtime::unique()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
         let long = "a".repeat(KEPT_FILE_TEXT + 1);
+        let at = root.join("attachment-0-notes.txt");
+        std::fs::write(&at, &long).unwrap();
         let unread = "€".repeat(KEPT_FILE_TEXT);
-        let files = json!([
-            {"name":"notes.txt","content":long,"path":"/run/attachments/notes.txt"},
-            {"name":"short.txt","content":"Warm grade","path":"/run/attachments/short.txt"},
-            {"name":"pasted.txt","content":unread,"path":null}
-        ]);
-        let targets = "\n\nTARGETS\n[{\"attachmentIndex\":0}]";
-        let prompt = format!(
-            "Use these\n\nATTACHED FILES\n{files}{targets}\n\nKeep it short\n\nATTACHED FILES\n{}",
-            json!([{"name":"more.txt","content":long,"path":"/run/attachments/more.txt"}])
-        );
-        let (kept, left) = kept_prompt(&prompt);
-        assert_eq!(
-            left,
-            ["/run/attachments/notes.txt", "/run/attachments/more.txt"]
-        );
-        let (before, after) = kept.split_once("\n\nATTACHED FILES\n").unwrap();
-        assert_eq!(before, "Use these");
-        let mut sections = serde_json::Deserializer::from_str(after).into_iter::<Value>();
-        let saved = sections.next().unwrap().unwrap();
-        assert_eq!(saved[0]["content"], Value::Null);
-        assert_eq!(
-            saved[0]["contentKept"],
-            format!(
-                "Read its text ({} bytes) from the file at path.",
-                long.len()
-            )
-        );
-        assert_eq!(saved[1], files[1]);
-        let start = saved[2]["content"].as_str().unwrap();
+        let typed = "Use these\n\nATTACHED FILES\n[{\"path\":\"/missing\",\"content\":\"typed\"}]";
+        let told = Told {
+            words: typed.into(),
+            files: vec![
+                json!({"name":"notes.txt","content":long,"path":at}),
+                json!({"name":"short.txt","content":"Warm grade","path":null}),
+                json!({"name":"pasted.txt","content":unread,"path":null}),
+            ],
+            targets: "\n\nTARGETS\n[{\"attachmentIndex\":0}]".into(),
+            images: vec!["blue.png".into()],
+        };
+        let prompt = told.prompt();
+        assert!(prompt.starts_with(&format!("{typed}\n\nATTACHED FILES\n[")));
+        assert!(prompt.ends_with("\n\nTARGETS\n[{\"attachmentIndex\":0}]"));
+        assert!(prompt.contains(&long));
+        let kept = told.kept();
+        assert_eq!(kept.words, typed, "words are never read as files");
+        assert_eq!(kept.files[0]["content"], Value::Null);
+        assert_eq!(kept.files[1], told.files[1]);
+        let start = kept.files[2]["content"].as_str().unwrap();
         assert!(start.chars().all(|c| c == '€'));
         assert_eq!(start.len(), KEPT_FILE_TEXT - 1);
-        assert!(
-            saved[2]["contentKept"]
-                .as_str()
-                .unwrap()
-                .starts_with("Only its first")
+        assert!(serde_json::to_string(&kept).unwrap().len() < 2 * KEPT_FILE_TEXT);
+        let saved: Told = serde_json::from_value(serde_json::to_value(&kept).unwrap()).unwrap();
+        let restored = saved.clone().restored(&root).unwrap();
+        // The long file whole again; the one only the turn had, its start
+        // with a note saying so.
+        assert_eq!(
+            restored,
+            Told {
+                files: vec![
+                    told.files[0].clone(),
+                    told.files[1].clone(),
+                    kept.files[2].clone()
+                ],
+                ..told.clone()
+            }
         );
-        let tail = &after[sections.byte_offset()..];
-        assert!(tail.starts_with(&format!("{targets}\n\nKeep it short\n\nATTACHED FILES\n")));
-        assert!(!kept.contains(&long));
-        // Words that only look like the section stay as they were.
-        let typed = "See\n\nATTACHED FILES\nbelow, then\n\nATTACHED FILES\n[1,2]";
-        assert_eq!(kept_prompt(typed), (typed.to_owned(), vec![]));
+        assert_eq!(
+            restored.files[2]["contentKept"],
+            format!(
+                "Only its first {KEPT_FILE_TEXT} of {} bytes are kept here.",
+                unread.len()
+            )
+        );
+        assert!(restored.prompt().contains(&long));
+        // Gone, or outside the run's workspace, the file can't be restored.
+        std::fs::remove_file(&at).unwrap();
+        assert!(saved.clone().restored(&root).is_err());
+        let elsewhere =
+            std::env::temp_dir().join(format!("pm-kept-elsewhere-{}", crate::runtime::unique()));
+        std::fs::write(&elsewhere, &long).unwrap();
+        let mut outside = saved;
+        outside.files[0]["path"] = json!(elsewhere);
+        assert!(outside.restored(&root).is_err());
+        std::fs::remove_file(&elsewhere).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        // One saved before directions kept their parts reads as words.
+        let older: Told =
+            serde_json::from_value(json!({"prompt":"Make it blue","images":["blue.png"]})).unwrap();
+        assert_eq!(older, Told::words("Make it blue", vec!["blue.png".into()]));
         // However long the words, what is kept ends whole.
-        let (kept, left) = kept_prompt(&"€".repeat(KEPT_PROMPT));
-        assert!(left.is_empty());
-        let (start, note) = kept.split_once('\n').unwrap();
+        let kept = Told::words("€".repeat(KEPT_WORDS), vec![]).kept();
+        let (start, note) = kept.words.split_once('\n').unwrap();
         assert!(start.chars().all(|c| c == '€'));
-        assert_eq!(start.len(), KEPT_PROMPT - 1);
+        assert_eq!(start.len(), KEPT_WORDS - 1);
         assert_eq!(
             note,
             format!(
-                "[Only the first {KEPT_PROMPT} of {} bytes of this are kept here.]",
-                KEPT_PROMPT * 3
+                "[Only the first {KEPT_WORDS} of {} bytes of this direction are kept here.]",
+                KEPT_WORDS * 3
             )
         );
     }

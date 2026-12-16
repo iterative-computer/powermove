@@ -2,6 +2,8 @@ use pm_agents::{
     Access, ApprovalMode, Event, RunResult,
     approvals::Authority,
     claude, codex,
+    context::Told,
+    delivery::Surface,
     history::Receipt,
     persistence::Store,
     transport::{self, Machine, ProcessSpec},
@@ -465,8 +467,7 @@ fn real_codex_stop(steer_before_stop: bool) {
             &mut store,
             &steer,
             100,
-            "Make it blue".into(),
-            vec![],
+            Told::words("Make it blue", vec![]),
             Box::new(|| panic!("Stop must not restart the agent")),
         )
         .unwrap();
@@ -803,8 +804,7 @@ fn rejected_steer_restarts_with_original_and_directions() {
         &mut store,
         &steer,
         12,
-        "Make it blue".into(),
-        vec![],
+        Told::words("Make it blue", vec![]),
         Box::new(move || {
             called.store(true, Ordering::SeqCst);
             Ok(transport::spawn(
@@ -910,8 +910,7 @@ fn exec_steer_restarts_and_preserves_attachment_metadata() {
         &mut store,
         &steer,
         12,
-        "Make it blue".into(),
-        vec![],
+        Told::words("Make it blue", vec![]),
         Box::new(move || {
             called.store(true, Ordering::SeqCst);
             Ok(transport::spawn(
@@ -961,8 +960,7 @@ fn claude_queued_steer_publishes_last_result_after_stdin_closes() {
         &mut store,
         &steer,
         12,
-        "Make it blue".into(),
-        vec![],
+        Told::words("Make it blue", vec![]),
         Box::new(|| panic!("live stdin must accept the steer")),
     )
     .unwrap();
@@ -1008,8 +1006,7 @@ fn claude_steer_mid_tool_call_reaches_the_cli_in_the_same_run() {
         &mut store,
         &steer,
         12,
-        "Make it blue".into(),
-        vec![],
+        Told::words("Make it blue", vec![]),
         Box::new(|| panic!("a live steer must not restart the run")),
     )
     .unwrap();
@@ -1049,8 +1046,7 @@ fn claude_rapid_steers_reach_the_same_run_in_order() {
             &mut store,
             &steer,
             now,
-            direction.into(),
-            vec![],
+            Told::words(direction, vec![]),
             Box::new(|| panic!("live stdin must accept both directions")),
         )
         .unwrap();
@@ -1115,8 +1111,7 @@ fn steering_a_held_turn_discards_its_previous_completion() {
         &mut store,
         &steer,
         13,
-        "Make it blue".into(),
-        vec![],
+        Told::words("Make it blue", vec![]),
         Box::new(move || Ok(replacement)),
     )
     .unwrap();
@@ -1161,8 +1156,7 @@ fn a_direction_says_when_it_restarted_the_turn_and_drops_the_replaced_turns_chec
             &mut store,
             &live,
             12,
-            "Make it blue".into(),
-            vec![],
+            Told::words("Make it blue", vec![]),
             Box::new(|| panic!("a live steer must not restart the run")),
         )
         .unwrap();
@@ -1187,8 +1181,7 @@ fn a_direction_says_when_it_restarted_the_turn_and_drops_the_replaced_turns_chec
             &mut store,
             &held,
             102,
-            "Make it red".into(),
-            vec![],
+            Told::words("Make it red", vec![]),
             Box::new(move || Ok(replacement)),
         )
         .unwrap();
@@ -1308,7 +1301,7 @@ fn a_direction_after_the_turn_settled_waits_to_be_the_next_turn() {
         .unwrap()
         .insert_text("Make it blue", 12, false);
     let steer = panel.submit("t", "run", "direction", 13).unwrap();
-    runs.steer_live(&mut panel, &steer, 13, "Make it blue".into(), vec![])
+    runs.steer_live(&mut panel, &steer, 13, Told::words("Make it blue", vec![]))
         .unwrap();
     // The settled turn ends with its own answer at the next poll.
     assert!(runs.held("run"));
@@ -1359,7 +1352,7 @@ fn a_settled_turn_stays_settling_until_its_completion_is_saved() {
         .unwrap()
         .insert_text("Make it blue", 13, false);
     let steer = panel.submit("t", "run", "direction", 14).unwrap();
-    runs.steer_live(&mut panel, &steer, 14, "Make it blue".into(), vec![])
+    runs.steer_live(&mut panel, &steer, 14, Told::words("Make it blue", vec![]))
         .unwrap();
     store.fail = false;
     runs.poll(&mut panel, &mut store, 15, 16).unwrap();
@@ -1487,7 +1480,7 @@ fn a_direction_the_turn_took_is_saved_with_its_request_for_recovery() {
         .insert_text("Make it blue", 11, false);
     let mut steer = panel.submit("t", "run", "direction", 12).unwrap();
     panel.track_live_direction(&mut steer).unwrap();
-    runs.steer_live(&mut panel, &steer, 12, "Make it blue".into(), vec![])
+    runs.steer_live(&mut panel, &steer, 12, Told::words("Make it blue", vec![]))
         .unwrap();
     drain(&mut runs, &mut panel, &mut store, |p| {
         p.session("t").unwrap().run.is_none()
@@ -1498,7 +1491,7 @@ fn a_direction_the_turn_took_is_saved_with_its_request_for_recovery() {
     );
     assert_eq!(
         saved_for_recovery(&store)["directions"],
-        json!([{"prompt":"Make it blue","images":[]}])
+        json!([{"words":"Make it blue","images":[]}])
     );
     // By restarting the turn, where the harness can't (`codex exec`).
     let temp = Temp::new();
@@ -1530,8 +1523,7 @@ fn a_direction_the_turn_took_is_saved_with_its_request_for_recovery() {
         &mut store,
         &steer,
         12,
-        "Make it blue".into(),
-        vec!["blue.png".into()],
+        Told::words("Make it blue", vec!["blue.png".into()]),
         Box::new(move || {
             Ok(transport::spawn(
                 restart_spec,
@@ -1548,7 +1540,103 @@ fn a_direction_the_turn_took_is_saved_with_its_request_for_recovery() {
     panel.save(&mut store, 13).unwrap();
     assert_eq!(
         saved_for_recovery(&store)["directions"],
-        json!([{"prompt":"Make it blue","images":["blue.png"]}])
+        json!([{"words":"Make it blue","images":["blue.png"]}])
+    );
+}
+
+/// Subagent 3, round seven: a host direction was saved for recovery only
+/// with the next checkpoint, up to a second after it went in, so the app
+/// stopping then left it out of the Resume while its message read as sent.
+/// It is saved before it goes in, its message settled in the same save: a
+/// reopened project shows it sent and its Resume asks it. One that can't go
+/// in reads as not delivered, and no Resume asks it.
+#[test]
+fn a_host_direction_is_saved_with_its_message_before_it_goes_in() {
+    let temp = Temp::new();
+    let (mut store, mut panel, effect) = setup();
+    admit_for_recovery(&mut panel, &temp);
+    let codex_exec = |temp: &Temp| {
+        transport::spawn(
+            spec(temp, "idle"),
+            Machine::CodexExec {
+                client: pm_agents::codex_exec::Client::new(
+                    "run".into(),
+                    Authority::new(Access::Project, ApprovalMode::Auto, false).unwrap(),
+                    0,
+                ),
+                output: temp.0.join("result"),
+            },
+            vec![],
+        )
+    };
+    let handle = codex_exec(&temp);
+    let mut runs = ProviderRuns::default();
+    runs.start(&mut panel, &mut store, &effect, 10, || Ok(handle))
+        .unwrap();
+    let reopened = |store: &Memory, now| {
+        let mut copy = Memory {
+            data: store.data.clone(),
+            ..Memory::default()
+        };
+        Panel::load(&mut copy, "p", "blank", now).unwrap()
+    };
+    let delivery = |panel: &Panel, effect: &Effect| {
+        panel
+            .session("t")
+            .unwrap()
+            .conversation
+            .get(effect.message_id().unwrap())
+            .unwrap()
+            .value
+            .get("delivery")
+            .cloned()
+    };
+    panel
+        .draft_mut("t")
+        .unwrap()
+        .insert_text("Make it blue", 11, false);
+    let mut blue = panel.submit("t", "run", "direction", 12).unwrap();
+    panel.track_live_direction(&mut blue).unwrap();
+    let restart = codex_exec(&temp);
+    let restarted = runs
+        .steer(
+            &mut panel,
+            &mut store,
+            &blue,
+            12,
+            Told::words("Make it blue", vec![]),
+            Box::new(move || Ok(restart)),
+        )
+        .unwrap();
+    assert!(restarted);
+    // The app stops here: nothing more is saved.
+    assert_eq!(delivery(&reopened(&store, 13), &blue), None);
+    assert_eq!(
+        saved_for_recovery(&store)["directions"],
+        json!([{"words":"Make it blue","images":[]}])
+    );
+    panel
+        .draft_mut("t")
+        .unwrap()
+        .insert_text("Make it red", 14, false);
+    let mut red = panel.submit("t", "run", "direction", 14).unwrap();
+    panel.track_live_direction(&mut red).unwrap();
+    assert!(
+        runs.steer(
+            &mut panel,
+            &mut store,
+            &red,
+            14,
+            Told::words("Make it red", vec![]),
+            Box::new(|| Err(Error::Host("The agent could not start.".into()))),
+        )
+        .is_err()
+    );
+    assert_eq!(delivery(&reopened(&store, 15), &red), Some(json!("failed")));
+    assert_eq!(delivery(&reopened(&store, 15), &blue), None);
+    assert_eq!(
+        saved_for_recovery(&store)["directions"],
+        json!([{"words":"Make it blue","images":[]}])
     );
 }
 
@@ -1699,8 +1787,7 @@ fn rejected_steer_with_failed_restart_reports_a_quiet_notice() {
         &mut store,
         &steer,
         12,
-        "Make it blue".into(),
-        vec![],
+        Told::words("Make it blue", vec![]),
         Box::new(|| Err(Error::Host("synthetic restart refused".into()))),
     )
     .unwrap();
@@ -1748,8 +1835,7 @@ fn a_direction_the_person_is_told_to_send_again_is_not_asked_later() {
         &mut store,
         &steer,
         12,
-        "Make it blue".into(),
-        vec!["blue.png".into()],
+        Told::words("Make it blue", vec!["blue.png".into()]),
         Box::new(|| Err(Error::Host("synthetic restart refused".into()))),
     )
     .unwrap();
@@ -1760,6 +1846,18 @@ fn a_direction_the_person_is_told_to_send_again_is_not_asked_later() {
     assert_eq!(saved_for_recovery(&store)["directions"], json!([]));
     let next = runs.continued_request("run", "Keep it short").unwrap();
     assert!(!next.contains("Make it blue"), "{next}");
+    // Round seven: its message reads as not delivered, and the host is told,
+    // to take it back from its own copies of the request.
+    let message = steer.message_id().unwrap();
+    let session = panel.session("t").unwrap();
+    assert_eq!(
+        session.conversation.get(message).unwrap().value["delivery"],
+        "failed"
+    );
+    assert_eq!(
+        runs.take_forgotten(),
+        vec![("run".to_owned(), vec![steer.id])]
+    );
     // Refused, then carried by the restart.
     let temp = Temp::new();
     let (mut store, mut panel, effect) = setup();
@@ -1781,8 +1879,7 @@ fn a_direction_the_person_is_told_to_send_again_is_not_asked_later() {
         &mut store,
         &steer,
         12,
-        "Make it blue".into(),
-        vec!["blue.png".into()],
+        Told::words("Make it blue", vec!["blue.png".into()]),
         Box::new(move || {
             called.store(true, Ordering::SeqCst);
             Ok(transport::spawn(
@@ -1806,10 +1903,132 @@ fn a_direction_the_person_is_told_to_send_again_is_not_asked_later() {
     panel.save(&mut store, 14).unwrap();
     assert_eq!(
         saved_for_recovery(&store)["directions"],
-        json!([{"prompt":"Make it blue","images":["blue.png"]}])
+        json!([{"words":"Make it blue","images":["blue.png"]}])
     );
     let next = runs.continued_request("run", "Keep it short").unwrap();
     assert!(next.contains("Make it blue\n\nKeep it short"), "{next}");
+    assert!(runs.take_forgotten().is_empty());
+}
+
+/// Subagent 3, round seven: the run refused one host direction and took
+/// the next live, and only a refusal that came back last restarted it, so
+/// the first was neither asked nor reported. Once nothing is in flight, a
+/// refused direction restarts the run with the newest one, which carries
+/// every direction before it; if that restart fails, the person is told to
+/// send the refused one again, and only that one.
+#[test]
+fn a_refused_direction_is_carried_by_the_restart_a_later_one_makes() {
+    let words = |text: &str| Told::words(text, vec![]);
+    let directed = |panel: &mut Panel, text: &str, at: u64| {
+        panel.draft_mut("t").unwrap().insert_text(text, at, false);
+        panel.submit("t", "run", "direction", at).unwrap()
+    };
+    let answer = |actions: &std::sync::mpsc::Receiver<transport::Queued>, accept: bool| {
+        let (action, reply) = actions.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(action, pm_agents::transport::Action::Steer { .. }));
+        reply.unwrap().send(accept).unwrap();
+    };
+    for restarts in [true, false] {
+        let temp = Temp::new();
+        let (mut store, mut panel, effect) = setup();
+        admit_for_recovery(&mut panel, &temp);
+        let (handle, actions, _events) = transport::worker(Surface::Compatible);
+        let (next, _next_actions, _next_events) = transport::worker(Surface::Compatible);
+        let mut runs = ProviderRuns::default();
+        runs.start(&mut panel, &mut store, &effect, 10, || Ok(handle))
+            .unwrap();
+        let blue = directed(&mut panel, "Make it blue", 11);
+        let short = directed(&mut panel, "Keep it short", 12);
+        let launched = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (first, second) = (launched.clone(), launched.clone());
+        assert!(
+            !runs
+                .steer(
+                    &mut panel,
+                    &mut store,
+                    &blue,
+                    13,
+                    words("Make it blue"),
+                    Box::new(move || {
+                        first.fetch_add(1, Ordering::SeqCst);
+                        Err(Error::Host("an older restart".into()))
+                    }),
+                )
+                .unwrap()
+        );
+        assert!(
+            !runs
+                .steer(
+                    &mut panel,
+                    &mut store,
+                    &short,
+                    13,
+                    words("Keep it short"),
+                    Box::new(move || {
+                        second.fetch_add(10, Ordering::SeqCst);
+                        if restarts {
+                            Ok(next)
+                        } else {
+                            Err(Error::Host("synthetic restart refused".into()))
+                        }
+                    }),
+                )
+                .unwrap()
+        );
+        answer(&actions, false);
+        answer(&actions, true);
+        let end = Instant::now() + Duration::from_secs(3);
+        while launched.load(Ordering::SeqCst) == 0 && Instant::now() < end {
+            runs.poll(&mut panel, &mut store, 14, 256).unwrap();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            launched.load(Ordering::SeqCst),
+            10,
+            "the newest restart, once"
+        );
+        panel.save(&mut store, 15).unwrap();
+        let delivery = |effect: &Effect| {
+            panel
+                .session("t")
+                .unwrap()
+                .conversation
+                .get(effect.message_id().unwrap())
+                .unwrap()
+                .value
+                .get("delivery")
+                .cloned()
+        };
+        let next = runs.continued_request("run", "Then export").unwrap();
+        let rows = format!("{:?}", panel.session("t").unwrap().trace.rows);
+        if restarts {
+            assert!(
+                next.contains("Make it blue\n\nKeep it short\n\nThen export"),
+                "{next}"
+            );
+            assert_eq!(
+                saved_for_recovery(&store)["directions"],
+                json!([words("Make it blue"), words("Keep it short")])
+            );
+            assert_eq!(delivery(&blue), None);
+            assert!(runs.take_forgotten().is_empty());
+            assert!(!rows.contains("could not be delivered"), "{rows}");
+        } else {
+            assert!(next.contains("Keep it short\n\nThen export"), "{next}");
+            assert!(!next.contains("Make it blue"), "{next}");
+            assert_eq!(
+                saved_for_recovery(&store)["directions"],
+                json!([words("Keep it short")])
+            );
+            assert_eq!(delivery(&blue), Some(json!("failed")));
+            assert_eq!(delivery(&short), None);
+            assert_eq!(
+                runs.take_forgotten(),
+                vec![("run".to_owned(), vec![blue.id])]
+            );
+            assert!(rows.contains("synthetic restart refused"), "{rows}");
+        }
+    }
 }
 
 #[test]
@@ -1835,7 +2054,7 @@ fn composer_direction_on_nonlive_codex_queues_until_a_new_turn_without_a_second_
     let direction = panel
         .send_message("t", "Follow up", &[], "run", "direction", 11)
         .unwrap();
-    runs.steer_live(&mut panel, &direction, 12, "Follow up".into(), vec![])
+    runs.steer_live(&mut panel, &direction, 12, Told::words("Follow up", vec![]))
         .unwrap();
     let message = direction.message_id().unwrap();
     let session = panel.session("t").unwrap();
@@ -1908,8 +2127,13 @@ fn rejected_live_direction_stays_queued_in_original_order() {
         .send_message("t", "First direction", &[], "run", "direction", 11)
         .unwrap();
     panel.track_live_direction(&mut direction).unwrap();
-    runs.steer_live(&mut panel, &direction, 12, "First direction".into(), vec![])
-        .unwrap();
+    runs.steer_live(
+        &mut panel,
+        &direction,
+        12,
+        Told::words("First direction", vec![]),
+    )
+    .unwrap();
     let second = panel.queue_text("t", "Second direction", 13).unwrap();
     panel.save(&mut store, 13).unwrap();
     let first_message = direction.message_id().unwrap();
@@ -2089,7 +2313,7 @@ fn queued_send_now_steers_a_live_turn() {
     assert_eq!(row.id, message);
     assert_eq!(row.value["delivery"], "steering");
     assert_eq!(row.value["steering"], true);
-    runs.steer_live(&mut panel, &now, 12, "Make it blue".into(), vec![])
+    runs.steer_live(&mut panel, &now, 12, Told::words("Make it blue", vec![]))
         .unwrap();
     drain(&mut runs, &mut panel, &mut store, |p| {
         p.session("t").unwrap().run.is_none()
@@ -2145,8 +2369,7 @@ fn queued_send_now_restarts_a_turn_that_cannot_be_steered_live() {
         &mut store,
         &now,
         12,
-        "Make it blue".into(),
-        vec![],
+        Told::words("Make it blue", vec![]),
         Box::new(move || {
             called.store(true, Ordering::SeqCst);
             Ok(transport::spawn(

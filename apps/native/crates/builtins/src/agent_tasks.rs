@@ -376,20 +376,32 @@ impl Tasks {
         );
         self.launched.insert(request.run.clone(), request.clone());
     }
+    /// The request a run's continuations start from (`directed`).
+    pub fn request_of(&self, run: &str) -> Option<Request> {
+        self.launched.get(run).cloned()
+    }
     /// A new direction supersedes a held answer and becomes the base for
     /// subsequent child-result continuations as well as provider restarts.
     pub fn directed(&mut self, request: &Request) {
-        self.launched.insert(request.run.clone(), request.clone());
+        self.restore(request);
         if let Some(root) = self.roots.get_mut(&request.run) {
             root.ended = None;
             root.draining = false;
             root.waiting_note = None;
-            if let Some(mut saved) = root.scope.request(&request.run).cloned() {
-                saved["prompt"] = json!(request.prompt);
-                saved["images"] = json!(request.images);
-                saved["attachments"] = json!(request.files);
-                root.scope.set_request(&request.run, saved);
-            }
+        }
+    }
+    /// Directions the person was told to send again leave the base for the
+    /// run's continuations: it is what it was before them (`request_of`).
+    /// A held answer stays held.
+    pub fn restore(&mut self, request: &Request) {
+        self.launched.insert(request.run.clone(), request.clone());
+        if let Some(root) = self.roots.get_mut(&request.run)
+            && let Some(mut saved) = root.scope.request(&request.run).cloned()
+        {
+            saved["prompt"] = json!(request.prompt);
+            saved["images"] = json!(request.images);
+            saved["attachments"] = json!(request.files);
+            root.scope.set_request(&request.run, saved);
         }
     }
     /// The monitor keeps 512 runs; finished, unwatched ones go first (their
