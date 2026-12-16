@@ -6777,6 +6777,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-storyboard"
+version = "0.1.0"
+dependencies = [
+ "kurbo",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "pm-stretch"
 version = "0.1.0"
 dependencies = [

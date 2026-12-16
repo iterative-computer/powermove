@@ -63,6 +63,7 @@ these docs are relative to the repository root unless they are links.
 - Editing and media: [pro editing](native/pro-editing.md),
   [pro media and colour](native/pro-media.md), [Studio document](native/scene3d.md),
   [Studio commands](native/studio3d-command-contract.md).
+- Powermove Storyboard: [the document, its ops and geometry](native/storyboard.md).
 - Tools: [headless CLI](native/cli.md), [behaviour traces](native/traces.md).
 - Parity with Powermove 1: [acceptance harness](native/acceptance.md),
   [workflows](native/w1-workflows.md), [keymap](native/w1-keymap.md),
