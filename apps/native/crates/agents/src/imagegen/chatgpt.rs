@@ -7,7 +7,8 @@
 //! in its `imageGeneration` item (`result`, base64). A failed one's reason
 //! is the tool's answer to the model, a raw Responses item. Codex also
 //! saves every image in its home (`generated_images`); that copy is
-//! removed once read.
+//! removed once read. On the shared OpenAI sign-in, a sign-out or a new
+//! sign-in in Settings › Providers ends the turn, as it ends a chat's.
 use super::{CHATGPT, Code, Failure, Generated, Image, Request, references::Reference};
 use crate::launch::Environment;
 use crate::protocol::{method_is, normalized_type};
@@ -24,6 +25,8 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 const SIGN_IN: &str = "Sign in to ChatGPT in Settings to make images with ChatGPT.";
+const SIGN_IN_CHANGED: &str =
+    "The ChatGPT sign-in changed in Settings before the image was made. Try again.";
 /// How long a stopped turn may take to end.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
@@ -34,6 +37,7 @@ pub(super) fn generate(
     cancel: &AtomicBool,
 ) -> Result<Generated, Failure> {
     let until = Instant::now() + super::DEADLINE;
+    let sign_in = env.provider_keys().then(crate::codex_auth::generation);
     let executable = env
         .binary(Runtime::Codex)
         .ok_or_else(|| Failure::new(Code::SignedOut, SIGN_IN))?;
@@ -103,6 +107,13 @@ pub(super) fn generate(
                         let _ = handle.send(Action::Cancel(run.clone()));
                         stopped = Some((
                             Failure::new(Code::Cancelled, "Making the image was cancelled."),
+                            Instant::now() + STOP_GRACE,
+                        ));
+                    }
+                    None if sign_in.is_some_and(|at| at != crate::codex_auth::generation()) => {
+                        let _ = handle.send(Action::Cancel(run.clone()));
+                        stopped = Some((
+                            Failure::new(Code::SignedOut, SIGN_IN_CHANGED),
                             Instant::now() + STOP_GRACE,
                         ));
                     }

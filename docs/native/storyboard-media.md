@@ -77,8 +77,10 @@ and HDR) or to `Failed(Error)`, whose `Display` is a sentence for the person
   pump thread, while anything plays or waits for a frame, runs twice per 120 Hz
   refresh. It takes the frame due 40 ms ahead, wraps it as a Metal texture
   through a `CVMetalTextureCache` without copying, and publishes it with the
-  player's clock. AVFoundation needs the main run loop turning, as it always
-  is in the app.
+  player's clock. When a clip pauses or reaches its end, the pump publishes
+  the clock stopped where the clip stopped before it rests, so `time()`
+  holds still and the frames fetched ahead wait for playback to go on.
+  AVFoundation needs the main run loop turning, as it always is in the app.
 - Seeks while one is under way are chased, so only the latest one is made.
 - Resizing does not stall. Adding an output to a playing item restarts it at
   a sync frame, so a new bucket gets a second player instead. That player
@@ -90,8 +92,9 @@ and HDR) or to `Failed(Error)`, whose `Display` is a sentence for the person
 - Sound: with `exclusive_audio`, a player that starts playing or is unmuted
   silences the one that had the sound, so one is heard at a time. Without it,
   the player mixes with the others.
-- Looping clips seek back to the in point when the pump sees the out point.
-  Clips that don't loop stop there, and `is_playing()` turns false.
+- Looping clips seek back to the in point each time the pump sees the out
+  point, however short the range. Clips that don't loop stop there, and
+  `is_playing()` turns false.
 
 ## Posters, frames and strips: `stills::Stills`
 
@@ -122,7 +125,8 @@ two to four workers.
   meanwhile.
 - Pictures stay within a byte budget (`DEFAULT_BUDGET`, 512 MiB of BGRA),
   and the least recently used leave first. `forget(path)` drops a file that
-  changed.
+  changed. A decode of it already under way decodes it again, so the pixels
+  it read before the change never return to memory or reach a request.
 
 ## Other files: `files::Files`
 
@@ -162,7 +166,10 @@ blocks the calling thread, so call it on a background thread with a
   The video is H.264 at no more than 1080 lines on its short side, with AAC
   sound. When YouTube serves picture and sound apart, `youtube::mux` combines
   them with an AVFoundation passthrough export, without re-encoding. No
-  FFmpeg runs.
+  FFmpeg runs. Each download keeps its pieces in a folder of its own, so two
+  downloads of one video never remove each other's, and the last to finish
+  is the file kept. Thumbnails and the runtime download to temporary files of
+  their own too.
 - The runtime is the official `yt-dlp_macos` release `2026.12.12`, pinned by
   size and SHA-256. It is downloaded over `NSURLSession` on first use and
   checked before it is made executable. A download that doesn't match the pin
@@ -174,8 +181,9 @@ blocks the calling thread, so call it on a background thread with a
 `cache::DiskCache::new(<profile>/caches/storyboard)` keeps `posters/`,
 `strips/` and `thumbnails/`. Entries are named by a SHA-256 of the file's
 absolute path, size and modification time and of what was made, so an edited
-file is never shown stale. Each entry is written to a temporary file and
-renamed into place.
+file is never shown stale. Each write goes to a temporary file of its own and
+is renamed into place, so two workers writing one entry never mix their bytes,
+and the last to finish wins.
 
 ## Measurements
 

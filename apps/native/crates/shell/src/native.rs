@@ -1255,6 +1255,41 @@ define_class!(
                 OPEN_MENU.with(|m| m.borrow_mut().take());
             }
         }
+        /// The storyboard's name field in the bar (`Host::rename_title`):
+        /// Return or a click elsewhere names the storyboard, once.
+        #[unsafe(method(renameTitle:))]
+        fn rename_title(&self, sender: &NSTextField) {
+            unsafe { sender.setAction(None) };
+            let name = sender.stringValue().to_string();
+            self.send(Command { name: "storyboard.rename".into(), args: vec![name.into()], token: None });
+        }
+        /// Escape in the storyboard's name field keeps the name it had.
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        fn title_field_command(
+            &self,
+            control: &NSControl,
+            _editor: &NSTextView,
+            command: objc2::runtime::Sel,
+        ) -> bool {
+            let escape = command == sel!(cancelOperation:);
+            if escape {
+                if let Some(field) = control.downcast_ref::<NSTextField>()
+                    && let Some(name) = field.placeholderString()
+                {
+                    field.setStringValue(&name);
+                }
+                if let Some(window) = control.window() {
+                    window.makeFirstResponder(None);
+                }
+            }
+            escape
+        }
+        /// Create Project, in Export's place while a storyboard shows.
+        #[unsafe(method(createProject:))]
+        fn create_project(&self, _: &AnyObject) {
+            crate::telemetry::command("storyboard.createProject", pm_telemetry::Via::Toolbar);
+            self.send(Command { name: "storyboard.createProject".into(), args: vec![], token: None });
+        }
         /// A project tab in the toolbar: its window comes forward in the group.
         #[unsafe(method(selectTab:))]
         fn select_tab(&self, sender: &AnyObject) {
@@ -1306,6 +1341,36 @@ define_class!(
                     route(number, format!("closePage:{index}"));
                 }
                 None => self.send(Command { name: format!("closePage:{tag}"), args: vec![], token: None }),
+            }
+        }
+        /// A storyboard's cell in the tab strip, right-clicked
+        /// (`storyboard_page_menu`): the storyboard shows, then the item
+        /// does its job on it, as the bar's title menu does for the
+        /// storyboard showing.
+        #[unsafe(method(storyboardPage:))]
+        fn storyboard_page(&self, sender: &NSMenuItem) {
+            let Some(name) = sender
+                .representedObject()
+                .and_then(|o| o.downcast::<NSString>().ok())
+                .map(|n| n.to_string())
+            else {
+                return;
+            };
+            crate::telemetry::command(&name, pm_telemetry::Via::ContextMenu);
+            let tag = sender.tag();
+            match foreign_page(tag) {
+                Some((number, index)) => {
+                    let app = NSApplication::sharedApplication(self.mtm());
+                    if let Some(window) = app.windowWithWindowNumber(number) {
+                        select_window_tab(&window);
+                    }
+                    route(number, format!("showPage:{index}"));
+                    route(number, name);
+                }
+                None => {
+                    self.send(Command { name: format!("showPage:{tag}"), args: vec![], token: None });
+                    self.send(Command { name, args: vec![], token: None });
+                }
             }
         }
         #[unsafe(method(closeTab:))]
@@ -3432,6 +3497,8 @@ const TAB_GAP: f64 = pm_design::tab::GAP as f64;
 const TAB_RADIUS: f64 = 8.;
 /// A title stands this far inside each end of its tab.
 const TAB_PAD: f64 = pm_design::tab::PAD as f64;
+/// The narrowest a storyboard's name field gets while it is renamed.
+const RENAME_MIN: f64 = 200.;
 /// An edited project's dot before its title, and the space after the dot.
 const TAB_DOT: f64 = 6.;
 const TAB_DOT_GAP: f64 = 6.;
@@ -5743,7 +5810,8 @@ fn sync_flat_button_from_toolbar_item(
             btn.setTag(TOOLBAR.iter().position(|n| *n == "export").unwrap() as isize);
             unsafe {
                 btn.setTarget(Some(target));
-                btn.setAction(Some(sel!(act:)));
+                // Export, or Create Project while a storyboard shows.
+                btn.setAction(Some(item.action().unwrap_or(sel!(act:))));
             }
             btn.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.export")));
         }
@@ -6766,6 +6834,11 @@ impl Host {
             return;
         };
         self.export_activity = activity;
+        // While a storyboard shows, Create Project holds the place; the
+        // export's progress shows again with the project (`sync_export_slot`).
+        if self.storyboard_shown() {
+            return;
+        }
         if let Some(activity) = activity {
             let title = activity.title();
             if previous.map(ExportActivity::title).as_deref() != Some(title.as_str()) {
@@ -7599,7 +7672,7 @@ impl Host {
         };
         let mods = state.mods.borrow();
         let patch = mods.iter().find(|patch| patch.target == target);
-        if target == "export" && self.export_activity.is_some() {
+        if target == "export" && self.export_activity.is_some() && !self.storyboard_shown() {
             item.setHidden(self.aside() || toolbar_hidden(&mods, &target));
             return;
         }
@@ -7656,6 +7729,9 @@ impl Host {
                 select,
             );
             control.sizeToFit();
+        }
+        if target == "export" && self.storyboard_shown() {
+            create_project_look(item, &self.tokens);
         }
         if let Some(flat_btn) = state.flat_items.borrow().get(&target).cloned()
             && item
@@ -7735,7 +7811,8 @@ impl Host {
             }
         }
         let hidden = match target.as_str() {
-            "tools" | "add" | "export" => self.aside(),
+            "tools" | "add" => self.aside(),
+            "export" => self.aside() && !self.storyboard_shown(),
             "panelLibrary" => {
                 self.sync_panel_library();
                 return;
@@ -11056,9 +11133,20 @@ impl Host {
             view.restyle();
             x += width + TAB_GAP;
         }
+        let page_id = |number: isize, index: usize| -> Option<String> {
+            if number == own {
+                self.pages.borrow().0.get(index).map(|(id, _)| id.clone())
+            } else {
+                others
+                    .iter()
+                    .find(|(n, _)| *n == number)
+                    .and_then(|(_, pages)| pages.get(index))
+                    .map(|(id, _)| id.clone())
+            }
+        };
         // The open pages after the projects: a cell each, as a tab (its
         // title, its close button), in a holder of its own so a drag along
-        // the strip reads the project tabs only.
+        // the strip reads the project tabs only. A storyboard's has its menu.
         for (number, index, title, selected, label, size, width) in pages {
             let name = NSString::from_str(title);
             let button: Retained<TabButton> = unsafe {
@@ -11075,6 +11163,10 @@ impl Host {
             button.setTag(page_tag(number, index, number == own));
             button.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.page")));
             button.setAccessibilitySelected(selected);
+            if page_id(number, index).is_some_and(|id| id.starts_with(STORYBOARD_PAGE)) {
+                let menu = storyboard_page_menu(page_tag(number, index, number == own), target, mtm);
+                unsafe { button.setMenu(Some(&menu)) };
+            }
             label.setFrame(NSRect::new(
                 NSPoint::new(TAB_PAD - LABEL_PAD, ((height - size.height) / 2.).floor()),
                 size,
@@ -11295,7 +11387,12 @@ impl Host {
         // (“Edited”, “Saving…”) under it and one menu for every project job;
         // a page (Settings, the Store) by its own name; nothing on Home,
         // whose button is lit.
-        let page = pages.1.and_then(|i| pages.0.get(i)).map(|(_, t)| t.clone());
+        let page = pages.1.and_then(|i| pages.0.get(i)).cloned();
+        // A storyboard's name has a menu of its own (`storyboard_menu_entries`).
+        let storyboard = page
+            .as_ref()
+            .map(|(id, _)| id.clone())
+            .filter(|id| id.starts_with(STORYBOARD_PAGE));
         let project = tabs
             .iter()
             .find(|t| t.window == own)
@@ -11308,7 +11405,7 @@ impl Host {
         };
         let project = project.filter(|_| project_cfg.visible != Some(false));
         let title: Option<(String, String, bool)> = match (page, project) {
-            (Some(page), _) => Some((page, String::new(), false)),
+            (Some((_, page)), _) => Some((page, String::new(), storyboard.is_some())),
             (None, Some(name)) if !self.home.get() => Some((name, state, true)),
             _ => None,
         };
@@ -11326,7 +11423,7 @@ impl Host {
                 title: format!("{name}\n{sub}"),
                 edited: !sub.is_empty(),
                 selected: *menu,
-                file: None,
+                file: storyboard.clone(),
             })
             .collect();
         marked.extend(recent.iter().enumerate().map(|(i, (id, name))| Tab {
@@ -11399,7 +11496,8 @@ impl Host {
             let sub_size = sub_label
                 .as_ref()
                 .map_or(NSSize::new(0., 0.), |l| l.fittingSize());
-            let show_chevron = menu && project_cfg.show_chevron != Some(false);
+            let show_chevron =
+                menu && (storyboard.is_some() || project_cfg.show_chevron != Some(false));
             let chevron_room = if show_chevron { CHEVRON + TAB_DOT_GAP } else { 0. };
             let text = name_size.width.max(sub_size.width) - 2. * LABEL_PAD + dot_room;
             // The name truncates before it would reach the tools.
@@ -11481,7 +11579,15 @@ impl Host {
             if menu {
                 if show_chevron {
                     let chevron = NSImageView::imageViewWithImage(
-                        &glyph("chevron.down", "Project Menu", CHEVRON),
+                        &glyph(
+                            "chevron.down",
+                            if storyboard.is_some() {
+                                "Storyboard Menu"
+                            } else {
+                                "Project Menu"
+                            },
+                            CHEVRON,
+                        ),
                         mtm,
                     );
                     chevron.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
@@ -11504,10 +11610,18 @@ impl Host {
                 button.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(width, height)));
                 button.setToolTip(Some(&NSString::from_str(&name)));
                 button.setAccessibilityLabel(Some(&NSString::from_str(&spoken)));
-                button
-                    .setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.project")));
-                let entries =
-                    project_menu_entries_with(&name, &recent, title_cfg.project_menu.as_deref());
+                button.setAccessibilityIdentifier(Some(&NSString::from_str(
+                    if storyboard.is_some() {
+                        STORYBOARD_TITLE
+                    } else {
+                        "shell.toolbar.project"
+                    },
+                )));
+                let entries = if storyboard.is_some() {
+                    storyboard_menu_entries()
+                } else {
+                    project_menu_entries_with(&name, &recent, title_cfg.project_menu.as_deref())
+                };
                 let items = NSMenu::new(mtm);
                 items.setAutoenablesItems(false);
                 items.setAppearance(Some(&self.window.effectiveAppearance()));
@@ -11541,6 +11655,133 @@ impl Host {
     /// Home or a page shows over the project.
     fn aside(&self) -> bool {
         self.home.get() || self.pages.borrow().1.is_some()
+    }
+    /// A storyboard's page is the one showing: its name has its own menu
+    /// and Create Project takes Export's place.
+    fn storyboard_shown(&self) -> bool {
+        self.shown_page()
+            .is_some_and(|id| id.starts_with(STORYBOARD_PAGE))
+    }
+    /// Export's place holds the window's main job: Export for a project,
+    /// Create Project while a storyboard shows (`create_project_look`), in
+    /// the same prominent accent button.
+    fn sync_export_slot(&self, item: &NSToolbarItem) {
+        let creates = self.storyboard_shown();
+        if creates == (item.action() == Some(sel!(createProject:))) {
+            return;
+        }
+        if !creates {
+            unsafe { item.setAction(Some(sel!(act:))) };
+        }
+        self.apply_toolbar_appearance(item);
+        if !creates && let Some(activity) = self.export_activity {
+            if let Some(base) = self._delegate.ivars().baselines.borrow().get("export") {
+                item.setLabel(&base.label);
+            }
+            item.setTitle(&NSString::from_str(&activity.title()));
+            item.setToolTip(Some(&NSString::from_str(&activity.tooltip())));
+            item.setImage(Some(&export_progress_image(activity.percent)));
+        }
+    }
+    /// Rename… in a storyboard's menu: its name in the bar becomes a field
+    /// holding the name, all of it selected, as a document's title does in
+    /// its title bar. Return or a click elsewhere names the storyboard and
+    /// Escape keeps the name it had (`renameTitle:`); the app then ends it
+    /// (`end_title_rename`). In Tabs mode the storyboard's lit cell in the
+    /// strip holds the field, at the cell's width.
+    pub fn rename_title(&self) {
+        let identifier = |view: &NSView| -> Option<String> {
+            let id: Option<Retained<NSString>> = unsafe { msg_send![view, accessibilityIdentifier] };
+            id.map(|id| id.to_string())
+        };
+        let strip = crate::tabs_mode();
+        let Some(button) = descendant(&self.tabs, &|view| {
+            if strip {
+                let lit: bool = unsafe { msg_send![view, isAccessibilitySelected] };
+                lit && identifier(view).as_deref() == Some("shell.toolbar.page")
+            } else {
+                identifier(view).as_deref() == Some(STORYBOARD_TITLE)
+            }
+        }) else {
+            return;
+        };
+        let Some(cell) = (unsafe { button.superview() }) else {
+            return;
+        };
+        let (mtm, t) = (self.window.mtm(), &self.tokens);
+        let name = button
+            .toolTip()
+            .or_else(|| unsafe { msg_send![&*button, title] })
+            .map(|n: Retained<NSString>| n.to_string())
+            .unwrap_or_default();
+        let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), NSRect::ZERO);
+        field.setStringValue(&NSString::from_str(&name));
+        field.setPlaceholderString(Some(&NSString::from_str(&name)));
+        field.setFont(Some(&NSFont::systemFontOfSize_weight(
+            t.typography.title as f64,
+            if strip {
+                unsafe { NSFontWeightRegular }
+            } else {
+                unsafe { NSFontWeightSemibold }
+            },
+        )));
+        field.setEditable(true);
+        field.setSelectable(true);
+        field.setBezeled(true);
+        field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
+        if let Some(text) = field.cell() {
+            text.setScrollable(true);
+            text.setWraps(false);
+            text.setUsesSingleLineMode(true);
+            text.setSendsActionOnEndEditing(true);
+        }
+        field.setAccessibilityLabel(Some(&NSString::from_str("Storyboard Name")));
+        field.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.storyboardName")));
+        unsafe {
+            field.setTarget(Some(&self._target));
+            field.setAction(Some(sel!(renameTitle:)));
+            let _: () = msg_send![&*field, setDelegate: &*self._target];
+        }
+        let height = t.metrics.control as f64;
+        let fit = field.fittingSize();
+        let field_height = fit.height.min(height);
+        for view in cell.subviews().to_vec() {
+            view.setHidden(true);
+        }
+        if strip {
+            const LABEL_PAD: f64 = 2.;
+            let inset = TAB_PAD - LABEL_PAD;
+            let size = cell.frame().size;
+            field.setFrame(NSRect::new(
+                NSPoint::new(inset, ((size.height - field_height) / 2.).floor()),
+                NSSize::new(size.width - 2. * inset, field_height),
+            ));
+        } else {
+            // As wide as the name wants, within the room the strip has.
+            let room = self.tabs_shown.borrow().1.max(RENAME_MIN);
+            let width = (fit.width + 2. * TAB_PAD).clamp(RENAME_MIN, room).ceil();
+            field.setFrame(NSRect::new(
+                NSPoint::new(0., ((height - field_height) / 2.).floor()),
+                NSSize::new(width, field_height),
+            ));
+            cell.setFrameSize(NSSize::new(width, height));
+            if let Some(holder) = unsafe { cell.superview() } {
+                holder.setFrameSize(NSSize::new(width, height));
+                self.tabs_width
+                    .setConstant(holder.frame().origin.x + width + TAB_GAP);
+            }
+        }
+        cell.addSubview(&field);
+        self.window.makeFirstResponder(Some(&field));
+    }
+    /// The name field's work is done: the bar names the storyboard again
+    /// (by its new name once its page has it) and the canvas has the
+    /// keyboard back.
+    pub fn end_title_rename(&self) {
+        self.tabs_shown.borrow_mut().1 = -1.0;
+        self.sync_tabs();
+        let gpui: &NSResponder = &self.gpui;
+        self.window.makeFirstResponder(Some(gpui));
     }
     /// The pages open in the strip (id and title) and the one showing over
     /// the project: its cell is lit, Home's is not, and the document's own
@@ -11610,11 +11851,16 @@ impl Host {
                     .control_styles
                     .resolve(&self.tokens, class, "toolbar", &format!("toolbar.{name}"))
                     .hidden;
+                // A storyboard's Create Project takes Export's place.
+                let creates = name == "export" && self.storyboard_shown();
                 item.setHidden(
-                    aside
+                    (aside && !creates)
                         || style_hidden
                         || toolbar_hidden(&self._delegate.ivars().mods.borrow(), &name),
                 );
+                if name == "export" {
+                    self.sync_export_slot(&item);
+                }
             }
         }
         self.sync_panel_library();
@@ -18146,6 +18392,73 @@ fn entry_at(items: &[MenuEntry], index: usize) -> Option<&MenuEntry> {
 /// Rename, Show in Finder and Close Project, which closes to Home.
 pub fn project_menu_entries(current: &str, recent: &[(String, String)]) -> Vec<MenuEntry> {
     project_menu_entries_with(current, recent, None)
+}
+/// A storyboard's page in the strip: its id names the file it shows.
+const STORYBOARD_PAGE: &str = "storyboard:";
+/// The storyboard's name in the bar, as accessibility finds it.
+const STORYBOARD_TITLE: &str = "shell.toolbar.storyboard";
+/// What Export's place reads while a storyboard shows.
+const CREATE_PROJECT: &str = "Create Project";
+/// A storyboard's name in the bar opens this menu: Rename (in place, as a
+/// document's title renames in its title bar), Show in Finder, Duplicate,
+/// and Move to Trash.
+pub fn storyboard_menu_entries() -> Vec<MenuEntry> {
+    vec![
+        MenuEntry::item("Rename…", "renameStoryboard"),
+        MenuEntry::item("Show in Finder", "revealStoryboard"),
+        MenuEntry::item("Duplicate", "duplicateStoryboard"),
+        MenuEntry::separator(),
+        MenuEntry::item("Move to Trash", "trashStoryboard"),
+    ]
+}
+/// A storyboard's cell in the tab strip opens its menu on a right-click,
+/// as a project's tab does: the storyboard's items (each shows it first,
+/// `storyboardPage:`), then Close Tab. `tag` is the cell's (`page_tag`).
+fn storyboard_page_menu(tag: isize, target: &AnyObject, mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let menu = NSMenu::new(mtm);
+    menu.setAutoenablesItems(false);
+    for entry in storyboard_menu_entries() {
+        if entry.label.is_empty() {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            continue;
+        }
+        let item = named_item(mtm, &entry.label, &entry.command);
+        unsafe {
+            item.setAction(Some(sel!(storyboardPage:)));
+            item.setTarget(Some(target));
+        }
+        item.setTag(tag);
+        menu.addItem(&item);
+    }
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let close = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str("Close Tab"),
+            Some(sel!(closePage:)),
+            &NSString::from_str(""),
+        )
+    };
+    unsafe { close.setTarget(Some(target)) };
+    close.setTag(tag);
+    menu.addItem(&close);
+    menu
+}
+/// The first view under `root`, depth first, that `wanted` picks.
+fn descendant(root: &NSView, wanted: &dyn Fn(&NSView) -> bool) -> Option<Retained<NSView>> {
+    root.subviews()
+        .iter()
+        .find_map(|view| if wanted(&*view) { Some(view) } else { descendant(&view, wanted) })
+}
+/// Create Project in Export's place while a storyboard shows: the same
+/// prominent accent button, for the storyboard's main job.
+fn create_project_look(item: &NSToolbarItem, t: &Tokens) {
+    let label = NSString::from_str(CREATE_PROJECT);
+    item.setLabel(&label);
+    item.setTitle(&label);
+    item.setToolTip(Some(&NSString::from_str("Create a project from this storyboard")));
+    item.setImage(Some(&toolbar_symbol("sparkles", CREATE_PROJECT, t)));
+    unsafe { item.setAction(Some(sel!(createProject:))) };
 }
 /// Powermove's project menu, as `chrome.toolbar.projectMenu` items.
 fn default_project_menu() -> Vec<serde_json::Value> {

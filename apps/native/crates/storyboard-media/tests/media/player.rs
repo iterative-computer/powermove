@@ -37,8 +37,16 @@ pub fn tests() -> Vec<(&'static str, Test)> {
             Test::Worker(looping_returns_to_the_in_point),
         ),
         (
+            "player::ranges_of_any_length_keep_looping",
+            Test::Worker(ranges_of_any_length_keep_looping),
+        ),
+        (
             "player::a_clip_that_does_not_loop_stops_at_its_end",
             Test::Worker(a_clip_that_does_not_loop_stops_at_its_end),
+        ),
+        (
+            "player::the_clock_stops_where_playback_stops",
+            Test::Worker(the_clock_stops_where_playback_stops),
         ),
         (
             "player::files_that_cannot_play_say_why",
@@ -351,6 +359,46 @@ fn looping_returns_to_the_in_point() {
     assert!(holds.iter().all(|h| *h < 0.2), "{holds:?}");
 }
 
+fn ranges_of_any_length_keep_looping() {
+    let media = media();
+    // A range shorter than a quarter second loops as an ordinary one does.
+    for (range, loops) in [((0.5, 0.6), 4), ((0.4, 1.), 2)] {
+        let player = Player::open(
+            &media,
+            &fixture("hevc.mov"),
+            PlayerOptions {
+                range: Some(range),
+                autoplay: true,
+                muted: true,
+                ..Default::default()
+            },
+        );
+        ready(&player);
+        let start = Instant::now();
+        let mut times = vec![];
+        while start.elapsed() < Duration::from_millis(2600) {
+            if let Some(frame) = player.poll(host_time() + 1. / 60.) {
+                times.push((start.elapsed().as_secs_f64(), frame.time));
+            }
+            std::thread::sleep(Duration::from_micros(8_333));
+        }
+        let clip: Vec<f64> = times.iter().map(|(_, t)| *t).collect();
+        assert!(
+            clip.iter().all(|t| (range.0 - 0.04..range.1).contains(t)),
+            "inside {range:?}: {clip:?}"
+        );
+        let wraps = (1..clip.len()).filter(|i| clip[*i] < clip[i - 1]).count();
+        println!("    {range:?} looped {wraps} times");
+        assert!(wraps >= loops, "{range:?} looped {wraps} times: {clip:?}");
+        let last = times.last().map_or(0., |(at, _)| *at);
+        assert!(
+            last > 2.2,
+            "{range:?}: frames stopped at {last} s: {clip:?}"
+        );
+        assert!(player.is_playing());
+    }
+}
+
 fn a_clip_that_does_not_loop_stops_at_its_end() {
     let media = media();
     let player = Player::open(
@@ -375,6 +423,84 @@ fn a_clip_that_does_not_loop_stops_at_its_end() {
         "played again from the in point: {}",
         player.time()
     );
+}
+
+/// Waits for `time()` to hold still, and returns where it stopped.
+fn stopped(player: &Player) -> f64 {
+    let mut last = player.time();
+    until("the clock to stop", Duration::from_secs(2), || {
+        std::thread::sleep(Duration::from_millis(50));
+        let now = player.time();
+        let still = now == last;
+        last = now;
+        still
+    });
+    last
+}
+
+fn the_clock_stops_where_playback_stops() {
+    let media = media();
+    let player = Player::open(
+        &media,
+        &fixture("h264-aac.mp4"),
+        PlayerOptions {
+            muted: true,
+            ..Default::default()
+        },
+    );
+    ready(&player);
+    next_frame(&player, Duration::from_secs(5));
+    player.play();
+    let start = Instant::now();
+    let mut shown = 0.;
+    while start.elapsed() < Duration::from_millis(500) {
+        if let Some(frame) = player.poll(host_time() + 1. / 60.) {
+            shown = frame.time;
+        }
+        std::thread::sleep(Duration::from_micros(8_333));
+    }
+    player.pause();
+    let paused = stopped(&player);
+    assert!(
+        (paused - shown).abs() < 0.1,
+        "paused at {paused} s showing {shown} s"
+    );
+    // The frame due at the pause, then none: the frames fetched ahead wait
+    // for playback to go on.
+    let _ = player.poll(host_time() + 1. / 60.);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(player.time(), paused, "the clock stands still");
+    assert!(
+        player.poll(host_time() + 1. / 60.).is_none(),
+        "no frame after the one paused on"
+    );
+    // A seek while paused stops the clock at the frame it lands on.
+    player.seek(1.5, Seek::Exact);
+    let frame = next_frame(&player, Duration::from_secs(5));
+    let landed = stopped(&player);
+    assert!((landed - 1.5).abs() < 0.001, "{landed}");
+    assert!((frame.time - 1.5).abs() < 0.04, "{}", frame.time);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(player.time(), landed);
+    assert!(player.poll(host_time() + 1. / 60.).is_none());
+    // A clip that doesn't loop stops its clock at its end.
+    let ending = Player::open(
+        &media,
+        &fixture("h264-aac.mp4"),
+        PlayerOptions {
+            looping: false,
+            autoplay: true,
+            muted: true,
+            range: Some((1.2, 1.6)),
+            ..Default::default()
+        },
+    );
+    ready(&ending);
+    until("the end", Duration::from_secs(5), || !ending.is_playing());
+    let end = stopped(&ending);
+    assert!((end - 1.6).abs() < 0.1, "{end}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(ending.time(), end);
 }
 
 fn files_that_cannot_play_say_why() {

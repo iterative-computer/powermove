@@ -9,11 +9,17 @@ use gpui::{prelude::*, *};
 use pm_storyboard::Document;
 use pm_storyboard_view::{Board, Canvas, CanvasEvent, board::Event as BoardEvent};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// A storyboard page's id: the file it shows.
 const PREFIX: &str = "storyboard:";
 /// What New Storyboard names a board (a number follows when it is taken).
 const UNTITLED: &str = "Untitled Storyboard";
+/// How wide the picture of the board on Create Project's card is.
+const CARD_WIDTH: u32 = 1024;
+/// How long Create Project waits for that picture before going on without it.
+const CARD_WAIT: Duration = Duration::from_secs(10);
 
 /// A storyboard page: its board, and its canvas once the page has shown.
 pub(crate) struct Page {
@@ -38,6 +44,39 @@ pub(crate) fn is_storyboard(path: &Path) -> bool {
     pm_services::entrypoints::is_storyboard(path)
 }
 
+/// The storyboard at `path` is leaving (it is going to the Trash): its
+/// waiting edits are written, its board lets go of the file, so nothing
+/// writes it again and agents no longer find it, and every page showing it
+/// closes, in every window. An edit that can't be written is the error, and
+/// then nothing has changed. It updates every editor, so it runs outside
+/// their updates (from a task, or deferred).
+pub(crate) fn release(path: &Path, cx: &mut App) -> Result<(), String> {
+    let mut pages = vec![page_id(path)];
+    if let Some(board) = crate::storyboard_store::find(path, cx) {
+        let (name, at) = {
+            let board = board.read(cx);
+            (board.name().to_owned(), page_id(board.path()))
+        };
+        board
+            .update(cx, |b, _| b.release())
+            .map_err(|e| format!("“{name}” couldn’t be written: {e}"))?;
+        crate::storyboard_store::forget(&board, cx);
+        if !pages.contains(&at) {
+            pages.push(at);
+        }
+    }
+    for editor in crate::entry::editors(cx) {
+        editor.update(cx, |v, cx| {
+            for id in &pages {
+                if v.pages.open.contains(id) || v.storyboards.contains_key(id) {
+                    v.close_tab_page(id, cx);
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
 /// The title a storyboard's page reads in the strip: its file's name, while
 /// the file is there.
 pub(crate) fn title(id: &str) -> Option<String> {
@@ -45,7 +84,8 @@ pub(crate) fn title(id: &str) -> Option<String> {
     if !path.is_file() {
         return None;
     }
-    Some(path.file_stem()?.to_string_lossy().into_owned())
+    // Finder's way: a ":" in a file's name reads as "/".
+    Some(path.file_stem()?.to_string_lossy().replace(':', "/"))
 }
 
 impl Controller {
@@ -206,6 +246,150 @@ impl Controller {
         Some(canvas.into_any_element())
     }
 
+    /// The storyboard page showing, and its board.
+    fn shown_storyboard(&self) -> Option<(String, Entity<Board>)> {
+        let id = self.pages.shown.clone()?;
+        let board = self.storyboards.get(&id)?.board.clone();
+        Some((id, board))
+    }
+
+    /// The name typed over the storyboard's in the bar (`renameTitle:`): the
+    /// storyboard and its file take it. An empty name, or the one it has,
+    /// leaves it as it was. The canvas has the keyboard again.
+    pub(crate) fn rename_storyboard(&mut self, name: &str, cx: &mut Context<Self>) {
+        if let Some((id, board)) = self.shown_storyboard() {
+            if let Err(e) = board.update(cx, |b, cx| b.rename(name, cx)) {
+                let name = name.trim().to_owned();
+                self.storyboard_notice(format!("Couldn’t rename the storyboard “{name}”: {e}"), cx);
+            }
+            self.storyboard_shown(&id);
+        }
+        self.host.borrow().end_title_rename();
+        cx.notify();
+    }
+
+    /// Show in Finder: the storyboard's file, selected in its folder.
+    pub(crate) fn reveal_storyboard(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, board)) = self.shown_storyboard() {
+            crate::platform::reveal(board.read(cx).path());
+        }
+    }
+
+    /// Duplicate: a copy beside it, a storyboard of its own, opens in a page
+    /// of its own with its name ready to be typed over, as a duplicated
+    /// document's title is. The original stays open, unchanged.
+    pub(crate) fn duplicate_storyboard(&mut self, cx: &mut Context<Self>) {
+        let Some((_, board)) = self.shown_storyboard() else {
+            return;
+        };
+        let (doc, path) = {
+            let board = board.read(cx);
+            (board.shared(), board.path().to_owned())
+        };
+        cx.spawn(async move |this, cx| {
+            let made = cx
+                .background_executor()
+                .spawn(async move { pm_storyboard_view::board::duplicate(&doc, &path) })
+                .await;
+            let _ = this.update(cx, |v, cx| match made {
+                Ok((path, doc)) => {
+                    let board = crate::storyboard_store::adopt(Board::loaded(path, doc), cx);
+                    v.show_board(board, cx);
+                    v.host.borrow().rename_title();
+                }
+                Err(e) => v.storyboard_notice(format!("Couldn’t duplicate the storyboard: {e}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Move to Trash: the storyboard lets go of its file with its last edits
+    /// written and its pages close in every window ([`release`]), then the
+    /// file goes to the Trash, where Finder's Put Back returns it. Release
+    /// updates this editor too, so it runs once this update is over.
+    pub(crate) fn trash_storyboard(&mut self, cx: &mut Context<Self>) {
+        let Some((_, board)) = self.shown_storyboard() else {
+            return;
+        };
+        let (name, path) = {
+            let board = board.read(cx);
+            (board.name().to_owned(), board.path().to_owned())
+        };
+        let this = cx.weak_entity();
+        cx.defer(move |cx| {
+            let trashed = release(&path, cx).and_then(|()| {
+                (crate::file_coordination::trash().0)(&path)
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            });
+            if let Err(e) = trashed {
+                let _ = this.update(cx, |v, cx| {
+                    v.storyboard_notice(format!("Couldn’t move “{name}” to the Trash: {e}"), cx)
+                });
+            }
+        });
+    }
+
+    /// Create Project: a new project from the board as it stands, its agent
+    /// on the board's model with the board attached and a picture of it on
+    /// the card (`storyboard_project`). The board itself never changes, and
+    /// it can make any number of projects.
+    pub(crate) fn create_project_from_shown_storyboard(&mut self, cx: &mut Context<Self>) {
+        let Some((_, board)) = self.shown_storyboard() else {
+            return;
+        };
+        let (doc, path) = {
+            let board = board.read(cx);
+            (board.shared(), board.path().to_owned())
+        };
+        let model = self.storyboard_model(&doc);
+        let picture = crate::storyboard_store::picture(doc.clone(), CARD_WIDTH, cx);
+        self.message = format!("Creating a project from “{}”…", doc.name);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let request = cx
+                .background_executor()
+                .spawn(async move {
+                    let picture = picture.recv_timeout(CARD_WAIT).ok().and_then(Result::ok);
+                    crate::storyboard_project::FromStoryboard {
+                        path,
+                        board: doc.to_value(),
+                        model,
+                        summary: Some(pm_storyboard::flow::describe(&doc)),
+                        picture: picture.map(|view| view.png),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| v.create_project_from_storyboard(request, cx));
+        })
+        .detach();
+    }
+
+    /// The AI a project made from `doc` runs: the one its model picker
+    /// chose, else the provider the person chose for agents (each on its
+    /// default model).
+    fn storyboard_model(&self, doc: &Arc<Document>) -> crate::storyboard_project::ModelChoice {
+        match &doc.model {
+            Some(choice) => crate::storyboard_project::ModelChoice {
+                provider: choice.provider.name().to_owned(),
+                model: choice.model.clone(),
+                effort: choice.effort.clone().unwrap_or_default(),
+            },
+            None => crate::storyboard_project::ModelChoice {
+                provider: self
+                    .kernel
+                    .state()
+                    .settings
+                    .get("agentProvider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("aero")
+                    .to_owned(),
+                model: String::new(),
+                effort: String::new(),
+            },
+        }
+    }
+
     /// Something about a storyboard the person should hear: the window's
     /// status line, and a row in the Error Log.
     fn storyboard_notice(&mut self, message: String, cx: &mut Context<Self>) {
@@ -250,5 +434,8 @@ mod tests {
         assert_eq!(title(&page_id(&path)), None);
         std::fs::write(&path, "{}").unwrap();
         assert_eq!(title(&page_id(&path)).as_deref(), Some("Opening"));
+        let act = dir.path().join("Act 1:2.pmstoryboard");
+        std::fs::write(&act, "{}").unwrap();
+        assert_eq!(title(&page_id(&act)).as_deref(), Some("Act 1/2"));
     }
 }

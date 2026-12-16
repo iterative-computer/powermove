@@ -812,10 +812,14 @@ impl Canvas {
             return;
         }
         let width = theme::SKETCH_WIDTH;
-        let baked = freehand::compact(&freehand::simplify(
-            &freehand::bake(&points, &freehand::Options::live(width, &points)),
-            0.5 / self.camera.zoom,
-        ));
+        let baked = freehand::compact(
+            &freehand::simplify(
+                &freehand::bake(&points, &freehand::Options::live(width, &points)),
+                width,
+                0.5 / self.camera.zoom,
+            ),
+            width,
+        );
         let doc = self.board.read(cx).shared();
         let stroke_box = stroke_bounds(&baked, width);
         let join = self.sketch_into.and_then(|id| doc.element(id)).filter(|e| {
