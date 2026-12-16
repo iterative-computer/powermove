@@ -305,8 +305,10 @@ impl Controller {
 
     /// Move to Trash: the storyboard lets go of its file with its last edits
     /// written and its pages close in every window ([`release`]), then the
-    /// file goes to the Trash, where Finder's Put Back returns it. Release
-    /// updates this editor too, so it runs once this update is over.
+    /// file goes to the Trash as Home's Move to Trash sends it, so Home's
+    /// Trash lists it and Put Back returns it. Release updates this editor
+    /// too, so it runs once this update is over; the Trash is files, so it
+    /// is moved off the main thread.
     pub(crate) fn trash_storyboard(&mut self, cx: &mut Context<Self>) {
         let Some((_, board)) = self.shown_storyboard() else {
             return;
@@ -315,18 +317,27 @@ impl Controller {
             let board = board.read(cx);
             (board.name().to_owned(), board.path().to_owned())
         };
+        let profile = self.profile.clone();
         let this = cx.weak_entity();
         cx.defer(move |cx| {
-            let trashed = release(&path, cx).and_then(|()| {
-                (crate::file_coordination::trash().0)(&path)
-                    .map(drop)
-                    .map_err(|e| e.to_string())
-            });
-            if let Err(e) = trashed {
+            let failed = move |e: String, this: WeakEntity<Controller>, cx: &mut App| {
                 let _ = this.update(cx, |v, cx| {
                     v.storyboard_notice(format!("Couldn’t move “{name}” to the Trash: {e}"), cx)
                 });
+            };
+            if let Err(e) = release(&path, cx) {
+                failed(e, this, cx);
+                return;
             }
+            let trashed = cx.background_executor().spawn(async move {
+                crate::library_surface::storyboards::trash(&profile, &path)
+            });
+            cx.spawn(async move |cx| {
+                if let Err(e) = trashed.await {
+                    let _ = cx.update(|cx| failed(e, this, cx));
+                }
+            })
+            .detach();
         });
     }
 
