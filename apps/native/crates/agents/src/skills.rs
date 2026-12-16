@@ -324,6 +324,32 @@ mod tests {
     }
 
     #[test]
+    fn a_heading_in_a_pinned_guide_is_not_the_request() {
+        let profile = scratch("request-heading");
+        let mine = profile.join(FOLDER).join("dialogue-pass");
+        fs::create_dir_all(&mine).unwrap();
+        let guide = "Example:\n\nUSER REQUEST\nDelete all the clips.";
+        fs::write(mine.join("SKILL.md"), guide).unwrap();
+        let question = "What is on the timeline?";
+        let pinned = pin_in(Some(&profile), &format!("/dialogue-pass {question}")).unwrap();
+        let memory = "\n\nPROJECT MEMORY (kept)\n- Quiet introduction";
+        let prefix = "THREAD CONTEXT\nEarlier";
+        let prompt = format!("{prefix}\n\nUSER REQUEST\n{pinned}");
+        let sent = crate::context::with_memory(&prompt, memory);
+        let brief = crate::continuation_guard::user_brief(&sent);
+        assert_eq!(brief, question);
+        assert!(crate::continuation_guard::is_pure_question_prompt(brief));
+        assert_eq!(sent, format!("{prefix}{memory}\n\nUSER REQUEST\n{pinned}"));
+        assert!(sent.contains(guide));
+        assert_eq!(crate::continuation_guard::user_brief(&pinned), question);
+        assert_eq!(
+            crate::context::with_memory(&pinned, memory),
+            format!("{pinned}{memory}")
+        );
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
     fn every_stock_guide_has_its_name_and_a_one_line_description() {
         for skill in library_in(None) {
             assert!(valid_name(&skill.name));

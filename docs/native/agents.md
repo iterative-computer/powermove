@@ -126,11 +126,11 @@ description.
   counted and left to `pm.project.memory()`. Resolved open work and notes
   without an id or text are left out.
 - `context::with_memory` puts the block before the person's latest words (the
-  last USER REQUEST section), or after a prompt that has none (Aero's, a
+  USER REQUEST section before any pinned guide), or after a prompt that has none (Aero's, a
   subagent's task). The request the host keeps for recovery, repairs, Try Again
   and later turns never holds it, so a note removed or memory turned off since
   never comes back. The turn guard reads the person's words alone, never the
-  block (`continuation_guard::host_sections_at`).
+  block or headings inside the guide (`context::RequestSections`).
 - A request that starts with `/<skill>` carries the skill's guide right after
   the person's words, before anything the host adds: the thread so far, memory,
   the composition. The host pins it where it builds the request from the words

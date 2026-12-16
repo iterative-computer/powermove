@@ -61,17 +61,7 @@ pub fn catalog(composition: Value, layers: &[Value], request: &str, selected: &[
     result
 }
 fn brief(request: &str) -> &str {
-    let latest = request
-        .split("\n\nUSER REQUEST\n")
-        .last()
-        .unwrap_or(request);
-    latest
-        .split("\n\nLIVE COMPOSITION")
-        .next()
-        .unwrap_or(latest)
-        .split("\n\nATTACHED FILES")
-        .next()
-        .unwrap_or(latest)
+    RequestSections::of(request).brief
 }
 pub fn creative(request: &str) -> bool {
     let brief = brief(request).to_lowercase();
@@ -737,13 +727,30 @@ pub fn memory_marks(project: &Value) -> std::collections::BTreeSet<String> {
         .map(|note| format!("{:x}", Sha256::digest(note_line(note, true)))[..16].to_owned())
         .collect()
 }
+pub(crate) struct RequestSections<'a> {
+    pub brief: &'a str,
+    memory_at: usize,
+}
+impl<'a> RequestSections<'a> {
+    pub fn of(prompt: &'a str) -> Self {
+        let before_guide = prompt
+            .split_once(crate::skills::PINNED)
+            .map_or(prompt, |(head, _)| head);
+        let (memory_at, latest) = match before_guide.rsplit_once("\n\nUSER REQUEST\n") {
+            Some((history, latest)) => (history.len(), latest),
+            None => (prompt.len(), before_guide),
+        };
+        Self {
+            brief: latest[..crate::continuation_guard::host_sections_at(latest)].trim(),
+            memory_at,
+        }
+    }
+}
 /// The request with the project's memory before the person's latest words,
 /// after everything else; after the prompt when it names none.
 pub fn with_memory(prompt: &str, memory: &str) -> String {
-    match prompt.rfind("\n\nUSER REQUEST\n") {
-        Some(at) => format!("{}{memory}{}", &prompt[..at], &prompt[at..]),
-        None => format!("{prompt}{memory}"),
-    }
+    let (before, after) = prompt.split_at(RequestSections::of(prompt).memory_at);
+    format!("{before}{memory}{after}")
 }
 
 #[cfg(test)]

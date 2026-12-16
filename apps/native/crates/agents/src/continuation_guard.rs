@@ -842,11 +842,7 @@ pub fn host_sections_at(prompt: &str) -> usize {
 }
 /// Extracts the user's request text from a host-wrapped prompt.
 pub fn user_brief(prompt: &str) -> &str {
-    let latest = prompt
-        .split("\n\nUSER REQUEST\n")
-        .last()
-        .unwrap_or(prompt);
-    latest[..host_sections_at(latest)].trim()
+    crate::context::RequestSections::of(prompt).brief
 }
 
 pub fn is_automated_followup(brief: &str) -> bool {
