@@ -48,6 +48,38 @@ fn summary(record: &Value) -> String {
         )
     }
 }
+/// What a saved request keeps of the directions its run was given, in
+/// bytes: the newest that fit. A recovery says how many it left out
+/// (`directionsDropped`).
+const KEPT_DIRECTIONS: usize = 1024 * 1024;
+/// A direction as a saved request keeps it: its files as
+/// `pm_agents::context::kept_prompt` keeps them, with the paths their text
+/// is left at for a recovery to check (`files`).
+fn saved_direction(prompt: &str, images: &[String]) -> Value {
+    let (prompt, files) = pm_agents::context::kept_prompt(prompt);
+    let mut direction = json!({"prompt":prompt,"images":images});
+    if !files.is_empty() {
+        direction["files"] = json!(files);
+    }
+    direction
+}
+/// Drop a saved request's oldest directions until they fit
+/// `KEPT_DIRECTIONS`, counting them; the newest always stays.
+fn keep_newest(saved: &mut Value) {
+    let Some(directions) = saved["directions"].as_array_mut() else {
+        return;
+    };
+    let mut size: usize = directions.iter().map(|d| d.to_string().len()).sum();
+    let mut dropped = 0;
+    while size > KEPT_DIRECTIONS && directions.len() > 1 {
+        size -= directions.remove(0).to_string().len();
+        dropped += 1;
+    }
+    if dropped > 0 {
+        saved["directionsDropped"] =
+            json!(saved["directionsDropped"].as_u64().unwrap_or(0) + dropped);
+    }
+}
 pub(super) fn notice(record: &Value) -> Value {
     let saved = &record["nativeRunRequest"];
     let original = match (
@@ -85,6 +117,9 @@ impl Panel {
         if s.resume_request.is_none() {
             let mut original = request.clone();
             original.computer_consent = false;
+            for file in &mut original.files {
+                pm_agents::context::kept_file(file);
+            }
             let mut resolved = settings.clone();
             resolved.provider = request.provider;
             resolved.access = request.access;
@@ -95,9 +130,11 @@ impl Panel {
         }
         Ok(())
     }
-    /// A direction the run took, live or by restarting its turn, as it was
-    /// sent: the request saved for its recovery asks it again
-    /// (`directions`), since nothing else the thread keeps carries it.
+    /// A direction the run was given, live or by restarting its turn, as it
+    /// was sent: the request saved for its recovery asks it again
+    /// (`directions`), since nothing else the thread keeps carries it. Its
+    /// files are kept as a saved request keeps them (`saved_direction`),
+    /// and only the newest directions that fit (`keep_newest`).
     pub fn host_accepted_direction(
         &mut self,
         thread: &str,
@@ -109,7 +146,7 @@ impl Panel {
         let Some(s) = self.sessions.get_mut(thread) else {
             return;
         };
-        let direction = json!({"prompt":prompt,"images":images});
+        let direction = saved_direction(prompt, images);
         let mut kept = false;
         for saved in [&mut s.admitted_request, &mut s.resume_request]
             .into_iter()
@@ -120,6 +157,7 @@ impl Panel {
                 Some(directions) => directions.push(direction.clone()),
                 None => saved["directions"] = json!([direction.clone()]),
             }
+            keep_newest(saved);
             kept = true;
         }
         if kept {

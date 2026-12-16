@@ -1754,9 +1754,18 @@ fn launch_request(
         let directions = saved["directions"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
-        let told = directions
+        let dropped = saved["directionsDropped"].as_u64().unwrap_or(0);
+        let left_out = (dropped > 0).then(|| {
+            format!("[{dropped} earlier directions are left out here: read the thread for them (thread_read).]")
+        });
+        let told = left_out
             .iter()
-            .filter_map(|direction| direction["prompt"].as_str())
+            .map(String::as_str)
+            .chain(
+                directions
+                    .iter()
+                    .filter_map(|direction| direction["prompt"].as_str()),
+            )
             .collect::<Vec<_>>()
             .join("\n\n");
         if !told.is_empty() {
@@ -1768,7 +1777,20 @@ fn launch_request(
                 .flat_map(|direction| direction["images"].as_array().into_iter().flatten())
                 .filter_map(|image| image.as_str().map(str::to_owned)),
         );
-        for image in &request.images {
+        // A long file's text is read where it was written (`kept_file`).
+        let files = request
+            .files
+            .iter()
+            .filter_map(|file| file["path"].as_str())
+            .chain(
+                directions
+                    .iter()
+                    .flat_map(|direction| direction["files"].as_array().into_iter().flatten())
+                    .filter_map(Value::as_str),
+            )
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        for image in request.images.iter().chain(&files) {
             let path = std::path::Path::new(image);
             if !path.is_file()
                 || !path
@@ -1867,7 +1889,9 @@ fn lay_out_direction(
     lay_out(&directory.join("direction"), attached)
 }
 /// Main's attachment layout: images become files in the run's workspace for
-/// the provider to look at; other files travel in the prompt (ATTACHED FILES).
+/// the provider to look at; other files travel in the prompt (ATTACHED FILES)
+/// and are written there too, where a request saved for recovery leaves a
+/// long one's text (`pm_agents::context::kept_file`).
 pub(crate) fn lay_out(
     directory: &std::path::Path,
     attached: &[Value],
@@ -1906,7 +1930,12 @@ pub(crate) fn lay_out(
                         .and_then(decode_base64)
                         .and_then(|bytes| String::from_utf8(bytes).ok())
                 });
-                let path = if let Some(bytes) = encoded.and_then(decode_base64) {
+                let bytes = encoded.and_then(decode_base64).or_else(|| {
+                    record["content"]
+                        .as_str()
+                        .map(|text| text.as_bytes().to_vec())
+                });
+                let path = if let Some(bytes) = bytes {
                     std::fs::create_dir_all(directory)?;
                     let file = directory.join(format!("attachment-{index}-{}", safe(name)));
                     std::fs::write(&file, bytes)?;
@@ -2533,6 +2562,118 @@ mod tests {
         std::fs::remove_file(&blue).unwrap();
         let error = launched(&panel).unwrap_err();
         assert!(format!("{error:?}").contains("original attachment is unavailable"));
+    }
+    /// Subagent 3, round six: the text files a turn was given went whole
+    /// into the request saved for its recovery, so two 17 MiB ones on one
+    /// long turn put the project's thread store past its 32 MiB and no save
+    /// went through, its last answer's included. A long file is saved as the
+    /// path it was written to in the run's workspace, and read there.
+    #[test]
+    fn a_long_file_a_turn_was_given_is_saved_as_where_it_is() {
+        let profile = tempfile::tempdir().unwrap();
+        let environment = Environment {
+            profile: profile.path().into(),
+            ..Default::default()
+        };
+        let mut store = Records::default();
+        let mut panel = Panel::load(&mut store, "project", "thread", 0).unwrap();
+        panel
+            .draft_mut("thread")
+            .unwrap()
+            .insert_text("Summarize the notes", 1, false);
+        panel.submit("thread", "old", "old-request", 1).unwrap();
+        let directory = workspace(profile.path(), "project", "thread").unwrap();
+        let notes = "a".repeat(17 * 1024 * 1024);
+        let attached = [json!({"name":"notes.txt","type":"text/plain","content":notes})];
+        let (_, files) = lay_out(&directory.join("attachments/old/4"), &attached).unwrap();
+        let settings = panel.session("thread").unwrap().settings.clone();
+        let request = Request {
+            run: "old".into(),
+            prompt: "Summarize the notes".into(),
+            provider: Provider::Claude,
+            model: None,
+            effort: None,
+            access: pm_agents::Access::Editor,
+            approval: pm_agents::ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: directory.clone(),
+            images: vec![],
+            files: files.clone(),
+            role: None,
+            project: None,
+        };
+        panel
+            .host_admitted_request("thread", "old", &request, &settings)
+            .unwrap();
+        let mut written = vec![files[0]["path"].as_str().unwrap().to_owned()];
+        for (id, words) in [(5, "Use these too"), (6, "And these")] {
+            let (images, files) =
+                lay_out_direction(&directory.join(format!("attachments/old/{id}")), &attached)
+                    .unwrap();
+            let live = steering_prompt(words, &files, &attached, "project", 0);
+            assert!(live.contains(&notes), "the turn is sent all of it");
+            panel.host_accepted_direction("thread", "old", &live, &images, id);
+            written.push(files[0]["path"].as_str().unwrap().to_owned());
+        }
+        panel.save(&mut store, 7).unwrap();
+        // The app quit mid-turn: the thread reopens with it interrupted.
+        let mut panel = Panel::load(&mut store, "project", "blank", 8).unwrap();
+        let effect = panel
+            .resume_interrupted("thread", "old", "fresh", "fresh-request", 9)
+            .unwrap();
+        let launched = |panel: &Panel| {
+            launch_request(
+                &AgentState::new(panel.clone()),
+                Some(environment.clone()),
+                &effect,
+                "Resume interrupted run",
+                &settings,
+                None,
+            )
+        };
+        let resumed = launched(&panel).unwrap().1;
+        let asked = format!(
+            "{}\n\nATTACHED FILES\n{}",
+            resumed.prompt,
+            Value::Array(resumed.files.clone())
+        );
+        assert!(asked.len() < 64 * 1024, "{} bytes", asked.len());
+        assert!(asked.contains("Use these too\n\nATTACHED FILES\n"));
+        assert!(asked.contains("And these\n\nATTACHED FILES\n"));
+        let note = format!(
+            "Read its text ({} bytes) from the file at path.",
+            notes.len()
+        );
+        assert_eq!(asked.matches(&note).count(), 3);
+        for path in &written {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), notes);
+            assert!(asked.contains(&json!(path).to_string()));
+        }
+        // Each is the person's attachment: gone, the turn can't be resumed
+        // as it was.
+        std::fs::remove_file(&written[2]).unwrap();
+        let error = launched(&panel).unwrap_err();
+        assert!(format!("{error:?}").contains("original attachment is unavailable"));
+        std::fs::write(&written[2], &notes).unwrap();
+        std::fs::remove_file(&written[0]).unwrap();
+        let error = launched(&panel).unwrap_err();
+        assert!(format!("{error:?}").contains("original attachment is unavailable"));
+    }
+    /// A text file a turn is given is written beside it too, as it is.
+    #[test]
+    fn a_text_attachment_is_written_where_the_run_can_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (images, files) = lay_out(
+            dir.path(),
+            &[json!({"name":"Notes.txt","type":"text/plain","content":"Warm grade, 2.39:1"})],
+        )
+        .unwrap();
+        assert!(images.is_empty());
+        assert_eq!(files[0]["content"], "Warm grade, 2.39:1");
+        assert_eq!(
+            std::fs::read_to_string(files[0]["path"].as_str().unwrap()).unwrap(),
+            "Warm grade, 2.39:1"
+        );
     }
     /// Subagent 3, round five: a chosen skill's guide was pinned from the
     /// whole request at launch, so a task's result that said "USER REQUEST

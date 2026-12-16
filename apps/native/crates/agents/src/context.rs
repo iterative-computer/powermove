@@ -154,6 +154,72 @@ pub fn visual_edit(request: &str) -> bool {
             .contains(&w)
         })
 }
+/// What a saved request keeps of an attached file's text, in bytes. The
+/// turn was sent all of it; a saved request is part of its thread, and a
+/// project saves every thread in one store of 32 MiB. Past it, a file the
+/// run can read again (`path`) keeps none, and one it can't keeps its start.
+pub const KEPT_FILE_TEXT: usize = 16 * 1024;
+/// What a saved request keeps of a prompt, in bytes, its files kept as
+/// `kept_file` keeps them first.
+pub const KEPT_PROMPT: usize = 256 * 1024;
+/// An attached file (`ATTACHED FILES`) as a saved request keeps it. Returns
+/// the path its text is left at when the request doesn't keep it.
+pub fn kept_file(file: &mut Value) -> Option<String> {
+    let text = file["content"]
+        .as_str()
+        .filter(|text| text.len() > KEPT_FILE_TEXT)?;
+    let total = text.len();
+    let at = file["path"].as_str().map(str::to_owned);
+    let (kept, note) = match &at {
+        Some(_) => (
+            Value::Null,
+            format!("Read its text ({total} bytes) from the file at path."),
+        ),
+        None => (
+            json!(head(text, KEPT_FILE_TEXT)),
+            format!("Only its first {KEPT_FILE_TEXT} of {total} bytes are kept here."),
+        ),
+    };
+    file["content"] = kept;
+    file["contentKept"] = json!(note);
+    at
+}
+/// A prompt as a saved request keeps it, with the paths its files' text is
+/// left at: each ATTACHED FILES section's files kept as `kept_file` keeps
+/// them, and the whole at most `KEPT_PROMPT` bytes.
+pub fn kept_prompt(prompt: &str) -> (String, Vec<String>) {
+    const ATTACHED: &str = "\n\nATTACHED FILES\n";
+    let (mut kept, mut left) = (String::new(), vec![]);
+    let mut rest = prompt;
+    while let Some(at) = rest.find(ATTACHED) {
+        let start = at + ATTACHED.len();
+        kept.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let mut files = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        if let Some(Ok(Value::Array(mut list))) = files.next() {
+            left.extend(list.iter_mut().filter_map(kept_file));
+            kept.push_str(&Value::Array(list).to_string());
+            rest = &rest[files.byte_offset()..];
+        }
+    }
+    kept.push_str(rest);
+    if kept.len() > KEPT_PROMPT {
+        let total = kept.len();
+        kept = format!(
+            "{}\n[Only the first {KEPT_PROMPT} of {total} bytes of this are kept here.]",
+            head(&kept, KEPT_PROMPT)
+        );
+    }
+    (kept, left)
+}
+/// The longest start of `text` within `bytes`, whole characters only.
+fn head(text: &str, bytes: usize) -> &str {
+    let mut end = bytes.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
 /// Labels and coordinates stay alongside the pixels, including capture-time identity.
 pub fn targets(attached: &[Value], project: &str, document: u64) -> String {
     let records: Vec<_> = attached.iter().take(6).enumerate().filter_map(|(attachment_index, a)| {
@@ -603,5 +669,76 @@ mod memory_tests {
         );
         assert_eq!(with_memory("Warmer", block), format!("Warmer{block}"));
         assert_eq!(with_memory("Warmer", ""), "Warmer");
+    }
+}
+#[cfg(test)]
+mod kept_request_tests {
+    use super::{KEPT_FILE_TEXT, KEPT_PROMPT, kept_prompt};
+    use serde_json::{Value, json};
+
+    /// Subagent 3, round six: a request saved for recovery kept its files'
+    /// text whole, so two long ones put the project's thread store past its
+    /// 32 MiB. A long file is kept as the path its text is at; a short one,
+    /// or one the run can't read again, keeps what fits.
+    #[test]
+    fn a_saved_request_keeps_long_files_as_where_they_are() {
+        let long = "a".repeat(KEPT_FILE_TEXT + 1);
+        let unread = "€".repeat(KEPT_FILE_TEXT);
+        let files = json!([
+            {"name":"notes.txt","content":long,"path":"/run/attachments/notes.txt"},
+            {"name":"short.txt","content":"Warm grade","path":"/run/attachments/short.txt"},
+            {"name":"pasted.txt","content":unread,"path":null}
+        ]);
+        let targets = "\n\nTARGETS\n[{\"attachmentIndex\":0}]";
+        let prompt = format!(
+            "Use these\n\nATTACHED FILES\n{files}{targets}\n\nKeep it short\n\nATTACHED FILES\n{}",
+            json!([{"name":"more.txt","content":long,"path":"/run/attachments/more.txt"}])
+        );
+        let (kept, left) = kept_prompt(&prompt);
+        assert_eq!(
+            left,
+            ["/run/attachments/notes.txt", "/run/attachments/more.txt"]
+        );
+        let (before, after) = kept.split_once("\n\nATTACHED FILES\n").unwrap();
+        assert_eq!(before, "Use these");
+        let mut sections = serde_json::Deserializer::from_str(after).into_iter::<Value>();
+        let saved = sections.next().unwrap().unwrap();
+        assert_eq!(saved[0]["content"], Value::Null);
+        assert_eq!(
+            saved[0]["contentKept"],
+            format!(
+                "Read its text ({} bytes) from the file at path.",
+                long.len()
+            )
+        );
+        assert_eq!(saved[1], files[1]);
+        let start = saved[2]["content"].as_str().unwrap();
+        assert!(start.chars().all(|c| c == '€'));
+        assert_eq!(start.len(), KEPT_FILE_TEXT - 1);
+        assert!(
+            saved[2]["contentKept"]
+                .as_str()
+                .unwrap()
+                .starts_with("Only its first")
+        );
+        let tail = &after[sections.byte_offset()..];
+        assert!(tail.starts_with(&format!("{targets}\n\nKeep it short\n\nATTACHED FILES\n")));
+        assert!(!kept.contains(&long));
+        // Words that only look like the section stay as they were.
+        let typed = "See\n\nATTACHED FILES\nbelow, then\n\nATTACHED FILES\n[1,2]";
+        assert_eq!(kept_prompt(typed), (typed.to_owned(), vec![]));
+        // However long the words, what is kept ends whole.
+        let (kept, left) = kept_prompt(&"€".repeat(KEPT_PROMPT));
+        assert!(left.is_empty());
+        let (start, note) = kept.split_once('\n').unwrap();
+        assert!(start.chars().all(|c| c == '€'));
+        assert_eq!(start.len(), KEPT_PROMPT - 1);
+        assert_eq!(
+            note,
+            format!(
+                "[Only the first {KEPT_PROMPT} of {} bytes of this are kept here.]",
+                KEPT_PROMPT * 3
+            )
+        );
     }
 }
