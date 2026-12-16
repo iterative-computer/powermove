@@ -218,30 +218,35 @@ impl Environment {
     pub fn runtimes_root(&self) -> PathBuf {
         self.profile.join("runtimes")
     }
-    /// Explicit override, then an on-demand managed runtime, then a bundled one.
+    /// This build's runtime, else one an earlier build downloaded (an update
+    /// that moved the pin keeps the one a person signed in with running).
     pub fn binary(&self, provider: Runtime) -> Option<PathBuf> {
+        self.current_binary(provider).or_else(|| self.older_binary(provider))
+    }
+    /// Explicit override, then the managed runtime of this build's pin, then
+    /// a bundled one.
+    pub fn current_binary(&self, provider: Runtime) -> Option<PathBuf> {
         let name = provider.name();
         let bundled = || Some(self.resources.as_ref()?.join(name).join("bin").join(name));
-        let root = self.runtimes_root();
         let pin = runtime::bundled_pin(provider, runtime::current_arch());
-        let managed = runtime::candidate_for_pin(&root, &pin)
-            .ok()
-            .flatten()
-            .or_else(|| {
-                runtime::candidate(&root, provider, &self.app_version)
-                    .ok()
-                    .flatten()
-            });
         [
             self.vars
                 .get(&format!("{}_BINARY", name.to_uppercase()))
                 .map(PathBuf::from),
-            managed,
+            runtime::candidate_for_pin(&self.runtimes_root(), &pin).ok().flatten(),
             bundled(),
         ]
         .into_iter()
         .flatten()
         .find(|path| executable(path))
+    }
+    /// The managed runtime an earlier build's pin downloaded, whichever app
+    /// version installed it.
+    pub fn older_binary(&self, provider: Runtime) -> Option<PathBuf> {
+        runtime::installed(&self.runtimes_root(), provider)
+            .ok()
+            .flatten()
+            .filter(|path| executable(path))
     }
     /// Whether a run can start. Being signed in is the runtime's own answer,
     /// which a run reports in its conversation.
