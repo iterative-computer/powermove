@@ -522,9 +522,10 @@ impl Canvas {
 
     /// After a paint: plays the clips it found on screen, places the page in
     /// use, starts the downloads the board waits on and lets go of pictures
-    /// no longer drawn. The clips that play are those wide enough on screen
-    /// and not paused by the person, the one listened to first, then the
-    /// largest, at most [`MAX_PLAYING`]; the rest show their posters.
+    /// no longer drawn. The clips that play are those not paused by the
+    /// person that are wide enough on screen, and the one listened to at any
+    /// size: that one first, then the largest, at most [`MAX_PLAYING`]; the
+    /// rest show their posters.
     fn painted(&mut self, painted: Painted, window: &mut Window, cx: &mut Context<Self>) {
         self.sparkles = painted.sparkles;
         self.pins = painted.pins;
@@ -533,8 +534,10 @@ impl Canvas {
         for c in &clips {
             self.media.prefetch_strip(&c.path, c.drawn);
         }
-        clips.retain(|c| c.wide && !self.paused.contains(&c.id) && !self.media.cannot_play(c.id));
         let heard = self.heard;
+        clips.retain(|c| {
+            (c.wide || heard == Some(c.id)) && !self.paused.contains(&c.id) && !self.media.cannot_play(c.id)
+        });
         clips.sort_by(|a, b| (Some(b.id) == heard).cmp(&(Some(a.id) == heard)).then(b.area.total_cmp(&a.area)));
         clips.truncate(MAX_PLAYING);
         let wanted: Vec<Id> = clips.iter().map(|c| c.id).collect();

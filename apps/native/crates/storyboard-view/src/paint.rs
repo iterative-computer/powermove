@@ -199,7 +199,7 @@ pub struct Clip {
     pub drawn: f64,
     /// The in and out points, seconds.
     pub range: Option<(f64, f64)>,
-    /// Wide enough on screen to play (and to carry its badge).
+    /// Wide enough on screen to play by itself (and to carry its badges).
     pub wide: bool,
 }
 
@@ -505,6 +505,20 @@ pub fn mask(b: Bounds<Pixels>) -> ContentMask<Pixels> {
     }
 }
 
+/// A clip too narrow for its badges carries one smaller mark in their
+/// corner, when it has room for it (screen points).
+const COMPACT_BADGE: f32 = 18.;
+const COMPACT_INSET: f32 = 5.;
+
+/// Where a narrow clip's one mark stands in its tile `b`, top right, if
+/// the tile has room for it.
+pub fn compact_badge(b: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+    let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+    let (d, inset) = (COMPACT_BADGE, COMPACT_INSET);
+    (w.min(h) >= d + 2. * inset)
+        .then(|| Bounds::new(point(b.origin.x + px(w - inset - d), b.origin.y + px(inset)), size(px(d), px(d))))
+}
+
 /// Where a clip's badges stand in its tile `b`: play (or pause) in the
 /// top-right corner, and the speaker to its left.
 pub fn badge_bounds(b: Bounds<Pixels>) -> (Bounds<Pixels>, Bounds<Pixels>) {
@@ -518,35 +532,43 @@ pub fn badge_bounds(b: Bounds<Pixels>) -> (Bounds<Pixels>, Bounds<Pixels>) {
     (play, sound)
 }
 
-/// A clip's round marks, on tiles wide enough to carry them: play (or
-/// pause) and, for a clip with sound, the speaker that lets it be heard. A
-/// playing clip shows them only under the pointer; the clip that is heard
-/// always shows its speaker.
+/// A clip's round marks: play (or pause) and, for a clip with sound, the
+/// speaker that lets it be heard. A playing clip shows them only under the
+/// pointer; the clip that is heard always shows its speaker. A clip too
+/// narrow for them shows one smaller mark, and only when asked: play or
+/// pause under the pointer, the speaker while it is heard.
 fn badges(b: Bounds<Pixels>, playing: bool, hovered: bool, heard: bool, sound: bool, window: &mut Window) {
     if f32::from(b.size.width) < theme::BADGE_FROM {
+        let Some(mark) = compact_badge(b) else { return };
+        if hovered {
+            disc(mark, window);
+            play_glyph(mark, playing, window);
+        } else if playing && heard && sound {
+            disc(mark, window);
+            speaker_glyph(mark, true, window);
+        }
         return;
     }
     let (play, speaker) = badge_bounds(b);
     if sound && playing && (hovered || heard) {
         disc(speaker, window);
-        let name = if heard { "speaker.wave.2.fill" } else { "speaker.slash.fill" };
-        let glyph = 11.;
-        let scale = window.scale_factor();
-        if let Some(image) = pm_shell::symbol::rasterize(name, glyph, pm_shell::symbol::Weight::Semibold, 0xffffff, scale) {
-            let s = image.size(0);
-            let (w, h) = (s.width.0 as f32 / scale, s.height.0 as f32 / scale);
-            let at = Bounds::new(point(speaker.center().x - px(w / 2.), speaker.center().y - px(h / 2.)), size(px(w), px(h)));
-            let _ = window.paint_image(at, at, Corners::default(), 0., image, 0, false);
-        }
+        speaker_glyph(speaker, heard, window);
     }
     if playing && !hovered {
         return;
     }
     disc(play, window);
-    let c = play.center();
+    play_glyph(play, playing, window);
+}
+
+/// Play's triangle, or pause's two bars while it plays, in the middle of
+/// the disc `b`, drawn to its size.
+fn play_glyph(b: Bounds<Pixels>, playing: bool, window: &mut Window) {
+    let unit = f32::from(b.size.width) / theme::BADGE;
+    let c = b.center();
     let mut path = PathBuilder::fill();
     if playing {
-        let (w, h, gap) = (2.5, 9., 3.);
+        let (w, h, gap) = (2.5 * unit, 9. * unit, 3. * unit);
         for x in [-(gap / 2. + w), gap / 2.] {
             let o = point(c.x + px(x), c.y - px(h / 2.));
             path.move_to(o);
@@ -556,7 +578,7 @@ fn badges(b: Bounds<Pixels>, playing: bool, hovered: bool, heard: bool, sound: b
             path.close();
         }
     } else {
-        let s = 9.;
+        let s = 9. * unit;
         path.move_to(point(c.x - px(s * 0.38), c.y - px(s / 2.)));
         path.line_to(point(c.x + px(s * 0.62), c.y));
         path.line_to(point(c.x - px(s * 0.38), c.y + px(s / 2.)));
@@ -564,6 +586,20 @@ fn badges(b: Bounds<Pixels>, playing: bool, hovered: bool, heard: bool, sound: b
     }
     if let Ok(path) = path.build() {
         window.paint_path(path, theme::white(0.95));
+    }
+}
+
+/// The speaker, sounding while the clip is heard and crossed out while it
+/// isn't, in the middle of the disc `b`, drawn to its size.
+fn speaker_glyph(b: Bounds<Pixels>, heard: bool, window: &mut Window) {
+    let name = if heard { "speaker.wave.2.fill" } else { "speaker.slash.fill" };
+    let glyph = 11. * f32::from(b.size.width) / theme::BADGE;
+    let scale = window.scale_factor();
+    if let Some(image) = pm_shell::symbol::rasterize(name, glyph, pm_shell::symbol::Weight::Semibold, 0xffffff, scale) {
+        let s = image.size(0);
+        let (w, h) = (s.width.0 as f32 / scale, s.height.0 as f32 / scale);
+        let at = Bounds::new(point(b.center().x - px(w / 2.), b.center().y - px(h / 2.)), size(px(w), px(h)));
+        let _ = window.paint_image(at, at, Corners::default(), 0., image, 0, false);
     }
 }
 
@@ -1399,5 +1435,14 @@ mod tests {
         // Never more than half a short arrow, nor shorter than the model's own.
         assert_eq!(head_on_screen(zoom, 100.), 50.);
         assert_eq!(head_on_screen(zoom, 10.), own);
+    }
+
+    #[test]
+    fn a_narrow_clip_carries_one_small_mark_while_it_has_room() {
+        let tile = |w: f32, h: f32| Bounds::new(point(px(100.), px(40.)), size(px(w), px(h)));
+        let mark = compact_badge(tile(96., 54.)).expect("a 96 × 54 tile has room");
+        assert_eq!(mark, Bounds::new(point(px(173.), px(45.)), size(px(18.), px(18.))));
+        assert!(compact_badge(tile(36., 20.)).is_none());
+        assert!(compact_badge(tile(28., 28.)).is_some() && compact_badge(tile(27., 40.)).is_none());
     }
 }

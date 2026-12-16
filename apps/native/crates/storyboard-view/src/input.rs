@@ -177,8 +177,8 @@ impl Canvas {
     }
 
     /// The clip mark under `at`, if the clip shows one there: play (or
-    /// pause), or the speaker of a playing clip with sound; none on a clip
-    /// that can't play.
+    /// pause), or the speaker of a playing clip with sound; a narrow clip's
+    /// one mark plays or pauses. None on a clip that can't play.
     fn on_badges(&self, e: &Element, at: Point<Pixels>) -> Option<Target> {
         if self.media.cannot_play(e.id) || self.media.failure(e.id).is_some() {
             return None;
@@ -187,7 +187,8 @@ impl Canvas {
         let br = self.window_point((e.x + e.w, e.y + e.h));
         let tile = Bounds::new(tl, size(br.x - tl.x, br.y - tl.y));
         if f32::from(tile.size.width) < theme::BADGE_FROM {
-            return None;
+            let mark = paint::compact_badge(tile)?;
+            return mark.dilate(px(3.)).contains(&at).then_some(Target::Play(e.id));
         }
         let (play, sound) = paint::badge_bounds(tile);
         let reach = |b: Bounds<Pixels>| b.dilate(px(4.)).contains(&at);
