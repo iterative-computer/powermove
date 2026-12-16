@@ -1173,6 +1173,9 @@ pub fn run_effect(
                     Ok(())
                 })
         }
+        // A held turn being checked restarts with the direction; one the
+        // host has settled (its checks passed, its session kept) does not,
+        // so the direction waits to be the next turn.
         EffectKind::Send {
             text,
             attachments,
@@ -1264,9 +1267,6 @@ pub fn run_effect(
                         &effect.target.project,
                         document,
                     );
-        // A held turn being checked restarts with the direction; one the
-        // host has settled (its checks passed, its session kept) does not,
-        // so the direction waits to be the next turn.
                     let kept = request.clone();
                     request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
                     let restarted = state.runs.steer(
