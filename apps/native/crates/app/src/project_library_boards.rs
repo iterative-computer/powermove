@@ -295,7 +295,8 @@ impl ProjectLibrary {
                 }
             };
             let drawn = match doc {
-                Some(doc) if doc.elements().is_empty() => Some(None),
+                // Only a board with nothing on it, not even a comment, is empty.
+                Some(doc) if doc.elements().is_empty() && doc.comments().is_empty() => Some(None),
                 Some(doc) => {
                     let answer = cx.update(|cx| crate::storyboard_store::thumbnail(doc, WIDTH, cx));
                     cx.background_executor()
@@ -365,10 +366,29 @@ impl ProjectLibrary {
             says.opacity(0.5).child(symbol(MARK))
         })
     }
-    /// A storyboard's frame in a list row: its picture, or the canvas's
-    /// ground until it comes, edged as a project's frame is.
-    pub(super) fn board_frame(&self, kit: &Kit, picture: Option<Arc<Image>>, radius: f32, (width, height): (f32, f32)) -> Div {
-        let dark = kit.t.scheme == pm_design::Scheme::Dark;
+    /// A storyboard's frame in a list row: its picture on the canvas's
+    /// ground, edged as a project's frame is. Until the picture comes, one
+    /// faint mark says which it is: drawing, an empty board, or a board that
+    /// couldn't be drawn (as the grid's card says in words).
+    pub(super) fn board_frame(
+        &self,
+        kit: &Kit,
+        row: &Row,
+        picture: Option<Arc<Image>>,
+        radius: f32,
+        (width, height): (f32, f32),
+    ) -> Div {
+        let t = &kit.t;
+        let dark = t.scheme == pm_design::Scheme::Dark;
+        let state = picture.is_none().then(|| {
+            if self.pictures.empty.contains(&row.id) {
+                ("rectangle.dashed", "Empty storyboard", 1.)
+            } else if self.pictures.failed.contains(&row.id) {
+                ("exclamationmark.triangle", "No preview", 1.)
+            } else {
+                (MARK, "Drawing preview", 0.5)
+            }
+        });
         div()
             .relative()
             .flex_none()
@@ -382,6 +402,19 @@ impl ProjectLibrary {
                     .size_full()
                     .object_fit(ObjectFit::Cover)
                     .rounded(px(radius))
+            }))
+            .children(state.map(|(symbol, label, opacity)| {
+                div()
+                    .id(format!("board-preview-{}", row.id))
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .role(Role::Image)
+                    .aria_label(label)
+                    .opacity(opacity)
+                    .child(kit.symbol(symbol, t.metrics.symbol_inline, Weight::Regular, 0x8e8e93))
             }))
             .child(
                 div()
