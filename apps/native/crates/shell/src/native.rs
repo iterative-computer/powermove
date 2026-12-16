@@ -10867,12 +10867,15 @@ impl Host {
             .to_vec()
             .into_iter()
             .find(|item| item.itemIdentifier().to_string() == "tools");
-        let tools_visible = tools_item.as_ref().is_some_and(|item| !item.isHidden());
+        // Home or a page hides the tools but keeps their place: the strip
+        // keeps its width as the window moves between a project and a page.
+        let tools_placed =
+            self.aside() || tools_item.as_ref().is_some_and(|item| !item.isHidden());
         let tools_centered = self
             ._toolbar
             .centeredItemIdentifiers()
             .containsObject(&NSString::from_str("tools"));
-        let tools = if tools_visible && tools_centered {
+        let tools = if tools_placed && tools_centered {
             tools_item
                 .and_then(|item| item.view())
                 .map_or(0., |view| view.frame().size.width)
@@ -10880,7 +10883,7 @@ impl Host {
             0.
         };
         let win_w = self.window.frame().size.width;
-        let room = if tools_visible
+        let room = if tools_placed
             && tools_centered
             && leading < win_w / 2. - (tools.max(TAB_TOOLS) / 2. + TAB_CLEAR)
         {
@@ -11353,12 +11356,15 @@ impl Host {
             .to_vec()
             .into_iter()
             .find(|item| item.itemIdentifier().to_string() == "tools");
-        let tools_visible = tools_item.as_ref().is_some_and(|item| !item.isHidden());
+        // Home or a page hides the tools but keeps their place: the strip
+        // keeps its width as the window moves between a project and a page.
+        let tools_placed =
+            self.aside() || tools_item.as_ref().is_some_and(|item| !item.isHidden());
         let tools_centered = self
             ._toolbar
             .centeredItemIdentifiers()
             .containsObject(&NSString::from_str("tools"));
-        let tools = if tools_visible && tools_centered {
+        let tools = if tools_placed && tools_centered {
             tools_item
                 .and_then(|item| item.view())
                 .map_or(0., |view| view.frame().size.width)
@@ -11366,7 +11372,7 @@ impl Host {
             0.
         };
         let win_w = self.window.frame().size.width;
-        let room = if tools_visible
+        let room = if tools_placed
             && tools_centered
             && leading < win_w / 2. - (tools.max(TAB_TOOLS) / 2. + TAB_CLEAR)
         {
