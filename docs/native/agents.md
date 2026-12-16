@@ -307,7 +307,8 @@ latest run. It no longer starts from zero on every message.
   Nothing is repaired when the provider was signed out or into another
   account while the checks ran. The repair's reply replaces the earlier one:
   the reply is only the rows that say the turn's answer whole (`activity.rs`
-  `reply_rows`, `present.ts` `trailing`).
+  `reply_rows`, `present.ts` `trailing`). Whitespace within a message is
+  significant; only separators between streamed messages may differ.
 - Checks that still fail after the last pass become one quiet line on the
   result: "A check didn't pass: Final frames: render failed. Your edits are
   kept."

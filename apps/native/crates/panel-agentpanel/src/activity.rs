@@ -403,15 +403,13 @@ impl Trace {
     }
     /// The text rows holding a finished run's reply: the last row that is
     /// the reply whole, or else the last run of rows streamed one after
-    /// another that together are. Words count as words, however much
-    /// whitespace runs between them; where one row ends and the next
-    /// begins, a space may be or not. None when no row says it whole, even
+    /// another that together are. Whitespace within each row is literal;
+    /// only between messages may the provider add a separator.
+    /// None when no row says it whole, even
     /// one that holds its words among others ("Not ready." holds "ready.",
     /// "NOW HERE" isn't "NOWHERE"): the reply is then its own.
     pub(crate) fn reply_rows(&self, reply: &str) -> Vec<String> {
-        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let reply = words(reply);
-        if reply.is_empty() {
+        if reply.trim().is_empty() {
             return vec![];
         }
         let mut answers = self.settled_answers();
@@ -421,18 +419,26 @@ impl Trace {
             .iter()
             .map(|r| {
                 let text = (r.value["kind"] == "text")
-                    .then(|| answers.next().map(|text| words(&text)))
+                    .then(|| answers.next())
                     .flatten();
                 (r.id.clone(), text)
             })
             .collect();
         let says = |run: &[(String, Option<String>)]| {
-            let mut rest = reply.as_str();
+            let mut rest = reply;
             for (at, (_, text)) in run.iter().enumerate() {
-                if at > 0 {
-                    rest = rest.strip_prefix(' ').unwrap_or(rest);
-                }
-                match text.as_deref().and_then(|text| rest.strip_prefix(text)) {
+                let Some(text) = text.as_deref() else {
+                    return false;
+                };
+                let separators: &[&str] = if at == 0 {
+                    &[""]
+                } else {
+                    &["", " ", "\n", "\n\n"]
+                };
+                match separators
+                    .iter()
+                    .find_map(|sep| rest.strip_prefix(*sep)?.strip_prefix(text))
+                {
                     Some(after) => rest = after,
                     None => return false,
                 }
@@ -811,6 +817,25 @@ mod tests {
                 json!({"kind":"answer","text":b}),
             ],
         ]
+    }
+
+    #[test]
+    fn a_reply_preserves_paragraph_breaks_and_code_indentation() {
+        for (stream, answer) in [
+            ("One. Two.", "One.\n\nTwo."),
+            (
+                "```py\nif ready:\n    run()\n```",
+                "```py\nif ready:\nrun()\n```",
+            ),
+        ] {
+            let mut trace = Trace::default();
+            trace
+                .receive(&json!({"kind":"answer","text":stream}), 1)
+                .unwrap();
+            trace.seal(2).unwrap();
+            assert!(trace.reply_rows(answer).is_empty(), "{stream:?}");
+            assert_eq!(trace.reply_rows(stream).len(), 1);
+        }
     }
 
     #[test]
