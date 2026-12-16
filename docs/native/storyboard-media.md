@@ -165,7 +165,10 @@ blocks the calling thread, so call it on a background thread with a
   The video is H.264 at no more than 1080 lines on its short side, with AAC
   sound. When YouTube serves picture and sound apart, `youtube::mux` combines
   them with an AVFoundation passthrough export, without re-encoding. No
-  FFmpeg runs.
+  FFmpeg runs. Each download keeps its pieces in a folder of its own, so two
+  downloads of one video never remove each other's, and the last to finish
+  is the file kept. Thumbnails and the runtime download to temporary files of
+  their own too.
 - The runtime is the official `yt-dlp_macos` release `2026.12.12`, pinned by
   size and SHA-256. It is downloaded over `NSURLSession` on first use and
   checked before it is made executable. A download that doesn't match the pin
@@ -177,8 +180,9 @@ blocks the calling thread, so call it on a background thread with a
 `cache::DiskCache::new(<profile>/caches/storyboard)` keeps `posters/`,
 `strips/` and `thumbnails/`. Entries are named by a SHA-256 of the file's
 absolute path, size and modification time and of what was made, so an edited
-file is never shown stale. Each entry is written to a temporary file and
-renamed into place.
+file is never shown stale. Each write goes to a temporary file of its own and
+is renamed into place, so two workers writing one entry never mix their bytes,
+and the last to finish wins.
 
 ## Measurements
 

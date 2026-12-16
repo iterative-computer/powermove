@@ -119,7 +119,7 @@ impl YouTube {
         let partial = folder.join(format!(
             ".{}.{ext}.{}.partial",
             metadata.id,
-            std::process::id()
+            crate::unique()
         ));
         let result = download(url, &partial, &|_, _| {}, cancel).and_then(|()| {
             std::fs::rename(&partial, &target).map_err(|e| Error::from_io(&target, &e))
@@ -132,7 +132,9 @@ impl YouTube {
 
     /// Downloads the video into `folder` as `<id>.mp4`: H.264 at most
     /// 1080 lines with AAC sound, picture and sound combined when YouTube
-    /// serves them apart. Replaces an earlier download of the same video.
+    /// serves them apart. Replaces an earlier download of the same video;
+    /// downloads of one video at once keep their pieces apart, and the last
+    /// to finish is the one kept.
     pub fn download(
         &self,
         metadata: &Metadata,
@@ -149,7 +151,7 @@ impl YouTube {
         let binary = self.prepare(progress, cancel)?;
         std::fs::create_dir_all(folder).map_err(|e| Error::from_io(folder, &e))?;
         // Pieces go in a folder of their own beside the result, removed after.
-        let work = folder.join(format!(".{}.download-{}", metadata.id, std::process::id()));
+        let work = folder.join(format!(".{}.download-{}", metadata.id, crate::unique()));
         std::fs::create_dir_all(&work).map_err(|e| Error::from_io(&work, &e))?;
         let result = self.fetch(&binary, metadata, &plan, folder, &work, progress, cancel);
         let _ = std::fs::remove_dir_all(&work);
@@ -270,7 +272,7 @@ fn install(runtime: &Runtime, progress: &dyn Fn(Progress), cancel: &Cancel) -> R
     let binary = runtime.managed();
     let folder = binary.parent().unwrap_or(runtime.dir()).to_path_buf();
     std::fs::create_dir_all(&folder).map_err(|e| Error::from_io(&folder, &e))?;
-    let partial = folder.join(format!(".yt-dlp_macos.{}.partial", std::process::id()));
+    let partial = folder.join(format!(".yt-dlp_macos.{}.partial", crate::unique()));
     let report = |done: u64, of: Option<u64>| {
         progress(Progress {
             stage: Stage::Runtime,
@@ -571,5 +573,77 @@ mod tests {
         // SAFETY: probing a process id with signal 0.
         let alive = unsafe { libc::kill(child, 0) } == 0;
         assert!(!alive, "the child yt-dlp started was stopped too");
+    }
+
+    #[test]
+    fn downloads_of_one_video_keep_their_pieces_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(dir.path().join("runtimes"));
+        let binary = runtime.managed();
+        let installed = binary.parent().unwrap();
+        std::fs::create_dir_all(installed).unwrap();
+        let started = dir.path().join("started");
+        let finish = dir.path().join("finish");
+        // It writes the video where it is told, then waits until both
+        // downloads have, so neither finishes while the other's pieces are
+        // on disk.
+        let body = format!(
+            "while [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=\"$2\"; shift; done\n\
+             printf video > \"$out\"\necho >> '{}'\n\
+             while [ ! -e '{}' ]; do sleep 0.01; done",
+            started.display(),
+            finish.display()
+        );
+        std::fs::rename(script(installed, &body), &binary).unwrap();
+        runtime::mark_checked(&binary);
+        let youtube = YouTube::new(runtime);
+        let metadata = Metadata {
+            id: "abcdefghijk".into(),
+            title: "A video".into(),
+            channel: None,
+            duration: Some(1.),
+            thumbnail: None,
+            live: false,
+            formats: vec![super::super::Format {
+                id: "18".into(),
+                ext: "mp4".into(),
+                protocol: "https".into(),
+                vcodec: "avc1.42001E".into(),
+                acodec: "mp4a.40.2".into(),
+                width: Some(640),
+                height: Some(360),
+                fps: Some(30.),
+                bitrate: Some(500.),
+                size: Some(5),
+                drc: false,
+                drm: false,
+            }],
+        };
+        let folder = dir.path().join("videos");
+        let downloads = std::thread::scope(|s| {
+            let downloads: Vec<_> = (0..2)
+                .map(|_| s.spawn(|| youtube.download(&metadata, &folder, &|_| {}, &Cancel::new())))
+                .collect();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while std::fs::read_to_string(&started).map_or(0, |s| s.lines().count()) < 2 {
+                assert!(Instant::now() < deadline, "both downloads start");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::fs::write(&finish, b"").unwrap();
+            downloads
+                .into_iter()
+                .map(|d| d.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let target = folder.join("abcdefghijk.mp4");
+        for download in downloads {
+            assert_eq!(download.unwrap().path, target);
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"video");
+        let left: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("abcdefghijk.mp4")]);
     }
 }
