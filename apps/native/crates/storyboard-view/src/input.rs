@@ -141,7 +141,7 @@ impl Canvas {
 
     /// What lies under the pointer at window position `at` (canvas `p`).
     pub(crate) fn target_at(&self, at: Point<Pixels>, p: P, doc: &Document) -> Target {
-        if let Some((id, _)) = self.sparkles.iter().find(|(_, b)| b.contains(&at)) {
+        if let Some((id, _)) = self.ai.buttons.iter().chain(&self.sparkles).find(|(_, b)| b.contains(&at)) {
             return Target::Sparkle(*id);
         }
         if let Some((id, _)) = self.pins.iter().rev().find(|(_, b)| b.contains(&at)) {
@@ -215,6 +215,7 @@ impl Canvas {
         if self.open_comment.is_some() {
             self.close_comment(cx);
         }
+        self.close_prompt(cx);
         if e.button == MouseButton::Middle || self.space || self.tool == Tool::Hand {
             self.gesture = Some(Gesture::Pan { last: e.position });
             cx.notify();
@@ -558,6 +559,7 @@ impl Canvas {
         let doc = self.board.read(cx).shared();
         match gesture {
             Gesture::Press { target, .. } => match target {
+                Target::Sparkle(id) if self.is_working(id) => cx.emit(CanvasEvent::Stop(id)),
                 Target::Sparkle(id) => cx.emit(CanvasEvent::Redraw(id)),
                 Target::Pin(id) => self.open_thread(id, cx),
                 Target::Play(id) => self.toggle_play(id, cx),

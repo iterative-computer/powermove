@@ -6,6 +6,8 @@
 //! Liquid Glass, placed through native slots.
 pub mod camera;
 #[cfg(target_os = "macos")]
+pub mod ai;
+#[cfg(target_os = "macos")]
 pub mod board;
 #[cfg(target_os = "macos")]
 pub mod canvas;

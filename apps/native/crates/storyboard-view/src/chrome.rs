@@ -1,11 +1,12 @@
-//! The board's chrome, as in Jude's reference: the tools and the
-//! storyboard's AI in a Liquid Glass bar at the bottom centre, the zoom pill
-//! at the bottom right and the Library button at the bottom left. AppKit
+//! The board's chrome, as in Jude's reference: the tools, the + menu and
+//! the storyboard's AI in a Liquid Glass bar at the bottom centre, the zoom
+//! pill at the bottom right and the Library button at the bottom left. AppKit
 //! draws, tracks and focuses each capsule (the system's glass, buttons and
 //! menus); GPUI only places them, through native slots, and hears their
 //! presses. Nothing here is drawn to look like glass.
 use crate::{
     canvas::{Canvas, CanvasEvent},
+    import::Insert,
     tool::Tool,
 };
 use gpui::{prelude::*, *};
@@ -45,7 +46,9 @@ const PILL: f64 = 32.;
 const TITLE: f64 = 13.;
 const TITLE_PAD: f64 = 12.;
 /// How far the chrome stands in from the canvas's edges.
-const EDGE: f64 = 16.;
+pub(crate) const EDGE: f64 = 16.;
+/// The bar's top, up from the canvas's bottom edge.
+pub(crate) const BAR_TOP: f32 = (EDGE + BAR) as f32;
 
 /// What a press asks for: a tool's index in the bar, or one of these.
 const MODEL: isize = 100;
@@ -55,10 +58,14 @@ const ZOOM_OUT: isize = 302;
 const ZOOM_FIT: isize = 303;
 const ZOOM_SELECTION: isize = 304;
 const ZOOM_ACTUAL: isize = 305;
+const GENERATE: isize = 401;
+/// The + menu's import items ([`Insert::items`]) from here, in order.
+const INSERT: isize = 410;
 
 struct TargetState {
     sender: async_channel::Sender<isize>,
     zoom_menu: RefCell<Option<Retained<NSMenu>>>,
+    add_menu: RefCell<Option<Retained<NSMenu>>>,
 }
 
 define_class!(
@@ -82,14 +89,60 @@ define_class!(
         fn zoom_menu(&self, sender: &NSButton) {
             let menu = self.ivars().zoom_menu.borrow().clone();
             if let Some(menu) = menu {
-                let b = sender.bounds();
-                let above = menu.size().height + 6.;
-                let y = if sender.isFlipped() { -above } else { b.size.height + above };
-                menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(0., y), Some(sender));
+                pop_above(&menu, sender);
+            }
+        }
+
+        /// The + button opens its menu above itself.
+        #[unsafe(method(addMenu:))]
+        fn add_menu(&self, sender: &NSButton) {
+            let menu = self.ivars().add_menu.borrow().clone();
+            if let Some(menu) = menu {
+                pop_above(&menu, sender);
             }
         }
     }
 );
+
+/// Opens `menu` above the button that asked for it.
+fn pop_above(menu: &NSMenu, sender: &NSButton) {
+    let b = sender.bounds();
+    let above = menu.size().height + 6.;
+    let y = if sender.isFlipped() { -above } else { b.size.height + above };
+    menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(0., y), Some(sender));
+}
+
+/// The import item a press's `tag` names, if any.
+fn inserted(tag: isize) -> Option<Insert> {
+    usize::try_from(tag - INSERT).ok().and_then(|i| Insert::items().get(i).copied())
+}
+
+/// The bar's + menu: what can be added to the board that no tool draws.
+/// What it brings in from outside the board comes first, then what its AI
+/// makes.
+fn add_menu(target: &Target, mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Add"));
+    menu.setAutoenablesItems(false);
+    let item = |title: &str, tag: isize| {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(title),
+                Some(sel!(press:)),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe { item.setTarget(Some(target)) };
+        item.setTag(tag);
+        item
+    };
+    for (i, insert) in Insert::items().into_iter().enumerate() {
+        menu.addItem(&item(insert.title(), INSERT + i as isize));
+    }
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    menu.addItem(&item("Generate Image…", GENERATE));
+    menu
+}
 
 /// The window's AppKit view GPUI draws into.
 pub(crate) fn gpui_view(window: &Window) -> Option<Retained<NSView>> {
@@ -184,6 +237,9 @@ pub(crate) struct Chrome {
     tools: Vec<(Tool, Retained<NSButton>)>,
     separators: Vec<(usize, Retained<NSBox>)>,
     active: Retained<NSBox>,
+    /// The + button, between the tools and the AI, a separator either side.
+    add: Retained<NSButton>,
+    after_add: Retained<NSBox>,
     model: Retained<NSButton>,
     zoom_button: Retained<NSButton>,
     /// Each capsule's size (its slot adds the margin).
@@ -206,13 +262,17 @@ impl Chrome {
         let (tx, rx) = async_channel::bounded::<isize>(32);
         let target: Retained<Target> = unsafe {
             msg_send![
-                super(Target::alloc(mtm).set_ivars(TargetState { sender: tx, zoom_menu: RefCell::new(None) })),
+                super(Target::alloc(mtm).set_ivars(TargetState {
+                    sender: tx,
+                    zoom_menu: RefCell::new(None),
+                    add_menu: RefCell::new(None),
+                })),
                 init
             ]
         };
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             while let Ok(tag) = rx.recv().await {
-                if this.update(cx, |c, cx| c.chrome_pressed(tag, cx)).is_err() {
+                if this.update_in(cx, |c, window, cx| c.chrome_pressed(tag, window, cx)).is_err() {
                     break;
                 }
             }
@@ -258,6 +318,19 @@ impl Chrome {
         sep.setBoxType(NSBoxType::Separator);
         bar_body.addSubview(&sep);
         separators.push((tools.len(), sep));
+        let add = match symbol("plus", "Add", SYMBOL) {
+            Some(image) => unsafe { NSButton::buttonWithImage_target_action(&image, Some(&target), Some(sel!(addMenu:)), mtm) },
+            None => unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str("+"), Some(&target), Some(sel!(addMenu:)), mtm) },
+        };
+        add.setBezelStyle(NSBezelStyle::Toolbar);
+        add.setShowsBorderOnlyWhileMouseInside(true);
+        add.setToolTip(Some(&NSString::from_str("Add")));
+        add.setAccessibilityLabel(Some(&NSString::from_str("Add")));
+        bar_body.addSubview(&add);
+        target.ivars().add_menu.replace(Some(add_menu(&target, mtm)));
+        let after_add = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(1., SEPARATOR)));
+        after_add.setBoxType(NSBoxType::Separator);
+        bar_body.addSubview(&after_add);
         let model = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str("AI"), Some(&target), Some(sel!(press:)), mtm)
         };
@@ -344,6 +417,8 @@ impl Chrome {
             tools,
             separators,
             active,
+            add,
+            after_add,
             model,
             zoom_button,
             bar_size: (0., BAR),
@@ -360,7 +435,7 @@ impl Chrome {
     }
 
     /// Lays the bar out left to right: the tool groups between separators,
-    /// then the AI after the last one.
+    /// then the + button and the AI, each after one.
     fn layout_bar(&mut self) {
         let mut x = PAD;
         let mut first = true;
@@ -383,6 +458,10 @@ impl Chrome {
             s.setFrame(NSRect::new(NSPoint::new(x, (BAR - SEPARATOR) / 2.), NSSize::new(1., SEPARATOR)));
             x += 1. + GAP;
         }
+        self.add.setFrame(NSRect::new(NSPoint::new(x, PAD), NSSize::new(BUTTON, BUTTON)));
+        x += BUTTON + GAP;
+        self.after_add.setFrame(NSRect::new(NSPoint::new(x, (BAR - SEPARATOR) / 2.), NSSize::new(1., SEPARATOR)));
+        x += 1. + GAP;
         self.model.sizeToFit();
         let w = (self.model.frame().size.width + 2. * (TITLE_PAD - GAP)).ceil();
         self.model.setFrame(NSRect::new(NSPoint::new(x, PAD), NSSize::new(w, BUTTON)));
@@ -520,7 +599,7 @@ impl Canvas {
             .unwrap_or_else(|| "Choose AI".into())
     }
 
-    fn chrome_pressed(&mut self, tag: isize, cx: &mut Context<Self>) {
+    fn chrome_pressed(&mut self, tag: isize, window: &mut Window, cx: &mut Context<Self>) {
         match tag {
             MODEL => {
                 if let Some(chrome) = self.chrome.as_ref() {
@@ -528,13 +607,16 @@ impl Canvas {
                 }
             }
             LIBRARY => cx.emit(CanvasEvent::Library),
+            GENERATE => self.begin_prompt(cx),
             ZOOM_IN => self.zoom_step(false, cx),
             ZOOM_OUT => self.zoom_step(true, cx),
             ZOOM_FIT => self.zoom_fit(cx),
             ZOOM_SELECTION => self.zoom_selection(cx),
             ZOOM_ACTUAL => self.zoom_actual(cx),
             index => {
-                if let Some(tool) = usize::try_from(index).ok().and_then(|i| Tool::all().nth(i)) {
+                if let Some(item) = inserted(index) {
+                    self.insert(item, window, cx);
+                } else if let Some(tool) = usize::try_from(index).ok().and_then(|i| Tool::all().nth(i)) {
                     if tool == Tool::Arrow && self.tool == Tool::Arrow {
                         self.toggle_arrow_style(cx);
                     }
@@ -543,5 +625,25 @@ impl Canvas {
             }
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui::*` brings GPUI's own `test` attribute; these are plain tests.
+    use core::prelude::v1::test;
+
+    #[test]
+    fn the_add_menus_import_items_keep_tags_of_their_own() {
+        assert_eq!(inserted(INSERT), Some(Insert::Files));
+        assert_eq!(inserted(INSERT + 1), Some(Insert::YouTube));
+        assert_eq!(inserted(INSERT + Insert::items().len() as isize), None);
+        for tag in [GENERATE, MODEL, LIBRARY, ZOOM_IN, ZOOM_ACTUAL] {
+            assert_eq!(inserted(tag), None, "{tag}");
+        }
+        for tool in 0..Tool::all().count() as isize {
+            assert_eq!(inserted(tool), None, "a tool's press is never an import");
+        }
     }
 }

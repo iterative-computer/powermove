@@ -102,6 +102,7 @@ mod headless_input;
 mod mcp_services;
 mod media;
 mod media_import;
+mod storyboard_ai;
 mod storyboard_store;
 mod storyboards;
 mod transitions;

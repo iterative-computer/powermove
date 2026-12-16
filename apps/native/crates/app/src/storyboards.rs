@@ -439,6 +439,7 @@ impl Controller {
             let focus = canvas.focus_handle(cx);
             window.focus(&focus, cx);
         }
+        self.attach_storyboard_ai(&canvas, cx);
         Some(canvas.into_any_element())
     }
 
@@ -611,7 +612,7 @@ impl Controller {
                 self.surface_command("home", cx);
             }
             CanvasEvent::Notice(text) => self.storyboard_notice(text.clone(), cx),
-            CanvasEvent::Model { .. } | CanvasEvent::Redraw(_) | CanvasEvent::Generate { .. } => {}
+            CanvasEvent::Model { .. } | CanvasEvent::Redraw(_) | CanvasEvent::Generate { .. } | CanvasEvent::Stop(_) => {}
         }
     }
 }
