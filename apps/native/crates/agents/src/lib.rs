@@ -21,6 +21,7 @@ pub(crate) mod continuation_guard;
 pub mod conversation;
 pub mod delivery;
 pub mod edge;
+pub mod hearing;
 pub mod history;
 pub mod inference;
 pub mod keys;

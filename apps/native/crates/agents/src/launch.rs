@@ -45,6 +45,8 @@ pub mod grants {
         project: Option<String>,
         workspace: Option<PathBuf>,
         provider: Option<Provider>,
+        /// The model the run asked for (none: the provider's default).
+        model: Option<String>,
     }
     fn table() -> &'static Mutex<BTreeMap<String, Entry>> {
         static TABLE: OnceLock<Mutex<BTreeMap<String, Entry>>> = OnceLock::new();
@@ -64,7 +66,7 @@ pub mod grants {
     }
     /// A new token for `run` at `access`.
     pub fn issue(run: &str, access: Access, project: Option<&str>) -> std::io::Result<Grant> {
-        issue_for_workspace(run, access, project, None, None)
+        issue_for_workspace(run, access, project, None, None, None)
     }
     pub(super) fn issue_for_workspace(
         run: &str,
@@ -72,6 +74,7 @@ pub mod grants {
         project: Option<&str>,
         workspace: Option<PathBuf>,
         provider: Option<Provider>,
+        model: Option<String>,
     ) -> std::io::Result<Grant> {
         let mut bytes = [0u8; 32];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -84,6 +87,7 @@ pub mod grants {
                 project: project.map(str::to_owned),
                 workspace,
                 provider,
+                model,
             },
         );
         Ok(Grant(token))
@@ -120,6 +124,14 @@ pub mod grants {
     /// The project a live token's run was started from, if any.
     pub fn project(token: &str) -> Option<String> {
         table().lock().unwrap().get(token)?.project.clone()
+    }
+    /// Whether a live token's run hears (`crate::hearing`): `Ok` says how,
+    /// `Err` why not. None when the token names no run or no launcher named
+    /// its agent.
+    pub fn hearing(token: &str) -> Option<Result<String, String>> {
+        let table = table().lock().unwrap();
+        let entry = table.get(token)?;
+        Some(crate::hearing::hearing(entry.provider?, entry.model.as_deref()))
     }
     #[cfg(test)]
     mod tests {
@@ -488,6 +500,7 @@ pub fn launch_resuming(
         request.project.as_deref(),
         Some(request.workspace.clone()),
         Some(request.provider),
+        request.model.clone(),
     )
     .map_err(|e| format!("The agent's tool access couldn't be prepared: {e}"))?;
     let token = grant.token().to_owned();
