@@ -271,6 +271,13 @@ impl ProviderRuns {
             running.release = true;
         }
     }
+    /// A held turn the host has settled (`complete`): it ends at the next
+    /// poll, its checks done and its session kept, so nothing restarts it.
+    pub fn releasing(&self, run: &str) -> bool {
+        self.runs
+            .iter()
+            .any(|r| r.target.run.as_deref() == Some(run) && r.held.is_some() && r.release)
+    }
     /// The run's next turn (a continuation) runs in a new process. What it
     /// says starts a message of its own: the held completion, which would
     /// have ended the previous one, never arrives.

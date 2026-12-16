@@ -91,6 +91,9 @@ pub struct Session {
     pub run: Option<Run>,
     pub(crate) starting: bool,
     last_run: Option<String>,
+    /// The run admitted before `last_run`: the one whose session the latest
+    /// may continue, whether or not it left a row in the thread.
+    previous_run: Option<String>,
     /// An unacknowledged completion: true for failure; session-local only.
     toolbar_notice: Option<bool>,
     settings_dirty: bool,
@@ -124,8 +127,16 @@ pub struct Session {
     pub(crate) next_message: u64,
 }
 impl Session {
-    /// The latest run before `current` that left a message in the thread.
+    /// The run admitted before `current`, the thread's latest, even one
+    /// that left no row (a reply only, or a stop before its first step);
+    /// for a thread saved before that was kept, the latest run before
+    /// `current` that left a message in the thread.
     pub fn previous_run(&self, current: &str) -> Option<&str> {
+        if self.last_run.as_deref() == Some(current)
+            && let Some(previous) = self.previous_run.as_deref()
+        {
+            return Some(previous);
+        }
         self.conversation
             .values()
             .filter_map(|message| message["runId"].as_str())
@@ -202,6 +213,7 @@ impl Session {
             starting: false,
             toolbar_notice: None,
             last_run: v["lastRunId"].as_str().map(str::to_owned),
+            previous_run: v["previousRunId"].as_str().map(str::to_owned),
             settings_dirty: false,
             access_dirty: false,
             provider_unset: v["provider"].as_str().is_none(),
@@ -772,6 +784,7 @@ impl Panel {
         let conversation = s.conversation.values().cloned().collect::<Vec<_>>();
         let trace = s.trace.rows.values().cloned().collect::<Vec<_>>();
         let run = s.run.as_ref().map(|r| r.id.clone());
+        let previous_run = s.previous_run.clone();
         let admitted_request = s.admitted_request.clone();
         let settings = s.settings.clone();
         let settings_dirty = s.settings_dirty;
@@ -816,6 +829,9 @@ impl Panel {
         if let Some(run) = run {
             record["lastRunId"] = json!(run);
             record["lastRunStatus"] = json!("running");
+        }
+        if previous_run.is_some() {
+            record["previousRunId"] = json!(previous_run);
         }
         // Provider title generation is shared with pm-agents, not invented copy.
         if !conversation.is_empty()
@@ -1451,7 +1467,9 @@ impl Panel {
             session.recovery = None;
             session.admitted_request = None;
             session.resume_request = None;
-            session.last_run = Some(run_id.into());
+            if session.last_run.as_deref() != Some(run_id) {
+                session.previous_run = session.last_run.replace(run_id.into());
+            }
             session.run = Some(Run {
                 id: run_id.into(),
                 request_id: request_id.into(),
@@ -1463,9 +1481,11 @@ impl Panel {
         }
         session.phase = Phase::Running;
         let settings = session.settings.clone();
+        let previous_run = session.previous_run.clone();
         let record = self.archive.thread_mut(id).ok_or(Error::Stale)?;
         record["updatedAt"] = json!(now);
         if !steer {
+            record["previousRunId"] = json!(previous_run);
             record["lastRunId"] = json!(run_id);
             record["lastRunStatus"] = json!("running");
         }

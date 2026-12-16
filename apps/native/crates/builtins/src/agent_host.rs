@@ -1179,11 +1179,11 @@ pub fn run_effect(
             steer: true,
             ..
         } if effect.live_or_queue()
-            && !effect
+            && effect
                 .target
                 .run
                 .as_deref()
-                .is_some_and(|run| state.runs.held(run)) =>
+                .is_none_or(|run| !state.runs.held(run) || state.runs.releasing(run)) =>
         {
             (|| {
                 let environment = link
@@ -1264,6 +1264,9 @@ pub fn run_effect(
                         &effect.target.project,
                         document,
                     );
+        // A held turn being checked restarts with the direction; one the
+        // host has settled (its checks passed, its session kept) does not,
+        // so the direction waits to be the next turn.
                     let kept = request.clone();
                     request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
                     let restarted = state.runs.steer(

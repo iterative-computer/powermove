@@ -1278,6 +1278,88 @@ fn the_answer_a_run_settles_on_stays_its_reply_with_a_status_after_it() {
     assert!(steps.iter().any(|step| step["text"] == "status"));
 }
 
+/// Subagent 3: a direction sent after the host settled a held turn (its
+/// checks passed, its session kept) restarted it, so the new work went
+/// unchecked and the thread kept the replaced turn's session. A settled
+/// turn takes no restart: the direction waits to be the next turn.
+#[test]
+fn a_direction_after_the_turn_settled_waits_to_be_the_next_turn() {
+    let temp = Temp::new();
+    let (mut store, mut panel, effect) = setup();
+    let mut runs = ProviderRuns::default();
+    runs.start(&mut panel, &mut store, &effect, 10, || {
+        Ok(peer(&temp, "idle"))
+    })
+    .unwrap();
+    assert!(runs.orchestrate("run"));
+    runs.inject(
+        "run",
+        Event::Completed {
+            run: "run".into(),
+            result: RunResult::success("Done.".into(), Access::Editor),
+        },
+    );
+    runs.poll(&mut panel, &mut store, 11, 16).unwrap();
+    assert!(runs.held("run") && !runs.releasing("run"));
+    runs.complete("run");
+    assert!(runs.releasing("run"));
+    panel
+        .draft_mut("t")
+        .unwrap()
+        .insert_text("Make it blue", 12, false);
+    let steer = panel.submit("t", "run", "direction", 13).unwrap();
+    runs.steer_live(&mut panel, &steer, 13, "Make it blue".into(), vec![])
+        .unwrap();
+    // The settled turn ends with its own answer at the next poll.
+    assert!(runs.held("run"));
+    runs.poll(&mut panel, &mut store, 14, 16).unwrap();
+    assert_eq!(runs.take_settled().len(), 1);
+    let session = panel.session("t").unwrap();
+    assert!(session.run.is_none());
+    assert!(
+        session
+            .conversation
+            .values()
+            .any(|m| m["text"] == "Make it blue" && m["delivery"] == "queued")
+    );
+}
+
+/// Subagent 3: the run before the latest was found from the rows runs
+/// left, so a turn that left none (a reply only, or a stop before its
+/// first step) was passed over: the next run went cold, or continued an
+/// older session past it. The thread keeps the run admitted before its
+/// latest, and saves it.
+#[test]
+fn the_previous_run_is_the_one_admitted_before_even_without_rows() {
+    let temp = Temp::new();
+    let (mut store, mut panel, effect) = setup();
+    let mut runs = ProviderRuns::default();
+    runs.start(&mut panel, &mut store, &effect, 10, || {
+        Ok(peer(&temp, "idle"))
+    })
+    .unwrap();
+    runs.inject(
+        "run",
+        Event::Completed {
+            run: "run".into(),
+            result: RunResult::success("Done.".into(), Access::Editor),
+        },
+    );
+    runs.poll(&mut panel, &mut store, 11, 16).unwrap();
+    let session = panel.session("t").unwrap();
+    assert!(session.run.is_none());
+    assert!(
+        !session.conversation.values().any(|m| m["runId"] == "run"),
+        "the turn left no row of its own"
+    );
+    panel.draft_mut("t").unwrap().insert_text("Next", 12, false);
+    panel.submit("t", "next", "second", 13).unwrap();
+    assert_eq!(
+        panel.session("t").unwrap().previous_run("next"),
+        Some("run")
+    );
+}
+
 /// Subagent 3: a reply matched any row that held its words, so "ready."
 /// marked "Not ready." as the turn's answer, and an answer streamed in two
 /// messages marked neither. Only rows that say it whole are the reply.
