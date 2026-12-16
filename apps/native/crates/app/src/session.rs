@@ -5846,6 +5846,17 @@ impl Controller {
             "agent" => self.toggle_agent(window, cx),
             "bringWorkspace" => self.bring_workspace(window, cx),
             "storyboardKickoff" => self.start_storyboard_kickoff(window, cx),
+            // A storyboard's name in the bar, its menu, and Create Project
+            // in Export's place (`storyboards.rs`).
+            "renameStoryboard" => self.host.borrow().rename_title(),
+            "storyboard.rename" => {
+                let name = cmd.args.first().and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+                self.rename_storyboard(&name, cx);
+            }
+            "revealStoryboard" => self.reveal_storyboard(cx),
+            "duplicateStoryboard" => self.duplicate_storyboard(cx),
+            "trashStoryboard" => self.trash_storyboard(cx),
+            "storyboard.createProject" => self.create_project_from_shown_storyboard(cx),
             // A mounted page tab (a mash's page bar, Resolve's) switches to
             // its workspace, as the script's pm.workspace.activate does; a
             // mounted panel button (Resolve's interface toolbar: Media Pool,

@@ -160,6 +160,9 @@ impl Controller {
                         waiting.insert(planned.id.clone(), planned.kickoff);
                     }
                     crate::telemetry::project_created();
+                    // The project shows: the storyboard's page steps aside
+                    // and stays in the strip.
+                    v.leave_page(cx);
                     v.adopt_reply(reply, planned.name, None, true, cx);
                 }
                 Err(message) => {

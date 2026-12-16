@@ -8,7 +8,7 @@ use pm_storyboard::{Change, Document, Error, History, Id, Op, View};
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -53,6 +53,9 @@ pub struct Board {
     saved: u64,
     saving: Option<Task<()>>,
     failed: Option<String>,
+    /// Held while the file is written. False once the board has let go of
+    /// its file ([`Board::release`]): nothing writes it again.
+    writes: Arc<Mutex<bool>>,
 }
 
 impl EventEmitter<Event> for Board {}
@@ -89,6 +92,7 @@ impl Board {
             saved: 1,
             saving: None,
             failed: None,
+            writes: Arc::new(Mutex::new(true)),
         }
     }
 
@@ -181,15 +185,19 @@ impl Board {
     }
 
     /// Renames the storyboard and its file (in the same folder). Not an undo
-    /// step: the file's name follows the board's.
+    /// step: the file's name follows the board's. An empty name, or the one
+    /// it has, changes nothing.
     pub fn rename(&mut self, name: &str, cx: &mut Context<Self>) -> Result<(), Error> {
-        let name = name.trim();
-        if name.is_empty() || name == self.doc.name {
+        if name.trim().is_empty() {
             return Ok(());
         }
-        let folder = self.path.parent().map(Path::to_path_buf).unwrap_or_default();
-        let (path, name) = free_name(&folder, name);
-        std::fs::rename(&self.path, &path)?;
+        let (path, name) = renamed(&self.path, name);
+        if path == self.path && name == self.doc.name {
+            return Ok(());
+        }
+        if path != self.path {
+            std::fs::rename(&self.path, &path)?;
+        }
         self.path = path;
         Arc::make_mut(&mut self.doc).name = name;
         self.version += 1;
@@ -205,12 +213,25 @@ impl Board {
         if self.saved == self.version {
             return Ok(());
         }
+        let writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*writes {
+            return Ok(());
+        }
         let result = Arc::make_mut(&mut self.doc).save(&self.path);
         if result.is_ok() {
             self.saved = self.version;
             self.failed = None;
         }
         result
+    }
+
+    /// Lets go of the file (it is going to the Trash): what waits to be
+    /// written is written first, a write already under way finishes, and
+    /// then nothing writes the file again. Later edits stay in memory.
+    pub fn release(&mut self) -> Result<(), Error> {
+        self.flush()?;
+        *self.writes.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        Ok(())
     }
 
     fn changed(&mut self, change: &Change, author: Author, cx: &mut Context<Self>) {
@@ -228,19 +249,23 @@ impl Board {
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         self.saving = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_AFTER).await;
-            let Ok(Some((mut doc, path, version))) = this.update(cx, |b, _| {
-                (b.saved != b.version).then(|| ((*b.doc).clone(), b.path.clone(), b.version))
+            let Ok(Some((mut doc, path, version, writes))) = this.update(cx, |b, _| {
+                (b.saved != b.version).then(|| ((*b.doc).clone(), b.path.clone(), b.version, b.writes.clone()))
             }) else {
                 return;
             };
             let result = cx
                 .background_spawn(async move {
+                    let writes = writes.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !*writes {
+                        return (Ok(None), path);
+                    }
                     let result = doc.save(&path);
-                    (result.map(|()| doc.modified.clone()), path)
+                    (result.map(|()| Some(doc.modified.clone())), path)
                 })
                 .await;
             let _ = this.update(cx, |b, cx| match result {
-                (Ok(modified), path) if path == b.path => {
+                (Ok(Some(modified)), path) if path == b.path => {
                     b.saved = b.saved.max(version);
                     Arc::make_mut(&mut b.doc).modified = modified;
                     if b.failed.take().is_some() {
@@ -275,15 +300,60 @@ pub fn free_name(folder: &Path, name: &str) -> (PathBuf, String) {
     let ext = pm_storyboard::EXTENSION;
     let base = name.trim().trim_end_matches(&format!(".{ext}")).to_string();
     let base = if base.is_empty() { "Untitled Storyboard".to_string() } else { base };
-    let taken = |name: &str| folder.join(format!("{name}.{ext}")).exists();
-    if !taken(&base) {
-        return (folder.join(format!("{base}.{ext}")), base);
+    if !file_named(folder, &base).exists() {
+        return (file_named(folder, &base), base);
     }
     (2..)
         .map(|n| format!("{base} {n}"))
-        .find(|name| !taken(name))
-        .map(|name| (folder.join(format!("{name}.{ext}")), name))
+        .find(|name| !file_named(folder, name).exists())
+        .map(|name| (file_named(folder, &name), name))
         .expect("a free name")
+}
+
+/// The storyboard file named `name` in `folder`. A "/" in the name is a
+/// ":" in the file's, as Finder writes it (and shows it as "/" again).
+fn file_named(folder: &Path, name: &str) -> PathBuf {
+    folder.join(format!("{}.{}", name.replace('/', ":"), pm_storyboard::EXTENSION))
+}
+
+/// Where the storyboard at `path` goes when it is named `name`, and the
+/// name it gets: beside it, numbered past any other file of that name, but
+/// never past itself (its own name in another case, on a volume that
+/// ignores case, is still its own).
+pub fn renamed(path: &Path, name: &str) -> (PathBuf, String) {
+    let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let ext = pm_storyboard::EXTENSION;
+    let base = name.trim().trim_end_matches(&format!(".{ext}")).trim().to_string();
+    let wanted = file_named(&folder, &base);
+    if !base.is_empty() && (wanted == path || same_file(&wanted, path)) {
+        return (wanted, base);
+    }
+    free_name(&folder, &base)
+}
+
+/// Whether two paths name one file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Duplicate: a copy of the storyboard at `path` beside it, a storyboard of
+/// its own ("<name> copy", numbered when that is taken; a new id; created
+/// now), written before it is returned. Read and write off the main thread.
+pub fn duplicate(doc: &Document, path: &Path) -> Result<(PathBuf, Document), Error> {
+    let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let stem = path.file_stem().map(|s| s.to_string_lossy().replace(':', "/"));
+    let (path, name) = free_name(&folder, &format!("{} copy", stem.unwrap_or_else(|| doc.name.clone())));
+    let fresh = Document::new(name);
+    let mut copy = doc.clone();
+    copy.id = fresh.id;
+    copy.name = fresh.name;
+    copy.created = fresh.created;
+    copy.save(&path)?;
+    Ok((path, copy))
 }
 
 #[cfg(test)]
@@ -291,6 +361,65 @@ mod tests {
     use super::*;
     // `gpui::*` brings GPUI's own `test` attribute; these are plain tests.
     use core::prelude::v1::test;
+
+    #[test]
+    fn a_storyboard_renamed_to_its_own_name_keeps_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = free_name(dir.path(), "Opening");
+        std::fs::write(&path, "{}").unwrap();
+        assert_eq!(renamed(&path, " Opening "), (path.clone(), "Opening".to_owned()));
+        assert_eq!(renamed(&path, "Opening.pmstoryboard").0, path);
+        // Another file's name is numbered past it.
+        std::fs::write(free_name(dir.path(), "Ending").0, "{}").unwrap();
+        assert_eq!(renamed(&path, "Ending").1, "Ending 2");
+        // A "/" is written as Finder writes it.
+        assert_eq!(
+            renamed(&path, "Act 1/2"),
+            (dir.path().join("Act 1:2.pmstoryboard"), "Act 1/2".to_owned())
+        );
+        // Its own name in capitals, where the volume ignores case (as a
+        // Mac's does), is still its own file.
+        let capitals = dir.path().join("OPENING.pmstoryboard");
+        if capitals.exists() {
+            assert_eq!(renamed(&path, "OPENING"), (capitals, "OPENING".to_owned()));
+        }
+    }
+
+    #[test]
+    fn a_duplicate_is_a_storyboard_of_its_own_beside_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = free_name(dir.path(), "Opening");
+        let mut doc = Document::new("Opening");
+        doc.save(&path).unwrap();
+        let (copy, made) = duplicate(&doc, &path).unwrap();
+        assert_eq!(copy, dir.path().join("Opening copy.pmstoryboard"));
+        assert_eq!(made.name, "Opening copy");
+        assert_ne!(made.id, doc.id);
+        assert_eq!(Document::load(&copy).unwrap().id, made.id);
+        // A second one is numbered.
+        let (again, made) = duplicate(&doc, &path).unwrap();
+        assert_eq!(again, dir.path().join("Opening copy 2.pmstoryboard"));
+        assert_eq!(made.name, "Opening copy 2");
+    }
+
+    #[test]
+    fn a_released_board_never_writes_its_file_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = Board::create(dir.path(), "Opening").unwrap();
+        let path = board.path().to_owned();
+        // What waits to be written is written as it lets go.
+        Arc::make_mut(&mut board.doc).name = "Waiting".into();
+        board.version += 1;
+        board.release().unwrap();
+        assert_eq!(Document::load(&path).unwrap().name, "Waiting");
+        // The file goes to the Trash: no later edit, flush or close brings it back.
+        std::fs::remove_file(&path).unwrap();
+        Arc::make_mut(&mut board.doc).name = "Later".into();
+        board.version += 1;
+        board.flush().unwrap();
+        drop(board);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn free_names_number_past_files_that_stand_there() {

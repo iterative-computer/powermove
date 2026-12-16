@@ -49,3 +49,12 @@ pub use ticket::{Ticket, Waker};
 pub fn host_time() -> f64 {
     objc2_quartz_core::CACurrentMediaTime()
 }
+
+/// What makes a temporary file's or folder's name its own, in this process
+/// and any other: the process id and a count. Requests running at once
+/// never write, rename or remove each other's.
+pub(crate) fn unique() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{n}", std::process::id())
+}

@@ -75,7 +75,13 @@ struct Waiting {
     priority: Priority,
     /// A worker is decoding it.
     started: bool,
+    /// The file changed after the worker began: it decodes the file again,
+    /// and what it read before is never kept or handed out.
+    changed: bool,
 }
+
+/// Reads a file for a bucket on a worker: `decode`, or a stand-in in tests.
+type Decoder = dyn Fn(&Media, &Path, u32) -> Result<Image> + Send + Sync;
 
 struct Inner {
     media: Media,
@@ -84,6 +90,7 @@ struct Inner {
     decoded: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
+    decode: Box<Decoder>,
 }
 
 /// Decodes images for the canvas. Clones share the pictures in memory and
@@ -103,6 +110,10 @@ impl Images {
     }
 
     pub fn with_budget(media: &Media, budget: usize, threads: usize) -> Self {
+        Self::with_decoder(media, budget, threads, Box::new(decode))
+    }
+
+    fn with_decoder(media: &Media, budget: usize, threads: usize, decode: Box<Decoder>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 media: media.clone(),
@@ -114,6 +125,7 @@ impl Images {
                 decoded: AtomicU64::new(0),
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
+                decode,
             }),
             pool: Arc::new(Pool::new("storyboard-images", threads)),
         }
@@ -164,6 +176,7 @@ impl Images {
                             promises: vec![promise],
                             priority,
                             started: false,
+                            changed: false,
                         },
                     );
                     true
@@ -185,9 +198,19 @@ impl Images {
         memory(&self.inner).nearest(path, lod::bucket(drawn))
     }
 
-    /// Lets go of the pictures of a file that changed.
+    /// Lets go of the pictures of a file that changed. A decode of it
+    /// already under way decodes it again, so the pictures it read before
+    /// never return to memory or reach a request.
     pub fn forget(&self, path: &Path) {
-        let gone = memory(&self.inner).forget(path);
+        let gone = {
+            let mut waiting = waiting(&self.inner);
+            for (key, w) in waiting.iter_mut() {
+                if w.started && key.path == path {
+                    w.changed = true;
+                }
+            }
+            memory(&self.inner).forget(path)
+        };
         drop(gone);
     }
 
@@ -239,20 +262,29 @@ fn run(inner: &Inner, key: &Key) {
         }
         w.started = true;
     }
-    let result = decode(&inner.media, &key.path, key.bucket);
-    if result.is_ok() {
-        inner.decoded.fetch_add(1, Ordering::Relaxed);
-    }
-    let (promises, gone) = {
+    let (result, promises, gone) = loop {
+        let result = (inner.decode)(&inner.media, &key.path, key.bucket);
+        if result.is_ok() {
+            inner.decoded.fetch_add(1, Ordering::Relaxed);
+        }
         let mut waiting = waiting(inner);
-        let gone = match &result {
-            Ok(image) => memory(inner).insert(key.clone(), image.clone()),
-            Err(_) => vec![],
-        };
-        (
-            waiting.remove(key).map(|w| w.promises).unwrap_or_default(),
-            gone,
-        )
+        match waiting.get_mut(key) {
+            Some(w) if w.changed => {
+                w.changed = false;
+                if w.promises.iter().all(|p| p.is_cancelled()) {
+                    waiting.remove(key);
+                    return;
+                }
+            }
+            _ => {
+                let gone = match &result {
+                    Ok(image) => memory(inner).insert(key.clone(), image.clone()),
+                    Err(_) => vec![],
+                };
+                let promises = waiting.remove(key).map(|w| w.promises).unwrap_or_default();
+                break (result, promises, gone);
+            }
+        }
     };
     drop(gone);
     for promise in promises {
@@ -600,5 +632,45 @@ mod tests {
         let again = images.request(&path, 64., Priority::Visible, None);
         assert!(again.is_ready(), "answered from memory");
         assert_eq!(images.stats().hits, 1);
+    }
+
+    #[test]
+    fn a_file_that_changes_while_it_decodes_is_decoded_again() {
+        let media = media();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edited.jpg");
+        halves(&path, 64, 64, 1);
+        // The first decode, once it has read the file, waits for the edit.
+        let (read, has_read) = std::sync::mpsc::channel();
+        let (edited, edit) = std::sync::mpsc::channel::<()>();
+        let edit = Mutex::new(Some(edit));
+        let images = Images::with_decoder(
+            &media,
+            DEFAULT_BUDGET,
+            1,
+            Box::new(move |media: &Media, path: &Path, bucket: u32| {
+                let image = decode(media, path, bucket);
+                if let Some(edit) = edit.lock().unwrap().take() {
+                    read.send(()).unwrap();
+                    edit.recv().unwrap();
+                }
+                image
+            }),
+        );
+        let wait = std::time::Duration::from_secs(5);
+        let before = images.request(&path, 64., Priority::Visible, None);
+        has_read.recv_timeout(wait).unwrap();
+        halves(&path, 48, 48, 1);
+        images.forget(&path);
+        let after = images.request(&path, 64., Priority::Visible, None);
+        edited.send(()).unwrap();
+        let image = after.wait_timeout(wait).unwrap().unwrap();
+        assert_eq!(image.source, (48, 48), "asked after the edit");
+        let image = before.wait_timeout(wait).unwrap().unwrap();
+        assert_eq!(image.source, (48, 48), "asked before, answered after");
+        let again = images.request(&path, 64., Priority::Visible, None);
+        assert!(again.is_ready(), "answered from memory");
+        assert_eq!(again.wait_timeout(wait).unwrap().unwrap().source, (48, 48));
+        assert_eq!(images.cached(&path, 64.).unwrap().source, (48, 48));
     }
 }

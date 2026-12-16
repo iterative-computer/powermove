@@ -81,7 +81,7 @@ fn simplify_keeps_the_ends_and_the_corners() {
         .map(|i| [f64::from(i), 0.001 * f64::from(i % 2), 0.5])
         .collect();
     assert_eq!(
-        freehand::simplify(&line, 0.25),
+        freehand::simplify(&line, 4., 0.25),
         [[0., 0., 0.5], [100., 0., 0.5]]
     );
     let corner = [
@@ -92,10 +92,10 @@ fn simplify_keeps_the_ends_and_the_corners() {
         [10., 10., 0.8],
     ];
     assert_eq!(
-        freehand::simplify(&corner, 0.25),
+        freehand::simplify(&corner, 4., 0.25),
         [[0., 0., 0.5], [10., 0., 0.6], [10., 10., 0.8]]
     );
-    assert_eq!(freehand::simplify(&corner[..2], 0.25), corner[..2]);
+    assert_eq!(freehand::simplify(&corner[..2], 4., 0.25), corner[..2]);
 }
 
 /// The farthest a point of either outline is from the other's edges.
@@ -128,7 +128,7 @@ fn a_baked_and_compacted_stroke_draws_like_the_live_one() {
     for (live, simulated) in [(mouse, true), (pen, false)] {
         let options = Options::live(4., &live);
         assert_eq!(options.simulate_pressure, simulated);
-        let stored = freehand::compact(&freehand::bake(&live, &options));
+        let stored = freehand::compact(&freehand::bake(&live, &options), 4.);
         assert!(
             stored.len() < live.len() / 3,
             "{} of {} points kept",
@@ -153,6 +153,50 @@ fn a_baked_and_compacted_stroke_draws_like_the_live_one() {
         assert!(
             apart < 0.5,
             "the stored stroke strays {apart} from the live one"
+        );
+    }
+}
+
+#[test]
+fn a_compacted_stroke_keeps_the_width_its_pressure_gave_it() {
+    let straight = |count: u32, pressure: fn(f64) -> f64| -> Vec<[f64; 3]> {
+        (0..=count)
+            .map(|i| f64::from(i) / f64::from(count))
+            .map(|t| [t * 300., 20., pressure(t)])
+            .collect()
+    };
+    let strokes = [
+        (
+            "pressed in the middle",
+            vec![[0., 20., 0.2], [150., 20., 1.], [300., 20., 0.2]],
+        ),
+        (
+            "pressed in the middle, finely sampled",
+            straight(240, |t| 0.2 + 0.8 * (t * std::f64::consts::PI).sin()),
+        ),
+        (
+            "pressed harder as it goes",
+            straight(100, |t| 0.2 + 0.6 * t),
+        ),
+        ("a quick mouse line", straight(40, |_| 0.5)),
+        ("a light tap", vec![[5., 5., 0.2]]),
+    ];
+    for (name, live) in strokes {
+        let options = Options::live(4., &live);
+        let stored = freehand::compact(&freehand::bake(&live, &options), 4.);
+        let drawn = freehand::outline(
+            &live,
+            &Options {
+                last: true,
+                ..options
+            },
+        );
+        let kept = freehand::outline(&stored, &Options::stored(4.));
+        let apart = distance_between(&drawn, &kept);
+        assert!(
+            apart < 0.5,
+            "{name}: the stored stroke ({} points) strays {apart} from the live one",
+            stored.len()
         );
     }
 }
