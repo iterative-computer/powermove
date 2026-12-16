@@ -293,37 +293,46 @@ pub struct EmptyState {
     pub title: &'static str,
     pub symbol: &'static str,
     pub detail: String,
-    pub action: Option<&'static str>,
+    /// The buttons under it, the first the primary: label and command, as
+    /// the header's Create menu has them.
+    pub actions: &'static [(&'static str, &'static str)],
 }
-/// v1.2.0's Home empty states (`emptyState` in `legacy/ui/projects.ts`).
+/// Home's empty states: v1.2.0's (`emptyState` in `legacy/ui/projects.ts`),
+/// naming storyboards beside projects now that Home lists both.
 pub fn empty_state(query: &Query) -> EmptyState {
     if !query.text.trim().is_empty() {
         EmptyState {
-            title: "No matching projects",
+            title: "No matches",
             symbol: "magnifyingglass",
             detail: "Try a different name.".into(),
-            action: None,
+            actions: &[],
         }
     } else if query.section == Section::Deleted {
         EmptyState {
             title: "Trash is empty",
             symbol: "trash",
             detail:
-                "Projects moved to Trash stay here for two weeks, until you restore or permanently delete them."
+                "Projects and storyboards you move to the Trash are listed here for two weeks, until you restore or delete them."
                     .into(),
-            action: None,
+            actions: &[],
         }
     } else {
         EmptyState {
-            title: "No projects yet",
+            title: "No projects or storyboards yet",
             symbol: "folder",
             detail:
-                "Projects keep the composition, layers, reusable sections and exports together."
+                "A project holds an edit: its compositions, layers and exports. A storyboard lays out the footage and ideas for one."
                     .into(),
-            action: Some("Create a project"),
+            actions: &CREATE_ACTIONS,
         }
     }
 }
+/// Home's ways to start something: the header's Create menu, and the
+/// buttons of an empty Home.
+pub const CREATE_ACTIONS: [(&str, &str); 2] = [
+    ("New Project", "newProject"),
+    ("New Storyboard", "newStoryboard"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {

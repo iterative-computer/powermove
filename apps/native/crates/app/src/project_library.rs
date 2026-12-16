@@ -61,10 +61,7 @@ const ACCOUNT_MENU: [Option<(&str, &str)>; 4] = [
 ];
 /// The header's Create menu: label and command. Each row shows the key
 /// its command has in the menu bar.
-const CREATE_MENU: [(&str, &str); 2] = [
-    ("New Project", "newProject"),
-    ("New Storyboard", "newStoryboard"),
-];
+const CREATE_MENU: [(&str, &str); 2] = crate::library_surface::model::CREATE_ACTIONS;
 /// A menu opened from one of Home's buttons: always the system's (NSMenu),
 /// hanging from its button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2522,12 +2519,17 @@ impl Render for ProjectLibrary {
                 .role(Role::Group)
                 .aria_label(state.title)
                 .child(kit.empty_state(state.symbol, state.title, &state.detail))
-                .when_some(state.action, |d, action| {
+                .when(!state.actions.is_empty(), |d| {
                     d.child(
-                        kit.button("home-create", action, Button::Primary, Some("plus"), None)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                (v.sink)(Outbound::Command("newProject"), cx)
-                            })),
+                        div().flex().gap(px(kit.t.space.sm)).children(
+                            state.actions.iter().enumerate().map(|(i, &(label, command))| {
+                                let style = if i == 0 { Button::Primary } else { Button::Neutral };
+                                kit.button(format!("home-create-{i}"), label, style, None, None)
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        (v.sink)(Outbound::Command(command), cx)
+                                    }))
+                            }),
+                        ),
                     )
                 })
                 .into_any_element(),

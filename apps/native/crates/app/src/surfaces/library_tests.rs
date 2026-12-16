@@ -110,16 +110,16 @@ fn format() -> Format {
 }
 
 #[test]
-fn all_empty_states_use_v1_home_copy() {
+fn empty_states_name_projects_and_storyboards_and_offer_both() {
     assert_eq!(
         empty_state(&Query::default()),
         EmptyState {
-            title: "No projects yet",
+            title: "No projects or storyboards yet",
             symbol: "folder",
             detail:
-                "Projects keep the composition, layers, reusable sections and exports together."
+                "A project holds an edit: its compositions, layers and exports. A storyboard lays out the footage and ideas for one."
                     .into(),
-            action: Some("Create a project")
+            actions: &[("New Project", "newProject"), ("New Storyboard", "newStoryboard")]
         }
     );
     assert_eq!(
@@ -131,9 +131,9 @@ fn all_empty_states_use_v1_home_copy() {
             title: "Trash is empty",
             symbol: "trash",
             detail:
-                "Projects moved to Trash stay here for two weeks, until you restore or permanently delete them."
+                "Projects and storyboards you move to the Trash are listed here for two weeks, until you restore or delete them."
                     .into(),
-            action: None
+            actions: &[]
         }
     );
     assert_eq!(
@@ -142,10 +142,10 @@ fn all_empty_states_use_v1_home_copy() {
             ..Default::default()
         }),
         EmptyState {
-            title: "No matching projects",
+            title: "No matches",
             symbol: "magnifyingglass",
             detail: "Try a different name.".into(),
-            action: None
+            actions: &[]
         }
     );
 }
