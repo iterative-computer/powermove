@@ -164,6 +164,38 @@ impl Panel {
             self.defer_save(now);
         }
     }
+    /// A direction the person was told to send again, after the run refused
+    /// it and the restart that would carry it failed: a recovery doesn't ask
+    /// it.
+    pub fn host_refused_direction(
+        &mut self,
+        thread: &str,
+        run: &str,
+        prompt: &str,
+        images: &[String],
+        now: u64,
+    ) {
+        let Some(s) = self.sessions.get_mut(thread) else {
+            return;
+        };
+        let direction = saved_direction(prompt, images);
+        let mut kept = false;
+        for saved in [&mut s.admitted_request, &mut s.resume_request]
+            .into_iter()
+            .flatten()
+            .filter(|saved| saved["request"]["run"] == run)
+        {
+            if let Some(directions) = saved["directions"].as_array_mut()
+                && let Some(at) = directions.iter().rposition(|told| *told == direction)
+            {
+                directions.remove(at);
+                kept = true;
+            }
+        }
+        if kept {
+            self.defer_save(now);
+        }
+    }
     pub fn recovery_provider(&self, thread: &str) -> Result<Provider> {
         let s = self.session(thread)?;
         let saved = s.admitted_request.as_ref().ok_or(Error::Stale)?;
@@ -332,6 +364,59 @@ mod tests {
         p.save(&mut store, 1).unwrap();
         let restored = Panel::load(&mut store, "p", "blank", 2).unwrap();
         (store, restored)
+    }
+    /// Subagent 3, round six: a saved request kept every direction its run
+    /// was given whole. It keeps a long file as where its text is, the
+    /// newest directions that fit with how many it left out, and none the
+    /// person was told to send again.
+    #[test]
+    fn a_saved_request_keeps_the_newest_directions_and_no_refused_one() {
+        let mut store = Memory::default();
+        let mut p = Panel::load(&mut store, "p", "t", 0).unwrap();
+        p.draft_mut("t")
+            .unwrap()
+            .insert_text("original task", 1, false);
+        p.submit("t", "old", "original-request", 1).unwrap();
+        let settings = p.session("t").unwrap().settings.clone();
+        let notes = "a".repeat(pm_agents::context::KEPT_FILE_TEXT + 1);
+        let req = Request {
+            run: "old".into(),
+            prompt: "original task".into(),
+            provider: Provider::Claude,
+            model: None,
+            effort: None,
+            access: settings.access,
+            approval: ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: "/synthetic".into(),
+            images: vec![],
+            files: vec![json!({"name":"notes.txt","content":notes,"path":"/synthetic/notes.txt"})],
+            role: None,
+            project: Some("p".into()),
+        };
+        p.host_admitted_request("t", "old", &req, &settings)
+            .unwrap();
+        let file = &p.sessions["t"].admitted_request.as_ref().unwrap()["request"]["files"][0];
+        assert_eq!(file["content"], Value::Null);
+        assert_eq!(file["path"], "/synthetic/notes.txt");
+        let words = |i: usize| format!("{i}{}", "b".repeat(200 * 1024));
+        for i in 0..6 {
+            p.host_accepted_direction("t", "old", &words(i), &[], 2);
+        }
+        let told = |p: &Panel| {
+            let saved = p.sessions["t"].admitted_request.clone().unwrap();
+            let firsts = saved["directions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| &d["prompt"].as_str().unwrap()[..1])
+                .collect::<String>();
+            (firsts, saved["directionsDropped"].clone())
+        };
+        assert_eq!(told(&p), ("12345".into(), json!(1)));
+        p.host_refused_direction("t", "old", &words(4), &[], 3);
+        assert_eq!(told(&p), ("1235".into(), json!(1)));
+        p.save(&mut store, 4).unwrap();
     }
     #[test]
     fn saved_work_summary_keeps_same_run_steering_checkpoints_and_excludes_failures() {

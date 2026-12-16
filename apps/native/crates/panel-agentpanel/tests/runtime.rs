@@ -1436,35 +1436,38 @@ fn a_stop_or_a_close_after_the_turn_settled_keeps_its_answer() {
 /// words it started with, and nothing else the thread keeps carried blue. A
 /// direction the run takes, live or by restarting its turn, is saved with
 /// that request, as it was sent.
+/// The run's request, as the host admits it before launching it.
+fn admit_for_recovery(panel: &mut Panel, temp: &Temp) {
+    let settings = panel.session("t").unwrap().settings.clone();
+    let request = pm_agents::launch::Request {
+        run: "run".into(),
+        prompt: "Original brief".into(),
+        provider: settings.provider,
+        model: None,
+        effort: None,
+        access: settings.access,
+        approval: settings.approval,
+        computer_consent: false,
+        workspace: temp.0.clone(),
+        images: vec![],
+        role: None,
+        files: vec![],
+        project: None,
+    };
+    panel
+        .host_admitted_request("t", "run", &request, &settings)
+        .unwrap();
+}
+/// The request saved for the run's recovery.
+fn saved_for_recovery(store: &Memory) -> Value {
+    store.data["agentThreads.p"]["threads"][0]["nativeRunRequest"].clone()
+}
 #[test]
 fn a_direction_the_turn_took_is_saved_with_its_request_for_recovery() {
-    let admit = |panel: &mut Panel, temp: &Temp| {
-        let settings = panel.session("t").unwrap().settings.clone();
-        let request = pm_agents::launch::Request {
-            run: "run".into(),
-            prompt: "Original brief".into(),
-            provider: settings.provider,
-            model: None,
-            effort: None,
-            access: settings.access,
-            approval: settings.approval,
-            computer_consent: false,
-            workspace: temp.0.clone(),
-            images: vec![],
-            role: None,
-            files: vec![],
-            project: None,
-        };
-        panel
-            .host_admitted_request("t", "run", &request, &settings)
-            .unwrap();
-    };
-    let saved =
-        |store: &Memory| store.data["agentThreads.p"]["threads"][0]["nativeRunRequest"].clone();
     // Live, on a harness that reads a word mid-turn.
     let temp = Temp::new();
     let (mut store, mut panel, effect) = setup();
-    admit(&mut panel, &temp);
+    admit_for_recovery(&mut panel, &temp);
     let mut runs = ProviderRuns::default();
     runs.start(&mut panel, &mut store, &effect, 10, || {
         Ok(peer(&temp, "claude-tool-steer"))
@@ -1489,15 +1492,18 @@ fn a_direction_the_turn_took_is_saved_with_its_request_for_recovery() {
     drain(&mut runs, &mut panel, &mut store, |p| {
         p.session("t").unwrap().run.is_none()
     });
-    assert_eq!(saved(&store)["request"]["prompt"], "Original brief");
     assert_eq!(
-        saved(&store)["directions"],
+        saved_for_recovery(&store)["request"]["prompt"],
+        "Original brief"
+    );
+    assert_eq!(
+        saved_for_recovery(&store)["directions"],
         json!([{"prompt":"Make it blue","images":[]}])
     );
     // By restarting the turn, where the harness can't (`codex exec`).
     let temp = Temp::new();
     let (mut store, mut panel, effect) = setup();
-    admit(&mut panel, &temp);
+    admit_for_recovery(&mut panel, &temp);
     let handle = transport::spawn(
         spec(&temp, "idle"),
         Machine::CodexExec {
@@ -1541,7 +1547,7 @@ fn a_direction_the_turn_took_is_saved_with_its_request_for_recovery() {
     .unwrap();
     panel.save(&mut store, 13).unwrap();
     assert_eq!(
-        saved(&store)["directions"],
+        saved_for_recovery(&store)["directions"],
         json!([{"prompt":"Make it blue","images":["blue.png"]}])
     );
 }
@@ -1705,6 +1711,105 @@ fn rejected_steer_with_failed_restart_reports_a_quiet_notice() {
     assert!(rows.contains("synthetic restart refused"));
     assert!(rows.contains("Please send it again"));
     assert!(panel.session("t").unwrap().run.is_some());
+}
+
+/// Subagent 3, round six: a direction the run refused, whose restart then
+/// failed too, stayed saved with the turn's request while the person was
+/// told to send it again, so a recovery would ask it anyway, and so would
+/// the turn's next restart. Neither does; one a restart carries is saved,
+/// once.
+#[test]
+fn a_direction_the_person_is_told_to_send_again_is_not_asked_later() {
+    let refusing = |temp: &Temp| {
+        transport::spawn(
+            spec(temp, "idle"),
+            Machine::Claude(claude::Client::new(
+                "other-run".into(),
+                Authority::new(Access::Editor, ApprovalMode::Auto, false).unwrap(),
+                0,
+            )),
+            vec![],
+        )
+    };
+    let temp = Temp::new();
+    let (mut store, mut panel, effect) = setup();
+    admit_for_recovery(&mut panel, &temp);
+    let mut runs = ProviderRuns::default();
+    let handle = refusing(&temp);
+    runs.start(&mut panel, &mut store, &effect, 10, || Ok(handle))
+        .unwrap();
+    panel
+        .draft_mut("t")
+        .unwrap()
+        .insert_text("Make it blue", 11, false);
+    let steer = panel.submit("t", "run", "direction", 12).unwrap();
+    runs.steer(
+        &mut panel,
+        &mut store,
+        &steer,
+        12,
+        "Make it blue".into(),
+        vec!["blue.png".into()],
+        Box::new(|| Err(Error::Host("synthetic restart refused".into()))),
+    )
+    .unwrap();
+    drain(&mut runs, &mut panel, &mut store, |p| {
+        format!("{:?}", p.session("t").unwrap().trace.rows).contains("Please send it again")
+    });
+    panel.save(&mut store, 13).unwrap();
+    assert_eq!(saved_for_recovery(&store)["directions"], json!([]));
+    let next = runs.continued_request("run", "Keep it short").unwrap();
+    assert!(!next.contains("Make it blue"), "{next}");
+    // Refused, then carried by the restart.
+    let temp = Temp::new();
+    let (mut store, mut panel, effect) = setup();
+    admit_for_recovery(&mut panel, &temp);
+    let mut runs = ProviderRuns::default();
+    let handle = refusing(&temp);
+    runs.start(&mut panel, &mut store, &effect, 10, || Ok(handle))
+        .unwrap();
+    panel
+        .draft_mut("t")
+        .unwrap()
+        .insert_text("Make it blue", 11, false);
+    let steer = panel.submit("t", "run", "direction", 12).unwrap();
+    let restarted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let called = restarted.clone();
+    let restart_spec = spec(&temp, "idle");
+    runs.steer(
+        &mut panel,
+        &mut store,
+        &steer,
+        12,
+        "Make it blue".into(),
+        vec!["blue.png".into()],
+        Box::new(move || {
+            called.store(true, Ordering::SeqCst);
+            Ok(transport::spawn(
+                restart_spec,
+                Machine::Claude(claude::Client::new(
+                    "run".into(),
+                    Authority::new(Access::Editor, ApprovalMode::Auto, false).unwrap(),
+                    0,
+                )),
+                vec![],
+            ))
+        }),
+    )
+    .unwrap();
+    let end = Instant::now() + Duration::from_secs(3);
+    while !restarted.load(Ordering::SeqCst) && Instant::now() < end {
+        runs.poll(&mut panel, &mut store, 13, 256).unwrap();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(restarted.load(Ordering::SeqCst));
+    panel.save(&mut store, 14).unwrap();
+    assert_eq!(
+        saved_for_recovery(&store)["directions"],
+        json!([{"prompt":"Make it blue","images":["blue.png"]}])
+    );
+    let next = runs.continued_request("run", "Keep it short").unwrap();
+    assert!(next.contains("Make it blue\n\nKeep it short"), "{next}");
 }
 
 #[test]
