@@ -1,0 +1,279 @@
+{
+  "format": "powermove.storyboard",
+  "version": 1,
+  "id": "Sb4k9QzX",
+  "name": "ENT",
+  "created": "2026-12-16T09:00:00Z",
+  "modified": "2026-12-16T09:12:44Z",
+  "model": {
+    "provider": "aero",
+    "model": "gpt-6.3-astra",
+    "label": "GPT-6.3 Astra",
+    "effort": "high",
+    "image": "gpt-image-2.6-sunburst",
+    "reasoningSummary": "auto"
+  },
+  "view": {
+    "x": 640,
+    "y": 360.5,
+    "zoom": 0.75
+  },
+  "elements": [
+    {
+      "id": "F0rm1d00",
+      "type": "frame",
+      "x": 0,
+      "y": 0,
+      "w": 1200,
+      "h": 700,
+      "title": "Scene 1 — Arrival",
+      "fill": "#1C1C1E"
+    },
+    {
+      "id": "a1B2c3D4",
+      "type": "footage",
+      "x": 40,
+      "y": 60,
+      "w": 480,
+      "h": 270,
+      "frame": "F0rm1d00",
+      "name": "Arrival, wide",
+      "media": {
+        "path": "/Volumes/Shoot/ENT/arrival.mov",
+        "duration": 12.48,
+        "width": 3840,
+        "height": 2160,
+        "fps": 23.976,
+        "audio": true,
+        "codec": "hevc"
+      },
+      "in": 2,
+      "out": 8.5,
+      "poster": 3.2,
+      "grade": "warm"
+    },
+    {
+      "id": "n0t3n0t3",
+      "type": "note",
+      "x": 560,
+      "y": 60,
+      "w": 240,
+      "h": 240,
+      "frame": "F0rm1d00",
+      "text": "Slow push in on the door.\nHold on the handle.",
+      "color": "yellow"
+    },
+    {
+      "id": "F0rm2d00",
+      "type": "frame",
+      "x": 1400,
+      "y": 0,
+      "w": 1200,
+      "h": 700,
+      "title": "Scene 2 — Kitchen"
+    },
+    {
+      "id": "sk3tch01",
+      "type": "sketch",
+      "x": 1440,
+      "y": 60,
+      "w": 200,
+      "h": 120,
+      "frame": "F0rm2d00",
+      "locked": true,
+      "strokes": [
+        {
+          "points": [
+            [0, 0, 0.5],
+            [10.25, 4, 0.6],
+            [20, 10, 0.7]
+          ],
+          "color": "#F2F2F2",
+          "width": 3,
+          "tool": "pencil"
+        }
+      ]
+    },
+    {
+      "id": "y0utub3x",
+      "type": "youtube",
+      "x": 1440,
+      "y": 300,
+      "w": 480,
+      "h": 270,
+      "frame": "F0rm2d00",
+      "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "video": "dQw4w9WgXcQ",
+      "title": "Reference: kitchen blocking",
+      "channel": "Jude",
+      "duration": 212,
+      "thumbnail": "/Volumes/Shoot/ENT/Storyboard/dQw4w9WgXcQ.jpg",
+      "download": "none"
+    },
+    {
+      "id": "i1m2g3h4",
+      "type": "image",
+      "x": 0,
+      "y": 900,
+      "w": 480,
+      "h": 270,
+      "media": {
+        "path": "/Volumes/Shoot/ENT/Storyboard/redraw.png",
+        "width": 1536,
+        "height": 864
+      },
+      "generated": {
+        "prompt": "A rain-soaked doorway at night, warm light inside",
+        "model": "gpt-image-2.6-sunburst",
+        "provider": "aero",
+        "from": "F0rm1d00",
+        "at": "2026-12-16T09:10:00Z"
+      }
+    },
+    {
+      "id": "h7m1p4g3",
+      "type": "html",
+      "x": 600,
+      "y": 900,
+      "w": 480,
+      "h": 300,
+      "media": {
+        "path": "/Volumes/Shoot/ENT/site/index.html"
+      },
+      "viewport": {
+        "w": 1440,
+        "h": 900
+      },
+      "snapshot": "/Volumes/Shoot/ENT/site/snapshot.png"
+    },
+    {
+      "id": "f1l3f1l3",
+      "type": "file",
+      "x": 1200,
+      "y": 900,
+      "w": 240,
+      "h": 240,
+      "media": {
+        "path": "/Volumes/Shoot/ENT/brief.pdf",
+        "kind": "PDF document",
+        "size": 482113
+      }
+    },
+    {
+      "id": "t3xt0001",
+      "type": "text",
+      "x": 0,
+      "y": -120,
+      "w": 320,
+      "h": 80,
+      "text": "ENT",
+      "size": 64,
+      "weight": "bold",
+      "color": "#F2F2F2",
+      "align": "left"
+    },
+    {
+      "id": "s4ap3001",
+      "type": "shape",
+      "x": 1600,
+      "y": 900,
+      "w": 200,
+      "h": 160,
+      "shape": "diamond",
+      "fill": null,
+      "stroke": "#FF9F0A",
+      "strokeWidth": 2,
+      "text": "Cut here?"
+    },
+    {
+      "id": "arr0w001",
+      "type": "arrow",
+      "x": 1199,
+      "y": 344,
+      "w": 202,
+      "h": 12,
+      "from": {
+        "element": "F0rm1d00",
+        "side": "right"
+      },
+      "to": {
+        "element": "F0rm2d00",
+        "offset": 0.5
+      },
+      "style": "curved",
+      "label": "the knock"
+    },
+    {
+      "id": "arr0w002",
+      "type": "arrow",
+      "x": 1699,
+      "y": 1059,
+      "w": 302,
+      "h": 242,
+      "from": {
+        "element": "s4ap3001"
+      },
+      "to": {
+        "x": 2000,
+        "y": 1300
+      },
+      "style": "straight",
+      "color": "#FF9F0A"
+    }
+  ],
+  "comments": [
+    {
+      "id": "C0mm3nt1",
+      "on": {
+        "element": "a1B2c3D4",
+        "x": 0.92,
+        "y": 0.08
+      },
+      "resolved": false,
+      "messages": [
+        {
+          "id": "M3ss4g31",
+          "author": {
+            "kind": "person",
+            "name": "Jude"
+          },
+          "text": "Make this shorter; it drags after the knock.",
+          "at": "2026-12-16T09:11:00Z"
+        },
+        {
+          "id": "M3ss4g32",
+          "author": {
+            "kind": "agent",
+            "name": "Powermove Agent",
+            "model": "gpt-6.3-astra"
+          },
+          "text": "Trimmed to 2.0–8.5 s.",
+          "at": "2026-12-16T09:12:00Z",
+          "reactions": []
+        }
+      ]
+    },
+    {
+      "id": "C0mm3nt2",
+      "on": {
+        "x": 2100,
+        "y": -40
+      },
+      "resolved": true,
+      "messages": [
+        {
+          "id": "M3ss4g33",
+          "author": {
+            "kind": "person",
+            "name": "Jude"
+          },
+          "text": "Leave room for the title card here.",
+          "at": "2026-12-16T09:12:30Z"
+        }
+      ]
+    }
+  ],
+  "board": {
+    "background": "dots"
+  }
+}
