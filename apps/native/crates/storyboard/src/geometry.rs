@@ -11,7 +11,7 @@ use kurbo::{
     CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveExtrema, PathSeg, Point, Rect, Vec2,
 };
 
-use crate::model::{Arrow, ArrowStyle, Document, Element, End, Kind, Side};
+use crate::model::{Anchor, Arrow, ArrowStyle, Document, Element, End, Kind, Side};
 
 /// The stroke width arrows are drawn and hit with, in canvas units.
 pub const ARROW_WIDTH: f64 = 2.;
@@ -286,12 +286,24 @@ pub fn union(document: &Document, ids: impl IntoIterator<Item = crate::Id>) -> O
         .reduce(|a, b| a.union(b))
 }
 
-/// The box round everything on the canvas, for zoom to fit.
+/// The box round everything on the canvas, for zoom to fit and a picture
+/// of the whole board: every element, and the point of every open thread
+/// pinned to the canvas (a thread on an element sits inside it; a resolved
+/// one is hidden).
 pub fn content_bounds(document: &Document) -> Option<Rect> {
+    let pins = document
+        .comments()
+        .iter()
+        .filter(|c| !c.resolved)
+        .filter_map(|c| match c.on {
+            Anchor::Canvas { x, y, .. } => Some(Rect::new(x, y, x, y)),
+            Anchor::Element { .. } => None,
+        });
     document
         .elements()
         .iter()
         .map(bounds)
+        .chain(pins)
         .reduce(|a, b| a.union(b))
 }
 
