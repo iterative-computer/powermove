@@ -102,6 +102,67 @@ Open:
   instructions, and user MCP servers and skills aren't shared into the homes.
 - Project access has no OS confinement host for Compatible-only workspace tools.
 
+## Project memory, sessions and one reply (2026-12-16)
+
+**Project memory** belongs to the project: its document's `memory` notes
+(`pm_model::memory`). Settings › Project lists and edits them, and Use Project
+Memory turns them off. No global memory file exists. The kinds are goal,
+constraint, fact, decision, rejected, feedback and open. `fact` (what footage
+shows or says and where its beats are, names, brand values) is native-only, so
+`mcp/fixtures/memory-native-catalog.json` replaces main's `project_memory`
+description.
+
+- Every new send gets a PROJECT MEMORY block in its observation, whether it runs on
+  Aero, Codex or Claude Code. Steers don't. `builtins::agent_context::memory`
+  reads the notes and `pm_agents::context::memory` writes the block. Its order is
+  the newest goal, then rules, open work, facts, and decisions, feedback and
+  turned-down ideas. Each section runs newest first and each line ends in its
+  `[id]`. The block stays within 6,000 characters. What doesn't fit is counted
+  and left to `pm.project.memory()`. Resolved open work and notes without an id
+  or text are left out.
+- Agents keep notes with `pm.project.remember({ kind, text, why })` in a script,
+  which Aero routes as project › memory. They fix or drop a note with
+  `{ operation: "update" | "remove", id }`. `agent/instructions.md` says what's
+  worth keeping. The call's trace reads "Remember: <text>".
+- A turn that kept notes shows a Remembered row under its reply
+  (`present.ts` `rememberedNotes`). The row opens Settings › Project.
+
+**Sessions.** A thread's next run continues the provider session that saw its
+latest run. It no longer starts from zero on every message.
+
+- `agent_host::keep_thread_session` saves the session a Codex or Claude Code run
+  reports. It uses the shipped `session-v2[-provider]-<authority>.txt` beside
+  the thread's workspace. At launch, `thread_session` reads that file and deletes
+  the thread's other session files, because they never saw this run. Aero keeps
+  its own journal. Composition editor runs and recovery launches keep no session
+  and continue none.
+- A continued run (`launch::Resume`) gets this request with its observation,
+  without the thread history. Codex Project and Full access threads are no longer
+  ephemeral, so the next run resumes them with `thread/resume`. If Codex no
+  longer has the thread, a new thread runs the whole request with its history
+  (`codex::Run::fresh_prompt`). Claude Code resumes with `--resume <id>` only
+  when the transcript is in the run's config home
+  (`projects/<cwd>/<id>.jsonl`). Otherwise the run starts a new session from the
+  history.
+
+**One reply.** A turn ends on one reply, and host checks never add a second
+(`builtins/src/agent_completion.rs`).
+
+- After an editing turn, Powermove runs its checks: media, extensions, window
+  health and the interface gate. Captured frames alone never start another pass.
+- When checks fail on changed work, the run's own session continues, for at most
+  three passes. Each pass gets a POWERMOVE CHECKS brief that names only what
+  failed. Interface work also gets the real window. A run with no session to
+  continue starts a new one with the original request. The repair's reply
+  replaces the earlier one: the panel shows only a turn's last text step as its
+  reply (`present.ts` `trailing`).
+- Checks that still fail after the last pass become one quiet line on the
+  result: "A check didn't pass: Final frames: render failed. Your edits are
+  kept."
+- Each provider message streams into the live reply verbatim. Messages the
+  provider separates never run together, and the answer's end closes the live
+  text row (`panel-agentpanel/src/activity.rs`).
+
 The sections below are older dated notes.
 
 `apps/native/crates/agents` is `pm-agents`, a Linux-testable Rust service library.
@@ -124,8 +185,9 @@ No Electron code is pruned: its consumers still exist.
 - `codex::Client` is a deterministic App Server state machine. It initializes with
   the shipped experimental question capability, sends `initialized`, starts an
   ephemeral read-only editor thread, starts/steers/interrupts turns, multiplexes
-  request IDs and scopes notifications to thread/turn IDs. Explicit thread resume
-  is separate from normal editor runs: the latter already carry bounded history.
+  request IDs and scopes notifications to thread/turn IDs. Project and Full
+  access threads are kept, and a panel thread's next run resumes them (see
+  Sessions above). Editor runs carry bounded history instead.
   Client RPC timeouts are 30 seconds; turn timeouts are one hour.
 - `claude::Client` handles stream-json, structured results, streamed-tool updates,
   stream/full-message deduplication, retry and compaction housekeeping, stdio
