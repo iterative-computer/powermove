@@ -13,7 +13,8 @@
 use super::*;
 use crate::library_surface::storyboards::OpenBoards;
 use pm_services::ServiceErrorCode;
-use pm_storyboard::Document;
+use pm_storyboard::{Document, Kind, Op};
+use pm_storyboard_view::{camera::Rect, geometry};
 use std::{
     collections::{HashSet, VecDeque},
     path::Path,
@@ -24,7 +25,7 @@ use std::{
 const WIDTH: u32 = 640;
 /// What a stamp says drew its picture: one drawn by another build shows
 /// until the board is drawn again.
-const FORMAT: &str = "storyboard pictures 1";
+const FORMAT: &str = "storyboard pictures 2";
 /// The stamp of a board with nothing on it: no picture is kept.
 const EMPTY: &str = "empty";
 /// How long a picture may take: the images on the board decode first.
@@ -35,8 +36,50 @@ const BREATH: Duration = Duration::from_millis(120);
 const MAIN_WAIT: Duration = Duration::from_secs(10);
 /// The faint mark on a storyboard's card while its picture is on its way.
 const MARK: &str = "rectangle.on.rectangle.angled";
+const NOTE_GROUP_GAP: f64 = 48.;
 /// The canvas's ground, under a storyboard's picture.
 pub(super) const GROUND: u32 = pm_storyboard_view::theme::CANVAS;
+
+/// The first cluster in canvas reading order, on a board made only of notes.
+/// Other clusters stay out of the preview, including in its extra side room.
+fn poster_subject(doc: Arc<Document>) -> (Arc<Document>, Option<Rect>) {
+    let elements = doc.elements();
+    if elements.iter().any(|e| !matches!(e.kind, Kind::Note(_))) {
+        return (doc, None);
+    }
+    let mut notes: Vec<_> = elements.iter().map(|e| (e.id, geometry::element_rect(e))).collect();
+    let Some((first, _)) = notes.iter().enumerate()
+        .min_by(|(_, (_, a)), (_, (_, b))| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)))
+    else {
+        return (doc, None);
+    };
+    let (_, bounds) = notes.swap_remove(first);
+    let mut group = vec![bounds];
+    let mut bounds = bounds;
+    let mut at = 0;
+    while let Some(note) = group.get(at).copied() {
+        let near = note.inset(-NOTE_GROUP_GAP);
+        notes.retain(|(_, rect)| {
+            if !near.intersects(rect) {
+                return true;
+            }
+            group.push(*rect);
+            bounds = bounds.union(rect);
+            false
+        });
+        at += 1;
+    }
+    if notes.is_empty() {
+        return (doc, Some(bounds));
+    }
+    let mut preview = (*doc).clone();
+    let ops: Vec<_> = notes.into_iter().map(|(id, _)| Op::Remove { id }).collect();
+    if preview.apply(&ops).is_ok() {
+        (Arc::new(preview), Some(bounds))
+    } else {
+        (doc, None)
+    }
+}
 
 /// Work the library's worker hands to the main thread.
 pub(super) type MainCall = Box<dyn FnOnce(&mut App) + Send>;
@@ -280,6 +323,7 @@ impl ProjectLibrary {
             return;
         };
         self.pictures.drawing = true;
+        let inset = f64::from(self.tokens.space.lg);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(BREATH).await;
             let open = cx.update(|cx| {
@@ -298,7 +342,8 @@ impl ProjectLibrary {
                 // Only a board with nothing on it, not even a comment, is empty.
                 Some(doc) if doc.elements().is_empty() && doc.comments().is_empty() => Some(None),
                 Some(doc) => {
-                    let answer = cx.update(|cx| crate::storyboard_store::thumbnail(doc, WIDTH, cx));
+                    let (doc, crop) = cx.background_executor().spawn(async move { poster_subject(doc) }).await;
+                    let answer = cx.update(|cx| crate::storyboard_store::thumbnail(doc, WIDTH, crop.map(|rect| (rect, inset)), cx));
                     cx.background_executor()
                         .spawn(async move { answer.recv_timeout(PICTURE_WAIT).ok()?.ok() })
                         .await
@@ -429,5 +474,46 @@ impl ProjectLibrary {
                         inset: true,
                     }]),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+    use pm_storyboard::{Element, Id, Note};
+
+    #[test]
+    fn a_note_poster_shows_the_first_group_without_changing_the_board() {
+        let mut doc = Document::new("Notes");
+        let notes = [(2000., 98.), (280., 52.), (20., 20.), (540., 80.)];
+        let ops = notes.map(|(x, y)| Op::Add {
+            element: Element::new(Id::random(), x, y, 240., 240., Kind::Note(Note::default())),
+            index: None,
+        });
+        doc.apply(&ops).unwrap();
+        let doc = Arc::new(doc);
+        let (preview, crop) = poster_subject(doc.clone());
+        assert_eq!(crop, Some(Rect::new(20., 20., 760., 300.)));
+        assert_eq!(preview.elements().len(), 3);
+        assert_eq!(doc.elements().len(), 4);
+        assert_eq!(preview.view, doc.view);
+    }
+
+    #[test]
+    fn a_lone_note_is_the_whole_crop_and_other_boards_keep_their_normal_poster() {
+        let mut doc = Document::new("Note");
+        let note = Element::new(Id::random(), 25., 60., 100., 800., Kind::Note(Note::default()));
+        let bounds = geometry::element_rect(&note);
+        doc.apply(&[Op::Add { element: note, index: None }]).unwrap();
+        let (same, crop) = poster_subject(Arc::new(doc));
+        assert_eq!(crop, Some(bounds));
+        let mut mixed = (*same).clone();
+        mixed.apply(&[Op::Add {
+            element: Element::new(Id::random(), 0., 0., 60., 60., Kind::Shape(Default::default())),
+            index: None,
+        }]).unwrap();
+        assert_eq!(poster_subject(Arc::new(mixed)).1, None);
+        assert_eq!(poster_subject(Arc::new(Document::new("Empty"))).1, None);
     }
 }

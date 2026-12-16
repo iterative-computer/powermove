@@ -40,6 +40,7 @@ struct PictureCall {
     doc: Arc<Document>,
     rect: Rect,
     pixels: (u32, u32),
+    margin: Option<f64>,
     reply: mpsc::SyncSender<pm_mcp::Result<api::View>>,
     receiving: Weak<()>,
 }
@@ -138,11 +139,12 @@ fn ask_picture(
     doc: Arc<Document>,
     rect: Rect,
     pixels: (u32, u32),
+    margin: Option<f64>,
     cx: &mut App,
 ) -> PictureAnswer {
     let (reply, receiver) = mpsc::sync_channel(1);
     let receiving = Arc::new(());
-    cx.default_global::<Store>().pictures.push(PictureCall { doc, rect, pixels, reply, receiving: Arc::downgrade(&receiving) });
+    cx.default_global::<Store>().pictures.push(PictureCall { doc, rect, pixels, margin, reply, receiving: Arc::downgrade(&receiving) });
     cx.refresh_windows();
     PictureAnswer { receiver, _receiving: receiving }
 }
@@ -153,20 +155,22 @@ fn ask_picture(
 pub(crate) fn picture(doc: Arc<Document>, width: u32, cx: &mut App) -> PictureAnswer {
     let rect = snapshot::subject(&doc, &Subject::Board).unwrap_or_default();
     let pixels = snapshot::pixels(&rect, width);
-    ask_picture(doc, rect, pixels, cx)
+    ask_picture(doc, rect, pixels, None, cx)
 }
 
 /// The least of the canvas a card's picture shows, so a board with little
 /// on it reads as a board and not as a close-up of one note.
 const CARD_LEAST: f64 = 960.;
 
-/// Home's picture of `doc`: everything on it in a card's 16:9 shape,
-/// `width` pixels wide, on the canvas's ground. Wait for it off the main
-/// thread.
-pub(crate) fn thumbnail(doc: Arc<Document>, width: u32, cx: &mut App) -> PictureAnswer {
-    let rect = card(snapshot::subject(&doc, &Subject::Board).unwrap_or_default());
-    let pixels = snapshot::pixels(&rect, width);
-    ask_picture(doc, rect, pixels, cx)
+/// Home's 16:9 picture, optionally framing a note group with its own inset.
+/// Wait for it off the main thread.
+pub(crate) fn thumbnail(doc: Arc<Document>, width: u32, crop: Option<(Rect, f64)>, cx: &mut App) -> PictureAnswer {
+    let (rect, margin) = match crop {
+        Some((group, margin)) => (group, Some(margin)),
+        None => (card(snapshot::subject(&doc, &Subject::Board).unwrap_or_default()), None),
+    };
+    let pixels = snapshot::pixels(&Rect::new(0., 0., 16., 9.), width);
+    ask_picture(doc, rect, pixels, margin, cx)
 }
 
 /// `content` grown about its centre to a card's 16:9 shape, at least
@@ -210,7 +214,10 @@ fn paint_pictures(window: &mut Window, cx: &mut App) {
         if !call.wanted() {
             continue;
         }
-        let painted = painter.update(cx, |p, cx| p.paint(&call.doc, &call.rect, call.pixels, window, cx));
+        let painted = painter.update(cx, |p, cx| match call.margin {
+            Some(margin) => p.paint_with_margin(&call.doc, &call.rect, call.pixels, margin, window, cx),
+            None => p.paint(&call.doc, &call.rect, call.pixels, window, cx),
+        });
         if !call.wanted() {
             continue;
         }
@@ -510,7 +517,7 @@ impl StoryboardHost for Agents {
         let rect = snapshot::subject(&doc, &subject)
             .ok_or_else(|| api::not_found("That isn’t on this storyboard."))?;
         let pixels = snapshot::pixels(&rect, width.unwrap_or(snapshot::WIDTH));
-        let answer = self.on_main(WAIT, move |cx| Ok(ask_picture(doc, rect, pixels, cx)))?;
+        let answer = self.on_main(WAIT, move |cx| Ok(ask_picture(doc, rect, pixels, None, cx)))?;
         answer.recv_timeout(PICTURE_WAIT).map_err(|_| {
             pm_mcp::Error::invalid(
                 "Powermove couldn’t draw the storyboard in time: no window drew a frame. Bring Powermove forward and try again.",
