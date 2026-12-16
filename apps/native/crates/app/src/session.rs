@@ -822,6 +822,9 @@ impl pm_shell::integration::Integration for Bridge {
             v.page_element(w, cx).or_else(|| v.home_element(w, cx))
         })
     }
+    fn home_under_toolbar(&self, cx: &App) -> bool {
+        self.0.read(cx).storyboard_in_front()
+    }
     fn action_toast(&self, cx: &mut App) -> Option<AnyElement> {
         self.0
             .read(cx)

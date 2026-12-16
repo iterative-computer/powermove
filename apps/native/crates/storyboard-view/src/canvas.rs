@@ -65,6 +65,9 @@ pub struct Canvas {
     pub(crate) camera: Camera,
     /// The camera has been placed for the board (its saved view, or a fit).
     placed: bool,
+    /// How much of the view's top a bar floating over the board covers: a
+    /// fit frames the board below it.
+    top_inset: f64,
     /// Where the canvas was last painted, in the window.
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) tool: Tool,
@@ -185,6 +188,7 @@ impl Canvas {
             focus: cx.focus_handle(),
             camera: Camera::default(),
             placed: false,
+            top_inset: 0.,
             bounds: Bounds::default(),
             tool: Tool::Select,
             arrow_style: ArrowStyle::Curved,
@@ -425,12 +429,28 @@ impl Canvas {
     }
 
     fn fit(&mut self, content: Option<Rect>, cx: &mut Context<Self>) {
-        let (w, h) = self.view_size();
         let to = match content {
-            Some(r) => Camera::fit(&r, w, h, theme::FIT_MARGIN, 1.),
-            None => Camera { x: -w / 2., y: -h / 2., zoom: 1. },
+            Some(r) => self.fitted(&r),
+            None => {
+                let (w, h) = self.view_size();
+                Camera { x: -w / 2., y: -h / 2., zoom: 1. }
+            }
         };
         self.glide(to, cx);
+    }
+
+    /// The bar floating over the board's top covers `top` points of it.
+    pub fn set_top_inset(&mut self, top: f64) {
+        self.top_inset = top.max(0.);
+    }
+
+    /// The camera framing `content` in the part of the view nothing covers.
+    fn fitted(&self, content: &Rect) -> Camera {
+        let (w, h) = self.view_size();
+        let top = self.top_inset.min(h / 2.);
+        let mut camera = Camera::fit(content, w, h - top, theme::FIT_MARGIN, 1.);
+        camera.y -= top / camera.zoom;
+        camera
     }
 
     /// Places the camera for the board the first time it is drawn: where it
@@ -448,7 +468,7 @@ impl Canvas {
         let view = &doc.view;
         let fresh = view.x == 0. && view.y == 0. && (view.zoom - 1.).abs() < 1e-9;
         self.camera = match geometry::content(doc) {
-            Some(content) if fresh => Camera::fit(&content, w, h, theme::FIT_MARGIN, 1.),
+            Some(content) if fresh => self.fitted(&content),
             _ => {
                 let zoom = view.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
                 Camera { x: view.x - w / 2. / zoom, y: view.y - h / 2. / zoom, zoom }
