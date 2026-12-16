@@ -219,12 +219,13 @@ impl Trace {
                             .unwrap_or_default()
                             .into()
                     });
-                    if !raw.is_empty() {
-                        if crate::placement::is_message(text) {
-                            raw.push('\n');
-                        } else if needs_answer_boundary(&raw, text) {
-                            raw.push_str("\n\n");
-                        }
+                    // A row holds one message: its deltas join exactly as
+                    // streamed. Where one message ends and the next begins is
+                    // the provider's to say (answer-end, or another item,
+                    // message or block id): text alone can't tell "**Grade:"
+                    // + "** this" from two sentences.
+                    if !raw.is_empty() && crate::placement::is_message(text) {
+                        raw.push('\n');
                     }
                     raw.push_str(text);
                     let split = crate::placement::split(&raw, true);
@@ -444,82 +445,6 @@ fn answer_block_key(event: &Value) -> Option<String> {
         }
     }
     (!parts.is_empty()).then(|| parts.join("|"))
-}
-
-fn is_single_prose_opener(raw: &str, punct_len: usize) -> bool {
-    let word = &raw[..raw.len() - punct_len];
-    let mut chars = word.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    first.is_ascii_uppercase() && chars.all(|c| c.is_ascii_alphabetic())
-}
-
-fn starts_with_markdown_block(s: &str) -> bool {
-    if s.starts_with("```")
-        || s.starts_with("---")
-        || s.starts_with("***")
-        || s.starts_with("**")
-        || s.starts_with("- ")
-        || s.starts_with("* ")
-        || s.starts_with("+ ")
-        || s.starts_with("> ")
-        || s == ">"
-    {
-        return true;
-    }
-    if let Some(rest) = s.strip_prefix('#') {
-        let hashes = rest.trim_start_matches('#');
-        if hashes.starts_with(' ') || (hashes.is_empty() && s.len() >= 2) {
-            return true;
-        }
-    }
-    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
-    digits > 0 && s[digits..].starts_with(". ")
-}
-
-fn starts_sentence_or_block(s: &str, after_colon: bool) -> bool {
-    if starts_with_markdown_block(s) {
-        return true;
-    }
-    if after_colon && (s.starts_with('{') || s.starts_with('[')) {
-        return true;
-    }
-    let trimmed = s.trim_start_matches(['"', '\'', '(', '[', '*', '_']);
-    trimmed
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_uppercase())
-}
-
-fn needs_answer_boundary(raw: &str, text: &str) -> bool {
-    if raw.is_empty() || text.is_empty() {
-        return false;
-    }
-    if raw.ends_with(char::is_whitespace) || text.starts_with(char::is_whitespace) {
-        return false;
-    }
-    if text.starts_with(['.', ',', ';', ':', '!', '?', ')', ']', '}']) {
-        return false;
-    }
-    if raw.ends_with("```") && raw.matches("```").count() >= 2 {
-        return starts_sentence_or_block(text, false);
-    }
-    if raw.starts_with('{') && raw.ends_with('}') && raw.contains(':') {
-        return starts_sentence_or_block(text, false);
-    }
-    let Some(last) = raw.chars().last() else {
-        return false;
-    };
-    if !matches!(last, '.' | '!' | '?' | ':' | '…') {
-        return false;
-    }
-    let has_space = raw.chars().any(char::is_whitespace);
-    let prose_context = has_space || is_single_prose_opener(raw, last.len_utf8());
-    if !prose_context {
-        return false;
-    }
-    starts_sentence_or_block(text, last == ':')
 }
 
 fn event_id(event: &Value) -> Result<&str> {
@@ -798,71 +723,105 @@ mod tests {
             .join("\n")
     }
 
+    /// Two messages, told apart the way each provider tells them apart.
+    fn separated(a: &str, b: &str) -> Vec<Vec<serde_json::Value>> {
+        vec![
+            vec![
+                json!({"kind":"answer","text":a}),
+                json!({"kind":"answer-end"}),
+                json!({"kind":"answer","text":b}),
+            ],
+            vec![
+                json!({"kind":"answer","itemId":"m1","text":a}),
+                json!({"kind":"answer","itemId":"m2","text":b}),
+            ],
+            vec![
+                json!({"kind":"answer","blockId":0,"text":a}),
+                json!({"kind":"answer","blockId":1,"text":b}),
+            ],
+            vec![
+                json!({"kind":"answer","messageId":"x","text":a}),
+                json!({"kind":"answer","messageId":"y","text":b}),
+            ],
+            vec![
+                json!({"kind":"answer","text":a}),
+                json!({"kind":"thought","text":"POWERMOVE_UI_TARGET {\"kind\":\"panel\",\"id\":\"timeline\",\"label\":\"Timeline\"}"}),
+                json!({"kind":"answer","text":b}),
+            ],
+        ]
+    }
+
     #[test]
-    fn sentence_and_block_boundaries_never_glue() {
-        let cases = [
-            (
-                vec![
-                    json!({"kind":"answer","text":"Applied the change."}),
-                    json!({"kind":"answer","text":"I'll check the layout now."}),
-                ],
-                "change.I'll",
-            ),
-            (
-                vec![
-                    json!({"kind":"answer","text":"Step 1 complete."}),
-                    json!({"kind":"thought","text":"POWERMOVE_UI_TARGET {\"kind\":\"panel\",\"id\":\"timeline\",\"label\":\"Timeline\"}"}),
-                    json!({"kind":"answer","text":"Inspecting panel."}),
-                ],
-                "complete.Inspecting",
-            ),
-            (
-                vec![
-                    json!({"kind":"answer","itemId":"a","text":"First finished."}),
-                    json!({"kind":"answer","itemId":"b","text":"Second starts."}),
-                ],
-                "finished.Second",
-            ),
-            (
-                vec![
-                    json!({"kind":"answer","blockId":0,"text":"First block."}),
-                    json!({"kind":"answer","blockId":1,"text":"Second block."}),
-                ],
-                "block.Second",
-            ),
-            (
-                vec![
-                    json!({"kind":"answer","text":"First turn."}),
-                    json!({"kind":"answer-end"}),
-                    json!({"kind":"answer","text":"Second turn."}),
-                ],
-                "turn.Second",
-            ),
-            (
-                vec![
-                    json!({"kind":"answer","text":"Done."}),
-                    json!({"kind":"answer","text":"## Verification"}),
-                ],
-                "Done.##",
-            ),
-            (
-                vec![
-                    json!({"kind":"answer","text":"```ts\nreturn 1;\n```"}),
-                    json!({"kind":"answer","text":"All good."}),
-                ],
-                "```All",
-            ),
-            (
-                vec![
-                    json!({"kind":"answer","text":"{\"ok\":true}"}),
-                    json!({"kind":"answer","text":"Verified."}),
-                ],
-                "}Verified.",
-            ),
+    fn messages_the_provider_separates_never_glue() {
+        let pairs = [
+            ("Applied the change.", "I'll check the layout now."),
+            ("Done.", "## Verification"),
+            ("```ts\nreturn 1;\n```", "All good."),
+            ("{\"ok\":true}", "Verified."),
+            ("Summary:", "- Added layer"),
+            ("Note:", "**Outcome:** Ready."),
+            ("Wait...", "Found it."),
+            ("(done)", "Checking next."),
+            ("Updated **bold**.", "Next **item**."),
+            ("Exported.", "Done."),
         ];
-        for (events, forbidden) in cases {
-            let rendered = render_text(&events);
-            assert!(!rendered.contains(forbidden), "found {forbidden} in {rendered:?}");
+        for (a, b) in pairs {
+            for events in separated(a, b) {
+                let rendered = render_text(&events);
+                assert_eq!(rendered, format!("{a}\n{b}"), "{events:?}");
+            }
+        }
+    }
+
+    /// PMV-3: deltas of one message were split at "**…:" and "**…." with a
+    /// blank line, so the panel showed raw asterisks. One message's deltas
+    /// join exactly as they streamed, however they read.
+    #[test]
+    fn one_message_streams_verbatim_whatever_its_deltas_look_like() {
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &["**Grade:", "** this is warmer."],
+                "**Grade:** this is warmer.",
+            ),
+            (
+                &["**Colour:", "** cooler shadows."],
+                "**Colour:** cooler shadows.",
+            ),
+            (
+                &[
+                    "**Total runtime is now 25.8 seconds.",
+                    "** Verified the cut.",
+                ],
+                "**Total runtime is now 25.8 seconds.** Verified the cut.",
+            ),
+            (
+                &[
+                    "**New runtime: 23.67 seconds.",
+                    "**\n\nTrimmed 2.13 seconds.",
+                ],
+                "**New runtime: 23.67 seconds.**\n\nTrimmed 2.13 seconds.",
+            ),
+            (&["Changes:", "\n- Moved dock"], "Changes:\n- Moved dock"),
+            (
+                &["Done.", " Next I will verify."],
+                "Done. Next I will verify.",
+            ),
+            (&["It's done.", "It"], "It's done.It"),
+            (&["3.", "14"], "3.14"),
+            (&["pm.", "layers.", "list()"], "pm.layers.list()"),
+            (&["#FF", "6B", "1A"], "#FF6B1A"),
+        ];
+        for (chunks, expected) in cases {
+            for item in [None, Some("m1")] {
+                let events: Vec<_> = chunks
+                    .iter()
+                    .map(|c| match item {
+                        Some(id) => json!({"kind": "answer", "itemId": id, "text": c}),
+                        None => json!({"kind": "answer", "text": c}),
+                    })
+                    .collect();
+                assert_eq!(render_text(&events), *expected);
+            }
         }
     }
 
@@ -901,130 +860,5 @@ mod tests {
         assert_eq!(trace.rows.at(0).unwrap().value["text"], "First.");
         assert_eq!(trace.rows.at(1).unwrap().value["text"], "Second.");
         assert_eq!(trace.rows.at(1).unwrap().value["live"], true);
-    }
-
-    #[test]
-    fn hundred_adversarial_streaming_cases_and_oversplits_have_zero_defects() {
-        let pairs_1 = [
-            ("Applied the change.", "I'll check the layout now.", "change.I'll"),
-            ("Updated the title.", "Next I will verify.", "title.Next"),
-            ("Added the blur effect.", "Checking frames.", "effect.Checking"),
-            ("Removed unused layers.", "Here is the summary:", "layers.Here"),
-            ("Saved the workspace.", "Everything looks aligned.", "workspace.Everything"),
-            ("Switched to After Effects keymap.", "You can test cmd+t now.", "keymap.You"),
-            ("Created 3 keyframes.", "Let me render a preview.", "keyframes.Let"),
-            ("Done!", "All checks passed.", "Done!All"),
-            ("Ready?", "Let's inspect the timeline.", "Ready?Let's"),
-            ("Note:", "Only one Undo step was created.", "Note:Only"),
-            ("Set opacity to 80%.", "Now adjusting scale.", "80%.Now"),
-            ("Grouped the lower third.", "Moving it to safe margin.", "third.Moving"),
-            ("Imported audio.wav.", "Measuring loudness now.", "audio.wav.Measuring"),
-            ("Trimmed the tail clip.", "Closing the gap.", "clip.Closing"),
-            ("Reset theme tokens.", "Dark mode is active.", "tokens.Dark"),
-            ("Added marker at 2.5s.", "Rendering comparison.", "2.5s.Rendering"),
-            ("Fixed the typo.", "Re-running type-check.", "typo.Re-running"),
-            ("Selected the text layer.", "Updating font weight.", "layer.Updating"),
-            ("Export queued.", "Polling status now.", "queued.Polling"),
-            ("Completed step 1.", "Moving to step 2.", "1.Moving"),
-        ];
-        for (a, b, glue) in pairs_1 {
-            let rendered = render_text(&[
-                json!({"kind": "answer", "text": a}),
-                json!({"kind": "answer", "text": b}),
-            ]);
-            assert!(!rendered.contains(glue), "glue {glue} in {rendered:?}");
-        }
-        for idx in 0..20 {
-            let rendered = render_text(&[
-                json!({"kind": "answer", "text": format!("Step {idx} complete.")}),
-                json!({"kind": "thought", "text": format!("POWERMOVE_UI_TARGET {{\"kind\":\"panel\",\"id\":\"timeline\",\"label\":\"Timeline {idx}\"}}")}),
-                json!({"kind": "answer", "text": format!("Inspecting panel {idx}.")}),
-            ]);
-            assert!(!rendered.contains("complete.Inspecting"), "{rendered:?}");
-        }
-        for idx in 0..20 {
-            let rendered = render_text(&[
-                json!({"kind": "answer", "itemId": format!("msg-a-{idx}"), "text": format!("First block {idx} finished.")}),
-                json!({"kind": "answer", "itemId": format!("msg-b-{idx}"), "text": format!("Second block {idx} starts here.")}),
-            ]);
-            assert!(!rendered.contains("finished.Second"), "{rendered:?}");
-        }
-        let md_pairs = [
-            ("Summary:", "- Added layer", "Summary:- Added"),
-            ("Changes:", "1. Moved dock", "Changes:1. Moved"),
-            ("Done.", "## Verification", "Done.##"),
-            ("Result:", "### Details", "Result:###"),
-            ("Code:", "```ts\nreturn 1;\n```", "Code:```ts"),
-            ("```ts\nreturn 1;\n```", "All good.", "```All"),
-            ("Checked.", "> Note: preserved edits.", "Checked.>"),
-            ("First paragraph.", "Second paragraph.", "paragraph.Second"),
-            ("List complete.", "* Item A", "complete.* Item"),
-            ("Heading.", "---", "Heading.---"),
-            ("Updated **bold**.", "Next **item**.", "**bold**.Next"),
-            ("See `pm.layers`.", "Also `pm.effects`.", "`.Also"),
-            ("Step A done.", "Step B next.", "done.Step"),
-            ("Pass 1.", "Pass 2.", "1.Pass"),
-            ("Checked [timeline].", "Checked [viewer].", "].Checked"),
-            ("Phase 1:", "- Layout", "1:- Layout"),
-            ("Phase 2:", "- Theme", "2:- Theme"),
-            ("Output:", "{\"ok\":true}", "Output:{\"ok\""),
-            ("{\"ok\":true}", "Verified.", "}Verified."),
-            ("End of log.", "**Outcome:** Ready.", "log.**Outcome:**"),
-        ];
-        for (a, b, glue) in md_pairs {
-            let rendered = render_text(&[
-                json!({"kind": "answer", "text": a}),
-                json!({"kind": "answer", "text": b}),
-            ]);
-            assert!(!rendered.contains(glue), "glue {glue} in {rendered:?}");
-        }
-        let punct_pairs = [
-            ("(done)", "Checking next.", ")Checking"),
-            ("[ok]", "Proceeding.", "]Proceeding"),
-            ("\"Title\"", "Added at 0s.", "\"Added"),
-            ("'Layer 1'", "Locked.", "'Locked"),
-            ("Wait...", "Found it.", "...Found"),
-            ("Done!", "Next step.", "!Next"),
-            ("Ready?", "Yes.", "?Yes"),
-            ("Count: 5.", "Total: 10.", "5.Total"),
-            ("Width 1920px.", "Height 1080px.", "1920px.Height"),
-            ("Updated.", "I'll inspect.", "Updated.I'll"),
-            ("Changed.", "We're set.", "Changed.We're"),
-            ("Saved.", "It's live.", "Saved.It's"),
-            ("Built.", "No errors.", "Built.No"),
-            ("Checked.", "Zero warnings.", "Checked.Zero"),
-            ("Applied.", "Rendering.", "Applied.Rendering"),
-            ("Finished!", "Closing.", "Finished!Closing"),
-            ("Verified?", "Confirmed.", "Verified?Confirmed"),
-            ("Aligned.", "Centered.", "Aligned.Centered"),
-            ("Muted.", "Ducked.", "Muted.Ducked"),
-            ("Exported.", "Done.", "Exported.Done"),
-        ];
-        for (idx, (a, b, glue)) in punct_pairs.iter().enumerate() {
-            let rendered = render_text(&[
-                json!({"kind": "answer", "itemId": format!("p1-{idx}"), "text": a}),
-                json!({"kind": "answer", "itemId": format!("p2-{idx}"), "text": b}),
-            ]);
-            assert!(!rendered.contains(glue), "glue {glue} in {rendered:?}");
-        }
-        let delta_cases: &[(&[&str], &str)] = &[
-            (&["Hel", "lo ", "world."], "Hello world."),
-            (&["pm.", "layers.", "list()"], "pm.layers.list()"),
-            (&["v1.", "2.0"], "v1.2.0"),
-            (&["api.", "d.ts"], "api.d.ts"),
-            (&["col", "or", "Wheels"], "colorWheels"),
-            (&["3.", "14159"], "3.14159"),
-            (&["https://", "example.", "com/path"], "https://example.com/path"),
-            (&["foo_", "bar_", "baz"], "foo_bar_baz"),
-            (&["100", "%"], "100%"),
-            (&["#FF", "6B", "1A"], "#FF6B1A"),
-        ];
-        for (chunks, expected) in delta_cases {
-            let events: Vec<_> = chunks
-                .iter()
-                .map(|c| json!({"kind": "answer", "text": c}))
-                .collect();
-            assert_eq!(render_text(&events), *expected);
-        }
     }
 }
