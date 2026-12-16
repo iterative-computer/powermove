@@ -662,7 +662,7 @@ impl ProviderRuns {
             }
         }
         // Queued is saved at once: whoever sent it is told it waits.
-        panel.queue_direction(effect)?;
+        panel.queue_direction(effect, now)?;
         panel.defer_save(now);
         let _ = panel.save(store, now);
         Ok(())
@@ -886,7 +886,7 @@ impl ProviderRuns {
                                     now,
                                 );
                             }
-                            panel.queue_direction(effect)?;
+                            panel.queue_direction(effect, now)?;
                             panel.defer_save(now);
                             let _ = panel.save(store, now);
                         }

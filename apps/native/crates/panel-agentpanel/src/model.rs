@@ -125,6 +125,15 @@ pub struct Session {
     pub disclosures: HashMap<String, bool>,
     pub(crate) questions: HashMap<String, QuestionDraft>,
     pub(crate) next_message: u64,
+    /// The live direction last sent: its message, the trace row its sending
+    /// sealed, and the trace as it was, for a refusal to take up again.
+    steered: Option<Steered>,
+}
+#[derive(Clone, Debug)]
+struct Steered {
+    message: String,
+    row: String,
+    trace: Trace,
 }
 impl Session {
     /// The run admitted before `current`, the thread's latest, even one
@@ -241,6 +250,7 @@ impl Session {
             disclosures: HashMap::new(),
             questions: HashMap::new(),
             next_message: messages.len() as u64,
+            steered: None,
         };
         s.trace.seal(v["updatedAt"].as_u64().unwrap_or_default())?;
         s.trace.close_held_questions()?;
@@ -376,11 +386,13 @@ impl Session {
             }) || live_group
         })
     }
-    fn archive_trace(&mut self, now: u64, steering: bool) -> Result<()> {
+    fn archive_trace(&mut self, now: u64, steering: bool) -> Result<Option<String>> {
         self.trace.seal(now)?;
         if !steering {
             self.trace.close_held_questions()?;
+            self.steered = None;
         }
+        let mut archived_row = None;
         if !self.trace.rows.is_empty() {
             let duration = self.run.as_ref().map(|r| now.saturating_sub(r.started_at));
             let live_quotes = self.draft.citations().iter().any(|q| {
@@ -420,8 +432,36 @@ impl Session {
                 }
                 self.draft.set_citations(quotes)?;
             }
+            // Step ids run on across a run's checkpoints: a refused
+            // direction's steps rejoin those streamed since without a clash.
+            let serial = self.trace.serial;
             self.trace = Trace::default();
+            if steering {
+                self.trace.serial = serial;
+            }
+            archived_row = Some(archived);
         }
+        Ok(archived_row)
+    }
+    /// A live direction the run refused: the checkpoint its sending sealed
+    /// leaves the thread, and the run's steps read on unbroken, a thought or
+    /// reply it cut mid-sentence whole again.
+    fn rejoin_steered(&mut self, message: &str, now: u64) -> Result<()> {
+        let Some(steered) = self.steered.take_if(|s| s.message == message) else {
+            return Ok(());
+        };
+        let before = self
+            .conversation
+            .position(message)
+            .and_then(|at| at.checked_sub(1))
+            .and_then(|at| self.conversation.at(at));
+        if before.is_none_or(|row| row.id != steered.row) {
+            return Ok(());
+        }
+        let row = self.conversation.remove(&steered.row)?;
+        let steps = row.value["steps"].as_array().cloned().unwrap_or_default();
+        let live = std::mem::take(&mut self.trace);
+        self.trace = steered.trace.rejoin(&steps, live, now)?;
         Ok(())
     }
     fn archive_result(&mut self) -> Result<()> {
@@ -1459,9 +1499,12 @@ impl Panel {
         }
         // Archive steering checkpoints before the next user turn, retaining all
         // reasoning and work. Tool updates can still find archived step ids.
-        if steer || session.recovery.is_some() {
-            session.archive_trace(now, steer)?;
-        }
+        let unsealed = steer.then(|| session.trace.clone());
+        let checkpoint = if steer || session.recovery.is_some() {
+            session.archive_trace(now, steer)?
+        } else {
+            None
+        };
         let citations = session.draft.citations().to_vec();
         let provider_text = pm_agents::citations::context(&text, &citations);
         let row = json!({"role":"user","text":typed,"citations":citations,"attachments":placed,"steering":steer});
@@ -1472,6 +1515,25 @@ impl Panel {
         } else {
             session.append(row)?
         };
+        // A live direction whose words quote the checkpoint stays after it.
+        session.steered = unsealed.zip(checkpoint).and_then(|(trace, row)| {
+            let quoted = session.conversation.get(&message).is_some_and(|m| {
+                m.value["citations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|q| {
+                        q["messageId"]
+                            .as_str()
+                            .is_some_and(|id| id.starts_with(&format!("history:{row}/")))
+                    })
+            });
+            (!quoted).then(|| Steered {
+                message: message.clone(),
+                row,
+                trace,
+            })
+        });
         session.archive_result()?;
         session.draft.clear_after_send();
         session.plan = None;
@@ -1771,9 +1833,10 @@ impl Panel {
         Ok(())
     }
 
-    pub(crate) fn queue_direction(&mut self, effect: &Effect) -> Result<()> {
+    pub(crate) fn queue_direction(&mut self, effect: &Effect, now: u64) -> Result<()> {
         let message = effect.message.as_ref().ok_or(Error::Stale)?;
         let session = self.session_mut(&effect.target.thread)?;
+        session.rejoin_steered(message, now)?;
         session.conversation.update(message, |row| {
             row["delivery"] = json!("queued");
             row["steering"] = json!(false);
@@ -1791,13 +1854,13 @@ impl Panel {
 
     pub fn settle_direction(&mut self, effect: &Effect, now: u64) -> Result<()> {
         let message = effect.message_id().ok_or(Error::Stale)?;
-        self.session_mut(&effect.target.thread)?
-            .conversation
-            .update(message, |row| {
-                if let Some(row) = row.as_object_mut() {
-                    row.remove("delivery");
-                }
-            })?;
+        let session = self.session_mut(&effect.target.thread)?;
+        session.steered.take_if(|s| s.message == message);
+        session.conversation.update(message, |row| {
+            if let Some(row) = row.as_object_mut() {
+                row.remove("delivery");
+            }
+        })?;
         self.defer_save(now);
         Ok(())
     }

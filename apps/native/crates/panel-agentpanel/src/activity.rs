@@ -110,7 +110,7 @@ impl Rows {
 #[derive(Clone, Debug, Default)]
 pub struct Trace {
     pub rows: Rows,
-    serial: u64,
+    pub(crate) serial: u64,
     answer_sources: HashMap<String, String>,
     text_blocks: HashMap<String, String>,
     pub placements: Vec<String>,
@@ -383,6 +383,110 @@ impl Trace {
             _ => return Err(Error::Invalid("unsupported trace event")),
         }
         Ok(())
+    }
+    /// This trace, sealed at a live direction the run then refused, taken up
+    /// again: its steps as the checkpoint (`archived`) last had them, then
+    /// what streamed since (`live`), the first joined on where it carries
+    /// on a thought or reply the checkpoint cut, as one stream would have.
+    pub(crate) fn rejoin(mut self, archived: &[Value], live: Trace, now: u64) -> Result<Trace> {
+        for step in archived {
+            let Some(id) = step["id"].as_str() else {
+                continue;
+            };
+            if self
+                .rows
+                .get(id)
+                .is_some_and(|r| r.value["status"] == "running")
+                && step["status"] != "continued"
+            {
+                self.rows.upsert(id.into(), step.clone())?;
+            }
+        }
+        let Trace {
+            rows,
+            serial,
+            mut answer_sources,
+            mut text_blocks,
+            placements,
+        } = live;
+        for (index, row) in rows.order.into_iter().enumerate() {
+            let value = (*row.value).clone();
+            if index == 0
+                && let Some(last) = self.rows.last()
+                && last.value["live"] == true
+                && last.value["kind"] == value["kind"]
+            {
+                let last = last.id.clone();
+                let ended = |v: &mut Value| {
+                    v["live"] = value["live"].clone();
+                    if let Some(at) = value.get("endedAt") {
+                        v["endedAt"] = at.clone();
+                    }
+                };
+                if value["kind"] == "thought" {
+                    let label = value["label"].as_str().unwrap_or_default();
+                    self.rows.update(&last, |v| {
+                        v["label"] = json!(format!(
+                            "{}{label}",
+                            v["label"].as_str().unwrap_or_default()
+                        ));
+                        ended(v);
+                    })?;
+                    continue;
+                }
+                let same_block = match (self.text_blocks.get(&last), text_blocks.get(&row.id)) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                };
+                if value["kind"] == "text" && same_block {
+                    let mut raw = self.answer_sources.remove(&last).unwrap_or_else(|| {
+                        self.rows.get(&last).expect("text row").value["text"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .into()
+                    });
+                    raw.push_str(
+                        &answer_sources
+                            .remove(&row.id)
+                            .unwrap_or_else(|| value["text"].as_str().unwrap_or_default().into()),
+                    );
+                    let split = crate::placement::split(&raw, true);
+                    for message in split.messages {
+                        if !self.placements.contains(&message) {
+                            self.placements.push(message);
+                        }
+                    }
+                    if let Some(k) = text_blocks.remove(&row.id) {
+                        self.text_blocks.entry(last.clone()).or_insert(k);
+                    }
+                    self.answer_sources.insert(last.clone(), raw);
+                    self.rows.update(&last, |v| {
+                        v["text"] = json!(split.text);
+                        ended(v);
+                    })?;
+                    continue;
+                }
+            }
+            if index == 0 {
+                let at = value["startedAt"].as_u64().unwrap_or(now);
+                self.finish_thought(at)?;
+                self.finish_text(at)?;
+            }
+            if let Some(raw) = answer_sources.remove(&row.id) {
+                self.answer_sources.insert(row.id.clone(), raw);
+            }
+            if let Some(k) = text_blocks.remove(&row.id) {
+                self.text_blocks.insert(row.id.clone(), k);
+            }
+            self.rows.upsert(row.id, value)?;
+        }
+        self.serial = self.serial.max(serial);
+        for message in placements {
+            if !self.placements.contains(&message) {
+                self.placements.push(message);
+            }
+        }
+        Ok(self)
     }
     pub fn close_held_questions(&mut self) -> Result<()> {
         let ids: Vec<_> = self

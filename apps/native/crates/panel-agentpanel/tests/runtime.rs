@@ -1333,6 +1333,133 @@ fn a_direction_after_the_turn_settled_waits_to_be_the_next_turn() {
     );
 }
 
+/// Build eleven: a live direction archives the run's steps so far, cut
+/// mid-sentence, before the run answers it. Refused, its message left the
+/// thread for the queue but the cut stayed: "Reading what" and "this
+/// project remembers." read as two paragraphs until the turn ended.
+#[test]
+fn a_refused_direction_leaves_the_thought_it_cut_whole() {
+    let (mut store, mut panel, _effect) = setup();
+    let mut runs = ProviderRuns::default();
+    let thought = |panel: &mut Panel, sequence: u64, text: &str| {
+        panel
+            .receive(
+                "t",
+                "run",
+                sequence,
+                pm_panel_agentpanel::model::Update::Trace(json!({"kind":"thought","text":text})),
+                10 + sequence,
+            )
+            .unwrap();
+    };
+    thought(&mut panel, 1, "Reading what ");
+    panel
+        .draft_mut("t")
+        .unwrap()
+        .insert_text("Make it blue", 12, false);
+    let steer = panel.submit("t", "run", "direction", 13).unwrap();
+    thought(&mut panel, 2, "this ");
+    runs.steer_live(
+        &mut panel,
+        &mut store,
+        &steer,
+        14,
+        Told::words("Make it blue", vec![]),
+    )
+    .unwrap();
+    thought(&mut panel, 3, "project remembers.");
+    let session = panel.session("t").unwrap();
+    assert!(!session.conversation.values().any(|m| m["role"] == "trace"));
+    let thoughts: Vec<_> = session
+        .trace
+        .rows
+        .values()
+        .filter(|row| row["kind"] == "thought")
+        .collect();
+    assert_eq!(thoughts.len(), 1, "{thoughts:?}");
+    assert_eq!(thoughts[0]["label"], "Reading what this project remembers.");
+    assert_eq!(thoughts[0]["live"], true);
+    assert_eq!(
+        session
+            .conversation
+            .get(steer.message_id().unwrap())
+            .unwrap()
+            .value["delivery"],
+        "queued"
+    );
+}
+
+/// The same for the reply: a tool the run finished while its direction was
+/// out reads as finished, and the reply it was writing reads as one.
+#[test]
+fn a_refused_direction_leaves_the_reply_it_cut_whole() {
+    let (mut store, mut panel, _effect) = setup();
+    let mut runs = ProviderRuns::default();
+    let event = |panel: &mut Panel, sequence: u64, value: Value| {
+        panel
+            .receive(
+                "t",
+                "run",
+                sequence,
+                pm_panel_agentpanel::model::Update::Trace(value),
+                10 + sequence,
+            )
+            .unwrap();
+    };
+    event(
+        &mut panel,
+        1,
+        json!({"kind":"tool-start","itemId":"look","toolName":"read","label":"Reading"}),
+    );
+    event(
+        &mut panel,
+        2,
+        json!({"kind":"answer","text":"The tagline is"}),
+    );
+    panel
+        .draft_mut("t")
+        .unwrap()
+        .insert_text("Make it blue", 12, false);
+    let steer = panel.submit("t", "run", "direction", 13).unwrap();
+    event(
+        &mut panel,
+        3,
+        json!({"kind":"tool-end","itemId":"look","output":"done","isError":false}),
+    );
+    runs.steer_live(
+        &mut panel,
+        &mut store,
+        &steer,
+        14,
+        Told::words("Make it blue", vec![]),
+    )
+    .unwrap();
+    event(
+        &mut panel,
+        4,
+        json!({"kind":"answer","text":" Never run dry."}),
+    );
+    let session = panel.session("t").unwrap();
+    assert!(!session.conversation.values().any(|m| m["role"] == "trace"));
+    let rows: Vec<_> = session.trace.rows.values().collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["status"], "done");
+    assert_eq!(rows[1]["text"], "The tagline is Never run dry.");
+    // A later live row takes an id the restored steps don't hold.
+    event(&mut panel, 5, json!({"kind":"answer-end"}));
+    event(&mut panel, 6, json!({"kind":"thought","text":"Checking"}));
+    let ids: Vec<_> = panel
+        .session("t")
+        .unwrap()
+        .trace
+        .rows
+        .values()
+        .map(|row| row["id"].clone())
+        .collect();
+    let unique: std::collections::BTreeSet<_> = ids.iter().map(Value::to_string).collect();
+    assert_eq!(unique.len(), ids.len(), "{ids:?}");
+}
+
 /// Subagent 3, round four: once the host settled a held turn, a failed
 /// save of its completion let it leave the fence, so a direction sent
 /// before the retry could restart its shut-down process with no check, and
