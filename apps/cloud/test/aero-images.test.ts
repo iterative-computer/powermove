@@ -8,8 +8,9 @@ import { creditLedger } from '../src/db/schema';
 import type { Data } from '../src/db/client';
 import { consume } from '../src/abuse';
 import { AERO_BODY_BYTES } from '../src/body';
-import { IMAGE_TIMING } from '../src/aero/image-call';
-import { openaiOutputTokens } from '../src/aero/imagegen';
+import type { CallState } from '../src/aero/call';
+import { AeroImage, IMAGE_TIMING } from '../src/aero/image-call';
+import { openaiOutputTokens, readAnswer } from '../src/aero/imagegen';
 import { type ImageScript, jpegHeader, stripedPng, tokens } from '../scripts/ai-simulator';
 
 const path = '/v2/aero/images';
@@ -56,6 +57,62 @@ async function until(check: () => boolean) {
   const end = Date.now() + 5_000;
   while (!check()) { if (Date.now() > end) throw new Error('timed out'); await Bun.sleep(5); }
 }
+
+test('image objects share a byte budget while reading different requests', async () => {
+  const ctx = { storage: { get: async () => undefined } } as unknown as CallState;
+  const primary = new AeroImage(ctx, {} as CloudflareBindings);
+  const secondary = new AeroImage(ctx, {} as CloudflareBindings);
+  const request = (id: string, body: BodyInit) => new Request('https://aero-image/', {
+    method: 'POST', body,
+    headers: { 'X-Powermove-User': 'test', 'X-Powermove-Request-Id': id, 'X-Powermove-Key': `image:test:${id}` },
+  });
+  const chunk = new Uint8Array(2 * 1024 * 1024);
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  let pulled!: () => void;
+  const consuming = new Promise<void>(resolve => { pulled = resolve; });
+  const pending = primary.fetch(request('first', new ReadableStream<Uint8Array>({
+    start(controller) { stream = controller; controller.enqueue(chunk); },
+    pull() { pulled(); },
+  })));
+  try {
+    await consuming;
+    await Bun.sleep(0);
+    let cancelled = false;
+    const refused = await secondary.fetch(request('second', new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(chunk); },
+      cancel() { cancelled = true; },
+    })));
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get('retry-after')).toBe('2');
+    expect(await refused.json()).toMatchObject({ error: { code: 'rate_limited', retryAfter: 2, detail: { cause: 'too_many_requests' } } });
+    expect(cancelled).toBe(true);
+  } finally {
+    stream.close();
+    expect((await pending).status).toBe(400);
+  }
+  expect((await secondary.fetch(request('second', chunk))).status).toBe(400);
+});
+
+test('an oversized provider stream is cancelled and keeps the image error shape', async () => {
+  const chunk = new Uint8Array(16 * 1024 * 1024);
+  let cancelled = false;
+  const response = new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(chunk);
+      controller.enqueue(chunk);
+    },
+    cancel() { cancelled = true; },
+  }));
+  expect(await readAnswer('openai', response)).toMatchObject({
+    kind: 'failed', error: { status: 502, code: 'provider_error', detail: { cause: 'provider_failed', provider: 'openai', status: 200 } },
+  });
+  expect(cancelled).toBe(true);
+
+  const limited = new Response(null, { status: 429, headers: { 'content-length': String(2 ** 30), 'retry-after': '7' } });
+  expect(await readAnswer('google', limited)).toMatchObject({
+    kind: 'answered', error: { status: 429, code: 'rate_limited', retryAfter: 7, detail: { cause: 'provider_rate_limit' } },
+  });
+});
 
 test('the models list: image models with bare ids and one default, available when keyed and priced', async () =>
   withData(async (data) => {

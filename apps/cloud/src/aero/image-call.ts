@@ -33,6 +33,17 @@ import { type Endpoint, imageEndpoint } from './providers';
 export const IMAGE_TIMING = { deadlineMs: 300_000, repeatWaitMs: 50_000, keepMs: 15 * 60_000, retryAfterSeconds: 2 };
 /** A kept image's base64 is stored in parts of this many characters. */
 const PART_CHARS = 1 << 20;
+const EMPTY = new Uint8Array(0);
+/** Across all image objects in the isolate, before holds or duplicate detection. A near-cap request fits
+    with room for its hash, decoding and parsing, but two near-cap buffers cannot overlap. */
+const BUFFERED_IMAGE_BYTES = 36 * 1024 * 1024;
+const IMAGE_BODY_READERS = 8;
+let imageBytes = 0, imageReaders = 0;
+
+interface BufferedRequest {
+  bytes: Uint8Array<ArrayBuffer>;
+  release(): void;
+}
 
 /** The request that owns this object's id: who it is for, and its body's hash (a repeat must match it). */
 interface Claim { hash: string; userId: string; requestId: string; key: string; model: string }
@@ -44,6 +55,7 @@ interface Kept { hash: string; status: number; body: any; retryAfter?: number; p
 interface Answer { status: number; body: any; retryAfter?: number; expiresAt?: number }
 
 const tooLarge = () => new V2Error(413, 'invalid_request', undefined, 'This request is too large. Send smaller reference images (32 MB in all at most).', { cause: 'too_large' });
+const busyReading = () => new V2Error(429, 'rate_limited', IMAGE_TIMING.retryAfterSeconds, 'Too many image requests. Try again in a moment.', { cause: 'too_many_requests' });
 const reused = () => new V2Error(400, 'invalid_request', undefined, 'This request id was already used for a different image request. Send it again with a new id.', { cause: 'request_reused' });
 const expired = () => new V2Error(400, 'invalid_request', undefined, 'This request id has expired. Send the request again with a new id.', { cause: 'request_expired' });
 const notStarted = () => new V2Error(503, 'unavailable', undefined, 'The image couldn’t start. Try again.', { cause: 'not_started' });
@@ -91,34 +103,60 @@ export class AeroImage {
     if (productionProblems(this.env).length) return imageRefusal(new V2Error(503, 'misconfigured'));
     const userId = request.headers.get('X-Powermove-User'), requestId = request.headers.get('X-Powermove-Request-Id'), key = request.headers.get('X-Powermove-Key');
     if (!userId || !requestId || !key) throw new Error('aero image: the Worker sends who the request is for');
-    const body: { bytes: Uint8Array<ArrayBuffer> } = { bytes: new Uint8Array(0) };
-    try { body.bytes = await readBytesLimited(request, AERO_BODY_BYTES, tooLarge); } catch (error) {
+    if (imageReaders >= IMAGE_BODY_READERS) {
+      void request.body?.cancel().catch(() => {});
+      return imageRefusal(busyReading());
+    }
+    imageReaders++;
+    let reserved: number | null = 0;
+    const body: BufferedRequest = {
+      bytes: EMPTY,
+      release() {
+        if (reserved === null) return;
+        imageBytes -= reserved;
+        imageReaders--;
+        reserved = null;
+        body.bytes = EMPTY;
+      },
+    };
+    try {
+      body.bytes = await readBytesLimited(request, AERO_BODY_BYTES, tooLarge, capacity => {
+        const total = imageBytes - reserved! + capacity;
+        if (total > BUFFERED_IMAGE_BYTES) throw busyReading();
+        imageBytes = total;
+        reserved = capacity;
+      });
+      const hash = await sha256(body.bytes);
+      let current = this.current;
+      if (current?.done?.expiresAt !== undefined && Date.now() >= current.done.expiresAt) current = this.current = null;
+      if (current) {
+        body.release();
+        if (current.hash !== hash) return respond(refusal(reused()));
+        return await reply(within(current.answer, IMAGE_TIMING.repeatWaitMs).then(answer =>
+          answer ?? refusal(new V2Error(409, 'duplicate_request', IMAGE_TIMING.retryAfterSeconds, 'This image is still being made. Ask again in a moment.'))));
+      }
+      const entry: NonNullable<AeroImage['current']> = { hash, answer: this.answer(body, { hash, userId, requestId, key, model: '' }) };
+      this.current = entry;
+      entry.answer.then((answer) => {
+        if (answer.expiresAt !== undefined) entry.done = answer;
+        else if (this.current === entry) this.current = null;
+      }, () => { if (this.current === entry) this.current = null; });
+      return await reply(entry.answer);
+    } catch (error) {
       if (error instanceof V2Error) return imageRefusal(error);
       throw error;
+    } finally {
+      body.release();
     }
-    const hash = await sha256(body.bytes);
-    let current = this.current;
-    if (current?.done?.expiresAt !== undefined && Date.now() >= current.done.expiresAt) current = this.current = null;
-    if (current) {
-      if (current.hash !== hash) return respond(refusal(reused()));
-      return await reply(within(current.answer, IMAGE_TIMING.repeatWaitMs).then(answer =>
-        answer ?? refusal(new V2Error(409, 'duplicate_request', IMAGE_TIMING.retryAfterSeconds, 'This image is still being made. Ask again in a moment.'))));
-    }
-    const entry: NonNullable<AeroImage['current']> = { hash, answer: this.answer(body, { hash, userId, requestId, key, model: '' }) };
-    this.current = entry;
-    entry.answer.then((answer) => {
-      if (answer.expiresAt !== undefined) entry.done = answer;
-      else if (this.current === entry) this.current = null;
-    }, () => { if (this.current === entry) this.current = null; });
-    return await reply(entry.answer);
   }
 
   /** The answer to a request this instance has none for in hand: one it kept, the end of a call whose instance
       died, or a new call. */
-  private async answer(body: { bytes: Uint8Array<ArrayBuffer> }, claim: Claim): Promise<Answer> {
+  private async answer(body: BufferedRequest, claim: Claim): Promise<Answer> {
     const storage = this.ctx.storage;
     const kept = await storage.get<Kept>('answer');
     if (kept) {
+      body.release();
       if (kept.hash !== claim.hash) return refusal(reused());
       return Date.now() < kept.expiresAt ? await this.load(kept) : refusal(expired());
     }
@@ -131,8 +169,12 @@ export class AeroImage {
     let job: ImageJob;
     try {
       let raw: unknown = null;
-      try { raw = JSON.parse(new TextDecoder().decode(body.bytes)); } catch { raw = null; }
-      body.bytes = new Uint8Array(0);
+      try {
+        const text = new TextDecoder().decode(body.bytes);
+        body.release();
+        raw = JSON.parse(text);
+      } catch { raw = null; }
+      body.release();
       job = imageJob(raw);
     } catch (error) {
       if (error instanceof V2Error) return refusal(error);
