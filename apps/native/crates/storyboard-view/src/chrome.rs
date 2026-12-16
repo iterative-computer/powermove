@@ -59,6 +59,8 @@ const ZOOM_FIT: isize = 303;
 const ZOOM_SELECTION: isize = 304;
 const ZOOM_ACTUAL: isize = 305;
 const GENERATE: isize = 401;
+/// The comment tool's menu: Show Resolved Comments.
+const SHOW_RESOLVED: isize = 501;
 /// The + menu's import items ([`Insert::items`]) from here, in order.
 const INSERT: isize = 410;
 
@@ -66,6 +68,10 @@ struct TargetState {
     sender: async_channel::Sender<isize>,
     zoom_menu: RefCell<Option<Retained<NSMenu>>>,
     add_menu: RefCell<Option<Retained<NSMenu>>>,
+    /// The comment tool's menu, and whether the tool is the one in use (a
+    /// press on it then opens the menu).
+    comment_menu: RefCell<Option<Retained<NSMenu>>>,
+    comment_tool: Cell<bool>,
 }
 
 define_class!(
@@ -90,6 +96,19 @@ define_class!(
             let menu = self.ivars().zoom_menu.borrow().clone();
             if let Some(menu) = menu {
                 pop_above(&menu, sender);
+            }
+        }
+
+        /// The comment tool: a press picks it, and a press on it in use (or
+        /// a secondary click) opens its menu above it.
+        #[unsafe(method(commentTool:))]
+        fn comment_tool(&self, sender: &NSButton) {
+            let menu = self.ivars().comment_menu.borrow().clone();
+            match menu {
+                Some(menu) if self.ivars().comment_tool.get() => pop_above(&menu, sender),
+                _ => {
+                    let _ = self.ivars().sender.try_send(sender.tag());
+                }
             }
         }
 
@@ -141,6 +160,24 @@ fn add_menu(target: &Target, mtm: MainThreadMarker) -> Retained<NSMenu> {
     }
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&item("Generate Image…", GENERATE));
+    menu
+}
+
+/// The comment tool's menu: resolved threads' pins, shown or not.
+fn comment_menu(target: &Target, mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Comments"));
+    menu.setAutoenablesItems(false);
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str("Show Resolved Comments"),
+            Some(sel!(press:)),
+            &NSString::from_str(""),
+        )
+    };
+    unsafe { item.setTarget(Some(target)) };
+    item.setTag(SHOW_RESOLVED);
+    menu.addItem(&item);
     menu
 }
 
@@ -266,6 +303,8 @@ impl Chrome {
                     sender: tx,
                     zoom_menu: RefCell::new(None),
                     add_menu: RefCell::new(None),
+                    comment_menu: RefCell::new(None),
+                    comment_tool: Cell::new(false),
                 })),
                 init
             ]
@@ -310,6 +349,14 @@ impl Chrome {
                 b.setTag(index);
                 b.setToolTip(Some(&NSString::from_str(&label)));
                 b.setAccessibilityLabel(Some(&NSString::from_str(tool.name())));
+                if tool == Tool::Comment {
+                    let menu = comment_menu(&target, mtm);
+                    unsafe {
+                        b.setAction(Some(sel!(commentTool:)));
+                        b.setMenu(Some(&menu));
+                    }
+                    target.ivars().comment_menu.replace(Some(menu));
+                }
                 bar_body.addSubview(&b);
                 tools.push((tool, b));
             }
@@ -481,6 +528,7 @@ impl Chrome {
             return;
         }
         self.shown_tool = Some(tool);
+        self._target.ivars().comment_tool.set(tool == Tool::Comment);
         for (t, b) in &self.tools {
             let on = *t == tool;
             b.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
@@ -488,6 +536,14 @@ impl Chrome {
                 self.active.setFrame(b.frame());
                 self.active.setHidden(false);
             }
+        }
+    }
+
+    /// Whether the comment tool's menu checks Show Resolved Comments.
+    pub(crate) fn show_resolved(&self, shown: bool) {
+        let state = if shown { NSControlStateValueOn } else { NSControlStateValueOff };
+        if let Some(item) = self._target.ivars().comment_menu.borrow().as_ref().and_then(|m| m.itemWithTag(SHOW_RESOLVED)) {
+            item.setState(state);
         }
     }
 
@@ -581,8 +637,10 @@ impl Canvas {
     pub(crate) fn sync_chrome(&mut self, cx: &mut Context<Self>) {
         let label = self.model_label(cx);
         let (tool, zoom) = (self.tool, self.camera.zoom);
+        let resolved = self.show_resolved;
         if let Some(chrome) = self.chrome.as_mut() {
             chrome.show_tool(tool);
+            chrome.show_resolved(resolved);
             chrome.show_zoom(zoom);
             chrome.show_model(&label);
         }
@@ -608,6 +666,7 @@ impl Canvas {
             }
             LIBRARY => cx.emit(CanvasEvent::Library),
             GENERATE => self.begin_prompt(cx),
+            SHOW_RESOLVED => self.set_show_resolved(!self.show_resolved, cx),
             ZOOM_IN => self.zoom_step(false, cx),
             ZOOM_OUT => self.zoom_step(true, cx),
             ZOOM_FIT => self.zoom_fit(cx),
@@ -639,7 +698,7 @@ mod tests {
         assert_eq!(inserted(INSERT), Some(Insert::Files));
         assert_eq!(inserted(INSERT + 1), Some(Insert::YouTube));
         assert_eq!(inserted(INSERT + Insert::items().len() as isize), None);
-        for tag in [GENERATE, MODEL, LIBRARY, ZOOM_IN, ZOOM_ACTUAL] {
+        for tag in [GENERATE, MODEL, LIBRARY, ZOOM_IN, ZOOM_ACTUAL, SHOW_RESOLVED] {
             assert_eq!(inserted(tag), None, "{tag}");
         }
         for tool in 0..Tool::all().count() as isize {

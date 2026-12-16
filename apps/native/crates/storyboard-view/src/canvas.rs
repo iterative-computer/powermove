@@ -109,6 +109,11 @@ pub struct Canvas {
     pub(crate) link_sheet: Option<crate::youtube::LinkSheet>,
     pub(crate) editor: Option<TextEditor>,
     pub(crate) open_comment: Option<Id>,
+    /// Resolved threads show their pins (the comment tool's Show Resolved
+    /// Comments).
+    pub(crate) show_resolved: bool,
+    /// The open thread's messages, scrolling on their own.
+    pub(crate) thread_scroll: ScrollHandle,
     pub(crate) zoom_to: Option<ZoomTo>,
     /// The sketch new strokes join while the draw tool stays picked.
     pub(crate) sketch_into: Option<Id>,
@@ -219,6 +224,8 @@ impl Canvas {
             link_sheet: None,
             editor: None,
             open_comment: None,
+            show_resolved: false,
+            thread_scroll: ScrollHandle::new(),
             zoom_to: None,
             sketch_into: None,
             gestures: 0,
@@ -290,6 +297,28 @@ impl Canvas {
     /// The comment being written or replied to, if any.
     pub fn composing(&self) -> bool {
         self.composing.is_some()
+    }
+
+    /// The thread open, its pin marked.
+    pub fn open_thread_id(&self) -> Option<Id> {
+        self.open_comment
+    }
+
+    /// Whether resolved threads show their pins.
+    pub fn shows_resolved(&self) -> bool {
+        self.show_resolved
+    }
+
+    /// Shows or hides resolved threads' pins (Show Resolved Comments).
+    pub fn set_show_resolved(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.show_resolved = show;
+        if !show
+            && let Some(id) = self.open_comment
+            && self.board.read(cx).doc().comment(id).is_some_and(|c| c.resolved)
+        {
+            self.close_comment(cx);
+        }
+        cx.notify();
     }
 
     pub fn camera(&self) -> Camera {
@@ -444,6 +473,11 @@ impl Canvas {
     /// The bar floating over the board's top covers `top` points of it.
     pub fn set_top_inset(&mut self, top: f64) {
         self.top_inset = top.max(0.);
+    }
+
+    /// How much of the view's top the floating bar covers.
+    pub(crate) fn top_inset(&self) -> f64 {
+        self.top_inset
     }
 
     /// The camera framing `content` in the part of the view nothing covers.
@@ -628,6 +662,11 @@ impl Canvas {
                     bind: c.bind,
                     comments: true,
                     open_comment: c.open_comment,
+                    show_resolved: c.show_resolved,
+                    new_pin: match &c.composing {
+                        Some(Composing::New(on)) => paint::anchor_point(&doc, on).map(|at| (at, c.person.name.as_str())),
+                        _ => None,
+                    },
                     playing: &c.playing,
                     heard: c.heard,
                     skim: c.skim,

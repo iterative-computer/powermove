@@ -13,7 +13,7 @@ use crate::{
 };
 use gpui::*;
 use pm_storyboard::{
-    Color, Comment, Document, Element, Fill, Id, Kind, NoteColor, ShapeKind, Side, Weight,
+    Anchor, Color, Comment, Document, Element, Fill, Id, Kind, NoteColor, ShapeKind, Side, Weight,
     freehand,
     geometry::{self as model, ArrowPath, Axis, Guide},
     kurbo::{self, PathSeg},
@@ -116,6 +116,10 @@ pub struct Look<'a> {
     /// Comment threads to pin, and the one open.
     pub comments: bool,
     pub open_comment: Option<Id>,
+    /// Resolved threads show their pins too.
+    pub show_resolved: bool,
+    /// The pin of a comment being written (where it goes) and its author.
+    pub new_pin: Option<((f64, f64), &'a str)>,
     /// Footage playing now.
     pub playing: &'a [Id],
     /// The clip the person listens to.
@@ -1286,72 +1290,109 @@ fn frame_titles(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, windo
 
 /// Where a thread is pinned, on the canvas.
 pub fn pin_point(doc: &Document, c: &Comment) -> Option<(f64, f64)> {
-    match &c.on {
-        pm_storyboard::Anchor::Canvas { x, y, .. } => Some((*x, *y)),
-        pm_storyboard::Anchor::Element { element, x, y, .. } => {
+    anchor_point(doc, &c.on)
+}
+
+/// The canvas point an anchor names; none when its element is gone.
+pub fn anchor_point(doc: &Document, on: &Anchor) -> Option<(f64, f64)> {
+    match on {
+        Anchor::Canvas { x, y, .. } => Some((*x, *y)),
+        Anchor::Element { element, x, y, .. } => {
             let e = doc.element(*element)?;
             Some((e.x + e.w * x, e.y + e.h * y))
         }
     }
 }
 
-/// Comment threads' pins: a disc with the first author's initial.
+/// A pin's disc for a thread pinned at window point `at`: a bubble whose
+/// square corner sits on the point.
+pub fn pin_bounds(at: Point<Pixels>) -> Bounds<Pixels> {
+    let d = theme::PIN;
+    Bounds::new(point(at.x, at.y - px(d)), size(px(d), px(d)))
+}
+
+/// What a pin shows.
+enum Mark {
+    /// The first author's initial.
+    Initial(String),
+    /// The agent wrote it.
+    Agent,
+    /// The thread is resolved.
+    Resolved,
+}
+
+fn initial(name: &str) -> String {
+    name.chars().next().map(|ch| ch.to_uppercase().collect()).unwrap_or_else(|| "·".into())
+}
+
+/// Comment threads' pins: the first author's initial (the agent's
+/// sparkle) on a dark disc, the open thread's on the accent. Resolved
+/// threads pin only while the person shows them, dimmed, with a check. A
+/// comment being written shows where it goes.
 fn pins(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, window: &mut Window, cx: &mut App) {
     let view = scene.view(32.);
     for c in scene.doc.comments() {
-        if c.resolved && look.open_comment != Some(c.id) {
+        let open = look.open_comment == Some(c.id);
+        if c.resolved && !open && !look.show_resolved {
             continue;
         }
         let Some((x, y)) = pin_point(scene.doc, c) else { continue };
         if !view.contains(x, y) {
             continue;
         }
-        let at = scene.point(x, y);
-        let d = theme::PIN;
-        let b = Bounds::new(point(at.x, at.y - px(d)), size(px(d), px(d)));
-        let open = look.open_comment == Some(c.id);
-        let corners = Corners {
-            top_left: px(d / 2.),
-            top_right: px(d / 2.),
-            bottom_right: px(d / 2.),
-            bottom_left: px(2.),
-        };
-        window.paint_quad(
-            PaintQuad::new(b)
-                .corner_radii(corners)
-                .background(if open { theme::accent(1.) } else { theme::hex(0x1c1c1e, 1.) })
-                .border_widths(px(1.))
-                .border_color(theme::white(if open { 0. } else { 0.16 })),
-        );
-        let author = c.messages.first().map(|m| m.author.clone());
-        let initial: String = author
-            .as_ref()
-            .and_then(|a| a.name.chars().next())
-            .map(|ch| ch.to_uppercase().collect())
-            .unwrap_or_else(|| "·".into());
-        let agent = author.is_some_and(|a| a.kind == pm_storyboard::AuthorKind::Agent);
-        let ink = theme::white(0.95);
-        if agent {
-            if let Some(image) = pm_shell::symbol::rasterize("sparkles", 12., pm_shell::symbol::Weight::Medium, 0xffffff, window.scale_factor()) {
-                let s = px(12.);
-                let g = Bounds::new(point(b.center().x - s / 2., b.center().y - s / 2.), size(s, s));
-                let _ = window.paint_image(g, g, Corners::default(), 0., image, 0, false);
-            }
+        let b = pin_bounds(scene.point(x, y));
+        let author = c.messages.first().map(|m| &m.author);
+        let mark = if c.resolved && !open {
+            Mark::Resolved
+        } else if author.is_some_and(|a| a.kind == pm_storyboard::AuthorKind::Agent) {
+            Mark::Agent
         } else {
-            let text: SharedString = initial.into();
+            Mark::Initial(author.map_or_else(|| "·".into(), |a| initial(&a.name)))
+        };
+        pin(b, open, mark, window, cx);
+        painted.pins.push((c.id, b));
+    }
+    if let Some(((x, y), name)) = look.new_pin {
+        pin(pin_bounds(scene.point(x, y)), true, Mark::Initial(initial(name)), window, cx);
+    }
+}
+
+fn pin(b: Bounds<Pixels>, open: bool, mark: Mark, window: &mut Window, cx: &mut App) {
+    let ui = theme::ui();
+    let d = theme::PIN;
+    let resolved = matches!(mark, Mark::Resolved);
+    let corners = Corners { top_left: px(d / 2.), top_right: px(d / 2.), bottom_right: px(d / 2.), bottom_left: px(ui.space.hair) };
+    let (fill, edge) = match (open, resolved) {
+        (true, _) => (theme::accent(1.), theme::white(0.)),
+        (false, true) => (theme::hex(0x1c1c1e, 0.72), theme::white(0.1)),
+        (false, false) => (theme::hex(0x1c1c1e, 1.), theme::white(0.16)),
+    };
+    window.paint_quad(PaintQuad::new(b).corner_radii(corners).background(fill).border_widths(px(1.)).border_color(edge));
+    let glyph = |name: &str, s: f32, ink: u32, window: &mut Window| {
+        if let Some(image) = pm_shell::symbol::rasterize(name, s, pm_shell::symbol::Weight::Semibold, ink, window.scale_factor()) {
+            let s = px(s);
+            let g = Bounds::new(point(b.center().x - s / 2., b.center().y - s / 2.), size(s, s));
+            let _ = window.paint_image(g, g, Corners::default(), 0., image, 0, false);
+        }
+    };
+    match mark {
+        Mark::Agent => glyph("sparkles", 12., 0xffffff, window),
+        Mark::Resolved => glyph("checkmark", 10., 0x9a9a9c, window),
+        Mark::Initial(text) => {
+            let text: SharedString = text.into();
+            let line_h = px(ui.minimum + 2.);
             let line = window
                 .text_system()
-                .shape_line(text.clone(), px(11.), &[run(text.len(), ink, FontWeight::SEMIBOLD)]);
+                .shape_line(text.clone(), px(ui.minimum), &[run(text.len(), theme::white(0.95), ui.medium)]);
             let _ = line.paint(
-                point(b.center().x - line.width / 2., b.origin.y + px((d - 13.) / 2.)),
-                px(13.),
+                point(b.center().x - line.width / 2., b.center().y - line_h / 2.),
+                line_h,
                 TextAlign::Left,
                 None,
                 window,
                 cx,
             );
         }
-        painted.pins.push((c.id, b));
     }
 }
 

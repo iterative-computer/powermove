@@ -172,7 +172,7 @@ impl Canvas {
             self.magnets = None;
             self.bind = None;
             self.seal(cx);
-        } else if self.composing.is_some() {
+        } else if self.composing.is_some() || self.open_comment.is_some() {
             self.close_comment(cx);
         } else if self.tool != Tool::Select {
             self.set_tool(Tool::Select, cx);
