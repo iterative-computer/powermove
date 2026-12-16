@@ -1880,12 +1880,11 @@ function UserMessageView({
   const text = str(m.value.text);
   const files = Array.isArray(m.value.attachments) ? m.value.attachments : [];
   const citations = Array.isArray(m.value.citations) ? m.value.citations : [];
-  const delivery =
-    m.value.delivery === "steering"
-      ? "Steering"
-      : m.value.delivery === "failed" && !told
-        ? "Couldn’t send"
-        : null;
+  // One "Steering" while it goes in: the run hasn't answered it yet
+  // (`pending`), or the host hasn't heard whether the run took it.
+  const steering = pending || m.value.delivery === "steering";
+  const delivery = m.value.delivery === "failed" && !told ? "Couldn’t send" : null;
+  const status = delivery ?? (steering ? "Steering" : null);
   const shown =
     text ||
     (files.length
@@ -1894,7 +1893,7 @@ function UserMessageView({
   return (
     <div
       role="listitem"
-      label={delivery ? `You said: ${shown} (${delivery})` : `You said: ${shown}`}
+      label={status ? `You said: ${shown} (${status})` : `You said: ${shown}`}
       metadata={{ rowId: m.rowId }}
       // The bubble keeps a reply's width of room on its leading side.
       style={{
@@ -1920,7 +1919,7 @@ function UserMessageView({
             ))}
           </div>
         )}
-        {(citations.length > 0 || text || pending || delivery) && (
+        {(citations.length > 0 || text || steering || delivery) && (
           <div
             style={{
               ...column,
@@ -1951,7 +1950,7 @@ function UserMessageView({
               );
             })}
             {text && <QuoteSource id={m.rowId} text={text} userMessage />}
-            {pending && (
+            {steering && !delivery && (
               <text role="status" label="Steering" style={faint}>
                 Steering
               </text>

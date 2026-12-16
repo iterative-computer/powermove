@@ -113,6 +113,23 @@ test("the empty thread starts at the top of the conversation above the pinned co
   root.dispose();
 });
 
+test("a direction going in reads Steering once, however both say so", async () => {
+  const { root } = mount();
+  const p = states.selected();
+  const first = p.snapshot.rows.items[0]!;
+  p.snapshot.rows.items = [
+    { ...first, value: { ...(first.value as object), steering: true, delivery: "steering" } },
+  ];
+  p.snapshot.rows.count = 1;
+  p.snapshot.rows.range = [0, 1];
+  p.snapshot.runId = "run";
+  p.snapshot.elapsedMs = 1_000;
+  await root.render(<AgentView publication={p} send={() => {}} />);
+  const said = JSON.stringify(root.inspect().nodes);
+  expect(said.split('"Steering"').length - 1).toBe(2);
+  expect(has(root, "You said: Make the headline (Steering)")).toBe(true);
+  root.dispose();
+});
 test("the user message keeps a fill and radius without a border while working and after finishing", async () => {
   const { root } = mount();
   const p = states.selected();
