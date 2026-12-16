@@ -372,9 +372,10 @@ impl ProviderRuns {
             _ => Ok(()),
         }
     }
-    /// Cancel every unfinished run. Each settles through its usual events.
+    /// Cancel every unfinished run. Each settles through its usual events;
+    /// a turn the host has settled (`releasing`) ends as it finished.
     pub fn cancel_all(&mut self) {
-        for running in self.runs.iter_mut().filter(|r| !r.finished) {
+        for running in self.runs.iter_mut().filter(|r| !r.finished && !r.release) {
             if let Some(run) = running.target.run.clone() {
                 running.actions.retain(|action| action.restart.is_none());
                 if running.held.is_some() {
@@ -602,6 +603,12 @@ impl ProviderRuns {
             return Err(Error::Busy);
         }
         let run = effect.target.run.clone().ok_or(Error::Stale)?;
+        // Settled by the host (its checks passed, its session kept), the
+        // turn ends as it finished: Stop has nothing left to stop.
+        if running.release && matches!(effect.kind, EffectKind::Stop) {
+            panel.acknowledge(effect.id, true)?;
+            return panel.save(store, now);
+        }
         // Waiting for its subagents, the run has no process: Stop settles it.
         if running.held.is_some() {
             if !matches!(effect.kind, EffectKind::Stop) {

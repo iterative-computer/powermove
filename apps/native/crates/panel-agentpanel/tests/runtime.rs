@@ -1379,6 +1379,58 @@ fn a_settled_turn_stays_settling_until_its_completion_is_saved() {
     );
 }
 
+/// Subagent 3, round five: Stop, or the window closing, after the host
+/// settled a held turn (its checks passed, its session kept) but before its
+/// completion was saved turned its answer into a cancellation. It ends as
+/// it finished.
+#[test]
+fn a_stop_or_a_close_after_the_turn_settled_keeps_its_answer() {
+    for close in [false, true] {
+        let temp = Temp::new();
+        let (mut store, mut panel, effect) = setup();
+        let mut runs = ProviderRuns::default();
+        runs.start(&mut panel, &mut store, &effect, 10, || {
+            Ok(peer(&temp, "idle"))
+        })
+        .unwrap();
+        assert!(runs.orchestrate("run"));
+        runs.inject(
+            "run",
+            Event::Completed {
+                run: "run".into(),
+                result: RunResult::success("Done.".into(), Access::Editor),
+            },
+        );
+        runs.poll(&mut panel, &mut store, 11, 16).unwrap();
+        assert_eq!(runs.take_ended().len(), 1);
+        runs.complete("run");
+        if close {
+            runs.cancel_all();
+        } else {
+            let stop = panel.stop("t").unwrap();
+            runs.dispatch(&mut panel, &mut store, &stop, 12).unwrap();
+        }
+        assert!(runs.take_ended().is_empty(), "close: {close}");
+        assert!(runs.releasing("run"));
+        runs.poll(&mut panel, &mut store, 13, 16).unwrap();
+        assert_eq!(
+            runs.take_settled(),
+            [(
+                "run".to_owned(),
+                RunResult::success("Done.".into(), Access::Editor)
+            )],
+            "close: {close}"
+        );
+        let session = panel.session("t").unwrap();
+        assert!(session.run.is_none());
+        assert!(session.stop_error.is_none());
+        assert_eq!(
+            store.data["agentThreads.p"]["threads"][0]["lastRunStatus"],
+            "completed"
+        );
+    }
+}
+
 /// Subagent 3, round five: a turn steered live (red, then blue) and then
 /// interrupted resumed as red: the request saved for its recovery held the
 /// words it started with, and nothing else the thread keeps carried blue. A

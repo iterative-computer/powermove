@@ -342,7 +342,11 @@ pub(crate) fn poll(
                 state.runs.release(&id);
                 continue;
             }
-            keep_session(link, &id, run);
+            // Stopped since its checks passed, it settles stopped and keeps
+            // no session.
+            if state.runs.held_success(&id) {
+                keep_session(link, &id, run);
+            }
             state.runs.complete(&id);
             state.completion.runs.remove(&id);
             continue;
