@@ -978,7 +978,7 @@ export type Entry =
     }
   | { kind: "working"; key: string; label: string }
   /** What a finished turn kept in project memory, under its reply. */
-  | { kind: "kept"; key: string; notes: string[] };
+  | { kind: "kept"; key: string; notes: string[]; ids: string[] };
 
 // These messages were saved as errors by earlier desktop versions.
 const stopPlaceholders = new Set([
@@ -1102,6 +1102,14 @@ const MEMORY_KINDS = new Set(["goal", "constraint", "fact", "decision", "rejecte
  * a script's trace ("Remember: …") or a direct call's entry.
  */
 export function rememberedNotes(steps: Obj[]): string[] {
+  return [...new Set(keptMemory(steps).values())];
+}
+/** The ids of the notes a turn kept, for Settings to mark
+ * (`openSettings.keptNotes`); a note read from an old row's output has none. */
+export function rememberedNoteIds(steps: Obj[]): string[] {
+  return [...keptMemory(steps).keys()].filter((id) => !id.startsWith("text:"));
+}
+function keptMemory(steps: Obj[]): Map<string, string> {
   const notes = new Map<string, string>();
   for (const step of steps) {
     if (step.kind !== "tool") continue;
@@ -1135,7 +1143,7 @@ export function rememberedNotes(steps: Obj[]): string[] {
     if (reply?.ok === true && MEMORY_KINDS.has(str(entry.kind)) && text)
       notes.set(str(entry.id) || `text:${text}`, text);
   }
-  return [...new Set(notes.values())];
+  return notes;
 }
 const isPrompt = (m: Message) => m.role === "user" && !m.steering;
 /** A turn has one reply: the message its run settled on (`reply`, in as
@@ -1268,6 +1276,7 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
     }
     const work = grouped.work.flatMap((m) => m.steps.map((row) => row.value as Obj));
     const notes = rememberedNotes(work);
+    const ids = rememberedNoteIds(work);
     out.push({
       kind: "work",
       key: `work-${list[start]!.key}`,
@@ -1283,7 +1292,7 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
       said: grouped.work.filter((m) => m.role === "user"),
     });
     grouped.reply.forEach(plain);
-    if (notes.length) out.push({ kind: "kept", key: `kept-${list[start]!.key}`, notes });
+    if (notes.length) out.push({ kind: "kept", key: `kept-${list[start]!.key}`, notes, ids });
   }
   if (running) {
     const label = s.stopping

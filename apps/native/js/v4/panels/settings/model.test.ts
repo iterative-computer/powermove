@@ -230,6 +230,41 @@ test("opened cold from a Remembered row, Settings lands on Project's notes once 
   expect(model.active).toBe("general");
   model.dispose();
 });
+test("a Remembered row's kept notes open Settings at the first of them (S6)", () => {
+  const note = (id: string) => ({ id, kind: "fact" as const, text: id, author: "agent", resolved: false });
+  const memory = (keptNotes?: string[]) => ({
+    enabled: true,
+    entries: [note("m1"), note("m2")],
+    ...(keptNotes ? { keptNotes } : {}),
+  });
+  const { model, effects } = fixture({ project: { id: "p", name: "Fixture" }, memory: memory(["m2"]) });
+  model.show("project", "memory");
+  expect(effects.at(-1)).toEqual(["scroll", { section: "kept", reduceMotion: true }]);
+  // A kept note no longer listed (forgotten since) opens at the notes.
+  model.publish(publication({ revision: 2, project: { id: "p", name: "Fixture" }, memory: memory(["gone"]) }));
+  model.show("project", "memory");
+  expect(effects.at(-1)).toEqual(["scroll", { section: "memory", reduceMotion: true }]);
+  // Pressed again with the window open, the newly kept notes arrive after
+  // it shows, and it goes to them; the same notes again leave it be.
+  model.publish(publication({ revision: 3, project: { id: "p", name: "Fixture" }, memory: memory(["m1"]) }));
+  expect(effects.filter((e) => e[0] === "scroll").at(-1)).toEqual(["scroll", { section: "kept", reduceMotion: true }]);
+  const scrolls = effects.filter((e) => e[0] === "scroll").length;
+  model.publish(publication({ revision: 4, project: { id: "p", name: "Fixture" }, memory: memory(["m1"]) }));
+  expect(effects.filter((e) => e[0] === "scroll").length).toBe(scrolls);
+  model.dispose();
+});
+test("opened cold, the kept notes are where Settings lands once the project arrives (S6)", () => {
+  const { model, effects } = fixture();
+  model.show("project", "memory");
+  model.publish(publication({
+    revision: 2,
+    project: { id: "p", name: "Fixture" },
+    memory: { enabled: true, entries: [{ id: "m1", kind: "fact", text: "Acme", author: "agent", resolved: false }], keptNotes: ["m1"] },
+  }));
+  expect(model.active).toBe("project");
+  expect(effects.filter((e) => e[0] === "scroll").at(-1)).toEqual(["scroll", { section: "kept", reduceMotion: true }]);
+  model.dispose();
+});
 test("a page asked for before its project is dropped once the person picks another", () => {
   const { model } = fixture();
   model.show("project", "memory");

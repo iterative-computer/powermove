@@ -1074,6 +1074,22 @@ export function noteDate(updatedAt: unknown, now = Date.now()): string {
     ? `Today, ${at.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`
     : at.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 }
+/** A note's quiet line: who kept it and when, resolved, and whether the
+ * turn whose Remembered row opened Settings kept it. */
+export function noteMeta(
+  note: { author: string; resolved: boolean },
+  date: string,
+  keptThisTurn: boolean,
+): string {
+  return [
+    note.author === "user" ? "You" : "Agent",
+    date,
+    note.resolved ? "Resolved" : "",
+    keptThisTurn ? "Kept in this turn" : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
 function MemoryNotes({ model }: { model: SettingsModel }) {
   const memory = model.publication.memory;
   if (!memory) return null;
@@ -1100,18 +1116,26 @@ function MemoryNotes({ model }: { model: SettingsModel }) {
         </div>
       </Group>
     );
+  const kept = new Set(memory.keptNotes ?? []);
+  const groups = memoryGroups.map(([kind, title]) => ({
+    kind,
+    title,
+    notes: matches
+      .filter((note) => note.kind === kind)
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)),
+  }));
+  // The note the window scrolls to (`scrollTo("kept")`): the first one kept.
+  const first = groups.flatMap((group) => group.notes).find((note) => kept.has(note.id));
   return (
     <>
-      {memoryGroups.map(([kind, title]) => {
-        const notes = matches
-          .filter((note) => note.kind === kind)
-          .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+      {groups.map(({ kind, title, notes }) => {
         if (!notes.length) return null;
         return (
           <Group key={kind} title={title} muted={!memory.enabled}>
             {notes.map((note, index) => {
               const date = noteDate(note.updatedAt);
-              const meta = `${note.author === "user" ? "You" : "Agent"}${date ? ` · ${date}` : ""}${note.resolved ? " · Resolved" : ""}`;
+              const meta = noteMeta(note, date, kept.has(note.id));
+              const anchor = note === first ? { id: "settings.section.kept" } : {};
               const copy = (
                 <>
                   <text>{note.text}</text>
@@ -1134,6 +1158,7 @@ function MemoryNotes({ model }: { model: SettingsModel }) {
               return memory.forget ? (
                 <div
                   key={`${kind}.${index}`}
+                  {...anchor}
                   role="group"
                   label={note.text}
                   metadata={{ settingsLayout: "row" }}
@@ -1151,6 +1176,7 @@ function MemoryNotes({ model }: { model: SettingsModel }) {
               ) : (
                 <div
                   key={`${kind}.${index}`}
+                  {...anchor}
                   role="group"
                   label={note.text}
                   metadata={{ settingsLayout: "note" }}

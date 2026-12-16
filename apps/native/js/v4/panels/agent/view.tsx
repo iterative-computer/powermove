@@ -3643,7 +3643,12 @@ function Conversation({
           label={`Remembered: ${e.notes.join("; ")}. Opens Project Settings`}
           title={[...e.notes, "Show in Project Settings"].join("\n")}
           tabIndex={0}
-          onClick={() => send({ type: "openSettings", section: "memory" })}
+          onClick={() =>
+            send({
+              type: "openSettings",
+              section: "memory",
+              ...(e.ids.length ? { keptNotes: e.ids } : {}),
+            })}
           metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
           style={{
             ...target,

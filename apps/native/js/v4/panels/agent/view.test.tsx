@@ -3303,7 +3303,8 @@ test("a Remembered row says it opens Project Settings and holds its notes whole 
   // The work row leaves the note to it.
   expect(has(root, "Worked for 6s")).toBe(true);
   await root.drive(kept.id, "click");
-  expect(actions.at(-1)).toEqual({ type: "openSettings", section: "memory" });
+  // It names the notes it kept, for Settings to mark (S6).
+  expect(actions.at(-1)).toEqual({ type: "openSettings", section: "memory", keptNotes: ["m1"] });
   assertWire(commits);
   await root.dispose();
 });

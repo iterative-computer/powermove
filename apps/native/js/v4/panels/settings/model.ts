@@ -156,6 +156,8 @@ export interface Publication {
     entries: readonly MemoryNote[];
     /** The host forgets a note: `{type:"row", id:"memory.forget", action:<note id>}`. */
     forget?: boolean;
+    /** The notes the turn whose Remembered row opened Settings kept. */
+    keptNotes?: readonly string[];
   };
   rows?: Row[];
   extensions: readonly Extension[];
@@ -204,8 +206,9 @@ export interface SettingsWindow {
   present(section: Section): void;
   closeAndRestoreFocus(): void;
   title(section: Section): void;
-  /** A section, or "memory": Project's memory notes. */
-  scrollTo(section: Section | "memory", options: { reduceMotion: boolean }): void;
+  /** A section, "memory": Project's memory notes, or "kept": the first of
+   * them a turn kept (`memory.keptNotes`). */
+  scrollTo(section: Section | "memory" | "kept", options: { reduceMotion: boolean }): void;
   focusSearch(): void;
   announce(message: string): void;
 }
@@ -446,8 +449,15 @@ export class SettingsModel {
     this.awaited =
       target && target !== this.active ? { target, ...(at ? { at } : {}) } : undefined;
     this.window.present(this.active);
-    this.window.scrollTo(at && this.active === "project" ? at : this.active, { reduceMotion: true });
+    this.window.scrollTo(at && this.active === "project" ? this.notesAnchor() : this.active, { reduceMotion: true });
     this.changed();
+  }
+  /** Where Project's notes open: at the first note the turn kept, while one
+   * is listed, else at the notes. */
+  private notesAnchor(): "memory" | "kept" {
+    const memory = this.publication.memory;
+    const kept = new Set(memory?.keptNotes ?? []);
+    return memory?.entries.some((note) => kept.has(note.id)) ? "kept" : "memory";
   }
   close() {
     if (!this.alive || !this.open) return;
@@ -712,6 +722,7 @@ export class SettingsModel {
       this.queued.clear();
       this.failures.clear();
     }
+    const keptBefore = (this.publication.memory?.keptNotes ?? []).join("\n");
     this.publication = publication;
     if (!this.availableSections.includes(this.active)) this.active = "general";
     const awaited = this.awaited;
@@ -719,9 +730,18 @@ export class SettingsModel {
       this.awaited = undefined;
       this.active = awaited.target;
       this.window.scrollTo(
-        awaited.at && awaited.target === "project" ? awaited.at : awaited.target,
+        awaited.at && awaited.target === "project" ? this.notesAnchor() : awaited.target,
         { reduceMotion: true },
       );
+    } else if (
+      this.open &&
+      this.active === "project" &&
+      (publication.memory?.keptNotes ?? []).join("\n") !== keptBefore &&
+      this.notesAnchor() === "kept"
+    ) {
+      // Another turn's Remembered row, pressed with Settings open: its notes
+      // arrive after the window shows.
+      this.window.scrollTo("kept", { reduceMotion: true });
     }
     if (!this.publication.extensions.some((e) => e.id === this.detailId))
       this.detailId = undefined;

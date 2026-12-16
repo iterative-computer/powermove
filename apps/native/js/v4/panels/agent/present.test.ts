@@ -12,6 +12,7 @@ import {
   markdown,
   presentError,
   modelDisplayName,
+  rememberedNoteIds,
   scriptFailure,
   slashCopy,
   workDuration,
@@ -455,6 +456,18 @@ test("the answer a run settled on is its reply; a status after it, or a note bef
     ["Titled it “Harbour”.", "The render is next."],
   ]);
 });
+test("a turn's kept note ids are its net notes: one dropped again is not marked (S6)", () => {
+  type Step = Parameters<typeof rememberedNoteIds>[0][number];
+  const tool = (effects: Step) => ({ kind: "tool", toolName: "run_script", effects }) as Step;
+  expect(
+    rememberedNoteIds([
+      tool({ memory: [{ operation: "add", id: "m1", text: "Acme" }, { operation: "add", id: "m2", text: "Gone" }] }),
+      tool({ memory: [{ operation: "remove", id: "m2" }, { operation: "update", id: "m3", text: "Changed" }] }),
+      tool({ memory: [{ operation: "update", id: "m1", text: "Acme Corp" }] }),
+    ]),
+  ).toEqual(["m1", "m3"]);
+  expect(rememberedNoteIds([tool({ changed: true })])).toEqual([]);
+});
 test("what a turn kept in project memory sits under its reply, from scripts and memory calls", () => {
   const trace = { id: "t", durationMs: 30_000, steering: false };
   const script = JSON.stringify({
@@ -482,6 +495,9 @@ test("what a turn kept in project memory sits under its reply, from scripts and 
   expect(list[3]).toMatchObject({
     kind: "kept",
     notes: ["Keep the acoustic guitar bed", "IMG_6476 0:02–0:05: the power bank changes hands"],
+    // Only a note with an id can be marked in Settings: a script trace's
+    // "Remember: …" has none.
+    ids: ["m2"],
   });
   const quiet = [rows[0]!, { ...rows[1]!, value: { ...rows[1]!.value, output: "{}" } }, rows[3]!];
   expect(entries(withRows(quiet).snapshot).some((e) => e.kind === "kept")).toBe(false);
