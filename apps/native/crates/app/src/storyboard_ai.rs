@@ -229,7 +229,7 @@ impl Controller {
                     shown: default_model(&picker.models).map(|m| m.id.as_str()),
                     chosen: doc.model.as_ref(),
                     images: &self.storyboard_ai.images,
-                    chatgpt: (chatgpt.connection != "connected").then(|| "Sign in to ChatGPT in Settings › Providers to make images with it.".to_owned()),
+                    chatgpt: chatgpt_images(&chatgpt),
                 };
                 picker_rows(&facts)
             }
@@ -655,6 +655,18 @@ fn image_rows(images: &Images, chatgpt: Option<&str>, chosen: &str) -> (Vec<Valu
     (rows, values)
 }
 
+/// Why ChatGPT can't make images now, or none when it can: on a ChatGPT
+/// sign-in only, never an API key.
+fn chatgpt_images(p: &AgentPicker) -> Option<String> {
+    if p.connection != "connected" {
+        Some("Sign in to ChatGPT in Settings › Providers".into())
+    } else if p.api_key {
+        Some("ChatGPT images need a ChatGPT sign-in".into())
+    } else {
+        None
+    }
+}
+
 /// A model's reasoning levels (the composer's reasoning menu), the one in
 /// use ticked.
 fn levels(model: &Model, chosen: Option<&ModelChoice>) -> (Value, Vec<String>) {
@@ -1021,7 +1033,7 @@ mod tests {
             image: Some("gpt-image-2.6-flare".into()),
             extra: Default::default(),
         };
-        let facts = Facts { harness: Harness::Aero, picker: &picker, shown: None, chosen: Some(&chosen), images: &images, chatgpt: Some("Sign in to ChatGPT in Settings › Providers to make images with it.".into()) };
+        let facts = Facts { harness: Harness::Aero, picker: &picker, shown: None, chosen: Some(&chosen), images: &images, chatgpt: chatgpt_images(&AgentPicker::default()) };
         let listed = rows(&facts);
         let labels: Vec<&str> = listed.iter().map(|r| r.1.as_str()).collect();
         assert_eq!(
@@ -1031,7 +1043,7 @@ mod tests {
                 "Powermove", "GPT-6.3 Astra", "Claude Opus 5.5",
                 "Images", "GPT Image 2.6 Sunburst", "GPT Image 2.6 Flare",
                 "Nano Banana isn’t set up on Powermove yet.", "Nano Banana Pro", "Nano Banana 3",
-                "Sign in to ChatGPT in Settings › Providers to make images with it.", "ChatGPT",
+                "Sign in to ChatGPT in Settings › Providers", "ChatGPT",
                 "Providers…",
             ]
         );
@@ -1045,6 +1057,10 @@ mod tests {
         for greyed in ["Nano Banana isn’t set up on Powermove yet.", "Nano Banana Pro", "Nano Banana 3", "ChatGPT"] {
             assert!(row(greyed).3, "{greyed} is greyed");
         }
+        let signed_in = AgentPicker { connection: "connected", ..AgentPicker::default() };
+        assert_eq!(chatgpt_images(&signed_in), None, "a ChatGPT sign-in makes images");
+        let key = AgentPicker { api_key: true, ..signed_in };
+        assert_eq!(chatgpt_images(&key).as_deref(), Some("ChatGPT images need a ChatGPT sign-in"));
         assert_eq!(row("Providers…").4, "providers:");
         let (request, _) = picker_rows(&facts);
         assert_eq!(request["usage"][0][1], "4,200 left", "Aero's usage monitor");
@@ -1064,8 +1080,8 @@ mod tests {
         assert_eq!(listed[3].1, "Sign in to Claude in Settings › Providers");
         assert_eq!((listed[4].1.as_str(), listed[4].4.as_str()), ("Connect a provider…", "providers:"));
         assert!(listed[1].2, "the card is Claude Code's");
-        let aero = AgentPicker { connection: "unavailable", signed_out: true, ..AgentPicker::default() };
-        let facts = Facts { harness: Harness::Aero, picker: &aero, shown: None, chosen: None, images: &images, chatgpt: None };
+        let powermove = AgentPicker { connection: "unavailable", signed_out: true, ..AgentPicker::default() };
+        let facts = Facts { harness: Harness::Aero, picker: &powermove, shown: None, chosen: None, images: &images, chatgpt: None };
         let listed = rows(&facts);
         assert_eq!(listed[3].1, "Sign in to Powermove in Settings › Providers");
         assert_eq!(listed[4].1, "Sign In to Powermove…");
@@ -1090,7 +1106,7 @@ mod tests {
         let picker = aero();
         let astra = &picker.models[0];
         let fresh = model_choice(None, Harness::Aero, astra, "GPT-6.3 Astra");
-        assert_eq!((fresh.provider, fresh.model.as_str(), fresh.effort.as_deref(), fresh.image), (Provider::Aero, "pm/openai/gpt-6.3-astra", Some("medium"), None));
+        assert_eq!((fresh.provider, fresh.model.as_str(), fresh.effort.as_deref(), fresh.image.as_deref()), (Provider::Aero, "pm/openai/gpt-6.3-astra", Some("medium"), None));
         let high = ModelChoice { effort: Some("high".into()), image: Some("nano-banana-pro".into()), ..fresh.clone() };
         let codex = model("gpt-6.3-codex", "GPT-6.3 Codex", &["low", "medium", "high", "xhigh"], true);
         let moved = model_choice(Some(&high), Harness::Chatgpt, &codex, "GPT-6.3 Codex");
