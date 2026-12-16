@@ -115,8 +115,11 @@ pub(crate) fn parse_command(name: &str) -> Option<(bool, Option<usize>)> {
 impl Controller {
     /// Opens page `id` (or brings it forward) over the project.
     pub(crate) fn open_tab_page(&mut self, id: &str, cx: &mut Context<Self>) {
+        let before = self.pages.shown.clone();
         self.pages.open(id);
+        self.page_went(before, cx);
         self.storyboard_shown(id);
+        self.storyboard_forward(cx);
         self.sync_pages();
         cx.notify();
     }
@@ -130,7 +133,9 @@ impl Controller {
     }
     /// Closes page `id` as it stands.
     pub(crate) fn close_page_now(&mut self, id: &str, cx: &mut Context<Self>) {
+        let before = self.pages.shown.clone();
         self.pages.close(id);
+        self.page_went(before, cx);
         if id == "store" {
             self.store = None;
         }
@@ -140,9 +145,20 @@ impl Controller {
     }
     /// The project (or Home) again; the page stays open in the strip.
     pub(crate) fn leave_page(&mut self, cx: &mut Context<Self>) {
+        let before = self.pages.shown.clone();
         if self.pages.leave() {
+            self.page_went(before, cx);
             self.sync_pages();
             cx.notify();
+        }
+    }
+    /// The page that showed `before` stopped showing, if it did: a
+    /// storyboard's canvas stops what it plays.
+    fn page_went(&mut self, before: Option<String>, cx: &mut Context<Self>) {
+        if let Some(before) = before
+            && self.pages.shown.as_ref() != Some(&before)
+        {
+            self.storyboard_hidden(&before, cx);
         }
     }
     /// The strip's page commands, by the page's place in the strip.

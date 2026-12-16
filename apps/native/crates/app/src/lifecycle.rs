@@ -1018,6 +1018,7 @@ pub fn install(entity: &Entity<Controller>, window: &mut Window, cx: &mut App) {
             // The key window is where MCP acts.
             if window.is_window_active() {
                 v.mcp.activate_window(v.window_key);
+                v.storyboard_forward(cx);
                 // Its history names Undo and Redo now.
                 crate::session::set_menu_editor(cx.entity_id());
                 if let Some(published) = v

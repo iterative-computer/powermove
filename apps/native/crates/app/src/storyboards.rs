@@ -194,17 +194,34 @@ impl Controller {
                 .background_executor()
                 .spawn({
                     let path = path.clone();
-                    async move { Document::load(&path) }
+                    async move {
+                        let stamp = crate::storyboard_store::file_stamp(&path);
+                        Document::load(&path).map(|doc| (doc, stamp))
+                    }
                 })
                 .await;
-            let _ = this.update(cx, |v, cx| match read {
-                Ok(doc) => {
-                    let board = crate::storyboard_store::adopt(Board::loaded(path, doc), cx);
-                    v.show_board(board, cx);
-                }
-                Err(e) => {
-                    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    v.storyboard_notice(format!("Couldn’t open “{name}”: {e}"), cx);
+            let _ = this.update(cx, |v, cx| {
+                let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let board = match (read, crate::storyboard_store::find(&path, cx)) {
+                    // Opened meanwhile (in another window, or by an agent's
+                    // edit): that board.
+                    (_, Some(open)) => Ok(open),
+                    (Err(e), None) => Err(e.to_string()),
+                    // Gone to the Trash meanwhile: nothing opens, so nothing
+                    // writes it back.
+                    (Ok(_), None) if !path.is_file() => Err("it was moved or deleted".to_owned()),
+                    // Written meanwhile (an agent's edit was saved): read as it
+                    // stands now, so no save brings the older one back.
+                    (Ok((_, stamp)), None) if crate::storyboard_store::file_stamp(&path) != stamp => {
+                        Board::open(&path)
+                            .map(|board| crate::storyboard_store::adopt(board, cx))
+                            .map_err(|e| e.to_string())
+                    }
+                    (Ok((doc, _)), None) => Ok(crate::storyboard_store::adopt(Board::loaded(path.clone(), doc), cx)),
+                };
+                match board {
+                    Ok(board) => v.show_board(board, cx),
+                    Err(e) => v.storyboard_notice(format!("Couldn’t open “{name}”: {e}"), cx),
                 }
             });
         })
@@ -362,6 +379,23 @@ impl Controller {
         }
     }
 
+    /// The storyboard page `id` stopped showing: its canvas stops what it
+    /// plays.
+    pub(crate) fn storyboard_hidden(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(canvas) = self.storyboards.get(id).and_then(|page| page.canvas.clone()) {
+            canvas.update(cx, |c, cx| c.hidden(cx));
+        }
+    }
+
+    /// The storyboard showing in this window, if any, is now the one an
+    /// agent naming no board means (its tab was chosen, or its window
+    /// became the key window).
+    pub(crate) fn storyboard_forward(&self, cx: &mut App) {
+        if let Some(page) = self.pages.shown.as_ref().and_then(|id| self.storyboards.get(id)) {
+            crate::storyboard_store::bring_forward(&page.board, cx);
+        }
+    }
+
     fn board_event(&mut self, board: Entity<Board>, event: &BoardEvent, cx: &mut Context<Self>) {
         match event {
             // The file's name follows the board's: the page keeps its place
@@ -394,12 +428,14 @@ impl Controller {
         }
     }
 
-    /// A storyboard's page closed: its last edits are written and its canvas
-    /// (and the native chrome over it) goes.
+    /// A storyboard's page closed: its last edits are written, what its AI
+    /// was making stops, and its canvas (and the native chrome over it) goes.
     pub(crate) fn close_storyboard(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(page) = self.storyboards.remove(id)
-            && let Err(e) = page.board.update(cx, |b, _| b.flush())
-        {
+        let Some(page) = self.storyboards.remove(id) else { return };
+        if let Some(canvas) = &page.canvas {
+            self.stop_storyboard_jobs(canvas.entity_id());
+        }
+        if let Err(e) = page.board.update(cx, |b, _| b.flush()) {
             self.storyboard_notice(format!("Couldn’t save the storyboard: {e}"), cx);
         }
     }
@@ -428,7 +464,9 @@ impl Controller {
         }
         let tokens = self.host.borrow().tokens.clone();
         let page = self.storyboards.get_mut(id)?;
-        if crate::storyboard_store::open_boards(cx).first() != Some(&page.board) {
+        // The board in front of the key window is the one an agent naming no
+        // board means; a window behind it showing another never takes that.
+        if window.is_window_active() && crate::storyboard_store::open_boards(cx).first() != Some(&page.board) {
             crate::storyboard_store::bring_forward(&page.board, cx);
         }
         let canvas = match page.canvas.clone() {
