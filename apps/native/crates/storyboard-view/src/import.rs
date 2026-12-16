@@ -10,10 +10,11 @@ use crate::{
     geometry::{self, P},
 };
 use gpui::*;
-use pm_storyboard::{Element, Id, Kind, Media, Op};
+use pm_storyboard::{Document, Element, Id, Kind, Media, Op};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 /// A picture's or a clip's long side when it lands (canvas units), and the
@@ -24,6 +25,7 @@ const GAP: f64 = 24.;
 /// most, and keep this far in from its edges (screen points).
 const LEAST_SCALE: f64 = 0.5;
 const ROOM_MARGIN: f64 = 24.;
+const PROBES: usize = 2;
 
 const VIDEO: &[&str] = &["mov", "mp4", "m4v", "mkv", "webm", "avi", "mxf", "mts", "m2ts", "3gp", "mpg", "mpeg", "hevc"];
 const PICTURE: &[&str] = &["png", "jpg", "jpeg", "gif", "heic", "heif", "webp", "tif", "tiff", "bmp", "avif", "psd"];
@@ -220,6 +222,45 @@ pub(crate) fn element_for(path: &Path, id: Id) -> Element {
     Element::new(id, 0., 0., w, h, kind)
 }
 
+enum Placement {
+    Drop { at: P, room: Rect },
+    Row { at: P, free: bool },
+}
+
+struct Probe(&'static async_channel::Sender<()>);
+
+impl Probe {
+    async fn acquire() -> Self {
+        static SLOTS: OnceLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> = OnceLock::new();
+        let (send, recv) = SLOTS.get_or_init(|| {
+            let slots = async_channel::bounded(PROBES);
+            for _ in 0..PROBES {
+                slots.0.try_send(()).unwrap();
+            }
+            slots
+        });
+        recv.recv().await.unwrap();
+        Self(send)
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let _ = self.0.try_send(());
+    }
+}
+
+fn assign_ids(doc: &Document, elements: &mut [Element]) {
+    let mut used = HashSet::new();
+    for e in elements {
+        let mut id = doc.fresh_id();
+        while !used.insert(id) {
+            id = doc.fresh_id();
+        }
+        e.id = id;
+    }
+}
+
 impl Canvas {
     /// Runs one of the + menu's import items: what it brings lands in the
     /// free place nearest the middle of the view, beside the work there,
@@ -244,7 +285,7 @@ impl Canvas {
             if let Ok(Ok(Some(paths))) = chosen.await {
                 let _ = this.update(cx, |c, cx| {
                     let at = c.view_middle();
-                    c.place_paths(&paths, at, true, cx);
+                    c.read_paths(&paths, Placement::Row { at, free: true }, cx);
                 });
             }
         })
@@ -265,12 +306,21 @@ impl Canvas {
         let at = self.canvas_point(at);
         window.focus(&self.focus, cx);
         let room = self.drop_room(at, cx);
+        self.read_paths(paths, Placement::Drop { at, room }, cx);
+    }
+
+    fn read_paths(&mut self, paths: &[PathBuf], placement: Placement, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
         let reads: Vec<Task<Element>> = paths
             .iter()
             .map(|path| {
                 let path = path.clone();
-                cx.background_executor()
-                    .spawn(async move { objc2::rc::autoreleasepool(|_| element_for(&path, Id::random())) })
+                cx.background_executor().spawn(async move {
+                    let _probe = Probe::acquire().await;
+                    objc2::rc::autoreleasepool(|_| element_for(&path, Id::random()))
+                })
             })
             .collect();
         cx.spawn(async move |this, cx| {
@@ -278,7 +328,10 @@ impl Canvas {
             for read in reads {
                 elements.push(read.await);
             }
-            let _ = this.update(cx, |c, cx| c.land_dropped(elements, at, &room, cx));
+            let _ = this.update(cx, |c, cx| match placement {
+                Placement::Drop { at, room } => c.land_dropped(elements, at, &room, cx),
+                Placement::Row { at, free } => c.land_row(elements, at, free, cx),
+            });
         })
         .detach();
     }
@@ -303,13 +356,8 @@ impl Canvas {
     fn land_dropped(&mut self, mut elements: Vec<Element>, at: P, room: &Rect, cx: &mut Context<Self>) {
         let sizes: Vec<(f64, f64)> = elements.iter().map(|e| (e.w, e.h)).collect();
         let doc = self.board.read(cx).doc();
-        let mut used = HashSet::new();
+        assign_ids(doc, &mut elements);
         for (e, r) in elements.iter_mut().zip(drop_columns(&sizes, at, room)) {
-            let mut id = doc.fresh_id();
-            while !used.insert(id) {
-                id = doc.fresh_id();
-            }
-            e.id = id;
             (e.x, e.y, e.w, e.h) = (r.x, r.y, r.w, r.h);
         }
         let ids: Vec<Id> = elements.iter().map(|e| e.id).collect();
@@ -333,28 +381,15 @@ impl Canvas {
     /// Adds `paths` in a row centred on `at`, as one undo step; those that
     /// land on a frame go in it.
     pub(crate) fn import_paths(&mut self, paths: &[PathBuf], at: P, cx: &mut Context<Self>) {
-        self.place_paths(paths, at, false, cx);
+        self.read_paths(paths, Placement::Row { at, free: false }, cx);
     }
 
-    /// Adds `paths` in a row centred on `at` (or, `free`, the free place
+    /// Adds probed elements in a row centred on `at` (or, `free`, the free place
     /// nearest it, then brought into view), as one undo step; those that
     /// land on a frame go in it.
-    fn place_paths(&mut self, paths: &[PathBuf], at: P, free: bool, cx: &mut Context<Self>) {
-        if paths.is_empty() {
-            return;
-        }
+    fn land_row(&mut self, mut elements: Vec<Element>, at: P, free: bool, cx: &mut Context<Self>) {
         let doc = self.board.read(cx).shared();
-        let mut used = HashSet::new();
-        let mut elements: Vec<Element> = paths
-            .iter()
-            .map(|p| {
-                let mut id = doc.fresh_id();
-                while !used.insert(id) {
-                    id = doc.fresh_id();
-                }
-                element_for(p, id)
-            })
-            .collect();
+        assign_ids(&doc, &mut elements);
         let total: f64 = elements.iter().map(|e| e.w).sum::<f64>() + GAP * (elements.len() - 1) as f64;
         let mut x = at.0 - total / 2.;
         for e in &mut elements {
@@ -399,6 +434,25 @@ mod tests {
     use super::*;
     // `gpui::*` brings GPUI's own `test` attribute; these are plain tests.
     use core::prelude::v1::test;
+
+    #[test]
+    fn concurrent_imports_wait_for_a_probe_slot() {
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let slots: Vec<_> = (0..PROBES).map(|_| {
+            let Poll::Ready(slot) = pin!(Probe::acquire()).poll(&mut cx) else { panic!("a probe slot should be free") };
+            slot
+        }).collect();
+        let mut next = pin!(Probe::acquire());
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        drop(slots);
+        assert!(next.poll(&mut cx).is_ready());
+    }
 
     #[test]
     fn files_land_at_a_readable_size_in_their_own_shape() {

@@ -19,6 +19,7 @@ import { imageModelById } from './catalogue';
 import { type ImageType, IMAGE_LIMITS, imageInfo } from './images';
 import { definitiveRefusal } from './meter';
 import type { Endpoint } from './providers';
+import { readBytesLimited } from '../body';
 import { V2Error, type V2Detail, v2Body } from '../v2-error';
 
 export const ASPECTS = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9'] as const;
@@ -256,10 +257,20 @@ function googleUsage(usage: any): ImageMetered | null {
 /** Gemini's reasons for a block that are its content policy. */
 const GOOGLE_POLICY = new Set(['SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII', 'RECITATION', 'IMAGE_SAFETY', 'IMAGE_PROHIBITED_CONTENT', 'IMAGE_RECITATION']);
 
+const IMAGE_RESPONSE_BYTES = 24 * 1024 * 1024;
+const RESPONSE_TOO_LARGE = new Error('Provider image response exceeds the byte cap');
+
 /** What a provider's answer comes to (reading its body, which the deadline can still cut short). */
 export async function readAnswer(provider: ImageProvider, response: Response): Promise<CallResult> {
   let body: any = null;
-  const text = await response.text();
+  let text: string;
+  try { text = new TextDecoder().decode(await readBytesLimited(response, IMAGE_RESPONSE_BYTES, () => RESPONSE_TOO_LARGE)); }
+  catch (error) {
+    if (error !== RESPONSE_TOO_LARGE) throw error;
+    return response.ok
+      ? { kind: 'failed', error: providerErrors.failed({ provider, status: response.status }) }
+      : httpFailure(provider, response, null, null, null);
+  }
   try { body = JSON.parse(text); } catch { body = null; }
   if (!response.ok) {
     const error = body?.error;

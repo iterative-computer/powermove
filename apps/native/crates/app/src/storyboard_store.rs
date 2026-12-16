@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{Arc, Weak, mpsc},
     time::Duration,
 };
 
@@ -41,6 +41,24 @@ struct PictureCall {
     rect: Rect,
     pixels: (u32, u32),
     reply: mpsc::SyncSender<pm_mcp::Result<api::View>>,
+    receiving: Weak<()>,
+}
+
+impl PictureCall {
+    fn wanted(&self) -> bool {
+        self.receiving.strong_count() > 0
+    }
+}
+
+pub(crate) struct PictureAnswer {
+    receiver: mpsc::Receiver<pm_mcp::Result<api::View>>,
+    _receiving: Arc<()>,
+}
+
+impl PictureAnswer {
+    pub(crate) fn recv_timeout(self, timeout: Duration) -> Result<pm_mcp::Result<api::View>, mpsc::RecvTimeoutError> {
+        self.receiver.recv_timeout(timeout)
+    }
 }
 
 /// The open boards, the one shown last first.
@@ -121,17 +139,18 @@ fn ask_picture(
     rect: Rect,
     pixels: (u32, u32),
     cx: &mut App,
-) -> mpsc::Receiver<pm_mcp::Result<api::View>> {
-    let (reply, answer) = mpsc::sync_channel(1);
-    cx.default_global::<Store>().pictures.push(PictureCall { doc, rect, pixels, reply });
+) -> PictureAnswer {
+    let (reply, receiver) = mpsc::sync_channel(1);
+    let receiving = Arc::new(());
+    cx.default_global::<Store>().pictures.push(PictureCall { doc, rect, pixels, reply, receiving: Arc::downgrade(&receiving) });
     cx.refresh_windows();
-    answer
+    PictureAnswer { receiver, _receiving: receiving }
 }
 
 /// A picture of everything on `doc`, `width` pixels wide, as an agent sees
 /// it (Home's thumbnails, the card Create Project attaches). Wait for it off
 /// the main thread.
-pub(crate) fn picture(doc: Arc<Document>, width: u32, cx: &mut App) -> mpsc::Receiver<pm_mcp::Result<api::View>> {
+pub(crate) fn picture(doc: Arc<Document>, width: u32, cx: &mut App) -> PictureAnswer {
     let rect = snapshot::subject(&doc, &Subject::Board).unwrap_or_default();
     let pixels = snapshot::pixels(&rect, width);
     ask_picture(doc, rect, pixels, cx)
@@ -144,7 +163,7 @@ const CARD_LEAST: f64 = 960.;
 /// Home's picture of `doc`: everything on it in a card's 16:9 shape,
 /// `width` pixels wide, on the canvas's ground. Wait for it off the main
 /// thread.
-pub(crate) fn thumbnail(doc: Arc<Document>, width: u32, cx: &mut App) -> mpsc::Receiver<pm_mcp::Result<api::View>> {
+pub(crate) fn thumbnail(doc: Arc<Document>, width: u32, cx: &mut App) -> PictureAnswer {
     let rect = card(snapshot::subject(&doc, &Subject::Board).unwrap_or_default());
     let pixels = snapshot::pixels(&rect, width);
     ask_picture(doc, rect, pixels, cx)
@@ -171,7 +190,8 @@ pub(crate) fn offscreen(cx: &App) -> Option<AnyElement> {
 }
 
 fn paint_pictures(window: &mut Window, cx: &mut App) {
-    let calls = std::mem::take(&mut cx.default_global::<Store>().pictures);
+    let mut calls = std::mem::take(&mut cx.default_global::<Store>().pictures);
+    calls.retain(PictureCall::wanted);
     if calls.is_empty() {
         return;
     }
@@ -187,7 +207,13 @@ fn paint_pictures(window: &mut Window, cx: &mut App) {
     };
     let mut waiting = Vec::new();
     for call in calls {
+        if !call.wanted() {
+            continue;
+        }
         let painted = painter.update(cx, |p, cx| p.paint(&call.doc, &call.rect, call.pixels, window, cx));
+        if !call.wanted() {
+            continue;
+        }
         match painted {
             Ok(Some((picture, covers))) => {
                 std::thread::spawn(move || {

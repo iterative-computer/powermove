@@ -3,8 +3,8 @@
 //! the person uses the page (double-click). A page loads from its file with
 //! read access to its folder, so its relative stylesheets, scripts, images
 //! and fonts load too, with JavaScript on, in a private data store that
-//! keeps nothing between loads. The network is open to it: a page loads web
-//! fonts and scripts from the internet as it would in a browser. WebKit runs
+//! keeps nothing between loads. A snapshot blocks remote resource loads;
+//! only a live view can load web fonts and scripts from the internet. WebKit runs
 //! on the main thread; a snapshot never waits there, it moves on as the run
 //! loop turns.
 use crate::cg;
@@ -23,8 +23,8 @@ use objc2_foundation::{
     NSURL,
 };
 use objc2_web_kit::{
-    WKContentWorld, WKInactiveSchedulingPolicy, WKSnapshotConfiguration, WKWebView,
-    WKWebViewConfiguration, WKWebsiteDataStore,
+    WKContentRuleList, WKContentRuleListStore, WKContentWorld, WKInactiveSchedulingPolicy,
+    WKSnapshotConfiguration, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
 };
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -44,6 +44,63 @@ const TICK: f64 = 1. / 60.;
 /// animation frames for a hidden page.
 const RENDERED: &str = "await Promise.race([document.fonts.ready, new Promise(done => setTimeout(done, 2000))]);\n\
     return document.title;";
+const OFFLINE_RULES: &str = r#"[
+    {"trigger":{"url-filter":"^https?://"},"action":{"type":"block"}},
+    {"trigger":{"url-filter":"^wss?://"},"action":{"type":"block"}}
+]"#;
+
+type Rules = Option<Retained<WKContentRuleList>>;
+
+#[derive(Default)]
+struct PreviewRules {
+    compiled: Option<Rules>,
+    waiting: Vec<Box<dyn FnOnce(Rules)>>,
+}
+
+thread_local! {
+    static PREVIEW_RULES: RefCell<PreviewRules> = RefCell::new(PreviewRules::default());
+}
+
+fn prepare_rules(mtm: MainThreadMarker, ready: impl FnOnce(Rules) + 'static) {
+    if let Some(compiled) = PREVIEW_RULES.with(|state| state.borrow().compiled.clone()) {
+        ready(compiled);
+        return;
+    }
+    let compile = PREVIEW_RULES.with(|state| {
+        let mut state = state.borrow_mut();
+        state.waiting.push(Box::new(ready));
+        state.waiting.len() == 1
+    });
+    if !compile {
+        return;
+    }
+
+    let complete = |rules: Rules| {
+        let waiting = PREVIEW_RULES.with(|state| {
+            let mut state = state.borrow_mut();
+            state.compiled = Some(rules.clone());
+            std::mem::take(&mut state.waiting)
+        });
+        for ready in waiting {
+            ready(rules.clone());
+        }
+    };
+    // SAFETY: WebKit's rule store and its completion run on the main thread.
+    unsafe {
+        let Some(store) = WKContentRuleListStore::defaultStore(mtm) else {
+            complete(None);
+            return;
+        };
+        let block = RcBlock::new(move |rules: *mut WKContentRuleList, _: *mut NSError| {
+            complete(Retained::retain(rules));
+        });
+        store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
+            Some(&NSString::from_str("powermove-storyboard-preview-offline")),
+            Some(&NSString::from_str(OFFLINE_RULES)),
+            Some(&block),
+        );
+    }
+}
 
 /// The size a page is laid out at and pictured.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -95,7 +152,30 @@ pub fn snapshot(
         promise.fulfil(Err(error));
         return ticket;
     }
-    let web = web_view(mtm, path, viewport);
+    let path = path.to_path_buf();
+    let media = media.clone();
+    prepare_rules(mtm, move |rules| {
+        if promise.is_cancelled() {
+            return;
+        }
+        let Some(rules) = rules else {
+            promise.fulfil(Err(Error::Other("The page’s offline preview couldn’t start.".into())));
+            return;
+        };
+        start_snapshot(mtm, media, path, viewport, &rules, promise);
+    });
+    ticket
+}
+
+fn start_snapshot(
+    mtm: MainThreadMarker,
+    media: Media,
+    path: PathBuf,
+    viewport: Viewport,
+    rules: &WKContentRuleList,
+    promise: Promise<Result<Snapshot>>,
+) {
+    let web = web_view(mtm, &path, viewport, Some(rules));
     let window = offscreen(mtm, viewport);
     window.setContentView(Some(&web));
     if !NSApplication::sharedApplication(mtm).isHidden() {
@@ -104,8 +184,8 @@ pub fn snapshot(
         window.orderFront(None);
     }
     let job = Rc::new(Job {
-        media: media.clone(),
-        path: path.to_path_buf(),
+        media,
+        path,
         viewport,
         web,
         window,
@@ -124,7 +204,6 @@ pub fn snapshot(
         NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
         *job.timer.borrow_mut() = Some(timer);
     }
-    ticket
 }
 
 /// A web view showing `path`, `viewport` points in size, for the canvas to
@@ -136,14 +215,22 @@ pub fn live_view(
     viewport: Viewport,
 ) -> Result<Retained<WKWebView>> {
     Error::check_file(path)?;
-    Ok(web_view(mtm, path, viewport))
+    Ok(web_view(mtm, path, viewport, None))
 }
 
-fn web_view(mtm: MainThreadMarker, path: &Path, viewport: Viewport) -> Retained<WKWebView> {
+fn web_view(
+    mtm: MainThreadMarker,
+    path: &Path,
+    viewport: Viewport,
+    rules: Option<&WKContentRuleList>,
+) -> Retained<WKWebView> {
     // SAFETY: WebKit on the main thread; plain configuration.
     unsafe {
         let configuration = WKWebViewConfiguration::new(mtm);
         configuration.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
+        if let Some(rules) = rules {
+            configuration.userContentController().addContentRuleList(rules);
+        }
         configuration
             .defaultWebpagePreferences()
             .setAllowsContentJavaScript(true);

@@ -70,7 +70,7 @@ pub struct Pictures {
 impl Default for Pictures {
     fn default() -> Self {
         Self {
-            media: MediaCache::new(metal::Device::system_default().as_ref()),
+            media: MediaCache::for_pictures(metal::Device::system_default().as_ref()),
             sketches: Sketches::default(),
             waiting: false,
         }
