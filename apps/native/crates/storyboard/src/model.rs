@@ -642,7 +642,7 @@ pub struct Image {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Generated {
     pub prompt: String,
-    /// The image model (`gpt-image-2`, `nano-banana-pro`, `chatgpt`).
+    /// The image model (`gpt-image-2.6-sunburst`, `nano-banana-pro`, `chatgpt`).
     pub model: String,
     pub provider: Provider,
     /// The frame it redrew.
@@ -1123,11 +1123,23 @@ pub struct ModelChoice {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// The image model for AI redraw (`gpt-image-2`, `nano-banana-pro`, `chatgpt`).
+    /// The image model for AI redraw (`gpt-image-2.6-sunburst`, `nano-banana-pro`,
+    /// `chatgpt` for Codex); [`DEFAULT_IMAGE_MODEL`] when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// The image model a storyboard redraws frames with when it names none.
+pub const DEFAULT_IMAGE_MODEL: &str = "gpt-image-2.6-sunburst";
+
+impl ModelChoice {
+    /// The image model for AI redraw: the one the storyboard names, else
+    /// [`DEFAULT_IMAGE_MODEL`].
+    pub fn image_model(&self) -> &str {
+        self.image.as_deref().unwrap_or(DEFAULT_IMAGE_MODEL)
+    }
 }
 
 /// The viewport: the canvas point at its centre and the zoom.
