@@ -349,6 +349,7 @@ mod pictures {
 ///   picture file.ppm [width]                 drop x y file…
 ///   glide x1 y1 x2 y2 ms [mods]              scroll x y dx dy ms
 ///   pinch x y by ms     idle ms              camera x y zoom
+///   menu x y            retry id             rebind id file
 ///
 /// `drop` lands files (paths without spaces) at a point as a drop from
 /// Finder does. `glide` drags with the pointer moving every 4 ms (a 240 Hz
@@ -358,6 +359,11 @@ mod pictures {
 /// what P-FEEL times while the board is dragged, panned or zoomed. `idle`
 /// times the frames with no input at all (clips playing). `camera` puts
 /// the view's centre at canvas point (`x`, `y`) at `zoom`.
+///
+/// `menu` answers what a secondary click at a point offers (the element
+/// whose file couldn't be shown, and its fixes) without opening the menu;
+/// `retry` is its Try Again, and `rebind` puts a file in an element's
+/// place as Locate… does once a file is chosen.
 ///
 /// `shot … sheet` takes the sheet on the window, `shot … panel` Quick
 /// Look's panel; `windows` lists the app's windows on screen; `press`
@@ -736,6 +742,33 @@ mod control {
                     pause(cx, 50).await;
                     done.map(|()| "ok".into()).map_err(|e| e.to_string())
                 }
+                "menu" => {
+                    let at = point(px(n(1) as f32), px(n(2) as f32));
+                    let offers = cx.update_window(handle, |_, _, cx| canvas.read(cx).element_menu_offers(at, cx));
+                    offers
+                        .map(|offers| match offers {
+                            Some((id, fixes)) => {
+                                format!("{id}: {}", fixes.iter().map(|f| f.title()).collect::<Vec<_>>().join(", "))
+                            }
+                            None => "none".into(),
+                        })
+                        .map_err(|e| e.to_string())
+                }
+                "retry" | "rebind" => match w.get(1).and_then(|s| pm_storyboard::Id::parse(s)) {
+                    Some(id) => {
+                        let file = w.get(2).map(std::path::PathBuf::from);
+                        let canvas = canvas.clone();
+                        let done = cx.update_window(handle, |_, _, cx| {
+                            canvas.update(cx, |c, cx| match &file {
+                                Some(file) => c.rebind(id, file, cx),
+                                None => c.try_again(id, cx),
+                            })
+                        });
+                        pause(cx, 300).await;
+                        done.map(|()| "ok".into()).map_err(|e| e.to_string())
+                    }
+                    None => Err("an element id".into()),
+                },
                 "drop" => {
                     let paths: Vec<std::path::PathBuf> = rest(3).iter().map(std::path::PathBuf::from).collect();
                     let at = point(px(n(1) as f32), px(n(2) as f32));
