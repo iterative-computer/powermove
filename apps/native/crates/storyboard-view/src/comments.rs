@@ -370,9 +370,10 @@ pub(crate) struct Place {
     pub flipped: bool,
 }
 
-/// The card's left edge and width, the edge it grows from (its top under
-/// the element, its bottom when the stack stands over the element), and
-/// the tallest it may stand.
+/// The thread's one surface: its left edge and width, the edge it grows
+/// from (its top under the element, its bottom when it stands over the
+/// element), and the tallest its messages' well may stand. The field sits
+/// in it under the well.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CardPlace {
     pub x: Pixels,
@@ -394,8 +395,8 @@ pub(crate) fn with_title(b: Bounds<Pixels>, frame: bool) -> Bounds<Pixels> {
 }
 
 /// Where the field and the card stand for `subject`, in a view `view`
-/// big whose top `top` points a bar covers, for a thread whose card is
-/// `card` tall (none for a new comment).
+/// big whose top `top` points a bar covers, for a thread whose messages'
+/// well is `card` tall (none for a new comment).
 pub(crate) fn place(subject: Subject, view: Size<Pixels>, top: f32, card: Option<f32>) -> Place {
     let (vw, vh) = (f32::from(view.width), f32::from(view.height));
     let (min_x, max_x) = (EDGE_ROOM, (vw - EDGE_ROOM).max(EDGE_ROOM));
@@ -420,7 +421,8 @@ pub(crate) fn place(subject: Subject, view: Size<Pixels>, top: f32, card: Option
     let fx = fx.clamp(min_x, max_x - fw);
     let under = floor - (lower + GAP);
     let over = (upper - GAP) - ceiling;
-    let need = field + card.map_or(0., |h| GAP + h.min(CARD_FLOOR));
+    let inset = card_type().inset;
+    let need = field + card.map_or(0., |h| 3. * inset + h.min(CARD_FLOOR));
     let (flipped, edge) = if under >= need {
         (false, lower + GAP)
     } else if over >= need {
@@ -440,25 +442,27 @@ pub(crate) fn place(subject: Subject, view: Size<Pixels>, top: f32, card: Option
         (edge, floor - edge)
     };
     let card = card.and_then(|h| {
-        let tallest = (room - field - GAP).min(CARD_TALL);
+        let tallest = (room - field - 3. * inset).min(CARD_TALL);
         (tallest >= CARD_LEAST).then(|| {
             let w = fw.min(CARD_WIDE);
-            let x = fx + (fw - w) / 2.;
-            let edge = if flipped { edge - field - GAP } else { edge };
-            (CardPlace { x: px(x.clamp(min_x, max_x - w)), w: px(w), edge: px(edge), tallest: px(tallest), over: flipped }, h.min(tallest))
+            let x = (fx + (fw - w) / 2.).clamp(min_x, max_x - w);
+            (CardPlace { x: px(x), w: px(w), edge: px(edge), tallest: px(tallest), over: flipped }, h.min(tallest))
         })
     });
-    let fy = match (flipped, card) {
-        (true, _) => edge - field,
-        (false, Some((_, shown))) => edge + shown + GAP,
-        (false, None) => edge,
+    let (fx, fy, fw) = match card {
+        Some((c, shown)) => {
+            let fy = if flipped { edge - inset - field } else { edge + inset + shown + inset };
+            (f32::from(c.x) + inset, fy, f32::from(c.w) - 2. * inset)
+        }
+        None => (fx, if flipped { edge - field } else { edge }, fw),
     };
     Place { field: Bounds::new(point(px(fx), px(fy)), size(px(fw), px(field))), card: card.map(|(c, _)| c), flipped }
 }
 
 /// The type and geometry of a thread's card, from the tokens: one surface
-/// (`radius.xl`) holding its messages in a well `inset` inside it, the
-/// well's corner nested, its words `pad` inside the well.
+/// holding its messages in a well and the field under them, each `inset`
+/// inside it and apart, its corner the field's capsule's plus the inset
+/// (the well's nested to the field's), the words `pad` inside the well.
 struct CardType {
     radius: f32,
     inset: f32,
@@ -471,7 +475,7 @@ struct CardType {
 fn card_type() -> CardType {
     let ui = theme::ui();
     CardType {
-        radius: ui.radius.xl,
+        radius: ui.radius.around(FIELD as f32 / 2., ui.space.md),
         inset: ui.space.md,
         pad: ui.space.lg,
         gap: ui.space.lg,
@@ -521,7 +525,8 @@ fn edge_fades(scroll: ScrollHandle, band: Pixels, ground: u32, radius: Pixels) -
     .inset_0()
 }
 
-/// How tall `thread`'s card stands `w` wide, its messages all showing.
+/// How tall `thread`'s messages' well stands in a card `w` wide, all of
+/// them showing.
 fn card_height(c: &Comment, w: f32, window: &Window) -> f32 {
     let ui = theme::ui();
     let t = card_type();
@@ -539,7 +544,7 @@ fn card_height(c: &Comment, w: f32, window: &Window) -> f32 {
         })
         .sum();
     let gaps = t.gap * c.messages.len().saturating_sub(1) as f32;
-    2. * (t.inset + t.pad) + messages + gaps
+    2. * t.pad + messages + gaps
 }
 
 impl Canvas {
@@ -647,9 +652,10 @@ impl Canvas {
         }
     }
 
-    /// The open thread's card and the field under it, as one stack over the
-    /// board's frames and titles: the glass stands on its own solid ground,
-    /// so no outline or title shows through it.
+    /// The open thread's card, its messages and the field under them in one
+    /// surface over the board's frames and titles; a new comment's field
+    /// alone. The glass stands on its own solid ground, so no outline or
+    /// title shows through it.
     pub(crate) fn comment_element(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let doc = self.board.read(cx).shared();
         if let Some(Composing::Reply(id)) = &self.composing
@@ -678,21 +684,17 @@ impl Canvas {
         let slot = field.element("storyboard-comment-field", 1.);
         let ground = div().absolute().inset_0().occlude().rounded(px(FIELD as f32 / 2.)).bg(theme::hex(theme::ui().glass_tint, 1.));
         let field = div().relative().flex_none().w(at.field.size.width).h(at.field.size.height).child(ground).child(slot);
-        let stack = div().absolute().left(at.field.origin.x).w(at.field.size.width).flex().flex_col().items_center().gap(px(GAP));
         let stack = match thread.zip(at.card) {
-            Some((c, card)) => {
-                let stack = stack.child(self.thread_card(&c, card, cx)).child(field);
-                if card.over { stack.bottom(view.height - at.field.bottom()) } else { stack.top(card.edge) }
-            }
-            None => stack.top(at.field.origin.y).child(field),
+            Some((c, card)) => self.thread_card(&c, card, field.into_any_element(), view.height, cx),
+            None => div().absolute().left(at.field.origin.x).top(at.field.origin.y).child(field).into_any_element(),
         };
         Some(div().absolute().inset_0().child(stack).into_any_element())
     }
 
-    /// A thread's messages, oldest first and scrolling on their own past the
-    /// card's cap, in one surface's well, its Resolve (or Reopen) button on
-    /// the first author's row.
-    fn thread_card(&self, c: &Comment, at: CardPlace, cx: &mut Context<Self>) -> AnyElement {
+    /// A thread's one surface: its messages, oldest first and scrolling on
+    /// their own past the well's cap, its Resolve (or Reopen) button on the
+    /// first author's row, and `field` under them.
+    fn thread_card(&self, c: &Comment, at: CardPlace, field: AnyElement, view_h: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let ui = theme::ui();
         let t = card_type();
         let well = ui.radius.nested(t.radius, t.inset);
@@ -754,19 +756,21 @@ impl Canvas {
         let card = div()
             .id(SharedString::from(format!("thread-{id}")))
             .occlude()
-            .flex_none()
+            .absolute()
+            .left(at.x)
             .w(at.w)
-            .max_h(at.tallest)
-            .p(px(t.inset))
+            .p(px(t.inset - 1.))
             .rounded(px(t.radius))
             .bg(theme::hex(CARD_BG, 1.))
             .border_1()
             .border_color(theme::white(0.08))
             .flex()
             .flex_col()
+            .gap(px(t.inset))
             .child(
                 div()
                     .relative()
+                    .max_h(at.tallest)
                     .flex_shrink(1.)
                     .min_h(px(0.))
                     .flex()
@@ -787,7 +791,9 @@ impl Canvas {
                             .children(messages),
                     )
                     .child(edge_fades(self.thread_scroll.clone(), px(t.pad), WELL_BG, px(well))),
-            );
+            )
+            .child(field);
+        let card = if at.over { card.bottom(view_h - at.edge) } else { card.top(at.edge) };
         card.into_any_element()
     }
 }
@@ -860,24 +866,28 @@ mod tests {
         let p = place(element(200., 120., 480., 200.), view(), 0., Some(200.));
         let card = p.card.expect("a card");
         assert!(!card.over && !p.flipped);
-        assert_eq!(f32::from(card.edge), 328., "the messages stand under the element");
-        assert_eq!(field(&p).1, 328. + 200. + GAP, "the field under the messages");
-        assert_eq!((f32::from(card.x), f32::from(card.w)), (200., 480.), "the history shares the field's outside edges");
+        let inset = card_type().inset;
+        assert_eq!(f32::from(card.edge), 328., "the thread stands under the element");
+        assert_eq!(field(&p), (200. + inset, 328. + inset + 200. + inset, 480. - 2. * inset), "the field in the same surface, under the messages");
+        assert_eq!((f32::from(card.x), f32::from(card.w)), (200., 480.), "the surface spans the element");
         assert_eq!(measure(f32::from(card.w)), MEASURE, "its words keep a measure that reads");
         assert_eq!(f32::from(card.tallest), CARD_TALL);
     }
 
     #[test]
     fn the_history_shares_the_fields_edges_or_is_an_inset_region_under_a_very_wide_one() {
+        let inset = card_type().inset;
         let p = place(element(40., 60., 1200., 200.), view(), 0., Some(200.));
         let (fx, _, fw) = field(&p);
         let card = p.card.expect("a card");
         assert_eq!(f32::from(card.w), CARD_WIDE);
-        assert_eq!(f32::from(card.x), fx + (fw - CARD_WIDE) / 2.);
+        assert_eq!(f32::from(card.x), 40. + (1200. - CARD_WIDE) / 2., "centred under the element");
+        assert_eq!((fx, fw), (f32::from(card.x) + inset, CARD_WIDE - 2. * inset), "the field inset in it");
         let narrow = place(element(200., 60., 120., 200.), view(), 0., Some(200.));
         let card = narrow.card.expect("a card");
         let (nx, _, nw) = field(&narrow);
-        assert_eq!((f32::from(card.x), f32::from(card.w)), (nx, nw), "a narrow element's field and history share their edges");
+        assert_eq!(f32::from(card.w), FIELD_USABLE as f32, "a narrow element's thread is the usable width");
+        assert_eq!((nx, nw), (f32::from(card.x) + inset, f32::from(card.w) - 2. * inset));
     }
 
     #[test]
@@ -885,25 +895,27 @@ mod tests {
         let p = place(element(200., 60., 480., 120.), view(), 0., Some(2400.));
         let card = p.card.expect("a card");
         assert_eq!(f32::from(card.tallest), CARD_TALL, "the card scrolls past its cap");
-        assert_eq!(field(&p).1, f32::from(card.edge) + CARD_TALL + GAP, "the field under the capped card");
+        let inset = card_type().inset;
+        assert_eq!(field(&p).1, f32::from(card.edge) + inset + CARD_TALL + inset, "the field under the capped well");
         assert!(f32::from(p.field.bottom()) <= VIEW.1 - BOTTOM_ROOM, "clear of the bar");
     }
 
     #[test]
     fn the_stack_flips_whole_only_when_there_is_no_room_under_its_element() {
         // More room above, yet the thread fits under: it stays under.
-        let p = place(element(200., 620., 480., 60.), view(), 0., Some(80.));
+        let inset = card_type().inset;
+        let p = place(element(200., 620., 480., 60.), view(), 0., Some(60.));
         assert!(!p.flipped);
         assert_eq!(f32::from(p.card.expect("a card").edge), 688.);
-        assert_eq!(field(&p).1, 688. + 80. + GAP);
+        assert_eq!(field(&p).1, 688. + inset + 60. + inset);
         // A longer one does not: messages and field stand over the element
         // in the same order, the field nearest it.
         let p = place(element(200., 620., 480., 60.), view(), 0., Some(300.));
         assert!(p.flipped);
         let card = p.card.expect("a card");
         assert!(card.over);
-        assert_eq!(f32::from(p.field.bottom()), 620. - GAP);
-        assert_eq!(f32::from(card.edge), f32::from(p.field.top()) - GAP, "the messages over the field");
+        assert_eq!(f32::from(card.edge), 620. - GAP, "the surface's foot over the element");
+        assert_eq!(f32::from(p.field.bottom()), 620. - GAP - inset, "the field at its foot, the messages over it");
     }
 
     #[test]
@@ -912,12 +924,13 @@ mod tests {
         let note = element(1240., 660., 180., 140.);
         let p = place(note, view(), 0., Some(260.));
         assert!(p.flipped);
+        let inset = card_type().inset;
         let (x, y, w) = field(&p);
-        assert_eq!((y, w), (660. - GAP - FIELD as f32, 180.));
+        assert_eq!((y, w), (660. - GAP - inset - FIELD as f32, 180. - 2. * inset));
         assert!(x + w <= VIEW.0 - EDGE_ROOM);
         let card = p.card.expect("a card");
-        assert!(card.over, "the history stands above the field");
-        assert_eq!(f32::from(card.edge), y - GAP);
+        assert!(card.over, "the thread stands above the note");
+        assert_eq!(f32::from(card.edge), 660. - GAP);
         assert!(f32::from(card.x) + f32::from(card.w) <= VIEW.0 - EDGE_ROOM, "inside the view");
         // A new comment there flips the same way.
         assert!(place(note, view(), 0., None).flipped);
@@ -929,7 +942,7 @@ mod tests {
         // view's foot, the history over it.
         let p = place(element(100., -500., 900., 2500.), view(), 52., Some(400.));
         let (_, y, _) = field(&p);
-        assert_eq!(y, VIEW.1 - BOTTOM_ROOM - FIELD as f32);
+        assert_eq!(y, VIEW.1 - BOTTOM_ROOM - card_type().inset - FIELD as f32);
         assert!(p.card.is_some_and(|c| c.over));
         // An element scrolled off the top: the field waits under the bar.
         let p = place(element(100., -400., 300., 200.), view(), 52., None);
@@ -1002,7 +1015,7 @@ mod tests {
         let p = place(element(200., 300., 480., 470.), view(), top, Some(900.));
         assert!(p.flipped);
         let card = p.card.expect("a card");
-        let card_top = f32::from(card.edge) - f32::from(card.tallest);
-        assert!(card_top >= top + EDGE_ROOM, "{card_top}");
+        let card_top = f32::from(card.edge) - f32::from(card.tallest) - 3. * card_type().inset - FIELD as f32;
+        assert!(card_top >= top + EDGE_ROOM - 0.01, "{card_top}");
     }
 }
