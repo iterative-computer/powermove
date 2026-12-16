@@ -1090,7 +1090,14 @@ pub fn overlay(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, window
             continue;
         }
         let alpha = if many { 0.5 } else { 1. };
-        ring(outline_bounds(scene, e), theme::accent(alpha), theme::SELECTION_WIDTH, window);
+        // A page in use covers its element: its outline stands outside it,
+        // as a note's does, and it has no handles until it closes.
+        let outline = if look.live == Some(e.id) {
+            padded(outline_bounds(scene, e), theme::SELECTION_PAD)
+        } else {
+            outline_bounds(scene, e)
+        };
+        ring(outline, theme::accent(alpha), theme::SELECTION_WIDTH, window);
     }
     let boxed: Vec<&&Element> = selected.iter().filter(|e| !e.is_arrow()).collect();
     if let Some(b) = selection_box(scene, &selected) {
@@ -1098,7 +1105,8 @@ pub fn overlay(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, window
             ring(b, theme::accent(1.), theme::SELECTION_WIDTH, window);
         }
         let locked = boxed.iter().all(|e| e.locked);
-        if !boxed.is_empty() && !locked && look.editing.is_none() {
+        let live = boxed.iter().any(|e| look.live == Some(e.id));
+        if !boxed.is_empty() && !locked && !live && look.editing.is_none() {
             for corner in model::Corner::ALL {
                 handle(corner_point(b, corner), window);
             }

@@ -200,6 +200,7 @@ impl Canvas {
 
     pub(crate) fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        let was_live = self.live.is_some();
         self.close_live(cx);
         self.skim = None;
         self.space_tap = None;
@@ -226,6 +227,12 @@ impl Canvas {
         }
         let doc = self.board.read(cx).shared();
         let target = self.target_at(e.position, p, &doc);
+        // The press that puts a page's picture back grabs none of the
+        // handles hidden while it ran.
+        if was_live && matches!(target, Target::Handle(_)) {
+            cx.notify();
+            return;
+        }
         self.gestures += 1;
         match self.tool {
             Tool::Select | Tool::Hand => self.press_select(e, p, target, &doc, cx),
