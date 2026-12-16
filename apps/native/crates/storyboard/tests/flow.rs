@@ -134,3 +134,17 @@ fn an_empty_storyboard_has_a_short_outline() {
         "{text}"
     );
 }
+
+#[test]
+fn a_storyboard_may_choose_only_its_images() {
+    let mut d = Document::new("Images");
+    let images: pm_storyboard::ModelChoice =
+        serde_json::from_value(json!({"provider": "claude", "model": "", "image": "chatgpt"})).unwrap();
+    d.apply(&[Op::Model { model: Some(images) }]).unwrap();
+    assert!(flow::describe(&d).contains("AI: not chosen; images: chatgpt\n"));
+    let again = Document::from_json(&d.to_json()).unwrap();
+    assert_eq!(again.model, d.model, "it reads back");
+    let nothing: pm_storyboard::ModelChoice =
+        serde_json::from_value(json!({"provider": "claude", "model": ""})).unwrap();
+    assert!(d.apply(&[Op::Model { model: Some(nothing) }]).is_err(), "a choice of nothing isn't one");
+}

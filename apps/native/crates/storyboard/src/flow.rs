@@ -224,6 +224,9 @@ pub fn describe(document: &Document) -> String {
         document.name, document.id
     );
     match &document.model {
+        Some(model) if model.model.trim().is_empty() => {
+            let _ = writeln!(out, "AI: not chosen; images: {}", model.image_model());
+        }
         Some(model) => {
             let name = model.label.clone().unwrap_or_else(|| model.model.clone());
             let effort = model

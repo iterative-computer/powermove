@@ -49,7 +49,9 @@ readable:
   left out until one is chosen. `provider` is `aero`, `chatgpt` or `claude`.
   `image` is the image model AI redraw uses: an Aero image catalogue id, or
   `chatgpt` for Codex. `ModelChoice::image_model` answers
-  `gpt-image-2.6-sunburst` (`DEFAULT_IMAGE_MODEL`) when it is left out.
+  `gpt-image-2.6-sunburst` (`DEFAULT_IMAGE_MODEL`) when it is left out. A
+  storyboard that chose only its images has an empty `model` string (and needs
+  `image`): its projects run the agent the app's agent setting names.
 - `view` is the viewport's centre in canvas units and its zoom when the
   storyboard was last closed.
 - `elements` are listed back to front.

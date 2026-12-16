@@ -64,10 +64,12 @@ pub(crate) fn document_problems(document: &Document) -> Vec<String> {
     if document.name.trim().is_empty() {
         out.push("Storyboard: name is empty.".to_string());
     }
+    // An empty model is no agent model chosen: only images were.
     if let Some(model) = &document.model
         && model.model.trim().is_empty()
+        && model.image.is_none()
     {
-        out.push("Storyboard: model.model is empty.".to_string());
+        out.push("Storyboard: model.model is empty and model.image names no image model.".to_string());
     }
     let view = &document.view;
     if !(view.x.is_finite() && view.y.is_finite()) {

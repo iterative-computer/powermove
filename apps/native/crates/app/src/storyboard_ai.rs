@@ -340,7 +340,7 @@ impl Controller {
                 let models = runtime.agent_picker(harness).models;
                 let Some(model) = models.iter().find(|m| m.id == rest) else { return true };
                 let choice = model_choice(doc.model.as_ref(), harness, model, &chooser_name(&models, model));
-                self.save_storyboard_model(&canvas, choice, cx);
+                self.save_storyboard_model(&canvas, Some(choice), cx);
                 if model.efforts.len() > 1 {
                     if let Some(pick) = self.storyboard_ai.pick.as_mut() {
                         pick.levels = Some(model.clone());
@@ -353,14 +353,13 @@ impl Controller {
             "effort" => {
                 self.storyboard_ai.pick = None;
                 if let Some(choice) = doc.model.clone() {
-                    self.save_storyboard_model(&canvas, ModelChoice { effort: Some(rest.to_owned()), ..choice }, cx);
+                    self.save_storyboard_model(&canvas, Some(ModelChoice { effort: Some(rest.to_owned()), ..choice }), cx);
                 }
             }
             "image" => {
                 self.storyboard_ai.pick = None;
-                if let Some(choice) = image_choice(doc.model.as_ref(), self.agent_harness(), rest) {
-                    self.save_storyboard_model(&canvas, choice, cx);
-                }
+                let choice = image_choice(doc.model.as_ref(), self.agent_harness(), rest);
+                self.save_storyboard_model(&canvas, choice, cx);
             }
             other => {
                 self.storyboard_ai.pick = None;
@@ -387,13 +386,14 @@ impl Controller {
         true
     }
 
-    /// Saves the board's AI, one undo step; the bar names it at once.
-    fn save_storyboard_model(&mut self, canvas: &Entity<Canvas>, choice: ModelChoice, cx: &mut Context<Self>) {
+    /// Saves the board's AI (none: nothing chosen), one undo step; the bar
+    /// names it at once.
+    fn save_storyboard_model(&mut self, canvas: &Entity<Canvas>, choice: Option<ModelChoice>, cx: &mut Context<Self>) {
         let board = canvas.read(cx).board().clone();
-        if board.read(cx).doc().model.as_ref() == Some(&choice) {
+        if board.read(cx).doc().model == choice {
             return;
         }
-        let saved = board.update(cx, |b, cx| b.apply(&[Op::Model { model: Some(choice) }], Author::Person, None, cx));
+        let saved = board.update(cx, |b, cx| b.apply(&[Op::Model { model: choice }], Author::Person, None, cx));
         if let Err(e) = saved {
             canvas.update(cx, |c, cx| c.notice(format!("The storyboard’s AI couldn’t be saved: {e}"), cx));
         }
@@ -847,20 +847,21 @@ pub(crate) fn model_choice(chosen: Option<&ModelChoice>, harness: Harness, model
 /// The board's AI after image model `image` is chosen, its Project Agent
 /// as it was: a board that chose none keeps none (an empty model, on
 /// `harness`, the agent setting's), so its agent still follows that
-/// setting. None when nothing changes.
+/// setting. None when that leaves nothing chosen.
 pub(crate) fn image_choice(chosen: Option<&ModelChoice>, harness: Harness, image: &str) -> Option<ModelChoice> {
     let image = (image != pm_storyboard::DEFAULT_IMAGE_MODEL).then(|| image.to_owned());
-    match chosen {
-        Some(c) => Some(ModelChoice { image, ..c.clone() }),
-        None => image.map(|image| ModelChoice {
+    let choice = match chosen {
+        Some(c) => ModelChoice { image, ..c.clone() },
+        None => ModelChoice {
             provider: provider_of(harness),
             model: String::new(),
             label: None,
             effort: None,
-            image: Some(image),
+            image,
             extra: Default::default(),
-        }),
-    }
+        },
+    };
+    (!choice.model.is_empty() || choice.image.is_some()).then_some(choice)
 }
 
 /// What can make a board's images, for its canvas to name before a redraw
@@ -1314,8 +1315,11 @@ mod tests {
         assert_eq!(model_choice(Some(&high), Harness::Aero, opus, "Claude Opus 5.5").effort, None, "no levels, none kept");
         let image = image_choice(None, Harness::Claude, "chatgpt").unwrap();
         assert_eq!((image.provider, image.model.as_str(), image.image.as_deref()), (Provider::Claude, "", Some("chatgpt")), "choosing images chooses no agent");
-        assert_eq!(image_choice(Some(&image), Harness::Aero, pm_storyboard::DEFAULT_IMAGE_MODEL).unwrap().image, None);
+        assert_eq!(image_choice(Some(&image), Harness::Aero, pm_storyboard::DEFAULT_IMAGE_MODEL), None, "back to the default image model, nothing is chosen");
         assert_eq!(image_choice(None, Harness::Aero, pm_storyboard::DEFAULT_IMAGE_MODEL), None, "nothing chosen, nothing saved");
+        let mut doc = Document::new("Ent");
+        doc.apply(&[Op::Model { model: Some(image.clone()) }]).expect("a board may choose only its images");
+        assert_eq!(image_choice(Some(&high), Harness::Aero, pm_storyboard::DEFAULT_IMAGE_MODEL).unwrap().image, None);
         let kept = image_choice(Some(&high), Harness::Claude, "chatgpt").unwrap();
         assert_eq!((kept.provider, kept.model.as_str(), kept.effort.as_deref(), kept.image.as_deref()), (Provider::Aero, "pm/openai/gpt-6.3-astra", Some("high"), Some("chatgpt")), "the agent stays as chosen");
         let then = model_choice(Some(&image), Harness::Aero, astra, "GPT-6.3 Astra");
