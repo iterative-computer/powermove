@@ -1025,6 +1025,36 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "not = [toml");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    #[test]
+    fn claude_resumes_only_a_session_its_config_home_keeps() {
+        let root = std::env::temp_dir().join(format!("pm-claude-resume-{}", std::process::id()));
+        let (home, workspace) = (root.join("home"), root.join("Thread Workspace"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let session = "3f0c8a52-7d4e-4b8e-9a51-0c9b2f1d7e64";
+        assert!(!super::claude_session_saved(&home, &workspace, session));
+        let folder: String = workspace
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let transcripts = home.join("projects").join(folder);
+        std::fs::create_dir_all(&transcripts).unwrap();
+        std::fs::write(transcripts.join(format!("{session}.jsonl")), "{}\n").unwrap();
+        assert!(super::claude_session_saved(&home, &workspace, session));
+        assert!(!super::claude_session_saved(
+            &home,
+            &workspace,
+            "another-session"
+        ));
+        assert!(!super::claude_session_saved(
+            &home,
+            &workspace,
+            "../../escape"
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 #[cfg(test)]
