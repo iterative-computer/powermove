@@ -11077,15 +11077,17 @@ impl Host {
             let button: Retained<TabButton> = unsafe {
                 msg_send![
                     TabButton::class(),
-                    buttonWithTitle: &*title,
+                    buttonWithTitle: objc2_foundation::ns_string!(""),
                     target: &**target,
                     action: sel!(selectTab:)
                 ]
             };
-            // The button is the whole cell and draws nothing: the cell
-            // draws the fill, the label the title.
+            // The button is the whole cell and draws nothing (no title of
+            // its own, only a name for VoiceOver): the cell draws the fill,
+            // the label the title.
             button.setFocusRingType(NSFocusRingType::None);
             button.setTransparent(true);
+            button.setAccessibilityLabel(Some(&title));
             button.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(width, height)));
             button.setTag(tab.window);
             button.setToolTip(Some(&NSString::from_str(&tab_tooltip(tab))));
@@ -11204,13 +11206,14 @@ impl Host {
             let button: Retained<TabButton> = unsafe {
                 msg_send![
                     TabButton::class(),
-                    buttonWithTitle: &*name,
+                    buttonWithTitle: objc2_foundation::ns_string!(""),
                     target: &**target,
                     action: sel!(selectPage:)
                 ]
             };
             button.setFocusRingType(NSFocusRingType::None);
             button.setTransparent(true);
+            button.setAccessibilityLabel(Some(&name));
             button.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(width, height)));
             button.setTag(page_tag(number, index, number == own));
             button.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.page")));
