@@ -820,7 +820,8 @@ pub(crate) fn forget_thread_sessions(profile: &std::path::Path, project: &str, t
 }
 /// The session a run may continue. Only the one that saw the thread's
 /// latest run can: a run with another provider or access leaves the others
-/// behind. The caller checks it is bound to that run.
+/// behind, and a record kept for another provider or access, moved into this
+/// one's place, never continues. The caller checks it is bound to that run.
 pub(crate) fn thread_session(
     profile: &std::path::Path,
     project: &str,
@@ -830,7 +831,10 @@ pub(crate) fn thread_session(
 ) -> Option<KeptSession> {
     let current = session_of(profile, project, thread, provider, access);
     sweep_thread_sessions(profile, project, thread, current.as_deref());
-    KeptSession::read(&serde_json::from_slice(&std::fs::read(current?).ok()?).ok()?)
+    let current = current?;
+    let record: Value = serde_json::from_slice(&std::fs::read(&current).ok()?).ok()?;
+    (record["scope"].as_str() == current.file_name().and_then(|name| name.to_str()))
+        .then(|| KeptSession::read(&record))?
 }
 pub(crate) fn keep_thread_session(
     profile: &std::path::Path,
@@ -839,11 +843,16 @@ pub(crate) fn keep_thread_session(
     request: &Request,
     kept: &KeptSession,
 ) {
-    if pm_agents::workspace::valid_session_id(&kept.session)
-        && let Some(file) = session_of(profile, project, thread, request.provider, request.access)
-        && let Some(folder) = file.parent()
+    let Some(file) = session_of(profile, project, thread, request.provider, request.access)
+        .filter(|_| pm_agents::workspace::valid_session_id(&kept.session))
+    else {
+        return;
+    };
+    let mut record = kept.record();
+    record["scope"] = file.file_name().and_then(|name| name.to_str()).into();
+    if let Some(folder) = file.parent()
         && std::fs::create_dir_all(folder).is_ok()
-        && let Ok(bytes) = serde_json::to_vec(&kept.record())
+        && let Ok(bytes) = serde_json::to_vec(&record)
     {
         let _ = pm_agents::workspace::write_session_record(&file, &kept.session, &bytes);
     }
@@ -2347,13 +2356,27 @@ mod tests {
         assert_eq!(read(), None);
         std::fs::write(
             &file,
-            json!({"session":"--dangerously","run":"run7","notes":["n1"],"signIn":"s1"})
-                .to_string(),
+            json!({"session":"--dangerously","run":"run7","notes":["n1"],"signIn":"s1",
+                "scope":"session-v2-project.txt"})
+            .to_string(),
         )
         .unwrap();
         assert_eq!(read(), None);
         keep_thread_session(profile, "p", "t", &request, &kept);
         forget_thread_sessions(profile, "p", "t");
+        assert_eq!(read(), None);
+        // A Full access session's record moved into Project access's place.
+        let full = Request {
+            access: Access::Computer,
+            ..request.clone()
+        };
+        keep_thread_session(profile, "p", "t", &full, &kept);
+        let kept_full = session_of(profile, "p", "t", Provider::Chatgpt, Access::Computer).unwrap();
+        assert_eq!(
+            thread_session(profile, "p", "t", Provider::Chatgpt, Access::Computer),
+            Some(kept.clone())
+        );
+        std::fs::rename(&kept_full, &file).unwrap();
         assert_eq!(read(), None);
     }
     #[test]
