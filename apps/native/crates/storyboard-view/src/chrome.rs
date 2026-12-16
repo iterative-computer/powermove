@@ -6,6 +6,7 @@
 //! presses. Nothing here is drawn to look like glass.
 use crate::{
     canvas::{Canvas, CanvasEvent},
+    import::Insert,
     tool::Tool,
 };
 use gpui::{prelude::*, *};
@@ -58,6 +59,8 @@ const ZOOM_FIT: isize = 303;
 const ZOOM_SELECTION: isize = 304;
 const ZOOM_ACTUAL: isize = 305;
 const GENERATE: isize = 401;
+/// The + menu's import items ([`Insert::items`]) from here, in order.
+const INSERT: isize = 410;
 
 struct TargetState {
     sender: async_channel::Sender<isize>,
@@ -109,11 +112,18 @@ fn pop_above(menu: &NSMenu, sender: &NSButton) {
     menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(0., y), Some(sender));
 }
 
+/// The import item a press's `tag` names, if any.
+fn inserted(tag: isize) -> Option<Insert> {
+    usize::try_from(tag - INSERT).ok().and_then(|i| Insert::items().get(i).copied())
+}
+
 /// The bar's + menu: what can be added to the board that no tool draws.
+/// What it brings in from outside the board comes first, then what its AI
+/// makes.
 fn add_menu(target: &Target, mtm: MainThreadMarker) -> Retained<NSMenu> {
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Add"));
     menu.setAutoenablesItems(false);
-    for (title, tag) in [("Generate Image…", GENERATE)] {
+    let item = |title: &str, tag: isize| {
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
@@ -124,8 +134,13 @@ fn add_menu(target: &Target, mtm: MainThreadMarker) -> Retained<NSMenu> {
         };
         unsafe { item.setTarget(Some(target)) };
         item.setTag(tag);
-        menu.addItem(&item);
+        item
+    };
+    for (i, insert) in Insert::items().into_iter().enumerate() {
+        menu.addItem(&item(insert.title(), INSERT + i as isize));
     }
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    menu.addItem(&item("Generate Image…", GENERATE));
     menu
 }
 
@@ -255,9 +270,9 @@ impl Chrome {
                 init
             ]
         };
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             while let Ok(tag) = rx.recv().await {
-                if this.update(cx, |c, cx| c.chrome_pressed(tag, cx)).is_err() {
+                if this.update_in(cx, |c, window, cx| c.chrome_pressed(tag, window, cx)).is_err() {
                     break;
                 }
             }
@@ -584,7 +599,7 @@ impl Canvas {
             .unwrap_or_else(|| "Choose AI".into())
     }
 
-    fn chrome_pressed(&mut self, tag: isize, cx: &mut Context<Self>) {
+    fn chrome_pressed(&mut self, tag: isize, window: &mut Window, cx: &mut Context<Self>) {
         match tag {
             MODEL => {
                 if let Some(chrome) = self.chrome.as_ref() {
@@ -599,7 +614,9 @@ impl Canvas {
             ZOOM_SELECTION => self.zoom_selection(cx),
             ZOOM_ACTUAL => self.zoom_actual(cx),
             index => {
-                if let Some(tool) = usize::try_from(index).ok().and_then(|i| Tool::all().nth(i)) {
+                if let Some(item) = inserted(index) {
+                    self.insert(item, window, cx);
+                } else if let Some(tool) = usize::try_from(index).ok().and_then(|i| Tool::all().nth(i)) {
                     if tool == Tool::Arrow && self.tool == Tool::Arrow {
                         self.toggle_arrow_style(cx);
                     }
@@ -608,5 +625,25 @@ impl Canvas {
             }
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui::*` brings GPUI's own `test` attribute; these are plain tests.
+    use core::prelude::v1::test;
+
+    #[test]
+    fn the_add_menus_import_items_keep_tags_of_their_own() {
+        assert_eq!(inserted(INSERT), Some(Insert::Files));
+        assert_eq!(inserted(INSERT + 1), Some(Insert::YouTube));
+        assert_eq!(inserted(INSERT + Insert::items().len() as isize), None);
+        for tag in [GENERATE, MODEL, LIBRARY, ZOOM_IN, ZOOM_ACTUAL] {
+            assert_eq!(inserted(tag), None, "{tag}");
+        }
+        for tool in 0..Tool::all().count() as isize {
+            assert_eq!(inserted(tool), None, "a tool's press is never an import");
+        }
     }
 }

@@ -198,8 +198,7 @@ impl Canvas {
                 if prompt.is_empty() {
                     return;
                 }
-                let (w, h) = self.view_size();
-                let at = self.camera.to_canvas(w / 2., h / 2.);
+                let at = self.view_middle();
                 self.close_prompt(cx);
                 cx.emit(CanvasEvent::Generate { at, prompt });
             }
