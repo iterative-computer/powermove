@@ -73,7 +73,9 @@ impl DiskCache {
     }
 
     /// Writes an entry whole: to a temporary file beside it, then renamed
-    /// over it, so a reader sees the old entry, the new one, or none.
+    /// over it, so a reader sees the old entry, the new one, or none. Each
+    /// write has a temporary file of its own, so writers of one entry never
+    /// mix their bytes or remove each other's, and the last to finish wins.
     pub fn write(
         &self,
         path: &Path,
@@ -86,7 +88,7 @@ impl DiskCache {
             path.file_name()
                 .map(|n| n.to_string_lossy())
                 .unwrap_or_default(),
-            std::process::id()
+            crate::unique()
         ));
         let result = write(&partial).and_then(|()| std::fs::rename(&partial, path));
         if result.is_err() {
@@ -148,5 +150,66 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, vec![std::ffi::OsString::from("abc.jpg")]);
+    }
+
+    #[test]
+    fn writers_of_one_entry_never_mix_or_remove_each_others_bytes() {
+        use std::io::Write;
+        use std::sync::Barrier;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::new(dir.path());
+        let path = cache.path("posters", "abc", "jpg");
+        // Two writers of the entry, each halfway through and then done
+        // before either finishes: what one writes, the other never sees.
+        let race = |a: (&'static [u8], bool), b: (&'static [u8], bool)| {
+            let (halfway, written) = (Barrier::new(2), Barrier::new(2));
+            std::thread::scope(|s| {
+                let writer = |(half, fails): (&'static [u8], bool)| {
+                    let (cache, path, halfway, written) = (&cache, &path, &halfway, &written);
+                    s.spawn(move || {
+                        cache.write(path, |p| {
+                            let written_half = std::fs::write(p, half);
+                            halfway.wait();
+                            let appended = written_half.and_then(|()| {
+                                std::fs::OpenOptions::new()
+                                    .append(true)
+                                    .open(p)?
+                                    .write_all(half)
+                            });
+                            written.wait();
+                            appended?;
+                            if fails {
+                                Err(io::Error::other("encoder failed"))
+                            } else {
+                                Ok(())
+                            }
+                        })
+                    })
+                };
+                let (a, b) = (writer(a), writer(b));
+                (a.join().unwrap(), b.join().unwrap())
+            })
+        };
+        let entries = || {
+            std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect::<Vec<_>>()
+        };
+        let (kept, failed) = race((b"kept", false), (b"lost", true));
+        kept.unwrap();
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keptkept");
+        assert_eq!(entries(), vec![std::ffi::OsString::from("abc.jpg")]);
+        let (one, other) = race((b"one!", false), (b"two!", false));
+        one.unwrap();
+        other.unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        assert!(
+            whole == b"one!one!" || whole == b"two!two!",
+            "the last whole write wins: {:?}",
+            String::from_utf8_lossy(&whole)
+        );
+        assert_eq!(entries(), vec![std::ffi::OsString::from("abc.jpg")]);
     }
 }
