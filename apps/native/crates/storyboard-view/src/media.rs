@@ -41,6 +41,7 @@ const STRIPS: usize = 4;
 /// How long `arrival` waits for a picture to arrive before it lets a board
 /// picture look again.
 const ARRIVAL_WAIT: Duration = Duration::from_millis(100);
+const PICTURE_DECODES: usize = 16;
 
 /// What every board in the process shares: the GPU the pictures are made
 /// on, the decoders and their workers, and the yt-dlp YouTube videos are
@@ -173,6 +174,36 @@ impl Source {
             Source::Image(p) | Source::Poster(p, _) | Source::File(p) | Source::Page(p, _) => p,
         }
     }
+
+    fn picture_key(&self, bucket: u32) -> SlotKey {
+        let kind = match self {
+            Source::Image(_) => DecodeKind::Image,
+            Source::Poster(_, time) => DecodeKind::Poster(time.to_bits()),
+            Source::File(_) => DecodeKind::File,
+            Source::Page(_, viewport) => DecodeKind::Page(*viewport),
+        };
+        SlotKey::Picture { path: self.path().to_path_buf(), kind, bucket }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum DecodeKind {
+    Image,
+    Poster(u64),
+    File,
+    Page((u32, u32)),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum SlotKey {
+    Element(Id),
+    Picture { path: PathBuf, kind: DecodeKind, bucket: u32 },
+}
+
+#[derive(Default)]
+struct Offscreen {
+    keys: HashMap<Id, SlotKey>,
+    pending: usize,
 }
 
 /// A picture on its way.
@@ -325,7 +356,8 @@ pub fn arrival() {
 pub struct MediaCache {
     services: Option<&'static Services>,
     waker: Waker,
-    slots: HashMap<Id, Slot>,
+    slots: HashMap<SlotKey, Slot>,
+    offscreen: Option<Offscreen>,
     players: HashMap<Id, Play>,
     resting: HashMap<Id, Resting>,
     strips: HashMap<PathBuf, StripSlot>,
@@ -343,6 +375,7 @@ impl MediaCache {
             services: device.and_then(|_| services()),
             waker: Arc::new(arrived),
             slots: HashMap::new(),
+            offscreen: None,
             players: HashMap::new(),
             resting: HashMap::new(),
             strips: HashMap::new(),
@@ -350,6 +383,10 @@ impl MediaCache {
             prefetched: Default::default(),
             waiting: Vec::new(),
         }
+    }
+
+    pub(crate) fn for_pictures(device: Option<&metal::Device>) -> Self {
+        Self { offscreen: Some(Offscreen::default()), ..Self::new(device) }
     }
 
     /// Calls `wake` (on a media thread) whenever a picture this view asked
@@ -370,20 +407,36 @@ impl MediaCache {
     /// the size it is drawn is on its way.
     pub fn still(&mut self, id: Id, source: &Source, drawn: f64) -> Option<Shown> {
         let services = self.services?;
-        let slot = self.slots.entry(id).or_insert_with(|| Slot::new(source.clone()));
-        if slot.source != *source {
+        let (key, bucket) = match self.offscreen.as_mut() {
+            Some(offscreen) => {
+                let bucket = lod::bucket(drawn);
+                let key = source.picture_key(bucket);
+                offscreen.keys.insert(id, key.clone());
+                (key, Some(bucket))
+            }
+            None => (SlotKey::Element(id), None),
+        };
+        let slot = self.slots.entry(key).or_insert_with(|| Slot::new(source.clone()));
+        if bucket.is_none() && slot.source != *source {
             *slot = Slot::new(source.clone());
         }
         slot.used = Instant::now();
+        let pending = slot.coming.is_some();
         slot.land();
-        slot.lod.update(drawn);
-        let want = slot.lod.bucket().unwrap_or(lod::MIN_BUCKET);
+        let want = bucket.unwrap_or_else(|| {
+            slot.lod.update(drawn);
+            slot.lod.bucket().unwrap_or(lod::MIN_BUCKET)
+        });
         let have = slot.shown.as_ref().map(|s| s.0);
         let asked = slot.coming.as_ref().map(|c| c.0);
         let failed = slot.failed.as_ref().is_some_and(|f| f.0 == want);
         if have != Some(want) && asked != Some(want) && !failed {
-            slot.coming = ask(services, source, want, self.waker.clone()).map(|c| (want, c));
-            slot.land();
+            if self.offscreen.as_ref().is_none_or(|offscreen| offscreen.pending < PICTURE_DECODES) {
+                slot.coming = ask(services, source, want, self.waker.clone()).map(|c| (want, c));
+                slot.land();
+            } else {
+                self.waiting.push((source.path().to_path_buf(), want));
+            }
         }
         if slot.shown.is_none()
             && let Source::Image(path) = source
@@ -394,7 +447,17 @@ impl MediaCache {
         if let Some((bucket, _)) = &slot.coming {
             self.waiting.push((source.path().to_path_buf(), *bucket));
         }
+        if let Some(offscreen) = self.offscreen.as_mut() {
+            offscreen.pending = offscreen.pending + usize::from(slot.coming.is_some()) - usize::from(pending);
+        }
         slot.shown.as_ref().map(|s| s.1.clone())
+    }
+
+    fn slot(&self, id: Id) -> Option<&Slot> {
+        match &self.offscreen {
+            Some(offscreen) => self.slots.get(offscreen.keys.get(&id)?),
+            None => self.slots.get(&SlotKey::Element(id)),
+        }
     }
 
     /// Why element `id`'s picture couldn't be made, while none is shown,
@@ -420,7 +483,7 @@ impl MediaCache {
         if let Some(e) = self.play_failure(id) {
             return Some(say(&e));
         }
-        let slot = self.slots.get(&id)?;
+        let slot = self.slot(id)?;
         slot.shown.is_none().then(|| slot.failed.as_ref().map(|f| say(&f.1))).flatten()
     }
 
@@ -438,7 +501,7 @@ impl MediaCache {
 
     /// Whether element `id`'s picture is still on its way, with none shown.
     pub fn loading(&self, id: Id) -> bool {
-        self.slots.get(&id).is_some_and(|s| s.shown.is_none() && s.coming.is_some())
+        self.slot(id).is_some_and(|s| s.shown.is_none() && s.coming.is_some())
     }
 
     /// Pictures the last paint asked for that have not arrived: their files
@@ -654,6 +717,14 @@ impl MediaCache {
     pub fn sweep(&mut self) {
         let now = Instant::now();
         self.slots.retain(|_, s| now.duration_since(s.used) < KEEP);
+        if let Some(offscreen) = self.offscreen.as_mut() {
+            offscreen.keys.clear();
+            offscreen.pending = 0;
+            for slot in self.slots.values_mut() {
+                slot.land();
+                offscreen.pending += usize::from(slot.coming.is_some());
+            }
+        }
         self.resting.retain(|_, s| now.duration_since(s.used) < KEEP);
         let stale: Vec<_> = self.players.iter()
             .filter(|(_, p)| now.duration_since(p.used) >= KEEP_PLAYER)
@@ -687,7 +758,7 @@ impl MediaCache {
     /// Forgets element `id` at once (it left the board): its picture, and
     /// its player and sound.
     pub fn forget(&mut self, id: Id) {
-        self.slots.remove(&id);
+        self.slots.remove(&SlotKey::Element(id));
         self.players.remove(&id);
         self.resting.remove(&id);
     }
@@ -696,6 +767,24 @@ impl MediaCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offscreen_pictures_share_a_decode_only_at_the_same_source_and_size() {
+        let Some(device) = device() else { return };
+        let mut cache = MediaCache::for_pictures(Some(&device));
+        let first = Source::Image(PathBuf::from("/no-such-storyboard-picture-a.png"));
+        let next = Source::Image(PathBuf::from("/no-such-storyboard-picture-b.png"));
+        let id = Id::random();
+        cache.still(id, &first, 256.);
+        cache.still(id, &next, 256.);
+        cache.still(id, &first, 512.);
+        cache.still(Id::random(), &first, 256.);
+
+        assert_eq!(cache.slots.len(), 3);
+        assert!(cache.slots.contains_key(&first.picture_key(256)));
+        assert!(cache.slots.contains_key(&next.picture_key(256)));
+        assert!(cache.slots.contains_key(&first.picture_key(512)));
+    }
 
     #[test]
     fn playing_another_clip_evicts_a_paused_player_without_exceeding_the_budget() {
