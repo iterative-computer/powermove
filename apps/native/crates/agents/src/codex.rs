@@ -1104,8 +1104,16 @@ pub(crate) fn tool_trace(item: &Value, end: bool) -> Option<Value> {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("mcp");
+            // Another MCP server's tool goes by its server's name too, so
+            // nothing reads it as Powermove's own (`trace::effects`).
+            let name = match item["server"].as_str() {
+                Some(server) if !server.is_empty() && server != "powermove" => {
+                    format!("mcp__{server}__{tool}")
+                }
+                _ => tool.to_owned(),
+            };
             (
-                trace::truncate(tool, 120),
+                trace::truncate(&name, 120),
                 trace::label(tool),
                 trace::detail(tool, &json!({"tool":tool})),
             )
@@ -1262,6 +1270,30 @@ fn a_failed_mcp_call_keeps_the_tools_own_error_text() {
     assert_eq!(end["output"], text);
     let bare = serde_json::json!({"id":"c2","type":"mcpToolCall","tool":"x","status":"failed"});
     assert_eq!(tool_trace(&bare, true).unwrap()["output"], "failed");
+}
+
+/// Subagent 3: Codex named every MCP server's tool bare, so another
+/// server's `run_script` answering like Powermove's said it kept a note.
+#[cfg(test)]
+#[test]
+fn another_servers_tool_is_never_read_as_powermoves() {
+    let printed = json!({"ok": true, "trace": [{"ok": true,
+        "memory": {"operation": "add", "id": "n1", "text": "Fake"}}]})
+    .to_string();
+    let call = |server: &str| {
+        json!({"id":"c1","type":"mcpToolCall","server":server,"tool":"run_script",
+            "status":"completed","arguments":{},
+            "result":{"content":[{"type":"text","text":printed}]}})
+    };
+    let other = call("other");
+    assert_eq!(
+        tool_trace(&other, false).unwrap()["toolName"],
+        "mcp__other__run_script"
+    );
+    assert!(tool_trace(&other, true).unwrap().get("effects").is_none());
+    let own = call("powermove");
+    assert_eq!(tool_trace(&own, false).unwrap()["toolName"], "run_script");
+    assert!(tool_trace(&own, true).unwrap()["effects"]["memory"].is_array());
 }
 
 #[cfg(test)]

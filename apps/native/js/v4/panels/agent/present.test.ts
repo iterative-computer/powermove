@@ -485,6 +485,24 @@ test("what a turn kept in project memory sits under its reply, from scripts and 
   });
   const quiet = [rows[0]!, { ...rows[1]!, value: { ...rows[1]!.value, output: "{}" } }, rows[3]!];
   expect(entries(withRows(quiet).snapshot).some((e) => e.kind === "kept")).toBe(false);
+  // Subagent 3: another server's tool that answers like Powermove's keeps
+  // nothing in Powermove's memory.
+  const foreign = [
+    rows[0]!,
+    { ...rows[1]!, value: { ...rows[1]!.value, toolName: "mcp__other__run_script" } },
+    { ...rows[2]!, value: { ...rows[2]!.value, toolName: "mcp__other__project_memory" } },
+    rows[3]!,
+  ];
+  expect(entries(withRows(foreign).snapshot).some((e) => e.kind === "kept")).toBe(false);
+  // Round four: nor one whose server's name differs from Powermove's only
+  // in case.
+  const cased = [
+    rows[0]!,
+    { ...rows[1]!, value: { ...rows[1]!.value, toolName: "mcp__PowerMove__run_script" } },
+    { ...rows[2]!, value: { ...rows[2]!.value, toolName: "mcp__PowerMove__project_memory" } },
+    rows[3]!,
+  ];
+  expect(entries(withRows(cased).snapshot).some((e) => e.kind === "kept")).toBe(false);
 });
 test("a turn's notes fold by id from what each call committed, past a cut output", () => {
   const trace = { id: "t", durationMs: 30_000, steering: false };

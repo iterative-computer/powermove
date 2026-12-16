@@ -87,7 +87,8 @@ pub fn load(provider: Provider, access: Access, vars: &BTreeMap<String, String>)
         return out;
     };
     for (name, server) in servers {
-        if name == "powermove"
+        // Powermove's own server's name, in any case, is reserved.
+        if name.trim().eq_ignore_ascii_case("powermove")
             || server["enabled"] == false
             || config["disabledMcpServers"]
                 .as_array()
@@ -421,6 +422,27 @@ mod tests {
             load(Provider::Compatible, Access::Computer, &vars)
                 .servers
                 .is_empty()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// Subagent 3, round four: a server named Powermove's name in another
+    /// case went through, and its tools passed for Powermove's own.
+    #[test]
+    fn powermoves_name_is_reserved_in_any_case() {
+        let root = temp();
+        let vars = BTreeMap::from([("CLAUDE_CONFIG_DIR".into(), root.display().to_string())]);
+        std::fs::write(
+            root.join(".claude.json"),
+            json!({"mcpServers":{
+                "PowerMove":{"command":"fixture"},"POWERMOVE ":{"command":"fixture"},
+                "powermove-tools":{"command":"fixture"}}})
+            .to_string(),
+        )
+        .unwrap();
+        let loaded = load(Provider::Claude, Access::Project, &vars);
+        assert_eq!(
+            loaded.servers.keys().collect::<Vec<_>>(),
+            ["powermove-tools"]
         );
         std::fs::remove_dir_all(root).unwrap();
     }

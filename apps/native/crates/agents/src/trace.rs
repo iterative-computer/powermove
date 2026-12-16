@@ -199,13 +199,16 @@ const SCRIPT_STEPS: usize = 24;
 /// Powermove's own script and memory tools say what they did, and any
 /// other output (a command that prints JSON) is no more than words.
 pub fn effects(tool: &str, input: &Value, output: &Value) -> Option<Value> {
-    let lower = tool.trim().to_lowercase();
     // Claude Code and compatible clients name Powermove's tools
-    // mcp__powermove__…, Codex by the tool's own name; Aero's are its own.
-    let short = match lower.strip_prefix("mcp__") {
-        Some(named) => named.strip_prefix("powermove__")?,
-        None => lower.as_str(),
+    // mcp__powermove__…, exactly, Codex by the tool's own name; Aero's are
+    // its own. Another server's goes by its server's name, whatever its case.
+    let tool = tool.trim();
+    let lower = match tool.strip_prefix("mcp__powermove__") {
+        Some(short) => short.to_lowercase(),
+        None if tool.to_lowercase().starts_with("mcp__") => return None,
+        None => tool.to_lowercase(),
     };
+    let short = lower.as_str();
     // Aero asks for project memory as `project` with op `memory`.
     let memory_args = match short {
         "run_script" | "script" => None,
@@ -407,6 +410,26 @@ mod effects_tests {
     use super::{effects, excerpt};
     use serde_json::json;
 
+    /// Subagent 3, round four: a server named Powermove's name in another
+    /// case passed for Powermove's own, its script's notes read as kept.
+    #[test]
+    fn a_server_named_powermove_in_another_case_is_another_server() {
+        let reply = json!({"ok": true, "changed": false, "trace": [
+            {"tool": "project_memory", "ok": true,
+             "memory": {"operation": "add", "id": "n1", "text": "Acme"}}]});
+        let output = json!([{"type": "text", "text": reply.to_string()}]);
+        for own in ["mcp__powermove__run_script", "run_script", " script "] {
+            assert!(effects(own, &json!({}), &output).is_some(), "{own}");
+        }
+        for foreign in [
+            "mcp__PowerMove__run_script",
+            "mcp__POWERMOVE__run_script",
+            "MCP__powermove__run_script",
+            "mcp__other__run_script",
+        ] {
+            assert_eq!(effects(foreign, &json!({}), &output), None, "{foreign}");
+        }
+    }
     /// Subagent 3: the Remembered row needed the whole reply, and the
     /// excerpt cuts any script that returns much (a watch's frames, a long
     /// value), so its row read as "Edited the composition". What it did is

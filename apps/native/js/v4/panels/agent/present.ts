@@ -220,6 +220,12 @@ function activeAction(toolName?: unknown): string {
 }
 const isScriptTool = (toolName: unknown) =>
   /^(run_script|script)$/.test(short(toolName));
+/** Powermove's own tool: Codex and Aero name it bare, Claude Code and
+ * compatible clients in Powermove's namespace. Another server's is never. */
+const ownTool = (toolName: unknown) => {
+  const name = str(toolName).trim();
+  return !name.toLowerCase().startsWith("mcp__") || name.startsWith("mcp__powermove__");
+};
 /** True when a string looks like raw JS/TS source rather than a human label. */
 export function looksLikeScript(text: string): boolean {
   const s = text.trim();
@@ -1068,6 +1074,9 @@ export function rememberedNotes(steps: Obj[]): string[] {
       }
       continue;
     }
+    // A row saved before calls said what they did reads its own output, if
+    // the call was Powermove's.
+    if (!ownTool(step.toolName)) continue;
     const output = str(step.output);
     if (isScriptTool(step.toolName)) {
       for (const call of scriptTrace(output)?.steps ?? [])
