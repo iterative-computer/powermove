@@ -295,6 +295,58 @@ pub fn content_bounds(document: &Document) -> Option<Rect> {
         .reduce(|a, b| a.union(b))
 }
 
+/// The space [`free_place`] leaves between what it places and what is
+/// already on the canvas, as dropped files are spaced.
+pub const GUTTER: f64 = 24.;
+
+/// Where something the size of `want` goes on `document`, nearest to
+/// `want`, covering nothing there (arrows pass over) nor any of `taken`
+/// (places spoken for that the document doesn't hold), at least a
+/// [`GUTTER`] from each: `want` itself when that is clear, else snapped to
+/// the gutter beside something, lined up with its edge or with `want`,
+/// else past the right of everything.
+pub fn free_place(document: &Document, want: Rect, taken: &[Rect]) -> Rect {
+    let boxes: Vec<Rect> = document
+        .elements()
+        .iter()
+        .filter(|e| !e.is_arrow())
+        .map(bounds)
+        .chain(taken.iter().copied())
+        .collect();
+    // A gutter apart is clear, and rounding to whole units may take half a
+    // unit of it.
+    let reach = GUTTER - 0.5;
+    let clear = |r: &Rect| {
+        let room = r.inflate(reach, reach);
+        !boxes
+            .iter()
+            .any(|b| room.x0 < b.x1 && b.x0 < room.x1 && room.y0 < b.y1 && b.y0 < room.y1)
+    };
+    if clear(&want) {
+        return want;
+    }
+    let size = want.size();
+    let at = |x: f64, y: f64| Rect::from_origin_size((x.round(), y.round()), size);
+    let mut spots = Vec::with_capacity(boxes.len() * 8 + 1);
+    for b in &boxes {
+        for y in [want.y0, b.y0] {
+            spots.push(at(b.x1 + GUTTER, y));
+            spots.push(at(b.x0 - GUTTER - size.width, y));
+        }
+        for x in [want.x0, b.x0] {
+            spots.push(at(x, b.y1 + GUTTER));
+            spots.push(at(x, b.y0 - GUTTER - size.height));
+        }
+    }
+    if let Some(all) = boxes.iter().copied().reduce(|a, b| a.union(b)) {
+        spots.push(at(all.x1 + GUTTER, want.y0));
+    }
+    let centre = want.center();
+    let far = |r: &Rect| (r.center() - centre).hypot2();
+    spots.sort_by(|a, b| far(a).total_cmp(&far(b)));
+    spots.into_iter().find(|r| clear(r)).unwrap_or(want)
+}
+
 /// Rewrites every arrow's box from its path.
 pub(crate) fn refresh_arrows(document: &mut Document) {
     let boxes: Vec<(usize, Rect)> = document

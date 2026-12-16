@@ -229,14 +229,18 @@ impl Canvas {
         .detach();
     }
 
-    /// The video at `link` in the middle of the view, selected, as one undo
-    /// step; its download starts with the next paint.
+    /// The video at `link` in the free place nearest the middle of the
+    /// view, beside the work there, selected and in view, as one undo step;
+    /// its download starts with the next paint.
     fn add_video(&mut self, link: &str, cx: &mut Context<Self>) {
         let at = self.view_middle();
         let id = self.board.read(cx).shared().fresh_id();
-        let Some(element) = element_for(link, id, at) else { return };
+        let Some(mut element) = element_for(link, id, at) else { return };
+        let spot = self.free_place(crate::geometry::element_rect(&element), cx);
+        (element.x, element.y) = (spot.x, spot.y);
         self.add_and_select(vec![Op::Add { element, index: None }], cx);
         self.set_tool(crate::tool::Tool::Select, cx);
+        self.reveal(spot, cx);
     }
 
     /// Starts the downloads the board is waiting on: each YouTube video

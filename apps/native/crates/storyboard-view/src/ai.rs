@@ -1,11 +1,15 @@
 //! The storyboard's AI on the canvas. Generate Image… (the bar's + menu)
-//! asks for a prompt in the comment field's Liquid Glass, above the bar:
-//! Return makes the image at the view's centre, Escape puts the field away.
-//! While the host makes a frame's redraw or a new image, the frame (or the
-//! place the image will land) shimmers and a ring turns round its AI
-//! button; pressing the button then stops the work. A finished image lands
-//! as one undo step and leaves the selection be. What went wrong shows
-//! above the bar a while.
+//! asks for a prompt in the comment field's Liquid Glass, above the bar,
+//! naming the image model that will make it: Return makes the image in the
+//! free place nearest the view's centre, Escape puts the field away. A
+//! frame's AI button names that model too while the pointer is on it.
+//! When the board's image model can't make images now, either opens the
+//! AI's choice and says why instead. While the host makes a frame's redraw
+//! or a new image, the frame (or the place the image will land) shimmers
+//! and a ring turns round its AI button; pressing the button then stops the
+//! work. A redraw lands over its frame as one undo step and leaves the
+//! selection be; a new image lands selected and in view. What went wrong
+//! shows above the bar a while.
 use crate::{
     camera::Rect,
     canvas::{Canvas, CanvasEvent, ease},
@@ -16,7 +20,7 @@ use crate::{
     theme,
 };
 use gpui::{prelude::*, *};
-use pm_storyboard::{Document, Element, End, Generated, Id, Kind, Media, Op, flow};
+use pm_storyboard::{DEFAULT_IMAGE_MODEL, Document, Element, End, Generated, Id, Kind, Media, Op, flow, geometry as model};
 use std::{collections::HashSet, path::PathBuf, time::Duration};
 
 /// Generate Image…'s field: wider than a comment's, never wider than the view.
@@ -55,6 +59,52 @@ pub const LONG: f64 = 480.;
 /// The most words of a frame a redraw's prompt carries.
 const WORDS: usize = 600;
 
+/// What can make the board's images, as its host knows: each image model
+/// it could use, with the name the canvas gives it before a redraw or
+/// Generate Image… spends anything, and why it can't make one now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImageMakers {
+    pub models: Vec<ImageMaker>,
+    /// The catalogue has been read (or couldn't be): a model it doesn't
+    /// list can't make images. Until then, one it doesn't list isn't known.
+    pub read: bool,
+    /// Why the catalogue's models can't be used, when it couldn't be read.
+    pub unlisted: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageMaker {
+    /// What a board names (`model.image`).
+    pub id: String,
+    /// `GPT Image 2.6 Sunburst`, or `ChatGPT` for ChatGPT's images.
+    pub name: String,
+    /// Why it can't make an image now; none when it can.
+    pub unavailable: Option<String>,
+}
+
+/// The board's image model, as the canvas speaks of it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Maker {
+    /// It makes the images: its name.
+    Ready(String),
+    /// Not known yet: the catalogue is still being read.
+    Unknown,
+    /// It can't make images now: why.
+    Blocked(String),
+}
+
+impl ImageMakers {
+    /// Who makes the images of a board whose image model is `id`.
+    pub fn maker(&self, id: &str) -> Maker {
+        match self.models.iter().find(|m| m.id == id) {
+            Some(ImageMaker { unavailable: Some(why), .. }) => Maker::Blocked(why.clone()),
+            Some(m) => Maker::Ready(m.name.clone()),
+            None if !self.read => Maker::Unknown,
+            None => Maker::Blocked(self.unlisted.clone().unwrap_or_else(|| "This storyboard’s image model isn’t available now.".into())),
+        }
+    }
+}
+
 /// What the AI is making, and Generate Image…'s field.
 pub(crate) struct Ai {
     field: Option<GlassField>,
@@ -66,6 +116,8 @@ pub(crate) struct Ai {
     notice: Option<Notice>,
     /// The image landing now: it leaves the selection as it is.
     pub(crate) landing: Option<Id>,
+    /// What can make the board's images, as the host last said.
+    pub(crate) makers: ImageMakers,
 }
 
 struct Working {
@@ -92,6 +144,7 @@ impl Ai {
             buttons: Vec::new(),
             notice: None,
             landing: None,
+            makers: ImageMakers::default(),
         }
     }
 }
@@ -99,11 +152,14 @@ impl Ai {
 impl Canvas {
     /// Shows the AI at work on `id` until [`Canvas::stop_working`]:
     /// redrawing that frame, or making an image from `prompt` to land in
-    /// `place` (canvas units).
+    /// `place` (canvas units), which comes into view.
     pub fn start_working(&mut self, id: Id, place: Option<Rect>, prompt: &str, cx: &mut Context<Self>) {
         self.ai.working.retain(|w| w.id != id);
         let since = self.now();
         self.ai.working.push(Working { id, place, prompt: prompt.trim().to_owned(), since });
+        if let Some(place) = place {
+            self.reveal(place, cx);
+        }
         cx.notify();
     }
 
@@ -170,11 +226,93 @@ impl Canvas {
         landed
     }
 
-    /// Generate Image…: the field for its prompt, above the bar.
+    /// What can make images now, as the host says (`ImageMakers`).
+    pub fn set_image_makers(&mut self, makers: ImageMakers, cx: &mut Context<Self>) {
+        if self.ai.makers != makers {
+            self.ai.makers = makers;
+            cx.notify();
+        }
+    }
+
+    /// Who makes this board's images: its image model, or the one a board
+    /// that names none uses.
+    pub fn image_maker(&self, cx: &App) -> Maker {
+        let doc = self.board.read(cx).doc();
+        self.ai.makers.maker(doc.model.as_ref().map_or(DEFAULT_IMAGE_MODEL, |m| m.image_model()))
+    }
+
+    /// The board's images can't be made now: says why above the bar and
+    /// opens the AI's choice, where its Images are.
+    pub fn choose_images(&mut self, why: String, cx: &mut Context<Self>) {
+        self.notice(sentence(why), cx);
+        if let Some(chrome) = self.chrome.as_ref() {
+            cx.emit(CanvasEvent::Model { anchor: chrome.model_anchor() });
+        }
+    }
+
+    /// Frame `frame`'s AI button: its redraw, or the choice when the
+    /// board's images can't be made now.
+    pub(crate) fn ask_redraw(&mut self, frame: Id, cx: &mut Context<Self>) {
+        match self.image_maker(cx) {
+            Maker::Blocked(why) => self.choose_images(why, cx),
+            Maker::Ready(_) | Maker::Unknown => cx.emit(CanvasEvent::Redraw(frame)),
+        }
+    }
+
+    /// Where something asked for at `want` goes: the free place nearest
+    /// it (`pm_storyboard::geometry::free_place`), clear of the frames'
+    /// titles as the view shows them and of the images still being made.
+    pub fn free_place(&self, want: Rect, cx: &App) -> Rect {
+        let doc = self.board.read(cx).doc();
+        let band = f64::from(theme::FRAME_TITLE_GAP + theme::FRAME_TITLE_SIZE * 1.25) / self.camera.zoom;
+        let mut taken: Vec<_> = doc
+            .elements()
+            .iter()
+            .filter(|e| e.is_frame())
+            .map(|e| geometry::krect(&Rect::new(e.x, e.y - band, e.w, band)))
+            .collect();
+        taken.extend(self.ai.working.iter().filter_map(|w| w.place.as_ref()).map(geometry::krect));
+        geometry::rect(model::free_place(doc, geometry::krect(&want), &taken))
+    }
+
+    /// An image Generate Image… made, on the board as the person's edit,
+    /// one undo step (`ops` from [`generated_ops`]): selected and brought
+    /// into view, unless the person is busy with the board, when what they
+    /// have selected stays. Whether it landed.
+    pub fn place_made(&mut self, ops: Vec<Op>, cx: &mut Context<Self>) -> bool {
+        let made = ops.iter().find_map(|op| match op {
+            Op::Add { element, .. } => Some((element.id, geometry::element_rect(element))),
+            _ => None,
+        });
+        let busy = self.gesture.is_some() || self.editor.is_some() || self.composing.is_some();
+        if busy {
+            self.ai.landing = made.map(|(id, _)| id);
+        }
+        if self.apply(ops, None, cx).is_none() {
+            self.ai.landing = None;
+            return false;
+        }
+        if let (false, Some((id, r))) = (busy, made) {
+            self.selected = vec![id];
+            self.reveal(r, cx);
+        }
+        cx.notify();
+        true
+    }
+
+
+    /// Generate Image…: the field for its prompt, above the bar, naming the
+    /// image model that will make it; the AI's choice instead when the
+    /// board's images can't be made now.
     pub(crate) fn begin_prompt(&mut self, cx: &mut Context<Self>) {
+        let placeholder = match self.image_maker(cx) {
+            Maker::Blocked(why) => return self.choose_images(why, cx),
+            Maker::Ready(name) => format!("Describe an image for {name} to make"),
+            Maker::Unknown => "Describe an image to make".to_owned(),
+        };
         self.close_comment(cx);
         if let Some(field) = &self.ai.field {
-            field.begin("Describe an image to make");
+            field.begin(&placeholder);
             self.ai.prompting = Some(self.now());
         }
         cx.notify();
@@ -280,9 +418,11 @@ impl Canvas {
 
     /// The AI's work over the board, after everything else on it: each
     /// frame being redrawn shimmers with a ring turning round its AI button;
-    /// a new image's place shimmers with the ring and its prompt.
+    /// a new image's place shimmers with the ring and its prompt. The AI
+    /// button under the pointer says what it does.
     pub(crate) fn paint_working(&mut self, scene: &Scene<'_>, painted: &Painted, window: &mut Window, cx: &mut App) {
         self.ai.buttons.clear();
+        self.paint_redraw_hint(painted, window, cx);
         if self.ai.working.is_empty() {
             return;
         }
@@ -348,6 +488,34 @@ impl Canvas {
         }
         self.ai.buttons = buttons;
     }
+}
+
+impl Canvas {
+    /// After the AI button under the pointer, what pressing it does: the
+    /// redraw, naming the image model that will make it, or the choice.
+    fn paint_redraw_hint(&self, painted: &Painted, window: &mut Window, cx: &mut App) {
+        let Some(id) = self.sparkle_hover.filter(|id| !self.is_working(*id)) else { return };
+        let Some((_, b)) = painted.sparkles.iter().find(|(e, _)| *e == id) else { return };
+        let text = match self.image_maker(cx) {
+            Maker::Ready(name) => format!("Redraw with {name}"),
+            Maker::Unknown => "Redraw".to_owned(),
+            Maker::Blocked(_) => "Choose how to make images".to_owned(),
+        };
+        let ink = theme::white(theme::FRAME_TITLE_ALPHA);
+        let shared: SharedString = text.clone().into();
+        let shaped = window
+            .text_system()
+            .shape_line(shared.clone(), px(theme::CAPTION_SIZE), &[paint::run(shared.len(), ink, FontWeight::NORMAL)]);
+        let line = px(theme::CAPTION_SIZE * 1.4);
+        let at = Bounds::new(point(b.right(), b.center().y - line / 2.), size(shaped.width, line));
+        paint::single_line(&text, at, theme::CAPTION_SIZE, FontWeight::NORMAL, ink, window, cx);
+    }
+}
+
+/// `text` as a sentence: with its full stop.
+fn sentence(text: String) -> String {
+    let text = text.trim_end().to_owned();
+    if text.ends_with(['.', '!', '?', '…']) { text } else { format!("{text}.") }
 }
 
 /// Where frame `e`'s working button stands: its disc begins where the AI
@@ -559,8 +727,9 @@ pub fn generated_ops(place: &Rect, id: Id, media: Media, generated: Generated) -
     vec![Op::Add { element: Element::new(id, place.x, place.y, place.w, place.h, kind), index: None }]
 }
 
-/// Where Generate Image… lands an image `aspect` (width by height)
-/// centred on `at`: [`LONG`] on its long side.
+/// The place Generate Image… asks for, for an image `aspect` (width by
+/// height) centred on `at`: [`LONG`] on its long side. It lands in the free
+/// place nearest this (`Canvas::free_place`).
 pub fn landing(at: P, aspect: (f64, f64)) -> Rect {
     let (aw, ah) = if aspect.0 > 0. && aspect.1 > 0. { aspect } else { (1., 1.) };
     let (w, h) = if aw >= ah { (LONG, (LONG * ah / aw).round()) } else { ((LONG * aw / ah).round(), LONG) };
