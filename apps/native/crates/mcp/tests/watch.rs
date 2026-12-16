@@ -28,7 +28,8 @@ const CLAUDE: (&str, &str) = ("claude-code", "2.1.0");
 /// sound). It draws every frame asked and hears every span asked, a tone
 /// with speech 0.5–1.9 s in (none in a span shorter than the voice check's
 /// 1.6 s window), and says what plays: the clip 2–11.03 s, or the media.
-/// A slow one hears nothing until its watch is stopped.
+/// A slow one hears nothing until its watch is stopped; a broken one fails
+/// unexpectedly (panics) when asked for sound.
 #[derive(Default)]
 struct Footage {
     heard: Mutex<Vec<SoundRequest>>,
@@ -38,6 +39,9 @@ struct Footage {
     slow: AtomicBool,
     /// How long a slow sound took to be stopped.
     stopped_after: Mutex<Option<Duration>>,
+    broken: AtomicBool,
+    /// Called as it draws a media file's frames or sheet.
+    drawing: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 fn png(width: u32, height: u32) -> String {
     let picture = image::RgbImage::from_fn(width, height, |x, y| image::Rgb([(x % 251) as u8, (y % 241) as u8, 96]));
@@ -75,9 +79,15 @@ impl EngineHook for Footage {
         })
     }
     fn sample(&self, r: &FrameRequest) -> Result<Vec<Image>> {
+        if let Some(drawing) = &*self.drawing.lock().unwrap() {
+            drawing();
+        }
         Ok(r.frames.iter().map(|_| Image { data: png(r.width, r.height), mime_type: "image/png".into() }).collect())
     }
     fn sheet(&self, r: &SheetRequest) -> Result<Image> {
+        if let Some(drawing) = &*self.drawing.lock().unwrap() {
+            drawing();
+        }
         let composition = r.request.arguments["target"] == "composition";
         self.sheets.lock().unwrap().push((r.cells.len(), composition));
         let p = &r.plan;
@@ -88,6 +98,7 @@ impl EngineHook for Footage {
     }
     fn sound(&self, r: &SoundRequest) -> Result<Sound> {
         self.heard.lock().unwrap().push(r.clone());
+        assert!(!self.broken.load(Ordering::Relaxed), "the mixer broke");
         if self.slow.load(Ordering::Relaxed) {
             let began = Instant::now();
             while !r.stop.now() && began.elapsed() < Duration::from_secs(20) {
@@ -814,4 +825,91 @@ fn a_watch_ends_when_its_run_stops_while_it_waits_for_words() {
     let asked = speech.asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 1, "nothing is asked after the run ended: {asked:?}");
     assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+}
+
+/// What the count of a thread's conversation says it heard (seconds).
+fn heard_seconds(f: &Fixture, thread: &std::path::Path) -> f64 {
+    std::fs::read(heard_count(f, thread)).ok().and_then(|kept| serde_json::from_slice::<Value>(&kept).ok()).and_then(|kept| kept["seconds"].as_f64()).unwrap_or(0.)
+}
+
+/// A run whose grant (and its workspace) is taken back once `ended`
+/// says so, as when the person presses Stop or the run ends.
+fn ending_run(f: &Fixture, thread: &std::path::Path, ended: &Arc<AtomicBool>) -> McpSession {
+    grant(f, thread, "project");
+    {
+        let mut host = f.host.lock().unwrap();
+        let (grants, workspace) = (host.agent_grants.clone().unwrap(), host.agent_workspace.clone().unwrap());
+        let (a, b) = (ended.clone(), ended.clone());
+        host.agent_grants = Some(Arc::new(move |token: &str| if a.load(Ordering::Acquire) { None } else { grants(token) }));
+        host.agent_workspace = Some(Arc::new(move |token: &str| if b.load(Ordering::Acquire) { None } else { workspace(token) }));
+    }
+    run_session(f)
+}
+
+/// The run ends while a watch that hears waits for what was said: the
+/// watch fails, and the 120 s of sound it took from its conversation's
+/// count go back to that count, though the run's workspace is gone by
+/// then.
+#[test]
+fn a_watch_stopped_mid_way_gives_back_the_sound_it_took() {
+    struct Ending(Arc<AtomicBool>);
+    impl Speech for Ending {
+        fn transcribe(&self, _: &FrozenProject, _: &Value) -> Result<Value> {
+            self.0.store(true, Ordering::Release);
+            Ok(json!({"status":"transcribing","progress":0.1}))
+        }
+        fn captions(&self, _: &FrozenProject, _: &Value, _: u32) -> Result<Value> {
+            unreachable!()
+        }
+    }
+    let f = Fixture::new(None);
+    let thread = f.root.join("thread");
+    let ended = Arc::new(AtomicBool::new(false));
+    let mut s = ending_run(&f, &thread, &ended);
+    f.host.lock().unwrap().speech = Some(Arc::new(Ending(ended.clone())));
+    let out = s.call("run_script", json!({"script": "return await pm.watch(\"talk\" as MediaId, { end: 10 });"}));
+    let reply: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(ended.load(Ordering::Acquire), "the run ended mid-watch");
+    assert_eq!(heard_seconds(&f, &thread), 0.);
+}
+
+/// A watch of pictures only (sound: false) takes none of its
+/// conversation's sound, even for a while: at 700 s heard, its count
+/// stays 700 while it draws.
+#[test]
+fn a_picture_only_watch_takes_no_sound() {
+    let f = Fixture::new(None);
+    let thread = f.root.join("thread");
+    grant(&f, &thread, "project");
+    let path = heard_count(&f, &thread);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, json!({"seconds": 700.0}).to_string()).unwrap();
+    let during = Arc::new(Mutex::new(vec![]));
+    *f.engine.drawing.lock().unwrap() = Some(Box::new({
+        let (during, path) = (during.clone(), path.clone());
+        move || during.lock().unwrap().push(std::fs::read_to_string(&path).unwrap())
+    }));
+    let mut s = run_session(&f);
+    let reply = ok(s.call("run_script", json!({"script": "return (await pm.watch(\"talk\" as MediaId, { end: 10, sound: false })).heard;"})));
+    assert_eq!(reply["value"], "nothing", "{reply}");
+    let during = during.lock().unwrap();
+    assert!(!during.is_empty() && during.iter().all(|kept| kept.contains("700")), "{during:?}");
+    assert_eq!(heard_seconds(&f, &thread), 700.);
+}
+
+/// A watch that fails unexpectedly (its mixer panics) gives back the
+/// sound it took: the script fails, and its conversation's count is as it
+/// was.
+#[test]
+fn a_watch_that_fails_unexpectedly_gives_back_its_sound() {
+    let f = Fixture::new(None);
+    let thread = f.root.join("thread");
+    grant(&f, &thread, "project");
+    f.engine.broken.store(true, Ordering::Relaxed);
+    let mut s = run_session(&f);
+    let out = s.call("run_script", json!({"script": "return await pm.watch(\"talk\" as MediaId, { end: 10 });"}));
+    let reply: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(heard_seconds(&f, &thread), 0.);
 }

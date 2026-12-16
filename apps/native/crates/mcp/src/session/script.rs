@@ -240,6 +240,15 @@ fn heard_counts() -> &'static Mutex<std::collections::HashMap<String, f64>> {
     static COUNTS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, f64>>> = std::sync::OnceLock::new();
     COUNTS.get_or_init(Default::default)
 }
+/// Each run's conversation as found while the run was live (its grant's
+/// workspace), for the last [`CONVERSATIONS_KEPT`] runs: what a watch took
+/// goes back to the same count when it fails or is stopped after the grant
+/// is gone.
+fn conversations() -> &'static Mutex<Vec<(String, (String, PathBuf))>> {
+    static KNOWN: std::sync::OnceLock<Mutex<Vec<(String, (String, PathBuf))>>> = std::sync::OnceLock::new();
+    KNOWN.get_or_init(Default::default)
+}
+const CONVERSATIONS_KEPT: usize = 64;
 /// A conversation's kept count: a small regular file, or none.
 fn read_heard(path: &std::path::Path) -> f64 {
     use std::io::Read as _;
@@ -640,8 +649,9 @@ impl McpSession {
         let wait = Instant::now() + TRANSCRIPT_WAIT;
         let until = self.script_deadline.map_or(wait, |deadline| deadline.min(wait));
         // The sound it may hand back, taken from the conversation's count
-        // before it is read; what it doesn't hand back is given back.
-        let want = if viewer.hears.is_ok() { crate::watch::SOUND_SECONDS_MAX.min(room.sound) } else { 0. };
+        // before it is read (none for pictures only); what it doesn't hand
+        // back is given back, also when it fails or unwinds.
+        let want = if viewer.hears.is_ok() && args["sound"] != false { crate::watch::SOUND_SECONDS_MAX.min(room.sound) } else { 0. };
         let reserved = match self.reserve_heard(want) {
             Ok(seconds) => seconds,
             Err(why) => {
@@ -650,15 +660,19 @@ impl McpSession {
             }
         };
         viewer.sound_left = reserved;
-        let watched = {
+        let watched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut ears = WatchEars { session: &*self, speech, frozen: frozen.clone(), until, stop: stop.clone(), run: self.run_stop() };
             crate::watch::watch(engine.as_ref(), &frozen, args, &viewer, room, &mut ears, &stop)
-        };
+        }));
         let watched = match watched {
-            Ok(watched) => watched,
-            Err(error) => {
+            Ok(Ok(watched)) => watched,
+            Ok(Err(error)) => {
                 self.give_back_heard(reserved);
                 return Err(error);
+            }
+            Err(panic) => {
+                self.give_back_heard(reserved);
+                std::panic::resume_unwind(panic);
             }
         };
         self.give_back_heard(reserved - watched.spent.sound);
@@ -706,11 +720,20 @@ impl McpSession {
     /// workspace, and the file in the profile that keeps its count.
     fn conversation(&self) -> Option<(String, PathBuf)> {
         let token = self.agent_token.as_deref()?;
-        let host = self.host.lock().ok()?;
-        let workspace = host.agent_workspace.as_ref().and_then(|f| f(token))?;
-        let key = workspace.to_string_lossy().into_owned();
-        let name = format!("{}.json", &pm_model::hash::sha256_hex(key.as_bytes())[..32]);
-        Some((key, host.profile.join("watch-heard").join(name)))
+        let live = self.host.lock().ok().and_then(|host| {
+            let workspace = host.agent_workspace.as_ref().and_then(|f| f(token))?;
+            let key = workspace.to_string_lossy().into_owned();
+            let name = format!("{}.json", &pm_model::hash::sha256_hex(key.as_bytes())[..32]);
+            Some((key, host.profile.join("watch-heard").join(name)))
+        });
+        let mut known = conversations().lock().unwrap_or_else(|e| e.into_inner());
+        let found = known.iter().position(|(t, _)| t == token).map(|k| known.remove(k).1);
+        let conversation = live.or(found)?;
+        known.push((token.to_owned(), conversation.clone()));
+        if known.len() > CONVERSATIONS_KEPT {
+            known.remove(0);
+        }
+        Some(conversation)
     }
 
     /// Takes up to `want` seconds of the conversation's sound for one
