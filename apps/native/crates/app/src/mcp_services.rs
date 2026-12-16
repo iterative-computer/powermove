@@ -1998,6 +1998,9 @@ pub(crate) fn poster_missed_media(project: &str) -> bool {
         .as_ref()
         .is_some_and(|all| all.contains(project))
 }
+/// How long a stopped still batch may take to finish the frame it is
+/// drawing and write those drawn before it is cancelled.
+const STOPPED_BATCH_GRACE: Duration = Duration::from_secs(2);
 #[allow(clippy::too_many_arguments)]
 fn frames_studio_batch(
     jobs: &EngineJobs,
@@ -2056,19 +2059,39 @@ fn frames_studio_batch(
         JobState::Queued | JobState::Running | JobState::WaitingForMedia
     ) {
         if stop() {
-            handle.cancel();
-            let _ = handle.wait();
-            anyhow::bail!(CAPTURE_STOPPED);
+            // It finishes the frame it is drawing and hands back those
+            // drawn; one that can't by then is cancelled.
+            handle.finish();
+            let told = Instant::now();
+            while matches!(
+                handle.status().state,
+                JobState::Queued | JobState::Running | JobState::WaitingForMedia
+            ) {
+                if told.elapsed() > STOPPED_BATCH_GRACE {
+                    handle.cancel();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            break;
         }
         std::thread::sleep(Duration::from_millis(4));
     }
-    let (directory, _) = finished(handle)?;
+    let stopped = stop();
+    let (directory, _) = match finished(handle) {
+        Ok(done) => done,
+        Err(_) if stopped => anyhow::bail!(CAPTURE_STOPPED),
+        Err(error) => return Err(error.into()),
+    };
     let mut files = std::fs::read_dir(&directory)?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| path.extension().is_some_and(|e| e == "png"))
         .collect::<Vec<_>>();
     files.sort();
-    if files.len() != times.len() {
+    if files.is_empty() && stopped {
+        anyhow::bail!(CAPTURE_STOPPED);
+    }
+    if files.len() != times.len() && !(stopped && files.len() < times.len()) {
         anyhow::bail!(
             "Studio still batch produced {} frames, expected {}",
             files.len(),
