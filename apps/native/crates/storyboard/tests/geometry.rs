@@ -416,6 +416,32 @@ fn moving_boxes_snap_to_edges_and_centres_with_guides() {
 }
 
 #[test]
+fn a_free_place_is_the_nearest_spot_a_gutter_clear_of_the_work_there() {
+    let d = document(json!([
+        {"id": "F0000000", "type": "frame", "x": 0, "y": 0, "w": 1600, "h": 900},
+        {"id": "C0000000", "type": "note", "x": 100, "y": 100, "w": 300, "h": 200, "frame": "F0000000"},
+        note("A0000000", 1700., 0., 300., 200.),
+        arrow("R0000000", json!({"element": "A0000000"}), json!({"x": 3000, "y": 1500}), "straight"),
+    ]));
+    let clear = Rect::new(0., 1200., 480., 1470.);
+    assert_eq!(geometry::free_place(&d, clear, &[]), clear, "a clear spot stays");
+    let crossed = Rect::new(2400., 600., 2880., 870.);
+    assert_eq!(geometry::free_place(&d, crossed, &[]), crossed, "arrows pass over");
+    // Over the frame's middle: the gutter under it, in the column asked
+    // for (above is as near; under comes first).
+    let middle = Rect::from_center_size((800., 450.), (480., 270.));
+    let placed = geometry::free_place(&d, middle, &[]);
+    assert_eq!(placed, Rect::new(560., 924., 1040., 1194.));
+    assert_eq!(placed.y0 - 900., geometry::GUTTER);
+    // That place spoken for, the next goes above the frame.
+    let next = geometry::free_place(&d, middle, &[placed]);
+    assert_eq!(next, Rect::new(560., -294., 1040., -24.));
+    // Over the note's edge: the gutter beside it, in the row asked for.
+    let by_note = geometry::free_place(&d, Rect::new(1900., 10., 2100., 110.), &[]);
+    assert_eq!(by_note, Rect::new(2024., 10., 2224., 110.));
+}
+
+#[test]
 fn snap_targets_leave_out_what_moves() {
     let d = document(json!([
         {"id": "F0000000", "type": "frame", "x": 0, "y": 0, "w": 500, "h": 500},

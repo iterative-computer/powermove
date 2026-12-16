@@ -4804,6 +4804,41 @@ function Composer({
             symbolSize: t("metrics.composer_symbol"),
           }}
         />
+        {s.chooseModel && !working && (
+          // The model this thread was given (a storyboard's) can't run:
+          // its draft waits for one the person chooses, never another.
+          <button
+            id="agent-choose-model"
+            role="button"
+            tabIndex={0}
+            label="Choose Model…"
+            title={s.chooseModel}
+            disabled={!menu || choicesLocked}
+            aria-haspopup="menu"
+            metadata={{ menuAnchor: true }}
+            preventDefault={{ keydown: ["Enter", " "] }}
+            onClick={(e) => {
+              if (menu && !choicesLocked) openModels(Number(e.currentTarget));
+            }}
+            onKeyDown={(e) => {
+              if (!menu || choicesLocked || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+              if (e.key === "Enter" || e.key === " ") openModels(Number(e.currentTarget));
+            }}
+            style={{
+              ...target,
+              ...row,
+              flexShrink: 0,
+              height: t("metrics.hit"),
+              paddingLeft: t("space.md"),
+              paddingRight: t("space.md"),
+              borderRadius: t("metrics.inner_radius"),
+              background: t("colors.accent_text"),
+              color: t("colors.floating"),
+            }}
+          >
+            <text style={{ ...strong, color: t("colors.floating") }}>Choose Model…</text>
+          </button>
+        )}
         {aeroNeedsPlan(s, n) && (
           // Aero on Free: Checkout straight from the composer, a compact
           // accent pill beside the model's (the plan the backend offers).
@@ -5336,6 +5371,27 @@ export function AgentView({
             </text>
           </div>
         )}
+      {!setup && s.chooseModel && !working && (
+        <div
+          id="agent-choose-model-note"
+          role="status"
+          label={s.chooseModel}
+          style={{
+            ...row,
+            flexShrink: 0,
+            gap: t("metrics.gap"),
+            paddingLeft: t("metrics.agent_gap"),
+            paddingRight: t("metrics.agent_gap"),
+            paddingBottom: t("space.xs"),
+          }}
+        >
+          <div
+            metadata={{ symbol: "exclamationmark.triangle.fill" }}
+            style={{ color: t("colors.warning"), symbolSize: t("metrics.symbol_inline"), flexShrink: 0 }}
+          />
+          <text style={{ ...quiet, ...shrink, color: t("colors.warning") }}>{s.chooseModel}</text>
+        </div>
+      )}
       {!setup && <Queue s={s} n={n} send={send} submit={submit} />}
       {!setup && (
         <Composer

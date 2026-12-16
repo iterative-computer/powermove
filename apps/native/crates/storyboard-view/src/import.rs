@@ -139,7 +139,8 @@ pub(crate) fn element_for(path: &Path, id: Id) -> Element {
 
 impl Canvas {
     /// Runs one of the + menu's import items: what it brings lands in the
-    /// middle of the view, selected, as one undo step.
+    /// free place nearest the middle of the view, beside the work there,
+    /// selected and in view, as one undo step.
     pub fn insert(&mut self, item: Insert, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         match item {
@@ -160,7 +161,7 @@ impl Canvas {
             if let Ok(Ok(Some(paths))) = chosen.await {
                 let _ = this.update(cx, |c, cx| {
                     let at = c.view_middle();
-                    c.import_paths(&paths, at, cx);
+                    c.place_paths(&paths, at, true, cx);
                 });
             }
         })
@@ -176,6 +177,13 @@ impl Canvas {
     /// Adds `paths` in a row centred on `at`, as one undo step; those that
     /// land on a frame go in it.
     pub(crate) fn import_paths(&mut self, paths: &[PathBuf], at: P, cx: &mut Context<Self>) {
+        self.place_paths(paths, at, false, cx);
+    }
+
+    /// Adds `paths` in a row centred on `at` (or, `free`, the free place
+    /// nearest it, then brought into view), as one undo step; those that
+    /// land on a frame go in it.
+    fn place_paths(&mut self, paths: &[PathBuf], at: P, free: bool, cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
         }
@@ -198,6 +206,15 @@ impl Canvas {
             e.y = (at.1 - e.h / 2.).round();
             x += e.w + GAP;
         }
+        let mut landed = None;
+        if free && let Some(row) = elements.iter().map(geometry::element_rect).reduce(|a, b| a.union(&b)) {
+            let spot = self.free_place(row, cx);
+            for e in &mut elements {
+                e.x += spot.x - row.x;
+                e.y += spot.y - row.y;
+            }
+            landed = Some(spot);
+        }
         let ids: Vec<Id> = elements.iter().map(|e| e.id).collect();
         let mut ops: Vec<Op> = elements.into_iter().map(|element| Op::Add { element, index: None }).collect();
         for id in &ids {
@@ -213,6 +230,9 @@ impl Canvas {
         if self.apply(ops, None, cx).is_some() {
             self.selected = ids;
             self.set_tool(crate::tool::Tool::Select, cx);
+            if let Some(spot) = landed {
+                self.reveal(spot, cx);
+            }
         }
         cx.notify();
     }

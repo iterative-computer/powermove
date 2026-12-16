@@ -178,6 +178,7 @@ impl Window {
         value["activity"] = json!(session.activity);
         value["stopping"] = json!(session.run.as_ref().is_some_and(|r| r.stopping));
         value["showJump"] = json!(session.follow.show_jump);
+        value["chooseModel"] = json!(session.choose_model);
         let access = match session.settings.access {
             Access::Editor => "editor",
             Access::Computer => "full",

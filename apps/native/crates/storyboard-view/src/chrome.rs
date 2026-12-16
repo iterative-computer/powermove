@@ -5,6 +5,7 @@
 //! menus); GPUI only places them, through native slots, and hears their
 //! presses. Nothing here is drawn to look like glass.
 use crate::{
+    ai::Maker,
     canvas::{Canvas, CanvasEvent},
     import::Insert,
     tool::Tool,
@@ -249,6 +250,7 @@ pub(crate) struct Chrome {
     shown_tool: Option<Tool>,
     shown_zoom: i64,
     shown_model: String,
+    shown_tip: String,
     /// Where the bar's slot was last painted, in the window.
     bar_at: Rc<Cell<Bounds<Pixels>>>,
     _target: Retained<Target>,
@@ -342,7 +344,6 @@ impl Chrome {
             model.setImagePosition(NSCellImagePosition::ImageTrailing);
         }
         model.setTag(MODEL);
-        model.setToolTip(Some(&NSString::from_str("The storyboard's AI: it redraws frames and makes projects from the board")));
         bar_body.addSubview(&model);
         let bar_root = slot_root(&bar_glass, mtm);
         let bar = Rc::new(NativeControlSlot::new(&gpui, bar_root.clone()));
@@ -427,6 +428,7 @@ impl Chrome {
             shown_tool: None,
             shown_zoom: 100,
             shown_model: String::new(),
+            shown_tip: String::new(),
             bar_at: Rc::new(Cell::new(Bounds::default())),
             _target: target,
         };
@@ -502,7 +504,11 @@ impl Chrome {
     }
 
     /// The storyboard's AI, by name.
-    pub(crate) fn show_model(&mut self, label: &str) {
+    pub(crate) fn show_model(&mut self, label: &str, tip: &str) {
+        if self.shown_tip != tip {
+            self.shown_tip = tip.to_owned();
+            self.model.setToolTip(Some(&NSString::from_str(tip)));
+        }
         if self.shown_model == label {
             return;
         }
@@ -580,20 +586,27 @@ impl Canvas {
     /// Shows the canvas's state in the chrome: the tool, the zoom and the AI.
     pub(crate) fn sync_chrome(&mut self, cx: &mut Context<Self>) {
         let label = self.model_label(cx);
+        let tip = match self.image_maker(cx) {
+            Maker::Ready(name) => format!("Project Agent: {label}\nImages: {name}"),
+            Maker::Blocked(why) => format!("Project Agent: {label}\nImages: {why}"),
+            Maker::Unknown => format!("Project Agent: {label}"),
+        };
         let (tool, zoom) = (self.tool, self.camera.zoom);
         if let Some(chrome) = self.chrome.as_mut() {
             chrome.show_tool(tool);
             chrome.show_zoom(zoom);
-            chrome.show_model(&label);
+            chrome.show_model(&label, &tip);
         }
     }
 
-    /// The storyboard's AI as the bar names it: its own choice, or the one
-    /// its host would use.
+    /// The storyboard's project agent as the bar names it: its own choice,
+    /// or the one its host would use (a board that chose only its images
+    /// names no agent model).
     fn model_label(&self, cx: &App) -> String {
         let doc = self.board.read(cx).doc();
         doc.model
             .as_ref()
+            .filter(|m| !m.model.is_empty())
             .map(|m| m.label.clone().unwrap_or_else(|| m.model.clone()))
             .or_else(|| self.default_model.clone())
             .unwrap_or_else(|| "Choose AI".into())

@@ -160,6 +160,7 @@ pub fn outline(board: &Value) -> String {
     if let Some(model) = board["model"]["label"]
         .as_str()
         .or(board["model"]["model"].as_str())
+        .filter(|model| !model.is_empty())
     {
         out.push_str(&format!("\nModel: {model}"));
     }

@@ -560,7 +560,7 @@ impl Canvas {
         match gesture {
             Gesture::Press { target, .. } => match target {
                 Target::Sparkle(id) if self.is_working(id) => cx.emit(CanvasEvent::Stop(id)),
-                Target::Sparkle(id) => cx.emit(CanvasEvent::Redraw(id)),
+                Target::Sparkle(id) => self.ask_redraw(id, cx),
                 Target::Pin(id) => self.open_thread(id, cx),
                 Target::Play(id) => self.toggle_play(id, cx),
                 Target::Sound(id) => self.toggle_sound(id, cx),
