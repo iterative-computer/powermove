@@ -1552,6 +1552,7 @@ function Gate({
   const body = checking
     ? `Checking your ${name} connection.`
     : (!n.signedOut && n.reason) ||
+      n.signInFailure ||
       (local
         ? "Run a model on this Mac with Ollama or LM Studio, or use an API key from OpenRouter, OpenAI, Anthropic, Google and others."
         : `Use your ${name} subscription to power the Powermove agent.`);
@@ -1611,6 +1612,22 @@ function Gate({
                 send(local ? { type: "openSettings" } : { type: "connect" })
               }
             />
+            {waiting && n.signInPage && (
+              <UI.PushButton
+                id="agent-connect-open-page"
+                style={cardControl}
+                label="Open Sign-In Page"
+                onClick={() => send({ type: "openSignInPage" })}
+              />
+            )}
+            {waiting && (
+              <UI.PushButton
+                id="agent-connect-cancel"
+                style={cardControl}
+                label="Cancel"
+                onClick={() => send({ type: "cancelSignIn" })}
+              />
+            )}
           </div>
         </div>
       )}
@@ -1947,7 +1964,7 @@ function AssistantMessageView({
             send(
               s.settings.provider === "compatible"
                 ? { type: "openSettings" }
-                : { type: "connect" },
+                : { type: "connect", again: true },
             )
           }
         />
@@ -4060,15 +4077,24 @@ function Composer({
     const fault = !harnessSignedOut(s, n) && n.connection === "unavailable" && s.runId === null;
     if (harnessSignedOut(s, n) || !listed.length || fault) {
       // The compact card says it once: what's wrong, then its one button.
+      // A sign-in waiting on the browser, or a saved one whose runtime is
+      // coming back, is no sign-out.
+      const waiting = n.connection === "waiting" && s.runId === null;
       const status = fault
         ? `${harnessName} couldn’t start.`
-        : n.findingModels && !harnessSignedOut(s, n)
-          ? "Finding models…"
-          : signInCopy(harness);
+        : waiting
+          ? `Finish signing in to ${providerName(harness)} in your browser.`
+          : n.connection === "checking"
+            ? `Checking your ${providerName(harness)} sign-in…`
+            : n.findingModels && !harnessSignedOut(s, n)
+              ? "Finding models…"
+              : signInCopy(harness);
       options.push({ kind: "status", label: status, value: "" });
       options.push(
         fault
           ? { kind: "action", label: "Try Again", value: "retry:" }
+          : waiting && n.signInPage
+            ? { kind: "action", label: "Open Sign-In Page", value: "signInPage:" }
           : harness === "aero"
             ? { kind: "action", label: "Sign In to Powermove…", value: "providers:" }
             : { kind: "action", label: "Connect a provider…", value: "providers:" },
@@ -4173,6 +4199,9 @@ function Composer({
       } else if (kind === "retry") {
         setOpenPicker(null);
         send({ type: "retryConnection" });
+      } else if (kind === "signInPage") {
+        setOpenPicker(null);
+        send({ type: "openSignInPage" });
       } else if (kind === "provider") {
         if (value === now.settings.provider) return modelMenu(anchor, true);
         awaiting.current = { anchor, provider: value, epoch };

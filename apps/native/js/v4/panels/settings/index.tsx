@@ -218,6 +218,16 @@ function RowControl({
         }}
       />
     );
+    const secondary = row.secondaryAction ? (
+      <Button
+        key={row.secondaryActionLabel}
+        label={row.secondaryActionLabel!}
+        disabled={disabled || !model.services}
+        onClick={() => {
+          void model.perform({ type: "row", id: row.id, action: row.secondaryAction! });
+        }}
+      />
+    ) : null;
     // A download's bar beside its Cancel (Settings › Providers), as a
     // speech model's under Transcription.
     if (row.progress !== undefined)
@@ -226,6 +236,14 @@ function RowControl({
           <UI.ProgressRow label={row.label} value={row.progress ?? undefined} />
           {button}
         </>
+      );
+    // A sign-in waiting on the browser: its page beside Cancel.
+    if (secondary)
+      return (
+        <div metadata={{ settingsLayout: "line" }}>
+          {secondary}
+          {button}
+        </div>
       );
     // A size beside its button (Settings › Storage: 9.3 GB  Delete…).
     if (typeof row.value !== "string") return button;

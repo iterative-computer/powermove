@@ -799,8 +799,11 @@ export class SettingsModel {
     }
     if (action.type === "row") {
       const row = this.rows.find((r) => r.id === id);
-      if (!row || row.disabled || row.busy || row.action !== action.action)
-        return false;
+      // A row offers its action and, while a sign-in waits on the browser,
+      // a second one (Open Sign-In Page beside Cancel).
+      const offered =
+        row?.action === action.action || row?.secondaryAction === action.action;
+      if (!row || row.disabled || row.busy || !offered) return false;
     }
     if (action.type.startsWith("extension.")) {
       const extension = this.publication.extensions.find((e) => e.id === id);

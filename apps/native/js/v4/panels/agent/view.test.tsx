@@ -926,7 +926,8 @@ test("a failed sign-in offers Sign In Again, which starts the provider's sign-in
     "Sign-in needs attention.",
   );
   await root.drive(byId(root, "error-history:e-sign-in").id, "click");
-  expect(actions).toEqual([{ type: "connect" }]);
+  // Sign In Again asks the provider even while it still reports the old sign-in.
+  expect(actions).toEqual([{ type: "connect", again: true }]);
   assertWire(commits);
   root.dispose();
 });
@@ -2668,6 +2669,49 @@ test("a harness with no models offers one action and no card; one that couldn't 
     );
     expect(asked[0]!.usage).toBeUndefined();
     expect(actions).toEqual([{ type: connection === "connected" ? "openSettings" : "retryConnection" }]);
+    root.dispose();
+  }
+});
+test("a harness waiting on the browser or restoring a saved sign-in never reads as signed out", async () => {
+  for (const [connection, rows, action, sent] of [
+    [
+      "waiting",
+      [["status", "Finish signing in to Claude in your browser."], ["action", "Open Sign-In Page"]],
+      "signInPage:",
+      { type: "openSignInPage" },
+    ],
+    [
+      "checking",
+      [["status", "Checking your Claude sign-in…"], ["action", "Connect a provider…"]],
+      "providers:",
+      { type: "openSettings" },
+    ],
+  ] as const) {
+    const { root } = mount();
+    const actions: Action[] = [];
+    const p = fixture();
+    p.snapshot.catalog = harnessCatalog([]);
+    p.snapshot.settings.provider = "claude";
+    p.snapshot.settings.model = "";
+    p.native.connection = connection;
+    p.native.signInPage = connection === "waiting";
+    const asked: Parameters<Menu>[0][] = [];
+    await root.render(
+      <AgentView
+        publication={p}
+        menu={async (r) => {
+          asked.push(r);
+          return action;
+        }}
+        send={(a) => actions.push(a)}
+      />,
+    );
+    await root.drive(byId(root, "agent-model").id, "click");
+    await Promise.resolve();
+    expect(chooserRows(asked[0]!).filter(([kind]) => kind !== "harness").map(([kind, label]) => [kind, label])).toEqual(
+      rows.map((r) => [...r]),
+    );
+    expect(actions).toEqual([sent]);
     root.dispose();
   }
 });

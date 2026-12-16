@@ -14,9 +14,11 @@ A panel run is real, from keystroke to durable reply:
    account means no consumed draft.
 3. `agent_host::run_effect` builds the prompt with bounded thread context and
    calls `ProviderRuns::start`, which saves intent before launch.
-4. `pm_agents::launch` finds the binary: `CODEX_BINARY`/`CLAUDE_BINARY`, then a
-   managed update under `<profile>/runtimes`, then `Resources/<name>/bin/<name>`.
-   Isolated homes are `codex-runtime` and `claude-runtime` in the profile.
+4. `pm_agents::launch` finds the binary: `CODEX_BINARY`/`CLAUDE_BINARY`, then the
+   managed runtime of this build's pin under `<profile>/runtimes`, then
+   `Resources/<name>/bin/<name>`, then whichever managed runtime an earlier pin
+   installed (`Environment::older_binary`). Isolated homes are `codex-runtime`
+   and `claude-runtime` in the profile; a runtime is never a sign-in's home.
    Editor ChatGPT runs use App Server; Project runs use `codex exec`; Claude uses
    stream-json. Providers reach tools through `--powermove-mcp`.
 5. The `pm-agent-runs` worker polls events into the panel and publishes. A Backend
@@ -38,6 +40,26 @@ Sign-in is `pm_agents::account`, on `pm-agent-account` workers. ChatGPT uses App
 Server's `account/*` and `model/list`; Claude uses `auth status|login|logout` and
 an `initialize` control request. Status drives the panel's connection and the live
 rows in Settings › Accounts. Each provider's runtime owns its credentials.
+
+Only the runtime says who is signed in; its absence never does. Since 2.0.9
+releases bundle neither CLI, so an update (or a pin that moved) can leave a
+profile whose sign-in is saved but whose runtime isn't here. A refresh then
+downloads it again on its own (`Checking`, its bar and Cancel, "Your sign-in is
+saved."), answers on an older pin's runtime meanwhile, and when the download
+can't finish says why as `Unavailable` beside Try Again, never as signed out. A
+saved sign-in is Codex's `auth.json`, or Claude Code's `.credentials.json`, its
+`Claude Code-credentials-<sha256(config dir)[..8]>` Keychain item (attributes
+only), or the `oauthAccount` it saved; no credential is read. Downloads publish
+from the first request and Cancel ends a request npm hasn't answered.
+
+Claude Code's browser sign-in hands Powermove its page: `auth login --claudeai`
+runs with `BROWSER` set to a private hand-off script, Powermove opens the page
+(Anthropic's own HTTPS hosts only) and keeps it in `Status::sign_in_url`, so a
+browser that didn't open leaves Open Sign-In Page. Claude Code's loopback
+listener finishes the sign-in. Cancel (`Accounts::cancel`) stops a sign-in or
+download and signs nobody out; Sign Out is the only sign-out. Sign In Again
+(`Accounts::sign_in_again`, a run said the sign-in expired) asks the provider
+even while its runtime still reports the old sign-in.
 Stop always reaches a live run and answers do while it lives, whatever the
 account says now; the panel keeps a live run's conversation after sign-out.
 

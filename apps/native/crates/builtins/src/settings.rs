@@ -150,6 +150,14 @@ impl Backend {
                 Some(pm_agents::account::Download::Failed(_))
             )
         };
+        // A sign-in waiting on the browser keeps its page one click away.
+        let sign_in_page = |mut row: Value, status: &pm_agents::account::Status, open: &str| {
+            if status.sign_in_url.is_some() {
+                row["secondaryAction"] = json!(open);
+                row["secondaryActionLabel"] = json!("Open Sign-In Page");
+            }
+            row
+        };
         let mut rows = self.powermove_provider_rows(&row, &action);
         let accounts = self.native.agent_link.accounts();
         // OpenAI: Sign in with ChatGPT (Codex's sign-in) or an API key, in
@@ -214,12 +222,27 @@ impl Backend {
                     ));
                 }
             }
-            Some((State::Connecting, status)) => rows.push(downloading(
+            Some((State::Connecting, status)) => rows.push(sign_in_page(
+                downloading(
+                    action(
+                        row("openai", OPENAI, "Sign in with ChatGPT"),
+                        "providers.openai.cancel",
+                        "Cancel",
+                        status.detail.clone().unwrap_or_else(|| "Finish signing in in your browser.".into()),
+                    ),
+                    status,
+                ),
+                status,
+                "providers.openai.open-sign-in",
+            )),
+            // A saved sign-in whose Codex is downloading again: its bar and
+            // Cancel, the sign-in untouched.
+            Some((State::Checking, status)) if status.download.is_some() => rows.push(downloading(
                 action(
                     row("openai", OPENAI, "Sign in with ChatGPT"),
-                    "providers.openai.sign-out",
+                    "providers.openai.cancel",
                     "Cancel",
-                    status.detail.clone().unwrap_or_else(|| "Finish signing in in your browser.".into()),
+                    status.detail.clone().unwrap_or_default(),
                 ),
                 status,
             )),
@@ -229,7 +252,10 @@ impl Backend {
                 rows.push(r);
             }
             _ => {
-                let retry = openai.as_ref().is_some_and(failed);
+                // A fault (a saved sign-in whose Codex couldn't come back,
+                // say) is no sign-out: it says what happened beside Try Again.
+                let fault = openai.as_ref().is_some_and(|s| s.state == State::Unavailable);
+                let retry = fault || openai.as_ref().is_some_and(failed);
                 let detail = openai.and_then(|s| s.detail);
                 let detail = match (retry, detail) {
                     (true, Some(d)) => d,
@@ -238,16 +264,21 @@ impl Backend {
                 };
                 rows.push(action(
                     row("openai", OPENAI, "Sign in with ChatGPT"),
-                    "providers.openai.sign-in",
+                    // A fault asks Codex again (a saved sign-in's runtime
+                    // comes back); a sign-in that failed starts again.
+                    if fault { "providers.openai.retry" } else { "providers.openai.sign-in" },
                     if retry { "Try Again" } else { "Sign In…" },
                     detail,
                 ));
-                rows.push(action(
-                    row("openai-key", OPENAI, "API key"),
-                    "providers.openai.key",
-                    "Add Key…",
-                    format!("Not added. {both}"),
-                ));
+                // A fault can't say whether a key is saved: only Codex can.
+                if !fault {
+                    rows.push(action(
+                        row("openai-key", OPENAI, "API key"),
+                        "providers.openai.key",
+                        "Add Key…",
+                        format!("Not added. {both}"),
+                    ));
+                }
             }
         }
         // Anthropic: Claude Code's own sign-in, or an API key it runs on
@@ -259,23 +290,30 @@ impl Backend {
             let who = [claude.email.clone(), claude.plan.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
             let r = match claude.state {
                 State::Connected => {
+                    // What didn't finish (Sign In Again, its models) reads
+                    // after who is signed in.
+                    let detail = claude.detail.as_deref().map_or_else(String::new, |d| format!(" {d}"));
                     let mut r = action(
                         row("claude", ANTHROPIC, "Sign in with Claude"),
                         "providers.claude.sign-out",
                         "Sign Out",
-                        format!("Signed in as {who}. {terms}"),
+                        format!("Signed in as {who}. {terms}{detail}"),
                     );
                     r["target"] = json!(who);
                     r
                 }
-                State::Connecting => downloading(
-                    action(
-                        row("claude", ANTHROPIC, "Sign in with Claude"),
-                        "providers.claude.sign-out",
-                        "Cancel",
-                        claude.detail.clone().unwrap_or_default(),
+                State::Connecting => sign_in_page(
+                    downloading(
+                        action(
+                            row("claude", ANTHROPIC, "Sign in with Claude"),
+                            "providers.claude.cancel",
+                            "Cancel",
+                            claude.detail.clone().unwrap_or_default(),
+                        ),
+                        &claude,
                     ),
                     &claude,
+                    "providers.claude.open-sign-in",
                 ),
                 State::Disconnected if failed(&claude) => action(
                     row("claude", ANTHROPIC, "Sign in with Claude"),
@@ -295,18 +333,27 @@ impl Backend {
                         detail,
                     )
                 }
+                State::Checking if claude.download.is_some() => downloading(
+                    action(
+                        row("claude", ANTHROPIC, "Sign in with Claude"),
+                        "providers.claude.cancel",
+                        "Cancel",
+                        claude.detail.clone().unwrap_or_default(),
+                    ),
+                    &claude,
+                ),
                 State::Checking => {
                     let mut r = row("claude", ANTHROPIC, "Sign in with Claude");
                     r["value"] = json!("Checking…");
                     r["detail"] = json!(terms);
                     r
                 }
-                // What went wrong reads under the title, and signing in
-                // again is at hand.
+                // What went wrong reads under the title (never "signed
+                // out": the runtime didn't say so), and Try Again is at hand.
                 State::Unavailable => action(
                     row("claude", ANTHROPIC, "Sign in with Claude"),
-                    "providers.claude.sign-in",
-                    "Sign In…",
+                    "providers.claude.retry",
+                    "Try Again",
                     format!("{} {terms}", claude.detail.clone().unwrap_or_default()).trim().to_owned(),
                 ),
             };
@@ -457,7 +504,7 @@ impl Backend {
                             "label":name,"target":target});
                         let (action, label) = match status.state {
                             State::Connected => (Some("account.disconnect"), "Sign Out"),
-                            State::Connecting => (Some("account.disconnect"), "Cancel"),
+                            State::Connecting => (Some("account.cancel"), "Cancel"),
                             State::Disconnected => (Some("account.connect"), "Sign In…"),
                             State::Checking | State::Unavailable => (None, ""),
                         };
@@ -848,7 +895,9 @@ impl Backend {
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["id"] == action["id"]))
             .is_some_and(|row| {
-                row["action"] == action["action"] && row["disabled"] != true && row["busy"] != true
+                (row["action"] == action["action"] || row["secondaryAction"] == action["action"])
+                    && row["disabled"] != true
+                    && row["busy"] != true
             });
         let id = action["id"].as_str().unwrap_or_default();
         let target = |revision: u64| {
@@ -861,7 +910,13 @@ impl Backend {
         let now = target(self.native.settings_sequence);
         Ok(offered
             && match seen.and_then(target) {
-                Some(then) => then["action"] == action["action"] && Some(then) == now,
+                Some(then) => {
+                    let offers = |row: &Value| {
+                        row["action"] == action["action"] || row["secondary"] == action["action"]
+                    };
+                    offers(&then)
+                        && now.is_some_and(|now| offers(&now) && now["target"] == then["target"])
+                }
                 None => !destructive(action["action"].as_str().unwrap_or_default()),
             })
     }
@@ -1428,6 +1483,15 @@ impl Backend {
                     "providers.openai.sign-out" => accounts.disconnect(Provider::Chatgpt),
                     "providers.claude.sign-in" => accounts.connect(Provider::Claude),
                     "providers.claude.sign-out" => accounts.disconnect(Provider::Claude),
+                    // Try Again on a fault asks the runtime again: a saved
+                    // sign-in stays saved while its runtime comes back.
+                    "providers.openai.retry" => accounts.refresh(Provider::Chatgpt),
+                    "providers.claude.retry" => accounts.refresh(Provider::Claude),
+                    // Cancel stops the sign-in or download; it signs nobody out.
+                    "providers.openai.cancel" => accounts.cancel(Provider::Chatgpt),
+                    "providers.claude.cancel" => accounts.cancel(Provider::Claude),
+                    "providers.openai.open-sign-in" => accounts.open_sign_in(Provider::Chatgpt)?,
+                    "providers.claude.open-sign-in" => accounts.open_sign_in(Provider::Claude)?,
                     "providers.anthropic.remove" => accounts.remove_anthropic_key()?,
                     // The secure field is the app's native sheet.
                     kind @ ("providers.openai.key" | "providers.anthropic.key") => {
@@ -1456,6 +1520,7 @@ impl Backend {
                 match action["action"].as_str() {
                     Some("account.connect") => accounts.connect(provider),
                     Some("account.disconnect") => accounts.disconnect(provider),
+                    Some("account.cancel") => accounts.cancel(provider),
                     _ => return Err("Unknown account action".into()),
                 }
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
