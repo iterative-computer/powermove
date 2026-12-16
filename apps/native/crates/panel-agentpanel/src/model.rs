@@ -1647,6 +1647,15 @@ impl Panel {
         self.session_mut(id)?.draft = draft;
         Ok(())
     }
+    /// The refused message Send Again sent: it reads as sent again, offers
+    /// it no more, and stays out of the thread's history (its copy is in).
+    pub fn mark_resent(&mut self, id: &str, message: &str, now: u64) -> Result<()> {
+        self.session_mut(id)?
+            .conversation
+            .update(message, |row| row["delivery"] = json!("resent"))?;
+        self.defer_save(now);
+        Ok(())
+    }
     /// Take a queued message back before it is sent.
     pub fn remove_queued(&mut self, id: &str, message: &str, now: u64) -> Result<()> {
         let session = self.session_mut(id)?;

@@ -1200,7 +1200,10 @@ fn history(panel: &Panel, thread: &str, message: Option<&str>) -> Result<Option<
         .enumerate()
         .filter_map(|(position, row)| {
             (Some(row.id.as_str()) != message
-                && !matches!(row.value["delivery"].as_str(), Some("queued" | "failed")))
+                && !matches!(
+                    row.value["delivery"].as_str(),
+                    Some("queued" | "failed" | "resent")
+                ))
             .then_some((position, row.value.as_ref()))
         })
         .peekable();

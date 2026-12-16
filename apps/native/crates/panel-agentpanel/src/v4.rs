@@ -535,9 +535,11 @@ fn dispatch_composer(
             None
         }
         "submit" => {
-            if let Some(from) = action["from"].as_str() {
+            let resent = action["from"].as_str().map(|from| {
                 let message = from.strip_prefix("history:").unwrap_or(from);
-                let message = message.split('/').next().unwrap_or(message);
+                message.split('/').next().unwrap_or(message).to_owned()
+            });
+            if let Some(message) = &resent {
                 panel.restore_refused(thread, message)?;
             }
             let draft = if composer {
@@ -557,6 +559,9 @@ fn dispatch_composer(
             };
             if let Some(draft) = draft {
                 panel.track_composer_send(&mut effect, draft)?;
+            }
+            if let Some(message) = &resent {
+                panel.mark_resent(thread, message, now)?;
             }
             Some(effect)
         }
@@ -1716,6 +1721,27 @@ mod admission_tests {
         assert_eq!(
             attachments[0]["dataUrl"],
             "data:image/png;base64,c3ludGhldGlj"
+        );
+        // Sent again, it offers Send Again no more, and only its copy is
+        // the thread's.
+        assert_eq!(
+            panel
+                .session("t")
+                .unwrap()
+                .conversation
+                .get(&message)
+                .unwrap()
+                .value["delivery"],
+            "resent"
+        );
+        assert!(
+            dispatch(
+                &mut panel,
+                "t",
+                &json!({"type":"submit","from":message,"text":"Match this image"}),
+                context(),
+            )
+            .is_err()
         );
         // Only a refused message goes again this way.
         assert!(

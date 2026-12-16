@@ -1883,7 +1883,12 @@ function UserMessageView({
   // One "Steering" while it goes in: the run hasn't answered it yet
   // (`pending`), or the host hasn't heard whether the run took it.
   const steering = pending || m.value.delivery === "steering";
-  const delivery = m.value.delivery === "failed" && !told ? "Couldn’t send" : null;
+  const delivery =
+    m.value.delivery === "failed" && !told
+      ? "Couldn’t send"
+      : m.value.delivery === "resent"
+        ? "Sent again"
+        : null;
   const status = delivery ?? (steering ? "Steering" : null);
   const shown =
     text ||
