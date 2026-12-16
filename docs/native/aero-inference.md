@@ -58,9 +58,9 @@ before the page loads.
 ## Models
 
 `GET /v2/aero/models` →
-`{"data": [{"id", "name", "efforts", "defaultEffort", "context", "default"?}]}`.
+`{"data": [{"id", "name", "efforts", "defaultEffort", "context", "default"?}], "images": […]}`.
 Ids look like `openai/<model>` or `anthropic/<model>`; send the id back as
-`model`.
+`model`. `images` lists the image models (see Images).
 
 ## Chat completions
 
@@ -132,6 +132,130 @@ after a delay. `provider_access` and `provider_model` require a configuration
 or model change. `provider_timeout`, `provider_unavailable` and
 `provider_interrupted` are ambiguous, not safe regeneration signals.
 
+## Images
+
+`POST /v2/aero/images` makes one image with GPT Image or Nano Banana, paid from
+the same credits as chat. Send `Content-Type: application/json` and
+`X-Powermove-Request-Id` (8–128 of `A-Za-z0-9._:-`; the app sends
+`aero-image-<32 hex>`).
+
+```json
+{ "model": "gpt-image-2.6-sunburst",
+  "prompt": "A lighthouse at dusk, wide shot",
+  "images": [{"data": "<standard base64>", "mime": "image/png"}],
+  "aspect": "16:9",
+  "quality": "medium" }
+```
+
+- `model`: an id from `images` in `GET /v2/aero/models`, sent back unchanged.
+- `prompt`: up to 32,000 characters.
+- `images` (optional): up to 4 reference images, PNG, JPEG or WebP. Each is
+  judged by its bytes, not its `mime`, and must be at most 8,000 pixels on a
+  side and 40 megapixels. A body is at most 32 MiB; GPT Image takes each reference
+  under about 15 MB, Nano Banana about 14 MB in all.
+- `aspect` (optional): `1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `4:5`, `5:4`, `9:16`,
+  `16:9` or `21:9`. Without it, the one nearest the first reference's, or `1:1`.
+- `quality` (optional): `low`, `medium` or `high`. GPT Image makes about
+  1.3 megapixels at `low` and 2.4 otherwise (16:9 is 1536x864, or 2048x1152);
+  Nano Banana makes 1K, 2K or 4K. Without it the provider decides (GPT Image's
+  `auto`, Nano Banana's 1K).
+
+`200`:
+
+```json
+{ "id": "aero-image-…",
+  "model": "gpt-image-2.6-sunburst",
+  "images": [{"data": "<standard base64>", "mime": "image/png", "width": 2048, "height": 1152}],
+  "revisedPrompt": "…",
+  "credits": {"charged": 36.5, "remaining": 951} }
+```
+
+- `id` is the request id, also in the `X-Powermove-Request-Id` response header
+  (the backend names a request sent without one).
+- `images` holds the one image. Its `mime`, `width` and `height` are read
+  from its bytes: Nano Banana often answers JPEG.
+- `revisedPrompt` is the provider's rewrite of the prompt, or the prompt as sent.
+- `credits.charged` is what the image cost, in fractional credits;
+  `credits.remaining` the whole credits left after it, plan and extra usage
+  together (`null` when the balance couldn't be read).
+
+### Image models
+
+`images` in `GET /v2/aero/models`:
+
+```json
+[{"id": "gpt-image-2.6-sunburst", "name": "GPT Image 2.6 Sunburst", "provider": "openai",
+  "default": true, "available": true, "credits": {"perImage": 36.4}},
+ {"id": "nano-banana-pro", "name": "Nano Banana Pro", "provider": "google",
+  "available": false, "reason": "Nano Banana Pro isn’t available right now."}]
+```
+
+- Ids are bare, with no provider prefix. Exactly one model is `default`.
+- `provider` is `openai` (GPT Image) or `google` (Nano Banana).
+- `available` is false when the backend has no key or no price for the model;
+  `reason` then says so, and a request for it answers `503 unavailable`.
+- `credits.perImage` is what a typical image costs: its image output alone
+  (GPT Image at 16:9 and medium, Nano Banana at 1K), rounded up to a tenth. It
+  is absent when the model has no price.
+
+### Repeats
+
+Each request id is metered once, ever. A repeat with the same id and the same
+body is the same call:
+
+- While the call runs, a repeat waits up to 50 seconds for it, then answers
+  `409 duplicate_request` with `retryAfter` in seconds (in the body and in
+  `Retry-After`). Ask again with the same id after that time.
+- Once the call has finished, a repeat gets its answer (the image or the error)
+  for 15 minutes.
+- The same id with another body answers `400 invalid_request`
+  (`request_reused`), and so does an id whose 15 minutes have passed
+  (`request_expired`, or `request_reused` once the backend has forgotten it).
+- A refusal before anything is held (an invalid request, no credits, a rate
+  limit) isn't kept: a repeat is judged afresh.
+
+The call runs to its end whatever happens to the connection, with a deadline of
+300 seconds once it is sent. After a `500`, a `520`–`524` or no response,
+re-post the same body with the same id: it gets the call's answer, never a
+second image or a second charge.
+
+Before the provider is called, the most the image can cost is held. That
+covers the prompt, the references, the size and quality, and Nano Banana's
+thinking. The image then costs what the provider reports, never more than the
+hold. A refusal that did no work costs nothing. A content-policy block costs
+what the provider reports for it, or nothing without a report. A failure whose
+outcome is unknown costs the whole hold: a provider 5xx, the deadline, or an
+interrupted call. An account runs at most 4 images at once; chat has its own
+limit.
+
+### Image errors
+
+Every error body is `{"error": {"code", "reason", "retryAfter"?, "detail"?}}`.
+`reason` is a sentence for the person, never the provider's text: show it.
+`detail` is for logs and support: a `cause` and, for a provider failure, the
+`provider`, its `status` and its `providerCode`.
+
+| Answer | Meaning |
+|---|---|
+| `200` | The image |
+| `400 invalid_request` | A request the backend won't send; `detail.cause` says which part (`model`, `prompt`, `aspect`, `quality`, `images`, `image_type`, `image_undecodable`, `image_too_large`, `body`, `request_id`, `request_reused`, `request_expired`, `provider_rejected`) |
+| `401 unauthorized` | Signed out, or the session ended |
+| `402 no_plan` | No plan, or its payment failed |
+| `402 insufficient_credits` | The credits left don't cover this image, or extra usage is paused |
+| `403 account_review` | The account is under review |
+| `409 duplicate_request` (`retryAfter`) | The call is still running: ask again with the same id |
+| `413 invalid_request` | The body is over 32 MiB |
+| `422 content_policy` | The provider refused the prompt, the references or the image it made |
+| `429 rate_limited` (`retryAfter`) | Too many requests or images at once, or the provider is busy |
+| `502 provider_error` | The provider failed, returned no image, or the call was interrupted |
+| `503 unavailable` | The model isn't configured or priced, the provider refused the backend's key, the call couldn't start, or the day's capacity is used up (`retryAfter`) |
+| `503 misconfigured` | Aero's pricing isn't set; no `reason` |
+| `504 timeout` | The provider took longer than 300 seconds |
+
+Only a `409` and a transport failure are retried with the same id. Every other
+answer is final for that id: the person can try again, which sends a new id.
+`retryAfter` on a `429` or a `503` says when a new attempt can succeed.
+
 ## Prompt caching
 
 Always on, for both providers, scoped to the account and keyed by thread.
@@ -140,6 +264,6 @@ Always on, for both providers, scoped to the account and keyed by thread.
 
 `bun run local:billing` in `apps/cloud` runs the whole stack locally (Postgres,
 the Worker, a fake Stripe with Checkout and Portal pages, and an AI simulator for
-both providers) and seeds one Free and one Aerolite account; see
+both chat providers and the image models) and seeds one Free and one Aerolite account; see
 [`apps/cloud/README.md`](../../apps/cloud/README.md) › Local stack. Point a debug
 build's development origin at that Worker.
