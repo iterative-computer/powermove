@@ -118,6 +118,46 @@ fn a_failing_op_leaves_the_document_as_it_was() {
 }
 
 #[test]
+fn a_failed_frame_assignment_leaves_the_board_as_it_was() {
+    let mut document = board();
+    let before = document.to_json();
+    let error = document
+        .apply(&ops(json!([
+            {"op": "add", "element": {"id": "F0rm3d00", "type": "frame", "x": 0, "y": 2000, "title": "Scene 3"}},
+            {"op": "frame", "ids": ["n0t3n0t3", "M1ss1ng0"], "frame": "F0rm3d00"},
+        ])))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Op 2 of 2 (frame): element M1ss1ng0 does not exist."
+    );
+    assert!(document.element(id("n0t3n0t3")).is_some());
+    assert_eq!(document.to_json(), before);
+    for (ids, problem) in [
+        (
+            json!(["i1m2g3h4", "M1ss1ng0"]),
+            "element M1ss1ng0 does not exist",
+        ),
+        (
+            json!(["i1m2g3h4", "F0rm2d00"]),
+            "F0rm2d00 cannot sit in itself",
+        ),
+        (
+            json!(["i1m2g3h4", "F0rm1d00"]),
+            "F0rm1d00 is a frame; frames cannot sit in frames",
+        ),
+    ] {
+        let error = document
+            .apply(&ops(
+                json!({"op": "frame", "ids": ids, "frame": "F0rm2d00"}),
+            ))
+            .unwrap_err();
+        assert_eq!(error.to_string(), format!("Op frame: {problem}."));
+        assert_eq!(document.to_json(), before);
+    }
+}
+
+#[test]
 fn removing_an_element_frees_its_arrows_and_pins_its_threads_to_the_canvas() {
     let mut document = board();
     let (change, _) = round_trip(&mut document, json!({"op": "remove", "id": "s4ap3001"}));

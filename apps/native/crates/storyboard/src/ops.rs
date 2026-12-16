@@ -356,7 +356,8 @@ impl Document {
         }
     }
 
-    /// Applies one op, returning it as applied and the ops that undo it.
+    /// Applies one op, returning it as applied and the ops that undo it. An op
+    /// that fails leaves the document as it was.
     fn apply_op(&mut self, op: &Op, change: &mut Change) -> Result<(Op, Vec<Op>), String> {
         match op {
             Op::Add { element, index } => {
@@ -597,19 +598,24 @@ impl Document {
                         Some(_) => {}
                     }
                 }
-                let before = self.ids();
-                let mut restore = Vec::new();
                 for id in ids {
-                    let position = self
-                        .position(*id)
+                    let element = self
+                        .element(*id)
                         .ok_or_else(|| format!("element {id} does not exist"))?;
-                    let element = &self.elements[position];
                     if Some(*id) == *frame {
                         return Err(format!("{id} cannot sit in itself"));
                     }
                     if element.is_frame() && frame.is_some() {
                         return Err(format!("{id} is a frame; frames cannot sit in frames"));
                     }
+                }
+                let before = self.ids();
+                let mut restore = Vec::new();
+                for id in ids {
+                    let Some(position) = self.position(*id) else {
+                        continue;
+                    };
+                    let element = &self.elements[position];
                     if element.frame == *frame {
                         continue;
                     }
