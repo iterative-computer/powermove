@@ -357,8 +357,16 @@ mod pictures {
 ///   key cmd+shift+z     keydown space        keyup space      type some text
 ///   wait ms             shot file.png [sheet|panel]           state          windows
 ///   insert files|youtube                     press Insert     sync token     quit
-///   picture file.ppm [width]
+///   picture file.ppm [width]                 post down|right|return|escape
+///   style color pink|size 40|weight bold     resolved on|off   pick Title
+///   camera x y zoom
 ///
+/// `down x y ctrl` is a secondary click (the style menu opens); `post`
+/// puts a key on the app's queue, where an open menu takes it; `shot …
+/// menu` takes the menu on screen; `pick` chooses an item of the open
+/// style menu as a click on it does; `style` gives the selection a style
+/// as the menu does; `resolved` is the comment tool's Show Resolved
+/// Comments; `camera` puts the view's top left at canvas point (x, y).
 /// `shot … sheet` takes the sheet on the window, `shot … panel` Quick
 /// Look's panel; `windows` lists the app's windows on screen; `press`
 /// clicks the sheet's button with that title; `picture` writes the board
@@ -370,7 +378,7 @@ mod control {
     use objc2::{MainThreadMarker, rc::Retained};
     use objc2_app_kit::{NSApplication, NSButton, NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow};
     use objc2_foundation::{NSPoint, NSProcessInfo, NSString};
-    use pm_storyboard_view::{Canvas, import::Insert};
+    use pm_storyboard_view::{Canvas, import::Insert, style::Style};
     use std::io::BufRead;
     use std::path::Path;
     use std::time::Duration;
@@ -544,7 +552,14 @@ mod control {
             .selection()
             .iter()
             .filter_map(|id| doc.element(*id))
-            .map(|e| serde_json::json!({ "id": e.id.to_string(), "kind": e.kind.name(), "x": e.x, "y": e.y, "w": e.w, "h": e.h, "frame": e.frame.map(|f| f.to_string()) }))
+            .map(|e| {
+                let style = match &e.kind {
+                    pm_storyboard::Kind::Note(n) => serde_json::json!({ "color": n.color.name() }),
+                    pm_storyboard::Kind::Text(t) => serde_json::json!({ "size": t.size, "weight": t.weight.name() }),
+                    _ => serde_json::Value::Null,
+                };
+                serde_json::json!({ "id": e.id.to_string(), "kind": e.kind.name(), "x": e.x, "y": e.y, "w": e.w, "h": e.h, "frame": e.frame.map(|f| f.to_string()), "style": style })
+            })
             .collect();
         serde_json::json!({
             "tool": format!("{:?}", c.tool()),
@@ -553,6 +568,13 @@ mod control {
             "camera": [cam.x, cam.y, cam.zoom],
             "editing": c.editing().map(|(id, text)| serde_json::json!({ "id": id.to_string(), "text": text })),
             "composing": c.composing(),
+            "open_thread": c.open_thread_id().map(|id| id.to_string()),
+            "show_resolved": c.shows_resolved(),
+            "comments": doc
+                .comments()
+                .iter()
+                .map(|t| serde_json::json!({ "id": t.id.to_string(), "resolved": t.resolved, "messages": t.messages.len(), "on": serde_json::to_value(&t.on).unwrap_or_default() }))
+                .collect::<Vec<_>>(),
             "undo": board.can_undo(),
             "redo": board.can_redo(),
             "saved": board.save_error().is_none(),
@@ -637,6 +659,63 @@ mod control {
                     pause(cx, 30).await;
                     Ok("ok".into())
                 }
+                "pick" => {
+                    let title = rest(1).join(" ");
+                    let picked = cx.update(|cx| canvas.read(cx).pick_style(&title));
+                    pause(cx, 300).await;
+                    if picked { Ok("ok".into()) } else { Err(format!("no “{title}” in an open style menu")) }
+                }
+                "post" => match code(w.get(1).copied().unwrap_or("")) {
+                    None => Err("post a key: down, right, return, escape …".into()),
+                    Some((code, typed)) => {
+                        let mut f = NSEventModifierFlags::empty();
+                        if typed.chars().next().is_some_and(|c| ('\u{F700}'..='\u{F8FF}').contains(&c)) {
+                            f |= NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad;
+                        }
+                        let chars = NSString::from_str(&typed);
+                        if let Some(mtm) = MainThreadMarker::new() {
+                            for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
+                                if let Some(event) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                                    kind, NSPoint::ZERO, f, now(), window.windowNumber(), None, &chars, &chars, false, code,
+                                ) {
+                                    NSApplication::sharedApplication(mtm).postEvent_atStart(&event, false);
+                                }
+                            }
+                        }
+                        pause(cx, 150).await;
+                        Ok("ok".into())
+                    }
+                },
+                "style" => {
+                    let value = w.get(2).copied().unwrap_or("");
+                    let style = match w.get(1).copied() {
+                        Some("color") => pm_storyboard_view::style::COLORS.iter().find(|c| c.name() == value).map(|c| Style::Color(*c)),
+                        Some("size") => value.parse().ok().map(Style::Size),
+                        Some("weight") => pm_storyboard_view::style::WEIGHTS.iter().find(|x| x.name() == value).map(|x| Style::Weight(*x)),
+                        _ => None,
+                    };
+                    match style {
+                        None => Err("style color pink|size 40|weight bold".into()),
+                        Some(style) => {
+                            let canvas = canvas.clone();
+                            let done = cx.update_window(handle, |_, window, cx| canvas.update(cx, |c, cx| c.give_style(style, window, cx)));
+                            pause(cx, 100).await;
+                            done.map(|()| "ok".into()).map_err(|e| e.to_string())
+                        }
+                    }
+                }
+                "camera" => {
+                    let camera = pm_storyboard_view::camera::Camera { x: n(1), y: n(2), zoom: n(3) };
+                    cx.update(|cx| canvas.update(cx, |c, cx| c.set_camera(camera, cx)));
+                    pause(cx, 60).await;
+                    Ok("ok".into())
+                }
+                "resolved" => {
+                    let show = w.get(1).copied() == Some("on");
+                    cx.update(|cx| canvas.update(cx, |c, cx| c.set_show_resolved(show, cx)));
+                    pause(cx, 60).await;
+                    Ok("ok".into())
+                }
                 "up" => {
                     mouse(&window, NSEventType::LeftMouseUp, n(1), n(2), flags(&rest(3)), 1);
                     pause(cx, 60).await;
@@ -677,6 +756,7 @@ mod control {
                     let target = match w.get(2).copied() {
                         Some("sheet") => window.attachedSheet(),
                         Some("panel") => on_screen().into_iter().find(|w| class_name(w).contains("QLPreviewPanel")),
+                        Some("menu") => on_screen().into_iter().filter(|w| class_name(w).contains("Menu")).last(),
                         _ => Some(window.clone()),
                     };
                     match target.map(|t| t.windowNumber()) {
