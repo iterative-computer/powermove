@@ -1,13 +1,72 @@
 //! The board's look: the canvas, selection and guides, notes, frames,
 //! arrows and sketches. Values from the design brief (Quiet MD's selection
-//! geometry, Writer's restraint by alpha, Pele's edges), in Powermove's
-//! accent. Sizes marked screen stay the same at any zoom; scene sizes zoom.
-use gpui::{Hsla, Rgba, rgb, rgba};
+//! geometry, Writer's restraint by alpha, Pele's edges). The UI's roles,
+//! the accent and the type steps, come from the app's design tokens
+//! ([`Ui`]); what people author keeps its own colours. Sizes marked
+//! screen stay the same at any zoom; scene sizes zoom.
+use gpui::{FontWeight, Hsla, Rgba, rgb, rgba};
+use std::cell::Cell;
 
 /// The canvas under everything (the editor's ground, a shade deeper).
 pub const CANVAS: u32 = 0x0b0b0c;
-/// Powermove's accent: selection, the primary action.
-pub const ACCENT: u32 = 0xff6019;
+
+/// The UI's roles in the app's design tokens (`pm-design`): the accent
+/// (selection, handles, the open pin, the send button) and the type steps
+/// of the board's labels and comments.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ui {
+    pub accent: u32,
+    /// Frame titles, comment authors and times, the Resolve button.
+    pub label: f32,
+    /// A pin's initial.
+    pub minimum: f32,
+    /// Comment messages, the comment field and the empty board's hint.
+    pub reading: f32,
+    /// Running text's line height, as a multiple of its size.
+    pub reading_leading: f32,
+    pub regular: FontWeight,
+    /// The emphasis weight: titles, authors, buttons.
+    pub medium: FontWeight,
+    pub radius: pm_design::Radii,
+    pub space: pm_design::Space,
+}
+
+impl Ui {
+    pub fn of(tokens: &pm_design::Tokens) -> Ui {
+        let t = &tokens.typography;
+        Ui {
+            accent: tokens.colors.accent,
+            label: t.label,
+            minimum: t.minimum,
+            reading: t.reading,
+            reading_leading: t.reading_leading,
+            regular: FontWeight(t.regular_weight),
+            medium: FontWeight(t.medium_weight),
+            radius: tokens.radius,
+            space: tokens.space,
+        }
+    }
+}
+
+thread_local! {
+    static UI: Cell<Option<Ui>> = const { Cell::new(None) };
+}
+
+/// Paints the board's UI in `tokens` from now on (the canvas sets them
+/// as it is made and whenever the app's tokens change).
+pub fn set_tokens(tokens: &pm_design::Tokens) {
+    UI.set(Some(Ui::of(tokens)));
+}
+
+/// The UI's roles now: the canvas's tokens, or the dark appearance's
+/// before it has set any.
+pub fn ui() -> Ui {
+    UI.get().unwrap_or_else(|| {
+        let ui = Ui::of(&pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()));
+        UI.set(Some(ui));
+        ui
+    })
+}
 
 /// Selection outline, screen points.
 pub const SELECTION_WIDTH: f32 = 1.;
@@ -34,8 +93,8 @@ pub const SNAP: f64 = 6.;
 pub const FRAME_FILL: f32 = 0.03;
 pub const FRAME_EDGE: f32 = 0.08;
 pub const FRAME_RADIUS: f64 = 12.;
-/// A frame's title: screen-constant, above its top-left corner.
-pub const FRAME_TITLE_SIZE: f32 = 12.;
+/// A frame's title: screen-constant, above its top-left corner, in the
+/// tokens' label size ([`Ui::label`]).
 pub const FRAME_TITLE_GAP: f32 = 6.;
 pub const FRAME_TITLE_ALPHA: f32 = 0.54;
 /// A frame narrower than this on screen shows no title.
@@ -125,11 +184,9 @@ pub fn white(alpha: f32) -> Hsla {
     gpui::hsla(0., 0., 1., alpha)
 }
 
-/// The accent at `alpha`.
+/// The tokens' accent at `alpha`.
 pub fn accent(alpha: f32) -> Hsla {
-    let mut c = gpui::rgb_to_hsla(rgb(ACCENT));
-    c.alpha = alpha;
-    c
+    hex(ui().accent, alpha)
 }
 
 /// `0xRRGGBB` as a colour at `alpha`.

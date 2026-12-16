@@ -109,6 +109,13 @@ pub struct Canvas {
     pub(crate) link_sheet: Option<crate::youtube::LinkSheet>,
     pub(crate) editor: Option<TextEditor>,
     pub(crate) open_comment: Option<Id>,
+    /// Resolved threads show their pins (the comment tool's Show Resolved
+    /// Comments).
+    pub(crate) show_resolved: bool,
+    /// The open thread's messages, scrolling on their own.
+    pub(crate) thread_scroll: ScrollHandle,
+    /// The selection's style menu (a secondary click), once it has opened.
+    pub(crate) style_menu: Option<crate::style::StyleMenu>,
     pub(crate) zoom_to: Option<ZoomTo>,
     /// The sketch new strokes join while the draw tool stays picked.
     pub(crate) sketch_into: Option<Id>,
@@ -166,6 +173,7 @@ impl Canvas {
             }
             cx.notify();
         });
+        theme::set_tokens(&tokens);
         let device = metal::Device::system_default();
         let chrome = crate::chrome::Chrome::new(window, cx);
         let comment_field = GlassField::new(window, "Comment", Canvas::comment_field_event, cx);
@@ -218,6 +226,9 @@ impl Canvas {
             link_sheet: None,
             editor: None,
             open_comment: None,
+            show_resolved: false,
+            thread_scroll: ScrollHandle::new(),
+            style_menu: None,
             zoom_to: None,
             sketch_into: None,
             gestures: 0,
@@ -254,6 +265,7 @@ impl Canvas {
     }
 
     pub fn set_tokens(&mut self, tokens: pm_design::Tokens) {
+        theme::set_tokens(&tokens);
         self.tokens = tokens;
     }
 
@@ -288,6 +300,28 @@ impl Canvas {
     /// The comment being written or replied to, if any.
     pub fn composing(&self) -> bool {
         self.composing.is_some()
+    }
+
+    /// The thread open, its pin marked.
+    pub fn open_thread_id(&self) -> Option<Id> {
+        self.open_comment
+    }
+
+    /// Whether resolved threads show their pins.
+    pub fn shows_resolved(&self) -> bool {
+        self.show_resolved
+    }
+
+    /// Shows or hides resolved threads' pins (Show Resolved Comments).
+    pub fn set_show_resolved(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.show_resolved = show;
+        if !show
+            && let Some(id) = self.open_comment
+            && self.board.read(cx).doc().comment(id).is_some_and(|c| c.resolved)
+        {
+            self.close_comment(cx);
+        }
+        cx.notify();
     }
 
     pub fn camera(&self) -> Camera {
@@ -365,15 +399,17 @@ impl Canvas {
         cx.notify();
     }
 
-    /// Keeps the board's saved view where the camera stands (not an undo step).
+    /// Keeps the board's saved view where the camera stands (not an undo
+    /// step): the point in the middle of what the bar leaves clear.
     pub(crate) fn remember_view(&mut self, cx: &mut Context<Self>) {
         let (w, h) = self.view_size();
         if w <= 0. {
             return;
         }
+        let (mx, my) = clear_middle(w, h, self.top_inset);
         let view = View {
-            x: self.camera.x + w / 2. / self.camera.zoom,
-            y: self.camera.y + h / 2. / self.camera.zoom,
+            x: self.camera.x + mx / self.camera.zoom,
+            y: self.camera.y + my / self.camera.zoom,
             zoom: self.camera.zoom,
             ..Default::default()
         };
@@ -465,6 +501,11 @@ impl Canvas {
         self.top_inset = top.max(0.);
     }
 
+    /// How much of the view's top the floating bar covers.
+    pub(crate) fn top_inset(&self) -> f64 {
+        self.top_inset
+    }
+
     /// The camera framing `content` in the part of the view nothing covers.
     fn fitted(&self, content: &Rect) -> Camera {
         let (w, h) = self.view_size();
@@ -475,7 +516,7 @@ impl Canvas {
     }
 
     /// Places the camera for the board the first time it is drawn: where it
-    /// was left, or round everything on it.
+    /// was left, or round everything on it, below the bar either way.
     fn place(&mut self, cx: &App) {
         if self.placed {
             return;
@@ -492,7 +533,8 @@ impl Canvas {
             Some(content) if fresh => self.fitted(&content),
             _ => {
                 let zoom = view.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
-                Camera { x: view.x - w / 2. / zoom, y: view.y - h / 2. / zoom, zoom }
+                let (mx, my) = clear_middle(w, h, self.top_inset);
+                Camera { x: view.x - mx / zoom, y: view.y - my / zoom, zoom }
             }
         };
     }
@@ -647,12 +689,17 @@ impl Canvas {
                     bind: c.bind,
                     comments: true,
                     open_comment: c.open_comment,
+                    show_resolved: c.show_resolved,
+                    new_pin: match &c.composing {
+                        Some(Composing::New(on)) => paint::anchor_point(&doc, on).map(|at| (at, c.person.name.as_str())),
+                        _ => None,
+                    },
                     playing: &c.playing,
                     heard: c.heard,
                     skim: c.skim,
                     live: c.live.as_ref().map(|l| l.id),
                     downloads: Some(&c.downloads),
-                    hint: doc.elements().is_empty() && c.tool == Tool::Select && c.gesture.is_none(),
+                    hint: paint::shows_hint(&doc, c.show_resolved) && c.tool == Tool::Select && c.gesture.is_none(),
                 };
                 paint::board(&scene, &look, &mut c.media, &mut c.sketches, &mut painted, window, cx);
                 if let Some(editor) = c.editor.as_mut() {
@@ -737,6 +784,14 @@ impl Render for Canvas {
     }
 }
 
+/// The middle of the part of a `w` × `h` view a bar covering its top `top`
+/// points leaves clear (as a fit frames it): where a saved view's point
+/// stands.
+fn clear_middle(w: f64, h: f64, top: f64) -> (f64, f64) {
+    let top = top.clamp(0., h / 2.);
+    (w / 2., top + (h - top) / 2.)
+}
+
 /// cubic-bezier(0.2, 0, 0, 1): quick away, long settle.
 pub fn ease(t: f64) -> f64 {
     let (x1, y1, x2, y2) = (0.2, 0., 0., 1.);
@@ -751,12 +806,19 @@ pub fn ease(t: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::ease;
+    use super::{clear_middle, ease};
 
     #[test]
     fn the_zoom_curve_leaves_quickly_and_settles_at_its_end() {
         assert!(ease(0.).abs() < 1e-6);
         assert!((ease(1.) - 1.).abs() < 1e-6);
         assert!(ease(0.25) > 0.5);
+    }
+
+    #[test]
+    fn a_saved_view_stands_in_the_middle_of_what_the_bar_leaves_clear() {
+        assert_eq!(clear_middle(1200., 800., 0.), (600., 400.));
+        assert_eq!(clear_middle(1200., 800., 52.), (600., 426.));
+        assert_eq!(clear_middle(1200., 100., 80.), (600., 75.));
     }
 }

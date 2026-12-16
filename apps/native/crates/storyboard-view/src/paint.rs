@@ -13,10 +13,10 @@ use crate::{
 };
 use gpui::*;
 use pm_storyboard::{
-    Color, Comment, Document, Element, Fill, Id, Kind, NoteColor, ShapeKind, Side, Weight,
+    Anchor, Color, Comment, Document, Element, Fill, Id, Kind, NoteColor, ShapeKind, Side, Weight,
     freehand,
     geometry::{self as model, ArrowPath, Axis, Guide},
-    kurbo::{self, PathSeg},
+    kurbo::{self, ParamCurve, PathSeg},
 };
 use std::{
     collections::HashMap,
@@ -116,6 +116,10 @@ pub struct Look<'a> {
     /// Comment threads to pin, and the one open.
     pub comments: bool,
     pub open_comment: Option<Id>,
+    /// Resolved threads show their pins too.
+    pub show_resolved: bool,
+    /// The pin of a comment being written (where it goes) and its author.
+    pub new_pin: Option<((f64, f64), &'a str)>,
     /// Footage playing now.
     pub playing: &'a [Id],
     /// The clip the person listens to.
@@ -1251,48 +1255,168 @@ fn draft(scene: &Scene<'_>, d: &Draft, window: &mut Window) {
     }
 }
 
-/// Each frame's title above its top-left corner, the same size at any
-/// zoom; the AI button after it on the frame under the pointer or selected.
-fn frame_titles(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, window: &mut Window, cx: &mut App) {
+/// A frame title's band on screen: the title, and room for the AI button
+/// after it when it shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TitleBand {
+    pub frame: Id,
+    pub band: Bounds<Pixels>,
+    /// The band crosses something else on the board: the title shows only
+    /// on its chip, while the frame is selected or under the pointer.
+    pub crowded: bool,
+}
+
+/// What a frame title's band must not cross: every element in view but the
+/// frame (an arrow by its path), in canvas units.
+enum Obstacle {
+    Box(Id, Rect),
+    Path(Id, Vec<kurbo::Point>, f64),
+}
+
+impl Obstacle {
+    fn crosses(&self, r: &Rect) -> bool {
+        match self {
+            Obstacle::Box(_, b) => b.intersects(r),
+            Obstacle::Path(_, points, reach) => {
+                let r = Rect::new(r.x - reach, r.y - reach, r.w + 2. * reach, r.h + 2. * reach);
+                points.windows(2).any(|s| segment_crosses(s[0], s[1], &r))
+            }
+        }
+    }
+
+    fn id(&self) -> Id {
+        match self {
+            Obstacle::Box(id, _) | Obstacle::Path(id, _, _) => *id,
+        }
+    }
+}
+
+/// Whether the segment from `a` to `b` touches `r` (Liang–Barsky).
+fn segment_crosses(a: kurbo::Point, b: kurbo::Point, r: &Rect) -> bool {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let (mut t0, mut t1) = (0f64, 1f64);
+    for (p, q) in [(-dx, a.x - r.x), (dx, r.right() - a.x), (-dy, a.y - r.y), (dy, r.bottom() - a.y)] {
+        if p == 0. {
+            if q < 0. {
+                return false;
+            }
+        } else {
+            let t = q / p;
+            if p < 0. {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+            if t0 > t1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Where each frame title stands this frame, with the room the AI button
+/// takes on the frames in `shown` (selected or under the pointer). A
+/// title is crowded when its band would cross another element, another
+/// frame or a title already placed; the frames in `shown` claim their
+/// place first. Frames narrower than [`theme::FRAME_TITLE_FROM`] on screen
+/// have none.
+pub fn title_bands(scene: &Scene<'_>, shown: &[Id], width: impl Fn(&Element) -> f32) -> Vec<TitleBand> {
+    let ui = theme::ui();
+    let line = ui.label * 1.25;
     let view = scene.view(64.);
-    for e in scene.doc.elements().iter().filter(|e| e.is_frame()) {
-        let Kind::Frame(k) = &e.kind else { continue };
-        if !geometry::bounds(e).intersects(&view) {
-            continue;
-        }
+    let obstacles: Vec<Obstacle> = scene
+        .doc
+        .elements()
+        .iter()
+        .filter(|e| geometry::bounds(e).intersects(&view))
+        .map(|e| match model::arrow_path(scene.doc, e) {
+            Some(path) => {
+                let n = 24;
+                let mut points: Vec<kurbo::Point> = (0..=n).map(|i| path.curve.eval(f64::from(i) / f64::from(n))).collect();
+                points.extend(path.head);
+                Obstacle::Path(e.id, points, model::ARROW_WIDTH / 2.)
+            }
+            None => Obstacle::Box(e.id, geometry::bounds(e)),
+        })
+        .collect();
+    let mut frames: Vec<&Element> = scene
+        .doc
+        .elements()
+        .iter()
+        .filter(|e| e.is_frame() && geometry::bounds(e).intersects(&view))
+        .filter(|e| f32::from(scene.bounds(&geometry::element_rect(e)).size.width) >= theme::FRAME_TITLE_FROM)
+        .collect();
+    frames.sort_by_key(|e| !shown.contains(&e.id));
+    let mut bands: Vec<TitleBand> = Vec::with_capacity(frames.len());
+    for e in frames {
         let b = scene.bounds(&geometry::element_rect(e));
-        if f32::from(b.size.width) < theme::FRAME_TITLE_FROM {
+        let sparkle = if shown.contains(&e.id) { theme::SPARKLE + theme::SPARKLE_GAP } else { 0. };
+        let room = (f32::from(b.size.width) - sparkle).max(0.);
+        let w = width(e).min(room) + sparkle;
+        let band = Bounds::new(point(b.origin.x, b.origin.y - px(theme::FRAME_TITLE_GAP + line)), size(px(w), px(line)));
+        let tl = scene.camera.to_canvas(f64::from(f32::from(band.origin.x - scene.origin.x)), f64::from(f32::from(band.origin.y - scene.origin.y)));
+        let canvas = Rect::new(tl.0, tl.1, f64::from(w) / scene.zoom(), f64::from(line) / scene.zoom());
+        let crowded = obstacles.iter().any(|o| o.id() != e.id && o.crosses(&canvas))
+            || bands.iter().any(|t| !t.crowded && t.band.intersects(&band));
+        bands.push(TitleBand { frame: e.id, band, crowded });
+    }
+    bands
+}
+
+/// Each frame's title above its top-left corner, the same size at any
+/// zoom, where it overprints nothing: a crowded title (see [`title_bands`])
+/// waits for room (zooming in makes it), unless its frame is selected or
+/// under the pointer, when it stands on a chip of the canvas's ground. The
+/// AI button follows the title on those frames.
+fn frame_titles(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, window: &mut Window, cx: &mut App) {
+    let ui = theme::ui();
+    let size_ = ui.label;
+    let line = size_ * 1.25;
+    let title = |e: &Element| -> SharedString {
+        match &e.kind {
+            Kind::Frame(k) if !k.title.trim().is_empty() => k.title.clone().into(),
+            _ => "Frame".into(),
+        }
+    };
+    let shown: Vec<Id> = look.selected.iter().copied().chain(look.hover.map(|(id, _)| id)).collect();
+    let measure = |e: &Element| {
+        let text = title(e);
+        f32::from(window.text_system().shape_line(text.clone(), px(size_), &[run(text.len(), theme::white(1.), ui.medium)]).width)
+    };
+    let bands = title_bands(scene, &shown, measure);
+    for t in bands {
+        let Some(e) = scene.doc.element(t.frame) else { continue };
+        let selected = look.selected.contains(&e.id);
+        let shown = shown.contains(&e.id);
+        if t.crowded && !shown {
             continue;
         }
-        let selected = look.selected.contains(&e.id);
-        let hovered = look.hover.is_some_and(|(id, _)| id == e.id);
-        let size_ = theme::FRAME_TITLE_SIZE;
-        let line = size_ * 1.25;
-        let title = if k.title.trim().is_empty() { "Frame" } else { k.title.as_str() };
         let color = if selected { theme::accent(1.) } else { theme::white(theme::FRAME_TITLE_ALPHA) };
-        let top = b.origin.y - px(theme::FRAME_TITLE_GAP + line);
-        let shown = selected || hovered;
         let sparkle_room = if shown { theme::SPARKLE + theme::SPARKLE_GAP } else { 0. };
-        let text: SharedString = title.to_string().into();
-        let shaped = window
-            .text_system()
-            .shape_line(text.clone(), px(size_), &[run(text.len(), color, FontWeight::MEDIUM)]);
-        let room = (f32::from(b.size.width) - sparkle_room).max(0.);
-        let width = f32::from(shaped.width).min(room);
-        single_line(title, Bounds::new(point(b.origin.x, top), size(px(room), px(line))), size_, FontWeight::MEDIUM, color, window, cx);
+        let text = title(e);
+        let room = (f32::from(t.band.size.width) - sparkle_room).max(0.);
+        if t.crowded {
+            let pad = ui.space.sm;
+            let chip = Bounds::new(
+                point(t.band.origin.x - px(pad), t.band.origin.y - px(ui.space.hair)),
+                size(t.band.size.width + px(2. * pad), t.band.size.height + px(2. * ui.space.hair)),
+            );
+            window.paint_quad(PaintQuad::new(chip).corner_radii(px(ui.radius.sm)).background(theme::hex(theme::CANVAS, 0.92)));
+        }
+        let top = t.band.origin.y;
+        single_line(&text, Bounds::new(t.band.origin, size(px(room), px(line))), size_, ui.medium, color, window, cx);
         if shown {
             let s = theme::SPARKLE;
-            let at = point(b.origin.x + px(width + theme::SPARKLE_GAP), top + px((line - s) / 2.));
+            let at = point(t.band.origin.x + px(room + theme::SPARKLE_GAP), top + px((line - s) / 2.));
             let bounds = Bounds::new(at, size(px(s), px(s)));
             let lit = look.sparkle_hover == Some(e.id);
-            let ink = if lit { theme::ACCENT } else { 0xffffff };
-            let alpha = if lit { 1. } else { 0.4 };
+            let ink = if lit { ui.accent } else { theme::SPARKLE_INK };
             if let Some(image) = pm_shell::symbol::rasterize("sparkles", s, pm_shell::symbol::Weight::Medium, ink, window.scale_factor()) {
                 window.paint_layer(bounds, |window| {
                     let _ = window.paint_image(bounds, bounds, Corners::default(), 0., image, 0, false);
                 });
             }
-            let _ = alpha;
             painted.sparkles.push((e.id, bounds.dilate(px(4.))));
         }
     }
@@ -1300,82 +1424,221 @@ fn frame_titles(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, windo
 
 /// Where a thread is pinned, on the canvas.
 pub fn pin_point(doc: &Document, c: &Comment) -> Option<(f64, f64)> {
-    match &c.on {
-        pm_storyboard::Anchor::Canvas { x, y, .. } => Some((*x, *y)),
-        pm_storyboard::Anchor::Element { element, x, y, .. } => {
+    anchor_point(doc, &c.on)
+}
+
+/// The canvas point an anchor names; none when its element is gone.
+pub fn anchor_point(doc: &Document, on: &Anchor) -> Option<(f64, f64)> {
+    match on {
+        Anchor::Canvas { x, y, .. } => Some((*x, *y)),
+        Anchor::Element { element, x, y, .. } => {
             let e = doc.element(*element)?;
             Some((e.x + e.w * x, e.y + e.h * y))
         }
     }
 }
 
-/// Comment threads' pins: a disc with the first author's initial.
+/// A pin's disc for a thread pinned at window point `at`: a bubble whose
+/// square corner sits on the point.
+pub fn pin_bounds(at: Point<Pixels>) -> Bounds<Pixels> {
+    let d = theme::PIN;
+    Bounds::new(point(at.x, at.y - px(d)), size(px(d), px(d)))
+}
+
+/// What a pin shows.
+enum Mark {
+    /// The first author's initial.
+    Initial(String),
+    /// The agent wrote it.
+    Agent,
+    /// The thread is resolved.
+    Resolved,
+}
+
+fn initial(name: &str) -> String {
+    name.chars().next().map(|ch| ch.to_uppercase().collect()).unwrap_or_else(|| "·".into())
+}
+
+/// Comment threads' pins: the first author's initial (the agent's
+/// sparkle) on a dark disc, the open thread's on the accent. Resolved
+/// threads pin only while the person shows them, dimmed, with a check. A
+/// comment being written shows where it goes.
 fn pins(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, window: &mut Window, cx: &mut App) {
     let view = scene.view(32.);
     for c in scene.doc.comments() {
-        if c.resolved && look.open_comment != Some(c.id) {
+        let open = look.open_comment == Some(c.id);
+        if c.resolved && !open && !look.show_resolved {
             continue;
         }
         let Some((x, y)) = pin_point(scene.doc, c) else { continue };
         if !view.contains(x, y) {
             continue;
         }
-        let at = scene.point(x, y);
-        let d = theme::PIN;
-        let b = Bounds::new(point(at.x, at.y - px(d)), size(px(d), px(d)));
-        let open = look.open_comment == Some(c.id);
-        let corners = Corners {
-            top_left: px(d / 2.),
-            top_right: px(d / 2.),
-            bottom_right: px(d / 2.),
-            bottom_left: px(2.),
-        };
-        window.paint_quad(
-            PaintQuad::new(b)
-                .corner_radii(corners)
-                .background(if open { theme::accent(1.) } else { theme::hex(0x1c1c1e, 1.) })
-                .border_widths(px(1.))
-                .border_color(theme::white(if open { 0. } else { 0.16 })),
-        );
-        let author = c.messages.first().map(|m| m.author.clone());
-        let initial: String = author
-            .as_ref()
-            .and_then(|a| a.name.chars().next())
-            .map(|ch| ch.to_uppercase().collect())
-            .unwrap_or_else(|| "·".into());
-        let agent = author.is_some_and(|a| a.kind == pm_storyboard::AuthorKind::Agent);
-        let ink = theme::white(0.95);
-        if agent {
-            if let Some(image) = pm_shell::symbol::rasterize("sparkles", 12., pm_shell::symbol::Weight::Medium, 0xffffff, window.scale_factor()) {
-                let s = px(12.);
-                let g = Bounds::new(point(b.center().x - s / 2., b.center().y - s / 2.), size(s, s));
-                let _ = window.paint_image(g, g, Corners::default(), 0., image, 0, false);
-            }
+        let b = pin_bounds(scene.point(x, y));
+        let author = c.messages.first().map(|m| &m.author);
+        let mark = if c.resolved && !open {
+            Mark::Resolved
+        } else if author.is_some_and(|a| a.kind == pm_storyboard::AuthorKind::Agent) {
+            Mark::Agent
         } else {
-            let text: SharedString = initial.into();
+            Mark::Initial(author.map_or_else(|| "·".into(), |a| initial(&a.name)))
+        };
+        pin(b, open, mark, window, cx);
+        painted.pins.push((c.id, b));
+    }
+    if let Some(((x, y), name)) = look.new_pin {
+        pin(pin_bounds(scene.point(x, y)), true, Mark::Initial(initial(name)), window, cx);
+    }
+}
+
+fn pin(b: Bounds<Pixels>, open: bool, mark: Mark, window: &mut Window, cx: &mut App) {
+    let ui = theme::ui();
+    let d = theme::PIN;
+    let resolved = matches!(mark, Mark::Resolved);
+    let corners = Corners { top_left: px(d / 2.), top_right: px(d / 2.), bottom_right: px(d / 2.), bottom_left: px(ui.space.hair) };
+    let (fill, edge) = match (open, resolved) {
+        (true, _) => (theme::accent(1.), theme::white(0.)),
+        (false, true) => (theme::hex(0x1c1c1e, 0.72), theme::white(0.1)),
+        (false, false) => (theme::hex(0x1c1c1e, 1.), theme::white(0.16)),
+    };
+    window.paint_quad(PaintQuad::new(b).corner_radii(corners).background(fill).border_widths(px(1.)).border_color(edge));
+    let glyph = |name: &str, s: f32, ink: u32, window: &mut Window| {
+        if let Some(image) = pm_shell::symbol::rasterize(name, s, pm_shell::symbol::Weight::Semibold, ink, window.scale_factor()) {
+            let s = px(s);
+            let g = Bounds::new(point(b.center().x - s / 2., b.center().y - s / 2.), size(s, s));
+            let _ = window.paint_image(g, g, Corners::default(), 0., image, 0, false);
+        }
+    };
+    match mark {
+        Mark::Agent => glyph("sparkles", 12., 0xffffff, window),
+        Mark::Resolved => glyph("checkmark", 10., 0x9a9a9c, window),
+        Mark::Initial(text) => {
+            let text: SharedString = text.into();
+            let line_h = px(ui.minimum + 2.);
             let line = window
                 .text_system()
-                .shape_line(text.clone(), px(11.), &[run(text.len(), ink, FontWeight::SEMIBOLD)]);
+                .shape_line(text.clone(), px(ui.minimum), &[run(text.len(), theme::white(0.95), ui.medium)]);
             let _ = line.paint(
-                point(b.center().x - line.width / 2., b.origin.y + px((d - 13.) / 2.)),
-                px(13.),
+                point(b.center().x - line.width / 2., b.center().y - line_h / 2.),
+                line_h,
                 TextAlign::Left,
                 None,
                 window,
                 cx,
             );
         }
-        painted.pins.push((c.id, b));
     }
 }
 
 /// The empty board's one line.
 fn hint(scene: &Scene<'_>, window: &mut Window, cx: &mut App) {
-    let body = "Drop footage, images or links. N for a note.";
-    let text: SharedString = body.into();
+    let ui = theme::ui();
+    let text: SharedString = HINT.into();
     let line = window
         .text_system()
-        .shape_line(text.clone(), px(13.), &[run(text.len(), theme::white(0.4), FontWeight::NORMAL)]);
+        .shape_line(text.clone(), px(ui.reading), &[run(text.len(), theme::white(0.4), ui.regular)]);
+    let h = px(ui.reading * ui.reading_leading);
     let c = scene.whole().center();
-    let _ = line.paint(point(c.x - line.width / 2., c.y - px(8.)), px(16.), TextAlign::Left, None, window, cx);
+    let _ = line.paint(point(c.x - line.width / 2., c.y - h / 2.), h, TextAlign::Left, None, window, cx);
+}
+
+/// What the empty board says: what it takes, and the note's key.
+pub const HINT: &str = "Drop files or paste a YouTube link. Press N to add a note.";
+
+/// Whether the empty board's hint shows: nothing on the board, not even a
+/// thread's pin (a resolved one counts while resolved pins show).
+pub fn shows_hint(doc: &Document, show_resolved: bool) -> bool {
+    doc.elements().is_empty() && !doc.comments().iter().any(|c| !c.resolved || show_resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui::*` brings GPUI's own `test` attribute; these are plain tests.
+    use core::prelude::v1::test;
+    use pm_storyboard::{Author, Frame, Note, Op, Text};
+
+    fn p(x: f64, y: f64) -> kurbo::Point {
+        kurbo::Point::new(x, y)
+    }
+
+    #[test]
+    fn segments_cross_a_box_they_pass_through_and_miss_one_they_pass() {
+        let r = Rect::new(0., 0., 10., 10.);
+        assert!(segment_crosses(p(-5., 5.), p(15., 5.), &r));
+        assert!(segment_crosses(p(5., 5.), p(6., 6.), &r));
+        assert!(segment_crosses(p(-10., -10.), p(20., 20.), &r));
+        assert!(!segment_crosses(p(-5., 15.), p(15., 15.), &r));
+        assert!(!segment_crosses(p(-10., 0.), p(0., -10.), &Rect::new(1., 1., 10., 10.)));
+    }
+
+    fn board(elements: Vec<Element>) -> Document {
+        let mut doc = Document::new("Titles");
+        let ops: Vec<Op> = elements.into_iter().map(|element| Op::Add { element, index: None }).collect();
+        doc.apply(&ops).unwrap();
+        doc
+    }
+
+    fn frame(doc_id: &str, x: f64, y: f64, w: f64, h: f64) -> Element {
+        Element::new(Id::parse(doc_id).unwrap(), x, y, w, h, Kind::Frame(Frame { title: "Opening".into(), ..Default::default() }))
+    }
+
+    fn bands(doc: &Document, zoom: f64, shown: &[Id]) -> Vec<TitleBand> {
+        let scene = Scene {
+            doc,
+            camera: Camera { x: -100., y: -400., zoom },
+            origin: Point::default(),
+            size: size(px(1440.), px(900.)),
+        };
+        title_bands(&scene, shown, |_| 60.)
+    }
+
+    #[test]
+    fn a_heading_close_over_a_frame_crowds_its_title_when_zoomed_out_only() {
+        let heading = Element::new(Id::parse("Heading1").unwrap(), 0., -140., 900., 52., Kind::Text(Text { text: "Powermove Storyboard: Ent".into(), size: 40., ..Default::default() }));
+        let doc = board(vec![frame("Frame001", 0., -24., 800., 900.), heading]);
+        // At 11 % the band reaches 190 units above the frame, over the heading.
+        assert!(bands(&doc, 0.11, &[])[0].crowded);
+        // At working scale it stands in the 64 units between them.
+        assert!(!bands(&doc, 0.5, &[])[0].crowded);
+    }
+
+    #[test]
+    fn frames_stacked_close_crowd_the_lower_title_and_spare_the_upper() {
+        let doc = board(vec![frame("Upper001", 0., 0., 800., 400.), frame("Lower001", 0., 440., 800., 400.)]);
+        let at = |zoom| bands(&doc, zoom, &[]).into_iter().map(|t| (t.frame.to_string(), t.crowded)).collect::<Vec<_>>();
+        assert_eq!(at(0.2), vec![("Upper001".into(), false), ("Lower001".into(), true)]);
+        assert_eq!(at(1.), vec![("Upper001".into(), false), ("Lower001".into(), false)]);
+    }
+
+    #[test]
+    fn an_arrow_crowds_a_title_only_where_its_path_runs() {
+        use pm_storyboard::{Arrow, ArrowStyle, End};
+        let arrow = |id: &str, from: (f64, f64), to: (f64, f64)| {
+            let k = Kind::Arrow(Arrow { from: End::point(from.0, from.1), to: End::point(to.0, to.1), style: ArrowStyle::Straight, label: None, color: None });
+            Element::new(Id::parse(id).unwrap(), 0., 0., 0., 0., k)
+        };
+        // A diagonal whose box covers the band but whose path passes it by.
+        let past = board(vec![frame("Frame001", 0., 0., 800., 400.), arrow("Arrow001", (-200., 300.), (300., -200.))]);
+        assert!(!bands(&past, 1., &[])[0].crowded);
+        // One through the band.
+        let through = board(vec![frame("Frame001", 0., 0., 800., 400.), arrow("Arrow001", (-100., -10.), (300., -10.))]);
+        assert!(bands(&through, 1., &[])[0].crowded);
+    }
+
+    #[test]
+    fn the_hint_leaves_a_board_with_a_loose_comment() {
+        let mut doc = Document::new("Empty");
+        assert!(shows_hint(&doc, false));
+        let id = doc.fresh_id();
+        doc.apply(&[Op::Comment { on: Anchor::canvas(10., 10.), text: "Open here".into(), author: Author::person("Jude"), id: Some(id), message: None, at: None }]).unwrap();
+        assert!(!shows_hint(&doc, false));
+        doc.apply(&[Op::Resolve { comment: id, resolved: true }]).unwrap();
+        assert!(shows_hint(&doc, false));
+        assert!(!shows_hint(&doc, true));
+        let note = Element::new(doc.fresh_id(), 0., 0., 100., 100., Kind::Note(Note::default()));
+        doc.apply(&[Op::Add { element: note, index: None }]).unwrap();
+        assert!(!shows_hint(&doc, false));
+        assert_eq!(HINT, "Drop files or paste a YouTube link. Press N to add a note.");
+    }
 }

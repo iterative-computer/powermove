@@ -213,10 +213,16 @@ impl Canvas {
             }
             self.finish_editing(cx);
         }
-        if self.open_comment.is_some() {
-            self.close_comment(cx);
-        }
+        let was_open = self.open_comment;
+        self.close_comment(cx);
         self.close_prompt(cx);
+        if e.button == MouseButton::Right || (e.button == MouseButton::Left && e.modifiers.control) {
+            let doc = self.board.read(cx).shared();
+            if let Target::Body(id) | Target::Title(id) = self.target_at(e.position, p, &doc) {
+                self.style_menu(e.position, id, window, cx);
+            }
+            return;
+        }
         if e.button == MouseButton::Middle || self.space || self.tool == Tool::Hand {
             self.gesture = Some(Gesture::Pan { last: e.position });
             cx.notify();
@@ -230,6 +236,13 @@ impl Canvas {
         // The press that puts a page's picture back grabs none of the
         // handles hidden while it ran.
         if was_live && matches!(target, Target::Handle(_)) {
+            cx.notify();
+            return;
+        }
+        if let Target::Pin(id) = target
+            && was_open == Some(id)
+        {
+            // A press on the open thread's pin closes it.
             cx.notify();
             return;
         }
@@ -741,17 +754,10 @@ impl Canvas {
         }
     }
 
-    /// Where a comment at `p` is pinned: on the element under it, or the canvas.
+    /// Where a comment at `p` is pinned: on the front-most element under it
+    /// (an arrow, a frame by its title too), or the canvas.
     pub(crate) fn anchor_at(&self, p: P, doc: &Document) -> Anchor {
-        match self.attachable_at(doc, p, None).and_then(|id| doc.element(id)) {
-            Some(e) if e.w > 0. && e.h > 0. => Anchor::Element {
-                element: e.id,
-                x: ((p.0 - e.x) / e.w).clamp(0., 1.),
-                y: ((p.1 - e.y) / e.h).clamp(0., 1.),
-                extra: Default::default(),
-            },
-            _ => Anchor::canvas(p.0, p.1),
-        }
+        crate::comments::anchor_at(doc, p, self.camera.zoom)
     }
 
     fn finish_draw(&mut self, kind: DraftBox, from: P, to: P, window: &mut Window, cx: &mut Context<Self>) {

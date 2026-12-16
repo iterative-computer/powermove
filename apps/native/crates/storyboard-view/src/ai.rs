@@ -275,7 +275,7 @@ impl Canvas {
     /// titles as the view shows them and of the images still being made.
     pub fn free_place(&self, want: Rect, cx: &App) -> Rect {
         let doc = self.board.read(cx).doc();
-        let band = f64::from(theme::FRAME_TITLE_GAP + theme::FRAME_TITLE_SIZE * 1.25) / self.camera.zoom;
+        let band = f64::from(theme::FRAME_TITLE_GAP + theme::ui().label * 1.25) / self.camera.zoom;
         let mut taken: Vec<_> = doc
             .elements()
             .iter()
@@ -542,14 +542,15 @@ fn button_at(scene: &Scene<'_>, e: &Element, painted: &Painted, window: &mut Win
     if f32::from(b.size.width) < theme::FRAME_TITLE_FROM {
         return None;
     }
-    let line = theme::FRAME_TITLE_SIZE * 1.25;
+    let ui = theme::ui();
+    let line = ui.label * 1.25;
     let top = b.origin.y - px(theme::FRAME_TITLE_GAP + line);
     let title = if k.title.trim().is_empty() { "Frame" } else { k.title.as_str() };
     let text: SharedString = title.to_string().into();
     let shaped = window.text_system().shape_line(
         text.clone(),
-        px(theme::FRAME_TITLE_SIZE),
-        &[paint::run(text.len(), theme::white(1.), FontWeight::MEDIUM)],
+        px(ui.label),
+        &[paint::run(text.len(), theme::white(1.), ui.medium)],
     );
     let room = (f32::from(b.size.width) - theme::SPARKLE - theme::SPARKLE_GAP).max(0.);
     let width = f32::from(shaped.width).min(room);
@@ -609,7 +610,7 @@ fn button(at: Point<Pixels>, t: f64, lit: bool, window: &mut Window) -> Bounds<P
         );
     }
     let (name, s) = if lit { ("stop.fill", 8.) } else { ("sparkles", theme::SPARKLE) };
-    if let Some(image) = pm_shell::symbol::rasterize(name, s, pm_shell::symbol::Weight::Medium, theme::ACCENT, window.scale_factor()) {
+    if let Some(image) = pm_shell::symbol::rasterize(name, s, pm_shell::symbol::Weight::Medium, theme::ui().accent, window.scale_factor()) {
         let g = Bounds::new(point(at.x - px(s / 2.), at.y - px(s / 2.)), size(px(s), px(s)));
         let _ = window.paint_image(g, g, Corners::default(), 0., image, 0, false);
     }
