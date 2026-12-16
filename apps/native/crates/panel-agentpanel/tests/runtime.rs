@@ -1989,6 +1989,10 @@ fn a_composer_direction_the_run_took_outlives_a_refused_host_direction() {
         p.session("t").unwrap().conversation.get(refused).unwrap().value["delivery"] == "failed"
     });
     assert_eq!(runs.live_directions("run"), live);
+    // Taken back in the save that tells the person, with no event after it
+    // to save it later: a Resume after a crash here never asks it.
+    let saved = saved_for_recovery(&store)["directions"].to_string();
+    assert!(!saved.contains("Keep it short"), "{saved}");
 }
 
 /// Subagent 3, round six: a direction the run refused, whose restart then
