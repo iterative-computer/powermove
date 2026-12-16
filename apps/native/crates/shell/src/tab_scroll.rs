@@ -1,5 +1,5 @@
 //! Scrollable viewport for the project and page tabs in the toolbar.
-use super::{TAB_CLEAR, TAB_GAP, TAB_LEADING, TAB_TOOLS, mask_stop};
+use super::{TAB_CLEAR, TAB_GAP, TAB_LEADING, TAB_TOOLS, TAB_TRAILING, mask_stop};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{NSClipView, NSColor, NSEvent, NSScrollElasticity, NSScrollView, NSView};
 use objc2_foundation::{NSArray, NSNumber, NSPoint, NSRect, NSSize};
@@ -27,6 +27,17 @@ impl TabLayout {
             - tools.max(TAB_TOOLS) / 2.
             - TAB_CLEAR
             - leading.max(TAB_LEADING)
+            - 2. * (control + TAB_GAP))
+            .max(0.)
+            .floor()
+    }
+
+    /// The room of a strip floating in the bar's middle (a storyboard's):
+    /// clear of the window buttons on one side and the bar's trailing
+    /// controls on the other, either side alike.
+    pub fn floating_room(window: f64, control: f64) -> f64 {
+        (window
+            - 2. * (TAB_LEADING.max(TAB_TRAILING) + TAB_CLEAR)
             - 2. * (control + TAB_GAP))
             .max(0.)
             .floor()
@@ -300,6 +311,16 @@ mod tests {
 
     fn tab(x: f64) -> NSRect {
         NSRect::new(NSPoint::new(x, 0.), NSSize::new(100., 28.))
+    }
+
+    #[test]
+    fn a_floating_strip_keeps_as_clear_of_either_side() {
+        let room = TabLayout::floating_room(1440., 28.);
+        let side = TAB_LEADING.max(TAB_TRAILING) + TAB_CLEAR;
+        assert_eq!(room, (1440. - 2. * side - 2. * (28. + TAB_GAP)).floor());
+        // Centred, it never reaches the window buttons or the trailing controls.
+        assert!((1440. - room) / 2. >= side);
+        assert_eq!(TabLayout::floating_room(400., 28.), 0.);
     }
 
     #[test]

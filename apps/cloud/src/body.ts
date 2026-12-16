@@ -9,12 +9,12 @@ import { V2Error } from './v2-error';
 export const AERO_BODY_BYTES = 32 * 1024 * 1024;
 export const WEBHOOK_BODY_BYTES = 512 * 1024;
 
-/** The body as text, at most `max` bytes; 413 past that. */
-export async function readLimited(c: Context<Env>, max: number): Promise<string> {
-  const declared = c.req.header('content-length');
-  if (declared !== undefined && (!/^\d+$/.test(declared) || Number(declared) > max)) throw new V2Error(413, 'too_large');
-  const body = c.req.raw.body;
-  if (!body) return '';
+/** A request's body as bytes, at most `max`; `tooLarge` (413 `too_large` by default) past that. */
+export async function readBytesLimited(request: Request, max: number, tooLarge = () => new V2Error(413, 'too_large')): Promise<Uint8Array<ArrayBuffer>> {
+  const declared = request.headers.get('content-length');
+  if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > max)) throw tooLarge();
+  const body = request.body;
+  if (!body) return new Uint8Array(0);
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -22,13 +22,18 @@ export async function readLimited(c: Context<Env>, max: number): Promise<string>
     const { value, done } = await reader.read();
     if (done) break;
     size += value.byteLength;
-    if (size > max) { await reader.cancel().catch(() => {}); throw new V2Error(413, 'too_large'); }
+    if (size > max) { await reader.cancel().catch(() => {}); throw tooLarge(); }
     chunks.push(value);
   }
   const all = new Uint8Array(size);
   let at = 0;
   for (const chunk of chunks) { all.set(chunk, at); at += chunk.byteLength; }
-  return new TextDecoder().decode(all);
+  return all;
+}
+
+/** The body as text, at most `max` bytes; 413 past that. */
+export async function readLimited(c: Context<Env>, max: number): Promise<string> {
+  return new TextDecoder().decode(await readBytesLimited(c.req.raw, max));
 }
 
 /** The body as JSON under the cap, or null when it isn't JSON. */

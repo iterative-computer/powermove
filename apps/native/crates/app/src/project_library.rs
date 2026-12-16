@@ -1968,7 +1968,7 @@ impl ProjectLibrary {
                     height - t.space.md,
                 );
                 if row.is_storyboard() {
-                    self.board_frame(kit, thumbnail, t.radius.xs, size)
+                    self.board_frame(kit, row, thumbnail, t.radius.xs, size)
                 } else {
                     self.frame(kit, thumbnail, row.dimensions(), t.radius.xs, 1., size)
                 }

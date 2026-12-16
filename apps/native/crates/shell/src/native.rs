@@ -3511,6 +3511,10 @@ const TAB_FADE: f64 = pm_design::tab::FADE as f64;
 /// window buttons), the tools' width before they exist, and the clear space
 /// kept between the strip and the tools.
 const TAB_LEADING: f64 = 92.;
+/// The bar's trailing controls while a storyboard shows (Create Project and
+/// Settings): a strip floating in the middle keeps as clear of them as of
+/// the window buttons.
+const TAB_TRAILING: f64 = 240.;
 const TAB_TOOLS: f64 =
     TOOL_SEGMENT * STOCK_TOOLS as f64 + SEGMENT_MENU_INDICATOR * VARIANT_SEGMENTS.len() as f64;
 const TAB_CLEAR: f64 = 16.;
@@ -7605,6 +7609,12 @@ impl Host {
             .map(|id| NSString::from_str(id))
             .collect(),
         };
+        // A storyboard's tabs float in the bar's middle.
+        let centered_ids = if self.tabs_float.get() {
+            vec![NSString::from_str("title")]
+        } else {
+            centered_ids
+        };
         self._toolbar
             .setCenteredItemIdentifiers(&objc2_foundation::NSSet::from_retained_slice(
                 &centered_ids,
@@ -9393,6 +9403,9 @@ pub struct Host {
     /// What the strip last drew: its tabs and pages, its room, and which tabs
     /// carried the attention mark (a mark alone redraws it).
     tabs_shown: RefCell<(Vec<Tab>, f64, Vec<isize>)>,
+    /// A storyboard shows: its board runs under the bar, and the strip floats
+    /// over it in one glass group in the bar's middle.
+    tabs_float: Cell<bool>,
     /// The Home button, project name and project menu settings
     /// (`chrome.toolbar` home / projectTitle / projectMenu).
     title_override: RefCell<crate::control_plane::ToolbarOverride>,
@@ -9632,6 +9645,7 @@ impl Host {
             tabs,
             tabs_width,
             tabs_shown: RefCell::default(),
+            tabs_float: Cell::new(false),
             title_override: RefCell::default(),
             settings_accessory: RefCell::new(None),
             window_observers: Vec::new(),
@@ -10889,7 +10903,9 @@ impl Host {
             0.
         };
         let win_w = self.window.frame().size.width;
-        let room = if tools_placed
+        let room = if self.tabs_float.get() {
+            (TabLayout::floating_room(win_w, height) - (home_width - height)).max(0.)
+        } else if tools_placed
             && tools_centered
             && leading < win_w / 2. - (tools.max(TAB_TOOLS) / 2. + TAB_CLEAR)
         {
@@ -11378,7 +11394,9 @@ impl Host {
             0.
         };
         let win_w = self.window.frame().size.width;
-        let room = if tools_placed
+        let room = if self.tabs_float.get() {
+            (TabLayout::floating_room(win_w, height) - (home_width - height)).max(TAB_MIN)
+        } else if tools_placed
             && tools_centered
             && leading < win_w / 2. - (tools.max(TAB_TOOLS) / 2. + TAB_CLEAR)
         {
@@ -11838,6 +11856,28 @@ impl Host {
         self.home.set(home);
         self.restyle_aside();
     }
+    /// While a storyboard shows, its board runs under the bar and the strip
+    /// floats in the bar's middle as one Liquid Glass group (the system's,
+    /// as a bordered item has it), the way the board's own controls float
+    /// at its foot. Anywhere else the strip sits straight on the bar.
+    fn sync_floating_tabs(&self) {
+        let float = self.storyboard_shown();
+        if self.tabs_float.replace(float) == float {
+            return;
+        }
+        if let Some(item) = self
+            ._toolbar
+            .items()
+            .to_vec()
+            .into_iter()
+            .find(|item| item.itemIdentifier().to_string() == "title")
+        {
+            item.setBordered(float);
+        }
+        self.sync_toolbar_centering();
+        // Laid out again in its new room.
+        self.tabs_shown.borrow_mut().1 = -1.0;
+    }
     fn restyle_aside(&self) {
         let aside = self.aside();
         self._delegate
@@ -11849,6 +11889,7 @@ impl Host {
             view.removeFromSuperview();
         }
         self.sync_sidebar();
+        self.sync_floating_tabs();
         self.sync_tabs();
         for item in self._toolbar.items().to_vec() {
             let name = item.itemIdentifier().to_string();
