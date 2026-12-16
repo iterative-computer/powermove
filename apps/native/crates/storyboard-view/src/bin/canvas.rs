@@ -7,7 +7,7 @@
 //!                     [--clips <dir>] [--stills 300] [--footage 12]
 //!                     [--motion none|tour|pan|zoom|still] [--seconds 12]
 //!                     [--warmup 3] [--control <fifo>] [--background]
-//!                     [--profile <dir>] [--working]
+//!                     [--profile <dir>] [--working] [--top-inset 52]
 //!
 //! With `--control` a test drives it as a person would (see `control`);
 //! `--background` leaves the app the person is using in front; `--profile`
@@ -15,13 +15,15 @@
 //! profile. The AI here is pretend: a redraw or Generate Image… shows its
 //! progress until it is stopped, and `--working` starts every frame's
 //! redraw and one image at the board's centre (to time the progress at
-//! the display's rate). The folders a generated board takes its stills
-//! and clips from default to `PM_STORYBOARD_IMAGES` and
+//! the display's rate); `--top-inset` is how much of the board's top a bar
+//! floating over it covers, as the app's tab bar does (fits and saved
+//! views frame the board below it). The folders a generated board takes
+//! its stills and clips from default to `PM_STORYBOARD_IMAGES` and
 //! `PM_STORYBOARD_CLIPS`.
 use gpui::{prelude::*, *};
 use pm_storyboard::{
     Arrow, ArrowStyle, Color, Document, Element, End, Footage, Frame, Image, Kind, Media, Note, NoteColor, Op,
-    Sketch, Stroke, Text,
+    Sketch, Stroke, Text, View,
 };
 use pm_storyboard_view::{
     Board, Canvas, CanvasEvent, ai,
@@ -43,6 +45,7 @@ struct Args {
     background: bool,
     profile: Option<PathBuf>,
     working: bool,
+    top_inset: f64,
 }
 
 fn args() -> Args {
@@ -61,6 +64,7 @@ fn args() -> Args {
         background: false,
         profile: None,
         working: false,
+        top_inset: 0.,
     };
     let mut v: Vec<String> = std::env::args().collect();
     if let Some(at) = v.iter().position(|a| a == "--background") {
@@ -86,6 +90,7 @@ fn args() -> Args {
             "--warmup" => a.warmup = value.parse().unwrap_or(a.warmup),
             "--control" => a.control = Some(value.into()),
             "--profile" => a.profile = Some(value.into()),
+            "--top-inset" => a.top_inset = value.parse().unwrap_or(a.top_inset),
             _ => {}
         }
         i += 2;
@@ -175,10 +180,16 @@ fn generate(images: &[PathBuf], clips: &[PathBuf], stills: usize, footage: usize
         let k = Kind::Sketch(Sketch { strokes: vec![stroke], ..Default::default() });
         more.push(Op::Add { element: Element::new(id, s as f64 * 560., bottom + 80., 400., 120., k), index: None });
     }
+    // The heading stands on the first frame's left edge, far enough above
+    // the frames that their titles never meet it, even with the whole
+    // board in view.
     let id = doc.fresh_id();
     let title = Text { text: "Powermove Storyboard: Ent".into(), size: 40., ..Default::default() };
-    more.push(Op::Add { element: Element::new(id, 0., -140., 900., 52., Kind::Text(title)), index: None });
+    more.push(Op::Add { element: Element::new(id, -24., -316., 900., 52., Kind::Text(title)), index: None });
     doc.apply(&more).expect("frames, arrows and strokes");
+    // It opens at a working scale: the heading and the first two frames.
+    let opening = View { x: 1016., y: 384., zoom: 0.5, ..Default::default() };
+    doc.apply(&[Op::View { view: opening }]).expect("the opening view");
     doc
 }
 
@@ -785,12 +796,14 @@ fn main() -> anyhow::Result<()> {
         let (seconds, warmup) = (args.seconds, args.warmup);
         let control = args.control.clone();
         let working = args.working;
+        let top_inset = args.top_inset;
         cx.open_window(
             WindowOptions::new().window_bounds(Some(WindowBounds::Windowed(Bounds::new(point(px(60.), px(60.)), size(px(1440.), px(900.)))))),
             move |window, cx| {
                 window.set_window_title("Powermove Storyboard");
                 let tokens = pm_shell::tokens();
                 let canvas = cx.new(|cx| Canvas::new(board.clone(), tokens, window, cx));
+                canvas.update(cx, |c, _| c.set_top_inset(top_inset));
                 cx.subscribe(&canvas, |canvas, event: &CanvasEvent, cx| {
                     eprintln!("canvas: {event:?}");
                     canvas.update(cx, |c, cx| match event {
