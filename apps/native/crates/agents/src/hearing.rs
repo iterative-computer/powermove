@@ -5,20 +5,48 @@
 //! was said (the transcript) and what sounds where (sound facts) instead.
 
 use crate::Provider;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
+
+/// Whether each model on Codex's own list takes sound (`model/list`'s
+/// `inputModalities`), as the signed-in account last read it. Codex hands a
+/// model it lists without audio a note in the sound's place, whatever the
+/// model's name says.
+fn codex_list() -> &'static Mutex<BTreeMap<String, bool>> {
+    static LIST: OnceLock<Mutex<BTreeMap<String, bool>>> = OnceLock::new();
+    LIST.get_or_init(Default::default)
+}
+/// Codex's list as the account just read it: each model that says what it
+/// takes, and whether that includes sound.
+pub fn codex_inputs(list: BTreeMap<String, bool>) {
+    *codex_list().lock().unwrap() = list;
+}
 
 /// Whether the model a run uses hears: `Ok` says how it gets the sound,
 /// `Err` why it doesn't, each in a line the agent reads. `model` is the
 /// run's chosen model (none or "default": the provider's own default).
 pub fn hearing(provider: Provider, model: Option<&str>) -> Result<String, String> {
+    hearing_in(provider, model, &codex_list().lock().unwrap())
+}
+fn hearing_in(
+    provider: Provider,
+    model: Option<&str>,
+    codex: &BTreeMap<String, bool>,
+) -> Result<String, String> {
     let named = model.map(str::trim).filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
     match provider {
         Provider::Claude => Err("Claude models take text and images, not sound".into()),
         // Codex hands a model without audio input a note in the sound's
-        // place, so a run on its default model (unnamed here) gets it.
+        // place, so a run on its default model (unnamed here) gets it. Its
+        // own list, once read, outranks the name.
         Provider::Chatgpt => match named {
             None => Ok(CODEX_PASSES.into()),
-            Some(id) if model_hears(id) => Ok(format!("{} hears it", label(id))),
-            Some(id) => Err(not_heard(id)),
+            Some(id) => match codex.get(id) {
+                Some(true) => Ok(format!("{} hears it", label(id))),
+                Some(false) => Err(format!("Codex lists {} without sound input", label(id))),
+                None if model_hears(id) => Ok(format!("{} hears it", label(id))),
+                None => Err(not_heard(id)),
+            },
         },
         // Aero relays sound only to a model that hears, through a cloud that
         // carries it (AERO_SOUND).
@@ -103,5 +131,33 @@ mod tests {
         assert_eq!(hearing(Provider::Aero, Some("gpt-6.3-astra")).is_ok(), AERO_SOUND);
         assert!(hearing(Provider::Aero, Some("claude-opus-5-5")).is_err());
         assert!(hearing(Provider::Aero, None).is_err());
+    }
+
+    /// Codex decides what reaches its model by its own list: a model it
+    /// lists without audio gets a note in the sound's place, so it doesn't
+    /// hear whatever its name says, and one it lists with audio does.
+    #[test]
+    fn codexs_own_list_outranks_the_models_name() {
+        let codex = BTreeMap::from([
+            ("gpt-6.3-astra".to_owned(), false),
+            ("gpt-6.4-sol".to_owned(), true),
+        ]);
+        assert_eq!(
+            hearing_in(Provider::Chatgpt, Some("gpt-6.3-astra"), &codex).unwrap_err(),
+            "Codex lists GPT-6.3 Astra without sound input"
+        );
+        assert_eq!(
+            hearing_in(Provider::Chatgpt, Some("gpt-6.4-sol"), &codex).unwrap(),
+            "GPT-6.4 Sol hears it"
+        );
+        // A model the list doesn't say, by its name.
+        assert!(hearing_in(Provider::Chatgpt, Some("gpt-7-astra"), &codex).is_ok());
+        assert!(hearing_in(Provider::Chatgpt, Some("gpt-6.2-sol"), &codex).is_err());
+        assert_eq!(
+            hearing_in(Provider::Chatgpt, None, &codex).unwrap(),
+            CODEX_PASSES
+        );
+        // Only Codex's list speaks for Codex.
+        assert!(hearing_in(Provider::Claude, Some("gpt-6.4-sol"), &codex).is_err());
     }
 }

@@ -1192,6 +1192,8 @@ fn chatgpt_status(peer: &mut Peer) -> Result<Status, String> {
 }
 fn chatgpt_models(peer: &mut Peer) -> Result<Vec<Model>, String> {
     let mut models = Vec::<Model>::new();
+    // Whether each model takes sound, as Codex's list says (`crate::hearing`).
+    let mut hears = std::collections::BTreeMap::new();
     let mut seen = vec![];
     let mut cursor = None::<String>;
     for _ in 0..5 {
@@ -1206,6 +1208,12 @@ fn chatgpt_models(peer: &mut Peer) -> Result<Vec<Model>, String> {
             let Some(id) = id.filter(|id| is_valid_model_id(id)) else {
                 continue;
             };
+            if let Some(inputs) = entry["inputModalities"].as_array() {
+                let audio = inputs
+                    .iter()
+                    .any(|m| m.as_str().is_some_and(|m| m.eq_ignore_ascii_case("audio")));
+                hears.insert(id.to_owned(), audio);
+            }
             if entry["hidden"] == true || models.iter().any(|m| m.id == id) {
                 continue;
             }
@@ -1225,7 +1233,11 @@ fn chatgpt_models(peer: &mut Peer) -> Result<Vec<Model>, String> {
             });
         }
         if page["nextCursor"].is_null() {
-            return if models.is_empty() { Err("Codex returned no usable models.".into()) } else { Ok(models) };
+            if models.is_empty() {
+                return Err("Codex returned no usable models.".into());
+            }
+            crate::hearing::codex_inputs(hears);
+            return Ok(models);
         }
         let next = text(&page["nextCursor"], 500)
             .filter(|c| !seen.contains(c))

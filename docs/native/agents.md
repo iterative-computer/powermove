@@ -239,6 +239,10 @@ span and packs it. The app's `EngineHook::sound` (`span_sound` in
   model; the launch grant now carries the model. Codex 0.169 turns MCP audio
   into `input_audio` and leaves it out for a model without audio input, so a
   Codex run always gets the sound. GPT-6.3 Astra and later Astra models hear.
+  Codex's own model list outranks the name: once the account has read
+  `model/list`, a model listed without `audio` in its `inputModalities` does
+  not hear (Codex puts a note where the sound was), so its watches wait for
+  the transcript.
   Claude models and the API-connected link take no sound, and Aero passes none
   until the cloud's Astra route ships (`AERO_SOUND`). A client Powermove
   didn't launch is known by `initialize`'s `clientInfo`, which the stdio
