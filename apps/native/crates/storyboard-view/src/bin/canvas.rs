@@ -348,14 +348,16 @@ mod pictures {
 ///   insert files|youtube                     press Insert     sync token     quit
 ///   picture file.ppm [width]                 drop x y file…
 ///   glide x1 y1 x2 y2 ms [mods]              scroll x y dx dy ms
-///   camera x y zoom
+///   pinch x y by ms     idle ms              camera x y zoom
 ///
 /// `drop` lands files (paths without spaces) at a point as a drop from
 /// Finder does. `glide` drags with the pointer moving every 4 ms (a 240 Hz
-/// trackpad, so every frame the display shows has an input to answer) and
+/// trackpad, so every frame the display shows has an input to answer),
 /// `scroll` pans with two-finger scrolls at the same rate, `dx` and `dy`
-/// over `ms`: what P-FEEL times while the board is dragged or panned.
-/// `camera` puts the view's centre at canvas point (`x`, `y`) at `zoom`.
+/// over `ms`, and `pinch` zooms by the factor `by` about (`x`, `y`):
+/// what P-FEEL times while the board is dragged, panned or zoomed. `idle`
+/// times the frames with no input at all (clips playing). `camera` puts
+/// the view's centre at canvas point (`x`, `y`) at `zoom`.
 ///
 /// `shot … sheet` takes the sheet on the window, `shot … panel` Quick
 /// Look's panel; `windows` lists the app's windows on screen; `press`
@@ -686,6 +688,42 @@ mod control {
                     }
                     pause(cx, 60).await;
                     Ok(format!("{events} scrolls"))
+                }
+                "pinch" => {
+                    let (x, y, by, ms) = (n(1), n(2), n(3).max(0.01), n(4).max(1.));
+                    let start = now();
+                    let (mut done, mut events) = (0., 0);
+                    loop {
+                        let t = ((now() - start) * 1000. / ms).min(1.);
+                        let event = PinchEvent {
+                            position: point(px(x as f32), px(y as f32)),
+                            delta: (by.powf(t - done) - 1.) as f32,
+                            phase: if events == 0 { TouchPhase::Started } else { TouchPhase::Moved },
+                            ..Default::default()
+                        };
+                        done = t;
+                        gpui_apple::feel::note_now("pinch");
+                        let _ = cx.update_window(handle, |_, window, cx| window.dispatch_event(PlatformInput::Pinch(event), cx));
+                        events += 1;
+                        if t >= 1. {
+                            break;
+                        }
+                        pause(cx, 4).await;
+                    }
+                    pause(cx, 60).await;
+                    Ok(format!("{events} pinches"))
+                }
+                "idle" => {
+                    // No input: notes each frame for `ms`, so the trace shows
+                    // what playback alone presents.
+                    let (ms, start) = (n(1).max(1.), now());
+                    let mut notes = 0;
+                    while (now() - start) * 1000. < ms {
+                        gpui_apple::feel::note_now("idle");
+                        notes += 1;
+                        pause(cx, 4).await;
+                    }
+                    Ok(format!("{notes} notes"))
                 }
                 "camera" => {
                     let canvas = canvas.clone();
