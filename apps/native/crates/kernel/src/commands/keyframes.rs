@@ -15,7 +15,7 @@
 //! strings, switches) keep the legacy `{ t, v, i, eo, ei, hold }` handles, as
 //! the old app did. Key times are layer-local seconds.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use pm_eval::temporal::{Interp, Side};
 use pm_model::{Map, Value};
@@ -52,6 +52,15 @@ pub enum EaseSpec {
 }
 
 impl EaseSpec {
+    // New keys start with per-key handles. A segment curve needs both final
+    // neighbours, so it is applied after snapping, merging and sorting.
+    pub(super) fn initial_preset(&self) -> &str {
+        match self {
+            Self::Preset(name) => name,
+            Self::Curve(_) => "linear",
+        }
+    }
+
     pub fn linear() -> EaseSpec {
         EaseSpec::Preset("linear".into())
     }
@@ -111,7 +120,8 @@ pub struct KeyframeSpec {
     /// Layer-local seconds, bounded by the composition start for delayed layers.
     pub time: f64,
     pub value: Value,
-    /// Named ease (default linear); ignored when `temporal` is given.
+    /// Named preset (default linear) or a cubic to the next key.
+    /// Explicit native temporal fields or per-key handles take precedence.
     pub ease: Option<EaseSpec>,
     pub hold: bool,
     /// Keep this key id (native edits keep identities); unique per track and
@@ -573,7 +583,7 @@ fn per_key(
 // ── commands ────────────────────────────────────────────────────────────────
 
 /// `easingCurve(value)`: a preset or four handles, clamped.
-fn easing_curve(curve: &EaseSpec) -> Result<[f64; 4], CommandError> {
+pub(super) fn easing_curve(curve: &EaseSpec) -> Result<[f64; 4], CommandError> {
     let mut c = match curve {
         EaseSpec::Preset(name) => pm_eval::easing::PRESETS
             .iter()
@@ -652,6 +662,33 @@ fn set_unit_handles_sides(
         e.in_ease = pm_eval::temporal::ease_from_unit_handle(ei, dt, dv, Side::In);
     }
     track::write_ease(&mut keys[index], &e);
+}
+
+/// A tuple describes one segment, unlike a preset applied to a whole key.
+/// Use the same speed/influence conversion as set_easing, leaving both
+/// outer sides alone. A hold takes precedence over an outgoing curve.
+pub(super) fn apply_segment_curve(
+    segment: &mut [Value],
+    [x1, y1, x2, y2]: [f64; 4],
+    edit_incoming: bool,
+) {
+    if segment[0].get("hold").and_then(Value::as_bool) == Some(true)
+        || segment[0].get("outInterp").and_then(Value::as_str) == Some("hold")
+        || segment[1].get("inInterp").and_then(Value::as_str) == Some("hold")
+    {
+        return;
+    }
+    if x1 == y1 && x2 == y2 && track::numeric(segment[0].get("v")) {
+        track::set_interpolation(segment, 0, EaseSide::Out, Interpolation::Linear);
+        if edit_incoming {
+            track::set_interpolation(segment, 1, EaseSide::In, Interpolation::Linear);
+        }
+        return;
+    }
+    set_unit_handles_sides(segment, 0, [x1, y1], [x2, y2], false, true);
+    if edit_incoming {
+        set_unit_handles_sides(segment, 1, [x1, y1], [x2, y2], true, false);
+    }
 }
 
 /// The named ease preset key `index` has, as [`set_easing`] wrote it (v1's
@@ -1019,7 +1056,7 @@ fn add_key(
                 let (id, created) =
                     set_snapped_key(prop, snapped, v, "linear", fps, || key_id.to_owned());
                 if created {
-                    track::apply_presets(track::keys_mut(prop), &[(id, "linear".into(), None)]);
+                    track::apply_easing(track::keys_mut(prop), &[(id, EaseSpec::linear(), None)])?;
                 } else {
                     track::temporal_keys(track::keys_mut(prop));
                 }
@@ -1342,10 +1379,12 @@ fn replace_keyframes(cx: &mut Cx<'_>, c: &ReplaceKeyframes) -> Result<(), Comman
     }
     let native = next
         .iter()
-        .any(|(_, _, k)| k.temporal.is_some() || k.id.is_some());
+        .any(|(_, _, k)| k.temporal.is_some() || k.id.is_some() || k.handles.is_some());
     if native {
         let existing: Vec<Value> = track::keys_of(prop).to_vec();
         let mut out = Vec::with_capacity(next.len());
+        let mut curves = HashMap::new();
+        let mut explicit = HashSet::new();
         for (time, value, key) in &next {
             let old = key.id.as_deref().and_then(|id| {
                 existing
@@ -1361,10 +1400,13 @@ fn replace_keyframes(cx: &mut Cx<'_>, c: &ReplaceKeyframes) -> Result<(), Comman
             }
             m.insert("t", Value::Number(*time));
             m.insert("v", value.clone());
-            m.insert(
-                "i",
-                values::s(&key.id.clone().unwrap_or_else(|| new_id("k"))),
-            );
+            let id = key.id.clone().unwrap_or_else(|| new_id("k"));
+            m.insert("i", values::s(&id));
+            if key.temporal.is_some() || key.handles.is_some() {
+                explicit.insert(id);
+            } else if let Some(curve @ EaseSpec::Curve(_)) = &key.ease {
+                curves.insert(id, easing_curve(curve)?);
+            }
             match &key.spring {
                 Some(None) => {
                     m.remove("spring");
@@ -1380,8 +1422,7 @@ fn replace_keyframes(cx: &mut Cx<'_>, c: &ReplaceKeyframes) -> Result<(), Comman
                 }
                 let (eo, ei) = match (key.handles, &key.ease) {
                     (Some(h), _) => ([h[0], h[1]], [h[2], h[3]]),
-                    (None, Some(EaseSpec::Curve(c))) => ([c[0], c[1]], [c[2], c[3]]),
-                    (None, Some(EaseSpec::Preset(p))) => pm_eval::easing::handles(p),
+                    (None, Some(ease)) => pm_eval::easing::handles(ease.initial_preset()),
                     (None, None) => pm_eval::easing::handles("linear"),
                 };
                 m.insert("eo", pair(eo));
@@ -1438,7 +1479,16 @@ fn replace_keyframes(cx: &mut Cx<'_>, c: &ReplaceKeyframes) -> Result<(), Comman
         // before composition start.
         let list = normalize_keyframes_from(list, &fallback, f64::NEG_INFINITY);
         values::obj(prop).insert("kf", Value::Array(list));
-        track::temporal_keys(track::keys_mut(prop));
+        let keys = track::keys_mut(prop);
+        track::temporal_keys(keys);
+        if !curves.is_empty() {
+            for i in 1..keys.len() {
+                if let Some(&curve) = curves.get(&track::key_id(&keys[i - 1])) {
+                    let incoming = !explicit.contains(&track::key_id(&keys[i]));
+                    apply_segment_curve(&mut keys[i - 1..=i], curve, incoming);
+                }
+            }
+        }
     } else {
         if c.replace {
             if !track::keys_of(prop).is_empty() && next.is_empty() {
@@ -1449,15 +1499,19 @@ fn replace_keyframes(cx: &mut Cx<'_>, c: &ReplaceKeyframes) -> Result<(), Comman
         }
         let mut edits = Vec::new();
         for (time, value, key) in &next {
-            let ease = match &key.ease {
-                Some(EaseSpec::Preset(p)) => p.clone(),
-                _ => "linear".to_owned(),
-            };
+            let ease = key.ease.clone().unwrap_or_else(EaseSpec::linear);
             let time = values::snap(*time, fps).max(min_time);
-            let (id, _) = set_snapped_key(prop, time, value.clone(), &ease, fps, || new_id("k"));
+            let (id, _) = set_snapped_key(
+                prop,
+                time,
+                value.clone(),
+                ease.initial_preset(),
+                fps,
+                || new_id("k"),
+            );
             edits.push((id, ease, Some(key.hold)));
         }
-        track::apply_presets(track::keys_mut(prop), &edits);
+        track::apply_easing(track::keys_mut(prop), &edits)?;
     }
     if let Some(e) = &c.expression {
         let e = e.as_deref().filter(|e| !e.is_empty());

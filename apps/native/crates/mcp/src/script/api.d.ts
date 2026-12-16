@@ -316,7 +316,7 @@ declare namespace pm {
 
   // #topic properties
   namespace properties {
-    /** Set a property now (static) or as a keyframe at `time`. Paths: "opacity", "position.x", "scale.x", "rotation", "c.volume"…, or "<effect instance id>.<param key>". Pass `preserveHandEdits: false` only after an explicit human steer asking to overwrite a hand-edited value. */
+    /** Set a property now (static) or as a keyframe at `time`. A four-number ease requires a following keyframe. Use pm.keyframes.set to create both together. Paths: "opacity", "position.x", "scale.x", "rotation", "c.volume"…, or "<effect instance id>.<param key>". Pass `preserveHandEdits: false` only after an explicit human steer asking to overwrite a hand-edited value. */
     function set(layer: LayerId, path: PropertyPath | EffectParamPath, value: number | string | boolean, options?: PropertySetOptions): Promise<void>;
     /** Drive a property with an expression (null removes it). */
     function expression(layer: LayerId, path: PropertyPath | EffectParamPath, expression: string | null): Promise<void>;
@@ -1036,7 +1036,7 @@ interface TransitionInfo { id: TransitionId; label: string; description: string;
 interface PresetInfo { kind: "caption" | "ease"; id: string; description: string }
 interface HouseStyles { project: CaptionPreset | CaptionStyle | null; user: CaptionPreset | CaptionStyle | null; uses: "project" | "user" | null }
 interface HouseStyleSaved { kind: "caption"; scope: "user" | "project"; style: CaptionPreset | CaptionStyle | null }
-/** A keyframe at a composition time (pm converts it to the layer's own time). */
+/** A keyframe at a composition time (pm converts it to the layer's own time). A four-number ease shapes the segment from this key to the next. */
 interface KeyframeInput { time: Seconds; value: number | string | boolean; ease?: Ease; hold?: boolean }
 /** A time remap key: at composition `time` the clip shows its media at `source` seconds; `ease` shapes the speed into the next key. */
 interface RemapKey { time: Seconds; source: Seconds; ease?: Ease }
