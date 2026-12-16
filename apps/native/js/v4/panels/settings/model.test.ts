@@ -265,6 +265,21 @@ test("opened cold, the kept notes are where Settings lands once the project arri
   expect(effects.filter((e) => e[0] === "scroll").at(-1)).toEqual(["scroll", { section: "kept", reduceMotion: true }]);
   model.dispose();
 });
+test("Forget sends a listed note to the host, and nothing else (S5)", async () => {
+  const note = { id: "m1", kind: "fact" as const, text: "Acme", author: "agent", resolved: false };
+  const { model, actions } = fixture({
+    project: { id: "p", name: "Fixture" },
+    memory: { enabled: true, entries: [note], forget: true },
+  });
+  expect(await model.perform({ type: "row", id: "memory.forget", action: "gone" })).toBe(false);
+  expect(actions).toEqual([]);
+  await model.perform({ type: "row", id: "memory.forget", action: "m1" });
+  expect(actions).toEqual([{ type: "row", id: "memory.forget", action: "m1" }]);
+  // A host that doesn't offer Forget gets none.
+  const off = fixture({ project: { id: "p", name: "Fixture" }, memory: { enabled: true, entries: [note] } });
+  expect(await off.model.perform({ type: "row", id: "memory.forget", action: "m1" })).toBe(false);
+  expect(off.actions).toEqual([]);
+});
 test("a page asked for before its project is dropped once the person picks another", () => {
   const { model } = fixture();
   model.show("project", "memory");

@@ -840,7 +840,13 @@ export class SettingsModel {
       );
       if (!row || row.fixed) return false;
     }
-    if (action.type === "row") {
+    if (action.type === "row" && action.id === "memory.forget") {
+      // Forget on a project note (`memory.forget`): a note the host lists
+      // and offers to let go, not a row of the catalogue.
+      const memory = this.publication.memory;
+      if (!memory?.forget || !memory.entries.some((note) => note.id === action.action))
+        return false;
+    } else if (action.type === "row") {
       const row = this.rows.find((r) => r.id === id);
       // A row offers its action and, while a sign-in waits on the browser,
       // a second one (Open Sign-In Page beside Cancel).
