@@ -454,6 +454,7 @@ impl ProviderRuns {
             EffectKind::Send { text, .. } => text.clone(),
             _ => return Err(Error::Invalid("steering effect")),
         };
+        let sent = (prompt.clone(), images.clone());
         let mut restarted = true;
         if !running.handle.supports_live_steering() || running.held.is_some() {
             running.continue_with(restart)?;
@@ -483,6 +484,13 @@ impl ProviderRuns {
         }
         running.directions.push(direction);
         running.live.clear();
+        panel.host_accepted_direction(
+            &effect.target.thread,
+            effect.target.run.as_deref().ok_or(Error::Stale)?,
+            &sent.0,
+            &sent.1,
+            now,
+        );
         self.ended
             .retain(|(run, _)| Some(run) != effect.target.run.as_ref());
         self.finalizing
@@ -714,7 +722,16 @@ impl ProviderRuns {
                             {
                                 running.directions.push(text.clone());
                                 running.attachments.extend(attachments.clone());
-                                running.live.extend(action.direction.take());
+                                if let Some((prompt, images)) = action.direction.take() {
+                                    panel.host_accepted_direction(
+                                        &running.target.thread,
+                                        running.target.run.as_deref().ok_or(Error::Stale)?,
+                                        &prompt,
+                                        &images,
+                                        now,
+                                    );
+                                    running.live.push((prompt, images));
+                                }
                             }
                             panel.settle_direction(effect, now)?;
                         } else {

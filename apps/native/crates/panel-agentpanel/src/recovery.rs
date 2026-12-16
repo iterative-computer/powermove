@@ -95,6 +95,37 @@ impl Panel {
         }
         Ok(())
     }
+    /// A direction the run took, live or by restarting its turn, as it was
+    /// sent: the request saved for its recovery asks it again
+    /// (`directions`), since nothing else the thread keeps carries it.
+    pub fn host_accepted_direction(
+        &mut self,
+        thread: &str,
+        run: &str,
+        prompt: &str,
+        images: &[String],
+        now: u64,
+    ) {
+        let Some(s) = self.sessions.get_mut(thread) else {
+            return;
+        };
+        let direction = json!({"prompt":prompt,"images":images});
+        let mut kept = false;
+        for saved in [&mut s.admitted_request, &mut s.resume_request]
+            .into_iter()
+            .flatten()
+            .filter(|saved| saved["request"]["run"] == run)
+        {
+            match saved["directions"].as_array_mut() {
+                Some(directions) => directions.push(direction.clone()),
+                None => saved["directions"] = json!([direction.clone()]),
+            }
+            kept = true;
+        }
+        if kept {
+            self.defer_save(now);
+        }
+    }
     pub fn recovery_provider(&self, thread: &str) -> Result<Provider> {
         let s = self.session(thread)?;
         let saved = s.admitted_request.as_ref().ok_or(Error::Stale)?;

@@ -1409,6 +1409,16 @@ pub fn run_effect(
                         .map_or(0, |p| p.snapshot.doc_id);
                     let live =
                         steering_prompt(text, &files, attached, &effect.target.project, document);
+                    // A recovery runs its saved request again (`launch_request`),
+                    // which carries what it was told before: this direction joins it.
+                    if state
+                        .panel
+                        .recovery_launch(&effect.target.thread, &request.run)?
+                        .is_some()
+                    {
+                        request.prompt = format!("{}\n\nNEW DIRECTION\n{live}", request.prompt);
+                        request.images.extend(images.iter().cloned());
+                    }
                     append_restart_targets(
                         &mut request.prompt,
                         match &continued_effect.kind {
@@ -1669,6 +1679,25 @@ fn launch_request(
                 "The original agent workspace is unavailable. Start a new task.".into(),
             ));
         }
+        // What the turn was told since it started, live or by a restart, in
+        // order, with its images: nothing else the thread keeps carries it.
+        let directions = saved["directions"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let told = directions
+            .iter()
+            .filter_map(|direction| direction["prompt"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !told.is_empty() {
+            request.prompt = format!("{}\n\nNEW DIRECTION\n{told}", request.prompt);
+        }
+        request.images.extend(
+            directions
+                .iter()
+                .flat_map(|direction| direction["images"].as_array().into_iter().flatten())
+                .filter_map(|image| image.as_str().map(str::to_owned)),
+        );
         for image in &request.images {
             let path = std::path::Path::new(image);
             if !path.is_file()
@@ -2340,6 +2369,104 @@ mod tests {
         .unwrap_err();
         assert!(format!("{error:?}").contains("original agent workspace is unavailable"));
         assert!(!request.workspace.exists());
+    }
+    #[derive(Default)]
+    struct Records(std::collections::BTreeMap<String, Value>);
+    impl pm_agents::persistence::Store for Records {
+        fn get(&mut self, key: &str) -> std::io::Result<Option<Value>> {
+            Ok(self.0.get(key).cloned())
+        }
+        fn set(&mut self, key: &str, value: &Value) -> std::io::Result<()> {
+            self.0.insert(key.into(), value.clone());
+            Ok(())
+        }
+    }
+    /// Subagent 3, round five: in a thread with history, an Aero turn asked
+    /// for red, steered live to blue and then interrupted resumed as red. Its
+    /// saved request already held the thread so far, so nothing rebuilt it,
+    /// and recovery replays only tool checkpoints. A resumed turn is asked
+    /// what it was told on the way too, with its images, and a direction it
+    /// takes after resuming joins them.
+    #[test]
+    fn an_interrupted_turn_resumes_with_what_it_was_told_on_the_way() {
+        let profile = tempfile::tempdir().unwrap();
+        let environment = Environment {
+            profile: profile.path().into(),
+            ..Default::default()
+        };
+        let mut store = Records::default();
+        let mut panel = Panel::load(&mut store, "project", "thread", 0).unwrap();
+        panel
+            .draft_mut("thread")
+            .unwrap()
+            .insert_text("Make it red", 1, false);
+        panel.submit("thread", "old", "old-request", 1).unwrap();
+        let directory = workspace(profile.path(), "project", "thread").unwrap();
+        let blue = directory.join("attachments/old/7/blue.png");
+        std::fs::create_dir_all(blue.parent().unwrap()).unwrap();
+        std::fs::write(&blue, b"synthetic image").unwrap();
+        let blue = blue.to_string_lossy().into_owned();
+        let settings = panel.session("thread").unwrap().settings.clone();
+        let asked = format!("Make it red{EARLIER}[\"Cut it to 30 s\"]");
+        let request = Request {
+            run: "old".into(),
+            prompt: asked.clone(),
+            provider: Provider::Aero,
+            model: Some("original-model".into()),
+            effort: None,
+            access: pm_agents::Access::Project,
+            approval: pm_agents::ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: directory,
+            images: vec![],
+            files: vec![],
+            role: None,
+            project: None,
+        };
+        panel
+            .host_admitted_request("thread", "old", &request, &settings)
+            .unwrap();
+        panel.host_accepted_direction("thread", "old", "Make it blue", &[blue.clone()], 2);
+        panel.save(&mut store, 2).unwrap();
+        // The app quit mid-turn: the thread reopens with it interrupted.
+        let mut panel = Panel::load(&mut store, "project", "blank", 3).unwrap();
+        let effect = panel
+            .resume_interrupted("thread", "old", "fresh", "fresh-request", 4)
+            .unwrap();
+        let launched = |panel: &Panel| {
+            launch_request(
+                &AgentState::new(panel.clone()),
+                Some(environment.clone()),
+                &effect,
+                "Resume interrupted run",
+                &settings,
+                None,
+            )
+        };
+        let resumed = launched(&panel).unwrap().1;
+        assert!(
+            resumed.prompt.starts_with(&format!(
+                "{asked}\n\nNEW DIRECTION\nMake it blue\n\nINTERRUPTED WORK CHECKPOINTS"
+            )),
+            "{}",
+            resumed.prompt
+        );
+        assert_eq!(resumed.images, [blue.clone()]);
+        // What it is told once resumed joins what it was told before.
+        panel.host_accepted_direction("thread", "fresh", "Keep it short", &[], 5);
+        let again = launched(&panel).unwrap().1;
+        assert!(
+            again.prompt.contains(
+                "\n\nNEW DIRECTION\nMake it blue\n\nKeep it short\n\nINTERRUPTED WORK CHECKPOINTS"
+            ),
+            "{}",
+            again.prompt
+        );
+        // A direction's image is the person's attachment: gone, the turn
+        // can't be resumed as it was.
+        std::fs::remove_file(&blue).unwrap();
+        let error = launched(&panel).unwrap_err();
+        assert!(format!("{error:?}").contains("original attachment is unavailable"));
     }
     #[test]
     fn interrupted_resume_requires_connection_but_dismiss_is_available_offline() {

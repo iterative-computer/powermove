@@ -1379,6 +1379,121 @@ fn a_settled_turn_stays_settling_until_its_completion_is_saved() {
     );
 }
 
+/// Subagent 3, round five: a turn steered live (red, then blue) and then
+/// interrupted resumed as red: the request saved for its recovery held the
+/// words it started with, and nothing else the thread keeps carried blue. A
+/// direction the run takes, live or by restarting its turn, is saved with
+/// that request, as it was sent.
+#[test]
+fn a_direction_the_turn_took_is_saved_with_its_request_for_recovery() {
+    let admit = |panel: &mut Panel, temp: &Temp| {
+        let settings = panel.session("t").unwrap().settings.clone();
+        let request = pm_agents::launch::Request {
+            run: "run".into(),
+            prompt: "Original brief".into(),
+            provider: settings.provider,
+            model: None,
+            effort: None,
+            access: settings.access,
+            approval: settings.approval,
+            computer_consent: false,
+            workspace: temp.0.clone(),
+            images: vec![],
+            role: None,
+            files: vec![],
+            project: None,
+        };
+        panel
+            .host_admitted_request("t", "run", &request, &settings)
+            .unwrap();
+    };
+    let saved =
+        |store: &Memory| store.data["agentThreads.p"]["threads"][0]["nativeRunRequest"].clone();
+    // Live, on a harness that reads a word mid-turn.
+    let temp = Temp::new();
+    let (mut store, mut panel, effect) = setup();
+    admit(&mut panel, &temp);
+    let mut runs = ProviderRuns::default();
+    runs.start(&mut panel, &mut store, &effect, 10, || {
+        Ok(peer(&temp, "claude-tool-steer"))
+    })
+    .unwrap();
+    drain(&mut runs, &mut panel, &mut store, |p| {
+        p.session("t")
+            .unwrap()
+            .trace
+            .rows
+            .values()
+            .any(|row| row["kind"] == "tool")
+    });
+    panel
+        .draft_mut("t")
+        .unwrap()
+        .insert_text("Make it blue", 11, false);
+    let mut steer = panel.submit("t", "run", "direction", 12).unwrap();
+    panel.track_live_direction(&mut steer).unwrap();
+    runs.steer_live(&mut panel, &steer, 12, "Make it blue".into(), vec![])
+        .unwrap();
+    drain(&mut runs, &mut panel, &mut store, |p| {
+        p.session("t").unwrap().run.is_none()
+    });
+    assert_eq!(saved(&store)["request"]["prompt"], "Original brief");
+    assert_eq!(
+        saved(&store)["directions"],
+        json!([{"prompt":"Make it blue","images":[]}])
+    );
+    // By restarting the turn, where the harness can't (`codex exec`).
+    let temp = Temp::new();
+    let (mut store, mut panel, effect) = setup();
+    admit(&mut panel, &temp);
+    let handle = transport::spawn(
+        spec(&temp, "idle"),
+        Machine::CodexExec {
+            client: pm_agents::codex_exec::Client::new(
+                "run".into(),
+                Authority::new(Access::Project, ApprovalMode::Auto, false).unwrap(),
+                0,
+            ),
+            output: temp.0.join("result"),
+        },
+        vec![],
+    );
+    let mut runs = ProviderRuns::default();
+    runs.start(&mut panel, &mut store, &effect, 10, || Ok(handle))
+        .unwrap();
+    panel
+        .draft_mut("t")
+        .unwrap()
+        .insert_text("Make it blue", 11, false);
+    let steer = panel.submit("t", "run", "direction", 12).unwrap();
+    let restart_spec = spec(&temp, "idle");
+    runs.steer(
+        &mut panel,
+        &mut store,
+        &steer,
+        12,
+        "Make it blue".into(),
+        vec!["blue.png".into()],
+        Box::new(move || {
+            Ok(transport::spawn(
+                restart_spec,
+                Machine::Claude(claude::Client::new(
+                    "run".into(),
+                    Authority::new(Access::Editor, ApprovalMode::Auto, false).unwrap(),
+                    0,
+                )),
+                vec![],
+            ))
+        }),
+    )
+    .unwrap();
+    panel.save(&mut store, 13).unwrap();
+    assert_eq!(
+        saved(&store)["directions"],
+        json!([{"prompt":"Make it blue","images":["blue.png"]}])
+    );
+}
+
 /// Subagent 3: the run before the latest was found from the rows runs
 /// left, so a turn that left none (a reply only, or a stop before its
 /// first step) was passed over: the next run went cold, or continued an
