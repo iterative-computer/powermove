@@ -118,6 +118,46 @@ fn a_failing_op_leaves_the_document_as_it_was() {
 }
 
 #[test]
+fn a_failed_frame_assignment_leaves_the_board_as_it_was() {
+    let mut document = board();
+    let before = document.to_json();
+    let error = document
+        .apply(&ops(json!([
+            {"op": "add", "element": {"id": "F0rm3d00", "type": "frame", "x": 0, "y": 2000, "title": "Scene 3"}},
+            {"op": "frame", "ids": ["n0t3n0t3", "M1ss1ng0"], "frame": "F0rm3d00"},
+        ])))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Op 2 of 2 (frame): element M1ss1ng0 does not exist."
+    );
+    assert!(document.element(id("n0t3n0t3")).is_some());
+    assert_eq!(document.to_json(), before);
+    for (ids, problem) in [
+        (
+            json!(["i1m2g3h4", "M1ss1ng0"]),
+            "element M1ss1ng0 does not exist",
+        ),
+        (
+            json!(["i1m2g3h4", "F0rm2d00"]),
+            "F0rm2d00 cannot sit in itself",
+        ),
+        (
+            json!(["i1m2g3h4", "F0rm1d00"]),
+            "F0rm1d00 is a frame; frames cannot sit in frames",
+        ),
+    ] {
+        let error = document
+            .apply(&ops(
+                json!({"op": "frame", "ids": ids, "frame": "F0rm2d00"}),
+            ))
+            .unwrap_err();
+        assert_eq!(error.to_string(), format!("Op frame: {problem}."));
+        assert_eq!(document.to_json(), before);
+    }
+}
+
+#[test]
 fn removing_an_element_frees_its_arrows_and_pins_its_threads_to_the_canvas() {
     let mut document = board();
     let (change, _) = round_trip(&mut document, json!({"op": "remove", "id": "s4ap3001"}));
@@ -274,6 +314,70 @@ fn a_drag_is_one_undo_step_that_restores_where_it_started() {
     history.redo(&mut document).unwrap().unwrap();
     assert_eq!(document.to_json(), moved);
     assert!(history.is_dirty());
+}
+
+#[test]
+fn undoing_coalesced_restacks_restores_the_order_they_started_from() {
+    let [a, b, c, d] = ["AAAAAAAA", "BBBBBBBB", "CCCCCCCC", "DDDDDDDD"];
+    let ids = |names: [&str; 4]| names.map(id);
+    let moves = [(a, 3), (b, 0), (a, 0)];
+
+    let mut document = Document::new("Elements");
+    for name in [a, c, b, d] {
+        document
+            .apply(&ops(
+                json!({"op": "add", "element": {"id": name, "type": "note", "x": 0, "y": 0, "text": name}}),
+            ))
+            .unwrap();
+    }
+    let order = |document: &Document| document.elements().iter().map(|e| e.id).collect::<Vec<_>>();
+    let start = document.to_json();
+    let mut history = History::default();
+    for (name, index) in moves {
+        let element = document.element(id(name)).unwrap().clone();
+        let change = document
+            .apply(&[Op::Put {
+                element,
+                index: Some(index),
+            }])
+            .unwrap();
+        history.record(&change, Some("restack"));
+    }
+    assert_eq!(order(&document), ids([a, b, c, d]));
+    history.undo(&mut document).unwrap().unwrap();
+    assert_eq!(order(&document), ids([a, c, b, d]));
+    assert_eq!(document.to_json(), start);
+    history.redo(&mut document).unwrap().unwrap();
+    assert_eq!(order(&document), ids([a, b, c, d]));
+
+    let mut document = Document::new("Threads");
+    for name in [a, c, b, d] {
+        document
+            .apply(&ops(
+                json!({"op": "comment", "id": name, "on": {"x": 0, "y": 0}, "text": name,
+                       "author": {"kind": "person", "name": "Jude"}}),
+            ))
+            .unwrap();
+    }
+    let order = |document: &Document| document.comments().iter().map(|c| c.id).collect::<Vec<_>>();
+    let start = document.to_json();
+    let mut history = History::default();
+    for (name, index) in moves {
+        let comment = document.comment(id(name)).unwrap().clone();
+        let change = document
+            .apply(&[Op::Thread {
+                comment,
+                index: Some(index),
+            }])
+            .unwrap();
+        history.record(&change, Some("restack"));
+    }
+    assert_eq!(order(&document), ids([a, b, c, d]));
+    history.undo(&mut document).unwrap().unwrap();
+    assert_eq!(order(&document), ids([a, c, b, d]));
+    assert_eq!(document.to_json(), start);
+    history.redo(&mut document).unwrap().unwrap();
+    assert_eq!(order(&document), ids([a, b, c, d]));
 }
 
 #[test]

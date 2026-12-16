@@ -175,7 +175,8 @@ it.
   change before it was recorded with the same `coalesce` key (one drag, one
   burst of typing). When every op of a step restores a whole value, only the
   oldest value of each target is kept, so a long drag stays one small step.
-  Changes to the saved view alone are not steps.
+  Restores that put a target back at a position all stay, since moving one
+  target shifts the others. Changes to the saved view alone are not steps.
 - `seal()` ends the open step, so the next change starts a new one whatever its
   key.
 - `undo` and `redo` apply a step to the document and return its `Change`.
@@ -233,9 +234,14 @@ polygon that outlines it, thinning with pressure and capping its ends.
 - While a stroke is drawn, `Options::live(width, points)` outlines it, with
   pressure simulated from speed when the input has none.
 - When it ends, `bake` writes the stroke as perfect-freehand saw it
-  (steadied, with the pressure its outline used), and `compact` stores it
-  small: Ramer–Douglas–Peucker at a quarter unit (`simplify`), positions
-  rounded to hundredths and pressure to thousandths.
+  (steadied, with the pressure its outline used), and `compact(points, width)`
+  stores it small. `simplify` drops the points its outline does not need:
+  Ramer–Douglas–Peucker at a quarter unit, where a point's error is its
+  distance from the line through its neighbours plus how far its radius is
+  from the one between theirs, so pressure that changes the width stays.
+  Positions are rounded to hundredths and pressure to thousandths, and a
+  stroke left with two points gets a third midway between them, since
+  perfect-freehand draws two points at its default pressure past the first.
 - A stored stroke is outlined with `Options::stored(width)` and looks as it did
   live.
 
@@ -284,7 +290,8 @@ Frames:
   zooms, marquee selection and snapping.
 - `tests/freehand.rs`: outlines match perfect-freehand's own output for the
   same input (`tests/fixtures/freehand.json`, produced with the npm package),
-  and baked, compacted strokes outline as they did live.
+  and baked, compacted strokes outline as they did live, with the width their
+  pressure gave them.
 - `tests/flow.rs`: flow order through frames, branches, cycles and
   unconnected elements, and the outline of the fixture. After an intended
   change to the outline, `PM_UPDATE_STORYBOARD_SNAPSHOT=1` rewrites
