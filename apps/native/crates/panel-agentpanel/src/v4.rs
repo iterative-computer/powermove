@@ -535,6 +535,11 @@ fn dispatch_composer(
             None
         }
         "submit" => {
+            if let Some(from) = action["from"].as_str() {
+                let message = from.strip_prefix("history:").unwrap_or(from);
+                let message = message.split('/').next().unwrap_or(message);
+                panel.restore_refused(thread, message)?;
+            }
             let draft = if composer {
                 Some(set_submission_text(
                     panel,
@@ -1661,6 +1666,67 @@ mod admission_tests {
         assert!(session.run.is_none());
         assert_eq!(session.draft.text(), "Keep the original draft");
         assert_eq!(session.conversation.at(0).unwrap().value["delivery"], "failed");
+    }
+    /// Review, round one: Send Again on a refused direction sent its words
+    /// alone, so "match this image" went without the image.
+    #[test]
+    fn send_again_sends_a_refused_direction_whole() {
+        let mut panel = Panel::load(&mut Empty, "p", "t", 0).unwrap();
+        panel
+            .draft_mut("t")
+            .unwrap()
+            .insert_text("Cut the intro", 0, false);
+        panel.submit("t", "run", "request", 1).unwrap();
+        let attachment = crate::composer::Attachment::from_record(json!({
+            "id":"image","name":"reference.png","type":"image/png",
+            "dataUrl":"data:image/png;base64,c3ludGhldGlj","thumbnail":"synthetic-thumbnail",
+        }))
+        .unwrap();
+        panel.add_attachments("t", vec![attachment], 2).unwrap();
+        panel
+            .draft_mut("t")
+            .unwrap()
+            .insert_text("Match this image", 2, false);
+        let steer = panel.submit("t", "run", "direction", 3).unwrap();
+        let message = steer.message_id().unwrap().to_owned();
+        panel
+            .restore_failed_send("t", Some(&message), None)
+            .unwrap();
+        assert!(panel.session("t").unwrap().draft.text().is_empty());
+        let again = dispatch(
+            &mut panel,
+            "t",
+            &json!({"type":"submit","from":format!("history:{message}"),"text":"Match this image"}),
+            context(),
+        )
+        .unwrap()
+        .unwrap();
+        let sent = again.message_id().unwrap().to_owned();
+        let EffectKind::Send {
+            text,
+            attachments,
+            steer: true,
+            ..
+        } = again.kind
+        else {
+            panic!("expected a live direction");
+        };
+        assert!(text.contains("Match this image"), "{text}");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(
+            attachments[0]["dataUrl"],
+            "data:image/png;base64,c3ludGhldGlj"
+        );
+        // Only a refused message goes again this way.
+        assert!(
+            dispatch(
+                &mut panel,
+                "t",
+                &json!({"type":"submit","from":sent,"text":"x"}),
+                context()
+            )
+            .is_err()
+        );
     }
     #[test]
     fn the_sent_attachment_is_previewable_without_republishing_its_full_payload() {

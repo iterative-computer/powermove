@@ -225,7 +225,7 @@ export type Action =
     }
   | { type: "focus"; focused: boolean }
   | { type: "key"; key: EventDetail; composerEpoch?: number }
-  | { type: "submit"; text?: string; composerEpoch?: number; queue?: boolean }
+  | { type: "submit"; text?: string; composerEpoch?: number; queue?: boolean; from?: string }
   | {
       type:
         | "attach"

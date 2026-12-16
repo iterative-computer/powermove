@@ -1626,6 +1626,27 @@ impl Panel {
         }
         Ok(draft)
     }
+    /// Send Again: a message the run refused goes again whole, its words,
+    /// attachments and citations, through an empty composer.
+    pub fn restore_refused(&mut self, id: &str, message: &str) -> Result<()> {
+        let session = self.session(id)?;
+        let row = session.conversation.get(message).ok_or(Error::Stale)?;
+        if row.value["role"] != "user" || row.value["delivery"] != "failed" {
+            return Err(Error::Stale);
+        }
+        if session.editing.is_some()
+            || !session.draft.text().is_empty()
+            || session.draft.sendable()
+            || !session.draft.citations().is_empty()
+        {
+            return Err(Error::Busy);
+        }
+        let mut draft = self.queued_draft(id, message)?;
+        let end = draft.text().encode_utf16().count();
+        draft.select_text(end..end)?;
+        self.session_mut(id)?.draft = draft;
+        Ok(())
+    }
     /// Take a queued message back before it is sent.
     pub fn remove_queued(&mut self, id: &str, message: &str, now: u64) -> Result<()> {
         let session = self.session_mut(id)?;

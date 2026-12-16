@@ -3594,7 +3594,7 @@ function Conversation({
   retryLocal?: { id: string; run: () => void };
   /** Send a direction the run refused again, as a message of its own
    * (queued while a turn runs); absent while the composer holds a draft. */
-  resend?: (text: string) => void;
+  resend?: (from: string, text: string) => void;
 }) {
   const list = entries(s);
   // An error card after a failed send tells its failure (with Try Again),
@@ -3760,8 +3760,8 @@ function Conversation({
           : m.steering
             // A direction the run refused: its words go again, as a message
             // of their own, even while the turn still runs.
-            ? resend && str(m.value.text).trim()
-              ? () => resend(str(m.value.text))
+            ? resend && (str(m.value.text).trim() || Array.isArray(m.value.attachments) && m.value.attachments.length)
+              ? () => resend(m.rowId, str(m.value.text))
               : undefined
             : s.runId !== null
               ? undefined
@@ -5261,9 +5261,10 @@ export function AgentView({
                   starting={waiting ? delayed ? "delayed" : "waiting" : null}
                   resend={
                     published.draft.text.trim() === "" && published.attachments.length === 0
-                      ? (text) =>
+                      ? (from, text) =>
                           submit({
                             type: "submit",
+                            from,
                             text,
                             ...(published.runId === null ? {} : { queue: true }),
                             ...(published.draft.sent === undefined ? {} : { composerEpoch: published.draft.sent }),
