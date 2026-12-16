@@ -139,9 +139,13 @@ pub fn file(
             facts(mime, bytes)
         ));
     }
-    let shown = view && budget.take(count);
+    // The core takes at most VIEW_IMAGES images with one result and
+    // answers more with an error in place of the whole result.
+    let shown = view && count <= VIEW_IMAGES && budget.take(count);
     let note = if shown {
         "Opened here; when they leave the conversation, look view opens them again by handle."
+    } else if view && count > VIEW_IMAGES {
+        "Not attached: one result opens at most 8 images. Call look view with the handles you need, up to 8 at a time."
     } else if view {
         "Not attached: this turn already holds the most images one turn can (older captures from this turn are still in front of you). Keep working: compare against the latest capture you have, and say in your reply which surfaces you could not re-check."
     } else {
@@ -360,6 +364,37 @@ mod tests {
             r#"{"op":"view","args":{"images":["img-1"]}}"#
         ));
         assert!(!is_view("look", r#"{"op":"frames"}"#));
+    }
+
+    /// Nine images with view: true (a script's watch and pm.show) stay in
+    /// the store, named, rather than reaching the core, which refuses more
+    /// than eight with one result and would replace it with an error.
+    #[test]
+    fn a_result_opens_at_most_eight_images() {
+        let dir = std::env::temp_dir().join(format!("aero-images-{}", std::process::id()));
+        let folder = SessionFolder::open(&dir).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(64u32.to_be_bytes());
+        png.extend(36u32.to_be_bytes());
+        let result = |count: usize| ToolResult {
+            text: "{}".into(),
+            images: (0..count)
+                .map(|k| {
+                    let mut bytes = png.clone();
+                    bytes.push(k as u8);
+                    ("image/png".to_owned(), bytes)
+                })
+                .collect(),
+        };
+        let input = r#"{"op":"run","args":{}}"#;
+        let mut budget = Budget::default();
+        let nine = file(&folder, "script", input, result(9), true, &mut budget).unwrap();
+        assert!(nine.images.is_empty(), "nine stay in the store");
+        assert!(nine.text.contains("one result opens at most 8 images"), "{}", nine.text);
+        assert_eq!(nine.text.matches(PREFIX).count(), 9, "each named by its handle");
+        let eight = file(&folder, "script", input, result(8), true, &mut budget).unwrap();
+        assert_eq!(eight.images.len(), 8);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
