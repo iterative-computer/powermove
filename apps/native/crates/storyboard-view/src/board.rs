@@ -144,6 +144,16 @@ impl Board {
         &self.doc.name
     }
 
+    /// Where the storyboard keeps the pictures it makes and is given, and
+    /// the videos it downloads: a folder beside its file, named for the
+    /// file ("Opening Media" beside "Opening.pmstoryboard"). Named for the
+    /// file rather than the board, so a "/" in the board's name (a ":" in
+    /// the file's) never makes folders of its own or leads elsewhere.
+    pub fn media_folder(&self) -> PathBuf {
+        let stem = self.path.file_stem().unwrap_or_default().to_string_lossy();
+        self.path.with_file_name(format!("{stem} Media"))
+    }
+
     /// Bumped by every change.
     pub fn version(&self) -> u64 {
         self.version
@@ -664,6 +674,19 @@ mod tests {
         for (path, id) in &made {
             assert_eq!(Document::load(path).unwrap().id, *id);
         }
+    }
+
+    #[test]
+    fn a_boards_media_stays_in_one_folder_beside_it_whatever_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = |file: &str| Board::loaded(dir.path().join(file), Document::new("Board")).media_folder();
+        // A plain name keeps the folder boards have always had.
+        assert_eq!(media("Opening.pmstoryboard"), dir.path().join("Opening Media"));
+        // Named "Client/Rough Cut": one folder, named as its file is.
+        assert_eq!(media("Client:Rough Cut.pmstoryboard"), dir.path().join("Client:Rough Cut Media"));
+        // A name that starts with "/", or climbs, stays beside the board.
+        assert_eq!(media(":Users.pmstoryboard"), dir.path().join(":Users Media"));
+        assert_eq!(media("..:..:Elsewhere.pmstoryboard"), dir.path().join("..:..:Elsewhere Media"));
     }
 
     #[test]

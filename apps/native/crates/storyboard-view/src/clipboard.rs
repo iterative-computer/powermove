@@ -241,7 +241,7 @@ impl Canvas {
             _ => "png",
         };
         let board = self.board.read(cx);
-        let folder = crate::import::media_folder(board.path(), board.name());
+        let folder = board.media_folder();
         let id = board.doc().fresh_id();
         let path = folder.join(format!("Pasted {id}.{ext}"));
         if let Err(e) = std::fs::create_dir_all(&folder).and_then(|_| std::fs::write(&path, &image.bytes)) {

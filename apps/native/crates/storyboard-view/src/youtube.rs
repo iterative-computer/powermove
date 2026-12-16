@@ -283,7 +283,7 @@ impl Canvas {
             return;
         }
         self.downloads.seen = Some(version);
-        let folder = crate::import::media_folder(board.path(), board.name());
+        let folder = board.media_folder();
         let doc = board.shared();
         let mut waiting: Vec<(String, String, bool)> = Vec::new();
         for e in doc.elements() {
