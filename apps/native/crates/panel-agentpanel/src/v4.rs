@@ -502,6 +502,7 @@ fn dispatch_composer(
         "openSettings" => {
             let page = match action["section"].as_str() {
                 Some("account") => crate::model::SettingsPage::Account,
+                Some("project") => crate::model::SettingsPage::Project,
                 Some("providers") | None => crate::model::SettingsPage::Providers,
                 Some(_) => return Err(Error::Invalid("unknown settings section")),
             };
@@ -1864,6 +1865,19 @@ mod scoped_tests {
         assert!(matches!(
             account_effect.kind,
             EffectKind::OpenSettings(crate::model::SettingsPage::Account)
+        ));
+        // A turn's remembered notes open where the project's notes are listed.
+        let project_effect = dispatch(
+            &mut panel,
+            "t",
+            &json!({"type": "openSettings", "section": "project"}),
+            ctx(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            project_effect.kind,
+            EffectKind::OpenSettings(crate::model::SettingsPage::Project)
         ));
         assert!(matches!(
             dispatch(

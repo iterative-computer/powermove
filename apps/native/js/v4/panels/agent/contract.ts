@@ -222,7 +222,7 @@ export type Action =
   /** Sign In Again: the provider's sign-in even while it reports the old one. */
   | { type: "connect"; again: true }
   /** Settings › Providers (default), Account, or Transcription (from a step that needs a speech model). */
-  | { type: "openSettings"; section?: "providers" | "account" | "transcription" }
+  | { type: "openSettings"; section?: "providers" | "account" | "transcription" | "project" }
   /** Try Again: the request before this failed turn (or the last one). */
   | { type: "retry"; id?: string }
   | {

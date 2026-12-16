@@ -891,7 +891,9 @@ export type Entry =
       /** The person's own words during the turn (steers): shown while folded. */
       said: Message[];
     }
-  | { kind: "working"; key: string; label: string };
+  | { kind: "working"; key: string; label: string }
+  /** What a finished turn kept in project memory, under its reply. */
+  | { kind: "kept"; key: string; notes: string[] };
 
 // These messages were saved as errors by earlier desktop versions.
 const stopPlaceholders = new Set([
@@ -1005,6 +1007,31 @@ export function messages(s: Snapshot): Message[] {
     });
   }
   return out;
+}
+const MEMORY_KINDS = new Set(["goal", "constraint", "fact", "decision", "rejected", "feedback", "open"]);
+/**
+ * The notes a turn kept in project memory, in order: a script's
+ * `pm.project.remember` calls (their trace reads "Remember: …") and direct
+ * memory calls (`project_memory`, Aero's project memory op).
+ */
+export function rememberedNotes(steps: Obj[]): string[] {
+  const notes: string[] = [];
+  for (const step of steps) {
+    if (step.kind !== "tool") continue;
+    const output = str(step.output);
+    if (isScriptTool(step.toolName)) {
+      for (const call of scriptTrace(output)?.steps ?? [])
+        if (call.ok && /^project_memory\.(add|update)$/.test(call.op) && call.label.startsWith("Remember: "))
+          notes.push(call.label.slice("Remember: ".length));
+      continue;
+    }
+    if (!["project_memory", "project"].includes(short(step.toolName))) continue;
+    const reply = replyObject(output);
+    const entry = obj(reply?.entry);
+    const text = str(entry.text).trim();
+    if (reply?.ok === true && MEMORY_KINDS.has(str(entry.kind)) && text) notes.push(text);
+  }
+  return [...new Set(notes)];
 }
 const isPrompt = (m: Message) => m.role === "user" && !m.steering;
 /** A turn has one reply: its last message, what the agent said after its
@@ -1145,6 +1172,10 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
       said: grouped.work.filter((m) => m.role === "user"),
     });
     grouped.reply.forEach(plain);
+    const notes = rememberedNotes(
+      grouped.work.flatMap((m) => m.steps.map((row) => row.value as Obj)),
+    );
+    if (notes.length) out.push({ kind: "kept", key: `kept-${list[start]!.key}`, notes });
   }
   if (running) {
     const label = s.stopping

@@ -529,6 +529,8 @@ pub enum EffectKind {
 pub enum SettingsPage {
     Providers,
     Account,
+    /// Settings › Project, where the project's memory notes are listed.
+    Project,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellAction {

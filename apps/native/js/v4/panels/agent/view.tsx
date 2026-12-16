@@ -3552,6 +3552,46 @@ function Conversation({
         </div>
       );
     }
+    if (e.kind === "kept")
+      // What the turn kept in project memory, quietly under its reply, in
+      // the work row's shape; pressed, Settings › Project lists every note.
+      return (
+        <button
+          key={e.key}
+          id={e.key}
+          role="button"
+          label={`Remembered: ${e.notes.join("; ")}`}
+          tabIndex={0}
+          onClick={() => send({ type: "openSettings", section: "project" })}
+          metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
+          style={{
+            ...target,
+            ...row,
+            height: t("metrics.hit"),
+            paddingRight: t("metrics.gap"),
+            borderRadius: t("metrics.inner_radius"),
+          }}
+        >
+          <div style={glyphColumn}>
+            <div
+              metadata={{ symbol: "bookmark" }}
+              style={{ color: t("colors.muted"), symbolSize: t("metrics.symbol_inline") }}
+            />
+          </div>
+          <text style={{ ...quiet, flexShrink: 0 }}>Remembered</text>
+          <text
+            style={{
+              ...faint,
+              ...shrink,
+              whiteSpace: "nowrap",
+              textOverflow: "ellipsis",
+              paddingLeft: t("metrics.gap"),
+            }}
+          >
+            {e.notes.join(" · ")}
+          </text>
+        </button>
+      );
     if (e.kind === "work") {
       // A finished turn's work, folded behind how long it took and what it
       // did; pressed, the whole history opens in place.

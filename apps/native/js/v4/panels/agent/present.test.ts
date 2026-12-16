@@ -398,6 +398,37 @@ test("a turn shows one reply: its last message; one a repair replaced folds into
     "**New runtime: 23.67 seconds.**\n\nTrimmed 2.13 seconds.",
   ]);
 });
+test("what a turn kept in project memory sits under its reply, from scripts and memory calls", () => {
+  const trace = { id: "t", durationMs: 30_000, steering: false };
+  const script = JSON.stringify({
+    ok: true,
+    trace: [
+      { op: "project_memory.add", label: "Remember: Keep the acoustic guitar bed", ok: true },
+      { op: "project_memory.list", label: "Read project memory", ok: true },
+      { op: "project_memory.add", label: "Remember: A note that failed", ok: false },
+      { op: "set_property", label: "Set Grade intensity", ok: true },
+    ],
+  });
+  const direct = JSON.stringify({
+    ok: true,
+    entry: { id: "m2", kind: "fact", text: "IMG_6476 0:02–0:05: the power bank changes hands" },
+    total: 2,
+  });
+  const rows = [
+    step("history:u", { role: "user", text: "Make it warmer" }),
+    step("history:t/step-0:a", { id: "a", kind: "tool", toolName: "run_script", label: "Run script", status: "done", output: script }, trace),
+    step("history:t/step-1:b", { id: "b", kind: "tool", toolName: "mcp__powermove__project_memory", label: "Memory", status: "done", output: direct }, trace),
+    step("history:t/step-2:c", { id: "c", kind: "text", text: "Warmer now." }, trace),
+  ];
+  const list = entries(withRows(rows).snapshot);
+  expect(list.map((e) => e.kind)).toEqual(["message", "work", "message", "kept"]);
+  expect(list[3]).toMatchObject({
+    kind: "kept",
+    notes: ["Keep the acoustic guitar bed", "IMG_6476 0:02–0:05: the power bank changes hands"],
+  });
+  const quiet = [rows[0]!, { ...rows[1]!, value: { ...rows[1]!.value, output: "{}" } }, rows[3]!];
+  expect(entries(withRows(quiet).snapshot).some((e) => e.kind === "kept")).toBe(false);
+});
 test("a stopped turn folds whole behind “Stopped after”", () => {
   const trace = { id: "t", durationMs: 8_000, steering: false, stopped: true };
   const rows = [
