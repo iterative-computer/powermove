@@ -1891,7 +1891,7 @@ pub fn pin_place(at: Point<Pixels>, on: Option<(Bounds<Pixels>, bool)>) -> (Boun
     }
     let (x, y) = (ax.clamp(l, r.max(l)), ay.clamp(t, bt.max(t)));
     let to = [y - t, r - x, bt - y, x - l];
-    let side = (0..4).fold(0, |best, i| if to[i] < to[best] { i } else { best });
+    let side = (0..4).fold(0, |best, i| if to[i] < to[best] - TIE { i } else { best });
     match side {
         0 => (disc(x, t - d), Tail::BottomLeft),
         1 => (disc(r, y - d), Tail::BottomLeft),
@@ -1899,6 +1899,11 @@ pub fn pin_place(at: Point<Pixels>, on: Option<(Bounds<Pixels>, bool)>) -> (Boun
         _ => (disc(l - d, y - d), Tail::BottomRight),
     }
 }
+
+/// How much nearer (screen points) another edge must be before a pin leaves
+/// the first of top, right, bottom and left: a point as near two edges keeps
+/// its pin on one as its element moves or the zoom changes.
+const TIE: f32 = 0.5;
 
 /// Where thread pinned at `on` shows its pin on screen, and its tail.
 fn pin_on(scene: &Scene<'_>, on: &Anchor) -> Option<(Bounds<Pixels>, Tail)> {
@@ -2055,6 +2060,14 @@ mod tests {
             let (b, t) = pin_place(point(px(x), px(y)), Some((note, false)));
             assert_eq!((t, b.origin), (tail, origin), "pin pressed at {x},{y}");
             assert!(!b.intersects(&note), "the pin at {x},{y} covers its element: {b:?}");
+        }
+        // As near the top as the right: the top, wherever the note stands.
+        for dy in [0., 0.3, 10.7, 333.33] {
+            let moved = screen_box(100., 100. + dy, 300., 300.);
+            let (_, tail) = pin_place(point(px(346.), px(154. + dy - 0.2)), Some((moved, false)));
+            assert_eq!(tail, Tail::BottomLeft);
+            let (b, _) = pin_place(point(px(346.), px(154. + dy + 0.2)), Some((moved, false)));
+            assert_eq!(b.bottom(), moved.top(), "a tie stays on the top edge at {dy}");
         }
     }
 
