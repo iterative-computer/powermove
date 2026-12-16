@@ -485,31 +485,29 @@ pub fn launch_resuming(
     request: Request,
     resume: Option<Resume>,
 ) -> Result<Handle, String> {
-    start(environment, request, resume, false, None)
+    launch_prepared(environment, request, resume, LaunchContext::default())
 }
-pub fn launch_trying_again(
-    environment: &Environment,
-    request: Request,
-    failed_run: String,
-) -> Result<Handle, String> {
-    start(environment, request, None, false, Some(failed_run))
+#[derive(Default)]
+pub struct LaunchContext {
+    pub retry_of: Option<String>,
+    pub automated: bool,
+    pub fallback_memory: Option<FallbackMemory>,
 }
-/// A turn the host sends on its own, after its checks failed: the run's
-/// turn guard never takes it for the person's request.
-pub fn launch_repair(
-    environment: &Environment,
-    request: Request,
-    resume: Option<Resume>,
-) -> Result<Handle, String> {
-    start(environment, request, resume, true, None)
+pub struct FallbackMemory {
+    pub sent: String,
+    pub refresh: Box<dyn FnMut() -> Option<String> + Send>,
 }
-fn start(
+pub fn launch_prepared(
     environment: &Environment,
     mut request: Request,
     resume: Option<Resume>,
-    automated: bool,
-    retry_of: Option<String>,
+    context: LaunchContext,
 ) -> Result<Handle, String> {
+    let LaunchContext {
+        automated,
+        retry_of,
+        fallback_memory,
+    } = context;
     // A skill chosen from the composer's menu is pinned where the host builds
     // the request from the person's words, never here, where a prompt may
     // carry what a task or a check returned.
@@ -609,6 +607,7 @@ fn start(
             &loaded,
             resume,
             automated,
+            fallback_memory,
         ),
         Provider::Compatible => compatible(environment, request, &token),
         Provider::Aero => unreachable!("handled without a process"),
@@ -931,6 +930,7 @@ fn codex_project(
     user_mcp: &crate::user_mcp::Loaded,
     resume: Option<Resume>,
     automated: bool,
+    mut fallback_memory: Option<FallbackMemory>,
 ) -> Result<Handle, String> {
     let executable = env
         .binary(Runtime::Codex)
@@ -1000,13 +1000,44 @@ fn codex_project(
         .collect::<Vec<_>>();
     mcp_config.extend(user_mcp.codex_argv());
     let exec_spec = spec.clone();
+    let mut request = request;
+    let mut accepted = Vec::<transport::Direction>::new();
+    let profile = env.profile.clone();
+    let mut sign_in = crate::workspace::sign_in_mark(&profile, Provider::Chatgpt);
     transport::spawn_project(spec, run, before_spawn, move |session, directions| {
         let mut spec = exec_spec.clone();
         let reply = reply_files(&spec.cwd).map_err(|e| e.to_string())?;
         let schema = reply.0.join("reply-schema.json");
         let output = reply.0.join("reply.json");
         fs::write(&schema, reply_schema().to_string()).map_err(|e| e.to_string())?;
-        let (prompt, image_paths) = fallback_input(&request, session.is_some(), directions);
+        let mut session = session;
+        let signed_in = crate::workspace::sign_in_mark(&profile, Provider::Chatgpt);
+        if signed_in != sign_in {
+            session = None;
+            sign_in = signed_in;
+        }
+        if let Some(memory) = &mut fallback_memory
+            && let Some(current) = (memory.refresh)()
+        {
+            let without_memory = if memory.sent.is_empty() {
+                request.prompt.clone()
+            } else {
+                request.prompt.replace(&memory.sent, "")
+            };
+            request.prompt = crate::context::with_memory(&without_memory, &current);
+            memory.sent = current;
+            session = None;
+        }
+        accepted.extend(directions.iter().cloned());
+        let (prompt, image_paths) = fallback_input(
+            &request,
+            session.is_some(),
+            if session.is_some() {
+                directions
+            } else {
+                accepted.clone()
+            },
+        );
         spec.args = codex_exec::Options {
             authority: authority.clone(),
             extensions: spec.cwd.to_string_lossy().into_owned(),

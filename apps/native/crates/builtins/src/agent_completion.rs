@@ -463,7 +463,8 @@ pub(crate) fn poll(
                             .panel
                             .session(&run.thread)
                             .is_ok_and(|session| session.computer_consent);
-                    let (memory, marks) = crate::agent_context::memory_sent(kernel, &run.project);
+                    let ((memory, marks), epoch) =
+                        crate::agent_context::memory_snapshot(kernel, &run.project);
                     let signed_in = link.environment().map(|environment| {
                         pm_agents::workspace::sign_in_mark(
                             &environment.profile,
@@ -492,7 +493,25 @@ pub(crate) fn poll(
                                     .ok_or_else(|| {
                                         "Original provider environment is unavailable".into()
                                     })
-                                    .and_then(|e| launch::launch_repair(&e, request, resume))
+                                    .and_then(|e| {
+                                        launch::launch_prepared(
+                                            &e,
+                                            request,
+                                            resume,
+                                            launch::LaunchContext {
+                                                automated: true,
+                                                fallback_memory: Some(
+                                                    crate::agent_context::fallback_memory(
+                                                        kernel,
+                                                        &run.project,
+                                                        memory,
+                                                        epoch,
+                                                    ),
+                                                ),
+                                                ..Default::default()
+                                            },
+                                        )
+                                    })
                             })
                     };
                     run.repairs += 1;

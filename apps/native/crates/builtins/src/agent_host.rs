@@ -959,6 +959,33 @@ fn aero_memory_record(
     pm_agents::runtime::atomic_write(&file, bytes.as_bytes())
         .map_err(|error| format!("Aero's memory record couldn't be saved: {error}"))
 }
+pub(crate) fn aero_relaunch(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    aero_reset_if_needed(profile, request, marks, true).map_err(|e| e.to_string())?;
+    aero_memory_sent(profile, request, marks)
+}
+fn relaunch_directed(
+    environment: &Environment,
+    mut request: Request,
+    kernel: &KernelHandle,
+    project: &str,
+) -> Result<pm_agents::transport::Handle, Error> {
+    let ((memory, marks), epoch) = crate::agent_context::memory_snapshot(kernel, project);
+    request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
+    if request.provider == Provider::Aero {
+        aero_relaunch(&environment.profile, &request, &marks).map_err(Error::Host)?;
+    }
+    let context = launch::LaunchContext {
+        fallback_memory: Some(crate::agent_context::fallback_memory(
+            kernel, project, memory, epoch,
+        )),
+        ..Default::default()
+    };
+    launch::launch_prepared(environment, request, None, context).map_err(Error::Host)
+}
 /// A process of the thread's Aero session is sent these notes: its journal
 /// holds them from now on, and its turn may read or keep more until it ends
 /// (`aero_memory_ended`). A process that can't record them doesn't start.
@@ -992,6 +1019,14 @@ fn aero_turn_starts_anew(
     request: &Request,
     marks: &std::collections::BTreeSet<String>,
 ) -> Result<bool, Error> {
+    aero_reset_if_needed(profile, request, marks, false)
+}
+fn aero_reset_if_needed(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+    relaunching: bool,
+) -> Result<bool, Error> {
     let (Some(project), Some(file)) = (
         request.project.as_deref(),
         aero_memory_file(profile, request),
@@ -1000,7 +1035,8 @@ fn aero_turn_starts_anew(
     };
     let (_, scope) = pm_agents::launch::aero_session(profile, project, &request.workspace);
     if pm_agents::aero::has_history(&scope).map_err(Error::Host)? {
-        if let Ok(Some((seen, false))) = aero_memory_read(&file)
+        if let Ok(Some((seen, open))) = aero_memory_read(&file)
+            && (!open || relaunching)
             && seen.is_subset(marks)
         {
             return Ok(false);
@@ -1214,9 +1250,9 @@ pub(crate) fn dispatch_effect(
     }
     // Every harness starts from what the project remembers now. The request
     // kept for recovery and repairs never holds it: it joins at launch.
-    let (memory, marks) = match &effect.kind {
+    let ((memory, marks), memory_epoch) = match &effect.kind {
         EffectKind::Send { .. } => {
-            crate::agent_context::memory_sent(kernel, &effect.target.project)
+            crate::agent_context::memory_snapshot(kernel, &effect.target.project)
         }
         _ => Default::default(),
     };
@@ -1401,13 +1437,18 @@ pub(crate) fn dispatch_effect(
                             .map(str::to_owned)
                     });
                     let start = || {
-                        match retry_of {
-                            Some(run) if request.provider == Provider::Aero => {
-                                launch::launch_trying_again(&environment, request, run)
-                            }
-                            _ => launch::launch_resuming(&environment, request, resume),
-                        }
-                        .map_err(Error::Host)
+                        let context = launch::LaunchContext {
+                            retry_of,
+                            fallback_memory: Some(crate::agent_context::fallback_memory(
+                                kernel,
+                                &effect.target.project,
+                                memory,
+                                memory_epoch,
+                            )),
+                            ..Default::default()
+                        };
+                        launch::launch_prepared(&environment, request, resume, context)
+                            .map_err(Error::Host)
                     };
                     if recovery {
                         state
@@ -1541,11 +1582,8 @@ pub(crate) fn dispatch_effect(
                         document,
                     );
                     let kept = request.clone();
-                    request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
-                    if request.provider == Provider::Aero {
-                        aero_memory_sent(&environment.profile, &request, &marks)
-                            .map_err(Error::Host)?;
-                    }
+                    let restart_memory = kernel.clone();
+                    let project = effect.target.project.clone();
                     let before = Before {
                         run: kept.run.clone(),
                         completion: state.completion.original_of(&kept.run),
@@ -1558,7 +1596,7 @@ pub(crate) fn dispatch_effect(
                         now(),
                         told,
                         Box::new(move || {
-                            launch::launch(&environment, request).map_err(Error::Host)
+                            relaunch_directed(&environment, request, &restart_memory, &project)
                         }),
                     )?;
                     // Only what it kept before the batch is kept; a restart
@@ -3328,6 +3366,31 @@ mod tests {
         std::fs::write(journal.join("events"), "1 1 []\n").unwrap();
         std::fs::write(journal.join("context.json"), "{}").unwrap();
         std::fs::write(journal.join("run1-prompt.input"), "\"asked\"").unwrap();
+    }
+    #[test]
+    fn an_aero_relaunch_rechecks_the_open_turns_memory_before_sending() {
+        let profile = tempfile::tempdir().unwrap();
+        let profile = profile.path();
+        let mut request = aero_request(profile);
+        for thread in ["thread", "subagent-child"] {
+            request.workspace = profile.join(thread);
+            let (_, journal) = launch::aero_session(profile, "p", &request.workspace);
+            aero_memory_sent(profile, &request, &marks(&["n1"])).unwrap();
+            talk(&journal);
+            aero_relaunch(profile, &request, &marks(&["n1", "n2"])).unwrap();
+            assert!(journal.join("events").exists());
+            aero_relaunch(profile, &request, &marks(&["n2"])).unwrap();
+            assert!(!pm_agents::aero::has_history(&journal).unwrap());
+            let record = aero_memory_file(profile, &request).unwrap();
+            assert_eq!(
+                aero_memory_read(&record).unwrap(),
+                Some((marks(&["n2"]), true))
+            );
+            talk(&journal);
+            std::fs::remove_file(&record).unwrap();
+            aero_relaunch(profile, &request, &marks(&["n2"])).unwrap();
+            assert!(!pm_agents::aero::has_history(&journal).unwrap());
+        }
     }
     /// Subagent 3: Aero keeps a thread in its own journal, so a note it was
     /// sent and the person then removed stayed in what the next turn saw.

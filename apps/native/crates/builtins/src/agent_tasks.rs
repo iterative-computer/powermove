@@ -529,28 +529,32 @@ impl Tasks {
         runs.inject(root, task_event(root, task));
     }
     fn launch(&mut self, root: &str, request: Request) -> Result<Handle, String> {
-        let request = self.remembering(root, request);
+        let (request, context) = self.remembering(root, request)?;
         let environment = self
             .environment
             .as_ref()
             .ok_or("Agent provider or native action service is unavailable")?;
-        launch::launch(environment, request)
+        launch::launch_prepared(environment, request, None, context)
     }
     /// Every process starts from what the project remembers now; the request
     /// kept for later turns never holds it. What a panel run's process is
     /// sent counts as its session's (`exposed`).
-    fn remembering(&mut self, root: &str, mut request: Request) -> Request {
+    fn remembering(
+        &mut self,
+        root: &str,
+        mut request: Request,
+    ) -> Result<(Request, launch::LaunchContext), String> {
+        let mut context = launch::LaunchContext::default();
         if let Some(kernel) = &self.kernel
             && let Some(state) = self.roots.get(root)
         {
-            let (memory, marks) = crate::agent_context::memory_sent(kernel, &state.project);
+            let ((memory, marks), epoch) =
+                crate::agent_context::memory_snapshot(kernel, &state.project);
             request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
-            // A panel run's record is open from its launch until it settles,
-            // with these as exposure then; a task's is never read.
             if request.provider == pm_agents::Provider::Aero
                 && let Some(environment) = &self.environment
             {
-                let _ = crate::agent_host::aero_memory_sent(&environment.profile, &request, &marks);
+                crate::agent_host::aero_relaunch(&environment.profile, &request, &marks)?;
             }
             if request.run == root {
                 self.exposed
@@ -558,8 +562,14 @@ impl Tasks {
                     .or_default()
                     .extend(marks);
             }
+            context.fallback_memory = Some(crate::agent_context::fallback_memory(
+                kernel,
+                &state.project,
+                memory,
+                epoch,
+            ));
         }
-        request
+        Ok((request, context))
     }
     /// The notes a panel run's later processes were sent since this was last
     /// asked.
@@ -615,7 +625,7 @@ impl Tasks {
             // Tasks inherit their parent's project.
             project: base.project.clone(),
         };
-        let handle = launch::launch(&environment, self.remembering(root, child.clone()))?;
+        let handle = self.launch(root, child.clone())?;
         self.children.push(Child {
             thread: thread.into(),
             run,

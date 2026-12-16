@@ -278,6 +278,13 @@ latest run. It no longer starts from zero on every message.
   stage stay. The turn then starts a new conversation, as a thread's first
   Aero turn does, with the thread so far after the person's words (EARLIER IN
   THIS THREAD, a host section).
+- A direction restart, a continuation after tasks, and a task's next Aero
+  process also check those marks before reopening the journal. They can use an
+  open record from the same turn, but if its notes no longer match, they
+  discard the conversation and use the supplied request and directions.
+  Codex and Claude task continuations and direction restarts start fresh.
+  Codex's legacy CLI fallback also drops its session when project memory
+  changes, and sends the current notes with the request and directions.
 - Each request an Aero run is launched with is an input of its own
   (`<run>-prompt-<hash of the request>` in its journal). The host launches a
   run again with new words: a direction that restarts its turn, a

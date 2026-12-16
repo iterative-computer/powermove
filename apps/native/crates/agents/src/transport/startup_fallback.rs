@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone)]
 pub(crate) struct Direction {
     pub prompt: String,
     pub images: Vec<String>,

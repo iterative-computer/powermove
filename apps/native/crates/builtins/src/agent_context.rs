@@ -98,17 +98,44 @@ pub fn memory_sent(
     kernel: &KernelHandle,
     project: &str,
 ) -> (String, std::collections::BTreeSet<String>) {
-    memory_document(kernel, project)
-        .map(|document| {
-            (
-                context::memory(&document).unwrap_or_default(),
-                context::memory_marks(&document),
-            )
+    memory_snapshot(kernel, project).0
+}
+pub(crate) type MemoryEpoch = Option<(u64, u64)>;
+pub(crate) fn memory_snapshot(
+    kernel: &KernelHandle,
+    project: &str,
+) -> ((String, std::collections::BTreeSet<String>), MemoryEpoch) {
+    kernel
+        .published(project)
+        .and_then(|p| {
+            let document = memory_document(&p)?;
+            Some((
+                (
+                    context::memory(&document).unwrap_or_default(),
+                    context::memory_marks(&document),
+                ),
+                Some((p.snapshot.doc_id, p.metadata_revision)),
+            ))
         })
         .unwrap_or_default()
 }
-fn memory_document(kernel: &KernelHandle, project: &str) -> Option<Value> {
-    let p = kernel.published(project)?;
+pub(crate) fn fallback_memory(
+    kernel: &KernelHandle,
+    project: &str,
+    sent: String,
+    mut epoch: MemoryEpoch,
+) -> pm_agents::launch::FallbackMemory {
+    let kernel = kernel.clone();
+    let project = project.to_owned();
+    pm_agents::launch::FallbackMemory {
+        sent,
+        refresh: Box::new(move || {
+            let ((memory, _), now) = memory_snapshot(&kernel, &project);
+            (std::mem::replace(&mut epoch, now) != now).then_some(memory)
+        }),
+    }
+}
+fn memory_document(p: &Published) -> Option<Value> {
     let root = p.snapshot.root()?;
     let field = |key: &str| {
         root.get(key)
