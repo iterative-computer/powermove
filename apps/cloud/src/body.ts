@@ -9,26 +9,45 @@ import { V2Error } from './v2-error';
 export const AERO_BODY_BYTES = 32 * 1024 * 1024;
 export const WEBHOOK_BODY_BYTES = 512 * 1024;
 
-/** A request's body as bytes, at most `max`; `tooLarge` (413 `too_large` by default) past that. */
-export async function readBytesLimited(request: Request, max: number, tooLarge = () => new V2Error(413, 'too_large')): Promise<Uint8Array<ArrayBuffer>> {
+/** A body as bytes, at most `max`; `tooLarge` (413 `too_large` by default) past that.
+    `reserve` can reject an allocation, counting both buffers if they temporarily overlap.
+    A budgeted reader goes straight to the cap once it outgrows a small buffer. */
+export async function readBytesLimited(request: Pick<Request, 'headers' | 'body'>, max: number,
+  tooLarge: () => Error = () => new V2Error(413, 'too_large'), reserve?: (capacity: number) => void): Promise<Uint8Array<ArrayBuffer>> {
   const declared = request.headers.get('content-length');
-  if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > max)) throw tooLarge();
   const body = request.body;
+  if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > max)) {
+    void body?.cancel().catch(() => {});
+    throw tooLarge();
+  }
   if (!body) return new Uint8Array(0);
   const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
+  let bytes = new Uint8Array(0);
   let size = 0;
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > max) { await reader.cancel().catch(() => {}); throw tooLarge(); }
-    chunks.push(value);
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return bytes.subarray(0, size);
+      const next = size + value.byteLength;
+      if (next > max) throw tooLarge();
+      if (next > bytes.byteLength) {
+        const grow = Math.max(next, bytes.byteLength * 2, 1024);
+        const capacity = reserve && grow > 1024 * 1024 ? max : Math.min(max, grow);
+        reserve?.(bytes.byteLength + capacity);
+        const grown = new Uint8Array(capacity);
+        grown.set(bytes.subarray(0, size));
+        bytes = grown;
+        reserve?.(capacity);
+      }
+      bytes.set(value, size);
+      size = next;
+    }
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
   }
-  const all = new Uint8Array(size);
-  let at = 0;
-  for (const chunk of chunks) { all.set(chunk, at); at += chunk.byteLength; }
-  return all;
 }
 
 /** The body as text, at most `max` bytes; 413 past that. */
