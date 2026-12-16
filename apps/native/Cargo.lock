@@ -6224,6 +6224,7 @@ dependencies = [
  "pm-runtime-v8",
  "pm-scene3d",
  "pm-shell",
+ "pm-storyboard",
  "pm-text",
  "png",
  "regex",

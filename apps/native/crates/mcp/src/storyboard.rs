@@ -2,9 +2,10 @@
 //! references, frames, arrows and comments on a canvas), read, seen and
 //! edited through the app's StoryboardStore. The app owns every open board
 //! and implements [`StoryboardHost`]; MCP speaks JSON to it in the
-//! storyboard document format (pm-storyboard's), so nothing here depends on
-//! the model crate's types. `pm.storyboard` in scripts and the
-//! `storyboard_*` host tools are this one implementation.
+//! storyboard document format; its flow, footage and outline are read from
+//! the document with pm-storyboard unless the host answers them itself.
+//! `pm.storyboard` in scripts and the `storyboard_*` host tools are this
+//! one implementation.
 use crate::{Error, Result, catalog};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -148,19 +149,75 @@ pub trait StoryboardHost: Send + Sync {
         let op = json!({"op": "resolve", "comment": thread, "resolved": resolved});
         self.edit(board, &[op], author)
     }
-    /// Every footage element and YouTube download, in flow order, with its
-    /// absolute file path and media facts (duration, size, frame rate,
-    /// sound, in/out): `[{element, type, path, duration, width, height, fps,
-    /// audio, in?, out?, frame?, url?, download?}]`. A YouTube element not
-    /// downloaded yet has no path and says why in `download`.
-    fn footage(&self, board: &Board) -> Result<Value>;
-    /// The order a reader follows, as the document's flow gives it:
+    /// Every footage element and downloaded YouTube video, in flow order,
+    /// with its absolute file path and media facts: see [`footage`].
+    fn footage(&self, board: &Board) -> Result<Value> {
+        Ok(footage(&document(self.get(board)?)?))
+    }
+    /// The order a reader follows, as pm-storyboard's flow gives it:
     /// `{order: [ids], steps: [{id, contents: [ids], next: [{to, arrow,
     /// label?}], connected}]}`, frames as steps and ties in reading order.
-    fn flow(&self, board: &Board) -> Result<Value>;
+    fn flow(&self, board: &Board) -> Result<Value> {
+        let flow = pm_storyboard::flow::flow(&document(self.get(board)?)?);
+        Ok(serde_json::to_value(flow).unwrap_or(Value::Null))
+    }
     /// A concise outline for an agent: frames, footage, text and open
     /// comments in flow order.
-    fn describe(&self, board: &Board) -> Result<String>;
+    fn describe(&self, board: &Board) -> Result<String> {
+        Ok(pm_storyboard::flow::describe(&document(self.get(board)?)?))
+    }
+}
+
+/// A document a host answered, as pm-storyboard reads it.
+fn document(value: Value) -> Result<pm_storyboard::Document> {
+    pm_storyboard::Document::from_value(value)
+        .map_err(|e| rejected(format!("This storyboard can't be read: {e}")))
+}
+
+/// Every footage element and YouTube video with its media downloaded, in
+/// the order a reader follows the board: `[{element, type, path, duration?,
+/// width?, height?, fps?, audio?, in?, out?, frame?, url?}]`.
+pub fn footage(document: &pm_storyboard::Document) -> Value {
+    use pm_storyboard::{Download, Kind};
+    let order = pm_storyboard::flow::flow(document).order;
+    let clips = order
+        .into_iter()
+        .filter_map(|id| document.element(id))
+        .filter_map(|element| {
+            let (kind, media, trim, url) = match &element.kind {
+                Kind::Footage(clip) => (
+                    "footage",
+                    &clip.media,
+                    (clip.in_point, clip.out_point),
+                    None,
+                ),
+                Kind::Youtube(video) if video.download == Download::Ready => (
+                    "youtube",
+                    video.media.as_ref()?,
+                    (None, None),
+                    Some(&video.url),
+                ),
+                _ => return None,
+            };
+            let mut clip = json!({"element": element.id, "type": kind, "path": media.path});
+            let facts = [
+                ("duration", media.duration.map(Value::from)),
+                ("width", media.width.map(Value::from)),
+                ("height", media.height.map(Value::from)),
+                ("fps", media.fps.map(Value::from)),
+                ("audio", media.audio.map(Value::from)),
+                ("in", trim.0.map(Value::from)),
+                ("out", trim.1.map(Value::from)),
+                ("frame", element.frame.map(|frame| json!(frame))),
+                ("url", url.map(|url| json!(url))),
+            ];
+            for (name, value) in facts.into_iter().filter_map(|(n, v)| Some((n, v?))) {
+                clip[name] = value;
+            }
+            Some(clip)
+        })
+        .collect();
+    Value::Array(clips)
 }
 
 /// No such board, or none open: say how to get one.
@@ -191,7 +248,7 @@ pub fn tools() -> Vec<Value> {
     vec![
         json!({
             "name": "storyboard_read",
-            "description": "Read a Powermove Storyboard, the person's plan for an edit (footage, references, frames, arrows, comments). read: \"document\" (default) the whole JSON document; \"summary\" {summary}, a concise outline; \"flow\" {flow}, its elements in arrow order; \"footage\" {footage}, every clip and YouTube download in flow order with its absolute path and media facts; \"boards\" {boards}, the open and recent storyboards.",
+            "description": "Read a Powermove Storyboard, the person's plan for an edit (footage, references, frames, arrows, comments). read: \"document\" (default) the whole JSON document; \"summary\" {summary}, a concise outline; \"flow\" {flow}, its elements in arrow order; \"footage\" {footage}, every clip and downloaded YouTube video in flow order with its absolute path and media facts; \"boards\" {boards}, the open and recent storyboards.",
             "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
                 "board": board,
                 "read": {"type": "string", "enum": ["document", "summary", "flow", "footage", "boards"]}
@@ -210,7 +267,7 @@ pub fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "storyboard_edit",
-            "description": "Edit a Powermove Storyboard with ops, applied together as one Undo step on the board and shown live in its open canvas: add {element, index?}, update {id, set}, remove {id}, move {ids, dx, dy}, resize {id, x, y, w, h}, order {id, to}, frame {ids, frame}, rename {name}. The board is the person's brief: change it only when they ask. Returns {applied, touched, undo}; an op that can't apply refuses them all and says why.",
+            "description": "Edit a Powermove Storyboard with ops, applied together as one Undo step on the board and shown live in its open canvas: add {element, index?}, update {id, set}, remove {id}, move {ids, dx, dy}, resize {id, x, y, w, h}, order {id, to}, frame {ids, frame}, rename {name}, and comment {on, text}, reply {comment, text}, resolve {comment, resolved?}, anchor {comment, on}, signed with your name. The board is the person's brief: change it only when they ask. Returns {applied, touched, undo}; an op that can't apply refuses them all and says why.",
             "inputSchema": {"type": "object", "additionalProperties": false, "required": ["ops"], "properties": {
                 "board": board,
                 "ops": {"type": "array", "minItems": 1, "maxItems": 500, "items": {"type": "object"}}
@@ -229,6 +286,10 @@ pub fn tools() -> Vec<Value> {
         }),
     ]
 }
+
+/// Ops the canvas and its Undo use that agents never send: they restore
+/// elements and threads whole, or change the board's AI and viewport.
+const HOST_ONLY: [&str; 4] = ["put", "thread", "model", "view"];
 
 /// A comment or reply op as the agent wrote it: its author is always the
 /// agent, whoever the op names.
@@ -286,6 +347,16 @@ pub fn call(
             ]))
         }
         "storyboard_edit" => {
+            if let Some(op) = args["ops"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|op| op["op"].as_str().filter(|name| HOST_ONLY.contains(name)))
+            {
+                return Err(rejected(format!(
+                    "The {op} op is the canvas's own and agents can't use it: add, update, remove, move, resize, order, frame, comment, reply, resolve, anchor and rename are yours."
+                )));
+            }
             let ops: Vec<Value> = args["ops"]
                 .as_array()
                 .map_or(&[][..], Vec::as_slice)
@@ -469,6 +540,77 @@ mod tests {
             name: "ENT".into(),
         };
         assert_eq!(Some(Board::linked(link)), linked());
+    }
+
+    /// A host that answers only the document, as the app's store does.
+    struct Store;
+    impl StoryboardHost for Store {
+        fn list(&self) -> Result<Value> {
+            Ok(json!([]))
+        }
+        fn get(&self, _: &Board) -> Result<Value> {
+            Ok(serde_json::from_str(include_str!(
+                "../../storyboard/tests/fixtures/ent.pmstoryboard"
+            ))
+            .unwrap())
+        }
+        fn view(&self, _: &Board, _: &Target, _: Option<u32>) -> Result<View> {
+            Err(not_found("No canvas."))
+        }
+        fn edit(&self, _: &Board, _: &[Value], _: &Author) -> Result<Value> {
+            Err(rejected("Read only."))
+        }
+    }
+
+    #[test]
+    fn flow_footage_and_the_outline_come_from_the_document_by_default() {
+        let read = |what: &str| {
+            call(
+                &Store,
+                "storyboard_read",
+                &json!({"read": what}),
+                None,
+                &codex(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            read("footage"),
+            json!({"footage": [{
+                "element": "a1B2c3D4", "type": "footage", "path": "/Volumes/Shoot/ENT/arrival.mov",
+                "duration": 12.48, "width": 3840, "height": 2160, "fps": 23.976, "audio": true,
+                "in": 2.0, "out": 8.5, "frame": "F0rm1d00"
+            }]})
+        );
+        let flow = read("flow");
+        assert_eq!(flow["flow"]["steps"][0]["id"], "F0rm1d00");
+        assert_eq!(
+            flow["flow"]["steps"][0]["next"],
+            json!([{"to": "F0rm2d00", "arrow": "arr0w001", "label": "the knock"}])
+        );
+        assert_eq!(flow["flow"]["order"][0], "F0rm1d00");
+        assert_eq!(
+            read("summary")["summary"],
+            include_str!("../../storyboard/tests/fixtures/ent.describe.txt")
+        );
+    }
+
+    #[test]
+    fn the_canvas_own_ops_are_refused_before_the_store_sees_them() {
+        let host = Fake::default();
+        for op in ["put", "thread", "model", "view"] {
+            let refused = call(
+                &host,
+                "storyboard_edit",
+                &json!({"ops": [{"op": "rename", "name": "ENT"}, {"op": op}]}),
+                None,
+                &codex(),
+            )
+            .unwrap_err();
+            assert_eq!(refused.code, "storyboard_rejected");
+            assert!(refused.message.starts_with(&format!("The {op} op")));
+        }
+        assert!(host.calls.lock().unwrap().is_empty());
     }
 
     #[test]

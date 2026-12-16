@@ -867,7 +867,7 @@ declare namespace pm {
     function describe(options?: StoryboardOptions): Promise<string>;
     /** Elements in arrow order (a frame and its contents as one unit, ties in reading order). */
     function flow(options?: StoryboardOptions): Promise<StoryboardFlow>;
-    /** Every footage element and YouTube download in flow order, with its absolute file and media facts: import these (pm.media.add) and watch and listen to them (pm.media.understand) before you cut. A download not ready has a null path. */
+    /** Every footage element and YouTube download in flow order, with its absolute file and media facts: import these (pm.media.add) and watch and listen to them (pm.media.understand) before you cut. A YouTube video not downloaded yet is left out (describe() lists it). */
     function footage(options?: StoryboardOptions): Promise<StoryboardFootage[]>;
     /** See the board as the person does: the whole board, one frame, one element or a region [x, y, w, h] in canvas units, at most `width` pixels wide (default 1600). pm.show the frame to look at it. */
     function view(options?: StoryboardViewOptions): Promise<FrameHandle>;
@@ -1981,4 +1981,4 @@ type StoryboardOp =
 interface StoryboardEdited { applied: number; touched: string[]; undo: string }
 /** The order a reader follows: along the arrows, then top to bottom and left to right. `order` is every element but arrows; `steps` are the frames and the elements in no frame, each with its contents and the arrows leading on. */
 interface StoryboardFlow { order: string[]; steps: { id: string; contents: string[]; next: { to: string; arrow: string; label?: string }[]; connected: boolean }[] }
-interface StoryboardFootage { element: string; type: "footage" | "youtube"; path: string | null; duration?: Seconds; width?: number; height?: number; fps?: number; audio?: boolean; in?: Seconds; out?: Seconds; frame?: string; url?: string; download?: "none" | "downloading" | "ready" | "failed" }
+interface StoryboardFootage { element: string; type: "footage" | "youtube"; path: string; duration?: Seconds; width?: number; height?: number; fps?: number; audio?: boolean; in?: Seconds; out?: Seconds; frame?: string; url?: string }
