@@ -1,0 +1,41 @@
+[package]
+name = "pm-storyboard-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "=1.0.150"
+sha2 = "=0.10.9"
+libc = "=0.2.186"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = "0.33"
+foreign-types = "0.5"
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+objc2 = "0.6.4"
+objc2-foundation = "0.3.2"
+objc2-core-foundation = { version = "0.3.2", features = ["CFBase", "CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString", "CFURL", "CFArray"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBase", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage", "CGGeometry", "CGDataProvider"] }
+objc2-image-io = { version = "0.3.2", default-features = false, features = ["std", "CGImageSource", "CGImageDestination", "CGImageProperties", "objc2-core-graphics"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "CMBase", "CMTime", "CMTimeRange", "CMFormatDescription", "CMSync"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-metal", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferIOSurface", "CVMetalTexture", "CVMetalTextureCache", "CVReturn"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice", "MTLTexture", "MTLResource", "MTLPixelFormat", "MTLTypes", "MTLAllocation"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CABase", "objc2-core-foundation"] }
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-core-media", "objc2-core-video", "objc2-core-graphics", "AVAsset", "AVAssetTrack", "AVAssetImageGenerator", "AVAssetExportSession", "AVAsynchronousKeyValueLoading", "AVComposition", "AVCompositionTrack", "AVMediaFormat", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "AVVideoSettings", "AVAudioMix", "AVBase", "AVAssetTrackSegment", "AVVideoComposition", "AVMediaSelection", "AVTime", "AVError"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core", "NSWorkspace", "NSImage", "NSImageRep", "NSGraphicsContext", "NSView", "NSResponder", "NSApplication", "NSRunningApplication", "NSWindow", "NSGraphics"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKWebViewConfiguration", "WKSnapshotConfiguration", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKWebsiteDataStore", "WKPreferences", "WKWebpagePreferences", "WKUIDelegate", "WKFrameInfo", "WKWindowFeatures", "WKContentWorld", "WKError"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[test]]
+name = "media"
+harness = false
+
+[[bin]]
+name = "storyboard-media-bench"
+path = "src/bin/storyboard-media-bench.rs"
