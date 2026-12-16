@@ -177,6 +177,10 @@ pub struct MenuState {
     /// Recent projects (library id, name), newest first: the project
     /// name's menu lists them.
     pub recent: Vec<(String, String)>,
+    /// A storyboard is in front: every menu dims the project's rows, and
+    /// the Edit and View rows the board answers act on it
+    /// (`menu::with_storyboard`).
+    pub storyboard: bool,
 }
 /// The editor window commands should go to: the key window, else the main window
 /// (a key palette/field-menu child panel is not an editor window), else the
@@ -370,6 +374,21 @@ fn key_field_editing() -> bool {
         })
 }
 fn active_send(command: Command) {
+    // A row picked with a storyboard in front: the board answers its Edit
+    // and View rows, and the project's rows behind it go nowhere.
+    let command = if active_state().storyboard {
+        match menu::with_storyboard(&command.name) {
+            menu::WithStoryboard::Board => Command {
+                name: menu::STORYBOARD_EDIT.into(),
+                args: vec![command.name.into()],
+                token: None,
+            },
+            menu::WithStoryboard::Project => return,
+            menu::WithStoryboard::App => command,
+        }
+    } else {
+        command
+    };
     if let Some(n) = editor_window_number() {
         ROUTES.with(|r| {
             if let Some(tx) = r.borrow().get(&n) {
@@ -1503,7 +1522,9 @@ define_class!(
                 let workspace_history = if let Some(index) =
                     ["contextUndo", "contextRedo"].iter().position(|&n| n == name)
                 {
-                    let field = sheet || key_field_editing();
+                    // A field's history, or a storyboard's, has no names:
+                    // the plain verb.
+                    let field = sheet || key_field_editing() || state.storyboard;
                     let workspace = !field && state.workspace_history[index];
                     history_title(item, index, field, workspace, state.interface_history[index]);
                     workspace
@@ -1512,15 +1533,21 @@ define_class!(
                 };
                 let beside = !sheet
                     || (menu::runs_beside_sheet(name, key_field_editing()) && field_can(name));
-                // Menus that dim by state (`STATEFUL_MENUS`); the others only
-                // for a sheet.
                 // SAFETY: the item's own menu, read on the main thread.
-                let stateful = unsafe { item.menu() }.is_some_and(|m| {
-                    let title = m.title().to_string();
-                    STATEFUL_MENUS.contains(&title.as_str())
-                        || menu::DISPLAY_ONLY.contains(&title.as_str())
-                });
-                beside && (workspace_history || !(stateful && state.disabled.contains(name)))
+                let title = unsafe { item.menu() }.map(|m| m.title().to_string()).unwrap_or_default();
+                // Menus that dim by state (`STATEFUL_MENUS`), and every menu
+                // while a storyboard is in front; the others only for a sheet.
+                let stateful = state.storyboard
+                    || STATEFUL_MENUS.contains(&title.as_str())
+                    || menu::DISPLAY_ONLY.contains(&title.as_str());
+                // A storyboard answers its rows in Edit and View (Layer's
+                // Delete is the project's).
+                let elsewhere = state.storyboard
+                    && menu::STORYBOARD_ROWS.contains(&name.as_str())
+                    && !matches!(title.as_str(), "Edit" | "View");
+                beside
+                    && !elsewhere
+                    && (workspace_history || !(stateful && state.disabled.contains(name)))
             } else {
                 // A row built when its menu opens (a panel, a workspace, a
                 // layer kind) names its command; a sheet holds it too.

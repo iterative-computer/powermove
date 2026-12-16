@@ -1841,6 +1841,21 @@ impl Editor {
     }
     fn menu_state(&self, cx: &App) -> MenuState {
         let panels = self.panels(cx);
+        let storyboard = self
+            .integration
+            .as_ref()
+            .is_some_and(|i| i.storyboard_in_front(cx));
+        let mut disabled = self
+            .integration
+            .as_ref()
+            .map(|i| i.disabled(cx))
+            .unwrap_or_default();
+        // A storyboard in front: the project's rows dim, and the rows the
+        // board answers stay lit, whatever the project behind it can do.
+        if storyboard {
+            disabled.extend(crate::menu::storyboard_dims().iter().cloned());
+            disabled.retain(|c| !crate::menu::STORYBOARD_ROWS.contains(&c.as_str()));
+        }
         MenuState {
             palette_effects: self
                 .integration
@@ -1867,11 +1882,7 @@ impl Editor {
             sidebar: self.dock_visible("left"),
             inspector: self.dock_visible("right"),
             tool: self.tool.clone(),
-            disabled: self
-                .integration
-                .as_ref()
-                .map(|i| i.disabled(cx))
-                .unwrap_or_default(),
+            disabled,
             workspace_history: [false; 2],
             interface_history: [false; 2],
             transition_refusal: self
@@ -1888,6 +1899,7 @@ impl Editor {
                 .as_ref()
                 .map(|i| i.recent(cx))
                 .unwrap_or_default(),
+            storyboard,
         }
     }
     fn menu_state_with_focus(&self, window: &Window, cx: &App) -> MenuState {
@@ -2419,6 +2431,21 @@ impl Editor {
         }
     }
     pub fn command(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
+        // A storyboard in front has the keyboard: a key the keymap gives the
+        // project behind it declines, so it goes on to the board's canvas.
+        if let Some(token) = cmd.token
+            && !cmd.name.starts_with("shell")
+            && !crate::menu::storyboard_keeps_key(&cmd.name)
+            && self
+                .integration
+                .as_ref()
+                .is_some_and(|i| i.storyboard_in_front(cx))
+        {
+            if let Some(host) = &self.host {
+                host.borrow_mut().resolve(token, false);
+            }
+            return;
+        }
         if let Some(id) = cmd.name.strip_prefix("dockContent:") {
             if self.layout.find(id).is_some()
                 && let Some(height) = cmd

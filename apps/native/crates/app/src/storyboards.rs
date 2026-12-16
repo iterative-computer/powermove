@@ -458,6 +458,47 @@ impl Controller {
         self.pages.shown.as_deref().is_some_and(|id| path_of(id).is_some())
     }
 
+    /// An Edit or View row of the menu bar with a storyboard in front
+    /// (`storyboard.edit`): a field being typed in takes the Edit rows
+    /// first, as it does over a project; the rest act on the board.
+    pub(crate) fn storyboard_edit(&mut self, row: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if row.starts_with("context") && self.host.borrow().system(row) {
+            return true;
+        }
+        let Some(canvas) = self
+            .pages
+            .shown
+            .as_ref()
+            .and_then(|id| self.storyboards.get(id))
+            .and_then(|page| page.canvas.clone())
+        else {
+            return false;
+        };
+        // Words being typed on the board, or a comment: only the zoom rows
+        // reach past them, so Delete never takes the element being typed in.
+        let typing = canvas.read(cx).editing().is_some() || canvas.read(cx).composing();
+        if typing && !matches!(row, "zoomIn" | "zoomOut" | "actualSize" | "fitComposition") {
+            return true;
+        }
+        canvas.update(cx, |c, cx| match row {
+            "contextUndo" => c.undo(cx),
+            "contextRedo" => c.redo(cx),
+            "contextCut" => c.cut(cx),
+            "contextCopy" => c.copy(cx),
+            "contextPaste" => c.paste(window, cx),
+            "delete" => c.delete_selection(cx),
+            "contextSelectAll" => c.select_all(cx),
+            "deselect" => c.select_none(cx),
+            "duplicate" => c.duplicate(cx),
+            "zoomIn" => c.zoom_step(false, cx),
+            "zoomOut" => c.zoom_step(true, cx),
+            "actualSize" => c.zoom_actual(cx),
+            "fitComposition" => c.zoom_fit(cx),
+            _ => {}
+        });
+        true
+    }
+
     /// The storyboard page showing, and its board.
     fn shown_storyboard(&self) -> Option<(String, Entity<Board>)> {
         let id = self.pages.shown.clone()?;

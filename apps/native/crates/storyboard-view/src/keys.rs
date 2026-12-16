@@ -256,6 +256,14 @@ impl Canvas {
         cx.notify();
     }
 
+    /// Selects nothing (Edit ▸ Deselect All).
+    pub fn select_none(&mut self, cx: &mut Context<Self>) {
+        if !self.selected.is_empty() {
+            self.selected.clear();
+            cx.notify();
+        }
+    }
+
     /// Removes the selection (a frame takes its elements), as one undo step.
     pub fn delete_selection(&mut self, cx: &mut Context<Self>) {
         let doc = self.board.read(cx).shared();

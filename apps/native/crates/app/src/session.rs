@@ -825,6 +825,9 @@ impl pm_shell::integration::Integration for Bridge {
     fn home_under_toolbar(&self, cx: &App) -> bool {
         self.0.read(cx).storyboard_in_front()
     }
+    fn storyboard_in_front(&self, cx: &App) -> bool {
+        self.0.read(cx).storyboard_in_front()
+    }
     fn action_toast(&self, cx: &mut App) -> Option<AnyElement> {
         self.0
             .read(cx)
@@ -5864,6 +5867,11 @@ impl Controller {
             "duplicateStoryboard" => self.duplicate_storyboard(cx),
             "trashStoryboard" => self.trash_storyboard(cx),
             "storyboard.createProject" => self.create_project_from_shown_storyboard(cx),
+            // The Edit and View rows a storyboard in front answers itself.
+            pm_shell::menu::STORYBOARD_EDIT => {
+                let row = cmd.args.first().and_then(|v| v.as_str()).unwrap_or_default();
+                return self.storyboard_edit(row, window, cx);
+            }
             // A storyboard card's Open, in the Agent panel.
             "storyboard.open" => self.open_linked_storyboard(&cmd.args, cx),
             // A mounted page tab (a mash's page bar, Resolve's) switches to

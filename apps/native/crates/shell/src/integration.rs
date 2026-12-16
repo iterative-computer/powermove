@@ -118,6 +118,11 @@ pub trait Integration {
     fn home_under_toolbar(&self, _cx: &App) -> bool {
         false
     }
+    /// A storyboard is in front: it has the keyboard and the Edit menu, and
+    /// the project behind it takes neither (`menu::with_storyboard`).
+    fn storyboard_in_front(&self, _cx: &App) -> bool {
+        false
+    }
     fn action_toast(&self, _cx: &mut App) -> Option<AnyElement> { None }
     /// Work this window paints offscreen in its frames (the pictures of a
     /// storyboard agents asked for): it shows nowhere on screen.
