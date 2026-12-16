@@ -191,26 +191,35 @@ latest run. It no longer starts from zero on every message.
   (`workspace::sign_in_changed`, called from `account.rs`).
 - A recovery launch forgets the thread's sessions and keeps none. It asks the
   saved request again with what the turn was told on the way: each direction
-  it took, live or by restarting it, is saved with that request as it was
-  sent (`Panel::host_accepted_direction`, `nativeRunRequest.directions`) and
-  asked again as NEW DIRECTION, its images with it. A direction that restarts
-  a resumed turn joins them. A direction
-  that restarts a finished turn waiting on its checks drops that check; the new
-  process is checked, repaired and kept as itself
-  (`ProviderRuns::steer` returns whether it restarted;
-  `Coordinator::directed`). Once the host has settled the turn (its checks
-  passed, its session kept, `ProviderRuns::releasing`), until its completion
-  is saved, a failed save and its retry included, a direction never restarts
-  it or reaches its process, from the composer or another thread: it waits to
-  be the next turn. Stop and the window closing leave its result as it
-  finished. A turn stopped after its checks passed keeps no session. The
-  completion is told to the host (settled, notices, sessions) only once it is
-  saved, so a retry never tells it twice.
-- `thread_send` says where a direction went as its dispatch left it, under
-  the same lock (`agent_host::Delivery`): `delivery: "queued"` with no
-  `runId` when it waits to be the next turn, else `live` with the run that
-  took it. A direction that never reached the run is an error to the caller. Composition editor
-  runs keep no session and continue none.
+  it was given, live or by restarting it, is saved with that request as it
+  was sent (`Panel::host_accepted_direction`, `nativeRunRequest.directions`)
+  and asked again as NEW DIRECTION, its images with it. A direction that
+  restarts a resumed turn joins them. One the person is told to send again,
+  after the run refused it and the restart that would carry it failed, is in
+  neither the recovery nor the turn's next restart
+  (`Panel::host_refused_direction`).
+- A saved request is part of its thread, and a project saves every thread in
+  one 32 MiB store. A file's text over 16 KB is saved as the path it was
+  written to in the run's workspace, text files included, and read there
+  (`context::kept_file`, `context::kept_prompt`); a recovery checks those
+  files are there, as it does images. Of the directions, the request keeps
+  the newest that fit 1 MiB, and the recovery says how many it left out
+  (`directionsDropped`).
+- A direction that restarts a finished turn waiting on its checks drops that
+  check; the new process is checked, repaired and kept as itself
+  (`ProviderRuns::steer` returns whether it restarted; `Coordinator::directed`).
+  Once the host has settled the turn (its checks passed, its session kept,
+  `ProviderRuns::releasing`), until its completion is saved, a failed save and
+  its retry included, a direction never restarts it or reaches its process, from
+  the composer or another thread: it waits to be the next turn. Stop and the
+  window closing leave its result as it finished. A turn stopped after its
+  checks passed keeps no session. The completion is told to the host (settled,
+  notices, sessions) only once it is saved, so a retry never tells it twice.
+- `thread_send` says where a direction went as its dispatch left it, under the
+  same lock (`agent_host::Delivery`): `delivery: "queued"` with no `runId` when
+  it waits to be the next turn, else `live` with the run that took it. A
+  direction that never reached the run is an error to the caller. Composition
+  editor runs keep no session and continue none.
 - Aero keeps a thread in its own journal. The host records marks of the notes
   each of its processes was sent, the record open from a turn's launch
   (`agent_host::aero_memory_sent`; a launch that can't save it doesn't start),
