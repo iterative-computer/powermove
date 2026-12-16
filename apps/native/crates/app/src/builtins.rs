@@ -5033,7 +5033,10 @@ impl Controller {
                     Ok(Value::Null)
                 }
                 "settings.present" => {
-                    self.show_builtin("settings", window, cx);
+                    // Settings' own model brings its window forward: the
+                    // notes a Remembered row opened it at stay marked.
+                    let kept = self.builtins.settings_kept_notes.clone();
+                    self.show_builtin_with_notes("settings", kept, window, cx);
                     Ok(Value::Null)
                 }
                 "settings.close" => {
