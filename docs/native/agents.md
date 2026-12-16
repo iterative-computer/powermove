@@ -112,14 +112,24 @@ shows or says and where its beats are, names, brand values) is native-only, so
 `mcp/fixtures/memory-native-catalog.json` replaces main's `project_memory`
 description.
 
-- Every new send gets a PROJECT MEMORY block in its observation, whether it runs on
-  Aero, Codex or Claude Code. Steers don't. `builtins::agent_context::memory`
-  reads the notes and `pm_agents::context::memory` writes the block. Its order is
-  the newest goal, then rules, open work, facts, and decisions, feedback and
-  turned-down ideas. Each section runs newest first and each line ends in its
-  `[id]`. The block stays within 6,000 characters. What doesn't fit is counted
-  and left to `pm.project.memory()`. Resolved open work and notes without an id
-  or text are left out.
+- Every process an agent run starts gets a PROJECT MEMORY block, read when it
+  starts, whether it runs on Aero, Codex or Claude Code: a new send, a continued
+  session, a direction that restarts the turn, a repair in a new session, a
+  subagent and a continuation after its tasks. A live steer doesn't.
+  `builtins::agent_context::memory` reads the notes and
+  `pm_agents::context::memory` writes the block. Its order is the newest goal,
+  then rules, open work, facts, and decisions, feedback and turned-down ideas.
+  Each section runs newest first, each note is one line and each line ends in
+  its `[id]`. The whole block, heading and closing line included, stays within
+  6,000 characters (counted as characters, not bytes). What doesn't fit is
+  counted and left to `pm.project.memory()`. Resolved open work and notes
+  without an id or text are left out.
+- `context::with_memory` puts the block before the person's latest words (the
+  last USER REQUEST section), or after a prompt that has none (Aero's, a
+  subagent's task). The request the host keeps for recovery, repairs, Try Again
+  and later turns never holds it, so a note removed or memory turned off since
+  never comes back. The turn guard reads the person's words alone, never the
+  block (`continuation_guard::host_sections_at`).
 - Agents keep notes with `pm.project.remember({ kind, text, why })` in a script,
   which Aero routes as project › memory. They fix or drop a note with
   `{ operation: "update" | "remove", id }`. `agent/instructions.md` says what's
@@ -130,20 +140,38 @@ description.
 **Sessions.** A thread's next run continues the provider session that saw its
 latest run. It no longer starts from zero on every message.
 
-- `agent_host::keep_thread_session` saves the session a Codex or Claude Code run
-  reports. It uses the shipped `session-v2[-provider]-<authority>.txt` beside
-  the thread's workspace. At launch, `thread_session` reads that file and deletes
-  the thread's other session files, because they never saw this run. Aero keeps
-  its own journal. Composition editor runs and recovery launches keep no session
-  and continue none.
+- A Codex or Claude Code run's session is kept for the thread once the run
+  settles (`agent_completion`'s `keep_session`), never when it is only
+  reported: a run stopped, failed or still starting keeps none. The record
+  (`agent_host::KeptSession`, in the shipped
+  `session-v2[-provider]-<authority>.txt` beside the thread's workspace) names
+  the session, the run that settled in it, marks of the notes it was sent
+  (`context::memory_marks`) and the sign-in it ran under
+  (`workspace::sign_in_mark`).
+- The next run continues it only when that run is the thread's latest
+  (`Session::previous_run`), every note it was sent is still the project's
+  unchanged and memory is still on, and nobody has signed the provider out or in
+  since. Anything else, an older record or one put back by hand included,
+  starts a new session from the thread's history. `thread_session` deletes the
+  thread's other session files, because they never saw this run.
+- Sign Out, and a sign-in as someone new, forget every session the profile's
+  threads kept for that provider and move its sign-in mark
+  (`workspace::sign_in_changed`, called from `account.rs`).
+- A recovery launch forgets the thread's sessions and keeps none. A direction
+  that restarts a finished turn waiting on its checks drops that check; the new
+  process is checked, repaired and kept as itself
+  (`ProviderRuns::steer` returns whether it restarted;
+  `Coordinator::directed`). Aero keeps its own journal. Composition editor
+  runs keep no session and continue none.
 - A continued run (`launch::Resume`) gets this request with its observation,
   without the thread history. Codex Project and Full access threads are no longer
   ephemeral, so the next run resumes them with `thread/resume`. If Codex no
   longer has the thread, a new thread runs the whole request with its history
   (`codex::Run::fresh_prompt`). Claude Code resumes with `--resume <id>` only
   when the transcript is in the run's config home
-  (`projects/<cwd>/<id>.jsonl`). Otherwise the run starts a new session from the
-  history.
+  (`projects/<cwd>/<id>.jsonl`) and holds a whole message of that session; an
+  empty or cut-off transcript doesn't count. Otherwise the run starts a new
+  session from the history.
 
 **One reply.** A turn ends on one reply, and host checks never add a second
 (`builtins/src/agent_completion.rs`).

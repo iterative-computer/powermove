@@ -2061,6 +2061,123 @@ fn a_private_answer_reaches_the_subagent_but_never_its_prompt() {
     panel.wait(|state| state.panel.session(&thread).unwrap().run.is_none() && state.tasks.idle());
     panel.panels.close();
 }
+/// Subagent 3: a subagent started from its task alone, without what the
+/// project remembers. Memory joins each process at launch: the person's
+/// words stay last, and what a task keeps for its next turns never holds it.
+#[test]
+fn a_subagent_starts_from_what_the_project_remembers() {
+    let root = tempfile::tempdir().unwrap();
+    // Project memory is durable metadata: its kernel keeps a journal.
+    let actor = KernelActor::spawn(KernelConfig {
+        journal_root: Some(root.path().join("journals")),
+        ..Default::default()
+    });
+    let project = pm_model::json::parse(
+        r##"{"id":"synthetic","name":"Synthetic","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[]}"##,
+    )
+    .unwrap();
+    actor
+        .handle()
+        .open("synthetic", OpenSource::Untitled(project))
+        .wait()
+        .unwrap()
+        .unwrap();
+    let kernel = actor.handle();
+    let document = kernel.published("synthetic").unwrap().snapshot.doc_id;
+    kernel
+        .call(
+            "synthetic",
+            pm_kernel::Request::new(
+                pm_kernel::Caller::realm(7, 1, pm_kernel::Origin::Mcp),
+                pm_kernel::MemoryCall::Mutate {
+                    expected: None,
+                    operation: pm_model::memory::Operation::Add {
+                        kind: "constraint".into(),
+                        text: "Keep the guitar bed".into(),
+                        why: None,
+                        resolved: false,
+                    },
+                    now: 1000.,
+                    id: "bed".into(),
+                },
+            )
+            .with_document(document),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    let mut environment = environment(root.path(), "hold");
+    let requests = root.path().join("requests.jsonl");
+    environment.vars.insert(
+        "PM_FAKE_REQUESTS".into(),
+        requests.to_string_lossy().into_owned(),
+    );
+    let mut panel = Agent::mount(&actor, environment);
+    panel.connected(Provider::Chatgpt);
+    panel.send("Hold the parent");
+    let agent = panel.agent();
+    let thread = thread_id(&agent);
+    let run = live_run(&agent, &thread);
+    let task = panel
+        .panels
+        .agent_orchestrate(
+            "delegate_task",
+            &json!({"agentRunId":run,"task":"Hold the child"}),
+        )
+        .unwrap();
+    let child = task["childRunId"].as_str().unwrap().to_owned();
+    let sent = |words: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let sent = std::fs::read_to_string(&requests).unwrap_or_default();
+            if let Some(text) = sent
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|line| line["request"]["method"] == "turn/start")
+                .filter_map(|line| {
+                    line["request"]["params"]["input"][0]["text"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .find(|text| text.contains(words))
+            {
+                return text;
+            }
+            assert!(Instant::now() < deadline, "{words} never started: {sent}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let block = |text: &str| {
+        assert!(text.contains("\n- Keep the guitar bed [bed]\n"), "{text}");
+        text.find("\n\nPROJECT MEMORY (kept").unwrap()
+    };
+    // The person's words stay last, after the block.
+    let parent = sent("Hold the parent");
+    assert!(
+        parent.ends_with("\n\nUSER REQUEST\nHold the parent"),
+        "{parent}"
+    );
+    assert!(block(&parent) < parent.rfind("\n\nUSER REQUEST\n").unwrap());
+    // A task names no request section: the block follows it.
+    let task = sent("Hold the child");
+    assert!(
+        block(&task) > task.rfind("Hold the child").unwrap(),
+        "{task}"
+    );
+    assert!(
+        !agent
+            .lock()
+            .unwrap()
+            .tasks
+            .child_request(&child)
+            .unwrap()
+            .prompt
+            .contains("PROJECT MEMORY (kept")
+    );
+    panel.click("agent-stop");
+    panel.wait(|state| state.panel.session(&thread).unwrap().run.is_none() && state.tasks.idle());
+    panel.panels.close();
+}
 #[test]
 fn subagents_inherit_the_runs_attachments() {
     let root = tempfile::tempdir().unwrap();

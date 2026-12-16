@@ -1128,6 +1128,76 @@ fn steering_a_held_turn_discards_its_previous_completion() {
     assert!(runs.take_settled().is_empty());
 }
 
+/// Subagent 3: a direction sent while the host checked a finished turn
+/// restarted it in a new process, yet the check queued for the turn it
+/// replaced stayed queued and settled (or stopped) the new one. The host
+/// is told the turn restarted; a live direction says it didn't.
+#[test]
+fn a_direction_says_when_it_restarted_the_turn_and_drops_the_replaced_turns_check() {
+    let temp = Temp::new();
+    let (mut store, mut panel, effect) = setup();
+    let mut runs = ProviderRuns::default();
+    runs.completion_gate();
+    runs.start(&mut panel, &mut store, &effect, 10, || {
+        Ok(peer(&temp, "claude-tool-steer"))
+    })
+    .unwrap();
+    drain(&mut runs, &mut panel, &mut store, |p| {
+        p.session("t")
+            .unwrap()
+            .trace
+            .rows
+            .values()
+            .any(|row| row["kind"] == "tool")
+    });
+    panel
+        .draft_mut("t")
+        .unwrap()
+        .insert_text("Make it blue", 11, false);
+    let live = panel.submit("t", "run", "direction", 12).unwrap();
+    let restarted = runs
+        .steer(
+            &mut panel,
+            &mut store,
+            &live,
+            12,
+            "Make it blue".into(),
+            vec![],
+            Box::new(|| panic!("a live steer must not restart the run")),
+        )
+        .unwrap();
+    assert!(!restarted);
+    let end = Instant::now() + Duration::from_secs(5);
+    while !runs.held("run") {
+        assert!(Instant::now() < end, "the turn never finished");
+        runs.poll(&mut panel, &mut store, 100, 256).unwrap();
+        thread::sleep(Duration::from_millis(2));
+    }
+    // The host checks the finished turn.
+    runs.release("run");
+    panel
+        .draft_mut("t")
+        .unwrap()
+        .insert_text("Make it red", 101, false);
+    let held = panel.submit("t", "run", "direction", 102).unwrap();
+    let replacement = peer(&temp, "idle");
+    let restarted = runs
+        .steer(
+            &mut panel,
+            &mut store,
+            &held,
+            102,
+            "Make it red".into(),
+            vec![],
+            Box::new(move || Ok(replacement)),
+        )
+        .unwrap();
+    assert!(restarted);
+    assert!(runs.take_finalizing().is_empty());
+    assert!(!runs.held("run"));
+    assert!(runs.live("run").is_some());
+}
+
 #[test]
 fn a_repair_answers_in_a_message_of_its_own() {
     let temp = Temp::new();

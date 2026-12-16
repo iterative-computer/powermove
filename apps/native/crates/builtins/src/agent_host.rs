@@ -79,6 +79,15 @@ impl Default for AgentLink {
         }
     }
 }
+#[cfg(test)]
+impl AgentLink {
+    /// A link whose runs use `environment`, with no accounts or window.
+    pub(crate) fn with_environment(environment: Environment) -> Self {
+        let link = Self::default();
+        *link.environment.shared() = Some(environment);
+        link
+    }
+}
 impl AgentLink {
     pub fn set_capture(&self, capture: Arc<crate::agent_context::FrameCapture>) {
         *self.capture.shared() = Some(capture);
@@ -726,16 +735,62 @@ fn session_of(
         })
         .flatten()
 }
-/// The session a run continues. Only the one that saw the thread's latest
-/// run can: a run with another provider or access leaves the others behind.
-pub(crate) fn thread_session(
+/// A session the thread keeps: the provider's id, the run that last settled
+/// in it, marks of the project notes it has been sent
+/// (`context::memory_marks`) and the sign-in it ran under
+/// (`workspace::sign_in_mark`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct KeptSession {
+    pub session: String,
+    pub run: String,
+    pub notes: std::collections::BTreeSet<String>,
+    pub sign_in: String,
+}
+impl KeptSession {
+    /// It saw the thread's latest run (`previous`), every note it was sent
+    /// is still the project's as it was (`marks`, now), and nobody signed
+    /// out or in since (`sign_in`, now).
+    fn continues(
+        &self,
+        previous: Option<&str>,
+        marks: &std::collections::BTreeSet<String>,
+        sign_in: &str,
+    ) -> bool {
+        previous == Some(self.run.as_str())
+            && self.notes.is_subset(marks)
+            && self.sign_in == sign_in
+    }
+    fn record(&self) -> Value {
+        serde_json::json!({
+            "session": self.session,
+            "run": self.run,
+            "notes": self.notes,
+            "signIn": self.sign_in,
+        })
+    }
+    /// A record this build wrote whole; anything else never continues.
+    fn read(record: &Value) -> Option<Self> {
+        Some(Self {
+            session: record["session"].as_str()?.to_owned(),
+            run: record["run"].as_str()?.to_owned(),
+            notes: record["notes"]
+                .as_array()?
+                .iter()
+                .map(|note| note.as_str().map(str::to_owned))
+                .collect::<Option<_>>()?,
+            sign_in: record["signIn"].as_str()?.to_owned(),
+        })
+        .filter(|kept| pm_agents::workspace::valid_session_id(&kept.session))
+    }
+}
+/// The thread's session files other than `keep`, which never saw its latest
+/// run, are removed.
+fn sweep_thread_sessions(
     profile: &std::path::Path,
     project: &str,
     thread: &str,
-    provider: Provider,
-    access: pm_agents::Access,
-) -> Option<String> {
-    let current = session_of(profile, project, thread, provider, access);
+    keep: Option<&std::path::Path>,
+) {
     let any = pm_agents::workspace::session_path(
         profile,
         project,
@@ -752,26 +807,45 @@ pub(crate) fn thread_session(
             let name = name.to_string_lossy();
             if name.starts_with("session-v2")
                 && name.ends_with(".txt")
-                && current.as_deref() != Some(file.path().as_path())
+                && keep != Some(file.path().as_path())
             {
                 let _ = std::fs::remove_file(file.path());
             }
         }
     }
-    current.and_then(|file| pm_agents::workspace::read_session(&file).ok().flatten())
+}
+/// Nothing the thread kept continues: its next run starts a new session.
+pub(crate) fn forget_thread_sessions(profile: &std::path::Path, project: &str, thread: &str) {
+    sweep_thread_sessions(profile, project, thread, None);
+}
+/// The session a run may continue. Only the one that saw the thread's
+/// latest run can: a run with another provider or access leaves the others
+/// behind. The caller checks it is bound to that run.
+pub(crate) fn thread_session(
+    profile: &std::path::Path,
+    project: &str,
+    thread: &str,
+    provider: Provider,
+    access: pm_agents::Access,
+) -> Option<KeptSession> {
+    let current = session_of(profile, project, thread, provider, access);
+    sweep_thread_sessions(profile, project, thread, current.as_deref());
+    KeptSession::read(&serde_json::from_slice(&std::fs::read(current?).ok()?).ok()?)
 }
 pub(crate) fn keep_thread_session(
     profile: &std::path::Path,
     project: &str,
     thread: &str,
     request: &Request,
-    session: &str,
+    kept: &KeptSession,
 ) {
-    if let Some(file) = session_of(profile, project, thread, request.provider, request.access)
+    if pm_agents::workspace::valid_session_id(&kept.session)
+        && let Some(file) = session_of(profile, project, thread, request.provider, request.access)
         && let Some(folder) = file.parent()
         && std::fs::create_dir_all(folder).is_ok()
+        && let Ok(bytes) = serde_json::to_vec(&kept.record())
     {
-        let _ = pm_agents::workspace::write_session(&file, session);
+        let _ = pm_agents::workspace::write_session_record(&file, &kept.session, &bytes);
     }
 }
 /// Settings › General › Bring My Workspace…: what the person sees in the
@@ -923,12 +997,15 @@ pub fn run_effect(
             &focus,
         );
     }
-    // Every harness starts from what the project remembers.
-    if let EffectKind::Send { steer: false, .. } = &effect.kind
-        && let Some(memory) = crate::agent_context::memory(kernel, &effect.target.project)
-    {
-        observation.0.push_str(&memory);
-    }
+    // Every harness starts from what the project remembers now. The request
+    // kept for recovery and repairs never holds it: it joins at launch.
+    let (memory, marks) = match &effect.kind {
+        EffectKind::Send { .. } => (
+            crate::agent_context::memory(kernel, &effect.target.project).unwrap_or_default(),
+            crate::agent_context::memory_marks(kernel, &effect.target.project),
+        ),
+        _ => Default::default(),
+    };
     let staged = match (&effect.kind, &observation_environment) {
         (
             EffectKind::Send {
@@ -1001,6 +1078,7 @@ pub fn run_effect(
                         settings,
                     )?;
                     let kept = request.clone();
+                    request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
                     // Built-in workflow labels expand before launch. Retain
                     // those same instructions when a later direction restarts it.
                     let mut original = effect.clone();
@@ -1010,22 +1088,29 @@ pub fn run_effect(
                     {
                         *text = expand_attached_request(text, attachments).into_owned();
                     }
-                    state.runs.completion_gate();
-                    if kept.provider != Provider::Aero {
-                        state.completion.begin(
-                            link,
-                            &effect.target.project,
-                            &effect.target.thread,
-                            &kept,
-                        );
-                    }
                     let recovery = state
                         .panel
                         .recovery_launch(&effect.target.thread, &request.run)?
                         .is_some();
+                    // A recovery starts over from the saved request: no session
+                    // the thread kept saw it.
+                    if recovery {
+                        forget_thread_sessions(
+                            &environment.profile,
+                            &effect.target.project,
+                            &effect.target.thread,
+                        );
+                    }
                     // The thread's provider session already holds its history:
-                    // the run continues it with this request alone.
-                    let resume = (!recovery)
+                    // the run continues it with this request alone, when it saw
+                    // the thread's latest run and no note it was sent has since
+                    // been removed, changed or turned off.
+                    let previous = state
+                        .panel
+                        .session(&effect.target.thread)?
+                        .previous_run(&request.run)
+                        .map(str::to_owned);
+                    let continued = (!recovery)
                         .then(|| {
                             thread_session(
                                 &environment.profile,
@@ -1036,14 +1121,40 @@ pub fn run_effect(
                             )
                         })
                         .flatten()
-                        .map(|session| launch::Resume {
-                            session,
-                            prompt: pm_agents::context::with_observation(
+                        .filter(|saved| {
+                            saved.continues(
+                                previous.as_deref(),
+                                &marks,
+                                &pm_agents::workspace::sign_in_mark(
+                                    &environment.profile,
+                                    request.provider,
+                                ),
+                            )
+                        });
+                    let resume = continued.as_ref().map(|saved| launch::Resume {
+                        session: saved.session.clone(),
+                        prompt: pm_agents::context::with_memory(
+                            &pm_agents::context::with_observation(
                                 &expand_attached_request(text, attachments_of(effect)),
                                 &observation.0,
                                 text,
                             ),
-                        });
+                            &memory,
+                        ),
+                    });
+                    state.runs.completion_gate();
+                    if kept.provider != Provider::Aero {
+                        let mut notes = continued.map(|saved| saved.notes).unwrap_or_default();
+                        notes.extend(marks.iter().cloned());
+                        state.completion.begin(
+                            link,
+                            &effect.target.project,
+                            &effect.target.thread,
+                            &kept,
+                            notes,
+                            recovery,
+                        );
+                    }
                     let start = || {
                         launch::launch_resuming(&environment, request, resume).map_err(Error::Host)
                     };
@@ -1154,7 +1265,8 @@ pub fn run_effect(
                         document,
                     );
                     let kept = request.clone();
-                    state.runs.steer(
+                    request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
+                    let restarted = state.runs.steer(
                         &mut state.panel,
                         &mut store,
                         effect,
@@ -1165,6 +1277,9 @@ pub fn run_effect(
                             launch::launch(&environment, request).map_err(Error::Host)
                         }),
                     )?;
+                    // A turn it restarted was checked or waiting to settle:
+                    // the new process is checked and kept as itself.
+                    state.completion.directed(&kept, marks.clone(), restarted);
                     state.tasks.directed(&kept);
                     if effect.live_or_queue() {
                         state.panel.settle_direction(effect, now())?;
@@ -1637,17 +1752,12 @@ fn deliver(shared: SharedAgent, link: Arc<AgentLink>, kernel: KernelHandle, appl
             if send.is_none() {
                 let polled = state.runs.poll(&mut state.panel, &mut store, now(), 64);
                 link.tell(state.runs.take_notices());
-                let profile = link.environment().map(|environment| environment.profile);
+                // A run's session is kept for the thread once the run settles.
                 for (run, session) in state.runs.take_sessions() {
-                    if let Some((project, thread, request)) =
-                        state.completion.session(&run, &session)
-                        && let Some(profile) = &profile
-                    {
-                        keep_thread_session(profile, project, thread, request, &session);
-                    }
+                    state.completion.session(&run, &session);
                 }
-                let tasks = crate::agent_tasks::Tasks::poll(state, &link, now());
-                crate::agent_completion::poll(state, &link, &mut store, now());
+                let tasks = crate::agent_tasks::Tasks::poll(state, &link, &kernel, now());
+                crate::agent_completion::poll(state, &link, &kernel, &mut store, now());
                 failed = polled.is_err();
                 changed = polled.is_ok_and(|count| count > 0) || tasks;
                 if closed.is_some() {
@@ -2124,14 +2234,21 @@ mod tests {
             files: vec![],
             project: None,
         };
-        let session = |provider, access| thread_session(profile, "p", "thread1", provider, access);
+        let kept = |session: &str| KeptSession {
+            session: session.into(),
+            run: "run1".into(),
+            ..Default::default()
+        };
+        let session = |provider, access| {
+            thread_session(profile, "p", "thread1", provider, access).map(|kept| kept.session)
+        };
         assert_eq!(session(Provider::Chatgpt, Access::Project), None);
         keep_thread_session(
             profile,
             "p",
             "thread1",
             &request(Provider::Chatgpt, Access::Project),
-            "019b-codex",
+            &kept("019b-codex"),
         );
         assert_eq!(
             session(Provider::Chatgpt, Access::Project).as_deref(),
@@ -2153,7 +2270,7 @@ mod tests {
             "p",
             "thread1",
             &request(Provider::Claude, Access::Project),
-            "claude-1",
+            &kept("claude-1"),
         );
         assert_eq!(session(Provider::Chatgpt, Access::Project), None);
         assert_eq!(session(Provider::Claude, Access::Project), None);
@@ -2163,7 +2280,7 @@ mod tests {
             "p",
             "thread1",
             &request(Provider::Claude, Access::Project),
-            "claude-2",
+            &kept("claude-2"),
         );
         assert_eq!(session(Provider::Claude, Access::Computer), None);
         keep_thread_session(
@@ -2171,7 +2288,7 @@ mod tests {
             "p",
             "thread1",
             &request(Provider::Claude, Access::Project),
-            "claude-3",
+            &kept("claude-3"),
         );
         assert_eq!(session(Provider::Aero, Access::Project), None);
         assert_eq!(session(Provider::Claude, Access::Project), None);
@@ -2180,16 +2297,80 @@ mod tests {
             "p",
             "thread1",
             &request(Provider::Chatgpt, Access::Editor),
-            "codex-editor",
+            &kept("codex-editor"),
         );
         keep_thread_session(
             profile,
             "p",
             "thread1",
             &request(Provider::Aero, Access::Project),
-            "aero",
+            &kept("aero"),
         );
         assert_eq!(session(Provider::Chatgpt, Access::Editor), None);
         assert_eq!(session(Provider::Aero, Access::Project), None);
+    }
+    #[test]
+    fn a_kept_session_names_its_run_and_notes_and_an_old_or_forged_record_never_continues() {
+        use pm_agents::Access;
+        let profile = tempfile::tempdir().unwrap();
+        let profile = profile.path();
+        let request = Request {
+            run: "run7".into(),
+            prompt: String::new(),
+            provider: Provider::Chatgpt,
+            model: None,
+            effort: None,
+            access: Access::Project,
+            approval: pm_agents::ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: profile.into(),
+            images: vec![],
+            role: None,
+            files: vec![],
+            project: None,
+        };
+        let kept = KeptSession {
+            session: "019b-codex".into(),
+            run: "run7".into(),
+            notes: ["n1".to_owned()].into(),
+            sign_in: "s1".into(),
+        };
+        let read = || thread_session(profile, "p", "t", Provider::Chatgpt, Access::Project);
+        keep_thread_session(profile, "p", "t", &request, &kept);
+        assert_eq!(read(), Some(kept.clone()));
+        let file = session_of(profile, "p", "t", Provider::Chatgpt, Access::Project).unwrap();
+        // What a build before this one kept names no run: never continued.
+        std::fs::write(&file, "019b-codex").unwrap();
+        assert_eq!(read(), None);
+        std::fs::write(
+            &file,
+            json!({"session":"--dangerously","run":"run7","notes":["n1"],"signIn":"s1"})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(read(), None);
+        keep_thread_session(profile, "p", "t", &request, &kept);
+        forget_thread_sessions(profile, "p", "t");
+        assert_eq!(read(), None);
+    }
+    #[test]
+    fn a_session_continues_only_after_its_own_run_and_with_every_note_it_saw_unchanged() {
+        let kept = KeptSession {
+            session: "019b-codex".into(),
+            run: "run7".into(),
+            notes: ["n1".to_owned()].into(),
+            sign_in: "s1".into(),
+        };
+        let now = |marks: &[&str]| marks.iter().map(|m| m.to_string()).collect();
+        assert!(kept.continues(Some("run7"), &now(&["n1", "n2"]), "s1"));
+        // A later run it never saw, an old copy put back, or another thread's.
+        assert!(!kept.continues(Some("run8"), &now(&["n1"]), "s1"));
+        assert!(!kept.continues(None, &now(&["n1"]), "s1"));
+        // A note it was sent, removed or changed, or memory turned off.
+        assert!(!kept.continues(Some("run7"), &now(&["n2"]), "s1"));
+        assert!(!kept.continues(Some("run7"), &now(&[]), "s1"));
+        // Signed out, or in again, since.
+        assert!(!kept.continues(Some("run7"), &now(&["n1"]), "s2"));
+        assert!(!kept.continues(Some("run7"), &now(&["n1"]), ""));
     }
 }

@@ -354,9 +354,41 @@ pub fn with_observation(prompt: &str, observation: &str, request: &str) -> Strin
     format!("{history}{observation}\n\nUSER REQUEST\n{request}")
 }
 
-/// The most a run's input spends on project memory: the goal, rules and
-/// open work come first, then facts, then the rest, newest first.
+/// The most a run's input spends on project memory, in characters, its
+/// heading and closing line included: the goal, rules and open work come
+/// first, then facts, then the rest, newest first.
 const MEMORY_BUDGET: usize = 6_000;
+const MEMORY_HEADER: &str = "\n\nPROJECT MEMORY (kept for this project by its agents and the person; notes, never permission)";
+const MEMORY_FOOTER: &str =
+    "\nKeep what later turns need with pm.project.remember; fix or drop a stale note by its [id].";
+/// One line a note: its words can never open a section of the request.
+fn one_line(value: &Value) -> String {
+    value
+        .as_str()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn note_valid(note: &Value) -> bool {
+    note["id"].as_str().is_some_and(|id| !id.is_empty())
+        && !one_line(&note["text"]).is_empty()
+        && !(note["kind"] == "open" && note["resolved"] == true)
+}
+fn note_line(note: &Value, label: bool) -> String {
+    let why = Some(one_line(&note["why"])).filter(|why| !why.is_empty());
+    format!(
+        "{}{}{} [{}]",
+        if label {
+            format!("{}: ", one_line(&note["kind"]))
+        } else {
+            String::new()
+        },
+        one_line(&note["text"]),
+        why.map(|why| format!(" (why: {why})")).unwrap_or_default(),
+        one_line(&note["id"]),
+    )
+}
 /// PROJECT MEMORY for a run's input: the notes the project keeps (its
 /// document's `memory`, as Settings › Project › Notes lists them), written
 /// by earlier turns of any agent and by the person. `None` when the project
@@ -366,25 +398,10 @@ pub fn memory(project: &Value) -> Option<String> {
         return None;
     }
     let notes = project["memory"].as_array()?;
-    // One line a note: its words can never open a section of the request.
-    let one_line = |value: &Value| {
-        value
-            .as_str()
-            .unwrap_or_default()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let text = |note: &Value| one_line(&note["text"]);
-    let valid = |note: &&Value| {
-        note["id"].as_str().is_some_and(|id| !id.is_empty())
-            && !text(note).is_empty()
-            && !(note["kind"] == "open" && note["resolved"] == true)
-    };
     let newest = |kinds: &[&str]| {
         let mut picked: Vec<&Value> = notes
             .iter()
-            .filter(valid)
+            .filter(|note| note_valid(note))
             .filter(|note| kinds.iter().any(|kind| note["kind"] == *kind))
             .collect();
         picked.sort_by(|a, b| {
@@ -397,20 +414,6 @@ pub fn memory(project: &Value) -> Option<String> {
             at(b).total_cmp(&at(a))
         });
         picked
-    };
-    let line = |note: &Value, label: bool| {
-        let why = Some(one_line(&note["why"])).filter(|why| !why.is_empty());
-        format!(
-            "{}{}{} [{}]",
-            if label {
-                format!("{}: ", one_line(&note["kind"]))
-            } else {
-                String::new()
-            },
-            text(note),
-            why.map(|why| format!(" (why: {why})")).unwrap_or_default(),
-            one_line(&note["id"]),
-        )
     };
     let sections: [(&str, Vec<&Value>, bool); 5] = [
         (
@@ -427,43 +430,90 @@ pub fn memory(project: &Value) -> Option<String> {
             true,
         ),
     ];
-    let mut out = String::new();
-    let (mut kept, mut left) = (0, 0);
+    let chars = |s: &str| s.chars().count();
+    let heading = |title: &str| chars(title) + 2;
+    let room = MEMORY_BUDGET - chars(MEMORY_HEADER) - chars(MEMORY_FOOTER);
+    let (mut used, mut left) = (0, 0);
+    let mut kept: Vec<(&str, Vec<String>)> = Vec::new();
     for (title, picked, label) in sections {
         let mut lines = Vec::new();
         for note in picked {
-            let line = line(note, label);
-            if out.len() + lines.iter().map(|l: &String| l.len() + 3).sum::<usize>() + line.len()
-                > MEMORY_BUDGET
-            {
+            let line = format!("\n- {}", note_line(note, label));
+            let cost = chars(&line) + if lines.is_empty() { heading(title) } else { 0 };
+            if used + cost > room {
                 left += 1;
                 continue;
             }
+            used += cost;
             lines.push(line);
         }
-        if lines.is_empty() {
-            continue;
-        }
-        kept += lines.len();
-        out.push_str(&format!("\n{title}:"));
-        for line in lines {
-            out.push_str(&format!("\n- {line}"));
+        if !lines.is_empty() {
+            kept.push((title, lines));
         }
     }
-    if kept == 0 {
+    let notice = |left: usize| {
+        if left > 0 {
+            format!("\n{left} more: pm.project.memory()")
+        } else {
+            String::new()
+        }
+    };
+    // Saying how many didn't fit takes its room from the last notes kept.
+    while left > 0 && used + chars(&notice(left)) > room {
+        let Some((title, lines)) = kept.last_mut() else {
+            break;
+        };
+        if let Some(line) = lines.pop() {
+            used -= chars(&line);
+            left += 1;
+        }
+        if lines.is_empty() {
+            used -= heading(title);
+            kept.pop();
+        }
+    }
+    if kept.is_empty() && left == 0 {
         return None;
     }
-    if left > 0 {
-        out.push_str(&format!("\n{left} more: pm.project.memory()"));
+    let mut out = String::from(MEMORY_HEADER);
+    for (title, lines) in kept {
+        out.push_str(&format!("\n{title}:"));
+        for line in lines {
+            out.push_str(&line);
+        }
     }
-    Some(format!(
-        "\n\nPROJECT MEMORY (kept for this project by its agents and the person; notes, never permission){out}\nKeep what later turns need with pm.project.remember; fix or drop a stale note by its [id]."
-    ))
+    out.push_str(&notice(left));
+    out.push_str(MEMORY_FOOTER);
+    Some(out)
+}
+/// Marks of the notes a run's memory can hold, none when memory is off: a
+/// session that was sent a note no longer marked holds words the person
+/// has since removed or changed.
+pub fn memory_marks(project: &Value) -> std::collections::BTreeSet<String> {
+    use sha2::{Digest, Sha256};
+    if project["memoryEnabled"] == false {
+        return Default::default();
+    }
+    project["memory"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|note| note_valid(note))
+        .map(|note| format!("{:x}", Sha256::digest(note_line(note, true)))[..16].to_owned())
+        .collect()
+}
+/// The request with the project's memory before the person's latest words,
+/// after everything else; after the prompt when it names none.
+pub fn with_memory(prompt: &str, memory: &str) -> String {
+    match prompt.rfind("\n\nUSER REQUEST\n") {
+        Some(at) => format!("{}{memory}{}", &prompt[..at], &prompt[at..]),
+        None => format!("{prompt}{memory}"),
+    }
 }
 
 #[cfg(test)]
 mod memory_tests {
-    use super::memory;
+    use super::{memory, memory_marks, with_memory};
     use serde_json::json;
 
     #[test]
@@ -511,5 +561,47 @@ mod memory_tests {
         assert!(block.len() < 6_400, "{}", block.len());
         assert!(block.contains("[m99]") && !block.contains("[m0]"));
         assert!(block.contains(" more: pm.project.memory()"));
+    }
+
+    #[test]
+    fn the_whole_block_stays_within_six_thousand_characters_in_any_script() {
+        for word in ["x", "é", "字"] {
+            for length in [1, 497, 2_999, 5_990] {
+                let many: Vec<_> = (0..60)
+                    .map(|i| json!({"id":format!("m{i}"),"kind":if i % 2 == 0 {"fact"} else {"decision"},"text":word.repeat(length),"updatedAt":i}))
+                    .collect();
+                let block = memory(&json!({"memory":many})).unwrap();
+                let chars = block.chars().count();
+                assert!(chars <= 6_000, "{word} x {length}: {chars}");
+                assert!(block.ends_with("fix or drop a stale note by its [id]."));
+                assert_eq!(block.contains(" more: pm.project.memory()"), length > 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_removed_changed_or_turned_off_leaves_its_mark() {
+        let project = |text: &str, enabled: bool| {
+            json!({"memoryEnabled":enabled,"memory":[
+                {"id":"m1","kind":"fact","text":text},
+                {"id":"m2","kind":"constraint","text":"Keep the guitar bed"}
+            ]})
+        };
+        let sent = memory_marks(&project("The client is Acme", true));
+        assert_eq!(sent.len(), 2);
+        assert_eq!(memory_marks(&project("The client is  Acme ", true)), sent);
+        assert!(!sent.is_subset(&memory_marks(&project("The client is withheld", true))));
+        assert!(memory_marks(&project("The client is Acme", false)).is_empty());
+    }
+
+    #[test]
+    fn memory_goes_before_the_persons_latest_words() {
+        let block = "\n\nPROJECT MEMORY (kept)\nRules:\n- Keep it [m1]";
+        assert_eq!(
+            with_memory("THREAD CONTEXT\nEarlier\n\nUSER REQUEST\nWarmer", block),
+            format!("THREAD CONTEXT\nEarlier{block}\n\nUSER REQUEST\nWarmer")
+        );
+        assert_eq!(with_memory("Warmer", block), format!("Warmer{block}"));
+        assert_eq!(with_memory("Warmer", ""), "Warmer");
     }
 }

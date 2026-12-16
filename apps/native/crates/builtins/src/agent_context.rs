@@ -93,6 +93,15 @@ pub fn append(
 /// The project's memory notes for a run's input, whichever harness runs it
 /// (`pm_agents::context::memory`).
 pub fn memory(kernel: &KernelHandle, project: &str) -> Option<String> {
+    context::memory(&memory_document(kernel, project)?)
+}
+/// Marks of the notes the project's memory holds now.
+pub fn memory_marks(kernel: &KernelHandle, project: &str) -> std::collections::BTreeSet<String> {
+    memory_document(kernel, project)
+        .map(|document| context::memory_marks(&document))
+        .unwrap_or_default()
+}
+fn memory_document(kernel: &KernelHandle, project: &str) -> Option<Value> {
     let p = kernel.published(project)?;
     let root = p.snapshot.root()?;
     let field = |key: &str| {
@@ -100,7 +109,7 @@ pub fn memory(kernel: &KernelHandle, project: &str) -> Option<String> {
             .map(|node| json_value(&node.to_value()))
             .unwrap_or(Value::Null)
     };
-    context::memory(&json!({"memory":field("memory"),"memoryEnabled":field("memoryEnabled")}))
+    Some(json!({"memory":field("memory"),"memoryEnabled":field("memoryEnabled")}))
 }
 fn same_document(kernel: &KernelHandle, p: &Published) -> bool {
     kernel.published(&p.project).is_some_and(|now| {

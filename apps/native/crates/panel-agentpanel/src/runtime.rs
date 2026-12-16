@@ -399,6 +399,8 @@ impl ProviderRuns {
     }
     /// Dispatch staged input and keep a restart available if the process has
     /// already closed its input. The host prepares files exactly as for Send.
+    /// True when the turn restarted in a new process: what the host held of
+    /// the turn it replaced is dropped.
     pub fn steer(
         &mut self,
         panel: &mut Panel,
@@ -408,7 +410,7 @@ impl ProviderRuns {
         prompt: String,
         images: Vec<String>,
         restart: ContinueRun,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         Self::validate(panel, &effect.target)?;
         let running = self
             .runs
@@ -428,6 +430,7 @@ impl ProviderRuns {
             EffectKind::Send { text, .. } => text.clone(),
             _ => return Err(Error::Invalid("steering effect")),
         };
+        let mut restarted = true;
         if !running.handle.supports_live_steering() || running.held.is_some() {
             running.continue_with(restart)?;
         } else {
@@ -436,13 +439,16 @@ impl ProviderRuns {
                 prompt,
                 images,
             }) {
-                Ok(pending) => running.actions.push_back(PendingAction {
-                    effect: None,
-                    pending,
-                    result: None,
-                    restart: Some(restart),
-                    composer: None,
-                }),
+                Ok(pending) => {
+                    restarted = false;
+                    running.actions.push_back(PendingAction {
+                        effect: None,
+                        pending,
+                        result: None,
+                        restart: Some(restart),
+                        composer: None,
+                    })
+                }
                 Err(TrySendError::Full(_)) => return Err(Error::Busy),
                 Err(TrySendError::Disconnected(_)) => running.continue_with(restart)?,
             }
@@ -453,7 +459,9 @@ impl ProviderRuns {
         running.directions.push(direction);
         self.ended
             .retain(|(run, _)| Some(run) != effect.target.run.as_ref());
-        Ok(())
+        self.finalizing
+            .retain(|run| Some(run) != effect.target.run.as_ref());
+        Ok(restarted)
     }
     /// A panel direction either reaches the live turn or becomes the next
     /// queued turn. Unlike orchestration, it never restarts the active turn.

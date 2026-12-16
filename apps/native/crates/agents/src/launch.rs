@@ -699,23 +699,49 @@ fn claude(
 }
 /// Claude Code keeps a session's transcript in its config home, in a folder
 /// named for the working directory (every character but an ASCII letter or
-/// digit made `-`); `--resume` finds the session only there.
+/// digit made `-`); `--resume` finds the session only there, and only one
+/// that holds a whole message of it: an empty, cut-off or foreign transcript
+/// fails the run.
 fn claude_session_saved(home: &Path, workspace: &Path, session: &str) -> bool {
+    use std::io::BufRead as _;
     let folder = |cwd: &Path| -> String {
         cwd.to_string_lossy()
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect()
     };
+    let whole = |path: &Path| {
+        let Ok(file) = fs::File::open(path) else {
+            return false;
+        };
+        let mut lines = std::io::BufReader::new(file);
+        let mut line = Vec::new();
+        for _ in 0..400 {
+            line.clear();
+            match lines.read_until(b'\n', &mut line) {
+                Ok(read) if read > 0 && line.ends_with(b"\n") => {}
+                _ => return false,
+            }
+            if serde_json::from_slice::<serde_json::Value>(&line).is_ok_and(|entry| {
+                entry["sessionId"] == session
+                    && matches!(entry["type"].as_str(), Some("user" | "assistant"))
+            }) {
+                return true;
+            }
+        }
+        false
+    };
     crate::valid_id(session, 200)
         && [Some(workspace.to_path_buf()), workspace.canonicalize().ok()]
             .into_iter()
             .flatten()
             .any(|cwd| {
-                home.join("projects")
-                    .join(folder(&cwd))
-                    .join(format!("{session}.jsonl"))
-                    .is_file()
+                whole(
+                    &home
+                        .join("projects")
+                        .join(folder(&cwd))
+                        .join(format!("{session}.jsonl")),
+                )
             })
 }
 /// What Claude Code is launched with: every agent's instructions first.
@@ -1079,7 +1105,30 @@ mod tests {
             .collect();
         let transcripts = home.join("projects").join(folder);
         std::fs::create_dir_all(&transcripts).unwrap();
-        std::fs::write(transcripts.join(format!("{session}.jsonl")), "{}\n").unwrap();
+        let transcript = transcripts.join(format!("{session}.jsonl"));
+        let message = format!(
+            "{{\"type\":\"user\",\"sessionId\":\"{session}\",\"message\":{{\"role\":\"user\",\"content\":\"Warmer\"}}}}\n"
+        );
+        // Subagent 3: an empty, cut-off or foreign transcript passed, and
+        // `--resume` then failed the run, and every retry after it.
+        for unusable in [
+            String::new(),
+            "{}\n".to_owned(),
+            message.trim_end().to_owned(),
+            message.replace(session, "another-session"),
+            "{\"type\":\"summary\",\"summary\":\"Warmer\"}\n".to_owned(),
+        ] {
+            std::fs::write(&transcript, &unusable).unwrap();
+            assert!(
+                !super::claude_session_saved(&home, &workspace, session),
+                "{unusable}"
+            );
+        }
+        std::fs::write(
+            &transcript,
+            format!("{{\"type\":\"summary\",\"summary\":\"Warmer\"}}\n{message}{{\"type\":\"assi"),
+        )
+        .unwrap();
         assert!(super::claude_session_saved(&home, &workspace, session));
         assert!(!super::claude_session_saved(
             &home,

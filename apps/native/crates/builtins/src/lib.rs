@@ -1277,7 +1277,7 @@ impl Builtins {
                 .ok_or("This agent run is no longer active.")?;
             (agent, backend.native.agent_link.clone())
         };
-        let result = agent_tasks::call(&agent, &link, tool, args);
+        let result = agent_tasks::call(&agent, &link, &self.broker.kernel, tool, args);
         agent_host::ensure_worker(&agent, &link, &self.broker.kernel, self.broker.application);
         link.touch();
         link.publish_now();

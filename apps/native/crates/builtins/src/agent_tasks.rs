@@ -88,6 +88,8 @@ pub(crate) struct Tasks {
     dirty: bool,
     /// What children and continuations launch with (the panel's).
     environment: Option<launch::Environment>,
+    /// Where a launch reads the project's memory (the panel's).
+    kernel: Option<pm_kernel::KernelHandle>,
     /// Handed-over deliveries whose outbox acknowledgement failed: (root,
     /// run, delivery, leases), retried until saved.
     acks: Vec<(String, String, String, Vec<Watch>)>,
@@ -498,12 +500,23 @@ impl Tasks {
     fn emit(runs: &mut pm_panel_agentpanel::runtime::ProviderRuns, root: &str, task: Value) {
         runs.inject(root, task_event(root, task));
     }
-    fn launch(&self, request: Request) -> Result<Handle, String> {
+    fn launch(&self, root: &str, request: Request) -> Result<Handle, String> {
         let environment = self
             .environment
             .as_ref()
             .ok_or("Agent provider or native action service is unavailable")?;
-        launch::launch(environment, request)
+        launch::launch(environment, self.remembering(root, request))
+    }
+    /// Every process starts from what the project remembers now; the request
+    /// kept for later turns never holds it.
+    fn remembering(&self, root: &str, mut request: Request) -> Request {
+        if let Some(kernel) = &self.kernel
+            && let Some(root) = self.roots.get(root)
+            && let Some(memory) = crate::agent_context::memory(kernel, &root.project)
+        {
+            request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
+        }
+        request
     }
     fn launch_child(
         &mut self,
@@ -554,7 +567,7 @@ impl Tasks {
             // Tasks inherit their parent's project.
             project: base.project.clone(),
         };
-        let handle = launch::launch(&environment, child.clone())?;
+        let handle = launch::launch(&environment, self.remembering(root, child.clone()))?;
         self.children.push(Child {
             thread: thread.into(),
             run,
@@ -771,7 +784,7 @@ impl Tasks {
                 let Some(mut next) = base else { return };
                 next.prompt =
                     continuation(prompt.unwrap_or(&next.prompt), previous, &tasks, &watched);
-                let launched = self.launch(next);
+                let launched = self.launch(root, next);
                 let state = self.roots.get_mut(root).expect("barrier scope");
                 state.waiting_note = None;
                 match launched {
@@ -850,11 +863,17 @@ impl Tasks {
         }
     }
     /// One delivery-worker step: child events, finished turns, barriers.
-    pub fn poll(state: &mut AgentState, link: &AgentLink, now: u64) -> bool {
+    pub fn poll(
+        state: &mut AgentState,
+        link: &AgentLink,
+        kernel: &pm_kernel::KernelHandle,
+        now: u64,
+    ) -> bool {
         let AgentState {
             tasks, runs, panel, ..
         } = state;
         tasks.environment = link.environment();
+        tasks.kernel.get_or_insert_with(|| kernel.clone());
         let Some(profile) = tasks.environment.as_ref().map(|e| e.profile.clone()) else {
             return false;
         };
@@ -1098,7 +1117,8 @@ impl Tasks {
         // task_send interrupted this turn for its next one.
         if let Some(next) = child.next.take() {
             child.request = next.clone();
-            match self.launch(next) {
+            let root = child.root.clone();
+            match self.launch(&root, next) {
                 Ok(handle) => self.children[index].handle = Some(handle),
                 Err(error) => {
                     self.finish_child(runs, disk, index, &RunResult::failure(error, false));
@@ -1260,6 +1280,7 @@ fn reject_unknown(args: &Value, allowed: &[&str]) -> Result<(), String> {
 pub(crate) fn call(
     shared: &SharedAgent,
     link: &Arc<AgentLink>,
+    kernel: &pm_kernel::KernelHandle,
     tool: &str,
     args: &Value,
 ) -> Result<Value, String> {
@@ -1271,6 +1292,7 @@ pub(crate) fn call(
     let mut guard = shared.shared();
     let state = &mut *guard;
     state.tasks.environment = Some(environment);
+    state.tasks.kernel.get_or_insert_with(|| kernel.clone());
     let AgentState {
         tasks, runs, panel, ..
     } = state;
@@ -1824,7 +1846,7 @@ impl Tasks {
                 // Waiting for its own tasks: the new turn starts now.
                 child.ended = None;
                 child.request = next.clone();
-                let handle = self.launch(next.clone())?;
+                let handle = self.launch(root, next.clone())?;
                 self.children[index].handle = Some(handle);
             }
         } else {

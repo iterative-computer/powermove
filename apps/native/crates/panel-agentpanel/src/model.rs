@@ -124,6 +124,14 @@ pub struct Session {
     pub(crate) next_message: u64,
 }
 impl Session {
+    /// The latest run before `current` that left a message in the thread.
+    pub fn previous_run(&self, current: &str) -> Option<&str> {
+        self.conversation
+            .values()
+            .filter_map(|message| message["runId"].as_str())
+            .filter(|run| *run != current)
+            .last()
+    }
     /// The thread's latest run, live or finished.
     pub fn last_run(&self) -> Option<&str> {
         self.run
