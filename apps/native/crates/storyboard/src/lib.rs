@@ -16,6 +16,9 @@
 //! * **Geometry**: [`geometry`] resolves arrow paths and answers hit tests,
 //!   marquee selection and snapping in canvas units; [`freehand`] outlines
 //!   sketch strokes.
+//! * **For agents**: [`flow`] orders a storyboard the way a reader follows it
+//!   and [`flow::describe`] outlines it.
+pub mod flow;
 pub mod freehand;
 pub mod geometry;
 pub mod time;
