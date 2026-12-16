@@ -6,13 +6,17 @@
 //! Synthetic fixtures only: no provider, window or user's profile.
 use base64::Engine as _;
 use pm_kernel::{MediaCommand, Origin};
-use pm_mcp::media_tools::{FrameRequest, MediaSource, Probe, SheetRequest, Sound, SoundRequest};
+use pm_mcp::media_tools::{FrameRequest, MediaSource, Probe, SheetRequest, Sound, SoundRequest, Voice};
 use pm_mcp::services::{FrozenProject, Image, MediaRequest, Speech};
 use pm_mcp::{Automation, CaptureRequest, EngineHook, Error, McpSession, Result};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 const CODEX: (&str, &str) = ("codex-mcp-client", "0.169.0");
@@ -22,13 +26,18 @@ const CLAUDE: (&str, &str) = ("claude-code", "2.1.0");
 /// The engine's eyes and ears on the footage: IMG_6476.MOV (9.03 s of
 /// upright phone video with sound) and a 300 s talk (landscape, with
 /// sound). It draws every frame asked and hears every span asked, a tone
-/// with speech 0.5–1.9 s in.
+/// with speech 0.5–1.9 s in (none in a span shorter than the voice check's
+/// 1.6 s window), and says what plays: the clip 2–11.03 s, or the media.
+/// A slow one hears nothing until its watch is stopped.
 #[derive(Default)]
 struct Footage {
     heard: Mutex<Vec<SoundRequest>>,
     rendered: Mutex<Vec<CaptureRequest>>,
     /// Each sheet's cells, and whether it was the composition's.
     sheets: Mutex<Vec<(usize, bool)>>,
+    slow: AtomicBool,
+    /// How long a slow sound took to be stopped.
+    stopped_after: Mutex<Option<Duration>>,
 }
 fn png(width: u32, height: u32) -> String {
     let picture = image::RgbImage::from_fn(width, height, |x, y| image::Rgb([(x % 251) as u8, (y % 241) as u8, 96]));
@@ -79,30 +88,56 @@ impl EngineHook for Footage {
     }
     fn sound(&self, r: &SoundRequest) -> Result<Sound> {
         self.heard.lock().unwrap().push(r.clone());
+        if self.slow.load(Ordering::Relaxed) {
+            let began = Instant::now();
+            while !r.stop.now() && began.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            *self.stopped_after.lock().unwrap() = Some(began.elapsed());
+            return Err(Error::invalid("The mix was stopped."));
+        }
         let n = ((r.end - r.start) * f64::from(r.rate)).round() as usize;
+        let media = r.request.layer.is_none() && r.request.arguments["target"] != "composition";
+        let voices = if media {
+            let asset = r.request.asset.as_ref().unwrap();
+            let name = asset["name"].as_str().unwrap_or_default().to_owned();
+            vec![Voice { clip: None, name, asset: asset["id"].as_str().unwrap().into(), runs: vec![vec![[r.start, r.start], [r.end, r.end]]] }]
+        } else {
+            let (a, b) = (r.start.max(2.), r.end.min(11.03));
+            let clip = Voice { clip: Some("clip".into()), name: "IMG_6476.MOV".into(), asset: "a".into(), runs: vec![vec![[a, a - 2.], [b, b - 2.]]] };
+            (b > a).then_some(clip).into_iter().collect()
+        };
         Ok(Sound {
             samples: (0..n).map(|i| (i as f32 * 0.07).sin() * 0.25).collect(),
             rate: r.rate,
-            speech: vec![[r.start + 0.5, r.start + 1.9]],
+            speech: if r.end - r.start < 1.6 { vec![] } else { vec![[r.start + 0.5, r.start + 1.9]] },
             music: vec![],
             silence: vec![],
             integrated_lufs: Some(-18.24),
             peak_db: Some(-12.04),
             notes: vec![],
+            voices,
         })
     }
 }
 
 /// The app's speech service: a transcript of every file (source seconds),
-/// or the refusal it answers with.
+/// or the refusal it answers with (to every call, or to those that
+/// perceive one thing).
 struct Said {
     refusal: Option<Error>,
+    refuse_perceive: Mutex<Option<(&'static str, Error)>>,
     asked: Mutex<Vec<Value>>,
 }
 impl Speech for Said {
     fn transcribe(&self, _: &FrozenProject, args: &Value) -> Result<Value> {
         self.asked.lock().unwrap().push(args.clone());
         if let Some(refusal) = &self.refusal {
+            return Err(refusal.clone());
+        }
+        if let Some((perceive, refusal)) = &*self.refuse_perceive.lock().unwrap()
+            && args["perceive"] == *perceive
+        {
             return Err(refusal.clone());
         }
         Ok(json!({"asset":{"id":args["assetId"]},"timeBase":"source","wordFormat":"[text, start, end]","segments":[
@@ -145,7 +180,7 @@ impl Fixture {
         host.apply_commands(&id, vec![asset("a", "IMG_6476.MOV"), asset("talk", "talk.mov")], "Synthetic fixture", Origin::Mcp, r, 1)
             .unwrap();
         let engine = Arc::new(Footage::default());
-        let speech = Arc::new(Said { refusal, asked: Mutex::default() });
+        let speech = Arc::new(Said { refusal, refuse_perceive: Mutex::default(), asked: Mutex::default() });
         host.engine = Some(engine.clone());
         host.speech = Some(speech.clone());
         let f = Self { root, project: id, host: Arc::new(Mutex::new(host)), engine, speech };
@@ -202,6 +237,27 @@ fn times(w: &Value) -> Vec<f64> {
 fn span(w: &Value) -> (f64, f64, &str) {
     let s = &w["span"];
     (s["start"].as_f64().unwrap(), s["end"].as_f64().unwrap(), s["timeBase"].as_str().unwrap())
+}
+/// A provider run of `access` whose thread works in `thread`, and a
+/// session of it (Codex 0.169, which hears).
+fn grant(f: &Fixture, thread: &std::path::Path, access: &'static str) {
+    let mut host = f.host.lock().unwrap();
+    let (project, dir) = (f.project.clone(), thread.to_path_buf());
+    host.agent_grants = Some(Arc::new(move |token| (token == "synthetic-grant").then(|| ("synthetic-run".into(), access.into()))));
+    host.agent_projects = Some(Arc::new(move |token| (token == "synthetic-grant").then(|| project.clone())));
+    host.agent_workspace = Some(Arc::new(move |token| (token == "synthetic-grant").then(|| dir.clone())));
+}
+fn run_session(f: &Fixture) -> McpSession {
+    let mut s = McpSession::new(f.host.clone());
+    s.set_agent_run("synthetic-grant");
+    s.set_client(CODEX.0, CODEX.1);
+    ok(s.call("start_session", json!({"prompt":"Synthetic watch"})));
+    s
+}
+/// Where the host keeps the count of sound a thread's conversation heard.
+fn heard_count(f: &Fixture, thread: &std::path::Path) -> PathBuf {
+    let name = &pm_model::hash::sha256_hex(thread.to_string_lossy().as_bytes())[..32];
+    f.root.join("watch-heard").join(format!("{name}.json"))
 }
 fn traced(reply: &Value) -> Vec<String> {
     reply["trace"].as_array().unwrap().iter().map(|t| t["label"].as_str().unwrap_or_default().to_owned()).collect()
@@ -344,7 +400,7 @@ fn caps_hold_across_a_scripts_watches() {
         w[2]["left"],
         json!([
             "34 of 34 frames: one script's watches hand back at most 96 (watch more in the next script)",
-            "sound past 240 s: one script's watches hand back at most 240 s of sound (its facts and transcript cover the whole span)"
+            "sound past 240 s: one script's watches hand back at most 240 s of sound (its facts cover the whole span)"
         ])
     );
     // Out of sound: what was said instead.
@@ -363,20 +419,8 @@ fn caps_hold_across_a_scripts_watches() {
 fn a_conversation_hears_at_most_twelve_minutes_of_sound() {
     let f = Fixture::new(None);
     let thread = f.root.join("thread");
-    {
-        let mut host = f.host.lock().unwrap();
-        let (project, dir) = (f.project.clone(), thread.clone());
-        host.agent_grants = Some(Arc::new(|token| (token == "synthetic-grant").then(|| ("synthetic-run".into(), "project".into()))));
-        host.agent_projects = Some(Arc::new(move |token| (token == "synthetic-grant").then(|| project.clone())));
-        host.agent_workspace = Some(Arc::new(move |token| (token == "synthetic-grant").then(|| dir.clone())));
-    }
-    let run = || {
-        let mut s = McpSession::new(f.host.clone());
-        s.set_agent_run("synthetic-grant");
-        s.set_client(CODEX.0, CODEX.1);
-        ok(s.call("start_session", json!({"prompt":"Synthetic watch"})));
-        s
-    };
+    grant(&f, &thread, "project");
+    let run = || run_session(&f);
     let mut first = run();
     for _ in 0..3 {
         let reply = ok(first.call(
@@ -388,8 +432,9 @@ fn a_conversation_hears_at_most_twelve_minutes_of_sound() {
         assert_eq!(reply["value"], json!([120, 120]), "{reply}");
     }
     ok(first.call("finish_session", json!({"commit":true})));
-    let kept: Value = serde_json::from_slice(&std::fs::read(thread.join("artifacts/heard.json")).unwrap()).unwrap();
+    let kept: Value = serde_json::from_slice(&std::fs::read(heard_count(&f, &thread)).unwrap()).unwrap();
     assert_eq!(kept, json!({"seconds": 720.0}));
+    assert!(!thread.join("artifacts").exists(), "nothing in the agent's workspace");
     // The thread's next run: what was said, and why.
     let mut next = run();
     let out = next.call("run_script", json!({"script": "return await pm.watch(\"talk\" as MediaId, { end: 10 });"}));
@@ -414,9 +459,9 @@ fn the_composition_is_watched_as_it_plays() {
     assert_eq!(w["watched"], "Main 0:00–0:12 · 36 frames · with sound", "{w}");
     assert_eq!(w["of"]["kind"], "composition");
     assert_eq!(span(w), (0., 12., "composition"));
+    // Rendered sixteen at a time (a stop lands between them).
     let rendered = f.engine.rendered.lock().unwrap();
-    assert_eq!(rendered.len(), 1);
-    assert_eq!((rendered[0].times.len(), rendered[0].width), (36, 768));
+    assert_eq!(rendered.iter().map(|r| (r.times.len(), r.width)).collect::<Vec<_>>(), [(16, 768), (16, 768), (4, 768)]);
     assert_eq!(size(of_type(&content, "image")[0]), (768, 432));
     let heard = f.engine.heard.lock().unwrap();
     assert_eq!(heard[0].request.arguments["target"], "composition", "the mix");
@@ -471,4 +516,257 @@ fn review_goes_on_when_transcription_fails() {
         "{unchecked}"
     );
     assert!(r["findings"].is_array());
+}
+
+/// Two connections of one conversation (its thread) share its twelve
+/// minutes: each watch takes its sound from the host's count before it
+/// reads it, so a session opened before the other heard still finds the
+/// count spent.
+#[test]
+fn two_sessions_of_one_conversation_share_its_twelve_minutes() {
+    let f = Fixture::new(None);
+    let thread = f.root.join("thread");
+    grant(&f, &thread, "project");
+    let (mut first, mut second) = (run_session(&f), run_session(&f));
+    let hear = |s: &mut McpSession| -> Vec<Value> {
+        let reply = ok(s.call(
+            "run_script",
+            json!({"script": "const a = await pm.watch(\"talk\" as MediaId, { end: 120, fps: 0.1 });\n\
+                const b = await pm.watch(\"talk\" as MediaId, { start: 120, end: 240, fps: 0.1 });\n\
+                return [a.audio?.seconds ?? 0, b.audio?.seconds ?? 0];"}),
+        ));
+        reply["value"].as_array().unwrap().clone()
+    };
+    let mut heard = vec![];
+    for _ in 0..2 {
+        heard.extend(hear(&mut first));
+        heard.extend(hear(&mut second));
+    }
+    let total: f64 = heard.iter().map(|s| s.as_f64().unwrap()).sum();
+    assert_eq!(total, 720., "{heard:?}");
+    assert_eq!(heard[6..], [json!(0), json!(0)], "the last script hears none: {heard:?}");
+    let kept: Value = serde_json::from_slice(&std::fs::read(heard_count(&f, &thread)).unwrap()).unwrap();
+    assert_eq!(kept, json!({"seconds": 720.0}));
+}
+
+/// The count is the host's own: the agent's workspace is never read or
+/// written for it, a link where the host keeps it is neither followed nor
+/// written through (the count replaces it), and a file too big to be a
+/// count reads as none.
+#[test]
+fn the_sound_a_conversation_heard_is_the_hosts_count() {
+    let f = Fixture::new(None);
+    let thread = f.root.join("thread");
+    grant(&f, &thread, "project");
+    let outside = f.root.join("outside.json");
+    std::fs::write(&outside, r#"{"seconds": 720}"#).unwrap();
+    std::fs::create_dir_all(thread.join("artifacts")).unwrap();
+    std::os::unix::fs::symlink(&outside, thread.join("artifacts/heard.json")).unwrap();
+    let kept = heard_count(&f, &thread);
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&outside, &kept).unwrap();
+    let mut s = run_session(&f);
+    let reply = ok(s.call("run_script", json!({"script": "return (await pm.watch(\"talk\" as MediaId, { end: 30, fps: 0.1 })).audio?.seconds;"})));
+    assert_eq!(reply["value"], 30, "the link isn't read: {reply}");
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), r#"{"seconds": 720}"#, "nor written through");
+    assert!(std::fs::symlink_metadata(thread.join("artifacts/heard.json")).unwrap().file_type().is_symlink());
+    assert!(std::fs::symlink_metadata(&kept).unwrap().file_type().is_file(), "the count replaced the link");
+    assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&kept).unwrap()).unwrap(), json!({"seconds": 30.0}));
+
+    // Another thread whose kept count is a 2 KB file: read as none.
+    let other = f.root.join("other-thread");
+    let big = heard_count(&f, &other);
+    std::fs::write(&big, format!("{{\"seconds\": 720, \"pad\": \"{}\"}}", "x".repeat(2048))).unwrap();
+    grant(&f, &other, "project");
+    let mut s = run_session(&f);
+    let reply = ok(s.call("run_script", json!({"script": "return (await pm.watch(\"talk\" as MediaId, { end: 30, fps: 0.1 })).audio?.seconds;"})));
+    assert_eq!(reply["value"], 30, "{reply}");
+}
+
+/// The clip and media objects pm hands out are watched as themselves: a
+/// clip from pm.layers.list() as the clip (not its media), media from
+/// pm.media.list() as the project's media (never its file by path).
+#[test]
+fn a_watch_takes_the_objects_pm_hands_out() {
+    let f = Fixture::new(None);
+    let (_, reply) = f.run(
+        CODEX,
+        "const clip = (await pm.layers.list()).find((l) => l.id === \"clip\")!;\n\
+         const media = (await pm.media.list()).find((m) => m.id === \"a\")!;\n\
+         const a = await pm.watch(clip, { end: 3, sound: false });\n\
+         const b = await pm.watch(media, { end: 1, sound: false });\n\
+         return [a.of, b.of, typeof clip.asset, media.path];",
+    );
+    assert_eq!(
+        reply["value"],
+        json!([{"kind":"clip","id":"clip","name":"IMG_6476.MOV"}, {"kind":"media","id":"a","name":"IMG_6476.MOV"}, "string", "/synthetic/IMG_6476.MOV"])
+    );
+}
+
+/// A run with Composition-only access reads the project's media and no
+/// files: pm.watch, and every media read, refuse a file by path.
+#[test]
+fn composition_only_reads_no_file_by_path() {
+    let f = Fixture::new(None);
+    let thread = f.root.join("thread");
+    grant(&f, &thread, "editor");
+    let file = f.root.join("secret.mov");
+    std::fs::write(&file, b"not for this run").unwrap();
+    let mut s = run_session(&f);
+    for script in [
+        format!("return await pm.watch({{ path: {:?} }});", file.display().to_string()),
+        format!("return await pm.look.source({{ path: {:?} }}, [0]);", file.display().to_string()),
+    ] {
+        let out = s.call("run_script", json!({ "script": script }));
+        let reply: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(reply["ok"], false, "{script}: {reply}");
+        assert!(reply["error"].as_str().unwrap().contains("Composition-only access, which reads no files"), "{script}: {reply}");
+    }
+    let probed = s.call("probe_media", json!({ "path": file }));
+    assert_eq!(probed["isError"], true, "{probed}");
+    assert!(f.engine.heard.lock().unwrap().is_empty() && f.engine.sheets.lock().unwrap().is_empty(), "nothing was read");
+    // The project's own media still is.
+    let reply = ok(s.call("run_script", json!({"script": "return (await pm.watch(\"a\" as MediaId, { end: 2 })).heard;"})));
+    assert_eq!(reply["value"], "sound", "{reply}");
+}
+
+/// A watch stops with its script: the script's time running out stops
+/// the mix it waits on, and the script fails saying so.
+#[test]
+fn a_watch_stops_with_its_script() {
+    let f = Fixture::new(None);
+    f.engine.slow.store(true, Ordering::Relaxed);
+    let mut s = f.session(Some(CODEX));
+    let began = Instant::now();
+    let out = s.call("run_script", json!({"script": "return await pm.watch(\"clip\" as LayerId);", "timeoutSeconds": 2}));
+    let reply: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(reply["ok"], false, "{reply}");
+    let stopped = f.engine.stopped_after.lock().unwrap().expect("the mix was asked");
+    assert!(stopped < Duration::from_secs(6), "stopped after {stopped:?}");
+    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+}
+
+/// A short span is never called speechless (no 1.6 s window of the voice
+/// check fits it): what was said in it is read.
+#[test]
+fn a_short_span_still_says_what_was_said() {
+    let f = Fixture::new(None);
+    let (_, reply) = f.run(CLAUDE, "return await pm.watch(\"a\" as MediaId, { start: 0.4, end: 1.5 });");
+    let w = &reply["value"];
+    assert_eq!(w["heard"], "transcript", "{w}");
+    assert_eq!(w["transcript"][0]["text"], "Can I borrow it?", "{w}");
+}
+
+/// A review of the joins asked, with transcription failing: what it finds
+/// at those joins counts (a flash frame there is still blocking), and the
+/// joins it couldn't hear are said.
+#[test]
+fn a_scoped_review_keeps_a_blocker_at_a_join_it_could_not_hear() {
+    let refused = Error {
+        code: "invalid_request".into(),
+        message: "Powermove Cloud answered but couldn’t transcribe right now (transcription unavailable). The problem is on Powermove’s side, not your connection.".into(),
+        backing: None,
+    };
+    let f = Fixture::new(Some(refused));
+    let mut s = f.session(None);
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"add_layer","id":"flash","layerType":"video","name":"talk.mov","from":11.03,"duration":0.05,
+         "content":{"asset":"talk","trim":30,"speed":1,"embeddedAudio":true}}]})));
+    ok(s.call("finish_session", json!({"commit":true})));
+    let (_, reply) = f.run(CLAUDE, "return await pm.review({ joins: [11.03] });");
+    let r = &reply["value"];
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["blocking"].as_u64().unwrap() >= 1, "{r}");
+    assert!(r["verdict"].as_str().unwrap().contains("in the 1 join asked"), "{r}");
+    assert!(r["verdict"].as_str().unwrap().ends_with("; cuts inside words not checked (transcription failed)"), "{r}");
+    assert!(r["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "flash-frame"), "{r}");
+    assert!(r.get("outside").is_none_or(|o| o.as_array().unwrap().iter().all(|f| f["kind"] != "flash-frame")), "{r}");
+}
+
+/// A review reads each file's words once: a transcription that fails is
+/// not asked again for the wording checks, and a failure that isn't
+/// transcription's (the joins unheard) is said as what it is.
+#[test]
+fn a_review_asks_each_transcription_once_and_names_what_failed() {
+    let refused = Error {
+        code: "invalid_request".into(),
+        message: "Powermove Cloud answered but couldn’t transcribe right now (transcription unavailable). The problem is on Powermove’s side, not your connection.".into(),
+        backing: None,
+    };
+    let f = Fixture::new(Some(refused));
+    let (_, reply) = f.run(CLAUDE, "return await pm.review({ frames: false, loudness: false });");
+    assert!(reply["value"]["unchecked"].is_array(), "{reply}");
+    let asked = f.speech.asked.lock().unwrap();
+    let mut seen: Vec<String> = vec![];
+    for a in asked.iter() {
+        let key = format!("{}|{}|{}", a["assetId"], a["perceive"], a["compositionId"]);
+        assert!(!seen.contains(&key), "asked twice: {key} in {asked:?}");
+        seen.push(key);
+    }
+    drop(asked);
+
+    // Words read, the joins unheard: said as the joins, not as transcription.
+    let f = Fixture::new(None);
+    *f.speech.refuse_perceive.lock().unwrap() = Some(("joins", Error::invalid("The mix couldn't be decoded.")));
+    let (_, reply) = f.run(CLAUDE, "return await pm.review({ frames: false, loudness: false });");
+    let r = &reply["value"];
+    assert!(r["verdict"].as_str().unwrap().ends_with("; the joins not heard"), "{r}");
+    assert_eq!(r["unchecked"], json!(["The joins: they couldn't be heard (The mix couldn't be decoded). Watch them instead (pm.watch), or review again."]), "{r}");
+}
+
+/// Claude reads a script's images together: a watch hands back at most 8
+/// sheets (Aero opens 8 at once), and the script's sheets and pm.show's
+/// images at most 16 in all; what is left out is said.
+#[test]
+fn a_scripts_sheets_and_shown_images_share_its_sixteen() {
+    let f = Fixture::new(None);
+    let (content, reply) = f.run(
+        CLAUDE,
+        "const a = await pm.watch(\"talk\" as MediaId, { end: 60, fps: 0.5 });\n\
+         const frames = await pm.look.frames([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], { width: 320 });\n\
+         const shown = pm.show(...frames);\n\
+         const b = await pm.watch(\"talk\" as MediaId, { start: 60, end: 70 });\n\
+         return { a: a.frames, shown, b: b.frames, left: b.left ?? [] };",
+    );
+    let v = &reply["value"];
+    assert_eq!(v["a"], 30, "{v}");
+    assert_eq!((&v["shown"]["shown"], &v["shown"]["dropped"]), (&json!(8), &json!(2)), "{v}");
+    assert!(v["shown"]["warning"].as_str().unwrap().contains("(its watches handed back 8)"), "{v}");
+    assert_eq!(v["b"], 0, "{v}");
+    assert!(v["left"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("this script's result holds no more images")), "{v}");
+    assert_eq!(of_type(&content, "image").len(), 16);
+    assert!(f.engine.sheets.lock().unwrap().iter().all(|(cells, _)| *cells <= 4));
+}
+
+/// Media that plays only some of its audio tracks isn't read by its
+/// transcript (the file's main track, maybe one it doesn't play): what was
+/// said is declined and says why; media with every track off has no sound.
+#[test]
+fn a_watch_reads_no_transcript_of_tracks_it_does_not_play() {
+    let f = Fixture::new(None);
+    {
+        let mut host = f.host.lock().unwrap();
+        let entry = |index: u32, on: bool| json!({"index":index,"channels":1,"sampleRate":48000,"on":on});
+        let asset = |id: &str, streams: Value| {
+            let record = json!({"id":id,"name":format!("{id}.mov"),"kind":"video","dur":300,"w":1920,"h":1080,"persisted":true,
+                "sourcePath":format!("/synthetic/{id}.mov"),"fingerprint":pm_kernel::new_id("print"),"audioStreams":streams});
+            MediaCommand::AddAsset { asset_id: id.into(), asset: pm_model::json::parse(&record.to_string()).unwrap() }.into()
+        };
+        let r = host.revision(&f.project).unwrap();
+        host.apply_commands(
+            &f.project,
+            vec![asset("second", json!([entry(1, false), entry(2, true)])), asset("muted", json!([entry(1, false)]))],
+            "Tracks",
+            Origin::Mcp,
+            r,
+            1,
+        )
+        .unwrap();
+    }
+    let (_, reply) = f.run(CLAUDE, "return [await pm.watch(\"second\" as MediaId, { end: 10 }), await pm.watch(\"muted\" as MediaId, { end: 10 })];");
+    let w = reply["value"].as_array().unwrap();
+    assert_eq!(w[0]["heard"], "nothing", "{}", w[0]);
+    assert!(w[0]["why"].as_str().unwrap().contains("it plays only some of its audio tracks"), "{}", w[0]);
+    assert_eq!(w[1]["why"], "its audio tracks are all off", "{}", w[1]);
+    assert!(f.speech.asked.lock().unwrap().is_empty(), "no transcript was read");
 }

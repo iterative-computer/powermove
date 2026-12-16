@@ -13,7 +13,7 @@
 //! so a run on either gets its frames four to a contact sheet, each cell
 //! stamped with its time.
 
-use crate::media_tools::{self, Frame, FrameRequest, LayerTiming, MediaSource, SheetRequest, Sound, SoundRequest};
+use crate::media_tools::{self, Frame, FrameRequest, MediaSource, SheetRequest, Sound, SoundRequest, Stop, Voice};
 use crate::services::{FrozenProject, Image, MediaOperation, MediaRequest};
 use crate::{CaptureRequest, EngineHook, Error, Result};
 use serde_json::{Value, json};
@@ -44,20 +44,37 @@ pub const SOUND_SECONDS_MAX: f64 = 120.;
 /// The longest span one watch reads (s).
 pub const SPAN_MAX: f64 = 600.;
 /// What one script's watches hand back at most: frames (a sheet counts its
-/// cells), seconds of sound and bytes of image and sound data. Twelve sheets
-/// (at most about 1,500 tokens each to Claude) keep a result inside Claude
-/// Code's default 25,000-token tool output with room for its text; sixteen
-/// upright ones didn't.
+/// cells), images (a sheet is one), seconds of sound and bytes of image and
+/// sound data. Twelve sheets (at most about 1,500 tokens each to Claude)
+/// keep a result inside Claude Code's default 25,000-token tool output with
+/// room for its text; sixteen upright ones didn't. A composition sheet that
+/// comes back with a finished prefix leaves the rest to another sheet, so
+/// sheets are counted as well as frames.
 pub const SCRIPT_FRAMES_MAX: usize = 96;
 pub const SCRIPT_SHEET_FRAMES_MAX: usize = 48;
+pub const SCRIPT_SHEETS_MAX: usize = 12;
 pub const SCRIPT_SOUND_SECONDS_MAX: f64 = 240.;
 pub const SCRIPT_BYTES_MAX: usize = 40 << 20;
 /// The most sound one conversation's watches hand its model (s). OpenAI
 /// refuses a request carrying more than 64 MiB of decoded sound, earlier
 /// turns and tool results included, and Codex 0.169 doesn't recover from
-/// that; twelve minutes, and one script past them, stay well inside it.
-/// Later watches give what was said instead.
+/// that; twelve minutes stay well inside it. Each watch takes its sound
+/// from the conversation's count before reading it, so two watches (in one
+/// script, or on two connections) never pass it; past it, what was said.
 pub const CONVERSATION_SOUND_SECONDS_MAX: f64 = 720.;
+/// Sheets one watch hands back.
+pub const SHEETS_MAX: usize = SHEET_FRAMES_MAX / SHEET_CELLS;
+/// Frames rendered or decoded at a time: a watch stops between them when
+/// its script is stopped or out of time.
+const FRAME_BATCH: usize = 16;
+/// The voice check's window (s): a span shorter than one is never called
+/// speechless (no window of it can hold a word that short).
+const VOICE_WINDOW: f64 = 1.6;
+/// Transcriptions one watch starts (the media heard longest in its span);
+/// any other media's words are read only when already kept.
+pub const WATCH_TRANSCRIBES: usize = 3;
+/// Media played faster than this says no words (a remap's jump, a whip).
+const WORDS_SPEED_MAX: f64 = 8.;
 /// Transcript lines the digest beside the frames quotes (all are in the
 /// summary's `transcript`).
 const DIGEST_LINES: usize = 40;
@@ -105,6 +122,20 @@ impl Layout {
             Self::Sheets => SCRIPT_SHEET_FRAMES_MAX,
         }
     }
+    /// The most images one watch hands back.
+    pub fn images_cap(self) -> usize {
+        match self {
+            Self::Frames => FRAMES_MAX,
+            Self::Sheets => SHEETS_MAX,
+        }
+    }
+    /// The most images one script's watches hand back.
+    pub fn script_images(self) -> usize {
+        match self {
+            Self::Frames => SCRIPT_FRAMES_MAX,
+            Self::Sheets => SCRIPT_SHEETS_MAX,
+        }
+    }
     fn name(self) -> &'static str {
         match self {
             Self::Frames => "frames",
@@ -114,39 +145,53 @@ impl Layout {
 }
 
 /// Who watches: how its frames reach it, whether it hears (`Ok` says how,
-/// `Err` why not, each in a line the summary carries), and whether what was
-/// said is worth waiting for (a model that doesn't hear, or may not).
+/// `Err` why not, each in a line the summary carries), whether what was
+/// said is worth waiting for (a model that doesn't hear, or may not), and
+/// the seconds of sound its conversation still takes for this watch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Viewer {
     pub layout: Layout,
     pub hears: std::result::Result<String, String>,
     pub reads: bool,
+    pub sound_left: f64,
 }
 
 /// What one script's watches may still hand back.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Room {
     pub frames: usize,
+    pub images: usize,
     pub sound: f64,
     pub bytes: usize,
 }
 impl Room {
     /// A script's whole room.
     pub fn script(layout: Layout) -> Self {
-        Self { frames: layout.script_cap(), sound: SCRIPT_SOUND_SECONDS_MAX, bytes: SCRIPT_BYTES_MAX }
+        Self {
+            frames: layout.script_cap(),
+            images: layout.script_images(),
+            sound: SCRIPT_SOUND_SECONDS_MAX,
+            bytes: SCRIPT_BYTES_MAX,
+        }
     }
     /// What is left after `spent`.
     pub fn less(self, spent: Room) -> Self {
         Self {
             frames: self.frames.saturating_sub(spent.frames),
+            images: self.images.saturating_sub(spent.images),
             sound: (self.sound - spent.sound).max(0.),
             bytes: self.bytes.saturating_sub(spent.bytes),
         }
     }
     pub fn plus(self, more: Room) -> Self {
-        Self { frames: self.frames + more.frames, sound: self.sound + more.sound, bytes: self.bytes + more.bytes }
+        Self {
+            frames: self.frames + more.frames,
+            images: self.images + more.images,
+            sound: self.sound + more.sound,
+            bytes: self.bytes + more.bytes,
+        }
     }
-    pub const NONE: Self = Self { frames: 0, sound: 0., bytes: 0 };
+    pub const NONE: Self = Self { frames: 0, images: 0, sound: 0., bytes: 0 };
 }
 
 /// What a watch was asked: `start`/`end` in the target's seconds
@@ -215,8 +260,9 @@ pub struct Target {
     pub frame: f64,
     /// The picture's size, when it has one.
     pub picture: Option<(f64, f64)>,
-    /// Whether it has sound to listen to (a stream, or a clip that plays one).
-    pub has_sound: bool,
+    /// Why it has no sound to listen to (none: listen; whether a clip or
+    /// the composition plays any is the mix's to say).
+    pub silent: Option<String>,
 }
 
 /// The target `args` names (`target: "composition"`, `layerId`, `assetId`
@@ -245,7 +291,7 @@ pub fn target(engine: &dyn EngineHook, snapshot: &FrozenProject, args: &Value) -
             to: duration,
             frame: 1. / fps,
             picture: Some((p["w"].as_f64().unwrap_or(1920.), p["h"].as_f64().unwrap_or(1080.))),
-            has_sound: p["layers"].as_array().into_iter().flatten().any(audible),
+            silent: None,
         });
     }
     let mut picked = json!({});
@@ -280,9 +326,14 @@ pub fn target(engine: &dyn EngineHook, snapshot: &FrozenProject, args: &Value) -
         .or(request.arguments["path"].as_str().and_then(|p| p.rsplit('/').next()))
         .unwrap_or("the media")
         .to_owned();
-    let streams = !probe.audio.is_empty();
+    let silent = if probe.audio.is_empty() {
+        Some("the media has no sound".to_owned())
+    } else {
+        let asset = source.asset["id"].as_str().unwrap_or_default();
+        (tracks(p, asset) == Tracks::Off).then(|| "its audio tracks are all off".to_owned())
+    };
     Ok(match (&source.layer, &layer) {
-        (Some(l), Some(record)) => Target {
+        (Some(l), Some(_)) => Target {
             kind: Kind::Clip,
             id: l.id.clone(),
             name: if l.name.is_empty() || l.name == l.id { asset_name } else { l.name.clone() },
@@ -290,7 +341,7 @@ pub fn target(engine: &dyn EngineHook, snapshot: &FrozenProject, args: &Value) -
             to: l.from + l.duration,
             frame,
             picture,
-            has_sound: streams && audible(record),
+            silent,
             source: Some(source.clone()),
             request,
         },
@@ -302,27 +353,31 @@ pub fn target(engine: &dyn EngineHook, snapshot: &FrozenProject, args: &Value) -
             to: duration,
             frame,
             picture,
-            has_sound: streams,
+            silent,
             source: Some(source.clone()),
             request,
         },
     })
 }
 
-/// Whether a layer plays sound in the mix: an audio clip or a video clip
-/// with its own sound on, not muted, its gain above silence.
-pub fn audible(l: &Value) -> bool {
-    let kind = l["type"].as_str().unwrap_or("");
-    if !l["d"]["asset"].is_string() || !(kind == "audio" || (kind == "video" && l["d"]["embeddedAudio"] != false)) {
-        return false;
+/// Which of its audio tracks media plays: an asset listing them
+/// (`audioStreams`) plays those not off; one without the list plays the
+/// file's main track, the one its transcript reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tracks {
+    All,
+    Some,
+    Off,
+}
+pub fn tracks(project: &Value, asset: &str) -> Tracks {
+    let Some(list) = project["assets"][asset]["audioStreams"].as_array() else {
+        return Tracks::All;
+    };
+    match list.iter().filter(|s| s["on"] != false).count() {
+        0 => Tracks::Off,
+        on if on == list.len() => Tracks::All,
+        _ => Tracks::Some,
     }
-    let gain = if kind == "audio" { &l["d"]["gain"] } else { &l["d"]["audioGain"] };
-    let silent = gain
-        .as_f64()
-        .or_else(|| gain["v"].as_f64().filter(|_| gain["kf"].as_array().is_none_or(Vec::is_empty)))
-        .is_some_and(|g| g <= 1e-3);
-    let muted = l["d"]["audioMuted"] == true || l["d"]["muted"] == true || l["visible"] == false;
-    !muted && !silent
 }
 
 fn composition_name(p: &Value) -> String {
@@ -441,88 +496,98 @@ pub struct Seen {
 }
 
 /// Renders (the composition) or decodes (a clip, media) the planned frames,
-/// one image a frame or four to a sheet.
-pub fn frames(engine: &dyn EngineHook, target: &Target, plan: &Plan, layout: Layout, width: Option<u32>) -> Result<Seen> {
+/// one image a frame or four to a sheet, at most `images` of them; between
+/// batches it stops when `stop` says so.
+pub fn frames(
+    engine: &dyn EngineHook,
+    target: &Target,
+    plan: &Plan,
+    layout: Layout,
+    width: Option<u32>,
+    images: usize,
+    stop: &Stop,
+) -> Result<Seen> {
     let Some(picture) = target.picture else {
         return Ok(Seen::default());
     };
     let snapshot = &target.request.snapshot;
-    let cells = |times: &[f64]| -> Result<Vec<Frame>> {
-        match (&target.kind, &target.source) {
-            (Kind::Clip, Some(source)) => {
-                let l = source
-                    .layer
-                    .as_ref()
-                    .ok_or_else(|| Error::invalid("pm.watch: the clip's timing could not be read."))?;
-                Ok(times
-                    .iter()
-                    .map(|t| Frame {
-                        source: media_tools::to_source(&l.samples, *t).unwrap_or(l.source_start).max(0.),
-                        composition: Some(*t),
-                        since: None,
-                    })
-                    .collect())
-            }
-            _ => Ok(times.iter().map(|t| Frame { source: *t, composition: None, since: None }).collect()),
-        }
+    // A clip's frames read the source second the evaluator gives each
+    // composition second (never one interpolated across a remap's jump).
+    let sources = if target.kind == Kind::Clip { Some(clip_sources(target, &plan.times)?) } else { None };
+    let cell = |i: usize| Frame {
+        source: sources.as_ref().map_or(plan.times[i], |s| s[i]),
+        composition: sources.as_ref().map(|_| plan.times[i]),
+        since: None,
     };
     let mut seen = Seen::default();
     match layout {
         Layout::Frames => {
             let (w, h) = frame_size(picture, width);
-            let pngs: Vec<Image> = if target.kind == Kind::Composition {
-                let out = engine.capture_snapshot(
-                    &CaptureRequest {
-                        project_id: snapshot.project_id.clone(),
-                        revision: snapshot.revision,
-                        times: plan.times.clone(),
+            let count = plan.times.len().min(images);
+            for batch in (0..count).collect::<Vec<_>>().chunks(FRAME_BATCH) {
+                stopped(stop)?;
+                let times: Vec<f64> = batch.iter().map(|i| plan.times[*i]).collect();
+                let pngs: Vec<Image> = if target.kind == Kind::Composition {
+                    let out = engine.capture_snapshot(
+                        &CaptureRequest {
+                            project_id: snapshot.project_id.clone(),
+                            revision: snapshot.revision,
+                            times: times.clone(),
+                            width: w,
+                        },
+                        snapshot,
+                    )?;
+                    out["images"]
+                        .as_array()
+                        .filter(|a| a.len() == times.len())
+                        .ok_or_else(|| Error::invalid("The composition did not render every frame watched."))?
+                        .iter()
+                        .map(|url| data_url(url.as_str().unwrap_or_default()))
+                        .collect::<Result<_>>()?
+                } else {
+                    let source = target.source.clone().ok_or_else(|| Error::invalid("pm.watch: no media to read."))?;
+                    let images = engine.sample(&FrameRequest {
+                        request: target.request.clone(),
+                        source,
+                        frames: batch.iter().map(|i| cell(*i)).collect(),
                         width: w,
-                    },
-                    snapshot,
-                )?;
-                out["images"]
-                    .as_array()
-                    .filter(|a| a.len() == plan.times.len())
-                    .ok_or_else(|| Error::invalid("The composition did not render every frame watched."))?
-                    .iter()
-                    .map(|url| data_url(url.as_str().unwrap_or_default()))
-                    .collect::<Result<_>>()?
-            } else {
-                let source = target.source.clone().ok_or_else(|| Error::invalid("pm.watch: no media to read."))?;
-                let images = engine.sample(&FrameRequest {
-                    request: target.request.clone(),
-                    source,
-                    frames: cells(&plan.times)?,
-                    width: w,
-                    height: h,
-                })?;
-                if images.len() != plan.times.len() {
-                    return Err(Error::invalid("The media did not decode every frame watched."));
+                        height: h,
+                    })?;
+                    if images.len() != times.len() {
+                        return Err(Error::invalid("The media did not decode every frame watched."));
+                    }
+                    images
+                };
+                for (t, png) in times.iter().zip(pngs) {
+                    let (jpeg, size) = to_jpeg(&png)?;
+                    seen.size = size;
+                    seen.images.push((vec![*t], jpeg));
                 }
-                images
-            };
-            for (t, png) in plan.times.iter().zip(pngs) {
-                let (jpeg, size) = to_jpeg(&png)?;
-                seen.size = size;
-                seen.images.push((vec![*t], jpeg));
             }
         }
         Layout::Sheets => {
             let aspect = picture.0 / picture.1.max(1.);
-            for chunk in plan.times.chunks(SHEET_CELLS) {
-                let mut left: Vec<f64> = chunk.to_vec();
-                // A composition sheet may come back with a finished prefix.
-                while !left.is_empty() {
+            'sheets: for (k, chunk) in plan.times.chunks(SHEET_CELLS).enumerate() {
+                // A composition sheet may come back with a finished prefix:
+                // the rest of its cells go on another sheet, which counts.
+                let mut from = 0;
+                while from < chunk.len() {
+                    if seen.images.len() >= images {
+                        break 'sheets;
+                    }
+                    stopped(stop)?;
+                    let left = &chunk[from..];
                     let mut sheet = media_tools::plan_sheet(left.len(), aspect, Some(sheet_columns(aspect).min(left.len())));
                     if let Some(w) = width.filter(|w| *w < sheet.cell_width) {
                         sheet.cell_height = ((f64::from(sheet.cell_height) * f64::from(w) / f64::from(sheet.cell_width) / 2.).round().max(1.) * 2.) as u32;
                         sheet.cell_width = w;
                     }
                     seen.size = (sheet.cell_width, sheet.cell_height);
+                    let first = k * SHEET_CELLS + from;
                     let request = SheetRequest {
                         request: target.request.clone(),
                         source: target.source.clone(),
-                        cells: cells(&left)?,
+                        cells: (first..first + left.len()).map(cell).collect(),
                         plan: sheet,
                     };
                     let (png, done) = if target.kind == Kind::Composition {
@@ -533,12 +598,42 @@ pub fn frames(engine: &dyn EngineHook, target: &Target, plan: &Plan, layout: Lay
                     };
                     let (jpeg, _) = to_jpeg(&png)?;
                     seen.images.push((left[..done].to_vec(), jpeg));
-                    left.drain(..done);
+                    from += done;
                 }
             }
         }
     }
     Ok(seen)
+}
+
+/// The source second a clip shows at each composition second in `times`,
+/// as the evaluator reads it there.
+fn clip_sources(target: &Target, times: &[f64]) -> Result<Vec<f64>> {
+    let p = &target.request.snapshot.project;
+    let index = p["layers"]
+        .as_array()
+        .and_then(|layers| layers.iter().position(|l| l["id"] == target.id.as_str()))
+        .ok_or_else(|| Error::invalid("pm.watch: the clip's timing could not be read."))?;
+    let mut evaluation = crate::inspection::Evaluation::new(p);
+    times
+        .iter()
+        .map(|t| {
+            evaluation
+                .query("sourceTime", index, *t, json!({"retiming": "legacy"}))?
+                .as_f64()
+                .filter(|s| s.is_finite())
+                .map(|s| s.max(0.))
+                .ok_or_else(|| Error::invalid("pm.watch: the clip's timing could not be read."))
+        })
+        .collect()
+}
+
+/// An error when the script was stopped or ran out of time.
+fn stopped(stop: &Stop) -> Result<()> {
+    if stop.now() {
+        return Err(Error::invalid("pm.watch stopped: the script was stopped or ran out of time."));
+    }
+    Ok(())
 }
 
 /// The image in a `data:image/…;base64,` URL.
@@ -574,13 +669,14 @@ pub fn to_jpeg(image: &Image) -> Result<(Image, (u32, u32))> {
     ))
 }
 
-/// The span's sound at [`SOUND_RATE`], with its facts.
-pub fn listen(engine: &dyn EngineHook, target: &Target, plan: &Plan) -> Result<Sound> {
+/// The span's sound at [`SOUND_RATE`], with its facts and the clips heard.
+pub fn listen(engine: &dyn EngineHook, target: &Target, plan: &Plan, stop: &Stop) -> Result<Sound> {
     let sound = engine.sound(&SoundRequest {
         request: target.request.clone(),
         start: plan.start,
         end: plan.end,
         rate: SOUND_RATE,
+        stop: stop.clone(),
     })?;
     if sound.rate == 0 {
         return Err(Error::invalid("The engine returned sound without a sample rate."));
@@ -652,21 +748,67 @@ pub fn page_words(page: &Value) -> Vec<Word> {
     out
 }
 
-/// A clip's words on the composition timeline: the source words it plays
-/// (within its source span), at the times it plays them.
-pub fn clip_words(words: &[Word], timing: &LayerTiming) -> Vec<Word> {
-    let (lo, hi) = (timing.source_start.min(timing.source_end), timing.source_start.max(timing.source_end));
-    let (from, to) = (timing.from, timing.from + timing.duration);
-    words
+/// The words a voice plays, at the span's seconds it plays them: each
+/// stretch of its media it plays (forward, backward, again after a remap
+/// goes back) gives its words there, a word cut by an edge in part. Media
+/// it rushes past (a jump, faster than [`WORDS_SPEED_MAX`]) or holds still
+/// says nothing.
+pub fn voice_words(words: &[Word], voice: &Voice) -> Vec<Word> {
+    let mut sorted: Vec<&Word> = words.iter().collect();
+    sorted.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let longest = sorted.iter().map(|w| w.end - w.start).fold(0., f64::max);
+    let mut out = vec![];
+    for run in &voice.runs {
+        // (word, start, end) in the span's seconds, a piece per stretch.
+        let mut pieces: Vec<(usize, f64, f64)> = vec![];
+        for pair in run.windows(2) {
+            let ([t0, m0], [t1, m1]) = (pair[0], pair[1]);
+            let speed = (m1 - m0) / (t1 - t0);
+            if t1 - t0 <= 1e-9 || speed.abs() < 1e-6 || speed.abs() > WORDS_SPEED_MAX {
+                continue;
+            }
+            let (lo, hi) = (m0.min(m1), m0.max(m1));
+            let at = |m: f64| t0 + (m - m0) / speed;
+            let past = sorted.partition_point(|w| w.start < hi);
+            for i in (0..past).rev() {
+                let w = sorted[i];
+                if w.start + longest <= lo {
+                    break;
+                }
+                let (a, b) = (w.start.max(lo), w.end.min(hi));
+                if b > a {
+                    let (x, y) = (at(a), at(b));
+                    pieces.push((i, x.min(y), x.max(y)));
+                }
+            }
+        }
+        pieces.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let mut merged: Vec<(usize, f64, f64)> = vec![];
+        for (i, a, b) in pieces {
+            match merged.last_mut() {
+                Some(last) if last.0 == i && a <= last.2 + 1e-6 => last.2 = last.2.max(b),
+                _ => merged.push((i, a, b)),
+            }
+        }
+        out.extend(
+            merged
+                .into_iter()
+                .filter(|(_, a, b)| b - a > 1e-3)
+                .map(|(i, a, b)| Word { start: a, end: b, ..sorted[i].clone() }),
+        );
+    }
+    out.sort_by(|a, b| a.start.total_cmp(&b.start));
+    out
+}
+
+/// Seconds of `start`–`end` a voice sounds.
+fn sounding(voice: &Voice, start: f64, end: f64) -> f64 {
+    voice
+        .runs
         .iter()
-        .filter(|w| w.end > lo + 1e-3 && w.start < hi - 1e-3)
-        .filter_map(|w| {
-            let a = media_tools::to_comp(&timing.samples, w.start.max(lo))?;
-            let b = media_tools::to_comp(&timing.samples, w.end.min(hi))?;
-            let (a, b) = (a.min(b).max(from), a.max(b).min(to));
-            (b > a).then(|| Word { start: a, end: b, ..w.clone() })
-        })
-        .collect()
+        .filter_map(|run| Some((run.first()?[0], run.last()?[0])))
+        .map(|(a, b)| (b.min(end) - a.max(start)).max(0.))
+        .sum()
 }
 
 /// Lines of what was said in `start`–`end`: words grouped at a sentence's
@@ -831,14 +973,16 @@ pub fn label(name: &str, start: f64, end: f64, frames: Option<usize>, heard: &st
     format!("{name} {}–{} · {frames} · {heard}", clock(start, false), clock(end, false))
 }
 
-/// Transcripts, read for a watch (kept per media file by the session).
+/// Transcripts, read for a watch (kept by the session): each a window of a
+/// media file, `[start, end]` in its own seconds.
 pub trait Ears {
-    /// Starts reading what `assets` say: a job that keeps going after the
-    /// watch, so a later watch finds it done.
-    fn start(&mut self, _assets: &[String]) {}
-    /// What media `asset` says (source seconds); `Err` says why that isn't
-    /// known yet.
-    fn words(&mut self, asset: &str) -> std::result::Result<Vec<Word>, String>;
+    /// Starts reading what `reads` say: jobs that keep going after the
+    /// watch, so a later watch finds them done.
+    fn start(&mut self, _reads: &[(String, [f64; 2])]) {}
+    /// What media `asset` says in `window` (its own seconds): waiting a
+    /// while for it (`wait`), or only a read already kept. `Err` says why
+    /// it isn't known.
+    fn words(&mut self, asset: &str, window: [f64; 2], wait: bool) -> std::result::Result<Vec<Word>, String>;
 }
 
 /// A watch: the summary the script gets and the content blocks the model
@@ -851,7 +995,8 @@ pub struct Watched {
     pub spent: Room,
 }
 
-/// Watches what `args` names for `viewer`, within `room`.
+/// Watches what `args` names for `viewer`, within `room`; stops between
+/// its steps when `stop` says so.
 pub fn watch(
     engine: &dyn EngineHook,
     snapshot: &FrozenProject,
@@ -859,6 +1004,7 @@ pub fn watch(
     viewer: &Viewer,
     room: Room,
     ears: &mut dyn Ears,
+    stop: &Stop,
 ) -> Result<Watched> {
     use base64::Engine as _;
     let ask = Ask::parse(args)?;
@@ -883,7 +1029,24 @@ pub fn watch(
             viewer.layout.script_cap()
         ));
     }
-    let mut seen = if plan.times.is_empty() { Seen::default() } else { frames(engine, &target, &plan, viewer.layout, ask.width)? };
+    let images = viewer.layout.images_cap().min(room.images);
+    stopped(stop)?;
+    let mut seen = if plan.times.is_empty() || images == 0 {
+        Seen::default()
+    } else {
+        frames(engine, &target, &plan, viewer.layout, ask.width, images, stop)?
+    };
+    let drawn: usize = seen.images.iter().map(|(t, _)| t.len()).sum();
+    if drawn < plan.times.len() {
+        let whose = if room.images < viewer.layout.images_cap() {
+            format!(
+                "this script's result holds no more images (at most {SCRIPT_SHEETS_MAX} sheets from its watches and 16 images in all, pm.show's included); watch the rest in the next script"
+            )
+        } else {
+            format!("a watch hands back at most {SHEETS_MAX} sheets; watch the rest with start and end")
+        };
+        left.push(format!("{} of {} frames: {whose}", plan.times.len() - drawn, plan.times.len()));
+    }
     let mut bytes: usize = seen.images.iter().map(|(_, i)| i.data.len()).sum();
     if bytes > room.bytes {
         let mut dropped = 0;
@@ -897,73 +1060,116 @@ pub fn watch(
     }
     let shown: Vec<f64> = seen.images.iter().flat_map(|(t, _)| t.iter().copied()).collect();
 
-    // Its sound: read once, for the facts and (for a model that hears) itself.
+    // Its sound: read once, for the facts, the clips it plays (what was
+    // said comes from those) and, for a model that hears, itself.
     let span = (plan.end - plan.start).max(0.);
     let mut sound: Option<Sound> = None;
     let mut no_sound: Option<String> = None;
+    let mut unread = false;
     if !ask.sound {
         no_sound = Some("sound: false was asked".into());
-    } else if !target.has_sound {
-        no_sound = Some(
-            match target.kind {
-                Kind::Composition => "nothing in the composition plays sound",
-                Kind::Clip => "the clip plays no sound of its own (its sound is off, muted, or on a separate audio layer)",
-                Kind::Media => "the media has no sound",
-            }
-            .into(),
-        );
+    } else if let Some(why) = &target.silent {
+        no_sound = Some(why.clone());
     } else {
-        match listen(engine, &target, &plan) {
+        stopped(stop)?;
+        match listen(engine, &target, &plan, stop) {
+            Ok(s) if s.voices.is_empty() && target.kind != Kind::Media => {
+                no_sound = Some(
+                    if target.kind == Kind::Composition {
+                        "nothing in the composition plays sound here"
+                    } else {
+                        "the clip plays no sound of its own (its sound is off, muted, or on a separate audio layer)"
+                    }
+                    .into(),
+                );
+            }
             Ok(s) => sound = Some(s),
-            Err(e) => no_sound = Some(format!("its sound couldn't be read ({})", e.message.trim_end_matches('.'))),
+            Err(e) => {
+                stopped(stop)?;
+                unread = true;
+                no_sound = Some(format!("its sound couldn't be read ({})", e.message.trim_end_matches('.')));
+            }
         }
     }
     let mut audio: Option<(Vec<u8>, f64)> = None;
+    let mut cut: Option<String> = None;
     if let Some(s) = &sound {
         match &viewer.hears {
             Err(why) => no_sound = Some(why.clone()),
-            Ok(_) if room.sound < 0.05 => {
-                no_sound = Some(format!("this script already handed back {SCRIPT_SOUND_SECONDS_MAX} s of sound, the most one script does"))
-            }
             Ok(_) => {
-                let seconds = span.min(SOUND_SECONDS_MAX).min(room.sound);
+                // The tightest of what a watch, the script and the
+                // conversation still hand back.
+                let limits = [
+                    (SOUND_SECONDS_MAX, format!("a watch hands back at most {SOUND_SECONDS_MAX} s of sound")),
+                    (room.sound, format!("one script's watches hand back at most {SCRIPT_SOUND_SECONDS_MAX} s of sound")),
+                    (
+                        viewer.sound_left,
+                        format!(
+                            "this conversation hears at most {} minutes of sound before its requests fail (a new thread hears again)",
+                            CONVERSATION_SOUND_SECONDS_MAX / 60.
+                        ),
+                    ),
+                ];
+                let (most, why) = limits.iter().fold((f64::INFINITY, ""), |(m, w), (limit, why)| if *limit < m { (*limit, why.as_str()) } else { (m, w) });
+                let seconds = span.min(most.max(0.));
                 let n = ((seconds * f64::from(s.rate)).round() as usize).min(s.samples.len());
-                let wav = wav(&s.samples[..n], s.rate);
-                if bytes + wav.len() * 4 / 3 > room.bytes {
-                    no_sound = Some(format!("one script hands back at most {} MB of pictures and sound", SCRIPT_BYTES_MAX >> 20));
+                if seconds < 0.05 || n == 0 {
+                    no_sound = Some(if viewer.sound_left < room.sound.min(SOUND_SECONDS_MAX) {
+                        format!(
+                            "this conversation already heard {} minutes of sound, the most one holds before its requests fail; a new thread hears again",
+                            CONVERSATION_SOUND_SECONDS_MAX / 60.
+                        )
+                    } else {
+                        format!("this script already handed back {SCRIPT_SOUND_SECONDS_MAX} s of sound, the most one script does")
+                    });
                 } else {
-                    if seconds + 0.05 < span {
-                        let most = if room.sound < span.min(SOUND_SECONDS_MAX) {
-                            format!("one script's watches hand back at most {SCRIPT_SOUND_SECONDS_MAX} s of sound")
-                        } else {
-                            format!("a watch hands back at most {SOUND_SECONDS_MAX} s of sound")
-                        };
-                        left.push(format!(
-                            "sound past {} s: {most} (its facts and transcript cover the whole span)",
-                            ((plan.start + seconds) * 100.).round() / 100.
-                        ));
+                    let wav = wav(&s.samples[..n], s.rate);
+                    if bytes + wav.len() * 4 / 3 > room.bytes {
+                        no_sound = Some(format!("one script hands back at most {} MB of pictures and sound", SCRIPT_BYTES_MAX >> 20));
+                    } else {
+                        if seconds + 0.05 < span {
+                            cut = Some(format!("sound past {} s: {why}", ((plan.start + seconds) * 100.).round() / 100.));
+                        }
+                        audio = Some((wav, n as f64 / f64::from(s.rate)));
                     }
-                    audio = Some((wav, n as f64 / f64::from(s.rate)));
                 }
             }
         }
     }
+    let heard_whole = audio.as_ref().is_some_and(|(_, seconds)| seconds + 0.05 >= span);
 
-    // What was said: transcripts (kept per media file), on this span.
+    // What was said: the transcripts (kept per media file) of the clips it
+    // plays, where it plays them. Waited for when the model won't hear the
+    // whole span itself, unless the span holds no speech.
     let mut transcript: Vec<Value> = vec![];
     let mut transcript_note: Option<String> = None;
-    if ask.sound && target.has_sound {
-        if sound.as_ref().is_some_and(|s| s.speech.is_empty()) {
-            transcript_note = Some("no speech heard".into());
-        } else {
-            match said(&target, &plan, ears) {
-                Ok((words, note)) => {
-                    transcript = lines(&words, plan.start, plan.end);
-                    transcript_note = note.or_else(|| transcript.is_empty().then(|| "no words in this span".into()));
-                }
-                Err(note) => transcript_note = Some(note),
+    let voices: Vec<Voice> = match &sound {
+        Some(s) if !s.voices.is_empty() => s.voices.clone(),
+        Some(_) => fallback_voices(&target, &plan),
+        None if unread && target.kind != Kind::Composition => fallback_voices(&target, &plan),
+        None => vec![],
+    };
+    if !voices.is_empty() {
+        let speechless = sound.as_ref().is_some_and(|s| s.speech.is_empty()) && span >= VOICE_WINDOW;
+        let wait = (viewer.reads || !heard_whole) && !speechless;
+        match said(&target, &plan, &voices, ears, wait) {
+            Ok((words, note)) => {
+                transcript = lines(&words, plan.start, plan.end);
+                transcript_note = note.or_else(|| {
+                    transcript.is_empty().then(|| if speechless { "no speech heard" } else { "no words in this span" }.into())
+                });
             }
+            Err(_) if speechless => transcript_note = Some("no speech heard".into()),
+            Err(note) => transcript_note = Some(note),
         }
+    } else if unread {
+        transcript_note = Some("what was said isn't known: its sound couldn't be read".into());
+    }
+    if let Some(cut) = cut {
+        left.push(format!(
+            "{cut} (its facts cover the whole span{})",
+            if transcript.is_empty() { "" } else { ", and the transcript what was said" }
+        ));
     }
 
     let heard = if audio.is_some() {
@@ -973,10 +1179,11 @@ pub fn watch(
     } else {
         "nothing"
     };
+    let listened = ask.sound && target.silent.is_none();
     let why = match heard {
         "sound" => viewer.hears.clone().unwrap_or_default(),
         "transcript" => no_sound.clone().unwrap_or_default(),
-        _ => [no_sound.clone(), transcript_note.clone().filter(|_| target.has_sound && ask.sound)]
+        _ => [no_sound.clone(), transcript_note.clone().filter(|_| listened)]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
@@ -1023,7 +1230,7 @@ pub fn watch(
         content.push(json!({"type": "text", "text": line}));
         content.push(json!({"type": "image", "data": image.data, "mimeType": image.mime_type}));
     }
-    let mut spent = Room { frames: shown.len(), sound: 0., bytes };
+    let mut spent = Room { frames: shown.len(), images: seen.images.len(), sound: 0., bytes };
     if let Some((wav, seconds)) = audio {
         let data = base64::engine::general_purpose::STANDARD.encode(&wav);
         spent.sound = seconds;
@@ -1033,77 +1240,113 @@ pub fn watch(
     Ok(Watched { summary, content, spent })
 }
 
-/// The words said in the watched span, in its seconds, and a note when some
-/// of it isn't known (a clip whose transcript is still being read).
-fn said(target: &Target, plan: &Plan, ears: &mut dyn Ears) -> std::result::Result<(Vec<Word>, Option<String>), String> {
-    match target.kind {
-        Kind::Media => {
-            let asset = target
-                .request
-                .asset
-                .as_ref()
-                .and_then(|a| a["id"].as_str())
-                .filter(|id| !id.starts_with("file:"))
-                .ok_or_else(|| "a file read by path isn't transcribed (import it to read what it says)".to_owned())?;
-            ears.start(&[asset.to_owned()]);
-            Ok((ears.words(asset)?, None))
+/// What plays when the engine names nothing: media plays its own seconds,
+/// a clip its timing's (what its sound would be, read when its sound
+/// couldn't be).
+fn fallback_voices(target: &Target, plan: &Plan) -> Vec<Voice> {
+    let asset = target.request.asset.as_ref().and_then(|a| a["id"].as_str()).unwrap_or_default().to_owned();
+    let runs = match (target.kind, target.source.as_ref().and_then(|s| s.layer.as_ref())) {
+        (Kind::Media, _) => vec![vec![[plan.start, plan.start], [plan.end, plan.end]]],
+        (Kind::Clip, Some(timing)) => {
+            vec![timing.samples.iter().copied().filter(|[t, _]| *t >= plan.start - 1e-6 && *t <= plan.end + 1e-6).collect()]
         }
-        Kind::Clip => {
-            let timing = target.source.as_ref().and_then(|s| s.layer.as_ref()).ok_or("the clip's timing could not be read")?;
-            let asset = target.request.asset.as_ref().and_then(|a| a["id"].as_str()).ok_or("the clip plays no media")?;
-            ears.start(&[asset.to_owned()]);
-            Ok((clip_words(&ears.words(asset)?, timing), None))
+        _ => return vec![],
+    };
+    vec![Voice { clip: (target.kind == Kind::Clip).then(|| target.id.clone()), name: target.name.clone(), asset, runs }]
+}
+
+/// The media a voice plays, in its own seconds, with a second either side
+/// (a word over an edge is read whole), to the tenth.
+fn media_window(voice: &Voice) -> Option<[f64; 2]> {
+    let media = voice.runs.iter().flatten().map(|[_, m]| *m).filter(|m| m.is_finite());
+    let (lo, hi) = media.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), m| (lo.min(m), hi.max(m)));
+    (lo <= hi).then(|| [((lo - 1.).max(0.) * 10.).floor() / 10., ((hi + 1.) * 10.).ceil() / 10.])
+}
+
+/// The words said in the watched span, in its seconds: each voice's media's
+/// words where it plays them, and a note when some of it isn't known. Only
+/// what the voices play is read (a window of each file, windows of one file
+/// within 30 s read as one); a watch that waits (`wait`) starts at most
+/// [`WATCH_TRANSCRIBES`] of them, those heard longest first.
+fn said(target: &Target, plan: &Plan, voices: &[Voice], ears: &mut dyn Ears, wait: bool) -> std::result::Result<(Vec<Word>, Option<String>), String> {
+    let project = &target.request.snapshot.project;
+    let heard: Vec<(&Voice, f64)> = voices.iter().map(|v| (v, sounding(v, plan.start, plan.end))).filter(|(_, d)| *d > 1e-3).collect();
+    if heard.is_empty() {
+        return Err(if target.kind == Kind::Composition { "no clip plays sound in this span" } else { "nothing plays sound in this span" }.into());
+    }
+    let readable = |asset: &str| -> std::result::Result<(), String> {
+        if asset.is_empty() || asset.starts_with("file:") {
+            return Err("a file read by path isn't transcribed (import it to read what it says)".into());
         }
-        Kind::Composition => {
-            let p = &target.request.snapshot.project;
-            let clips: Vec<(String, String, LayerTiming)> = p["layers"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|l| audible(l))
-                .filter_map(|l| {
-                    let request = MediaRequest {
-                        operation: MediaOperation::SampleFrames,
-                        snapshot: target.request.snapshot.clone(),
-                        arguments: json!({"layerId": l["id"]}),
-                        asset: None,
-                        layer: Some(l.clone()),
-                    };
-                    let timing = media_tools::evaluated_layer(&request, None).ok()??;
-                    let plays = timing.from < plan.end && timing.from + timing.duration > plan.start;
-                    plays.then(|| (l["d"]["asset"].as_str().unwrap_or_default().to_owned(), timing.name.clone(), timing))
-                })
-                .collect();
-            if clips.is_empty() {
-                return Err("no clip that plays sound in this span".into());
+        if tracks(project, asset) == Tracks::Some {
+            return Err("it plays only some of its audio tracks and its transcript reads the file's main one (pm.media.transcribe)".into());
+        }
+        Ok(())
+    };
+    // The windows read: (asset, window, seconds heard), and each voice's.
+    let mut reads: Vec<(String, [f64; 2], f64)> = vec![];
+    let mut read_of: Vec<Option<usize>> = vec![];
+    for (v, d) in &heard {
+        let Some(window) = media_window(v) else {
+            read_of.push(None);
+            continue;
+        };
+        let near = reads.iter().position(|(a, w, _)| *a == v.asset && window[0] <= w[1] + 30. && window[1] >= w[0] - 30.);
+        read_of.push(Some(match near {
+            Some(k) => {
+                let (_, w, seconds) = &mut reads[k];
+                *w = [w[0].min(window[0]), w[1].max(window[1])];
+                *seconds += d;
+                k
             }
-            let mut assets: Vec<String> = clips.iter().map(|(a, ..)| a.clone()).collect();
-            assets.dedup();
-            ears.start(&assets);
-            let mut words = vec![];
-            let mut unknown: Vec<(String, String)> = vec![];
-            let mut known: std::collections::HashMap<String, std::result::Result<Vec<Word>, String>> = Default::default();
-            for (asset, name, timing) in &clips {
-                let read = known.entry(asset.clone()).or_insert_with(|| ears.words(asset));
-                match read {
-                    Ok(said) => words.extend(clip_words(said, timing)),
-                    Err(why) => unknown.push((name.clone(), why.clone())),
+            None => {
+                reads.push((v.asset.clone(), window, *d));
+                reads.len() - 1
+            }
+        }));
+    }
+    let mut longest: Vec<usize> = (0..reads.len()).filter(|k| readable(&reads[*k].0).is_ok()).collect();
+    longest.sort_by(|a, b| reads[*b].2.total_cmp(&reads[*a].2));
+    let started: Vec<usize> = if wait { longest.into_iter().take(WATCH_TRANSCRIBES).collect() } else { vec![] };
+    if !started.is_empty() {
+        ears.start(&started.iter().map(|k| (reads[*k].0.clone(), reads[*k].1)).collect::<Vec<_>>());
+    }
+    let mut known: std::collections::HashMap<usize, std::result::Result<Vec<Word>, String>> = Default::default();
+    let mut words = vec![];
+    let mut unknown: Vec<(String, String)> = vec![];
+    for ((voice, _), k) in heard.iter().zip(&read_of) {
+        let read = match k {
+            None => &Err("nothing of it plays here".to_owned()),
+            Some(k) => &*known.entry(*k).or_insert_with(|| {
+                readable(&voice.asset)?;
+                let waits = started.contains(k);
+                ears.words(&voice.asset, reads[*k].1, waits).map_err(|why| {
+                    if wait && !waits { format!("{why}; a watch starts at most {WATCH_TRANSCRIBES} transcriptions") } else { why }
+                })
+            }),
+        };
+        match read {
+            Ok(said) => words.extend(voice_words(said, voice)),
+            Err(why) => {
+                if !unknown.iter().any(|(n, _)| *n == voice.name) {
+                    unknown.push((voice.name.clone(), why.clone()));
                 }
             }
-            if unknown.len() == clips.len() {
-                return Err(unknown.remove(0).1);
-            }
-            let note = (!unknown.is_empty()).then(|| {
-                format!(
-                    "what {} say{} isn't known yet ({})",
-                    unknown.iter().map(|(n, _)| format!("“{n}”")).collect::<Vec<_>>().join(", "),
-                    if unknown.len() == 1 { "s" } else { "" },
-                    unknown[0].1
-                )
-            });
-            Ok((words, note))
         }
     }
+    let silent_names = heard.iter().filter(|(v, _)| !unknown.iter().any(|(n, _)| *n == v.name)).count();
+    if silent_names == 0 {
+        return Err(unknown.remove(0).1);
+    }
+    let note = (!unknown.is_empty()).then(|| {
+        format!(
+            "what {} say{} isn't known yet ({})",
+            unknown.iter().map(|(n, _)| format!("“{n}”")).collect::<Vec<_>>().join(", "),
+            if unknown.len() == 1 { "s" } else { "" },
+            unknown[0].1
+        )
+    });
+    Ok((words, note))
 }
 
 #[cfg(test)]
@@ -1211,25 +1454,179 @@ mod tests {
         assert_eq!(lines(&words, 1.5, 2.), vec![json!({"start": 1.6, "end": 1.9, "text": "Sure."})]);
     }
 
+    fn voice(runs: Vec<Vec<[f64; 2]>>) -> Voice {
+        Voice { clip: Some("L1".into()), name: "IMG".into(), asset: "a".into(), runs }
+    }
+    fn w(t: &str, a: f64, b: f64) -> Word {
+        Word { text: t.into(), start: a, end: b, speaker: None }
+    }
+    fn said(got: &[Word]) -> Vec<(&str, f64, f64)> {
+        let r3 = |t: f64| (t * 1000.).round() / 1000.;
+        got.iter().map(|w| (w.text.as_str(), r3(w.start), r3(w.end))).collect()
+    }
+
     #[test]
     fn a_clips_words_land_where_it_plays_them() {
-        let w = |t: &str, a: f64, b: f64| Word { text: t.into(), start: a, end: b, speaker: None };
         // Source 10–14 s plays at composition 2–6 s.
-        let timing = LayerTiming {
-            id: "L1".into(),
-            name: "IMG".into(),
-            from: 2.,
-            duration: 4.,
-            constant: true,
-            samples: vec![[2., 10.], [6., 14.]],
-            source_start: 10.,
-            source_end: 14.,
-        };
         let words = [w("before", 8., 9.), w("hello", 10.5, 11.), w("edge", 13.8, 14.5), w("after", 15., 16.)];
-        let got = clip_words(&words, &timing);
-        assert_eq!(got.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["hello", "edge"]);
-        assert_eq!((got[0].start, got[0].end), (2.5, 3.));
-        assert!((got[1].start - 5.8).abs() < 1e-9 && (got[1].end - 6.).abs() < 1e-9);
+        let got = voice_words(&words, &voice(vec![vec![[2., 10.], [6., 14.]]]));
+        assert_eq!(said(&got), [("hello", 2.5, 3.), ("edge", 5.8, 6.)]);
+    }
+
+    /// A remap that plays 10–12 s twice says its words twice, where each
+    /// play has them; the jump back between the plays says nothing, and
+    /// a hold says nothing either.
+    #[test]
+    fn words_a_remap_plays_twice_are_said_twice() {
+        let words = [w("hello", 10.5, 11.), w("there", 11.2, 11.6)];
+        // 20 samples a second, as the mix reads a remapped clip.
+        let mut run = vec![];
+        for k in 0..=80 {
+            let t = k as f64 * 0.05;
+            let m = if t <= 2. { 10. + t } else if t <= 2.05 { 12. - (t - 2.) / 0.05 * 2. } else if t < 3. { 10. + (t - 2.05) } else { 10.95 };
+            run.push([t, m]);
+        }
+        let got = voice_words(&words, &voice(vec![run]));
+        assert_eq!(said(&got), [("hello", 0.5, 1.), ("there", 1.2, 1.6), ("hello", 2.55, 3.)], "{got:?}");
+    }
+
+    /// Two clips of one take: each play of a word is its own, in span order.
+    #[test]
+    fn each_run_says_its_own_words() {
+        let words = [w("one", 1., 1.4), w("two", 2., 2.4)];
+        let got = voice_words(&words, &voice(vec![vec![[5., 2.], [6., 3.]], vec![[0., 0.], [3., 3.]]]));
+        assert_eq!(said(&got), [("one", 1., 1.4), ("two", 2., 2.4), ("two", 5., 5.4)]);
+    }
+
+    /// A watch reads only what its voices play (a window of each file) and
+    /// starts at most three reads, those heard longest first; the rest it
+    /// takes only when already kept, and says so.
+    #[test]
+    fn a_watch_reads_what_it_plays_and_starts_three_reads_at_most() {
+        #[derive(Default)]
+        struct Asked {
+            started: Vec<(String, [f64; 2])>,
+            read: Vec<(String, [f64; 2], bool)>,
+        }
+        impl Ears for Asked {
+            fn start(&mut self, reads: &[(String, [f64; 2])]) {
+                self.started.extend(reads.iter().cloned());
+            }
+            fn words(&mut self, asset: &str, window: [f64; 2], wait: bool) -> std::result::Result<Vec<Word>, String> {
+                self.read.push((asset.into(), window, wait));
+                if wait { Ok(vec![w(asset, window[0] + 1., window[0] + 1.2)]) } else { Err("not transcribed yet".into()) }
+            }
+        }
+        let target = Target {
+            kind: Kind::Composition,
+            id: "c".into(),
+            name: "Main".into(),
+            request: MediaRequest {
+                operation: MediaOperation::ContactSheet,
+                snapshot: FrozenProject { project_id: "p".into(), document_id: 1, revision: 1, project: std::sync::Arc::new(json!({"assets": {}})) },
+                arguments: json!({"target": "composition"}),
+                asset: None,
+                layer: None,
+            },
+            source: None,
+            from: 0.,
+            to: 60.,
+            frame: 1. / 30.,
+            picture: Some((1920., 1080.)),
+            silent: None,
+        };
+        let plan = Plan { start: 0., end: 50., fps: 1., times: vec![], capped: None };
+        // Five files, each played from 1,000 s in: m4 longest, then m0, m1.
+        let voices: Vec<Voice> = (0..5)
+            .map(|k| {
+                let a = k as f64 * 10.;
+                let b = a + if k == 4 { 10. } else { 9. - k as f64 };
+                Voice { clip: Some(format!("c{k}")), name: format!("clip {k}"), asset: format!("m{k}"), runs: vec![vec![[a, 1000. + a], [b, 1000. + b]]] }
+            })
+            .collect();
+        let mut ears = Asked::default();
+        let (words, note) = super::said(&target, &plan, &voices, &mut ears, true).unwrap();
+        assert_eq!(ears.started, [("m4".into(), [1039., 1051.]), ("m0".into(), [999., 1010.]), ("m1".into(), [1009., 1019.])]);
+        assert!(ears.read.iter().all(|(a, _, wait)| *wait == ["m4", "m0", "m1"].contains(&a.as_str())), "{:?}", ears.read);
+        assert_eq!(said(&words), [("m0", 0., 0.2), ("m1", 10., 10.2), ("m4", 40., 40.2)]);
+        assert_eq!(
+            note.as_deref(),
+            Some("what “clip 2”, “clip 3” say isn't known yet (not transcribed yet; a watch starts at most 3 transcriptions)")
+        );
+    }
+
+    /// A model that hears but is handed only part of the span's sound (the
+    /// script's 240 s ran low) gets what was said in the rest, and `left`
+    /// says the transcript covers it.
+    #[test]
+    fn a_model_that_hears_part_of_a_span_reads_the_rest() {
+        struct Talk;
+        impl EngineHook for Talk {
+            fn capture(&self, _: &CaptureRequest) -> Result<Value> {
+                unreachable!()
+            }
+            fn resolve_media(&self, r: &MediaRequest) -> Result<MediaSource> {
+                Ok(MediaSource { asset: r.asset.clone().unwrap(), duration: Some(300.), proxy: false, layer: None })
+            }
+            fn probe(&self, _: &MediaRequest, _: &MediaSource) -> Result<media_tools::Probe> {
+                Ok(media_tools::Probe {
+                    format: None,
+                    duration: Some(300.),
+                    start: 0.,
+                    bitrate_kbps: None,
+                    video: vec![],
+                    audio: vec![json!({"index": 0, "codec": "aac", "sampleRate": 48000, "channels": 1})],
+                    other_streams: 0,
+                })
+            }
+            fn sound(&self, r: &SoundRequest) -> Result<Sound> {
+                let n = ((r.end - r.start) * f64::from(r.rate)).round() as usize;
+                let voice = Voice { clip: None, name: "talk.mov".into(), asset: "talk".into(), runs: vec![vec![[r.start, r.start], [r.end, r.end]]] };
+                Ok(Sound {
+                    samples: vec![0.1; n],
+                    rate: r.rate,
+                    speech: vec![[r.start, r.end]],
+                    music: vec![],
+                    silence: vec![],
+                    integrated_lufs: Some(-20.),
+                    peak_db: Some(-6.),
+                    notes: vec![],
+                    voices: vec![voice],
+                })
+            }
+        }
+        struct Read(Vec<bool>);
+        impl Ears for Read {
+            fn words(&mut self, _: &str, _: [f64; 2], wait: bool) -> std::result::Result<Vec<Word>, String> {
+                self.0.push(wait);
+                Ok(vec![w("later.", 50., 50.4)])
+            }
+        }
+        let frozen = FrozenProject {
+            project_id: "p".into(),
+            document_id: 1,
+            revision: 1,
+            project: std::sync::Arc::new(json!({"assets": {"talk": {"id": "talk", "name": "talk.mov", "kind": "video", "dur": 300}}, "layers": []})),
+        };
+        let viewer = Viewer { layout: Layout::Frames, hears: Ok("GPT-6.3 Astra hears it".into()), reads: false, sound_left: CONVERSATION_SOUND_SECONDS_MAX };
+        let room = Room { sound: 40., ..Room::script(Layout::Frames) };
+        let mut ears = Read(vec![]);
+        let watched = watch(&Talk, &frozen, &json!({"assetId": "talk", "end": 100}), &viewer, room, &mut ears, &Stop::default()).unwrap();
+        let s = &watched.summary;
+        assert_eq!((&s["heard"], &s["audio"]["seconds"]), (&json!("sound"), &json!(40.)), "{s}");
+        assert_eq!(ears.0, [true], "what was said is waited for: it won't hear it all");
+        assert_eq!(s["transcript"], json!([{"start": 50., "end": 50.4, "text": "later."}]));
+        assert!(
+            s["left"].as_array().unwrap().contains(&json!(
+                "sound past 40 s: one script's watches hand back at most 240 s of sound (its facts cover the whole span, and the transcript what was said)"
+            )),
+            "{s}"
+        );
+        // Heard whole and read for itself: what was said isn't waited for.
+        let mut ears = Read(vec![]);
+        let room = Room::script(Layout::Frames);
+        watch(&Talk, &frozen, &json!({"assetId": "talk", "end": 100}), &viewer, room, &mut ears, &Stop::default()).unwrap();
+        assert_eq!(ears.0, [false]);
     }
 
     #[test]
@@ -1244,11 +1641,13 @@ mod tests {
     #[test]
     fn rooms_add_and_run_out() {
         let room = Room::script(Layout::Frames);
-        let spent = Room { frames: 90, sound: 200., bytes: 1 << 20 };
+        let spent = Room { frames: 90, images: 90, sound: 200., bytes: 1 << 20 };
         let left = room.less(spent);
-        assert_eq!((left.frames, left.sound), (6, 40.));
+        assert_eq!((left.frames, left.images, left.sound), (6, 6, 40.));
         assert_eq!(left.less(spent).frames, 0);
         assert_eq!(Room::NONE.plus(spent), spent);
-        assert_eq!(Room::script(Layout::Sheets).frames, SCRIPT_SHEET_FRAMES_MAX);
+        let sheets = Room::script(Layout::Sheets);
+        assert_eq!((sheets.frames, sheets.images), (SCRIPT_SHEET_FRAMES_MAX, SCRIPT_SHEETS_MAX));
+        assert_eq!(Layout::Sheets.images_cap(), 8);
     }
 }

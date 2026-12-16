@@ -265,6 +265,36 @@ pub struct SoundRequest {
     pub end: f64,
     /// The sample rate to hand back (Hz).
     pub rate: u32,
+    /// Asked between blocks: the read stops when it says so.
+    pub stop: Stop,
+}
+/// Whether a long engine read should stop (the script's Stop, its time
+/// limit, the run ending). Never, by default.
+#[derive(Clone, Default)]
+pub struct Stop(Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>);
+impl Stop {
+    pub fn new(stop: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(Some(std::sync::Arc::new(stop)))
+    }
+    pub fn now(&self) -> bool {
+        self.0.as_ref().is_some_and(|stop| stop())
+    }
+}
+impl std::fmt::Debug for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "Stop" } else { "Stop(never)" })
+    }
+}
+/// One clip a span's sound plays, as the mix plays it: its media, and for
+/// each stretch where it sounds, `[span second, media second]` pairs in span
+/// order (media seconds as its transcript reads them).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Voice {
+    /// The clip's layer id (none for a media file heard alone).
+    pub clip: Option<String>,
+    pub name: String,
+    pub asset: String,
+    pub runs: Vec<Vec<[f64; 2]>>,
 }
 /// A span's sound, mono at `rate` Hz from `start`, and what it holds. The
 /// spans are `[start, end]` in the request's seconds.
@@ -284,6 +314,8 @@ pub struct Sound {
     pub peak_db: Option<f64>,
     /// What the listener should know (a voice that couldn't be opened).
     pub notes: Vec<String>,
+    /// The clips heard, where and how they play.
+    pub voices: Vec<Voice>,
 }
 /// `spans: [[start, end, group?], …]` from the arguments.
 fn spans_of(a: &Value) -> Result<Vec<(f64, f64, Option<String>)>> {

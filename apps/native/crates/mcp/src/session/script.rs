@@ -233,6 +233,39 @@ fn kept() -> &'static std::sync::Mutex<ReadCache> {
     static KEPT: std::sync::OnceLock<std::sync::Mutex<ReadCache>> = std::sync::OnceLock::new();
     KEPT.get_or_init(|| std::sync::Mutex::new(ReadCache::new(KEPT_MAX_BYTES, KEPT_MAX_ENTRIES)))
 }
+/// Seconds of sound each conversation's watches handed its model, by the
+/// conversation (its run's thread): the host's own count, shared by every
+/// connection, kept in the profile (never in the agent's workspace).
+fn heard_counts() -> &'static Mutex<std::collections::HashMap<String, f64>> {
+    static COUNTS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, f64>>> = std::sync::OnceLock::new();
+    COUNTS.get_or_init(Default::default)
+}
+/// A conversation's kept count: a small regular file, or none.
+fn read_heard(path: &std::path::Path) -> f64 {
+    use std::io::Read as _;
+    let regular = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.len() <= 1024);
+    let mut text = String::new();
+    if !regular || std::fs::File::open(path).and_then(|f| f.take(1024).read_to_string(&mut text)).is_err() {
+        return 0.;
+    }
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|kept| kept["seconds"].as_f64())
+        .filter(|s| s.is_finite() && *s >= 0.)
+        .unwrap_or(0.)
+}
+/// Keeps a conversation's count: written whole beside it, then moved over
+/// it (a link there is replaced, never followed).
+fn write_heard(path: &std::path::Path, seconds: f64) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(json!({ "seconds": seconds }).to_string().as_bytes())?;
+    file.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 fn keep(key: &str, value: &Value) {
     // Speech still running is not an answer to keep.
     if ["transcribing", "running"].contains(&value["status"].as_str().unwrap_or("")) {
@@ -370,18 +403,17 @@ fn cached_script_tools(allowed: &dyn Fn(&str) -> bool) -> Vec<String> {
     tools
 }
 
-/// Transcripts for a watch: a kept read when there is one, else the app's
-/// speech service, waiting until `until` (none: kept reads only, so a
-/// model that hears starts no transcription it doesn't need).
+/// Transcripts for a watch: a kept read when there is one, else (when the
+/// watch waits) the app's speech service, waiting until `until`.
 struct WatchEars<'a> {
     session: &'a McpSession,
     speech: Option<Arc<dyn crate::services::Speech>>,
     frozen: crate::services::FrozenProject,
-    until: Option<Instant>,
+    until: Instant,
 }
 impl WatchEars<'_> {
-    fn args(asset: &str, cursor: Option<u64>) -> Value {
-        let mut args = json!({"assetId": asset, "format": "words"});
+    fn args(asset: &str, window: [f64; 2], cursor: Option<u64>) -> Value {
+        let mut args = json!({"assetId": asset, "format": "words", "start": window[0], "end": window[1]});
         if let Some(cursor) = cursor {
             args["cursor"] = json!(cursor);
         }
@@ -401,12 +433,12 @@ fn unheard(error: &Error) -> String {
     format!("transcription failed: {}", error.message.trim().trim_end_matches('.'))
 }
 impl crate::watch::Ears for WatchEars<'_> {
-    fn start(&mut self, assets: &[String]) {
-        let (Some(speech), Some(_)) = (&self.speech, self.until) else {
+    fn start(&mut self, reads: &[(String, [f64; 2])]) {
+        let Some(speech) = &self.speech else {
             return;
         };
-        for asset in assets {
-            let args = Self::args(asset, None);
+        for (asset, window) in reads {
+            let args = Self::args(asset, *window, None);
             if let (key, None) = self.kept(&args) {
                 let mut asked = args;
                 asked["_waitMs"] = json!(0);
@@ -417,22 +449,22 @@ impl crate::watch::Ears for WatchEars<'_> {
             }
         }
     }
-    fn words(&mut self, asset: &str) -> std::result::Result<Vec<crate::watch::Word>, String> {
+    fn words(&mut self, asset: &str, window: [f64; 2], wait: bool) -> std::result::Result<Vec<crate::watch::Word>, String> {
         let mut words = vec![];
         let mut cursor = None;
         for _ in 0..256 {
-            let args = Self::args(asset, cursor);
+            let args = Self::args(asset, window, cursor);
             let page = match self.kept(&args) {
                 (_, Some(page)) => page,
                 (key, None) => {
                     let Some(speech) = &self.speech else {
                         return Err("transcription isn't available here".into());
                     };
-                    let Some(until) = self.until else {
+                    if !wait {
                         return Err("not transcribed yet (pm.media.transcribe reads it)".into());
-                    };
+                    }
                     let mut asked = args.clone();
-                    asked["_waitMs"] = json!(until.saturating_duration_since(Instant::now()).as_millis() as u64);
+                    asked["_waitMs"] = json!(self.until.saturating_duration_since(Instant::now()).as_millis() as u64);
                     let page = speech.transcribe(&self.frozen, &asked).map_err(|e| unheard(&e))?;
                     if let Some(key) = &key {
                         keep(key, &page);
@@ -514,9 +546,12 @@ impl McpSession {
         let labels = args["labels"].as_array();
         // Past the cap the rest are left out with a warning: showing never
         // fails the script (w242: a 17th frame rolled back a whole edit).
+        // Where frames come four to a sheet (Claude), the script's watched
+        // sheets count toward the same images.
+        let watched = if self.viewer().layout == crate::watch::Layout::Sheets { self.script_watch_spent.images } else { 0 };
         let mut dropped = 0;
         for (k, id) in ids.iter().enumerate() {
-            if self.script_shown.len() >= SHOWN_MAX {
+            if self.script_shown.len() + watched >= SHOWN_MAX {
                 dropped += 1;
                 continue;
             }
@@ -533,28 +568,42 @@ impl McpSession {
         self.script_not_shown += dropped;
         if dropped > 0 {
             return Ok(json!({"shown": self.script_shown.len(), "dropped": dropped,
-                "warning": format!("pm.show: {dropped} frame(s) not shown; a script hands back at most {SHOWN_MAX} images, each from pm.look or pm.media.")}));
+                "warning": format!("pm.show: {dropped} frame(s) not shown; a script hands back at most {SHOWN_MAX} images{}, each from pm.look or pm.media.", if watched > 0 { format!(" (its watches handed back {watched})") } else { String::new() })}));
         }
         Ok(json!({"shown": self.script_shown.len()}))
     }
 
     /// `pm.watch(of, options)`: watches and listens to a span (see
     /// `crate::watch`). Its frames and sound join the script's result; the
-    /// script gets the summary. Engine work runs without the host lock.
+    /// script gets the summary. Checked as every other call (Pause, the
+    /// run's grant, Stop and the script's time), and engine work runs
+    /// without the host lock, stopping between its steps when the script is.
     pub(crate) fn script_watch(&mut self, args: &Value) -> Result<Value> {
         if self.script_late() {
             return Err(Error::conflict("The script's time ran out before pm.watch."));
         }
-        let mut viewer = self.viewer();
-        let heard = self.heard_so_far();
-        if viewer.hears.is_ok() && heard >= crate::watch::CONVERSATION_SOUND_SECONDS_MAX {
-            viewer.hears = Err(format!(
-                "this conversation already heard {} minutes of sound, the most one holds before its requests fail; a new thread hears again",
-                (heard / 60.).floor()
-            ));
-            viewer.reads = true;
+        self.check_agent_grant()?;
+        self.wait_for_pause()?;
+        // A file by path is outside the project: not for a Composition-only
+        // run or an inspecting connection ("No shell, files or web").
+        if args["path"].as_str().is_some_and(|p| !p.trim().is_empty())
+            && let Some(active) = self.active.as_ref().filter(|a| a.access == "editor")
+        {
+            return Err(Error::invalid(if active.internal {
+                "pm.watch: this run has Composition-only access, which reads no files: watch the project's media, a clip of it or the composition. Switch Approvals to Supervised, Auto, or Full access to watch a file by path."
+            } else {
+                "pm.watch: this connection watches the project's media, not files by path."
+            }));
         }
-        let room = crate::watch::Room::script(viewer.layout).less(self.script_watch_spent);
+        let mut viewer = self.viewer();
+        let mut room = crate::watch::Room::script(viewer.layout).less(self.script_watch_spent);
+        // What Claude reads a script's images by: its sheets and pm.show's
+        // images together (pm.show counts the sheets too).
+        if viewer.layout == crate::watch::Layout::Sheets {
+            room.images = room
+                .images
+                .min(SHOWN_MAX.saturating_sub(self.script_shown.len() + self.script_watch_spent.images));
+        }
         let (engine, speech, frozen) = {
             let project = self
                 .active_project()
@@ -574,60 +623,117 @@ impl McpSession {
                 .ok_or_else(|| Error::unavailable("pm-engine-service renderer, media decoder and mixer (pm.watch)"))?;
             (engine, host.speech.clone(), host.freeze(&project)?)
         };
-        // A model that doesn't hear (or may not) waits a while for what was
-        // said; one that hears takes what is already read.
-        let until = viewer.reads.then(|| {
-            let wait = Instant::now() + TRANSCRIPT_WAIT;
-            self.script_deadline.map_or(wait, |deadline| deadline.min(wait))
-        });
+        let stop = self.watch_stop();
+        // What was said is waited for a while (a model that doesn't hear, or
+        // won't hear the whole span), never past the script's time.
+        let wait = Instant::now() + TRANSCRIPT_WAIT;
+        let until = self.script_deadline.map_or(wait, |deadline| deadline.min(wait));
+        // The sound it may hand back, taken from the conversation's count
+        // before it is read; what it doesn't hand back is given back.
+        let want = if viewer.hears.is_ok() { crate::watch::SOUND_SECONDS_MAX.min(room.sound) } else { 0. };
+        let reserved = match self.reserve_heard(want) {
+            Ok(seconds) => seconds,
+            Err(why) => {
+                viewer.hears = Err(why);
+                0.
+            }
+        };
+        viewer.sound_left = reserved;
         let watched = {
             let mut ears = WatchEars { session: &*self, speech, frozen: frozen.clone(), until };
-            crate::watch::watch(engine.as_ref(), &frozen, args, &viewer, room, &mut ears)?
+            crate::watch::watch(engine.as_ref(), &frozen, args, &viewer, room, &mut ears, &stop)
         };
+        let watched = match watched {
+            Ok(watched) => watched,
+            Err(error) => {
+                self.give_back_heard(reserved);
+                return Err(error);
+            }
+        };
+        self.give_back_heard(reserved - watched.spent.sound);
+        self.heard_held += watched.spent.sound;
         self.script_watch_spent = self.script_watch_spent.plus(watched.spent);
         self.script_watched.extend(watched.content);
         Ok(watched.summary)
     }
 
-    /// Forgets what the script watched (a new script, or one rolled back).
+    /// Whether a watch's engine work should stop: the script stopped (Stop,
+    /// its time), the run ended, or the connection went.
+    fn watch_stop(&self) -> crate::media_tools::Stop {
+        let deadline = self.script_deadline;
+        let halt = self.script_halt.clone();
+        let lost = self.connection_lost.clone();
+        let grant = self
+            .agent_token
+            .clone()
+            .zip(self.host.lock().ok().and_then(|host| host.agent_grants.clone()));
+        crate::media_tools::Stop::new(move || {
+            deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                || halt.as_ref().is_some_and(|halt| halt.load(Ordering::Acquire))
+                || lost.load(Ordering::Acquire)
+                || grant.as_ref().is_some_and(|(token, grants)| grants(token).is_none())
+        })
+    }
+
+    /// Forgets what the script watched (a new script, or one rolled back):
+    /// the sound it held goes back to the conversation's count.
     pub(crate) fn forget_watched(&mut self) {
         self.script_watched.clear();
         self.script_watch_spent = crate::watch::Room::NONE;
+        let held = std::mem::take(&mut self.heard_held);
+        self.give_back_heard(held);
     }
 
-    /// Seconds of sound this conversation's watches handed its model: the
-    /// session's count, or its thread's when a run's thread kept more (in
-    /// its workspace, which the thread's later runs share).
-    fn heard_so_far(&mut self) -> f64 {
-        self.heard_file = self
-            .agent_token
-            .as_deref()
-            .and_then(|token| {
-                let host = self.host.lock().ok()?;
-                host.agent_workspace.as_ref().and_then(|f| f(token))
-            })
-            .map(|dir| dir.join("artifacts").join("heard.json"));
-        let kept = self
-            .heard_file
-            .as_ref()
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|kept| kept["seconds"].as_f64())
-            .unwrap_or(0.);
-        self.heard = self.heard.max(kept);
-        self.heard
+    /// The conversation a watch's sound counts toward: its run's thread
+    /// (shared by the thread's runs and connections), keyed by the thread's
+    /// workspace, and the file in the profile that keeps its count.
+    fn conversation(&self) -> Option<(String, PathBuf)> {
+        let token = self.agent_token.as_deref()?;
+        let host = self.host.lock().ok()?;
+        let workspace = host.agent_workspace.as_ref().and_then(|f| f(token))?;
+        let key = workspace.to_string_lossy().into_owned();
+        let name = format!("{}.json", &pm_model::hash::sha256_hex(key.as_bytes())[..32]);
+        Some((key, host.profile.join("watch-heard").join(name)))
     }
 
-    /// Counts the sound a script's result hands the model.
-    fn keep_heard(&mut self, seconds: f64) {
-        if seconds <= 0. {
+    /// Takes up to `want` seconds of the conversation's sound for one
+    /// watch, atomically across its connections: what it may hand back.
+    /// `Err` when the count couldn't be kept (then it hears none).
+    fn reserve_heard(&mut self, want: f64) -> std::result::Result<f64, String> {
+        let cap = crate::watch::CONVERSATION_SOUND_SECONDS_MAX;
+        if want <= 0. {
+            return Ok(0.);
+        }
+        let Some((key, path)) = self.conversation() else {
+            let granted = want.min(cap - self.heard).max(0.);
+            self.heard += granted;
+            return Ok(granted);
+        };
+        let mut counts = heard_counts().lock().unwrap_or_else(|e| e.into_inner());
+        let heard = *counts.entry(key.clone()).or_insert_with(|| read_heard(&path));
+        let granted = want.min(cap - heard).max(0.);
+        if granted > 0. {
+            write_heard(&path, heard + granted).map_err(|e| {
+                format!("the count of sound this conversation heard couldn't be kept ({e}), so it hears none now")
+            })?;
+            counts.insert(key, heard + granted);
+        }
+        Ok(granted)
+    }
+
+    /// Gives back sound a watch took and didn't hand the model.
+    fn give_back_heard(&mut self, seconds: f64) {
+        if seconds <= 1e-9 {
             return;
         }
-        self.heard += seconds;
-        if let Some(path) = &self.heard_file
-            && path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
-        {
-            let _ = std::fs::write(path, json!({ "seconds": self.heard }).to_string());
+        let Some((key, path)) = self.conversation() else {
+            self.heard = (self.heard - seconds).max(0.);
+            return;
+        };
+        let mut counts = heard_counts().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(heard) = counts.get_mut(&key) {
+            *heard = (*heard - seconds).max(0.);
+            let _ = write_heard(&path, *heard);
         }
     }
 
@@ -968,7 +1074,8 @@ impl McpSession {
         parts.extend(shown);
         // What it watched (pm.watch): each watch's digest, frames and sound.
         parts.append(&mut self.script_watched);
-        self.keep_heard(self.script_watch_spent.sound);
+        // Handed to the model: its sound stays counted.
+        self.heard_held = 0.;
         self.script_watch_spent = crate::watch::Room::NONE;
         parts
     }
@@ -1509,12 +1616,12 @@ impl McpSession {
         let mut single_flush = false;
         let label = format!("Agent · {}", script.label);
         if failed && !script.keep_partial && !flushed_before_settle {
-            if let Some(staging) = self.script_frames.lock().unwrap().staging.take() {
+            let staging = self.script_frames.lock().unwrap().staging.take();
+            if let Some(staging) = staging {
                 if !staging.commands.is_empty() {
                     rolled_back = true;
                     self.script_shown.clear();
-                    self.script_watched.clear();
-                    self.script_watch_spent = crate::watch::Room::NONE;
+                    self.forget_watched();
                 }
                 if let Some(mark) = self.script_focus.take()
                     && let Some(session) = self.active.as_mut()

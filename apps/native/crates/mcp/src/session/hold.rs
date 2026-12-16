@@ -304,7 +304,7 @@ impl McpSession {
             script_watched: Vec::new(),
             script_watch_spent: crate::watch::Room::NONE,
             heard: self.heard,
-            heard_file: self.heard_file.clone(),
+            heard_held: 0.,
             client: self.client.clone(),
             progress_sink: None,
             script_frames: Arc::new(Mutex::new(FrameStore::default())),

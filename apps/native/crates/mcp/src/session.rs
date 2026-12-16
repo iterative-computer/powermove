@@ -217,10 +217,11 @@ pub struct McpSession {
     pub(crate) script_watched: Vec<Value>,
     /// What the running script's watches spent of its room.
     pub(crate) script_watch_spent: crate::watch::Room,
-    /// Seconds of sound this conversation's watches handed its model, and
-    /// the file a run's thread keeps that count in for its later runs.
+    /// Seconds of sound this session's watches handed its model (a session
+    /// outside a run's thread; a thread's count is the host's), and those
+    /// the running script holds for its result.
     pub(crate) heard: f64,
-    pub(crate) heard_file: Option<PathBuf>,
+    pub(crate) heard_held: f64,
     /// The client's own name and version (`initialize`'s `clientInfo`):
     /// what a client Powermove didn't launch is handed (`pm.watch`).
     pub(crate) client: Option<(String, String)>,
@@ -386,7 +387,7 @@ impl McpSession {
             script_watched: Vec::new(),
             script_watch_spent: crate::watch::Room::NONE,
             heard: 0.,
-            heard_file: None,
+            heard_held: 0.,
             client: None,
             progress_sink: None,
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
@@ -471,6 +472,7 @@ impl McpSession {
             reads: hears.as_ref().map_or(true, |how| how == CODEX_PASSES),
             layout,
             hears,
+            sound_left: crate::watch::CONVERSATION_SOUND_SECONDS_MAX,
         };
         let token = self.agent_token.as_deref();
         if let Some(provider) = token.and_then(grants::provider) {
@@ -1212,6 +1214,18 @@ impl McpSession {
                 "This run has Composition-only access. Switch Approvals to Supervised, Auto, or Full access to use this tool."
             } else {
                 "This connection can only inspect the project."
+            }));
+        }
+        // A file by path is outside the project: Composition-only access
+        // and an inspecting connection read the project's media, no files.
+        if session.access == "editor"
+            && matches!(name, "probe_media" | "sample_media_frames" | "media_contact_sheet" | "media_waveform" | "transcribe_media")
+            && [&args["path"], &args["align"]["path"]].iter().any(|p| p.as_str().is_some_and(|p| !p.trim().is_empty()))
+        {
+            return Err(Error::invalid(if session.internal {
+                "This run has Composition-only access, which reads no files: read the project's media or its clips. Switch Approvals to Supervised, Auto, or Full access to read a file by path."
+            } else {
+                "This connection reads the project's media, not files by path."
             }));
         }
         if session.context == "app" && session.project.is_none() && !catalog::permits("app", name) {

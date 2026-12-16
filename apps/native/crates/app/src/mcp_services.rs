@@ -3803,8 +3803,9 @@ impl EngineHook for EngineJobs {
 /// [`EngineHook::sound`]: the span rendered through the app's own offline
 /// mixer (the composition, or one clip's voices with the master off) or read
 /// from the file's heard streams, made mono 16 kHz by the speech path's
-/// resampler and read by its voice check and music detector. Loudness is
-/// BS.1770 on the span at its own rate.
+/// resampler and read by its voice check and music detector, with the clips
+/// it plays as the mixer plays them. Loudness is BS.1770 on the span at its
+/// own rate. It stops between blocks when the request's `stop` says so.
 fn span_sound(jobs: &EngineJobs, r: &pm_mcp::media_tools::SoundRequest) -> Result<pm_mcp::media_tools::Sound> {
     use pm_transcribe::pipeline::Resampler;
     const MIX_RATE: u32 = 48_000;
@@ -3817,9 +3818,11 @@ fn span_sound(jobs: &EngineJobs, r: &pm_mcp::media_tools::SoundRequest) -> Resul
     if end - start < 0.0125 {
         return Err(Error::invalid("The span is too short to hear (under 12.5 ms)."));
     }
+    let stopped = || Error::invalid("The watch was stopped.");
     let mut mono: Vec<f32> = vec![];
     let mut peak = 0f32;
     let mut notes: Vec<String> = vec![];
+    let mut voices: Vec<pm_mcp::media_tools::Voice> = vec![];
     let blocks = if r.request.arguments["target"] == "composition" || r.request.layer.is_some() {
         let published = jobs.published(&r.request.snapshot)?;
         let comp_id = published.snapshot.render_comp();
@@ -3861,6 +3864,7 @@ fn span_sound(jobs: &EngineJobs, r: &pm_mcp::media_tools::SoundRequest) -> Resul
                 graph.limit = None;
                 graph.master_fx = None;
             }
+            voices = heard_voices(&graph, &published.snapshot.document, start, end)?;
             let mut mixer = pm_audio::Mixer::new(
                 pm_audio::MixFormat::stereo(MIX_RATE),
                 published.snapshot.document.clone(),
@@ -3874,6 +3878,9 @@ fn span_sound(jobs: &EngineJobs, r: &pm_mcp::media_tools::SoundRequest) -> Resul
             let mut meter = pm_audio::loudness::Meter::new(MIX_RATE, 2);
             let mut planar = vec![Vec::new(), Vec::new()];
             let summary = pm_audio::offline::render(&mut mixer, first, last, 4096, |_, interleaved| {
+                if r.stop.now() {
+                    return Err(pm_audio::AudioError::invalid("stopped"));
+                }
                 let n = interleaved.len() / 2;
                 for (c, channel) in planar.iter_mut().enumerate() {
                     channel.clear();
@@ -3884,8 +3891,11 @@ fn span_sound(jobs: &EngineJobs, r: &pm_mcp::media_tools::SoundRequest) -> Resul
                 meter.push(&channels, n);
                 resampler.push(&planar, &mut mono);
                 Ok(())
-            })
-            .map_err(failed)?;
+            });
+            if r.stop.now() {
+                return Err(stopped());
+            }
+            let summary = summary.map_err(failed)?;
             resampler.finish(&mut mono);
             notes.extend(summary.errors.iter().map(|(voice, why)| format!("{voice} could not be heard: {why}")));
             Ok(meter.finish())
@@ -3894,19 +3904,47 @@ fn span_sound(jobs: &EngineJobs, r: &pm_mcp::media_tools::SoundRequest) -> Resul
         read?
     } else {
         let (path, streams, timing) = heard(jobs, &r.request)?;
+        let id = r.request.asset.as_ref().and_then(|a| a["id"].as_str()).unwrap_or_default().to_owned();
+        // Interpret Footage's conformed rate plays the sound with the
+        // picture (as the mixer does): source second t is the file's
+        // t × factor, read at the factor's speed.
+        let factor = if id.starts_with("file:") {
+            1.
+        } else {
+            let published = jobs.published(&r.request.snapshot)?;
+            let record = published.snapshot.root().and_then(|root| root.get("assets")).and_then(|assets| assets.get(&id));
+            pm_audio::conform::conformed_rate(record)
+                .map_or(1., |conformed| pm_audio::conform::conform_factor(Some(conformed), pm_audio::conform::native_rate(&path)))
+        };
+        if (factor - 1.).abs() > 0.01 {
+            notes.push(format!(
+                "Interpret Footage plays it at {:.3}× its own speed: its sound here follows the picture, its pitch with it",
+                factor
+            ));
+        }
+        let name = r.request.asset.as_ref().and_then(|a| a["name"].as_str()).unwrap_or(&id).to_owned();
+        voices.push(pm_mcp::media_tools::Voice {
+            clip: None,
+            name,
+            asset: id,
+            runs: vec![vec![[start, start * factor], [end, end * factor]]],
+        });
         let cache = pm_audio::SourceCache::new(16 << 20, 0);
         let read = (|| -> Result<pm_audio::loudness::Blocks> {
             let mut total = pm_audio::loudness::Blocks::default();
             for (_, source) in cache.open_heard(&path, &streams, timing).map_err(failed)? {
                 let (source_rate, channels) = (source.sample_rate(), source.channels().max(1));
-                let mut resampler = Resampler::new(source_rate);
+                let mut resampler = Resampler::new(((f64::from(source_rate) * factor).round() as u32).max(1));
                 let mut meter = pm_audio::loudness::Meter::new(source_rate, channels);
                 let mut heard = vec![];
-                let first = (start * f64::from(source_rate)).round() as i64;
-                let last = (end * f64::from(source_rate)).round() as i64;
+                let first = (start * factor * f64::from(source_rate)).round() as i64;
+                let last = (end * factor * f64::from(source_rate)).round() as i64;
                 let mut scratch = vec![vec![0f32; CHUNK]; channels];
                 let mut at = first;
                 while at < last {
+                    if r.stop.now() {
+                        return Err(stopped());
+                    }
                     let len = CHUNK.min((last - at) as usize);
                     for channel in scratch.iter_mut() {
                         channel.resize(len, 0.);
@@ -3942,20 +3980,14 @@ fn span_sound(jobs: &EngineJobs, r: &pm_mcp::media_tools::SoundRequest) -> Resul
     // Exactly the span: the resampler's tail flush adds a few samples.
     mono.resize(((end - start) * f64::from(rate)).round() as usize, 0.);
     let seconds = |samples: usize| samples as f64 / f64::from(rate);
-    // Where someone speaks: the voice check's 1.6 s windows, 0.8 s apart.
-    let mut speech: Vec<[f64; 2]> = vec![];
-    let windows = pm_transcribe::vad::windows(&mono);
     let length = seconds(mono.len());
-    for (i, window) in windows.iter().enumerate() {
-        if !window.speechlike() {
-            continue;
-        }
-        let (a, b) = (i as f64 * 0.8, (i as f64 * 0.8 + 1.6).min(length));
-        match speech.last_mut() {
-            Some(last) if a <= last[1] => last[1] = last[1].max(b),
-            _ => speech.push([a, b]),
-        }
-    }
+    // Where someone speaks: the voice check's 1.6 s windows, 0.8 s apart,
+    // and one more ending at the span's end (a word in its last stretch).
+    let windows = pm_transcribe::vad::windows(&mono);
+    let window = (1.6 * f64::from(rate)) as usize;
+    let tail = (windows.len() > 1 && (windows.len() - 1) as f64 * 0.8 + 1.6 < length - 0.02 && mono.len() > window)
+        .then(|| pm_transcribe::vad::windows(&mono[mono.len() - window..]).first().is_some_and(|w| w.speechlike()));
+    let speech = speech_spans(&windows.iter().map(|w| w.speechlike()).collect::<Vec<_>>(), tail, length);
     let said: Vec<(f64, f64)> = speech.iter().map(|[a, b]| (*a, *b)).collect();
     let music: Vec<[f64; 2]> = pm_transcribe::music::runs(&mono, f64::from(rate), &said)
         .iter()
@@ -3993,7 +4025,93 @@ fn span_sound(jobs: &EngineJobs, r: &pm_mcp::media_tools::SoundRequest) -> Resul
         integrated_lufs: measured.integrated,
         peak_db: (peak > 1e-6).then(|| 20. * f64::from(peak).log10()),
         notes,
+        voices,
     })
+}
+
+/// Where the voice check hears speech in a span `length` seconds long:
+/// its windows (`speechlike`, 1.6 s each, 0.8 s apart from 0) merged
+/// where they touch, and the window ending at the span's end (`tail`,
+/// when the hops leave a stretch after the last).
+fn speech_spans(speechlike: &[bool], tail: Option<bool>, length: f64) -> Vec<[f64; 2]> {
+    let mut speech: Vec<[f64; 2]> = vec![];
+    let mut add = |a: f64, b: f64| match speech.last_mut() {
+        Some(last) if a <= last[1] => last[1] = last[1].max(b),
+        _ => speech.push([a, b]),
+    };
+    for (i, speaks) in speechlike.iter().enumerate() {
+        if *speaks {
+            add(i as f64 * 0.8, (i as f64 * 0.8 + 1.6).min(length));
+        }
+    }
+    if tail == Some(true) {
+        add((length - 1.6).max(0.), length);
+    }
+    speech
+}
+
+/// The clips a mix plays in `start`–`end`, as it plays them: for each
+/// voice, the stretches where it sounds and the second of its media heard
+/// at each second there, by the mixer's own evaluation (on, solo, groups,
+/// precompositions, trims, speeds, remaps and conformed rates).
+fn heard_voices(
+    graph: &pm_audio::MixGraph,
+    doc: &pm_model::Document,
+    start: f64,
+    end: f64,
+) -> Result<Vec<pm_mcp::media_tools::Voice>> {
+    let comps = graph.resolve(doc).map_err(failed)?;
+    let Some(open) = comps.first().cloned() else {
+        return Ok(vec![]);
+    };
+    let mut ev = pm_eval::Evaluator::new();
+    let mut retime = pm_eval::retime::RetimeCache::new();
+    // About 20 a second; a long span fewer (2,000 a voice at most).
+    let step = ((end - start) / 2000.).clamp(0.05, 0.25);
+    let mut out = vec![];
+    for plan in &graph.voices {
+        let (a, b) = (start.max(plan.window.0), end.min(plan.window.1));
+        if b <= a {
+            continue;
+        }
+        let sounds = |p: &pm_audio::graph::Point| p.active && p.in_span && p.gain > 1e-3;
+        let mut runs: Vec<Vec<[f64; 2]>> = vec![];
+        match (plan.offset, plan.animated, plan.static_point) {
+            // Media time is the span's less an offset: its window, exactly.
+            (Some(offset), false, Some(point)) => {
+                if sounds(&point) {
+                    runs.push(vec![[a, a - offset], [b, b - offset]]);
+                }
+            }
+            _ => {
+                let mut run: Vec<[f64; 2]> = vec![];
+                let mut k = 0;
+                loop {
+                    // The last point just inside the window's end.
+                    let at = a + k as f64 * step;
+                    let t = at.min(b - 1e-6).max(a);
+                    let point = plan.evaluate(&mut ev, &comps, &open, t, &mut retime).map_err(failed)?;
+                    if sounds(&point) {
+                        run.push([t, point.source_time]);
+                    } else if !run.is_empty() {
+                        runs.push(std::mem::take(&mut run));
+                    }
+                    if at >= b {
+                        break;
+                    }
+                    k += 1;
+                }
+                runs.push(run);
+                runs.retain(|run| run.len() > 1);
+            }
+        }
+        if runs.is_empty() {
+            continue;
+        }
+        let clip = plan.id.rsplit('/').next().unwrap_or(&plan.id).trim_end_matches(":embedded-audio").to_owned();
+        out.push(pm_mcp::media_tools::Voice { clip: Some(clip), name: plan.name.clone(), asset: plan.asset.clone(), runs });
+    }
+    Ok(out)
 }
 
 /// Measures the composition's rendered audio mix through the app's own
@@ -4982,6 +5100,118 @@ mod relink_tests {
             .filter(|(_, at)| left[*at - 2..*at + 3].iter().any(|v| v.abs() > 0.2))
             .map(|(k, _)| k)
             .collect()
+    }
+
+    /// What a watch says is heard is what the mix plays: a clip switched
+    /// off, one in a group switched off and, while another solos, every
+    /// other clip are silent; a precomposition's clip sounds where the
+    /// composition plays it; Interpret Footage's rate reads its media
+    /// faster (each second of the clip two of the file).
+    #[test]
+    fn a_watch_hears_the_clips_the_mix_plays() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = clip(&root, "v.mov", &CLICKS[..1]);
+        let layer = |id: &str, from: f64, dur: f64, extra: Value| {
+            let mut l = json!({"id":id,"type":"video","name":id,"from":from,"dur":dur,"on":true,"solo":false,
+                "group":null,"parent":null,"p":{},"fx":[],"masks":[],
+                "d":{"asset":"a","trim":0,"speed":1,"embeddedAudio":true}});
+            for (k, v) in extra.as_object().unwrap() {
+                l[k] = v.clone();
+            }
+            l
+        };
+        let doc = |layers: Value| {
+            let project = json!({"id":"p","compId":"c","w":64,"h":64,"fps":25,"dur":8,"bg":"#000000",
+                "assets":{"a":{"id":"a","name":"v.mov","kind":"video","dur":1,"sourcePath":file},
+                    "fast":{"id":"fast","name":"v.mov","kind":"video","dur":0.5,"sourcePath":file,"interpret":{"frameRate":50}}},
+                "comps":{"pre":{"id":"pre","name":"Pre","w":64,"h":64,"fps":25,"dur":1,"bg":"#000000",
+                    "layers":[layer("inner", 0., 1., json!({}))]}},
+                "layers": layers});
+            pm_model::Document::new(Some(pm_model::json::parse(&project.to_string()).unwrap()), 1)
+        };
+        let heard = |doc: &pm_model::Document| -> std::collections::BTreeMap<String, Vec<[f64; 2]>> {
+            let cache = pm_audio::SourceCache::new(64 << 20, 0);
+            let path = file.clone();
+            let resolver = move |_: &str| Some(path.clone());
+            let graph =
+                pm_audio::MixGraph::build(doc, "c", &mut pm_eval::Evaluator::new(), &cache, &resolver).unwrap();
+            let voices = heard_voices(&graph, doc, 0., 8.).unwrap();
+            cache.shutdown();
+            let r3 = |v: f64| (v * 1000.).round() / 1000.;
+            voices
+                .into_iter()
+                .map(|v| (v.clip.unwrap(), v.runs.concat().into_iter().map(|[t, m]| [r3(t), r3(m)]).collect()))
+                .collect()
+        };
+        let got = heard(&doc(json!([
+            layer("L1", 0., 1., json!({})),
+            layer("off", 1., 1., json!({"on": false})),
+            {"id":"P","type":"precomp","name":"P","from":2,"dur":1,"on":true,"solo":false,"group":null,"parent":null,
+             "p":{},"fx":[],"masks":[],"d":{"comp":"pre","trim":0,"speed":1}},
+            {"id":"G","type":"group","name":"G","from":0,"dur":8,"on":false,"solo":false,"group":null,"parent":null,
+             "p":{},"fx":[],"masks":[],"d":{}},
+            layer("grouped", 3., 1., json!({"group": "G"})),
+            layer("F", 4., 0.5, json!({"d":{"asset":"fast","trim":0,"speed":1,"embeddedAudio":true}})),
+        ])));
+        assert_eq!(got.keys().map(String::as_str).collect::<Vec<_>>(), ["F", "L1", "inner"], "{got:?}");
+        assert_eq!(got["L1"], [[0., 0.], [1., 1.]]);
+        assert_eq!(got["inner"], [[2., 0.], [3., 1.]], "the precomposition plays it at 2 s");
+        let fast = &got["F"];
+        assert_eq!(fast[0], [4., 0.]);
+        let last = fast.last().unwrap();
+        assert!((last[0] - 4.5).abs() < 1e-3 && (last[1] - 1.).abs() < 2e-3, "{fast:?}");
+        let solo = heard(&doc(json!([layer("L1", 0., 1., json!({"solo": true})), layer("L2", 1., 1., json!({}))])));
+        assert_eq!(solo.keys().map(String::as_str).collect::<Vec<_>>(), ["L1"], "{solo:?}");
+    }
+
+    /// Media watched with Interpret Footage's rate is heard as its picture
+    /// plays it: a click 0.1 s into the file sounds 0.05 s into media
+    /// conformed to twice its rate, and its voice reads the file at twice
+    /// the speed.
+    #[test]
+    fn conformed_media_is_heard_with_its_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = clip(&root, "v.mov", &[4_800]);
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        let asset = json!({"id":"a","name":"v.mov","kind":"video","format":"mov","w":64,"h":64,"fps":25,"dur":1,
+            "timing":2,"sourcePath":path,"interpret":{"frameRate":50}});
+        let project = json!({"id":"p","compId":"c","w":64,"h":64,"fps":25,"dur":8,"layers":[],"assets":{"a":asset},"comps":{}});
+        kernel
+            .open("p", pm_kernel::OpenSource::Untitled(pm_model::json::parse(&project.to_string()).unwrap()))
+            .wait()
+            .unwrap()
+            .unwrap();
+        let jobs = EngineJobs::new(kernel.clone(), PathBuf::new(), Default::default(), root, OverrideWindows::default());
+        let (published, _) = root_of(&kernel);
+        let project: Value = serde_json::from_str(&to_canonical_string(&pm_model::canonical::realize_project(
+            published.snapshot.document.to_value().unwrap(),
+        )))
+        .unwrap();
+        let request = MediaRequest {
+            operation: pm_mcp::services::MediaOperation::SampleFrames,
+            snapshot: FrozenProject {
+                project_id: "p".into(),
+                document_id: published.snapshot.doc_id,
+                revision: published.snapshot.revision,
+                project: Arc::new(project.clone()),
+            },
+            asset: Some(project["assets"]["a"].clone()),
+            layer: None,
+            arguments: json!({"assetId": "a"}),
+        };
+        let sound = span_sound(
+            &jobs,
+            &pm_mcp::media_tools::SoundRequest { request, start: 0., end: 0.5, rate: 16_000, stop: Default::default() },
+        )
+        .unwrap();
+        let loudest = sound.samples.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+        assert!((loudest as i64 - 800).abs() < 48, "the click at sample {loudest} (0.05 s is 800)");
+        assert_eq!(sound.voices[0].runs, [vec![[0., 0.], [0.5, 1.]]]);
+        assert!(sound.notes.iter().any(|n| n.starts_with("Interpret Footage plays it at 2.000×")), "{:?}", sound.notes);
+        actor.shutdown();
     }
 
     /// The agent's source frames read the file as every other path does:
