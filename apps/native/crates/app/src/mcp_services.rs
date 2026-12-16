@@ -3805,7 +3805,8 @@ impl EngineHook for EngineJobs {
 /// from the file's heard streams, made mono 16 kHz by the speech path's
 /// resampler and read by its voice check and music detector, with the clips
 /// it plays as the mixer plays them. Loudness is BS.1770 on the span at its
-/// own rate. It stops between blocks when the request's `stop` says so.
+/// own rate, of what sounds: a file's streams summed. It stops between
+/// blocks when the request's `stop` says so.
 fn span_sound(jobs: &EngineJobs, r: &pm_mcp::media_tools::SoundRequest) -> Result<pm_mcp::media_tools::Sound> {
     use pm_transcribe::pipeline::Resampler;
     const MIX_RATE: u32 = 48_000;
@@ -3931,30 +3932,65 @@ fn span_sound(jobs: &EngineJobs, r: &pm_mcp::media_tools::SoundRequest) -> Resul
         });
         let cache = pm_audio::SourceCache::new(16 << 20, 0);
         let read = (|| -> Result<pm_audio::loudness::Blocks> {
+            // Its streams sound together, summed as the mixer sums them (each
+            // folded to stereo when their layouts differ): the sum is metered
+            // and heard. Streams of different rates are metered one by one.
+            let sources = cache.open_heard(&path, &streams, timing).map_err(failed)?;
+            let rate = sources.first().map(|(_, s)| s.sample_rate());
+            let together = sources.iter().all(|(_, s)| Some(s.sample_rate()) == rate);
+            if !together {
+                notes.push("Its audio streams play at different rates: its loudness and peak are measured stream by stream, not as they sum".into());
+            }
+            let groups: Vec<Vec<_>> =
+                if together && !sources.is_empty() { vec![sources] } else { sources.into_iter().map(|s| vec![s]).collect() };
             let mut total = pm_audio::loudness::Blocks::default();
-            for (_, source) in cache.open_heard(&path, &streams, timing).map_err(failed)? {
-                let (source_rate, channels) = (source.sample_rate(), source.channels().max(1));
+            for group in groups {
+                let source_rate = group[0].1.sample_rate();
+                let speakers = &group[0].1.info.speakers;
+                let folds: Option<Vec<Vec<Vec<f32>>>> = group.iter().any(|(_, s)| s.info.speakers != *speakers).then(|| {
+                    group.iter().map(|(_, s)| pm_audio::layout::matrix(&s.info.speakers, &pm_audio::layout::stereo())).collect()
+                });
+                let channels = if folds.is_some() { 2 } else { group[0].1.channels().max(1) };
                 let mut resampler = Resampler::new(((f64::from(source_rate) * factor).round() as u32).max(1));
                 let mut meter = pm_audio::loudness::Meter::new(source_rate, channels);
                 let mut heard = vec![];
                 let first = (start * factor * f64::from(source_rate)).round() as i64;
                 let last = (end * factor * f64::from(source_rate)).round() as i64;
-                let mut scratch = vec![vec![0f32; CHUNK]; channels];
+                let mut sum = vec![vec![0f32; CHUNK]; channels];
+                let mut scratch: Vec<Vec<Vec<f32>>> = group.iter().map(|(_, s)| vec![vec![0f32; CHUNK]; s.channels().max(1)]).collect();
                 let mut at = first;
                 while at < last {
                     if r.stop.now() {
                         return Err(stopped());
                     }
                     let len = CHUNK.min((last - at) as usize);
-                    for channel in scratch.iter_mut() {
+                    for channel in sum.iter_mut() {
+                        channel.clear();
                         channel.resize(len, 0.);
                     }
-                    let mut out: Vec<&mut [f32]> = scratch.iter_mut().map(|c| &mut c[..]).collect();
-                    cache.read(&source, at, len, &mut out, true).map_err(failed)?;
-                    peak = scratch.iter().flatten().fold(peak, |p, v| p.max(v.abs()));
-                    let channels: Vec<&[f32]> = scratch.iter().map(|c| &c[..]).collect();
+                    for (k, ((_, source), own)) in group.iter().zip(scratch.iter_mut()).enumerate() {
+                        for channel in own.iter_mut() {
+                            channel.resize(len, 0.);
+                        }
+                        let mut out: Vec<&mut [f32]> = own.iter_mut().map(|c| &mut c[..]).collect();
+                        cache.read(source, at, len, &mut out, true).map_err(failed)?;
+                        for (o, into) in sum.iter_mut().enumerate() {
+                            for (c, from) in own.iter().enumerate() {
+                                let gain = folds
+                                    .as_ref()
+                                    .map_or(f32::from(o == c), |m| m[k].get(o).and_then(|row| row.get(c)).copied().unwrap_or(0.));
+                                if gain != 0. {
+                                    for (s, v) in into.iter_mut().zip(from) {
+                                        *s += gain * v;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    peak = sum.iter().flatten().fold(peak, |p, v| p.max(v.abs()));
+                    let channels: Vec<&[f32]> = sum.iter().map(|c| &c[..]).collect();
                     meter.push(&channels, len);
-                    resampler.push(&scratch, &mut heard);
+                    resampler.push(&sum, &mut heard);
                     at += len as i64;
                 }
                 resampler.finish(&mut heard);
@@ -5468,6 +5504,62 @@ mod relink_tests {
         assert!((loudest as i64 - 800).abs() < 48, "the click at sample {loudest} (0.05 s is 800)");
         assert_eq!(sound.voices[0].runs, [vec![[0., 0.], [0.5, 1.]]]);
         assert!(sound.notes.iter().any(|n| n.starts_with("Interpret Footage plays it at 2.000×")), "{:?}", sound.notes);
+        actor.shutdown();
+    }
+
+    /// A file's streams sound summed, as the mixer sums them: the same click
+    /// on two streams reads 6 dB louder, in peak and in loudness, than on
+    /// one.
+    #[test]
+    fn a_files_streams_are_metered_as_they_sound_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (one, two) = (clip(&root, "one.mov", &[4_800]), clip(&root, "two.mov", &[4_800, 4_800]));
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        let entry = |index: u32| json!({"index":index,"channels":1,"sampleRate":48000,"on":true});
+        let asset = |id: &str, path: &Path, streams: Value| {
+            json!({"id":id,"name":id,"kind":"video","format":"mov","w":64,"h":64,"fps":25,"dur":1,
+                "timing":2,"sourcePath":path,"audioStreams":streams})
+        };
+        let project = json!({"id":"p","compId":"c","w":64,"h":64,"fps":25,"dur":8,"layers":[],"comps":{},"assets":{
+            "one":asset("one", &one, json!([entry(1)])),"two":asset("two", &two, json!([entry(1), entry(2)]))}});
+        kernel
+            .open("p", pm_kernel::OpenSource::Untitled(pm_model::json::parse(&project.to_string()).unwrap()))
+            .wait()
+            .unwrap()
+            .unwrap();
+        let jobs = EngineJobs::new(kernel.clone(), PathBuf::new(), Default::default(), root, OverrideWindows::default());
+        let (published, _) = root_of(&kernel);
+        let project: Value = serde_json::from_str(&to_canonical_string(&pm_model::canonical::realize_project(
+            published.snapshot.document.to_value().unwrap(),
+        )))
+        .unwrap();
+        let sound = |id: &str| {
+            let request = MediaRequest {
+                operation: pm_mcp::services::MediaOperation::SampleFrames,
+                snapshot: FrozenProject {
+                    project_id: "p".into(),
+                    document_id: published.snapshot.doc_id,
+                    revision: published.snapshot.revision,
+                    project: Arc::new(project.clone()),
+                },
+                asset: Some(project["assets"][id].clone()),
+                layer: None,
+                arguments: json!({"assetId": id}),
+            };
+            let stop = Default::default();
+            span_sound(&jobs, &pm_mcp::media_tools::SoundRequest { request, start: 0., end: 1., rate: 16_000, stop }).unwrap()
+        };
+        let (one, two) = (sound("one"), sound("two"));
+        let louder = |a: Option<f64>, b: Option<f64>| b.unwrap() - a.unwrap();
+        assert!((louder(one.peak_db, two.peak_db) - 6.02).abs() < 0.05, "peaks {:?}, {:?}", one.peak_db, two.peak_db);
+        assert!(
+            (louder(one.integrated_lufs, two.integrated_lufs) - 6.02).abs() < 0.05,
+            "loudness {:?}, {:?}",
+            one.integrated_lufs,
+            two.integrated_lufs
+        );
         actor.shutdown();
     }
 
