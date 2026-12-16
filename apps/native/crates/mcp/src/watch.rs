@@ -1279,6 +1279,12 @@ pub fn watch(
     Ok(Watched { summary, content, spent })
 }
 
+/// Which media an asset record names: its file's fingerprint, else its
+/// path (a relink changes it).
+pub fn media_identity(asset: &Value) -> Option<String> {
+    asset["fingerprint"].as_str().or_else(|| asset["sourcePath"].as_str()).map(str::to_owned)
+}
+
 /// What plays when the engine names nothing: media plays its own seconds,
 /// a clip its timing's (what its sound would be, read when its sound
 /// couldn't be): its samples inside the span, and where it plays at the

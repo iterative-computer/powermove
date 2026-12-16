@@ -427,6 +427,16 @@ struct WatchEars<'a> {
     run: crate::media_tools::Stop,
 }
 impl WatchEars<'_> {
+    /// Whether `asset` is still the media the watch froze (its fingerprint,
+    /// else its file): what was said is read only of that media.
+    fn same_media(&self, asset: &str) -> std::result::Result<(), String> {
+        let frozen = crate::watch::media_identity(&self.frozen.project["assets"][asset]);
+        let now = self.session.asset_now(asset).map(|now| crate::watch::media_identity(&now));
+        if now.is_some_and(|now| now == frozen) {
+            return Ok(());
+        }
+        Err("its media was relinked or removed after the watch began, so its transcript would be of other footage".into())
+    }
     fn args(asset: &str, window: [f64; 2], cursor: Option<u64>) -> Value {
         let mut args = json!({"assetId": asset, "format": "words", "start": window[0], "end": window[1]});
         if let Some(cursor) = cursor {
@@ -475,6 +485,9 @@ impl crate::watch::Ears for WatchEars<'_> {
             if self.stop.now() {
                 return;
             }
+            if self.same_media(asset).is_err() {
+                continue;
+            }
             let args = Self::args(asset, *window, None);
             if let (key, None) = self.kept(&args) {
                 if self.covering(asset, *window).is_some() {
@@ -490,6 +503,7 @@ impl crate::watch::Ears for WatchEars<'_> {
         }
     }
     fn words(&mut self, asset: &str, window: [f64; 2], wait: bool) -> std::result::Result<Vec<crate::watch::Word>, String> {
+        self.same_media(asset)?;
         if self.kept(&Self::args(asset, window, None)).1.is_none() {
             if let Some(words) = self.covering(asset, window) {
                 return Ok(words);
@@ -540,6 +554,14 @@ impl McpSession {
     /// The tool as a direct MCP call.
     pub(super) fn call_script(&mut self, args: &Value) -> Value {
         self.call_script_with(args, |session, name, args| session.script_call(name, args))
+    }
+
+    /// Media `asset` of the open project as it stands now.
+    fn asset_now(&self, asset: &str) -> Option<Value> {
+        let project = self.active.as_ref()?.project.clone()?;
+        let view = self.host.lock().ok()?.original_view(&project).ok()?;
+        let node = view.snapshot.root()?.get("assets")?.get(asset)?;
+        Some(crate::json_value(&node.to_value()))
     }
 
     /// The key of a read of an asset's own file that may be kept: the tool,

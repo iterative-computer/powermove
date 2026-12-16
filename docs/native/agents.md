@@ -400,7 +400,10 @@ span and packs it. The app's `EngineHook::sound` (`span_sound` in
   never dropped from the jobs an identical call joins. Media that plays only
   some of its audio tracks isn't read (its transcript reads the file's main
   track), and a span shorter than the voice check's 1.6 s window is never
-  called speechless. Transcription never fails a watch: `heard`
+  called speechless. Only the media the watch froze is read: media relinked
+  after the watch began isn't transcribed for it (the speech service also
+  refuses a file other than the one frozen), and the transcript says why.
+  Transcription never fails a watch: `heard`
   (`"sound"`, `"transcript"` or `"nothing"`) and `why` say what reached
   the model.
 - **Caps.** One script's watches hand back at most 96 frames (48 on sheets,

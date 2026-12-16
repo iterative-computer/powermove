@@ -558,6 +558,35 @@ fn a_mix_that_sounds_is_heard_though_the_mixer_names_no_clip() {
     assert!(w["sound"].is_null() && of_type(&content, "audio").is_empty(), "{w}");
 }
 
+/// What was said is read of the media the watch froze: media relinked
+/// while the watch draws isn't transcribed for it, and its transcript says
+/// why it isn't known.
+#[test]
+fn a_watch_reads_no_transcript_of_media_relinked_during_it() {
+    let f = Fixture::new(None);
+    let relinked = Arc::new(AtomicBool::new(false));
+    *f.engine.drawing.lock().unwrap() = Some(Box::new({
+        let (host, project, relinked) = (f.host.clone(), f.project.clone(), relinked.clone());
+        move || {
+            if relinked.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let record = json!({"id":"talk","name":"other.mov","kind":"video","dur":300,"w":1920,"h":1080,"persisted":true,
+                "sourcePath":"/synthetic/other.mov","fingerprint":pm_kernel::new_id("print")});
+            let relink = MediaCommand::AddAsset { asset_id: "talk".into(), asset: pm_model::json::parse(&record.to_string()).unwrap() };
+            let mut host = host.lock().unwrap();
+            let r = host.revision(&project).unwrap();
+            host.apply_commands(&project, vec![relink.into()], "Relink", Origin::Mcp, r, 1).unwrap();
+        }
+    }));
+    let (_, reply) = f.run(CLAUDE, "return await pm.watch(\"talk\" as MediaId, { end: 10 });");
+    let w = &reply["value"];
+    assert!(relinked.load(Ordering::Acquire), "relinked mid-watch");
+    assert_eq!(w["transcript"], json!([]), "{w}");
+    assert!(w["why"].as_str().unwrap().contains("relinked"), "{w}");
+    assert!(f.speech.asked.lock().unwrap().is_empty(), "the relinked file wasn't transcribed");
+}
+
 /// Arguments say what they take, in their units.
 #[test]
 fn a_watch_names_what_it_takes() {

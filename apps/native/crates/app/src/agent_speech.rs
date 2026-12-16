@@ -1807,6 +1807,17 @@ impl pm_mcp::services::Speech for AgentSpeech {
                 (asset.to_owned(), None, name)
             }
         };
+        // The media the caller froze is the media read: one relinked since
+        // (a watch that began before it) would read other footage.
+        let record = published.snapshot.root().and_then(|r| r.get("assets")?.get(&asset));
+        let field = |key: &str| record.and_then(|n| n.get(key)).and_then(crate::node_string).map(str::to_owned);
+        if field("fingerprint").or_else(|| field("sourcePath"))
+            != pm_mcp::watch::media_identity(&frozen.project["assets"][asset.as_str()])
+        {
+            return Err(Error::conflict(
+                "This media was relinked or removed after the project was read. Read it again before transcribing.",
+            ));
+        }
         let path = captions_generate::originals(&published, &self.profile)
             .remove(&asset)
             .ok_or_else(|| Error::invalid("This media's original is offline. Relink it first."))?;
