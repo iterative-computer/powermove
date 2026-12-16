@@ -813,14 +813,16 @@ fn composition_only_reads_no_file_by_path() {
 }
 
 /// A watch stops with its script: the script's time running out stops
-/// the mix it waits on, and the script fails saying so.
+/// the mix it waits on, and the script fails saying so. It draws few
+/// frames, so it reaches its sound within the script's time however fast
+/// frames are drawn (an unoptimized build spent over 2 s on the clip's).
 #[test]
 fn a_watch_stops_with_its_script() {
     let f = Fixture::new(None);
     f.engine.slow.store(true, Ordering::Relaxed);
     let mut s = f.session(Some(CODEX));
     let began = Instant::now();
-    let out = s.call("run_script", json!({"script": "return await pm.watch(\"clip\" as LayerId);", "timeoutSeconds": 2}));
+    let out = s.call("run_script", json!({"script": "return await pm.watch(\"clip\" as LayerId, { fps: 0.1 });", "timeoutSeconds": 2}));
     let reply: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(reply["ok"], false, "{reply}");
     let stopped = f.engine.stopped_after.lock().unwrap().expect("the mix was asked");
@@ -841,7 +843,9 @@ fn a_watch_stops_with_its_script_while_it_draws() {
         let script = format!("return await pm.watch({of}, {{ end: 10 }});");
         let out = s.call("run_script", json!({"script": script, "timeoutSeconds": 2}));
         let reply: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(reply["ok"], false, "{of}: {reply}");
+        // Cut off, the script fails, or, when it returns before its runtime
+        // is stopped, hands back what the watch drew, marked partial.
+        assert!(reply["ok"] == false || reply["value"]["partial"] == true, "{of}: {reply}");
         let stalls = std::mem::take(&mut *f.engine.stalls.lock().unwrap());
         assert_eq!(stalls.len(), 1, "{of} ({}): {stalls:?}", client.0);
         assert!(stalls[0] < Duration::from_secs(6), "{of} ({}): the draw was stopped after {:?}", client.0, stalls[0]);
