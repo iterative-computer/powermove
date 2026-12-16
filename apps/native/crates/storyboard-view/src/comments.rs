@@ -353,6 +353,17 @@ pub(crate) struct CardPlace {
     pub over: bool,
 }
 
+/// An element's box on screen as a comment keeps clear of it: a frame's
+/// takes in the title over it where the frame is wide enough to show one,
+/// so a field flipped over the frame never covers its title.
+fn with_title(b: Bounds<Pixels>, frame: bool) -> Bounds<Pixels> {
+    if !frame || f32::from(b.size.width) < theme::FRAME_TITLE_FROM {
+        return b;
+    }
+    let band = px(theme::FRAME_TITLE_GAP + theme::ui().label * 1.25);
+    Bounds::from_corners(point(b.left(), b.top() - band), b.bottom_right())
+}
+
 /// Where the field and the card stand for `subject`, in a view `view`
 /// big whose top `top` points a bar covers, for a thread whose card is
 /// `card` tall (none for a new comment).
@@ -565,7 +576,7 @@ impl Canvas {
                 let e = doc.element(element)?;
                 let tl = local(self.window_point((e.x, e.y)));
                 let br = local(self.window_point((e.x + e.w, e.y + e.h)));
-                Some(Subject::Element(Bounds::from_corners(tl, br)))
+                Some(Subject::Element(with_title(Bounds::from_corners(tl, br), e.is_frame())))
             }
             Anchor::Canvas { x, y, .. } => Some(Subject::Pin(local(self.window_point((x, y))))),
         }
@@ -855,6 +866,22 @@ mod tests {
         assert_eq!(pinned_to(&anchor_at(&doc, (0., -60.), 1.)), Some(frame));
         // Nothing there: the comment stays loose on the canvas.
         assert!(matches!(anchor_at(&doc, (900., 900.), 1.), Anchor::Canvas { x, y, .. } if x == 900. && y == 900.));
+    }
+
+    #[test]
+    fn a_field_flipped_over_a_frame_stands_above_its_title() {
+        let b = Bounds::new(point(px(60.), px(420.)), size(px(852.), px(300.)));
+        let band = theme::FRAME_TITLE_GAP + theme::ui().label * 1.25;
+        let framed = with_title(b, true);
+        assert_eq!(f32::from(framed.top()), 420. - band);
+        assert_eq!((framed.left(), framed.right(), framed.bottom()), (b.left(), b.right(), b.bottom()));
+        assert_eq!(with_title(b, false), b, "a note has no title");
+        let narrow = Bounds::new(b.origin, size(px(theme::FRAME_TITLE_FROM - 1.), px(300.)));
+        assert_eq!(with_title(narrow, true), narrow, "too narrow to show one");
+        // No room for the thread under the frame: it flips over the title.
+        let p = place(Subject::Element(framed), view(), 0., Some(130.));
+        assert!(p.flipped);
+        assert!(f32::from(p.field.bottom()) <= 420. - band - GAP + 0.01, "{:?}", p.field);
     }
 
     #[test]
