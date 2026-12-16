@@ -150,6 +150,22 @@ impl Journal {
     }
 }
 
+/// Whether `name`, in a session folder, is what the host keeps of the
+/// conversation (this journal's files, a review's or a sub-agent's session),
+/// as opposed to a tool's drafts and stage.
+pub(super) fn is_history(name: &str) -> bool {
+    matches!(
+        name,
+        "context.json"
+            | "retry.json"
+            | "pending.json"
+            | "pending"
+            | "stopped"
+            | "review"
+            | "subagents"
+    ) || name.ends_with(".input")
+}
+
 /// The host's section of the files a message was sent with.
 const ATTACHED: &str = "\n\nATTACHED FILES";
 /// The host's `marker` section of `added` (what the host adds after the

@@ -857,9 +857,10 @@ pub(crate) fn keep_thread_session(
         let _ = pm_agents::workspace::write_session_record(&file, &kept.session, &bytes);
     }
 }
-/// Where the host keeps what a thread's Aero journal has been sent of the
-/// project's memory: marks of its notes (`context::memory_marks`), by the
-/// session's id, in the profile.
+/// Where the host keeps what a thread's Aero journal holds of the project's
+/// memory, by the session's id, in the profile: marks of its notes
+/// (`context::memory_marks`), and whether a turn is still running, which
+/// may read or keep more of them.
 fn aero_memory_file(profile: &std::path::Path, request: &Request) -> Option<PathBuf> {
     let (id, _) =
         pm_agents::launch::aero_session(profile, request.project.as_deref()?, &request.workspace);
@@ -870,63 +871,107 @@ fn aero_memory_file(profile: &std::path::Path, request: &Request) -> Option<Path
             .join(format!("{id}.json")),
     )
 }
-/// A process of the thread's Aero session was sent these notes: its journal
-/// holds them from now on.
+/// The thread's record of what its Aero journal holds: its notes, and
+/// whether a turn may still be adding to them (open). None when there is
+/// none.
+fn aero_memory_read(
+    file: &std::path::Path,
+) -> Result<Option<(std::collections::BTreeSet<String>, bool)>, String> {
+    let unread = |error: String| format!("Aero's memory record couldn't be read: {error}");
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unread(error.to_string())),
+    };
+    let record: Value = serde_json::from_slice(&bytes).map_err(|e| unread(e.to_string()))?;
+    let notes = record["notes"]
+        .as_array()
+        .ok_or_else(|| unread("it holds no notes".into()))?
+        .iter()
+        .map(|note| note.as_str().map(str::to_owned))
+        .collect::<Option<_>>()
+        .ok_or_else(|| unread("a note isn't a mark".into()))?;
+    Ok(Some((notes, record["open"] != false)))
+}
+/// Updates the record with `marks`, whole and on disk or not at all.
+fn aero_memory_record(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+    open: bool,
+) -> Result<(), String> {
+    let Some(file) = aero_memory_file(profile, request) else {
+        return Ok(());
+    };
+    let mut notes = match aero_memory_read(&file)? {
+        Some((notes, _)) => notes,
+        // With no record from its launch, a turn's end vouches for nothing.
+        None if !open => return Ok(()),
+        None => Default::default(),
+    };
+    notes.extend(marks.iter().cloned());
+    let bytes = serde_json::json!({"notes": notes, "open": open}).to_string();
+    pm_agents::runtime::atomic_write(&file, bytes.as_bytes())
+        .map_err(|error| format!("Aero's memory record couldn't be saved: {error}"))
+}
+/// A process of the thread's Aero session is sent these notes: its journal
+/// holds them from now on, and its turn may read or keep more until it ends
+/// (`aero_memory_ended`). A process that can't record them doesn't start.
 pub(crate) fn aero_memory_sent(
     profile: &std::path::Path,
     request: &Request,
     marks: &std::collections::BTreeSet<String>,
-) {
-    let Some(file) = aero_memory_file(profile, request) else {
-        return;
-    };
-    let mut seen: std::collections::BTreeSet<String> = std::fs::read(&file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    if marks.is_subset(&seen) {
-        return;
-    }
-    seen.extend(marks.iter().cloned());
-    let written = file.with_extension("json.partial");
-    if let Some(folder) = file.parent()
-        && std::fs::create_dir_all(folder).is_ok()
-        && let Ok(bytes) = serde_json::to_vec(&seen)
-        && std::fs::write(&written, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&written, &file);
-    }
+) -> Result<(), String> {
+    aero_memory_record(profile, request, marks, true)
+}
+/// The thread's Aero turn ended, with the project's notes then (`marks`):
+/// it may have read or kept any of them. Until this is saved, the record
+/// stays open and the thread's next turn starts a new conversation.
+pub(crate) fn aero_memory_ended(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    aero_memory_record(profile, request, marks, false)
 }
 /// Aero keeps a thread in its own journal, with the memory each turn was
 /// sent. Before a new turn, with the project's notes now (`marks`): once a
-/// note the journal holds has been removed, changed or turned off, the
-/// journal is gone and the turn starts a new one. True when the turn starts
-/// a new journal (that one, or a thread's first Aero turn), which then
-/// carries the thread's history.
+/// note the journal holds has been removed, changed or turned off, or when
+/// what it holds isn't known (no record, one that can't be read, or one a
+/// turn left open: it never ended here), its conversation is forgotten
+/// (`aero::forget_history`; the tools' drafts stay) and the turn starts a
+/// new one. True when the turn starts a new conversation (that one, or a
+/// thread's first Aero turn), which then carries the thread's history.
 fn aero_turn_starts_anew(
     profile: &std::path::Path,
     request: &Request,
     marks: &std::collections::BTreeSet<String>,
-) -> bool {
+) -> Result<bool, Error> {
     let (Some(project), Some(file)) = (
         request.project.as_deref(),
         aero_memory_file(profile, request),
     ) else {
-        return false;
+        return Ok(false);
     };
     let (_, scope) = pm_agents::launch::aero_session(profile, project, &request.workspace);
-    let seen: Option<std::collections::BTreeSet<String>> = std::fs::read(&file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    if seen.is_some_and(|seen| !seen.is_subset(marks)) {
-        let _ = std::fs::remove_dir_all(&scope);
+    if pm_agents::aero::has_history(&scope).map_err(Error::Host)? {
+        if let Ok(Some((seen, false))) = aero_memory_read(&file)
+            && seen.is_subset(marks)
+        {
+            return Ok(false);
+        }
+        pm_agents::aero::forget_history(&scope).map_err(Error::Host)?;
     }
-    if scope.exists() {
-        return false;
+    match std::fs::remove_file(&file) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(Error::Host(format!(
+            "Aero's memory record couldn't be reset: {error}"
+        ))),
+        _ => Ok(true),
     }
-    let _ = std::fs::remove_file(&file);
-    true
 }
+/// The host section that carries the thread so far to an Aero turn that
+/// starts a new conversation.
+const EARLIER: &str = "\n\nEARLIER IN THIS THREAD\n";
 /// Settings › General › Bring My Workspace…: what the person sees in the
 /// composer and the conversation for the After Effects import.
 pub const WORKSPACE_IMPORT_LABEL: &str = "Bring my After Effects workspace into Powermove.";
@@ -964,6 +1009,14 @@ fn attachments_of(effect: &Effect) -> &[Value] {
 /// it, and a run that can't continue the thread's session falls back on it.
 fn prompt(panel: &Panel, thread: &str, text: &str, message: Option<&str>) -> Result<String, Error> {
     let text = &*expand_request(text);
+    Ok(match history(panel, thread, message)? {
+        None => text.to_owned(),
+        Some(history) => format!("THREAD CONTEXT\n{history}\n\nUSER REQUEST\n{text}"),
+    })
+}
+/// The thread's messages but `message` (bounded), or None when there are
+/// none.
+fn history(panel: &Panel, thread: &str, message: Option<&str>) -> Result<Option<Value>, Error> {
     let conversation = &panel.session(thread)?.conversation;
     let mut messages = conversation
         .page(0..conversation.len())
@@ -975,14 +1028,10 @@ fn prompt(panel: &Panel, thread: &str, text: &str, message: Option<&str>) -> Res
             .then_some((position, row.value.as_ref()))
         })
         .peekable();
-    Ok(if messages.peek().is_none() {
-        text.to_owned()
-    } else {
-        format!(
-            "THREAD CONTEXT\n{}\n\nUSER REQUEST\n{text}",
-            pm_agents::conversation::indexed_context(messages, conversation.len(), thread)
-        )
-    })
+    Ok(messages
+        .peek()
+        .is_some()
+        .then(|| pm_agents::conversation::indexed_context(messages, conversation.len(), thread)))
 }
 /// Run a panel effect that reaches a provider. Anything that keeps it from the
 /// provider settles in the conversation: a start fails its run, a Stop or an
@@ -1144,16 +1193,21 @@ pub fn run_effect(
                 .and_then(|launched| aero_checked(link, launched))
                 .and_then(|(environment, mut request)| {
                     request.prompt = if request.provider == Provider::Aero {
+                        // A new conversation carries the thread so far, after
+                        // the person's words like every host section.
                         let asked = format!("{}{}", request.prompt, observation.0);
-                        if aero_turn_starts_anew(&environment.profile, &request, &marks) {
-                            prompt(
-                                &state.panel,
-                                &effect.target.thread,
-                                &asked,
-                                effect.message_id(),
-                            )?
-                        } else {
-                            asked
+                        let earlier =
+                            if aero_turn_starts_anew(&environment.profile, &request, &marks)? {
+                                history(&state.panel, &effect.target.thread, effect.message_id())?
+                            } else {
+                                None
+                            };
+                        // A recovery's saved request may carry it already.
+                        match earlier {
+                            Some(earlier) if !asked.contains(EARLIER) => {
+                                format!("{asked}{EARLIER}{earlier}")
+                            }
+                            _ => asked,
                         }
                     } else {
                         pm_agents::context::with_observation(&request.prompt, &observation.0, text)
@@ -1168,7 +1222,8 @@ pub fn run_effect(
                     let kept = request.clone();
                     request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
                     if request.provider == Provider::Aero {
-                        aero_memory_sent(&environment.profile, &request, &marks);
+                        aero_memory_sent(&environment.profile, &request, &marks)
+                            .map_err(Error::Host)?;
                     }
                     // Built-in workflow labels expand before launch. Retain
                     // those same instructions when a later direction restarts it.
@@ -1366,7 +1421,8 @@ pub fn run_effect(
                     let kept = request.clone();
                     request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
                     if request.provider == Provider::Aero {
-                        aero_memory_sent(&environment.profile, &request, &marks);
+                        aero_memory_sent(&environment.profile, &request, &marks)
+                            .map_err(Error::Host)?;
                     }
                     let restarted = state.runs.steer(
                         &mut state.panel,
@@ -2489,13 +2545,8 @@ mod tests {
         assert!(!kept.continues(Some("run7"), &now(&["n1"]), "s2"));
         assert!(!kept.continues(Some("run7"), &now(&["n1"]), ""));
     }
-    /// Subagent 3: Aero keeps a thread in its own journal, so a note it was
-    /// sent and the person then removed stayed in what the next turn saw.
-    #[test]
-    fn an_aero_journal_holding_a_removed_note_starts_anew_with_the_threads_history() {
-        let profile = tempfile::tempdir().unwrap();
-        let profile = profile.path();
-        let request = Request {
+    fn aero_request(profile: &std::path::Path) -> Request {
+        Request {
             run: "run1".into(),
             prompt: String::new(),
             provider: Provider::Aero,
@@ -2509,30 +2560,110 @@ mod tests {
             role: None,
             files: vec![],
             project: Some("p".into()),
-        };
+        }
+    }
+    fn marks(marks: &[&str]) -> std::collections::BTreeSet<String> {
+        marks.iter().map(|m| m.to_string()).collect()
+    }
+    /// What a turn leaves in the thread's Aero session folder.
+    fn talk(journal: &std::path::Path) {
+        std::fs::create_dir_all(journal.join("images")).unwrap();
+        std::fs::write(journal.join("events"), "1 1 []\n").unwrap();
+        std::fs::write(journal.join("context.json"), "{}").unwrap();
+        std::fs::write(journal.join("run1-prompt.input"), "\"asked\"").unwrap();
+    }
+    /// Subagent 3: Aero keeps a thread in its own journal, so a note it was
+    /// sent and the person then removed stayed in what the next turn saw.
+    /// Round three: forgetting it took the tools' drafts too, and a journal
+    /// with no record of what it was sent was trusted.
+    #[test]
+    fn an_aero_journal_holding_a_removed_note_forgets_its_conversation_and_keeps_its_drafts() {
+        let profile = tempfile::tempdir().unwrap();
+        let profile = profile.path();
+        let request = aero_request(profile);
         let (_, journal) = pm_agents::launch::aero_session(profile, "p", &request.workspace);
-        let marks = |marks: &[&str]| marks.iter().map(|m| m.to_string()).collect();
-        // The thread's first Aero turn.
-        assert!(aero_turn_starts_anew(profile, &request, &marks(&["n1"])));
-        aero_memory_sent(profile, &request, &marks(&["n1"]));
-        std::fs::create_dir_all(&journal).unwrap();
+        let anew = |now: &[&str]| aero_turn_starts_anew(profile, &request, &marks(now)).unwrap();
+        let turn = |sent: &[&str]| {
+            aero_memory_sent(profile, &request, &marks(sent)).unwrap();
+            talk(&journal);
+            aero_memory_ended(profile, &request, &marks(sent)).unwrap();
+        };
+        // The thread's first Aero turn; its tools stage a draft.
+        assert!(anew(&["n1"]));
+        turn(&["n1"]);
+        std::fs::create_dir_all(journal.join("extensions/glow")).unwrap();
+        std::fs::write(journal.join("extensions/glow/index.ts"), "draft").unwrap();
+        std::fs::write(journal.join("stage.json"), "{}").unwrap();
+        std::fs::write(journal.join("plan.json"), "[]").unwrap();
         // A note added since, and one its journal was sent kept: it goes on.
-        assert!(!aero_turn_starts_anew(
-            profile,
-            &request,
-            &marks(&["n1", "n2"])
-        ));
-        aero_memory_sent(profile, &request, &marks(&["n1", "n2"]));
-        assert!(journal.exists());
-        // One it was sent is removed: the journal is gone, and the turn
-        // starts a new one.
-        assert!(aero_turn_starts_anew(profile, &request, &marks(&["n2"])));
-        assert!(!journal.exists());
-        aero_memory_sent(profile, &request, &marks(&["n2"]));
-        std::fs::create_dir_all(&journal).unwrap();
-        assert!(!aero_turn_starts_anew(profile, &request, &marks(&["n2"])));
+        assert!(!anew(&["n1", "n2"]));
+        turn(&["n1", "n2"]);
+        assert!(journal.join("events").exists());
+        // One it was sent is removed: its conversation is forgotten and the
+        // turn starts a new one; the drafts stay.
+        assert!(anew(&["n2"]));
+        for gone in ["events", "context.json", "run1-prompt.input", "images"] {
+            assert!(!journal.join(gone).exists(), "{gone}");
+        }
+        for kept in ["extensions/glow/index.ts", "stage.json", "plan.json"] {
+            assert!(journal.join(kept).exists(), "{kept}");
+        }
+        turn(&["n2"]);
+        assert!(!anew(&["n2"]));
+        // A journal with no record of what it was sent is never trusted.
+        std::fs::remove_file(aero_memory_file(profile, &request).unwrap()).unwrap();
+        assert!(anew(&["n2"]));
+        assert!(!journal.join("events").exists());
+        turn(&["n2"]);
         // Memory turned off.
-        assert!(aero_turn_starts_anew(profile, &request, &marks(&[])));
-        assert!(!journal.exists());
+        assert!(anew(&[]));
+        assert!(journal.join("stage.json").exists());
+    }
+    /// Subagent 3, round four: a turn sent no notes kept no record, so each
+    /// later one forgot the conversation; a note a turn read as it ran never
+    /// reached the record; and a record that couldn't be saved, or a session
+    /// folder that couldn't be read, passed for none.
+    #[test]
+    fn an_aero_journal_is_trusted_only_as_far_as_the_saved_record_of_a_turn_that_ended() {
+        use std::os::unix::fs::PermissionsExt;
+        let profile = tempfile::tempdir().unwrap();
+        let profile = profile.path();
+        let request = aero_request(profile);
+        let (_, journal) = pm_agents::launch::aero_session(profile, "p", &request.workspace);
+        let anew = |now: &[&str]| aero_turn_starts_anew(profile, &request, &marks(now)).unwrap();
+        // No notes at all: the record says so, and the next turn goes on.
+        assert!(anew(&[]));
+        aero_memory_sent(profile, &request, &marks(&[])).unwrap();
+        talk(&journal);
+        aero_memory_ended(profile, &request, &marks(&[])).unwrap();
+        assert!(!anew(&[]));
+        assert!(!anew(&[]));
+        // A note kept and read as a turn ran is the journal's once it ends:
+        // removed, the next turn starts anew.
+        aero_memory_sent(profile, &request, &marks(&[])).unwrap();
+        aero_memory_ended(profile, &request, &marks(&["n1"])).unwrap();
+        assert!(!anew(&["n1"]));
+        assert!(anew(&[]));
+        // A turn that never ended here (the app quit as it ran) leaves its
+        // record open: the next starts anew.
+        aero_memory_sent(profile, &request, &marks(&[])).unwrap();
+        talk(&journal);
+        assert!(anew(&[]));
+        assert!(!journal.join("events").exists());
+        // A turn whose start left no record vouches for nothing at its end.
+        aero_memory_ended(profile, &request, &marks(&[])).unwrap();
+        let file = aero_memory_file(profile, &request).unwrap();
+        assert!(!file.exists());
+        // A record that can't be saved: the turn doesn't start.
+        let folder = file.parent().unwrap();
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let refused = aero_memory_sent(profile, &request, &marks(&[]));
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(refused.unwrap_err().contains("couldn't be saved"));
+        // A session folder that can't be read is never taken for an empty one.
+        std::fs::remove_dir_all(&journal).unwrap();
+        std::fs::write(&journal, "").unwrap();
+        assert!(aero_turn_starts_anew(profile, &request, &marks(&[])).is_err());
     }
 }

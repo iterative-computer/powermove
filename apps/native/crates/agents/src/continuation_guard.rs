@@ -828,6 +828,7 @@ const HOST_SECTIONS: &[&str] = &[
     "\n\nPANEL FOCUS",
     "\n\nSELECTED REGION (",
     "\n\nREPRESENTATIVE FRAMES",
+    "\n\nEARLIER IN THIS THREAD",
 ];
 /// Where the host's sections begin after the person's words (the end when
 /// there are none).

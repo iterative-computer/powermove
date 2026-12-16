@@ -401,6 +401,50 @@ impl Options {
     }
 }
 
+/// Whether a thread's Aero session folder holds a conversation: the core's
+/// events or checkpoint, or what the host keeps beside them
+/// (`journal::is_history`). A tool's drafts alone are none, as is a folder
+/// that isn't there; one that can't be read is an error.
+pub fn has_history(scope: &Path) -> Result<bool, String> {
+    let unread =
+        |error: std::io::Error| format!("Aero's session storage couldn't be read: {error}");
+    let entries = match std::fs::read_dir(scope) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(unread(error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(unread)?;
+        let held = match &*entry.file_name().to_string_lossy() {
+            "events" => entry.metadata().map_err(unread)?.len() > 0,
+            "checkpoint" => true,
+            name => journal::is_history(name),
+        };
+        if held {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+/// Forgets the conversation in a thread's Aero session folder, under its
+/// writer lock, once its previous turn has let go of it: the next turn
+/// starts a new one. The tools' drafts and stage stay.
+pub fn forget_history(scope: &Path) -> Result<(), String> {
+    let settle = Instant::now() + Duration::from_secs(2);
+    loop {
+        match SessionFolder::forget(scope, journal::is_history) {
+            Err(StoreError::Fenced) if Instant::now() < settle => {
+                thread::sleep(Duration::from_millis(10))
+            }
+            Err(StoreError::Fenced) => {
+                return Err("This Aero session is still running elsewhere.".into());
+            }
+            Err(error) => return Err(format!("Aero's session storage failed: {error}")),
+            Ok(()) => return Ok(()),
+        }
+    }
+}
+
 pub fn start(
     request: Request,
     session_id: String,

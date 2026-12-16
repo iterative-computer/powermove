@@ -521,10 +521,12 @@ impl Tasks {
         {
             let (memory, marks) = crate::agent_context::memory_sent(kernel, &state.project);
             request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
+            // A panel run's record is open from its launch until it settles,
+            // with these as exposure then; a task's is never read.
             if request.provider == pm_agents::Provider::Aero
                 && let Some(environment) = &self.environment
             {
-                crate::agent_host::aero_memory_sent(&environment.profile, &request, &marks);
+                let _ = crate::agent_host::aero_memory_sent(&environment.profile, &request, &marks);
             }
             if request.run == root {
                 self.exposed
@@ -905,6 +907,18 @@ impl Tasks {
         };
         let mut changed = false;
         for (run, result) in runs.take_settled() {
+            // An Aero turn may have read or kept any note the project holds
+            // as it ends: its journal holds them from now on. Unsaved, the
+            // record stays open and the thread's next turn starts anew.
+            if let Some(request) = tasks
+                .launched
+                .get(&run)
+                .filter(|request| request.provider == pm_agents::Provider::Aero)
+            {
+                let mut marks = tasks.exposed.remove(&run).unwrap_or_default();
+                marks.extend(crate::agent_context::memory_sent(kernel, panel.project()).1);
+                let _ = crate::agent_host::aero_memory_ended(&profile, request, &marks);
+            }
             let result = match &result {
                 RunResult::Success { access, .. } => {
                     RunResult::success(result_text(&result), *access)
