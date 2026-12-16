@@ -91,14 +91,20 @@ pub fn append(
     prompt.push_str(&format!("\n\nREPRESENTATIVE FRAMES\n{}\nInspect attached beginning/middle/end/playhead frames before visual edits; use render_frames for transitions and additional moments. Unavailable capture is not a visual pass.",json!(reports)));
 }
 /// The project's memory notes for a run's input, whichever harness runs it
-/// (`pm_agents::context::memory`).
-pub fn memory(kernel: &KernelHandle, project: &str) -> Option<String> {
-    context::memory(&memory_document(kernel, project)?)
-}
-/// Marks of the notes the project's memory holds now.
-pub fn memory_marks(kernel: &KernelHandle, project: &str) -> std::collections::BTreeSet<String> {
+/// (`pm_agents::context::memory`), and the marks of the notes in it
+/// (`context::memory_marks`), read from one snapshot: what a process is sent
+/// is exactly what it is marked with.
+pub fn memory_sent(
+    kernel: &KernelHandle,
+    project: &str,
+) -> (String, std::collections::BTreeSet<String>) {
     memory_document(kernel, project)
-        .map(|document| context::memory_marks(&document))
+        .map(|document| {
+            (
+                context::memory(&document).unwrap_or_default(),
+                context::memory_marks(&document),
+            )
+        })
         .unwrap_or_default()
 }
 fn memory_document(kernel: &KernelHandle, project: &str) -> Option<Value> {

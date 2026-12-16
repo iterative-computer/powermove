@@ -522,18 +522,13 @@ fn start(
     .map_err(|e| format!("The agent's tool access couldn't be prepared: {e}"))?;
     let token = grant.token().to_owned();
     if request.provider == Provider::Aero {
-        use sha2::{Digest, Sha256};
         let crate::aero::Launcher(open) = environment.aero.clone()
             .ok_or("Aero's development switch is off.")?;
         let project = request
             .project
             .as_deref()
             .ok_or("Open a composition before running Aero.")?;
-        let id = format!(
-            "{:x}",
-            Sha256::digest(format!("{project}\n{}", request.workspace.display()))
-        );
-        let scope = environment.profile.join("aero").join("sessions").join(&id);
+        let (id, scope) = aero_session(&environment.profile, project, &request.workspace);
         let authority = request.clone();
         // Aero runs on Powermove inference only; the development switch's
         // demo runs on the fake model.
@@ -696,6 +691,17 @@ fn claude(
         env: vars,
     };
     options.launch(spec, run, authority)
+}
+/// A thread's Aero session: its id and the folder its journal lives in, one
+/// per project and thread workspace.
+pub fn aero_session(profile: &Path, project: &str, workspace: &Path) -> (String, PathBuf) {
+    use sha2::{Digest, Sha256};
+    let id = format!(
+        "{:x}",
+        Sha256::digest(format!("{project}\n{}", workspace.display()))
+    );
+    let scope = profile.join("aero").join("sessions").join(&id);
+    (id, scope)
 }
 /// Claude Code keeps a session's transcript in its config home, in a folder
 /// named for the working directory (every character but an ASCII letter or

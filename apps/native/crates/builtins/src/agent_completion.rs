@@ -35,6 +35,28 @@ struct Run {
     ready_to_settle: bool,
     checking: Option<std::sync::mpsc::Receiver<Result<Value, String>>>,
 }
+impl Run {
+    /// Before a repair, with the project's notes now (`marks`) and who the
+    /// provider runs as now (`signed_in`): someone signed out or in since
+    /// the run began, and nothing is repaired; a note its session was sent
+    /// has since been removed, changed or turned off, and the repair starts
+    /// a new session with the memory as it is. Either way the session the
+    /// run keeps has been sent the notes as they are now.
+    fn before_repair(
+        &mut self,
+        marks: BTreeSet<String>,
+        signed_in: Option<&str>,
+    ) -> Result<(), String> {
+        if signed_in.is_some_and(|mark| mark != self.sign_in) {
+            return Err("The provider was signed out or into another account while the checks ran, so nothing was repaired. Your edits are kept.".into());
+        }
+        if !self.notes.is_subset(&marks) {
+            self.session = None;
+        }
+        self.notes = marks;
+        Ok(())
+    }
+}
 #[derive(Default)]
 pub(crate) struct Coordinator {
     runs: BTreeMap<String, Run>,
@@ -291,6 +313,8 @@ pub(crate) fn poll(
             state.runs.complete(&id);
             continue;
         };
+        // What its continuations after its tasks were sent is its session's too.
+        run.notes.extend(state.tasks.take_exposure(&id));
         if run.ready_to_settle {
             if state.panel.save(store, now).is_err() {
                 state.runs.release(&id);
@@ -371,16 +395,26 @@ pub(crate) fn poll(
                             .panel
                             .session(&run.thread)
                             .is_ok_and(|session| session.computer_consent);
+                    let (memory, marks) = crate::agent_context::memory_sent(kernel, &run.project);
+                    let signed_in = link.environment().map(|environment| {
+                        pm_agents::workspace::sign_in_mark(
+                            &environment.profile,
+                            run.original.provider,
+                        )
+                    });
                     let resumed = if !consent_available {
                         Err("Full Access consent was revoked, so nothing was repaired. Your edits are kept.".into())
                     } else {
-                        repair_request(
-                            &run.original,
-                            run.session.as_deref(),
-                            &mut report,
-                            run.repairs,
-                            &crate::agent_context::memory(kernel, &run.project).unwrap_or_default(),
-                        )
+                        run.before_repair(marks, signed_in.as_deref())
+                            .and_then(|()| {
+                                repair_request(
+                                    &run.original,
+                                    run.session.as_deref(),
+                                    &mut report,
+                                    run.repairs,
+                                    &memory,
+                                )
+                            })
                         .and_then(|(request, resume)| {
                             link.environment()
                                 .ok_or_else(|| {
@@ -682,6 +716,50 @@ mod tests {
         let (_, resume) =
             repair_request(&original, Some("019b"), &mut failed(), 1, memory).unwrap();
         assert!(!resume.unwrap().prompt.contains("PROJECT MEMORY"));
+    }
+    /// Subagent 3: a repair continued the run's session even after a note
+    /// it was sent was removed, or after the provider was signed into
+    /// another account while the checks ran.
+    #[test]
+    fn a_repair_continues_only_a_session_whose_notes_and_sign_in_still_hold() {
+        let root = tempfile::tempdir().unwrap();
+        let marks = |marks: &[&str]| marks.iter().map(|m| m.to_string()).collect::<BTreeSet<_>>();
+        let run = |notes: &[&str]| Run {
+            project: "p".into(),
+            thread: "t".into(),
+            original: original(root.path()),
+            session: Some("old-session".into()),
+            notes: marks(notes),
+            recovery: false,
+            sign_in: "a".into(),
+            repairs: 0,
+            ready_to_settle: false,
+            checking: None,
+        };
+        // Every note it was sent still holds (one was added): it continues.
+        let mut kept = run(&["n1"]);
+        kept.before_repair(marks(&["n1", "n2"]), Some("a")).unwrap();
+        assert_eq!(kept.session.as_deref(), Some("old-session"));
+        assert_eq!(kept.notes, marks(&["n1", "n2"]));
+        // A note it was sent is gone: the repair starts a new session, sent
+        // only the notes as they are now.
+        let mut removed = run(&["n1", "n2"]);
+        removed.before_repair(marks(&["n2"]), Some("a")).unwrap();
+        assert_eq!(removed.session, None);
+        assert_eq!(removed.notes, marks(&["n2"]));
+        // Memory turned off: the same.
+        let mut off = run(&["n1"]);
+        off.before_repair(marks(&[]), Some("a")).unwrap();
+        assert_eq!(off.session, None);
+        // Someone else signed in: nothing is repaired.
+        let mut other = run(&["n1"]);
+        assert!(
+            other
+                .before_repair(marks(&["n1"]), Some("b"))
+                .unwrap_err()
+                .contains("signed out or into another account")
+        );
+        assert_eq!(other.session.as_deref(), Some("old-session"));
     }
     /// Subagent 3: a direction sent while checks ran restarted the turn,
     /// yet the replaced turn's check and session stayed with the run; and a

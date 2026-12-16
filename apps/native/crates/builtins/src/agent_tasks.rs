@@ -16,7 +16,7 @@ use pm_agents::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -90,6 +90,10 @@ pub(crate) struct Tasks {
     environment: Option<launch::Environment>,
     /// Where a launch reads the project's memory (the panel's).
     kernel: Option<pm_kernel::KernelHandle>,
+    /// Marks of the notes each panel run's later processes (continuations
+    /// after its tasks) were sent, until the run's checks take them
+    /// (`take_exposure`) for the session it keeps.
+    exposed: BTreeMap<String, BTreeSet<String>>,
     /// Handed-over deliveries whose outbox acknowledgement failed: (root,
     /// run, delivery, leases), retried until saved.
     acks: Vec<(String, String, String, Vec<Watch>)>,
@@ -500,23 +504,41 @@ impl Tasks {
     fn emit(runs: &mut pm_panel_agentpanel::runtime::ProviderRuns, root: &str, task: Value) {
         runs.inject(root, task_event(root, task));
     }
-    fn launch(&self, root: &str, request: Request) -> Result<Handle, String> {
+    fn launch(&mut self, root: &str, request: Request) -> Result<Handle, String> {
+        let request = self.remembering(root, request);
         let environment = self
             .environment
             .as_ref()
             .ok_or("Agent provider or native action service is unavailable")?;
-        launch::launch(environment, self.remembering(root, request))
+        launch::launch(environment, request)
     }
     /// Every process starts from what the project remembers now; the request
-    /// kept for later turns never holds it.
-    fn remembering(&self, root: &str, mut request: Request) -> Request {
+    /// kept for later turns never holds it. What a panel run's process is
+    /// sent counts as its session's (`exposed`).
+    fn remembering(&mut self, root: &str, mut request: Request) -> Request {
         if let Some(kernel) = &self.kernel
-            && let Some(root) = self.roots.get(root)
-            && let Some(memory) = crate::agent_context::memory(kernel, &root.project)
+            && let Some(state) = self.roots.get(root)
         {
+            let (memory, marks) = crate::agent_context::memory_sent(kernel, &state.project);
             request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
+            if request.provider == pm_agents::Provider::Aero
+                && let Some(environment) = &self.environment
+            {
+                crate::agent_host::aero_memory_sent(&environment.profile, &request, &marks);
+            }
+            if request.run == root {
+                self.exposed
+                    .entry(request.run.clone())
+                    .or_default()
+                    .extend(marks);
+            }
         }
         request
+    }
+    /// The notes a panel run's later processes were sent since this was last
+    /// asked.
+    pub fn take_exposure(&mut self, run: &str) -> BTreeSet<String> {
+        self.exposed.remove(run).unwrap_or_default()
     }
     fn launch_child(
         &mut self,

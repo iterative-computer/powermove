@@ -857,6 +857,76 @@ pub(crate) fn keep_thread_session(
         let _ = pm_agents::workspace::write_session_record(&file, &kept.session, &bytes);
     }
 }
+/// Where the host keeps what a thread's Aero journal has been sent of the
+/// project's memory: marks of its notes (`context::memory_marks`), by the
+/// session's id, in the profile.
+fn aero_memory_file(profile: &std::path::Path, request: &Request) -> Option<PathBuf> {
+    let (id, _) =
+        pm_agents::launch::aero_session(profile, request.project.as_deref()?, &request.workspace);
+    Some(
+        profile
+            .join("aero")
+            .join("memory")
+            .join(format!("{id}.json")),
+    )
+}
+/// A process of the thread's Aero session was sent these notes: its journal
+/// holds them from now on.
+pub(crate) fn aero_memory_sent(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+) {
+    let Some(file) = aero_memory_file(profile, request) else {
+        return;
+    };
+    let mut seen: std::collections::BTreeSet<String> = std::fs::read(&file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    if marks.is_subset(&seen) {
+        return;
+    }
+    seen.extend(marks.iter().cloned());
+    let written = file.with_extension("json.partial");
+    if let Some(folder) = file.parent()
+        && std::fs::create_dir_all(folder).is_ok()
+        && let Ok(bytes) = serde_json::to_vec(&seen)
+        && std::fs::write(&written, bytes).is_ok()
+    {
+        let _ = std::fs::rename(&written, &file);
+    }
+}
+/// Aero keeps a thread in its own journal, with the memory each turn was
+/// sent. Before a new turn, with the project's notes now (`marks`): once a
+/// note the journal holds has been removed, changed or turned off, the
+/// journal is gone and the turn starts a new one. True when the turn starts
+/// a new journal (that one, or a thread's first Aero turn), which then
+/// carries the thread's history.
+fn aero_turn_starts_anew(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+) -> bool {
+    let (Some(project), Some(file)) = (
+        request.project.as_deref(),
+        aero_memory_file(profile, request),
+    ) else {
+        return false;
+    };
+    let (_, scope) = pm_agents::launch::aero_session(profile, project, &request.workspace);
+    let seen: Option<std::collections::BTreeSet<String>> = std::fs::read(&file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    if seen.is_some_and(|seen| !seen.is_subset(marks)) {
+        let _ = std::fs::remove_dir_all(&scope);
+    }
+    if scope.exists() {
+        return false;
+    }
+    let _ = std::fs::remove_file(&file);
+    true
+}
 /// Settings › General › Bring My Workspace…: what the person sees in the
 /// composer and the conversation for the After Effects import.
 pub const WORKSPACE_IMPORT_LABEL: &str = "Bring my After Effects workspace into Powermove.";
@@ -1009,10 +1079,9 @@ pub fn run_effect(
     // Every harness starts from what the project remembers now. The request
     // kept for recovery and repairs never holds it: it joins at launch.
     let (memory, marks) = match &effect.kind {
-        EffectKind::Send { .. } => (
-            crate::agent_context::memory(kernel, &effect.target.project).unwrap_or_default(),
-            crate::agent_context::memory_marks(kernel, &effect.target.project),
-        ),
+        EffectKind::Send { .. } => {
+            crate::agent_context::memory_sent(kernel, &effect.target.project)
+        }
         _ => Default::default(),
     };
     let staged = match (&effect.kind, &observation_environment) {
@@ -1075,7 +1144,17 @@ pub fn run_effect(
                 .and_then(|launched| aero_checked(link, launched))
                 .and_then(|(environment, mut request)| {
                     request.prompt = if request.provider == Provider::Aero {
-                        format!("{}{}", request.prompt, observation.0)
+                        let asked = format!("{}{}", request.prompt, observation.0);
+                        if aero_turn_starts_anew(&environment.profile, &request, &marks) {
+                            prompt(
+                                &state.panel,
+                                &effect.target.thread,
+                                &asked,
+                                effect.message_id(),
+                            )?
+                        } else {
+                            asked
+                        }
                     } else {
                         pm_agents::context::with_observation(&request.prompt, &observation.0, text)
                     };
@@ -1088,6 +1167,9 @@ pub fn run_effect(
                     )?;
                     let kept = request.clone();
                     request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
+                    if request.provider == Provider::Aero {
+                        aero_memory_sent(&environment.profile, &request, &marks);
+                    }
                     // Built-in workflow labels expand before launch. Retain
                     // those same instructions when a later direction restarts it.
                     let mut original = effect.clone();
@@ -1278,6 +1360,9 @@ pub fn run_effect(
                     );
                     let kept = request.clone();
                     request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
+                    if request.provider == Provider::Aero {
+                        aero_memory_sent(&environment.profile, &request, &marks);
+                    }
                     let restarted = state.runs.steer(
                         &mut state.panel,
                         &mut store,
@@ -2398,5 +2483,51 @@ mod tests {
         // Signed out, or in again, since.
         assert!(!kept.continues(Some("run7"), &now(&["n1"]), "s2"));
         assert!(!kept.continues(Some("run7"), &now(&["n1"]), ""));
+    }
+    /// Subagent 3: Aero keeps a thread in its own journal, so a note it was
+    /// sent and the person then removed stayed in what the next turn saw.
+    #[test]
+    fn an_aero_journal_holding_a_removed_note_starts_anew_with_the_threads_history() {
+        let profile = tempfile::tempdir().unwrap();
+        let profile = profile.path();
+        let request = Request {
+            run: "run1".into(),
+            prompt: String::new(),
+            provider: Provider::Aero,
+            model: None,
+            effort: None,
+            access: pm_agents::Access::Project,
+            approval: pm_agents::ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: profile.join("thread"),
+            images: vec![],
+            role: None,
+            files: vec![],
+            project: Some("p".into()),
+        };
+        let (_, journal) = pm_agents::launch::aero_session(profile, "p", &request.workspace);
+        let marks = |marks: &[&str]| marks.iter().map(|m| m.to_string()).collect();
+        // The thread's first Aero turn.
+        assert!(aero_turn_starts_anew(profile, &request, &marks(&["n1"])));
+        aero_memory_sent(profile, &request, &marks(&["n1"]));
+        std::fs::create_dir_all(&journal).unwrap();
+        // A note added since, and one its journal was sent kept: it goes on.
+        assert!(!aero_turn_starts_anew(
+            profile,
+            &request,
+            &marks(&["n1", "n2"])
+        ));
+        aero_memory_sent(profile, &request, &marks(&["n1", "n2"]));
+        assert!(journal.exists());
+        // One it was sent is removed: the journal is gone, and the turn
+        // starts a new one.
+        assert!(aero_turn_starts_anew(profile, &request, &marks(&["n2"])));
+        assert!(!journal.exists());
+        aero_memory_sent(profile, &request, &marks(&["n2"]));
+        std::fs::create_dir_all(&journal).unwrap();
+        assert!(!aero_turn_starts_anew(profile, &request, &marks(&["n2"])));
+        // Memory turned off.
+        assert!(aero_turn_starts_anew(profile, &request, &marks(&[])));
+        assert!(!journal.exists());
     }
 }
