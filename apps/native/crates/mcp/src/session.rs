@@ -219,9 +219,11 @@ pub struct McpSession {
     pub(crate) script_watch_spent: crate::watch::Room,
     /// Seconds of sound this session's watches handed its model (a session
     /// outside a run's thread; a thread's count is the host's), and those
-    /// the running script holds for its result.
+    /// the running script holds for its result, taken from the count of
+    /// `heard_in` (its run's conversation, as found when they were taken).
     pub(crate) heard: f64,
     pub(crate) heard_held: f64,
+    pub(crate) heard_in: Option<(String, std::path::PathBuf)>,
     /// The client's own name and version (`initialize`'s `clientInfo`):
     /// what a client Powermove didn't launch is handed (`pm.watch`).
     pub(crate) client: Option<(String, String)>,
@@ -388,6 +390,7 @@ impl McpSession {
             script_watch_spent: crate::watch::Room::NONE,
             heard: 0.,
             heard_held: 0.,
+            heard_in: None,
             client: None,
             progress_sink: None,
             script_frames: Arc::new(Mutex::new(FrameStore::default())),

@@ -233,22 +233,67 @@ fn kept() -> &'static std::sync::Mutex<ReadCache> {
     static KEPT: std::sync::OnceLock<std::sync::Mutex<ReadCache>> = std::sync::OnceLock::new();
     KEPT.get_or_init(|| std::sync::Mutex::new(ReadCache::new(KEPT_MAX_BYTES, KEPT_MAX_ENTRIES)))
 }
-/// Seconds of sound each conversation's watches handed its model, by the
-/// conversation (its run's thread): the host's own count, shared by every
-/// connection, kept in the profile (never in the agent's workspace).
-fn heard_counts() -> &'static Mutex<std::collections::HashMap<String, f64>> {
-    static COUNTS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, f64>>> = std::sync::OnceLock::new();
+/// A conversation's sound: what its watches handed its model (the host's
+/// own count, kept in the profile, never in the agent's workspace) and what
+/// watches have taken for results not handed over yet (never kept: sound
+/// that is never handed over is never counted).
+#[derive(Default)]
+struct Heard {
+    handed: f64,
+    taken: f64,
+    /// Why the count couldn't be kept (then it hears none).
+    unkept: Option<String>,
+}
+/// Each conversation's sound, by the conversation (its run's thread),
+/// shared by every connection.
+fn heard_counts() -> &'static Mutex<std::collections::HashMap<String, Heard>> {
+    static COUNTS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Heard>>> = std::sync::OnceLock::new();
     COUNTS.get_or_init(Default::default)
 }
-/// Each run's conversation as found while the run was live (its grant's
-/// workspace), for the last [`CONVERSATIONS_KEPT`] runs: what a watch took
-/// goes back to the same count when it fails or is stopped after the grant
-/// is gone.
-fn conversations() -> &'static Mutex<Vec<(String, (String, PathBuf))>> {
-    static KNOWN: std::sync::OnceLock<Mutex<Vec<(String, (String, PathBuf))>>> = std::sync::OnceLock::new();
-    KNOWN.get_or_init(Default::default)
+/// `conversation`'s sound, read from its kept count the first time.
+fn heard_of<'a>(
+    counts: &'a mut std::collections::HashMap<String, Heard>,
+    (key, path): &(String, PathBuf),
+) -> &'a mut Heard {
+    counts.entry(key.clone()).or_insert_with(|| Heard { handed: read_heard(path), ..Default::default() })
 }
-const CONVERSATIONS_KEPT: usize = 64;
+/// What `conversation` may still hear (`Err`: its count couldn't be kept).
+fn heard_left(conversation: &(String, PathBuf)) -> std::result::Result<f64, String> {
+    let mut counts = heard_counts().lock().unwrap_or_else(|e| e.into_inner());
+    let heard = heard_of(&mut counts, conversation);
+    match &heard.unkept {
+        Some(why) => Err(why.clone()),
+        None => Ok((crate::watch::CONVERSATION_SOUND_SECONDS_MAX - heard.handed - heard.taken).max(0.)),
+    }
+}
+/// Takes up to `want` seconds of `conversation`'s sound, atomically across
+/// its connections: what a watch may hand back.
+fn take_heard(conversation: &(String, PathBuf), want: f64) -> f64 {
+    let mut counts = heard_counts().lock().unwrap_or_else(|e| e.into_inner());
+    let heard = heard_of(&mut counts, conversation);
+    if heard.unkept.is_some() {
+        return 0.;
+    }
+    let granted = want.min(crate::watch::CONVERSATION_SOUND_SECONDS_MAX - heard.handed - heard.taken).max(0.);
+    heard.taken += granted;
+    granted
+}
+/// Gives back sound taken and not handed over.
+fn untake_heard(conversation: &(String, PathBuf), seconds: f64) {
+    let mut counts = heard_counts().lock().unwrap_or_else(|e| e.into_inner());
+    let heard = heard_of(&mut counts, conversation);
+    heard.taken = (heard.taken - seconds).max(0.);
+}
+/// Counts sound taken as heard: the script's result handed it over.
+fn hand_heard(conversation: &(String, PathBuf), seconds: f64) {
+    let mut counts = heard_counts().lock().unwrap_or_else(|e| e.into_inner());
+    let heard = heard_of(&mut counts, conversation);
+    heard.taken = (heard.taken - seconds).max(0.);
+    heard.handed += seconds;
+    if let Err(e) = write_heard(&conversation.1, heard.handed) {
+        heard.unkept = Some(format!("the count of sound this conversation heard couldn't be kept ({e}), so it hears none now"));
+    }
+}
 /// A conversation's kept count: a small regular file, or none.
 fn read_heard(path: &std::path::Path) -> f64 {
     use std::io::Read as _;
@@ -425,6 +470,11 @@ struct WatchEars<'a> {
     until: Instant,
     stop: crate::media_tools::Stop,
     run: crate::media_tools::Stop,
+    /// The conversation whose sound the watch takes, else what a session
+    /// outside one may still hear, and what the watch took.
+    conversation: Option<(String, PathBuf)>,
+    left: f64,
+    taken: &'a std::cell::Cell<f64>,
 }
 impl WatchEars<'_> {
     /// Whether `asset` is still the media the watch froze (its fingerprint,
@@ -477,6 +527,14 @@ fn unheard(error: &Error) -> String {
     format!("transcription failed: {}", error.message.trim().trim_end_matches('.'))
 }
 impl crate::watch::Ears for WatchEars<'_> {
+    fn take_sound(&mut self, seconds: f64) -> f64 {
+        let granted = match &self.conversation {
+            Some(conversation) => take_heard(conversation, seconds),
+            None => seconds.min(self.left - self.taken.get()).max(0.),
+        };
+        self.taken.set(self.taken.get() + granted);
+        granted
+    }
     fn start(&mut self, reads: &[(String, [f64; 2])]) {
         let Some(speech) = &self.speech else {
             return;
@@ -698,34 +756,54 @@ impl McpSession {
         // won't hear the whole span), never past the script's time.
         let wait = Instant::now() + TRANSCRIPT_WAIT;
         let until = self.script_deadline.map_or(wait, |deadline| deadline.min(wait));
-        // The sound it may hand back, taken from the conversation's count
-        // before it is read (none for pictures only); what it doesn't hand
-        // back is given back, also when it fails or unwinds.
-        let want = if viewer.hears.is_ok() && args["sound"] != false { crate::watch::SOUND_SECONDS_MAX.min(room.sound) } else { 0. };
-        let reserved = match self.reserve_heard(want) {
-            Ok(seconds) => seconds,
+        // The sound it hands back is taken from the conversation's count as
+        // it is packed, and counted as heard once the script's result hands
+        // it over; what it took and doesn't hand over is given back, also
+        // when it fails or unwinds.
+        let conversation = self.conversation();
+        let local = (crate::watch::CONVERSATION_SOUND_SECONDS_MAX - self.heard - self.heard_held).max(0.);
+        viewer.sound_left = match conversation.as_ref().map_or(Ok(local), heard_left) {
+            Ok(left) => left,
             Err(why) => {
                 viewer.hears = Err(why);
                 0.
             }
         };
-        viewer.sound_left = reserved;
+        let taken = std::cell::Cell::new(0.);
         let watched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut ears = WatchEars { session: &*self, speech, frozen: frozen.clone(), until, stop: stop.clone(), run: self.run_stop() };
+            let mut ears = WatchEars {
+                session: &*self,
+                speech,
+                frozen: frozen.clone(),
+                until,
+                stop: stop.clone(),
+                run: self.run_stop(),
+                conversation: conversation.clone(),
+                left: local,
+                taken: &taken,
+            };
             crate::watch::watch(engine.as_ref(), &frozen, args, &viewer, room, &mut ears, &stop)
         }));
+        let give_back = |seconds: f64| {
+            if let Some(conversation) = &conversation {
+                untake_heard(conversation, seconds);
+            }
+        };
         let watched = match watched {
             Ok(Ok(watched)) => watched,
             Ok(Err(error)) => {
-                self.give_back_heard(reserved);
+                give_back(taken.get());
                 return Err(error);
             }
             Err(panic) => {
-                self.give_back_heard(reserved);
+                give_back(taken.get());
                 std::panic::resume_unwind(panic);
             }
         };
-        self.give_back_heard(reserved - watched.spent.sound);
+        give_back(taken.get() - watched.spent.sound);
+        if watched.spent.sound > 0. {
+            self.heard_in = conversation;
+        }
         self.heard_held += watched.spent.sound;
         self.script_watch_spent = self.script_watch_spent.plus(watched.spent);
         self.script_watched.extend(watched.content);
@@ -762,69 +840,33 @@ impl McpSession {
         self.script_watched.clear();
         self.script_watch_spent = crate::watch::Room::NONE;
         let held = std::mem::take(&mut self.heard_held);
-        self.give_back_heard(held);
+        if let Some(conversation) = &self.heard_in {
+            untake_heard(conversation, held);
+        }
     }
 
-    /// The conversation a watch's sound counts toward: its run's thread
-    /// (shared by the thread's runs and connections), keyed by the thread's
-    /// workspace, and the file in the profile that keeps its count.
+    /// Counts the sound the script's watches took as heard: its result
+    /// hands it to the model.
+    fn hand_watched(&mut self) {
+        let held = std::mem::take(&mut self.heard_held);
+        match &self.heard_in {
+            Some(conversation) => hand_heard(conversation, held),
+            None => self.heard += held,
+        }
+    }
+
+    /// The conversation a watch's sound counts toward: its live run's
+    /// thread (shared by the thread's runs and connections), keyed by the
+    /// thread's workspace, and the file in the profile that keeps its count.
+    /// What a watch takes goes back to the conversation it was taken from
+    /// (`heard_in`), even once the run's grant is gone.
     fn conversation(&self) -> Option<(String, PathBuf)> {
         let token = self.agent_token.as_deref()?;
-        let live = self.host.lock().ok().and_then(|host| {
-            let workspace = host.agent_workspace.as_ref().and_then(|f| f(token))?;
-            let key = workspace.to_string_lossy().into_owned();
-            let name = format!("{}.json", &pm_model::hash::sha256_hex(key.as_bytes())[..32]);
-            Some((key, host.profile.join("watch-heard").join(name)))
-        });
-        let mut known = conversations().lock().unwrap_or_else(|e| e.into_inner());
-        let found = known.iter().position(|(t, _)| t == token).map(|k| known.remove(k).1);
-        let conversation = live.or(found)?;
-        known.push((token.to_owned(), conversation.clone()));
-        if known.len() > CONVERSATIONS_KEPT {
-            known.remove(0);
-        }
-        Some(conversation)
-    }
-
-    /// Takes up to `want` seconds of the conversation's sound for one
-    /// watch, atomically across its connections: what it may hand back.
-    /// `Err` when the count couldn't be kept (then it hears none).
-    fn reserve_heard(&mut self, want: f64) -> std::result::Result<f64, String> {
-        let cap = crate::watch::CONVERSATION_SOUND_SECONDS_MAX;
-        if want <= 0. {
-            return Ok(0.);
-        }
-        let Some((key, path)) = self.conversation() else {
-            let granted = want.min(cap - self.heard).max(0.);
-            self.heard += granted;
-            return Ok(granted);
-        };
-        let mut counts = heard_counts().lock().unwrap_or_else(|e| e.into_inner());
-        let heard = *counts.entry(key.clone()).or_insert_with(|| read_heard(&path));
-        let granted = want.min(cap - heard).max(0.);
-        if granted > 0. {
-            write_heard(&path, heard + granted).map_err(|e| {
-                format!("the count of sound this conversation heard couldn't be kept ({e}), so it hears none now")
-            })?;
-            counts.insert(key, heard + granted);
-        }
-        Ok(granted)
-    }
-
-    /// Gives back sound a watch took and didn't hand the model.
-    fn give_back_heard(&mut self, seconds: f64) {
-        if seconds <= 1e-9 {
-            return;
-        }
-        let Some((key, path)) = self.conversation() else {
-            self.heard = (self.heard - seconds).max(0.);
-            return;
-        };
-        let mut counts = heard_counts().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(heard) = counts.get_mut(&key) {
-            *heard = (*heard - seconds).max(0.);
-            let _ = write_heard(&path, *heard);
-        }
+        let host = self.host.lock().ok()?;
+        let workspace = host.agent_workspace.as_ref().and_then(|f| f(token))?;
+        let key = workspace.to_string_lossy().into_owned();
+        let name = format!("{}.json", &pm_model::hash::sha256_hex(key.as_bytes())[..32]);
+        Some((key, host.profile.join("watch-heard").join(name)))
     }
 
     /// `pm.state`: small scratchpad persisted between scripts and sessions of
@@ -1164,8 +1206,8 @@ impl McpSession {
         parts.extend(shown);
         // What it watched (pm.watch): each watch's digest, frames and sound.
         parts.append(&mut self.script_watched);
-        // Handed to the model: its sound stays counted.
-        self.heard_held = 0.;
+        // Handed to the model: its sound is counted as heard.
+        self.hand_watched();
         self.script_watch_spent = crate::watch::Room::NONE;
         parts
     }
@@ -1187,7 +1229,11 @@ impl McpSession {
                 let failed = result["ok"] == false;
                 json!({"content": self.with_shown(&result), "isError": failed})
             }
-            Err(error) => failure(error),
+            Err(error) => {
+                // Nothing it watched is handed over.
+                self.forget_watched();
+                failure(error)
+            }
         }
     }
 

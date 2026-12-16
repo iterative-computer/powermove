@@ -657,6 +657,50 @@ fn two_sessions_of_one_conversation_share_its_twelve_minutes() {
     assert_eq!(kept, json!({"seconds": 720.0}));
 }
 
+/// Two connections of one conversation watching at once: each takes its
+/// sound as it packs it, so a watch still drawing holds none of the count
+/// (at 650 s heard, a 5 s watch drawing while a 60 s one finishes leaves
+/// both their sound), and the count reads only what was handed over.
+#[test]
+fn two_sessions_watching_at_once_count_only_what_they_hand_over() {
+    let f = Fixture::new(None);
+    let thread = f.root.join("thread");
+    grant(&f, &thread, "project");
+    let path = heard_count(&f, &thread);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, json!({"seconds": 650.0}).to_string()).unwrap();
+    let (drawing, other_done) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    *f.engine.drawing.lock().unwrap() = Some(Box::new({
+        let (drawing, other_done) = (drawing.clone(), other_done.clone());
+        move || {
+            if !drawing.swap(true, Ordering::AcqRel) {
+                let began = Instant::now();
+                while !other_done.load(Ordering::Acquire) && began.elapsed() < Duration::from_secs(30) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }));
+    let (mut first, mut second) = (run_session(&f), run_session(&f));
+    let short = std::thread::spawn(move || {
+        let reply = ok(first.call("run_script", json!({"script": "return (await pm.watch(\"talk\" as MediaId, { end: 5 })).audio?.seconds ?? 0;"})));
+        reply["value"].clone()
+    });
+    while !drawing.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let during = heard_seconds(&f, &thread);
+    let reply = ok(second.call(
+        "run_script",
+        json!({"script": "return (await pm.watch(\"talk\" as MediaId, { start: 10, end: 70, fps: 0.1 })).audio?.seconds ?? 0;"}),
+    ));
+    other_done.store(true, Ordering::Release);
+    let short = short.join().unwrap();
+    assert_eq!((&reply["value"], &short), (&json!(60), &json!(5)), "{reply}");
+    assert_eq!(during, 650., "a watch still drawing holds none of the count");
+    assert_eq!(heard_seconds(&f, &thread), 715.);
+}
+
 /// The count is the host's own: the agent's workspace is never read or
 /// written for it, a link where the host keeps it is neither followed nor
 /// written through (the count replaces it), and a file too big to be a

@@ -422,9 +422,12 @@ span and packs it. The app's `EngineHook::sound` (`span_sound` in
   of sound; later ones give what was said, and `why` says so. The host
   keeps the count per thread in its own profile (`watch-heard/`, never the
   agent's workspace; a link there is replaced, not followed), shared by the
-  thread's runs and connections. Each watch takes its seconds from the count
-  before it reads the sound and gives back what it didn't hand over, so two
-  watches at once never pass it.
+  thread's runs and connections. A watch takes the seconds it packs as it
+  packs them, and they count as heard (and are kept) once the script's
+  result hands them over. What a watch took and doesn't hand over goes back
+  to the conversation it was taken from, also once the run has ended, so
+  two watches at once never pass the cap, and one still drawing or waiting
+  holds none of it.
 - **Gates.** A watch is checked as every call is (the script's time, the
   run's grant, Pause), and its engine work stops when the script is stopped
   or runs out of time: a frame's render or decode and the wait for a

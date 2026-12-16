@@ -1014,6 +1014,11 @@ pub trait Ears {
     /// while for it (`wait`), or only a read already kept. `Err` says why
     /// it isn't known.
     fn words(&mut self, asset: &str, window: [f64; 2], wait: bool) -> std::result::Result<Vec<Word>, String>;
+    /// Takes up to `seconds` of the conversation's sound as the watch packs
+    /// it: what it may hand back (all of it, with no count to keep).
+    fn take_sound(&mut self, seconds: f64) -> f64 {
+        seconds
+    }
 }
 
 /// A watch: the summary the script gets and the content blocks the model
@@ -1147,24 +1152,39 @@ pub fn watch(
                 let (most, why) = limits.iter().fold((f64::INFINITY, ""), |(m, w), (limit, why)| if *limit < m { (*limit, why.as_str()) } else { (m, w) });
                 let seconds = span.min(most.max(0.));
                 let n = ((seconds * f64::from(s.rate)).round() as usize).min(s.samples.len());
+                let heard_all = || {
+                    format!(
+                        "this conversation already heard {} minutes of sound, the most one holds before its requests fail; a new thread hears again",
+                        CONVERSATION_SOUND_SECONDS_MAX / 60.
+                    )
+                };
                 if seconds < 0.05 || n == 0 {
                     no_sound = Some(if viewer.sound_left < room.sound.min(SOUND_SECONDS_MAX) {
-                        format!(
-                            "this conversation already heard {} minutes of sound, the most one holds before its requests fail; a new thread hears again",
-                            CONVERSATION_SOUND_SECONDS_MAX / 60.
-                        )
+                        heard_all()
                     } else {
                         format!("this script already handed back {SCRIPT_SOUND_SECONDS_MAX} s of sound, the most one script does")
                     });
+                } else if bytes + (44 + 2 * n) * 4 / 3 > room.bytes {
+                    no_sound = Some(format!("one script hands back at most {} MB of pictures and sound", SCRIPT_BYTES_MAX >> 20));
                 } else {
-                    let wav = wav(&s.samples[..n], s.rate);
-                    if bytes + wav.len() * 4 / 3 > room.bytes {
-                        no_sound = Some(format!("one script hands back at most {} MB of pictures and sound", SCRIPT_BYTES_MAX >> 20));
+                    // Taken from the conversation's count as it is packed: a
+                    // watch of another of its connections may have taken
+                    // some since this one began.
+                    let wanted = n as f64 / f64::from(s.rate);
+                    let granted = ears.take_sound(wanted);
+                    let (n, why) = if granted + 1e-9 < wanted {
+                        (((granted * f64::from(s.rate)).floor() as usize).min(n), limits[2].1.as_str())
                     } else {
+                        (n, why)
+                    };
+                    if n == 0 {
+                        no_sound = Some(heard_all());
+                    } else {
+                        let seconds = n as f64 / f64::from(s.rate);
                         if seconds + 0.05 < span {
                             cut = Some(format!("sound past {} s: {why}", ((plan.start + seconds) * 100.).round() / 100.));
                         }
-                        audio = Some((wav, n as f64 / f64::from(s.rate)));
+                        audio = Some((wav(&s.samples[..n], s.rate), seconds));
                     }
                 }
             }
