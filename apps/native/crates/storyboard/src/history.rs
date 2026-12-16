@@ -2,8 +2,9 @@
 //! them and keeps the ops that redo it. Changes recorded with the same
 //! coalescing key in a row (one drag, one burst of typing) make one step, and
 //! a step of whole-value restores keeps only the oldest value per target, so a
-//! long drag stays one small step. The history also knows whether the document
-//! still matches what was last saved.
+//! long drag stays one small step. Restores that put a target back at a
+//! position all stay, since moving one target shifts the others. The history
+//! also knows whether the document still matches what was last saved.
 use crate::ops::{Change, Op};
 use crate::{Document, Error};
 
@@ -165,7 +166,8 @@ impl History {
 }
 
 /// Drops restores a later restore of the same target overwrites, when every
-/// op restores a whole value (nothing depends on what came before it).
+/// op restores a whole value. A restore at a position always stays, since
+/// moving its target shifts the others.
 fn compact(ops: Vec<Op>) -> Vec<Op> {
     let restores = ops.iter().all(|op| {
         matches!(
@@ -194,30 +196,26 @@ fn compact(ops: Vec<Op>) -> Vec<Op> {
 }
 
 /// Whether applying `later` after `earlier` leaves nothing of `earlier`.
+/// Nothing covers a put or thread at a position: the others it shifted stay
+/// shifted.
 fn covers(later: &Op, earlier: &Op) -> bool {
     match (later, earlier) {
         (
-            Op::Put {
-                element: a,
-                index: at,
-            },
+            Op::Put { element: a, .. },
             Op::Put {
                 element: b,
-                index: bt,
+                index: None,
             },
-        ) => a.id == b.id && (bt.is_none() || at.is_some()),
+        ) => a.id == b.id,
         (Op::Put { element, .. }, Op::Resize { id, .. }) => element.id == *id,
         (Op::Resize { id: a, .. }, Op::Resize { id: b, .. }) => a == b,
         (
-            Op::Thread {
-                comment: a,
-                index: at,
-            },
+            Op::Thread { comment: a, .. },
             Op::Thread {
                 comment: b,
-                index: bt,
+                index: None,
             },
-        ) => a.id == b.id && (bt.is_none() || at.is_some()),
+        ) => a.id == b.id,
         (
             Op::Thread {
                 comment: thread, ..

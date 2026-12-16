@@ -6,8 +6,9 @@
 //! A stored sketch stroke is kept compact: [`bake`] writes the stroke as
 //! perfect-freehand sees it (streamlined, with simulated pressure when the
 //! input had none), [`compact`] drops points within a quarter unit of the line
-//! through their neighbours (Ramer–Douglas–Peucker) and rounds the rest, and
-//! [`Options::stored`] outlines the result as the live stroke looked.
+//! through their neighbours, counting how far their radius strays as well
+//! (Ramer–Douglas–Peucker), and rounds the rest, and [`Options::stored`]
+//! outlines the result as the live stroke looked.
 //!
 //! perfect-freehand is MIT licensed:
 //!
@@ -557,13 +558,20 @@ pub fn bake(points: &[[f64; 3]], options: &Options) -> Vec<[f64; 3]> {
         .collect()
 }
 
-/// `points` without those within `tolerance` of the line through the points
-/// kept round them (Ramer–Douglas–Peucker on x and y; pressure rides along).
-/// The first and last points always stay.
-pub fn simplify(points: &[[f64; 3]], tolerance: f64) -> Vec<[f64; 3]> {
+/// `points` without those the outline of a stroke `width` wide does not
+/// need (Ramer–Douglas–Peucker): a point goes when its distance from the
+/// line through the points kept round it, plus how far its radius is from
+/// the one between theirs, is within `tolerance`. The first and last points
+/// always stay.
+pub fn simplify(points: &[[f64; 3]], width: f64, tolerance: f64) -> Vec<[f64; 3]> {
     if points.len() < 3 {
         return points.to_vec();
     }
+    let stored = Options::stored(width);
+    let radius = |p: &[f64; 3]| {
+        let pressure = if valid(p[2]) { p[2] } else { DEFAULT_PRESSURE };
+        stroke_radius(stored.size, stored.thinning, pressure, stored.easing)
+    };
     let mut keep = vec![false; points.len()];
     keep[0] = true;
     keep[points.len() - 1] = true;
@@ -573,9 +581,11 @@ pub fn simplify(points: &[[f64; 3]], tolerance: f64) -> Vec<[f64; 3]> {
             [points[first][0], points[first][1]],
             [points[last][0], points[last][1]],
         );
+        let (from, to) = (radius(&points[first]), radius(&points[last]));
         let mut farthest = (0., first);
         for (i, p) in points.iter().enumerate().take(last).skip(first + 1) {
-            let d = segment_distance([p[0], p[1]], a, b);
+            let (d, t) = segment_distance([p[0], p[1]], a, b);
+            let d = d + (radius(p) - (from + (to - from) * t)).abs();
             if d > farthest.0 {
                 farthest = (d, i);
             }
@@ -593,22 +603,32 @@ pub fn simplify(points: &[[f64; 3]], tolerance: f64) -> Vec<[f64; 3]> {
         .collect()
 }
 
-fn segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+/// How far `p` is from the segment from `a` to `b`, and how far along it the
+/// nearest point is (0 at `a`, 1 at `b`).
+fn segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> (f64, f64) {
     let ab = sub(b, a);
     let length = dpr(ab, ab);
     if length == 0. {
-        return dist(p, a);
+        return (dist(p, a), 0.);
     }
     let t = (dpr(sub(p, a), ab) / length).clamp(0., 1.);
-    dist(p, add(a, mul(ab, t)))
+    (dist(p, add(a, mul(ab, t))), t)
 }
 
-/// A stroke ready to store: [`simplify`] at a quarter unit, then positions
-/// rounded to hundredths and pressure to thousandths.
-pub fn compact(points: &[[f64; 3]]) -> Vec<[f64; 3]> {
+/// A stroke `width` wide ready to store: [`simplify`] at a quarter unit, then
+/// positions rounded to hundredths and pressure to thousandths. A stroke left
+/// with two points gets a third midway between them, since perfect-freehand
+/// draws two points at its default pressure past the first.
+pub fn compact(points: &[[f64; 3]], width: f64) -> Vec<[f64; 3]> {
     let round = |v: f64, scale: f64| (v * scale).round() / scale;
-    simplify(points, 0.25)
-        .into_iter()
+    let mut kept = simplify(points, width, 0.25);
+    if let [a, b] = kept[..] {
+        kept.insert(
+            1,
+            [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2., (a[2] + b[2]) / 2.],
+        );
+    }
+    kept.into_iter()
         .map(|p| [round(p[0], 100.), round(p[1], 100.), round(p[2], 1000.)])
         .collect()
 }
