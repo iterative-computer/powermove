@@ -316,8 +316,8 @@ impl Player {
     /// while it may not be redrawing: the status, the first frame, a frame
     /// after a seek or a resize while paused, playback reaching the end of
     /// a clip that doesn't loop. It must return at once (notify a view,
-    /// send on a channel). Frames while playing don't call it: draw every
-    /// refresh while `is_playing`.
+    /// send on a channel). Frames while playing don't call it: while
+    /// `is_playing`, draw each refresh `frame_due` says one is due.
     pub fn set_waker(&self, waker: Option<Waker>) {
         if let Ok(mut w) = self.shared.waker.lock() {
             *w = waker;
@@ -350,6 +350,18 @@ impl Player {
         self.shared.delivered_count.fetch_add(1, Ordering::Relaxed);
         published.frames.drain(..index);
         Some(frame)
+    }
+
+    /// Whether `poll` at `host_time` would hand out a new frame, without
+    /// taking it. While the pump is publishing it may: say so.
+    pub fn frame_due(&self, host_time: f64) -> bool {
+        let Ok(published) = self.shared.published.try_lock() else { return true };
+        let clock = published.clock;
+        let at = clock.at(host_time);
+        let delivered = self.shared.delivered.load(Ordering::Relaxed);
+        published.frames.iter().any(|(sequence, f)| {
+            *sequence > delivered && if clock.rate < 0. { f.time >= at - DUE } else { f.time <= at + DUE }
+        })
     }
 
     /// The clip time now, seconds, from the published clock (the target of

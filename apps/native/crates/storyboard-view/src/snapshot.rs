@@ -7,7 +7,7 @@ use crate::{
     camera::{Camera, Rect},
     geometry,
     media::MediaCache,
-    paint::{self, Look, Painted, Scene, Sketches},
+    paint::{self, Look, Painted, Scene, Sketches, Titles},
     theme,
 };
 use gpui::*;
@@ -98,11 +98,11 @@ impl Pictures {
         let mut painted = Painted::default();
         let (media, sketches) = (&mut self.media, &mut self.sketches);
         let picture = window.paint_offscreen_gpu(area, cx, |window, cx| {
-            let scene = Scene { doc, camera, origin: Point::default(), size: area };
+            let scene = Scene { doc, version: None, camera, origin: Point::default(), size: area };
             window.paint_quad(PaintQuad::new(scene.whole()).background(theme::hex(theme::CANVAS, 1.)));
             let look = Look { comments: true, ..Look::default() };
             paint::board(&scene, &look, media, sketches, &mut painted, window, cx);
-            paint::overlay(&scene, &look, &mut painted, window, cx);
+            paint::overlay(&scene, &look, &mut Titles::default(), &mut painted, window, cx);
         })?;
         self.sketches.retain(doc);
         if painted.decode.is_empty() {

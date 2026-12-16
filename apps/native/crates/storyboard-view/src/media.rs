@@ -443,6 +443,11 @@ impl MediaCache {
         play.frame.clone()
     }
 
+    /// Whether a clip playing has a new frame due at host time `at`.
+    pub fn frame_due(&self, at: f64) -> bool {
+        self.players.values().any(|p| p.player.is_playing() && p.player.frame_due(at))
+    }
+
     /// Plays footage `id` from `path` (opening it the first time): within
     /// `range`, looping, at the size it is drawn, heard or silent.
     pub fn play(&mut self, id: Id, path: &Path, range: Option<(f64, f64)>, drawn: f64, heard: bool) {

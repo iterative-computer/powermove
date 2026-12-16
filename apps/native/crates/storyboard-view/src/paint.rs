@@ -19,7 +19,7 @@ use pm_storyboard::{
     kurbo::{self, ParamCurve, ParamCurveArclen, PathSeg},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -28,6 +28,10 @@ use std::{
 /// stands in the window.
 pub struct Scene<'a> {
     pub doc: &'a Document,
+    /// The board's version, for what a canvas keeps from one paint to the
+    /// next ([`Titles`]); none for a paint that keeps nothing (a picture
+    /// for an agent).
+    pub version: Option<u64>,
     pub camera: Camera,
     pub origin: Point<Pixels>,
     pub size: Size<Pixels>,
@@ -258,8 +262,7 @@ pub fn board(
         }
     }
     let scale = window.scale_factor() as f64;
-    // Frames are due when this paint reaches the screen, a refresh from now.
-    let at = pm_storyboard_media::host_time() + 1. / 120.;
+    let at = on_screen();
     for e in doc.elements().iter().filter(|e| !e.is_frame()) {
         if !geometry::bounds(e).intersects(&view) {
             continue;
@@ -912,6 +915,12 @@ fn align(a: pm_storyboard::Align) -> TextAlign {
     }
 }
 
+/// The host time a paint made now reaches the screen, a refresh from now:
+/// the time clips show their frames for.
+pub fn on_screen() -> f64 {
+    pm_storyboard_media::host_time() + 1. / 120.
+}
+
 /// One line in `room`, its end fading out when it is longer than the room.
 pub fn single_line(
     text: &str,
@@ -929,6 +938,12 @@ pub fn single_line(
     let line = window
         .text_system()
         .shape_line(text.clone(), px(font_size), &[run(text.len(), color, weight)]);
+    fading_line(&line, room, window, cx);
+}
+
+/// A shaped line in `room`, its end fading out when it is longer than the
+/// room.
+fn fading_line(line: &ShapedLine, room: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
     let over = line.width > room.size.width;
     let clip = ContentMask {
         bounds: room,
@@ -1266,10 +1281,10 @@ pub fn outline_bounds(scene: &Scene<'_>, e: &Element) -> Bounds<Pixels> {
 }
 
 /// Paints what the tools draw over the board.
-pub fn overlay(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, window: &mut Window, cx: &mut App) {
+pub fn overlay(scene: &Scene<'_>, look: &Look<'_>, titles: &mut Titles, painted: &mut Painted, window: &mut Window, cx: &mut App) {
     let doc = scene.doc;
     let view = scene.view(16.);
-    frame_titles(scene, look, painted, window, cx);
+    frame_titles(scene, look, titles, painted, window, cx);
     if let Some((id, strength)) = look.hover
         && !look.selected.contains(&id)
         && let Some(e) = doc.element(id)
@@ -1470,6 +1485,70 @@ pub struct TitleBand {
     pub crowded: bool,
 }
 
+/// Frame titles as a paint placed them, kept while nothing they depend on
+/// changes: the board (its version), the camera, where the canvas stands,
+/// the frames selected or under the pointer, and the label's size. A clip
+/// playing, or the pointer crossing open canvas, paints frame after frame
+/// with all of that still; those paints place and measure no title again.
+/// Each title's words are kept shaped as well, until they, their size or
+/// their color change.
+#[derive(Default)]
+pub struct Titles {
+    placed: Option<(Option<Placing>, Vec<TitleBand>)>,
+    lines: TitleLines,
+}
+
+/// Frame titles' words as last shaped, with the color they were shaped in.
+#[derive(Default)]
+struct TitleLines(HashMap<Id, (Hsla, ShapedLine)>);
+
+impl TitleLines {
+    /// Frame `id`'s title `text` shaped at `size` in `color`, shaped again
+    /// only when one of them changed since the last paint.
+    fn line(&mut self, id: Id, text: &str, size: f32, color: Hsla, weight: FontWeight, window: &Window) -> &ShapedLine {
+        let fresh = |(c, l): &(Hsla, ShapedLine)| *c == color && l.text.as_ref() == text && l.font_size == px(size);
+        if !self.0.get(&id).is_some_and(fresh) {
+            let line = window.text_system().shape_line(text.to_string().into(), px(size), &[run(text.len(), color, weight)]);
+            self.0.insert(id, (color, line));
+        }
+        &self.0[&id].1
+    }
+}
+
+/// What frame titles were placed for (see [`Titles`]).
+#[derive(PartialEq)]
+struct Placing {
+    version: u64,
+    camera: Camera,
+    origin: Point<Pixels>,
+    size: Size<Pixels>,
+    shown: Vec<Id>,
+    label: f32,
+}
+
+impl Titles {
+    /// [`title_bands`] for this paint: the last paint's when it was for the
+    /// same, else placed anew (always, for a scene without a version); and
+    /// the titles' shaped words, kept for the frames placed.
+    fn bands(&mut self, scene: &Scene<'_>, shown: &[Id], width: impl Fn(&Element) -> f32) -> (&[TitleBand], &mut TitleLines) {
+        let placing = scene.version.map(|version| Placing {
+            version,
+            camera: scene.camera,
+            origin: scene.origin,
+            size: scene.size,
+            shown: shown.to_vec(),
+            label: theme::ui().label,
+        });
+        if placing.is_none() || self.placed.as_ref().is_none_or(|(was, _)| *was != placing) {
+            let bands = title_bands(scene, shown, width);
+            let placed: HashSet<Id> = bands.iter().map(|t| t.frame).collect();
+            self.lines.0.retain(|id, _| placed.contains(id));
+            self.placed = Some((placing, bands));
+        }
+        (self.placed.as_ref().map_or(&[], |(_, bands)| bands), &mut self.lines)
+    }
+}
+
 /// What a frame title's band must not cross: every element in view but the
 /// frame (an arrow by its path), in canvas units.
 enum Obstacle {
@@ -1568,28 +1647,30 @@ pub fn title_bands(scene: &Scene<'_>, shown: &[Id], width: impl Fn(&Element) -> 
     bands
 }
 
+/// A frame's title as it shows: its first line, or "Frame" when it has none.
+fn frame_title(e: &Element) -> &str {
+    match &e.kind {
+        Kind::Frame(k) if !k.title.trim().is_empty() => k.title.lines().next().unwrap_or_default(),
+        _ => "Frame",
+    }
+}
+
 /// Each frame's title above its top-left corner, the same size at any
 /// zoom, where it overprints nothing: a crowded title (see [`title_bands`])
 /// waits for room (zooming in makes it), unless its frame is selected or
 /// under the pointer, when it stands on a chip of the canvas's ground. The
 /// AI button follows the title on those frames.
-fn frame_titles(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, window: &mut Window, cx: &mut App) {
+fn frame_titles(scene: &Scene<'_>, look: &Look<'_>, titles: &mut Titles, painted: &mut Painted, window: &mut Window, cx: &mut App) {
     let ui = theme::ui();
     let size_ = ui.label;
     let line = size_ * 1.25;
-    let title = |e: &Element| -> SharedString {
-        match &e.kind {
-            Kind::Frame(k) if !k.title.trim().is_empty() => k.title.clone().into(),
-            _ => "Frame".into(),
-        }
-    };
     let shown: Vec<Id> = look.selected.iter().copied().chain(look.hover.map(|(id, _)| id)).collect();
     let measure = |e: &Element| {
-        let text = title(e);
+        let text = SharedString::from(frame_title(e).to_string());
         f32::from(window.text_system().shape_line(text.clone(), px(size_), &[run(text.len(), theme::white(1.), ui.medium)]).width)
     };
-    let bands = title_bands(scene, &shown, measure);
-    for t in bands {
+    let (bands, lines) = titles.bands(scene, &shown, measure);
+    for &t in bands {
         let Some(e) = scene.doc.element(t.frame) else { continue };
         let selected = look.selected.contains(&e.id);
         let shown = shown.contains(&e.id);
@@ -1598,7 +1679,6 @@ fn frame_titles(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, windo
         }
         let color = if selected { theme::accent(1.) } else { theme::white(theme::FRAME_TITLE_ALPHA) };
         let sparkle_room = if shown { theme::SPARKLE + theme::SPARKLE_GAP } else { 0. };
-        let text = title(e);
         let room = (f32::from(t.band.size.width) - sparkle_room).max(0.);
         if t.crowded {
             let pad = ui.space.sm;
@@ -1609,7 +1689,8 @@ fn frame_titles(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, windo
             window.paint_quad(PaintQuad::new(chip).corner_radii(px(ui.radius.sm)).background(theme::hex(theme::CANVAS, 0.92)));
         }
         let top = t.band.origin.y;
-        single_line(&text, Bounds::new(t.band.origin, size(px(room), px(line))), size_, ui.medium, color, window, cx);
+        let words = lines.line(e.id, frame_title(e), size_, color, ui.medium, window);
+        fading_line(words, Bounds::new(t.band.origin, size(px(room), px(line))), window, cx);
         if shown {
             let s = theme::SPARKLE;
             let at = point(t.band.origin.x + px(room + theme::SPARKLE_GAP), top + px((line - s) / 2.));
@@ -1790,11 +1871,44 @@ mod tests {
     fn bands(doc: &Document, zoom: f64, shown: &[Id]) -> Vec<TitleBand> {
         let scene = Scene {
             doc,
+            version: None,
             camera: Camera { x: -100., y: -400., zoom },
             origin: Point::default(),
             size: size(px(1440.), px(900.)),
         };
         title_bands(&scene, shown, |_| 60.)
+    }
+
+    #[test]
+    fn frame_titles_are_placed_once_while_nothing_they_stand_among_changes() {
+        let doc = board(vec![frame("Frame001", 0., 0., 800., 600.), frame("Frame002", 0., 700., 800., 600.)]);
+        let measured = std::cell::Cell::new(0);
+        let width = |_: &Element| {
+            measured.set(measured.get() + 1);
+            60.
+        };
+        let scene = |version, zoom| Scene {
+            doc: &doc,
+            version,
+            camera: Camera { x: -100., y: -400., zoom },
+            origin: Point::default(),
+            size: size(px(1440.), px(900.)),
+        };
+        let mut titles = Titles::default();
+        let placed = titles.bands(&scene(Some(1), 0.5), &[], width).0.to_vec();
+        assert_eq!(measured.take(), 2);
+        // A clip's next frame: the same titles, none measured or placed again.
+        assert_eq!(titles.bands(&scene(Some(1), 0.5), &[], width).0, placed);
+        assert_eq!(measured.take(), 0);
+        // The board changes, the camera moves, a frame is selected: placed anew.
+        titles.bands(&scene(Some(2), 0.5), &[], width);
+        titles.bands(&scene(Some(2), 0.6), &[], width);
+        titles.bands(&scene(Some(2), 0.6), &[Id::parse("Frame001").unwrap()], width);
+        assert_eq!(measured.take(), 6);
+        // A picture for an agent keeps nothing.
+        titles.bands(&scene(None, 0.6), &[], width);
+        titles.bands(&scene(None, 0.6), &[], width);
+        assert_eq!(measured.take(), 4);
     }
 
     #[test]

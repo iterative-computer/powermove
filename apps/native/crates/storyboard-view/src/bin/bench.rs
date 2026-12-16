@@ -5,7 +5,12 @@
 //! took) as one JSON line, then quits.
 //!
 //!   storyboard-bench --images <dir> --clips <dir> [--stills 300] [--playing 6]
-//!                    [--seconds 12] [--motion tour|pan|zoom|still]
+//!                    [--seconds 12] [--motion tour|pan|zoom|still|whole] [--frames 0]
+//!
+//! `--frames` lays that many titled frames over the board, as a storyboard
+//! with a box for every tile and its arrows, and paints the canvas's own
+//! overlay over it every frame: frame titles placed among everything in
+//! view. Its share of each paint is `overlay_ms`.
 //!
 //! The folders default to `PM_STORYBOARD_IMAGES` and `PM_STORYBOARD_CLIPS`.
 use gpui::{prelude::*, *};
@@ -13,9 +18,11 @@ use pm_storyboard_media::{
     Media, host_time as now,
     player::{Player, PlayerOptions},
 };
+use pm_storyboard as sb;
 use pm_storyboard_view::{
     camera::{Camera, Rect},
     media::texture,
+    paint,
 };
 use std::{path::PathBuf, rc::Rc, sync::Arc};
 
@@ -27,6 +34,7 @@ struct Args {
     seconds: f64,
     warmup: f64,
     motion: String,
+    frames: usize,
 }
 
 fn args() -> Args {
@@ -39,6 +47,7 @@ fn args() -> Args {
         seconds: 12.,
         warmup: 1.,
         motion: "tour".into(),
+        frames: 0,
     };
     let v: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -51,6 +60,7 @@ fn args() -> Args {
             "--seconds" => a.seconds = v[i + 1].parse().unwrap_or(a.seconds),
             "--warmup" => a.warmup = v[i + 1].parse().unwrap_or(a.warmup),
             "--motion" => a.motion = v[i + 1].clone(),
+            "--frames" => a.frames = v[i + 1].parse().unwrap_or(a.frames),
             _ => {}
         }
         i += 2;
@@ -152,10 +162,54 @@ fn layout(stills: usize, images: usize, clips: usize) -> (Vec<Item>, Rect) {
     (items, Rect::new(0., -60., width, height + 60.))
 }
 
+/// The board as a storyboard for the canvas's overlay: `frames` titled
+/// frames in a grid over `content`, a box for every still, clip and note,
+/// and an arrow for every arrow between them. None without frames.
+fn titled(items: &[Item], content: Rect, frames: usize) -> Option<sb::Document> {
+    if frames == 0 {
+        return None;
+    }
+    let mut ops = Vec::new();
+    let columns = (frames as f64).sqrt().ceil() as usize;
+    let rows = frames.div_ceil(columns);
+    let (w, h) = (content.w / columns as f64, content.h / rows as f64);
+    for n in 0..frames {
+        let (x, y) = (content.x + (n % columns) as f64 * w, content.y + (n / columns) as f64 * h);
+        let frame = sb::Kind::Frame(sb::Frame { title: format!("Scene {}", n + 1), ..Default::default() });
+        let element = sb::Element::new(sb::Id::random(), x + 24., y + 48., w - 48., h - 72., frame);
+        ops.push(sb::Op::Add { element, index: None });
+    }
+    let boxes: Vec<Option<sb::Id>> = items
+        .iter()
+        .map(|item| match item.kind {
+            Kind::Still { .. } | Kind::Clip(_) | Kind::Note(..) => {
+                let id = sb::Id::random();
+                let r = item.rect;
+                let element = sb::Element::new(id, r.x, r.y, r.w, r.h, sb::Kind::Shape(Default::default()));
+                ops.push(sb::Op::Add { element, index: None });
+                Some(id)
+            }
+            _ => None,
+        })
+        .collect();
+    for item in items {
+        if let Kind::Arrow(from, to) = item.kind
+            && let (Some(from), Some(to)) = (boxes[from], boxes[to])
+        {
+            let arrow = sb::Arrow { from: sb::End::element(from), to: sb::End::element(to), style: Default::default(), label: None, color: None };
+            ops.push(sb::Op::Add { element: sb::Element::new(sb::Id::random(), 0., 0., 0., 0., sb::Kind::Arrow(arrow)), index: None });
+        }
+    }
+    let mut doc = sb::Document::new("Bench");
+    doc.apply(&ops).expect("the bench's board is a storyboard");
+    Some(doc)
+}
+
 #[derive(Default)]
 struct Stats {
     starts: Vec<f64>,
     paints: Vec<f64>,
+    overlays: Vec<f64>,
 }
 
 impl Stats {
@@ -179,12 +233,15 @@ impl Stats {
         };
         let mut paints = self.paints.clone();
         paints.sort_by(f64::total_cmp);
+        let mut overlays = self.overlays.clone();
+        overlays.sort_by(f64::total_cmp);
         serde_json::json!({
             "fps": frames as f64 / span.max(1e-9),
             "frames": frames,
             "interval_ms": { "p50": pct(&intervals, 0.5), "p99": pct(&intervals, 0.99), "max": worst },
             "over_12_5ms": missed,
             "paint_ms": { "p50": pct(&paints, 0.5), "p99": pct(&paints, 0.99), "max": paints.last().cloned().unwrap_or(0.) },
+            "overlay_ms": { "p50": pct(&overlays, 0.5), "p99": pct(&overlays, 0.99), "max": overlays.last().cloned().unwrap_or(0.) },
             "extra": extra,
         })
         .to_string()
@@ -204,6 +261,9 @@ struct Board {
     motion: String,
     stats: Stats,
     shaped: std::collections::HashMap<(SharedString, u32), ShapedLine>,
+    /// The board as a storyboard, for the canvas's overlay (`--frames`).
+    doc: Option<Rc<sb::Document>>,
+    titles: paint::Titles,
 }
 
 impl Board {
@@ -213,6 +273,7 @@ impl Board {
         let cy = self.content.y + self.content.h / 2.;
         let (zoom, x, y) = match self.motion.as_str() {
             "still" => (fit.zoom * 2.5, cx, cy),
+            "whole" => (fit.zoom, cx, cy),
             "pan" => (
                 fit.zoom * 3.,
                 cx + (t * 0.7).sin() * self.content.w * 0.35,
@@ -255,6 +316,7 @@ impl Render for Board {
                     "clip_frames": delivered,
                     "seconds": t,
                     "motion": self.motion,
+                    "frames": self.doc.as_ref().map_or(0, |d| d.elements().iter().filter(|e| e.is_frame()).count()),
                     "window": [w, h],
                 }))
             );
@@ -274,6 +336,7 @@ impl Render for Board {
         let items = self.items.clone();
         let images = self.images.clone();
         let camera = self.camera;
+        let doc = self.doc.clone();
         let entity = cx.entity();
         div().size_full().bg(rgb(0x0b0b0c)).child(
             canvas(
@@ -281,9 +344,20 @@ impl Render for Board {
                 move |bounds, _, window, cx| {
                     let began = now();
                     paint(&items, &images, &textures, camera, bounds, &entity, window, cx);
+                    let laid = now();
+                    if let Some(doc) = &doc {
+                        let scene = paint::Scene { doc, version: Some(1), camera, origin: bounds.origin, size: bounds.size };
+                        entity.update(cx, |b, cx| {
+                            paint::overlay(&scene, &paint::Look::default(), &mut b.titles, &mut paint::Painted::default(), window, cx)
+                        });
+                    }
                     let took = (now() - began) * 1000.;
+                    let overlay = (now() - laid) * 1000.;
                     if measuring {
-                        entity.update(cx, |b, _| b.stats.paints.push(took));
+                        entity.update(cx, |b, _| {
+                            b.stats.paints.push(took);
+                            b.stats.overlays.push(overlay);
+                        });
                     }
                 },
             )
@@ -478,6 +552,7 @@ fn main() -> anyhow::Result<()> {
                     })
                     .collect();
                 let (items, content) = layout(args.stills, images.len(), players.len());
+                let doc = titled(&items, content, args.frames).map(Rc::new);
                 cx.new(|_| Board {
                     items: Rc::new(items),
                     images: Rc::new(images),
@@ -491,6 +566,8 @@ fn main() -> anyhow::Result<()> {
                     motion: args.motion.clone(),
                     stats: Stats::default(),
                     shaped: Default::default(),
+                    doc,
+                    titles: Default::default(),
                 })
             },
         )
