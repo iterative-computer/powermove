@@ -3313,6 +3313,69 @@ fn clicking_sent_or_draft_attachment_opens_quick_look_with_sibling_items() {
 }
 
 #[test]
+fn a_storyboard_kickoff_left_waiting_for_a_sign_in_shows_in_the_composer_at_once() {
+    let profile = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(profile.path(), "ok"));
+    let board = json!({"format": "powermove.storyboard", "version": 1, "id": "Sb4k9QzX", "name": "ENT",
+        "elements": [{"id": "a1B2c3D4", "type": "footage", "x": 0, "y": 0, "w": 480, "h": 270,
+            "media": {"path": "/Footage/arrival.mov", "duration": 12.48}}],
+        "comments": []});
+    let path = Path::new("/Movies/Powermove/ENT.pmstoryboard");
+    let brief =
+        pm_agents::storyboard::kickoff("ENT", path, &pm_agents::storyboard::outline(&board));
+    let label = pm_agents::storyboard::label("ENT");
+    let kickoff = crate::storyboard_kickoff::StoryboardKickoff {
+        card: pm_agents::storyboard::card("storyboard-ent", &board, path, None, &brief),
+        label: label.clone(),
+        provider: "aero".into(),
+        model: String::new(),
+        effort: String::new(),
+    };
+    // Aero is switched off here: the answer is settled, so nothing waits.
+    let asked = Instant::now();
+    assert_eq!(panel.panels.send_storyboard_kickoff(&kickoff), Ok(false));
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "waited {:?}",
+        asked.elapsed()
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if panel.surface().surface.nodes().values().any(|n| {
+            n.props.get("id").and_then(Value::as_str) == Some("agent-composer-text")
+                && n.props.get("value").and_then(Value::as_str) == Some(label.as_str())
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the composer never showed the kickoff"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let agent = panel.agent();
+    let state = agent.lock().unwrap();
+    let active = state.panel.active_id().to_owned();
+    let session = state.panel.session(&active).unwrap();
+    assert_eq!(session.draft.text(), label);
+    assert!(session.run.is_none(), "a waiting kickoff must not send");
+    let thread = state.panel.raw_archive()["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == active.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(
+        thread["nativeDraftAttachmentIds"],
+        json!(["storyboard-ent"])
+    );
+    drop(state);
+    panel.panels.close();
+}
+
+#[test]
 fn draft_agent_prompt_prefills_composer_without_sending() {
     let profile = tempfile::tempdir().unwrap();
     let actor = actor();
