@@ -320,6 +320,7 @@ pub(crate) fn poll(
         .map(|(id, run)| (id.clone(), run.project.clone()))
         .collect::<Vec<_>>();
     for (id, project) in abandoned {
+        state.tasks.take_exposure(&id);
         keep(link, &project, &id);
         state.completion.runs.remove(&id);
     }
@@ -330,6 +331,12 @@ pub(crate) fn poll(
         };
         // What its continuations after its tasks were sent is its session's too.
         run.notes.extend(state.tasks.take_exposure(&id));
+        // The turn may have read or kept any note the project holds as it
+        // ends: its session counts them as sent.
+        if run.checking.is_none() {
+            run.notes
+                .extend(crate::agent_context::memory_sent(kernel, &run.project).1);
+        }
         if run.ready_to_settle {
             if state.panel.save(store, now).is_err() {
                 state.runs.release(&id);
