@@ -347,6 +347,13 @@ fn retry_turn(
         .or_else(|| rows[..end].iter().rev().find(|r| r.value["role"] == "user"))
         .ok_or(Error::Invalid("retry has no user turn"))?;
     let failed = user.value["delivery"] == "failed";
+    let retry_of = rows
+        .iter()
+        .rev()
+        .find(|r| r.value["role"] == "user" && r.value["delivery"] != "queued")
+        .filter(|r| r.id == user.id)
+        .and_then(|_| s.last_run())
+        .map(str::to_owned);
     let message = user.id.clone();
     let text = user.value["text"].as_str().unwrap_or_default().to_owned();
     let files = user.value["attachments"]
@@ -369,6 +376,17 @@ fn retry_turn(
         saved.clear_after_send();
     }
     *panel.draft_mut(thread)? = saved;
+    if let Ok(effect) = &effect
+        && let Some(message) = effect.message_id()
+        && let Some(run) = retry_of
+    {
+        panel
+            .session_mut(thread)?
+            .conversation
+            .update(message, |row| {
+                row["retryOfRunId"] = json!(run);
+            })?;
+    }
     effect
 }
 fn optional_boolean(value: &Value, name: &str) -> Result<bool> {

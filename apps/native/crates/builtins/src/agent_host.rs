@@ -1389,8 +1389,25 @@ pub(crate) fn dispatch_effect(
                             sign_in,
                         );
                     }
+                    let retry_of = effect.message_id().and_then(|message| {
+                        state
+                            .panel
+                            .session(&effect.target.thread)
+                            .ok()?
+                            .conversation
+                            .get(message)?
+                            .value["retryOfRunId"]
+                            .as_str()
+                            .map(str::to_owned)
+                    });
                     let start = || {
-                        launch::launch_resuming(&environment, request, resume).map_err(Error::Host)
+                        match retry_of {
+                            Some(run) if request.provider == Provider::Aero => {
+                                launch::launch_trying_again(&environment, request, run)
+                            }
+                            _ => launch::launch_resuming(&environment, request, resume),
+                        }
+                        .map_err(Error::Host)
                     };
                     if recovery {
                         state

@@ -283,6 +283,9 @@ latest run. It no longer starts from zero on every message.
   run again with new words: a direction that restarts its turn, a
   continuation after its tasks, a task's next turn. Only the same request
   launched again runs the input it stored.
+- Try Again can pick up a failed Aero turn's accepted directions only when
+  the panel identifies that failed run. A new message never takes a retry
+  simply because it uses the same words.
 - A continued run (`launch::Resume`) gets this request with its observation,
   without the thread history. Codex Project and Full access threads are no longer
   ephemeral, so the next run resumes them with `thread/resume`. If Codex no

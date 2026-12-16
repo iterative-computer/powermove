@@ -485,7 +485,14 @@ pub fn launch_resuming(
     request: Request,
     resume: Option<Resume>,
 ) -> Result<Handle, String> {
-    start(environment, request, resume, false)
+    start(environment, request, resume, false, None)
+}
+pub fn launch_trying_again(
+    environment: &Environment,
+    request: Request,
+    failed_run: String,
+) -> Result<Handle, String> {
+    start(environment, request, None, false, Some(failed_run))
 }
 /// A turn the host sends on its own, after its checks failed: the run's
 /// turn guard never takes it for the person's request.
@@ -494,13 +501,14 @@ pub fn launch_repair(
     request: Request,
     resume: Option<Resume>,
 ) -> Result<Handle, String> {
-    start(environment, request, resume, true)
+    start(environment, request, resume, true, None)
 }
 fn start(
     environment: &Environment,
     mut request: Request,
     resume: Option<Resume>,
     automated: bool,
+    retry_of: Option<String>,
 ) -> Result<Handle, String> {
     // A skill chosen from the composer's menu is pinned where the host builds
     // the request from the person's words, never here, where a prompt may
@@ -554,7 +562,7 @@ fn start(
         let authority = request.clone();
         // Aero runs on Powermove inference only; the development switch's
         // demo runs on the fake model.
-        let options = match request.model.as_deref() {
+        let mut options = match request.model.as_deref() {
             // A debug build's demo only: a release build never runs it.
             Some(model) if crate::inference::runs_fake(model) => {
                 crate::aero::Options::development()
@@ -566,6 +574,7 @@ fn start(
             }
             None => return Err(crate::inference::CHOOSE.into()),
         };
+        options.retry_of = retry_of;
         let handle = crate::aero::start(request, id, scope, options, move |path| {
             open(&authority, path, &token)
         });

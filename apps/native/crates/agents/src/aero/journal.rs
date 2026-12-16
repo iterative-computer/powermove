@@ -17,6 +17,8 @@ pub(super) struct Journal {
 
 #[derive(Default, serde::Deserialize, serde::Serialize)]
 pub(super) struct Retry {
+    #[serde(default)]
+    run: Option<String>,
     pub prompt: String,
     pub steers: Vec<String>,
 }
@@ -48,11 +50,34 @@ impl Journal {
     /// state and memory) is the current one, never the interrupted turn's.
     /// Asked again from its last steer, the request keeps the skill guide
     /// and the files it was sent with, and the steer's travel with the steer.
-    pub fn retry(&self, prompt: &str) -> Result<Retry, String> {
+    pub fn retry_for(
+        &self,
+        run: &str,
+        retry_of: Option<&str>,
+        prompt: &str,
+    ) -> Result<Retry, String> {
+        let mut retry = self.retry_matching(prompt, |saved| {
+            saved.run.as_deref().is_some_and(|id| Some(id) == retry_of)
+        })?;
+        retry.run = Some(run.to_owned());
+        Ok(retry)
+    }
+
+    #[cfg(test)]
+    fn retry(&self, prompt: &str) -> Result<Retry, String> {
+        self.retry_matching(prompt, |_| true)
+    }
+
+    fn retry_matching(
+        &self,
+        prompt: &str,
+        matches: impl Fn(&Retry) -> bool,
+    ) -> Result<Retry, String> {
         let words = |text: &str| text[..host_sections_at(text)].trim().to_owned();
         let asked = words(prompt);
         let now = &prompt[host_sections_at(prompt)..];
         Ok(read::<Retry>(&self.dir, "retry.json")?
+            .filter(matches)
             .and_then(|r| {
                 let own = words(&r.prompt) == asked;
                 (own || r.steers.last().is_some_and(|s| words(s) == asked)).then(|| {
@@ -67,12 +92,14 @@ impl Journal {
                     Retry {
                         prompt: format!("{}{added}", &r.prompt[..at]),
                         steers: r.steers,
+                        run: r.run,
                     }
                 })
             })
             .unwrap_or_else(|| Retry {
                 prompt: prompt.into(),
                 steers: vec![],
+                run: None,
             }))
     }
 

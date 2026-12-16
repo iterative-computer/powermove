@@ -369,6 +369,7 @@ pub struct Options {
     pub skip_topics: bool,
     pub skip_review: bool,
     pub report: Option<Report>,
+    pub retry_of: Option<String>,
     /// The newest images the session keeps besides the running turn's.
     pub image_window: pm_aero_core::ImageWindow,
 }
@@ -384,6 +385,7 @@ impl Options {
             skip_topics: false,
             skip_review: false,
             report: None,
+            retry_of: None,
             image_window: images::WINDOW,
         }
     }
@@ -1223,7 +1225,7 @@ fn drive(
             <sha2::Sha256 as sha2::Digest>::digest(request.prompt.as_bytes())
         )[..16]
     );
-    let mut retry = journal.retry(&request.prompt)?;
+    let mut retry = journal.retry_for(&run, options.retry_of.as_deref(), &request.prompt)?;
     journal.save_retry(&retry)?;
     let retried = journal.input(&id_prompt);
     let prompt = match &retried {
@@ -2611,6 +2613,51 @@ mod limits_tests {
         fn finish(&mut self) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_new_send_with_the_same_words_and_another_attachment_is_not_try_again() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pm-same-{}", crate::runtime::unique()));
+        let scope = dir.join("session");
+        std::fs::create_dir_all(&scope).unwrap();
+        std::fs::write(
+            scope.join("retry.json"),
+            json!({"run":"failed-run","prompt":"Grade this\n\nATTACHED FILES\n[\"first.mov\"]",
+                "steers":["Make it cooler"]})
+            .to_string(),
+        )
+        .unwrap();
+        let mut request = aero_request(
+            "new-run",
+            "Grade this\n\nATTACHED FILES\n[\"second.mov\"]",
+            dir.clone(),
+        );
+        let image = dir.join("reference.png");
+        std::fs::write(&image, synthetic_png(2, 128)).unwrap();
+        request.images.push(image.to_string_lossy().into_owned());
+        let sent = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured = sent.clone();
+        let options = Options {
+            model: Model::fake(move |body| {
+                *captured.lock().unwrap() = String::from_utf8_lossy(body).into_owned();
+                Reply::Text("Done.".into())
+            }),
+            skip_gate: true,
+            ..Options::development()
+        };
+        let run = start(request, "sess-same".into(), scope, options, |_| {
+            Ok(Box::new(Frames {
+                produced: Default::default(),
+            }))
+        });
+        assert!(matches!(finish_run(run), RunResult::Success { .. }));
+        std::fs::remove_dir_all(dir).unwrap();
+        let body = sent.lock().unwrap();
+        assert!(body.contains("second.mov"));
+        assert!(!body.contains("Make it cooler"));
     }
 
     #[test]
