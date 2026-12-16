@@ -116,9 +116,10 @@ description.
   starts, whether it runs on Aero, Codex or Claude Code: a new send, a continued
   session, a direction that restarts the turn, a repair in a new session, a
   subagent and a continuation after its tasks. A live steer doesn't.
-  `builtins::agent_context::memory` reads the notes and
-  `pm_agents::context::memory` writes the block. Its order is the newest goal,
-  then rules, open work, facts, and decisions, feedback and turned-down ideas.
+  `builtins::agent_context::memory_sent` reads the notes, and their marks
+  from the same snapshot, and `pm_agents::context::memory` writes the block.
+  Its order is the newest goal, then rules, open work, facts, and decisions,
+  feedback and turned-down ideas.
   Each section runs newest first, each note is one line and each line ends in
   its `[id]`. The whole block, heading and closing line included, stays within
   6,000 characters (counted as characters, not bytes). What doesn't fit is
@@ -158,10 +159,13 @@ latest run. It no longer starts from zero on every message.
   (`agent_host::KeptSession`, in the shipped
   `session-v2[-provider]-<authority>.txt` beside the thread's workspace) names
   the session, the run that settled in it, marks of the notes it was sent
-  (`context::memory_marks`) and the sign-in it ran under
-  (`workspace::sign_in_mark`).
+  (`context::memory_marks`), the sign-in it ran under
+  (`workspace::sign_in_mark`) and the file it was kept in, so a record moved
+  into another provider's or access's place never continues. The notes include
+  those its continuations after its tasks were sent (`Tasks::take_exposure`).
 - The next run continues it only when that run is the thread's latest
-  (`Session::previous_run`), every note it was sent is still the project's
+  (`Session::previous_run`: the run admitted before, saved as `previousRunId`
+  even when it left no row), every note it was sent is still the project's
   unchanged and memory is still on, and nobody has signed the provider out or in
   since. Anything else, an older record or one put back by hand included,
   starts a new session from the thread's history. `thread_session` deletes the
@@ -173,17 +177,24 @@ latest run. It no longer starts from zero on every message.
   that restarts a finished turn waiting on its checks drops that check; the new
   process is checked, repaired and kept as itself
   (`ProviderRuns::steer` returns whether it restarted;
-  `Coordinator::directed`). Aero keeps its own journal. Composition editor
-  runs keep no session and continue none.
+  `Coordinator::directed`). Once the host has settled the turn (its checks
+  passed, its session kept, `ProviderRuns::releasing`), a direction never
+  restarts it: it waits to be the next turn. Composition editor runs keep no
+  session and continue none.
+- Aero keeps a thread in its own journal. The host records marks of the notes
+  each of its processes was sent (`agent_host::aero_memory_sent`, in
+  `aero/memory/<session>.json` in the profile). A turn whose journal holds a
+  note since removed, changed or turned off drops the journal and starts a new
+  one, as a thread's first Aero turn does, with the thread's history.
 - A continued run (`launch::Resume`) gets this request with its observation,
   without the thread history. Codex Project and Full access threads are no longer
   ephemeral, so the next run resumes them with `thread/resume`. If Codex no
   longer has the thread, a new thread runs the whole request with its history
   (`codex::Run::fresh_prompt`). Claude Code resumes with `--resume <id>` only
   when the transcript is in the run's config home
-  (`projects/<cwd>/<id>.jsonl`) and holds a whole message of that session; an
-  empty or cut-off transcript doesn't count. Otherwise the run starts a new
-  session from the history.
+  (`projects/<cwd>/<id>.jsonl`) as a plain file and holds a whole message of
+  that session in its first 8 MiB; an empty, cut-off or linked transcript
+  doesn't count. Otherwise the run starts a new session from the history.
 
 **One reply.** A turn ends on one reply, and host checks never add a second
 (`builtins/src/agent_completion.rs`).
@@ -193,9 +204,12 @@ latest run. It no longer starts from zero on every message.
 - When checks fail on changed work, the run's own session continues, for at most
   three passes. Each pass gets a POWERMOVE CHECKS brief that names only what
   failed. Interface work also gets the real window. A run with no session to
-  continue starts a new one with the original request. The repair's reply
-  replaces the earlier one: the panel shows only a turn's last text step as its
-  reply (`present.ts` `trailing`).
+  continue starts a new one with the original request, and so does one whose
+  session was sent a note since removed, changed or turned off. When the
+  provider was signed out or into another account while the checks ran,
+  nothing is repaired. The repair's reply replaces the earlier one: the reply is
+  only the rows that say the turn's answer whole (`activity.rs` `reply_rows`,
+  `present.ts` `trailing`).
 - Checks that still fail after the last pass become one quiet line on the
   result: "A check didn't pass: Final frames: render failed. Your edits are
   kept."
