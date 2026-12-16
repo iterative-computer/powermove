@@ -16,7 +16,7 @@ use pm_storyboard::{
     Anchor, Color, Comment, Document, Element, Fill, Id, Kind, NoteColor, ShapeKind, Side, Weight,
     freehand,
     geometry::{self as model, ArrowPath, Axis, Guide},
-    kurbo::{self, ParamCurve, PathSeg},
+    kurbo::{self, ParamCurve, ParamCurveArclen, PathSeg},
 };
 use std::{
     collections::HashMap,
@@ -105,6 +105,8 @@ pub struct Look<'a> {
     pub hover: Option<(Id, f32)>,
     /// A frame whose AI button is under the pointer.
     pub sparkle_hover: Option<Id>,
+    /// A tile's Locate… or Try Again under the pointer.
+    pub fix_hover: Option<(Id, Fix)>,
     pub marquee: Option<Rect>,
     pub guides: &'a [Guide],
     pub draft: Option<&'a Draft>,
@@ -188,6 +190,9 @@ pub struct Painted {
     pub sparkles: Vec<(Id, Bounds<Pixels>)>,
     /// Where each comment pin stands.
     pub pins: Vec<(Id, Bounds<Pixels>)>,
+    /// Where each Locate… and Try Again of a tile whose file couldn't be
+    /// shown stands.
+    pub fixes: Vec<(Id, Fix, Bounds<Pixels>)>,
     /// Where the HTML page in use stands, while it is on screen.
     pub live: Option<Bounds<Pixels>>,
 }
@@ -203,8 +208,27 @@ pub struct Clip {
     pub drawn: f64,
     /// The in and out points, seconds.
     pub range: Option<(f64, f64)>,
-    /// Wide enough on screen to play (and to carry its badge).
+    /// Wide enough on screen to play by itself (and to carry its badges).
     pub wide: bool,
+}
+
+/// What a tile whose file couldn't be shown offers: to find the file, or
+/// to read it again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fix {
+    Locate,
+    TryAgain,
+}
+
+impl Fix {
+    pub const ALL: [Fix; 2] = [Fix::Locate, Fix::TryAgain];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Fix::Locate => "Locate…",
+            Fix::TryAgain => "Try Again",
+        }
+    }
 }
 
 /// Paints the board's elements.
@@ -246,7 +270,7 @@ pub fn board(
                 let shown = media.still(e.id, &Source::Image(PathBuf::from(&k.media.path)), drawn);
                 tile(b, shown.as_ref(), window);
                 if shown.is_none() && let Some(sentence) = media.failure(e.id) {
-                    trouble(b, &sentence, window, cx);
+                    missing(b, e.id, &sentence, media.failure_symbol(e.id), look, painted, window, cx);
                 }
             }
             Kind::Youtube(k) => match k.media.as_ref().filter(|_| k.download == pm_storyboard::Download::Ready) {
@@ -380,7 +404,7 @@ fn clip(
     tile(b, shown.as_ref(), window);
     let failure = shown.is_none().then(|| media.failure(id)).flatten();
     if let Some(sentence) = &failure {
-        trouble(b, sentence, window, cx);
+        missing(b, id, sentence, media.failure_symbol(id), look, painted, window, cx);
     }
     let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
     painted.footage.push(Clip {
@@ -424,6 +448,121 @@ fn skim_line(b: Bounds<Pixels>, fraction: f64, window: &mut Window) {
     window.paint_quad(PaintQuad::new(foot).background(theme::white(0.18)));
     let done = Bounds::new(foot.origin, size(foot.size.width * fraction.clamp(0., 1.) as f32, h));
     window.paint_quad(PaintQuad::new(done).background(theme::white(0.92)));
+}
+
+/// The symbol for what is wrong with a tile's file (screen points), drawn
+/// in white at the words' strength over the tile's well; the least tile
+/// that carries it.
+const MISSING_GLYPH: f32 = 24.;
+const MISSING_INK: u32 = 0x939393;
+const MISSING_LEAST: f32 = 12.;
+/// Locate… and Try Again: capsules 24 tall, their titles 10 in, 8 apart.
+const FIX_HEIGHT: f32 = 24.;
+const FIX_PAD: f32 = 10.;
+const FIX_GAP: f32 = 8.;
+
+/// A tile whose file couldn't be shown. A narrow tile shows the symbol for
+/// what is wrong in its middle; a wider one the symbol over the sentence
+/// that says it, and Locate… and Try Again under that, as much of them as
+/// its height holds (the symbol goes first, then the buttons).
+#[allow(clippy::too_many_arguments)]
+fn missing(
+    b: Bounds<Pixels>,
+    id: Id,
+    sentence: &str,
+    symbol: Option<&str>,
+    look: &Look<'_>,
+    painted: &mut Painted,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+    let symbol = symbol.unwrap_or("exclamationmark.triangle");
+    if w < theme::BADGE_FROM {
+        let side = w.min(h);
+        if side >= MISSING_LEAST {
+            missing_glyph(symbol, (side * 0.4).clamp(8., MISSING_GLYPH), b.center(), window);
+        }
+        return;
+    }
+    let pad = 12.;
+    let font = theme::CAPTION_SIZE;
+    let line = px(font * theme::TEXT_LEADING);
+    let wrap = px(w - 2. * pad);
+    let quiet = theme::white(0.54);
+    let text: SharedString = sentence.to_string().into();
+    let words = (!sentence.is_empty())
+        .then(|| {
+            let runs = [run(sentence.len(), quiet, FontWeight::NORMAL)];
+            window.text_system().shape_text(text, px(font), &runs, Some(wrap), Some(3)).ok()
+        })
+        .flatten();
+    let words_h = words.as_ref().map_or(0., |s| f32::from(s.size(line).height));
+    let titles: Vec<(Fix, ShapedLine)> = Fix::ALL
+        .iter()
+        .map(|fix| {
+            let title: SharedString = fix.title().into();
+            let runs = [run(title.len(), theme::white(0.92), FontWeight::MEDIUM)];
+            (*fix, window.text_system().shape_line(title, px(font), &runs))
+        })
+        .collect();
+    let row = titles.iter().map(|(_, t)| f32::from(t.width) + 2. * FIX_PAD).sum::<f32>()
+        + FIX_GAP * (titles.len() - 1) as f32;
+    let tall = |glyph: bool, fixes: bool| {
+        (if glyph { MISSING_GLYPH + 8. } else { 0. }) + words_h + if fixes { 10. + FIX_HEIGHT } else { 0. }
+    };
+    let room = h - 2. * pad;
+    let mut fixes = row <= w - 2. * pad;
+    let glyph = tall(true, fixes) <= room;
+    if tall(glyph, fixes) > room {
+        fixes = false;
+    }
+    let mut y = b.origin.y + px((h - tall(glyph, fixes)) / 2.);
+    if glyph {
+        missing_glyph(symbol, MISSING_GLYPH, point(b.center().x, y + px(MISSING_GLYPH / 2.)), window);
+        y += px(MISSING_GLYPH + 8.);
+    }
+    if let Some(words) = words {
+        let at = point(b.origin.x + px(pad), y);
+        let along = Some(Bounds::new(at, size(wrap, line)));
+        window.with_content_mask(Some(mask(b)), |window| {
+            let _ = words.paint(at, line, TextAlign::Center, along, window, cx);
+        });
+        y += px(words_h);
+    }
+    if !fixes {
+        return;
+    }
+    y += px(10.);
+    let mut x = b.center().x - px(row / 2.);
+    for (fix, title) in titles {
+        let wide = f32::from(title.width) + 2. * FIX_PAD;
+        let at = Bounds::new(point(x, y), size(px(wide), px(FIX_HEIGHT)));
+        let lit = look.fix_hover == Some((id, fix));
+        let fill = theme::white(if lit { 0.22 } else { 0.14 });
+        window.paint_quad(PaintQuad::new(at).corner_radii(px(FIX_HEIGHT / 2.)).background(fill));
+        let origin = point(at.origin.x + px(FIX_PAD), at.origin.y + (at.size.height - line) / 2.);
+        let _ = title.paint(origin, line, TextAlign::Left, None, window, cx);
+        painted.fixes.push((id, fix, at));
+        x += px(wide + FIX_GAP);
+    }
+}
+
+/// The symbol `name`, `points` tall, centred on `c`, in [`MISSING_INK`];
+/// drawn from the nearest larger of [`SYMBOL_SIZES`] so a zoom draws each
+/// once.
+fn missing_glyph(name: &str, points: f32, c: Point<Pixels>, window: &mut Window) {
+    let scale = window.scale_factor();
+    let drawn = SYMBOL_SIZES.iter().copied().find(|s| *s >= points).unwrap_or(SYMBOL_SIZES[SYMBOL_SIZES.len() - 1]);
+    let Some(image) = pm_shell::symbol::rasterize(name, drawn, pm_shell::symbol::Weight::Regular, MISSING_INK, scale)
+    else {
+        return;
+    };
+    let s = image.size(0);
+    let k = points / drawn;
+    let (w, h) = (s.width.0 as f32 / scale * k, s.height.0 as f32 / scale * k);
+    let at = Bounds::new(point(c.x - px(w / 2.), c.y - px(h / 2.)), size(px(w), px(h)));
+    let _ = window.paint_image(at, at, Corners::default(), 0., image, 0, false);
 }
 
 /// Why a picture couldn't be made, in a calm sentence across its tile (on
@@ -518,6 +657,20 @@ pub fn mask(b: Bounds<Pixels>) -> ContentMask<Pixels> {
     }
 }
 
+/// A clip too narrow for its badges carries one smaller mark in their
+/// corner, when it has room for it (screen points).
+const COMPACT_BADGE: f32 = 18.;
+const COMPACT_INSET: f32 = 5.;
+
+/// Where a narrow clip's one mark stands in its tile `b`, top right, if
+/// the tile has room for it.
+pub fn compact_badge(b: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+    let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+    let (d, inset) = (COMPACT_BADGE, COMPACT_INSET);
+    (w.min(h) >= d + 2. * inset)
+        .then(|| Bounds::new(point(b.origin.x + px(w - inset - d), b.origin.y + px(inset)), size(px(d), px(d))))
+}
+
 /// Where a clip's badges stand in its tile `b`: play (or pause) in the
 /// top-right corner, and the speaker to its left.
 pub fn badge_bounds(b: Bounds<Pixels>) -> (Bounds<Pixels>, Bounds<Pixels>) {
@@ -531,35 +684,43 @@ pub fn badge_bounds(b: Bounds<Pixels>) -> (Bounds<Pixels>, Bounds<Pixels>) {
     (play, sound)
 }
 
-/// A clip's round marks, on tiles wide enough to carry them: play (or
-/// pause) and, for a clip with sound, the speaker that lets it be heard. A
-/// playing clip shows them only under the pointer; the clip that is heard
-/// always shows its speaker.
+/// A clip's round marks: play (or pause) and, for a clip with sound, the
+/// speaker that lets it be heard. A playing clip shows them only under the
+/// pointer; the clip that is heard always shows its speaker. A clip too
+/// narrow for them shows one smaller mark, and only when asked: play or
+/// pause under the pointer, the speaker while it is heard.
 fn badges(b: Bounds<Pixels>, playing: bool, hovered: bool, heard: bool, sound: bool, window: &mut Window) {
     if f32::from(b.size.width) < theme::BADGE_FROM {
+        let Some(mark) = compact_badge(b) else { return };
+        if hovered {
+            disc(mark, window);
+            play_glyph(mark, playing, window);
+        } else if playing && heard && sound {
+            disc(mark, window);
+            speaker_glyph(mark, true, window);
+        }
         return;
     }
     let (play, speaker) = badge_bounds(b);
     if sound && playing && (hovered || heard) {
         disc(speaker, window);
-        let name = if heard { "speaker.wave.2.fill" } else { "speaker.slash.fill" };
-        let glyph = 11.;
-        let scale = window.scale_factor();
-        if let Some(image) = pm_shell::symbol::rasterize(name, glyph, pm_shell::symbol::Weight::Semibold, 0xffffff, scale) {
-            let s = image.size(0);
-            let (w, h) = (s.width.0 as f32 / scale, s.height.0 as f32 / scale);
-            let at = Bounds::new(point(speaker.center().x - px(w / 2.), speaker.center().y - px(h / 2.)), size(px(w), px(h)));
-            let _ = window.paint_image(at, at, Corners::default(), 0., image, 0, false);
-        }
+        speaker_glyph(speaker, heard, window);
     }
     if playing && !hovered {
         return;
     }
     disc(play, window);
-    let c = play.center();
+    play_glyph(play, playing, window);
+}
+
+/// Play's triangle, or pause's two bars while it plays, in the middle of
+/// the disc `b`, drawn to its size.
+fn play_glyph(b: Bounds<Pixels>, playing: bool, window: &mut Window) {
+    let unit = f32::from(b.size.width) / theme::BADGE;
+    let c = b.center();
     let mut path = PathBuilder::fill();
     if playing {
-        let (w, h, gap) = (2.5, 9., 3.);
+        let (w, h, gap) = (2.5 * unit, 9. * unit, 3. * unit);
         for x in [-(gap / 2. + w), gap / 2.] {
             let o = point(c.x + px(x), c.y - px(h / 2.));
             path.move_to(o);
@@ -569,7 +730,7 @@ fn badges(b: Bounds<Pixels>, playing: bool, hovered: bool, heard: bool, sound: b
             path.close();
         }
     } else {
-        let s = 9.;
+        let s = 9. * unit;
         path.move_to(point(c.x - px(s * 0.38), c.y - px(s / 2.)));
         path.line_to(point(c.x + px(s * 0.62), c.y));
         path.line_to(point(c.x - px(s * 0.38), c.y + px(s / 2.)));
@@ -577,6 +738,20 @@ fn badges(b: Bounds<Pixels>, playing: bool, hovered: bool, heard: bool, sound: b
     }
     if let Ok(path) = path.build() {
         window.paint_path(path, theme::white(0.95));
+    }
+}
+
+/// The speaker, sounding while the clip is heard and crossed out while it
+/// isn't, in the middle of the disc `b`, drawn to its size.
+fn speaker_glyph(b: Bounds<Pixels>, heard: bool, window: &mut Window) {
+    let name = if heard { "speaker.wave.2.fill" } else { "speaker.slash.fill" };
+    let glyph = 11. * f32::from(b.size.width) / theme::BADGE;
+    let scale = window.scale_factor();
+    if let Some(image) = pm_shell::symbol::rasterize(name, glyph, pm_shell::symbol::Weight::Semibold, 0xffffff, scale) {
+        let s = image.size(0);
+        let (w, h) = (s.width.0 as f32 / scale, s.height.0 as f32 / scale);
+        let at = Bounds::new(point(b.center().x - px(w / 2.), b.center().y - px(h / 2.)), size(px(w), px(h)));
+        let _ = window.paint_image(at, at, Corners::default(), 0., image, 0, false);
     }
 }
 
@@ -996,18 +1171,35 @@ fn segment(builder: &mut PathBuilder, scene: &Scene<'_>, seg: &PathSeg) {
     }
 }
 
-/// An arrow: its shaft and its filled head.
+/// The shortest an arrowhead is drawn, in screen points: zoomed out, the
+/// model's head would shrink to a speck and the arrow lose its direction.
+const ARROW_HEAD_MIN: f64 = 7.;
+
+/// An arrowhead's length in canvas units at `zoom` on an arrow `length`
+/// long: the model's, or long enough to read on screen when zoomed out,
+/// though never more than half the arrow.
+fn head_on_screen(zoom: f64, length: f64) -> f64 {
+    let own = model::head_length(model::ARROW_WIDTH);
+    own.max((ARROW_HEAD_MIN / zoom.max(1e-6)).min(length / 2.))
+}
+
+/// An arrow: its shaft and its filled head, never shorter on screen than
+/// [`ARROW_HEAD_MIN`].
 pub fn arrow(scene: &Scene<'_>, path: &ArrowPath, color: Hsla, window: &mut Window) {
     let width = scene.len(model::ARROW_WIDTH).max(1.);
+    let zoom = scene.zoom();
+    let legible = (zoom * model::head_length(model::ARROW_WIDTH) < ARROW_HEAD_MIN)
+        .then(|| model::shaft_and_head(&path.curve, head_on_screen(zoom, path.curve.arclen(1e-3))));
+    let (shaft_seg, tip) = legible.as_ref().map_or((&path.shaft, &path.head), |(s, h)| (s, h));
     let mut shaft = PathBuilder::stroke(px(width));
-    segment(&mut shaft, scene, &path.shaft);
+    segment(&mut shaft, scene, shaft_seg);
     if let Ok(p) = shaft.build() {
         window.paint_path(p, color);
     }
     let mut head = PathBuilder::fill();
-    head.move_to(scene.kpoint(path.head[0]));
-    head.line_to(scene.kpoint(path.head[1]));
-    head.line_to(scene.kpoint(path.head[2]));
+    head.move_to(scene.kpoint(tip[0]));
+    head.line_to(scene.kpoint(tip[1]));
+    head.line_to(scene.kpoint(tip[2]));
     head.close();
     if let Ok(p) = head.build() {
         window.paint_path(p, color);
@@ -1643,5 +1835,26 @@ mod tests {
         doc.apply(&[Op::Add { element: note, index: None }]).unwrap();
         assert!(!shows_hint(&doc, false));
         assert_eq!(HINT, "Drop files or paste a YouTube link. Press N to add a note.");
+    }
+
+    #[test]
+    fn arrowheads_stay_legible_zoomed_out() {
+        let own = model::head_length(model::ARROW_WIDTH);
+        assert_eq!(head_on_screen(1., 400.), own);
+        assert_eq!(head_on_screen(4., 400.), own);
+        let zoom = 0.11;
+        assert!((head_on_screen(zoom, 4000.) * zoom - ARROW_HEAD_MIN).abs() < 1e-9);
+        // Never more than half a short arrow, nor shorter than the model's own.
+        assert_eq!(head_on_screen(zoom, 100.), 50.);
+        assert_eq!(head_on_screen(zoom, 10.), own);
+    }
+
+    #[test]
+    fn a_narrow_clip_carries_one_small_mark_while_it_has_room() {
+        let tile = |w: f32, h: f32| Bounds::new(point(px(100.), px(40.)), size(px(w), px(h)));
+        let mark = compact_badge(tile(96., 54.)).expect("a 96 × 54 tile has room");
+        assert_eq!(mark, Bounds::new(point(px(173.), px(45.)), size(px(18.), px(18.))));
+        assert!(compact_badge(tile(36., 20.)).is_none());
+        assert!(compact_badge(tile(28., 28.)).is_some() && compact_badge(tile(27., 40.)).is_none());
     }
 }

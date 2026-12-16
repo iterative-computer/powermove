@@ -359,14 +359,30 @@ mod pictures {
 ///   insert files|youtube                     press Insert     sync token     quit
 ///   picture file.ppm [width]                 post down|right|return|escape
 ///   style color pink|size 40|weight bold     resolved on|off   pick Title
-///   camera x y zoom
+///   drop x y file…                           glide x1 y1 x2 y2 ms [mods]
+///   scroll x y dx dy ms                      pinch x y by ms   idle ms
+///   camera x y zoom     menu x y             retry id          rebind id file
+///
+/// `drop` lands files (paths without spaces) at a point as a drop from
+/// Finder does. `glide` drags with the pointer moving every 4 ms (a 240 Hz
+/// trackpad, so every frame the display shows has an input to answer),
+/// `scroll` pans with two-finger scrolls at the same rate, `dx` and `dy`
+/// over `ms`, and `pinch` zooms by the factor `by` about (`x`, `y`):
+/// what P-FEEL times while the board is dragged, panned or zoomed. `idle`
+/// times the frames with no input at all (clips playing). `camera` puts
+/// the view's centre at canvas point (`x`, `y`) at `zoom`.
+///
+/// `menu` answers what a secondary click at a point offers (the element
+/// whose file couldn't be shown, and its fixes) without opening the menu;
+/// `retry` is its Try Again, and `rebind` puts a file in an element's
+/// place as Locate… does once a file is chosen.
 ///
 /// `down x y ctrl` is a secondary click (the style menu opens); `post`
 /// puts a key on the app's queue, where an open menu takes it; `shot …
 /// menu` takes the menu on screen; `pick` chooses an item of the open
 /// style menu as a click on it does; `style` gives the selection a style
 /// as the menu does; `resolved` is the comment tool's Show Resolved
-/// Comments; `camera` puts the view's top left at canvas point (x, y).
+/// Comments.
 /// `shot … sheet` takes the sheet on the window, `shot … panel` Quick
 /// Look's panel; `windows` lists the app's windows on screen; `press`
 /// clicks the sheet's button with that title; `picture` writes the board
@@ -577,6 +593,7 @@ mod control {
                 .collect::<Vec<_>>(),
             "undo": board.can_undo(),
             "redo": board.can_redo(),
+            "copies": board.copies(),
             "saved": board.save_error().is_none(),
             "playing": c.playing().iter().map(|id| id.to_string()).collect::<Vec<_>>(),
             "heard": c.heard().map(|id| id.to_string()),
@@ -704,12 +721,6 @@ mod control {
                         }
                     }
                 }
-                "camera" => {
-                    let camera = pm_storyboard_view::camera::Camera { x: n(1), y: n(2), zoom: n(3) };
-                    cx.update(|cx| canvas.update(cx, |c, cx| c.set_camera(camera, cx)));
-                    pause(cx, 60).await;
-                    Ok("ok".into())
-                }
                 "resolved" => {
                     let show = w.get(1).copied() == Some("on");
                     cx.update(|cx| canvas.update(cx, |c, cx| c.set_show_resolved(show, cx)));
@@ -720,6 +731,134 @@ mod control {
                     mouse(&window, NSEventType::LeftMouseUp, n(1), n(2), flags(&rest(3)), 1);
                     pause(cx, 60).await;
                     Ok("ok".into())
+                }
+                "glide" => {
+                    let f = flags(&rest(6));
+                    let (x1, y1, x2, y2, ms) = (n(1), n(2), n(3), n(4), n(5).max(1.));
+                    mouse(&window, NSEventType::LeftMouseDown, x1, y1, f, 1);
+                    pause(cx, 30).await;
+                    let start = now();
+                    let mut moves = 0;
+                    loop {
+                        let t = ((now() - start) * 1000. / ms).min(1.);
+                        mouse(&window, NSEventType::LeftMouseDragged, x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, f, 1);
+                        moves += 1;
+                        if t >= 1. {
+                            break;
+                        }
+                        pause(cx, 4).await;
+                    }
+                    pause(cx, 30).await;
+                    mouse(&window, NSEventType::LeftMouseUp, x2, y2, f, 1);
+                    pause(cx, 80).await;
+                    Ok(format!("{moves} moves"))
+                }
+                "scroll" => {
+                    let (x, y, dx, dy, ms) = (n(1), n(2), n(3), n(4), n(5).max(1.));
+                    let start = now();
+                    let (mut done, mut events) = (0., 0);
+                    loop {
+                        let t = ((now() - start) * 1000. / ms).min(1.);
+                        let step = t - done;
+                        done = t;
+                        let event = ScrollWheelEvent {
+                            position: point(px(x as f32), px(y as f32)),
+                            delta: ScrollDelta::Pixels(point(px((dx * step) as f32), px((dy * step) as f32))),
+                            touch_phase: if events == 0 { TouchPhase::Started } else { TouchPhase::Moved },
+                            ..Default::default()
+                        };
+                        gpui_apple::feel::note_now("scroll");
+                        let _ = cx.update_window(handle, |_, window, cx| window.dispatch_event(PlatformInput::ScrollWheel(event), cx));
+                        events += 1;
+                        if t >= 1. {
+                            break;
+                        }
+                        pause(cx, 4).await;
+                    }
+                    pause(cx, 60).await;
+                    Ok(format!("{events} scrolls"))
+                }
+                "pinch" => {
+                    let (x, y, by, ms) = (n(1), n(2), n(3).max(0.01), n(4).max(1.));
+                    let start = now();
+                    let (mut done, mut events) = (0., 0);
+                    loop {
+                        let t = ((now() - start) * 1000. / ms).min(1.);
+                        let event = PinchEvent {
+                            position: point(px(x as f32), px(y as f32)),
+                            delta: (by.powf(t - done) - 1.) as f32,
+                            phase: if events == 0 { TouchPhase::Started } else { TouchPhase::Moved },
+                            ..Default::default()
+                        };
+                        done = t;
+                        gpui_apple::feel::note_now("pinch");
+                        let _ = cx.update_window(handle, |_, window, cx| window.dispatch_event(PlatformInput::Pinch(event), cx));
+                        events += 1;
+                        if t >= 1. {
+                            break;
+                        }
+                        pause(cx, 4).await;
+                    }
+                    pause(cx, 60).await;
+                    Ok(format!("{events} pinches"))
+                }
+                "idle" => {
+                    // No input: notes each frame for `ms`, so the trace shows
+                    // what playback alone presents.
+                    let (ms, start) = (n(1).max(1.), now());
+                    let mut notes = 0;
+                    while (now() - start) * 1000. < ms {
+                        gpui_apple::feel::note_now("idle");
+                        notes += 1;
+                        pause(cx, 4).await;
+                    }
+                    Ok(format!("{notes} notes"))
+                }
+                "camera" => {
+                    let canvas = canvas.clone();
+                    let (x, y, zoom) = (n(1), n(2), n(3).max(0.01));
+                    let done = cx.update_window(handle, |_, window, cx| {
+                        let size = window.viewport_size();
+                        let (w, h) = (f64::from(f32::from(size.width)), f64::from(f32::from(size.height)));
+                        canvas.update(cx, |c, cx| c.set_camera(pm_storyboard_view::camera::Camera { x: x - w / 2. / zoom, y: y - h / 2. / zoom, zoom }, cx))
+                    });
+                    pause(cx, 50).await;
+                    done.map(|()| "ok".into()).map_err(|e| e.to_string())
+                }
+                "menu" => {
+                    let at = point(px(n(1) as f32), px(n(2) as f32));
+                    let offers = cx.update_window(handle, |_, _, cx| canvas.read(cx).element_menu_offers(at, cx));
+                    offers
+                        .map(|offers| match offers {
+                            Some((id, fixes)) => {
+                                format!("{id}: {}", fixes.iter().map(|f| f.title()).collect::<Vec<_>>().join(", "))
+                            }
+                            None => "none".into(),
+                        })
+                        .map_err(|e| e.to_string())
+                }
+                "retry" | "rebind" => match w.get(1).and_then(|s| pm_storyboard::Id::parse(s)) {
+                    Some(id) => {
+                        let file = w.get(2).map(std::path::PathBuf::from);
+                        let canvas = canvas.clone();
+                        let done = cx.update_window(handle, |_, _, cx| {
+                            canvas.update(cx, |c, cx| match &file {
+                                Some(file) => c.rebind(id, file, cx),
+                                None => c.try_again(id, cx),
+                            })
+                        });
+                        pause(cx, 300).await;
+                        done.map(|()| "ok".into()).map_err(|e| e.to_string())
+                    }
+                    None => Err("an element id".into()),
+                },
+                "drop" => {
+                    let paths: Vec<std::path::PathBuf> = rest(3).iter().map(std::path::PathBuf::from).collect();
+                    let at = point(px(n(1) as f32), px(n(2) as f32));
+                    let canvas = canvas.clone();
+                    let done = cx.update_window(handle, |_, window, cx| canvas.update(cx, |c, cx| c.drop_files(&paths, at, window, cx)));
+                    pause(cx, 100).await;
+                    done.map(|()| format!("{} files", paths.len())).map_err(|e| e.to_string())
                 }
                 "drag" => {
                     let f = flags(&rest(5));

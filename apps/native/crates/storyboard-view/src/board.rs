@@ -58,6 +58,14 @@ pub struct Board {
     /// Held while the file is written. False once the board has let go of
     /// its file ([`Board::release`]): nothing writes it again.
     writes: Arc<Mutex<bool>>,
+    /// Whole copies of the document made so far: an edit while something
+    /// else still held it. Dragging on a big board must make none (the
+    /// bench reports it).
+    copies: u64,
+    /// When the last write's `modified` stamp waits for the document:
+    /// written in at once when nothing else holds it, else with the next
+    /// edit, so a save never copies the board just to stamp it.
+    stamp: Option<String>,
 }
 
 impl EventEmitter<Event> for Board {}
@@ -102,6 +110,8 @@ impl Board {
             saving: None,
             failed: None,
             writes: Arc::new(Mutex::new(true)),
+            copies: 0,
+            stamp: None,
         }
     }
 
@@ -125,6 +135,11 @@ impl Board {
     /// Bumped by every change.
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Whole copies of the document made so far (see the field).
+    pub fn copies(&self) -> u64 {
+        self.copies
     }
 
     pub fn can_undo(&self) -> bool {
@@ -173,7 +188,7 @@ impl Board {
         if rest.is_empty() {
             return Ok(Change::default());
         }
-        let change = Arc::make_mut(&mut self.doc).apply(&rest)?;
+        let change = self.doc_mut().apply(&rest)?;
         self.history.record(&change, coalesce);
         self.changed(&change, author, cx);
         Ok(change)
@@ -186,7 +201,7 @@ impl Board {
 
     /// Steps back one edit. Whether there was one.
     pub fn undo(&mut self, cx: &mut Context<Self>) -> Result<bool, Error> {
-        let Some(change) = self.history.undo(Arc::make_mut(&mut self.doc))? else {
+        let Some(change) = self.history.undo(doc_mut(&mut self.doc, &mut self.copies, &mut self.stamp))? else {
             return Ok(false);
         };
         self.changed(&change, Author::Person, cx);
@@ -195,7 +210,7 @@ impl Board {
 
     /// Steps forward again after an undo. Whether there was one.
     pub fn redo(&mut self, cx: &mut Context<Self>) -> Result<bool, Error> {
-        let Some(change) = self.history.redo(Arc::make_mut(&mut self.doc))? else {
+        let Some(change) = self.history.redo(doc_mut(&mut self.doc, &mut self.copies, &mut self.stamp))? else {
             return Ok(false);
         };
         self.changed(&change, Author::Person, cx);
@@ -208,7 +223,7 @@ impl Board {
         if self.doc.view == view {
             return;
         }
-        Arc::make_mut(&mut self.doc).view = view;
+        self.doc_mut().view = view;
         self.version += 1;
         self.schedule_save(cx);
     }
@@ -228,7 +243,7 @@ impl Board {
 
     /// The document's part of [`Board::settle`]: the ops, with no step.
     fn settle_ops(&mut self, ops: &[Op]) -> Result<Change, Error> {
-        Arc::make_mut(&mut self.doc).apply(ops)
+        self.doc_mut().apply(ops)
     }
 
     /// Renames the storyboard and its file (in the same folder). Not an undo
@@ -246,7 +261,7 @@ impl Board {
             std::fs::rename(&self.path, &path)?;
         }
         self.path = path;
-        Arc::make_mut(&mut self.doc).name = name;
+        self.doc_mut().name = name;
         self.version += 1;
         self.schedule_save(cx);
         cx.emit(Event::Renamed);
@@ -260,16 +275,18 @@ impl Board {
         if self.saved == self.version {
             return Ok(());
         }
-        let writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        let lock = self.writes.clone();
+        let writes = lock.lock().unwrap_or_else(PoisonError::into_inner);
         if !*writes {
             return Ok(());
         }
-        let result = Arc::make_mut(&mut self.doc).save(&self.path);
-        if result.is_ok() {
-            self.saved = self.version;
-            self.failed = None;
-        }
-        result
+        let (modified, text) = self.doc.to_json_now();
+        Document::write_text(&self.path, &text)?;
+        drop(writes);
+        self.saved = self.version;
+        self.failed = None;
+        self.stamp(modified);
+        Ok(())
     }
 
     /// Lets go of the file (it is going to the Trash): what waits to be
@@ -296,8 +313,11 @@ impl Board {
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         self.saving = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_AFTER).await;
-            let Ok(Some((mut doc, path, version, writes))) = this.update(cx, |b, _| {
-                (b.saved != b.version).then(|| ((*b.doc).clone(), b.path.clone(), b.version, b.writes.clone()))
+            // The document as it stands, shared (not copied): turned into
+            // text off the main thread and let go before the disk write, so
+            // an edit meanwhile rarely has to copy it.
+            let Ok(Some((doc, path, version, writes))) = this.update(cx, |b, _| {
+                (b.saved != b.version).then(|| (b.doc.clone(), b.path.clone(), b.version, b.writes.clone()))
             }) else {
                 return;
             };
@@ -307,14 +327,15 @@ impl Board {
                     if !*writes {
                         return (Ok(None), path);
                     }
-                    let result = doc.save(&path);
-                    (result.map(|()| Some(doc.modified.clone())), path)
+                    let (modified, text) = doc.to_json_now();
+                    drop(doc);
+                    (Document::write_text(&path, &text).map(|()| Some(modified)), path)
                 })
                 .await;
             let _ = this.update(cx, |b, cx| match result {
                 (Ok(Some(modified)), path) if path == b.path => {
                     b.saved = b.saved.max(version);
-                    Arc::make_mut(&mut b.doc).modified = modified;
+                    b.stamp(modified);
                     if b.failed.take().is_some() {
                         cx.emit(Event::Saved);
                         cx.notify();
@@ -330,6 +351,35 @@ impl Board {
             });
         }));
     }
+}
+
+impl Board {
+    /// The document to change (see [`doc_mut`]).
+    fn doc_mut(&mut self) -> &mut Document {
+        doc_mut(&mut self.doc, &mut self.copies, &mut self.stamp)
+    }
+
+    /// Stamps the document `modified` as a write left it: now, when
+    /// nothing else holds it, else with the next edit (never a copy).
+    fn stamp(&mut self, modified: String) {
+        match Arc::get_mut(&mut self.doc) {
+            Some(doc) => doc.modified = modified,
+            None => self.stamp = Some(modified),
+        }
+    }
+}
+
+/// The document to change, copied first (and counted) while something
+/// else still holds it, with a write's stamp still waiting written in.
+fn doc_mut<'a>(doc: &'a mut Arc<Document>, copies: &mut u64, stamp: &mut Option<String>) -> &'a mut Document {
+    if Arc::strong_count(doc) > 1 || Arc::weak_count(doc) > 0 {
+        *copies += 1;
+    }
+    let doc = Arc::make_mut(doc);
+    if let Some(modified) = stamp.take() {
+        doc.modified = modified;
+    }
+    doc
 }
 
 /// A board that closes with a change still waiting to be written (its

@@ -5,7 +5,7 @@ use crate::{
     camera::Rect,
     canvas::{Canvas, CanvasEvent, Hover},
     geometry::{self, Handle, P},
-    paint::{self, Draft, DraftBox},
+    paint::{self, Draft, DraftBox, Fix},
     theme,
     tool::Tool,
 };
@@ -55,6 +55,8 @@ pub(crate) enum Target {
     Play(Id),
     /// A playing clip's speaker mark.
     Sound(Id),
+    /// Locate… or Try Again on a tile whose file couldn't be shown.
+    Fix(Id, Fix),
 }
 
 pub(crate) enum Gesture {
@@ -147,6 +149,9 @@ impl Canvas {
         if let Some((id, _)) = self.pins.iter().rev().find(|(_, b)| b.contains(&at)) {
             return Target::Pin(*id);
         }
+        if let Some((id, fix, _)) = self.fixes.iter().find(|(_, _, b)| b.contains(&at)) {
+            return Target::Fix(*id, *fix);
+        }
         let zoom = self.camera.zoom;
         if self.tool == Tool::Select
             && self.editor.is_none()
@@ -177,8 +182,8 @@ impl Canvas {
     }
 
     /// The clip mark under `at`, if the clip shows one there: play (or
-    /// pause), or the speaker of a playing clip with sound; none on a clip
-    /// that can't play.
+    /// pause), or the speaker of a playing clip with sound; a narrow clip's
+    /// one mark plays or pauses. None on a clip that can't play.
     fn on_badges(&self, e: &Element, at: Point<Pixels>) -> Option<Target> {
         if self.media.cannot_play(e.id) || self.media.failure(e.id).is_some() {
             return None;
@@ -187,7 +192,8 @@ impl Canvas {
         let br = self.window_point((e.x + e.w, e.y + e.h));
         let tile = Bounds::new(tl, size(br.x - tl.x, br.y - tl.y));
         if f32::from(tile.size.width) < theme::BADGE_FROM {
-            return None;
+            let mark = paint::compact_badge(tile)?;
+            return mark.dilate(px(3.)).contains(&at).then_some(Target::Play(e.id));
         }
         let (play, sound) = paint::badge_bounds(tile);
         let reach = |b: Bounds<Pixels>| b.dilate(px(4.)).contains(&at);
@@ -216,9 +222,12 @@ impl Canvas {
         let was_open = self.open_comment;
         self.close_comment(cx);
         self.close_prompt(cx);
+        // A secondary click: Locate… and Try Again on a file that couldn't
+        // be shown, else a note's or text's style.
         if e.button == MouseButton::Right || (e.button == MouseButton::Left && e.modifiers.control) {
-            let doc = self.board.read(cx).shared();
-            if let Target::Body(id) | Target::Title(id) = self.target_at(e.position, p, &doc) {
+            if self.element_menu_offers(e.position, cx).is_some() {
+                self.open_element_menu(e.position, cx);
+            } else if let Target::Body(id) | Target::Title(id) = self.target_at(e.position, p, self.board.read(cx).doc()) {
                 self.style_menu(e.position, id, window, cx);
             }
             return;
@@ -231,8 +240,7 @@ impl Canvas {
         if e.button != MouseButton::Left {
             return;
         }
-        let doc = self.board.read(cx).shared();
-        let target = self.target_at(e.position, p, &doc);
+        let target = self.target_at(e.position, p, self.board.read(cx).doc());
         // The press that puts a page's picture back grabs none of the
         // handles hidden while it ran.
         if was_live && matches!(target, Target::Handle(_)) {
@@ -248,7 +256,7 @@ impl Canvas {
         }
         self.gestures += 1;
         match self.tool {
-            Tool::Select | Tool::Hand => self.press_select(e, p, target, &doc, cx),
+            Tool::Select | Tool::Hand => self.press_select(e, p, target, cx),
             Tool::Frame => self.gesture = Some(Gesture::Draw { kind: DraftBox::Frame, from: p, to: p }),
             Tool::Rectangle => self.gesture = Some(Gesture::Draw { kind: DraftBox::Shape(ShapeKind::Rectangle), from: p, to: p }),
             Tool::Ellipse => self.gesture = Some(Gesture::Draw { kind: DraftBox::Shape(ShapeKind::Ellipse), from: p, to: p }),
@@ -257,14 +265,14 @@ impl Canvas {
                 self.add_text(p, window, cx);
             }
             Tool::Arrow => {
-                let from = self.arrow_end_at(p, &doc, None);
+                let from = self.arrow_end_at(p, self.board.read(cx).doc(), None);
                 self.gesture = Some(Gesture::Arrow { from, start: p });
             }
             Tool::Sketch => self.gesture = Some(Gesture::Stroke { points: vec![[p.0, p.1, 0.5]] }),
             Tool::Comment => match target {
                 Target::Pin(id) => self.open_thread(id, cx),
                 _ => {
-                    let on = self.anchor_at(p, &doc);
+                    let on = self.anchor_at(p, self.board.read(cx).doc());
                     self.start_comment(on, window, cx);
                 }
             },
@@ -272,12 +280,12 @@ impl Canvas {
         cx.notify();
     }
 
-    fn press_select(&mut self, e: &MouseDownEvent, p: P, target: Target, doc: &Document, cx: &mut Context<Self>) {
+    fn press_select(&mut self, e: &MouseDownEvent, p: P, target: Target, cx: &mut Context<Self>) {
         let shift = e.modifiers.shift;
         if e.click_count >= 2 {
             match target {
                 Target::Body(id) | Target::Title(id) => {
-                    if let Some(el) = doc.element(id) {
+                    if let Some(el) = self.board.read(cx).doc().element(id).cloned() {
                         match el.kind {
                             Kind::Note(_) | Kind::Text(_) | Kind::Shape(_) => {
                                 self.selected = vec![id];
@@ -289,7 +297,7 @@ impl Canvas {
                                 self.edit_text(id, None, cx);
                                 return;
                             }
-                            _ if plays(el) => {
+                            _ if plays(&el) => {
                                 self.selected = vec![id];
                                 self.listen(id, cx);
                                 return;
@@ -311,6 +319,7 @@ impl Canvas {
                 _ => {}
             }
         }
+        let doc = self.board.read(cx).doc();
         match target {
             Target::Handle(handle) => {
                 let Some(start) = self.selection_box(doc) else { return };
@@ -357,7 +366,7 @@ impl Canvas {
                 }
                 self.gesture = Some(Gesture::Press { at: e.position, from: p, target, alt: false });
             }
-            Target::Sparkle(_) | Target::Pin(_) | Target::Play(_) | Target::Sound(_) => {
+            Target::Sparkle(_) | Target::Pin(_) | Target::Play(_) | Target::Sound(_) | Target::Fix(..) => {
                 self.gesture = Some(Gesture::Press { at: e.position, from: p, target, alt: false });
             }
         }
@@ -381,13 +390,14 @@ impl Canvas {
             }
             return;
         };
-        let doc = self.board.read(cx).shared();
+        // Each step reads the board in its own scope: a read handle held
+        // across an edit would make the edit copy the whole document.
         let next = match gesture {
             Gesture::Press { at, from, target, alt } => {
                 if distance(at, e.position) < DRAG_FROM {
                     Some(Gesture::Press { at, from, target, alt })
                 } else {
-                    self.begin_drag(from, target, alt, &doc, cx)
+                    self.begin_drag(from, target, alt, cx)
                 }
             }
             Gesture::Move { from, applied, ids, key, start, others } => {
@@ -407,17 +417,17 @@ impl Canvas {
                 if step.0 != 0. || step.1 != 0. {
                     self.apply(vec![Op::Move { ids: ids.clone(), dx: step.0, dy: step.1 }], Some(&key), cx);
                 }
-                let doc = self.board.read(cx).shared();
-                self.drop_frame = self.landing_frame(&doc, &ids);
+                self.drop_frame = self.landing_frame(self.board.read(cx).doc(), &ids);
                 Some(Gesture::Move { from, applied: d, ids, key, start, others })
             }
             Gesture::Resize { handle, start, items, key, keep } => {
                 let keep_now = keep != e.modifiers.shift;
                 let mut to = handle.drag(&start, p, keep_now, LEAST / self.camera.zoom.max(0.01));
                 self.guides.clear();
+                let doc = self.board.read(cx).doc();
                 if !e.modifiers.platform && !keep_now && let Some(corner) = handle.model_corner() {
                     let ids: Vec<Id> = items.iter().map(|i| i.0).collect();
-                    let others = model::snap_targets(&doc, &ids);
+                    let others = model::snap_targets(doc, &ids);
                     let (snapped, guides) = model::snap_resize(geometry::krect(&to), corner, &others, theme::SNAP / self.camera.zoom);
                     to = geometry::rect(snapped);
                     self.guides = guides;
@@ -446,7 +456,7 @@ impl Canvas {
             Gesture::Marquee { from, base } => {
                 let r = geometry::swept(from, p);
                 let mut selected = base.clone();
-                for id in geometry::marquee(&doc, &r) {
+                for id in geometry::marquee(self.board.read(cx).doc(), &r) {
                     if !selected.contains(&id) {
                         selected.push(id);
                     }
@@ -466,19 +476,24 @@ impl Canvas {
                 Some(Gesture::Draw { kind, from, to })
             }
             Gesture::Arrow { from, start } => {
-                let to = self.arrow_end_at(p, &doc, from.attached());
-                self.draft = self.arrow_draft(&doc, &from, &to);
+                let doc = self.board.read(cx).doc();
+                let to = self.arrow_end_at(p, doc, from.attached());
+                self.draft = self.arrow_draft(doc, &from, &to);
                 Some(Gesture::Arrow { from, start })
             }
             Gesture::ArrowEnd { id, end, key } => {
-                if let Some(el) = doc.element(id)
-                    && let Kind::Arrow(a) = &el.kind
-                {
-                    let other = match end {
-                        ArrowEnd::From => a.to.attached(),
-                        ArrowEnd::To => a.from.attached(),
-                    };
-                    let to = self.arrow_end_at(p, &doc, other);
+                let doc = self.board.read(cx).doc();
+                let moved = match doc.element(id).map(|el| &el.kind) {
+                    Some(Kind::Arrow(a)) => {
+                        let other = match end {
+                            ArrowEnd::From => a.to.attached(),
+                            ArrowEnd::To => a.from.attached(),
+                        };
+                        Some(self.arrow_end_at(p, doc, other))
+                    }
+                    _ => None,
+                };
+                if let Some(to) = moved {
                     let field = if end == ArrowEnd::From { "from" } else { "to" };
                     let mut set = serde_json::Map::new();
                     set.insert(field.into(), serde_json::to_value(&to).unwrap_or_default());
@@ -503,9 +518,10 @@ impl Canvas {
     }
 
     /// A press that moved far enough: the drag its target starts.
-    fn begin_drag(&mut self, from: P, target: Target, alt: bool, doc: &Document, cx: &mut Context<Self>) -> Option<Gesture> {
+    fn begin_drag(&mut self, from: P, target: Target, alt: bool, cx: &mut Context<Self>) -> Option<Gesture> {
         match target {
             Target::Body(_) | Target::Title(_) => {
+                let doc = self.board.read(cx).doc();
                 if self.frame_inside(target, doc) {
                     return Some(Gesture::Marquee { from, base: self.selected.clone() });
                 }
@@ -522,9 +538,9 @@ impl Canvas {
                 if alt {
                     ids = self.duplicate_in_place(&ids, &key, cx);
                 }
-                let doc = self.board.read(cx).shared();
-                let start = geometry::union(&doc, &ids)?;
-                let others = model::snap_targets(&doc, &ids);
+                let doc = self.board.read(cx).doc();
+                let start = geometry::union(doc, &ids)?;
+                let others = model::snap_targets(doc, &ids);
                 Some(Gesture::Move { from, applied: (0., 0.), ids, key, start, others })
             }
             Target::Empty => Some(Gesture::Marquee { from, base: self.selected.clone() }),
@@ -542,8 +558,7 @@ impl Canvas {
     /// Copies `ids` where they stand (Option-drag); the copies are selected
     /// and are what the drag moves.
     fn duplicate_in_place(&mut self, ids: &[Id], key: &str, cx: &mut Context<Self>) -> Vec<Id> {
-        let doc = self.board.read(cx).shared();
-        let copies = crate::clipboard::copies(&doc, ids, (0., 0.));
+        let copies = crate::clipboard::copies(self.board.read(cx).doc(), ids, (0., 0.));
         let new: Vec<Id> = copies.iter().filter_map(|op| match op {
             Op::Add { element, .. } => Some(element.id),
             _ => None,
@@ -576,7 +591,6 @@ impl Canvas {
         self.marquee = None;
         self.draft = None;
         self.bind = None;
-        let doc = self.board.read(cx).shared();
         match gesture {
             Gesture::Press { target, .. } => match target {
                 Target::Sparkle(id) if self.is_working(id) => cx.emit(CanvasEvent::Stop(id)),
@@ -584,7 +598,9 @@ impl Canvas {
                 Target::Pin(id) => self.open_thread(id, cx),
                 Target::Play(id) => self.toggle_play(id, cx),
                 Target::Sound(id) => self.toggle_sound(id, cx),
-                Target::Body(id) if doc.element(id).is_some_and(Element::is_frame) => {
+                Target::Fix(id, Fix::Locate) => self.locate(id, window, cx),
+                Target::Fix(id, Fix::TryAgain) => self.try_again(id, cx),
+                Target::Body(id) if self.board.read(cx).doc().element(id).is_some_and(Element::is_frame) => {
                     if !e.modifiers.shift {
                         self.selected = vec![id];
                     } else if !self.selected.contains(&id) {
@@ -594,7 +610,7 @@ impl Canvas {
                 _ => {}
             },
             Gesture::Move { ids, key, .. } => {
-                let ops = frame_membership(&doc, &ids, self.drop_frame);
+                let ops = frame_membership(self.board.read(cx).doc(), &ids, self.drop_frame);
                 if !ops.is_empty() {
                     self.apply(ops, Some(&key), cx);
                 }
@@ -602,7 +618,10 @@ impl Canvas {
                 self.seal(cx);
             }
             Gesture::Resize { items, key, .. } => {
-                let ops = fit_text(&doc, &items.iter().map(|i| i.0).collect::<Vec<_>>(), window, cx);
+                let ops = {
+                    let doc = self.board.read(cx).shared();
+                    fit_text(&doc, &items.iter().map(|i| i.0).collect::<Vec<_>>(), window, cx)
+                };
                 if !ops.is_empty() {
                     self.apply(ops, Some(&key), cx);
                 }
@@ -611,7 +630,7 @@ impl Canvas {
             Gesture::Pan { .. } => self.remember_view(cx),
             Gesture::Draw { kind, from, to } => self.finish_draw(kind, from, to, window, cx),
             Gesture::Arrow { from, start } => {
-                let to = self.arrow_end_at(p, &doc, from.attached());
+                let to = self.arrow_end_at(p, self.board.read(cx).doc(), from.attached());
                 let dragged = ((start.0 - p.0).powi(2) + (start.1 - p.1).powi(2)).sqrt() * self.camera.zoom > CLICK_BOX * 2.;
                 let same = from.attached().is_some() && from.attached() == to.attached();
                 if dragged && !same {
@@ -634,6 +653,7 @@ impl Canvas {
         let mut hovered = None;
         let mut cursor = None;
         let mut sparkle = None;
+        let mut fix = None;
         let mut magnets = None;
         let mut skim = None;
         match self.tool {
@@ -653,6 +673,11 @@ impl Canvas {
                 Target::Play(id) | Target::Sound(id) => {
                     cursor = Some(CursorStyle::PointingHand);
                     hovered = Some(id);
+                }
+                Target::Fix(id, f) => {
+                    cursor = Some(CursorStyle::PointingHand);
+                    hovered = Some(id);
+                    fix = Some((id, f));
                 }
                 Target::Pin(_) => cursor = Some(CursorStyle::PointingHand),
                 Target::Empty => {}
@@ -683,12 +708,18 @@ impl Canvas {
             }
             (None, None) => {}
         }
-        if self.hover_cursor != cursor || self.sparkle_hover != sparkle || self.magnets != magnets || self.skim != skim {
+        if self.hover_cursor != cursor
+            || self.sparkle_hover != sparkle
+            || self.fix_hover != fix
+            || self.magnets != magnets
+            || self.skim != skim
+        {
             changed = true;
         }
         self.skim = skim;
         self.hover_cursor = cursor;
         self.sparkle_hover = sparkle;
+        self.fix_hover = fix;
         self.magnets = magnets;
         if changed {
             cx.notify();
@@ -744,8 +775,7 @@ impl Canvas {
     }
 
     fn add_arrow(&mut self, from: End, to: End, cx: &mut Context<Self>) {
-        let doc = self.board.read(cx).shared();
-        let id = doc.fresh_id();
+        let id = self.board.read(cx).doc().fresh_id();
         let arrow = Arrow { from, to, style: self.arrow_style, label: None, color: None };
         let element = Element::new(id, 0., 0., 0., 0., Kind::Arrow(arrow));
         if self.apply(vec![Op::Add { element, index: None }], None, cx).is_some() {
@@ -761,7 +791,7 @@ impl Canvas {
     }
 
     fn finish_draw(&mut self, kind: DraftBox, from: P, to: P, window: &mut Window, cx: &mut Context<Self>) {
-        let doc = self.board.read(cx).shared();
+        let doc = self.board.read(cx).doc();
         let mut r = geometry::swept(from, to);
         let clicked = r.w * self.camera.zoom < CLICK_BOX && r.h * self.camera.zoom < CLICK_BOX;
         let id = doc.fresh_id();
@@ -805,7 +835,7 @@ impl Canvas {
     }
 
     pub(crate) fn add_text_at(&mut self, p: P, cx: &mut Context<Self>) {
-        let doc = self.board.read(cx).shared();
+        let doc = self.board.read(cx).doc();
         let id = doc.fresh_id();
         let text = pm_storyboard::Text { hug: true, ..Default::default() };
         let h = text.size * f64::from(theme::TEXT_LEADING);
@@ -835,7 +865,7 @@ impl Canvas {
             ),
             width,
         );
-        let doc = self.board.read(cx).shared();
+        let doc = self.board.read(cx).doc();
         let stroke_box = stroke_bounds(&baked, width);
         let join = self.sketch_into.and_then(|id| doc.element(id)).filter(|e| {
             let r = geometry::element_rect(e);

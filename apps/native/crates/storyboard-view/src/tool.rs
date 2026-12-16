@@ -1,6 +1,7 @@
 //! The board's tools: what a press on the canvas does, the key that picks
 //! each one, its symbol in the bottom bar and the pointer it shows.
 use gpui::CursorStyle;
+use pm_storyboard::ArrowStyle;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Tool {
@@ -124,6 +125,15 @@ impl Tool {
     }
 }
 
+/// The arrow tool as its button shows the style new arrows take: the
+/// button's name, the style's name in its menu, and the SF Symbol.
+pub fn arrow_look(style: ArrowStyle) -> (&'static str, &'static str, &'static str) {
+    match style {
+        ArrowStyle::Curved => ("Curved Arrow", "Curved", "arrow.turn.up.right"),
+        ArrowStyle::Straight => ("Straight Arrow", "Straight", "arrow.up.right"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,5 +146,16 @@ mod tests {
             assert_eq!(Tool::for_key(tool.key()), Some(tool));
         }
         assert_eq!(Tool::for_key("x"), None);
+    }
+
+    #[test]
+    fn the_arrow_tool_names_and_draws_each_style_its_own_way() {
+        let looks: Vec<_> = ArrowStyle::ALL.iter().map(|s| arrow_look(*s)).collect();
+        for (i, a) in looks.iter().enumerate() {
+            for b in &looks[i + 1..] {
+                assert!(a.0 != b.0 && a.1 != b.1 && a.2 != b.2, "{a:?} {b:?}");
+            }
+            assert!(a.0.contains(a.1) && a.0.ends_with("Arrow"), "{a:?}");
+        }
     }
 }

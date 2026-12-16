@@ -155,6 +155,25 @@ fn saves_are_atomic_and_load_back() {
 }
 
 #[test]
+fn a_shared_storyboard_is_written_stamped_without_changing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ENT.pmstoryboard");
+    let document = Document::from_json(FIXTURE).unwrap();
+    let (modified, text) = document.to_json_now();
+    Document::write_text(&path, &text).unwrap();
+    assert_eq!(document.modified, "2026-12-16T09:12:44Z");
+    assert_ne!(modified, document.modified);
+    let mut stamped = document.clone();
+    stamped.modified = modified;
+    assert_eq!(text, stamped.to_json());
+    assert_eq!(Document::load(&path).unwrap(), stamped);
+    let newer = fixture_with(|v| v["version"] = json!(2));
+    std::fs::write(&path, &newer).unwrap();
+    assert!(matches!(Document::write_text(&path, &text), Err(Error::Newer(2))));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+}
+
+#[test]
 fn missing_ids_and_sizes_get_defaults() {
     let text = r##"{"format": "powermove.storyboard", "version": 1, "name": "Defaults",
         "elements": [{"type": "note", "x": 10, "y": 20, "text": "hi"},

@@ -391,8 +391,7 @@ impl Canvas {
             editor.value = text.clone();
             let (id, field, key) = (editor.id, editor.field, editor.key.clone());
             let mut ops = vec![set_op(id, field, &text)];
-            let doc = self.board.read(cx).shared();
-            if let Some(e) = doc.element(id)
+            if let Some(e) = self.board.read(cx).doc().element(id)
                 && let Kind::Text(k) = &e.kind
                 && k.hug
             {
@@ -417,9 +416,9 @@ impl Canvas {
         let Some(editor) = self.editor.as_mut() else { return };
         let Some(h) = editor.fit.take() else { return };
         let (id, key) = (editor.id, editor.key.clone());
-        let doc = self.board.read(cx).shared();
-        if let Some(e) = doc.element(id) {
-            self.apply(vec![Op::Resize { id, x: e.x, y: e.y, w: e.w, h }], Some(&key), cx);
+        let at = self.board.read(cx).doc().element(id).map(|e| (e.x, e.y, e.w));
+        if let Some((x, y, w)) = at {
+            self.apply(vec![Op::Resize { id, x, y, w, h }], Some(&key), cx);
         }
     }
 
@@ -431,11 +430,11 @@ impl Canvas {
             slot.blur();
             slot.hide();
         }
-        let doc = self.board.read(cx).shared();
-        if let Some(e) = doc.element(editor.id)
-            && let Kind::Text(t) = &e.kind
-            && t.text.trim().is_empty()
-        {
+        let empty = matches!(
+            self.board.read(cx).doc().element(editor.id).map(|e| &e.kind),
+            Some(Kind::Text(t)) if t.text.trim().is_empty()
+        );
+        if empty {
             self.apply(vec![Op::Remove { id: editor.id }], Some(&editor.key), cx);
             self.selected.retain(|id| *id != editor.id);
         }

@@ -390,11 +390,28 @@ impl MediaCache {
     /// Why element `id`'s picture couldn't be made, while none is shown,
     /// in a few words for its tile.
     pub fn failure(&self, id: Id) -> Option<String> {
+        self.with_failure(id, briefly)
+    }
+
+    /// The symbol for why element `id`'s picture couldn't be made, while
+    /// none is shown: a file gone missing, one Powermove may not read, or
+    /// any other trouble.
+    pub fn failure_symbol(&self, id: Id) -> Option<&'static str> {
+        self.with_failure(id, |e| match e {
+            Error::Missing(_) => "questionmark.folder",
+            Error::Denied(_) => "lock",
+            _ => "exclamationmark.triangle",
+        })
+    }
+
+    /// What `say` makes of why element `id`'s picture couldn't be made,
+    /// while none is shown.
+    fn with_failure<T>(&self, id: Id, say: impl Fn(&Error) -> T) -> Option<T> {
         if let Some(Status::Failed(e)) = self.players.get(&id).map(|p| p.player.status()) {
-            return Some(briefly(&e));
+            return Some(say(&e));
         }
         let slot = self.slots.get(&id)?;
-        slot.shown.is_none().then(|| slot.failed.as_ref().map(|f| briefly(&f.1))).flatten()
+        slot.shown.is_none().then(|| slot.failed.as_ref().map(|f| say(&f.1))).flatten()
     }
 
     /// Whether footage `id` was found not to play (its tile says why).
@@ -580,6 +597,15 @@ impl MediaCache {
             self.strips.retain(|_, s| s.used >= oldest_kept);
         }
         self.strips.retain(|_, s| now.duration_since(s.used) < KEEP);
+    }
+
+    /// Element `id` shows the file at `path` now (a file found again, or an
+    /// undo of that): a player of another file lets go, so the next paint
+    /// plays this one.
+    pub fn follow(&mut self, id: Id, path: &Path) {
+        if self.players.get(&id).is_some_and(|p| p.path != path) {
+            self.players.remove(&id);
+        }
     }
 
     /// Forgets element `id` at once (it left the board): its picture, and

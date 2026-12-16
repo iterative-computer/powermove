@@ -8,7 +8,8 @@ use crate::{
     ai::Maker,
     canvas::{Canvas, CanvasEvent},
     import::Insert,
-    tool::Tool,
+    paint::Fix,
+    tool::{Tool, arrow_look},
 };
 use gpui::{prelude::*, *};
 use gpui_macos::native_control::NativeControlSlot;
@@ -20,6 +21,7 @@ use objc2::{
 };
 use objc2_app_kit::*;
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use pm_storyboard::ArrowStyle;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -37,8 +39,9 @@ const GAP: f64 = 4.;
 const SEPARATOR: f64 = 16.;
 const BAR_RADIUS: f64 = 16.;
 const INNER_RADIUS: f64 = BAR_RADIUS - PAD;
-/// The tools' symbols, in points.
+/// The tools' symbols, in points, and their size in the arrow tool's menu.
 const SYMBOL: f64 = 17.;
+const MENU_SYMBOL: f64 = 13.;
 /// The active tool's fill: white at 14 %, never the accent.
 const ACTIVE: f64 = 0.14;
 /// The zoom pill and the Library button: capsules 32 tall, their titles in
@@ -60,10 +63,15 @@ const ZOOM_FIT: isize = 303;
 const ZOOM_SELECTION: isize = 304;
 const ZOOM_ACTUAL: isize = 305;
 const GENERATE: isize = 401;
-/// The comment tool's menu: Show Resolved Comments.
-const SHOW_RESOLVED: isize = 501;
+/// The comment tool's menu: Show Resolved Comments (clear of the arrow
+/// styles' and the fixes' tags).
+const SHOW_RESOLVED: isize = 701;
 /// The + menu's import items ([`Insert::items`]) from here, in order.
 const INSERT: isize = 410;
+/// The arrow tool's styles ([`ArrowStyle::ALL`]) from here, in order.
+const ARROW_STYLE: isize = 500;
+/// An element menu's fixes ([`Fix::ALL`]) from here, in order.
+const FIX: isize = 600;
 
 struct TargetState {
     sender: async_channel::Sender<isize>,
@@ -73,6 +81,12 @@ struct TargetState {
     /// press on it then opens the menu).
     comment_menu: RefCell<Option<Retained<NSMenu>>>,
     comment_tool: Cell<bool>,
+    arrow_menu: RefCell<Option<Retained<NSMenu>>>,
+    /// The arrow tool is the one in use: a press on it opens its styles.
+    arrow_in_use: Cell<bool>,
+    /// An element's menu waiting for the next run-loop turn: where it
+    /// opens, in the view.
+    pending_menu: RefCell<Option<(Retained<NSMenu>, NSPoint, Retained<NSView>)>>,
 }
 
 define_class!(
@@ -121,6 +135,28 @@ define_class!(
                 pop_above(&menu, sender);
             }
         }
+
+        /// Opens the element menu waiting for this turn of the run loop.
+        #[unsafe(method(showPendingMenu:))]
+        fn show_pending_menu(&self, _sender: Option<&AnyObject>) {
+            let pending = self.ivars().pending_menu.borrow_mut().take();
+            if let Some((menu, at, view)) = pending {
+                menu.popUpMenuPositioningItem_atLocation_inView(None, at, Some(&view));
+            }
+        }
+
+        /// The arrow tool's button picks it, or, when it is already the
+        /// tool in use, opens its styles above itself.
+        #[unsafe(method(arrowTool:))]
+        fn arrow_tool(&self, sender: &NSButton) {
+            let menu = self.ivars().arrow_menu.borrow().clone();
+            match menu {
+                Some(menu) if self.ivars().arrow_in_use.get() => pop_above(&menu, sender),
+                _ => {
+                    let _ = self.ivars().sender.try_send(sender.tag());
+                }
+            }
+        }
     }
 );
 
@@ -132,9 +168,45 @@ fn pop_above(menu: &NSMenu, sender: &NSButton) {
     menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(0., y), Some(sender));
 }
 
+/// The fix a press's `tag` names, if any.
+fn fixed(tag: isize) -> Option<Fix> {
+    usize::try_from(tag - FIX).ok().and_then(|i| Fix::ALL.get(i).copied())
+}
+
 /// The import item a press's `tag` names, if any.
 fn inserted(tag: isize) -> Option<Insert> {
     usize::try_from(tag - INSERT).ok().and_then(|i| Insert::items().get(i).copied())
+}
+
+/// The arrow style a press's `tag` names, if any.
+fn styled(tag: isize) -> Option<ArrowStyle> {
+    usize::try_from(tag - ARROW_STYLE).ok().and_then(|i| ArrowStyle::ALL.get(i).copied())
+}
+
+/// The arrow tool's menu: the styles new arrows can take, the one they take
+/// checked (see [`Chrome::show_arrow_style`]). The tool's button opens it
+/// when pressed again, and on a secondary click.
+fn arrow_menu(target: &Target, mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Arrow"));
+    menu.setAutoenablesItems(false);
+    for (i, style) in ArrowStyle::ALL.iter().enumerate() {
+        let (_, title, glyph) = arrow_look(*style);
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(title),
+                Some(sel!(press:)),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe { item.setTarget(Some(target)) };
+        item.setTag(ARROW_STYLE + i as isize);
+        if let Some(image) = symbol(glyph, title, MENU_SYMBOL) {
+            item.setImage(Some(&image));
+        }
+        menu.addItem(&item);
+    }
+    menu
 }
 
 /// The bar's + menu: what can be added to the board that no tool draws.
@@ -285,12 +357,15 @@ pub(crate) struct Chrome {
     zoom_size: (f64, f64),
     library_size: (f64, f64),
     shown_tool: Option<Tool>,
+    shown_arrow: Option<ArrowStyle>,
     shown_zoom: i64,
     shown_model: String,
     shown_tip: String,
     /// Where the bar's slot was last painted, in the window.
     bar_at: Rc<Cell<Bounds<Pixels>>>,
-    _target: Retained<Target>,
+    target: Retained<Target>,
+    /// GPUI's view, where an element's menu opens.
+    view: Retained<NSView>,
 }
 
 impl Chrome {
@@ -307,10 +382,15 @@ impl Chrome {
                     add_menu: RefCell::new(None),
                     comment_menu: RefCell::new(None),
                     comment_tool: Cell::new(false),
+                    arrow_menu: RefCell::new(None),
+                    arrow_in_use: Cell::new(false),
+                    pending_menu: RefCell::new(None),
                 })),
                 init
             ]
         };
+        let styles = arrow_menu(&target, mtm);
+        target.ivars().arrow_menu.replace(Some(styles.clone()));
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(tag) = rx.recv().await {
                 if this.update_in(cx, |c, window, cx| c.chrome_pressed(tag, window, cx)).is_err() {
@@ -342,10 +422,14 @@ impl Chrome {
             for tool in group.iter().copied() {
                 let index = Tool::all().position(|t| t == tool).unwrap_or(0) as isize;
                 let label = format!("{} ({})", tool.name(), tool.key().to_uppercase());
+                let action = if tool == Tool::Arrow { sel!(arrowTool:) } else { sel!(press:) };
                 let b = match symbol(tool.symbol(), tool.name(), SYMBOL) {
-                    Some(image) => unsafe { NSButton::buttonWithImage_target_action(&image, Some(&target), Some(sel!(press:)), mtm) },
-                    None => unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(tool.name()), Some(&target), Some(sel!(press:)), mtm) },
+                    Some(image) => unsafe { NSButton::buttonWithImage_target_action(&image, Some(&target), Some(action), mtm) },
+                    None => unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(tool.name()), Some(&target), Some(action), mtm) },
                 };
+                if tool == Tool::Arrow {
+                    unsafe { b.setMenu(Some(&styles)) };
+                }
                 b.setBezelStyle(NSBezelStyle::Toolbar);
                 b.setShowsBorderOnlyWhileMouseInside(true);
                 b.setTag(index);
@@ -473,14 +557,53 @@ impl Chrome {
             zoom_size: (zoom_w, PILL),
             library_size: (library_w, PILL),
             shown_tool: None,
+            shown_arrow: None,
             shown_zoom: 100,
             shown_model: String::new(),
             shown_tip: String::new(),
             bar_at: Rc::new(Cell::new(Bounds::default())),
-            _target: target,
+            target,
+            view: gpui,
         };
         chrome.layout_bar();
         Some(chrome)
+    }
+
+    /// An element's menu of `fixes` at `at` in the window, opened on the
+    /// next turn of the run loop so its tracking never nests inside GPUI's
+    /// event dispatch; a choice comes back as a press.
+    pub(crate) fn element_menu(&self, fixes: &[Fix], at: Point<Pixels>) {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
+        menu.setAutoenablesItems(false);
+        for (i, fix) in Fix::ALL.iter().enumerate().filter(|(_, f)| fixes.contains(f)) {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(fix.title()),
+                    Some(sel!(press:)),
+                    &NSString::from_str(""),
+                )
+            };
+            unsafe { item.setTarget(Some(&self.target)) };
+            item.setTag(FIX + i as isize);
+            menu.addItem(&item);
+        }
+        let (x, y) = (f64::from(f32::from(at.x)), f64::from(f32::from(at.y)));
+        let at = if self.view.isFlipped() {
+            NSPoint::new(x, y)
+        } else {
+            NSPoint::new(x, self.view.bounds().size.height - y)
+        };
+        self.target.ivars().pending_menu.replace(Some((menu, at, self.view.clone())));
+        unsafe {
+            let _: () = msg_send![
+                &*self.target,
+                performSelector: sel!(showPendingMenu:),
+                withObject: std::ptr::null::<AnyObject>(),
+                afterDelay: 0.0f64
+            ];
+        }
     }
 
     /// Lays the bar out left to right: the tool groups between separators,
@@ -530,7 +653,8 @@ impl Chrome {
             return;
         }
         self.shown_tool = Some(tool);
-        self._target.ivars().comment_tool.set(tool == Tool::Comment);
+        self.target.ivars().comment_tool.set(tool == Tool::Comment);
+        self.target.ivars().arrow_in_use.set(tool == Tool::Arrow);
         for (t, b) in &self.tools {
             let on = *t == tool;
             b.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
@@ -544,8 +668,31 @@ impl Chrome {
     /// Whether the comment tool's menu checks Show Resolved Comments.
     pub(crate) fn show_resolved(&self, shown: bool) {
         let state = if shown { NSControlStateValueOn } else { NSControlStateValueOff };
-        if let Some(item) = self._target.ivars().comment_menu.borrow().as_ref().and_then(|m| m.itemWithTag(SHOW_RESOLVED)) {
+        if let Some(item) = self.target.ivars().comment_menu.borrow().as_ref().and_then(|m| m.itemWithTag(SHOW_RESOLVED)) {
             item.setState(state);
+        }
+    }
+
+    /// The style new arrows take, on the arrow tool's button (its symbol,
+    /// tooltip and name) and checked in its menu.
+    pub(crate) fn show_arrow_style(&mut self, style: ArrowStyle) {
+        if self.shown_arrow == Some(style) {
+            return;
+        }
+        self.shown_arrow = Some(style);
+        let (name, _, glyph) = arrow_look(style);
+        if let Some((_, b)) = self.tools.iter().find(|(t, _)| *t == Tool::Arrow) {
+            if let Some(image) = symbol(glyph, name, SYMBOL) {
+                b.setImage(Some(&image));
+            }
+            b.setToolTip(Some(&NSString::from_str(&format!("{name} ({})", Tool::Arrow.key().to_uppercase()))));
+            b.setAccessibilityLabel(Some(&NSString::from_str(name)));
+        }
+        if let Some(menu) = self.target.ivars().arrow_menu.borrow().as_ref() {
+            for item in menu.itemArray() {
+                let on = styled(item.tag()) == Some(style);
+                item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+            }
         }
     }
 
@@ -647,11 +794,12 @@ impl Canvas {
             Maker::Blocked(why) => format!("Project Agent: {label}\nImages: {why}"),
             Maker::Unknown => format!("Project Agent: {label}"),
         };
-        let (tool, zoom) = (self.tool, self.camera.zoom);
+        let (tool, style, zoom) = (self.tool, self.arrow_style, self.camera.zoom);
         let resolved = self.show_resolved;
         if let Some(chrome) = self.chrome.as_mut() {
             chrome.show_tool(tool);
             chrome.show_resolved(resolved);
+            chrome.show_arrow_style(style);
             chrome.show_zoom(zoom);
             chrome.show_model(&label, &tip);
         }
@@ -688,10 +836,18 @@ impl Canvas {
             index => {
                 if let Some(item) = inserted(index) {
                     self.insert(item, window, cx);
-                } else if let Some(tool) = usize::try_from(index).ok().and_then(|i| Tool::all().nth(i)) {
-                    if tool == Tool::Arrow && self.tool == Tool::Arrow {
-                        self.toggle_arrow_style(cx);
+                } else if let Some(fix) = fixed(index) {
+                    self.element_menu_chosen(fix, window, cx);
+                } else if let Some(style) = styled(index) {
+                    // A style picked for the selected arrows leaves the tool
+                    // as it is; with none selected, it is for the next arrow.
+                    let doc = self.board.read(cx).doc();
+                    let arrows = self.selected.iter().any(|id| doc.element(*id).is_some_and(|e| e.is_arrow()));
+                    self.set_arrow_style(style, cx);
+                    if !arrows {
+                        self.set_tool(Tool::Arrow, cx);
                     }
+                } else if let Some(tool) = usize::try_from(index).ok().and_then(|i| Tool::all().nth(i)) {
                     self.set_tool(tool, cx);
                 }
             }
@@ -716,6 +872,34 @@ mod tests {
         }
         for tool in 0..Tool::all().count() as isize {
             assert_eq!(inserted(tool), None, "a tool's press is never an import");
+        }
+    }
+
+    #[test]
+    fn the_arrow_tools_styles_keep_tags_of_their_own() {
+        assert_eq!(styled(ARROW_STYLE), Some(ArrowStyle::Curved));
+        assert_eq!(styled(ARROW_STYLE + 1), Some(ArrowStyle::Straight));
+        assert_eq!(styled(ARROW_STYLE + ArrowStyle::ALL.len() as isize), None);
+        for tag in (0..Tool::all().count() as isize).chain([GENERATE, MODEL, LIBRARY, ZOOM_IN, ZOOM_ACTUAL, INSERT, INSERT + 1, SHOW_RESOLVED]) {
+            assert_eq!(styled(tag), None, "{tag}");
+        }
+        for (i, _) in ArrowStyle::ALL.iter().enumerate() {
+            assert_eq!(inserted(ARROW_STYLE + i as isize), None, "a style is never an import");
+        }
+    }
+
+    #[test]
+    fn an_element_menus_fixes_keep_tags_of_their_own() {
+        assert_eq!(fixed(FIX), Some(Fix::Locate));
+        assert_eq!(fixed(FIX + 1), Some(Fix::TryAgain));
+        assert_eq!(fixed(FIX + Fix::ALL.len() as isize), None);
+        for (i, _) in Fix::ALL.iter().enumerate() {
+            let tag = FIX + i as isize;
+            assert!(inserted(tag).is_none() && styled(tag).is_none(), "{tag}");
+        }
+        let others = [MODEL, LIBRARY, ZOOM_ACTUAL, GENERATE, INSERT, ARROW_STYLE + 1, SHOW_RESOLVED];
+        for tag in (0..Tool::all().count() as isize).chain(others) {
+            assert_eq!(fixed(tag), None, "{tag}");
         }
     }
 }

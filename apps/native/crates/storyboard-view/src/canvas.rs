@@ -10,13 +10,13 @@ use crate::{
     geometry::{self, P},
     input::Gesture,
     media::MediaCache,
-    paint::{self, Draft, Look, Painted, Scene, Sketches},
+    paint::{self, Draft, Fix, Look, Painted, Scene, Sketches},
     theme,
     tool::Tool,
 };
 use gpui::{prelude::*, *};
 use pm_storyboard::{ArrowStyle, Author, Id, Op, View, geometry::Guide};
-use std::{collections::HashSet, time::Instant};
+use std::{collections::HashSet, path::Path, time::Instant};
 
 /// What the canvas asks of its host.
 #[derive(Clone, Debug, PartialEq)]
@@ -75,6 +75,8 @@ pub struct Canvas {
     pub(crate) selected: Vec<Id>,
     pub(crate) hover: Option<Hover>,
     pub(crate) sparkle_hover: Option<Id>,
+    /// A tile's Locate… or Try Again under the pointer.
+    pub(crate) fix_hover: Option<(Id, Fix)>,
     /// The pointer a handle or element under it asks for (select tool).
     pub(crate) hover_cursor: Option<CursorStyle>,
     pub(crate) gesture: Option<Gesture>,
@@ -91,6 +93,12 @@ pub struct Canvas {
     pub(crate) bind: Option<Id>,
     pub(crate) sparkles: Vec<(Id, Bounds<Pixels>)>,
     pub(crate) pins: Vec<(Id, Bounds<Pixels>)>,
+    /// Where the last paint put each tile's Locate… and Try Again.
+    pub(crate) fixes: Vec<(Id, Fix, Bounds<Pixels>)>,
+    /// The element the open menu is for, and the Open sheet that locates a
+    /// file, while it is open.
+    pub(crate) menu_for: Option<Id>,
+    pub(crate) locating: Option<crate::locate::Locating>,
     pub(crate) media: MediaCache,
     sketches: Sketches,
     /// Clips the person paused: they stay paused until played again.
@@ -151,7 +159,13 @@ impl Focusable for Canvas {
 impl Canvas {
     pub fn new(board: Entity<Board>, tokens: pm_design::Tokens, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscription = cx.subscribe(&board, |canvas, _, event: &board::Event, cx| {
-            if let board::Event::Changed { removed, created, author, .. } = event {
+            if let board::Event::Changed { touched, removed, created, author } = event {
+                let doc = canvas.board.read(cx).doc();
+                for id in touched {
+                    if let Some(file) = doc.element(*id).and_then(crate::locate::file_of) {
+                        canvas.media.follow(*id, Path::new(&file.path));
+                    }
+                }
                 canvas.selected.retain(|id| !removed.contains(id));
                 for id in removed {
                     canvas.media.forget(*id);
@@ -203,6 +217,7 @@ impl Canvas {
             selected: Vec::new(),
             hover: None,
             sparkle_hover: None,
+            fix_hover: None,
             hover_cursor: None,
             gesture: None,
             space: false,
@@ -215,6 +230,9 @@ impl Canvas {
             bind: None,
             sparkles: Vec::new(),
             pins: Vec::new(),
+            fixes: Vec::new(),
+            menu_for: None,
+            locating: None,
             media,
             sketches: Sketches::default(),
             paused: HashSet::new(),
@@ -373,6 +391,16 @@ impl Canvas {
     pub(crate) fn window_point(&self, p: P) -> Point<Pixels> {
         let (x, y) = self.camera.to_screen(p.0, p.1);
         point(self.bounds.origin.x + px(x as f32), self.bounds.origin.y + px(y as f32))
+    }
+
+    /// The part of the view no bar covers, in canvas units: below the bar
+    /// floating over its top and above the tool bar.
+    pub(crate) fn uncovered(&self) -> Rect {
+        let (w, h) = self.view_size();
+        let top = self.top_inset.min(h / 2.);
+        let bottom = f64::from(crate::chrome::BAR_TOP).min((h - top) / 2.);
+        let zoom = self.camera.zoom.max(1e-6);
+        Rect::new(self.camera.x, self.camera.y + top / zoom, w / zoom, (h - top - bottom).max(0.) / zoom)
     }
 
     pub(crate) fn view_size(&self) -> (f64, f64) {
@@ -575,19 +603,23 @@ impl Canvas {
 
     /// After a paint: plays the clips it found on screen, places the page in
     /// use, starts the downloads the board waits on and lets go of pictures
-    /// no longer drawn. The clips that play are those wide enough on screen
-    /// and not paused by the person, the one listened to first, then the
-    /// largest, at most [`MAX_PLAYING`]; the rest show their posters.
+    /// no longer drawn. The clips that play are those not paused by the
+    /// person that are wide enough on screen, and the one listened to at any
+    /// size: that one first, then the largest, at most [`MAX_PLAYING`]; the
+    /// rest show their posters.
     fn painted(&mut self, painted: Painted, window: &mut Window, cx: &mut Context<Self>) {
         self.sparkles = painted.sparkles;
         self.pins = painted.pins;
+        self.fixes = painted.fixes;
         self.place_live(painted.live, window);
         let mut clips = painted.footage;
         for c in &clips {
             self.media.prefetch_strip(&c.path, c.drawn);
         }
-        clips.retain(|c| c.wide && !self.paused.contains(&c.id) && !self.media.cannot_play(c.id));
         let heard = self.heard;
+        clips.retain(|c| {
+            (c.wide || heard == Some(c.id)) && !self.paused.contains(&c.id) && !self.media.cannot_play(c.id)
+        });
         clips.sort_by(|a, b| (Some(b.id) == heard).cmp(&(Some(a.id) == heard)).then(b.area.total_cmp(&a.area)));
         clips.truncate(MAX_PLAYING);
         let wanted: Vec<Id> = clips.iter().map(|c| c.id).collect();
@@ -682,6 +714,7 @@ impl Canvas {
                     drop_frame: c.drop_frame,
                     hover,
                     sparkle_hover: c.sparkle_hover,
+                    fix_hover: c.fix_hover,
                     marquee: c.marquee,
                     guides: &c.guides,
                     draft: c.draft.as_ref(),
@@ -709,6 +742,7 @@ impl Canvas {
                 c.paint_working(&scene, &painted, window, cx);
             });
             c.sketches.retain(&doc);
+            drop(doc);
             window.set_cursor_style(c.cursor(), hitbox);
             c.painted(painted, window, cx);
             c.fit_edited(cx);

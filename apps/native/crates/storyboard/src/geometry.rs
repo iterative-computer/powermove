@@ -5,8 +5,9 @@
 //! sides; `auto` picks the side facing the other end. A curved arrow is a
 //! cubic Bézier whose handles leave each attached end perpendicular to its
 //! side, as long as half the distance between the ends (capped), so short
-//! arrows stay nearly straight and never loop. A straight arrow is the
-//! segment between its ends.
+//! arrows stay nearly straight and never loop; between two free points it
+//! bows gently to the left of its way. A straight arrow is the segment
+//! between its ends.
 use kurbo::{
     CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveExtrema, PathSeg, Point, Rect, Vec2,
 };
@@ -17,6 +18,10 @@ use crate::model::{Anchor, Arrow, ArrowStyle, Document, Element, End, Kind, Side
 pub const ARROW_WIDTH: f64 = 2.;
 /// The longest a curved arrow's handle grows, in canvas units.
 pub const MAX_REACH: f64 = 280.;
+/// How far a curved arrow between two free points bows, as a share of its
+/// length: its handles stand off this much (at most half [`MAX_REACH`]) and
+/// the arc rises three quarters of that.
+const BOW: f64 = 0.2;
 
 /// Where an arrow end sits: its point and, when attached, the side it leaves.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -168,10 +173,25 @@ pub fn resolve_ports(
 
 /// The path between two ports in a style.
 pub fn curve(from: Port, to: Port, style: ArrowStyle) -> PathSeg {
+    let line = PathSeg::Line(Line::new(from.point, to.point));
+    if style == ArrowStyle::Straight {
+        return line;
+    }
     let n0 = from.side.map_or(Vec2::ZERO, normal);
     let n1 = to.side.map_or(Vec2::ZERO, normal);
-    if style == ArrowStyle::Straight || (n0 == Vec2::ZERO && n1 == Vec2::ZERO) {
-        return PathSeg::Line(Line::new(from.point, to.point));
+    if n0 == Vec2::ZERO && n1 == Vec2::ZERO {
+        let way = to.point - from.point;
+        let length = way.hypot();
+        if length < 1e-9 {
+            return line;
+        }
+        let bow = Vec2::new(way.y, -way.x) / length * (length * BOW).min(MAX_REACH / 2.);
+        return PathSeg::Cubic(CubicBez::new(
+            from.point,
+            from.point + way / 3. + bow,
+            to.point - way / 3. + bow,
+            to.point,
+        ));
     }
     let reach = (from.point.distance(to.point) / 2.).min(MAX_REACH);
     PathSeg::Cubic(CubicBez::new(
@@ -190,7 +210,11 @@ pub fn head_length(width: f64) -> f64 {
 /// An arrowhead: the tip, then the base's two corners. `direction` points
 /// along the arrow at its tip.
 pub fn arrowhead(tip: Point, direction: Vec2, width: f64) -> [Point; 3] {
-    let length = head_length(width);
+    triangle(tip, direction, head_length(width))
+}
+
+/// An arrowhead `length` long: the tip, then the base's two corners.
+fn triangle(tip: Point, direction: Vec2, length: f64) -> [Point; 3] {
     let d = if direction.hypot() > 1e-9 {
         direction.normalize()
     } else {
@@ -216,28 +240,34 @@ fn end_direction(curve: &PathSeg) -> Vec2 {
     }
 }
 
+/// The shaft to stroke and the head of `curve` with a head `length` long
+/// on its end: a curve no longer than that is all head.
+pub fn shaft_and_head(curve: &PathSeg, length: f64) -> (PathSeg, [Point; 3]) {
+    let total = curve.arclen(1e-3);
+    let tip = curve.end();
+    if total > length {
+        let t = curve.inv_arclen(total - length, 1e-3);
+        let shaft = curve.subsegment(0. ..t);
+        let direction = tip - shaft.end();
+        let direction = if direction.hypot() > 1e-9 {
+            direction
+        } else {
+            end_direction(curve)
+        };
+        (shaft, triangle(tip, direction, length))
+    } else {
+        (
+            curve.subsegment(0. ..0.),
+            triangle(tip, end_direction(curve), length),
+        )
+    }
+}
+
 /// An arrow's path, shaft, head and label point for its ports.
 pub fn arrow_path_between(from: Port, to: Port, style: ArrowStyle, width: f64) -> ArrowPath {
     let curve = curve(from, to, style);
     let length = curve.arclen(1e-3);
-    let head = head_length(width);
-    let (shaft, head) = if length > head {
-        let t = curve.inv_arclen(length - head, 1e-3);
-        let shaft = curve.subsegment(0. ..t);
-        let base = shaft.end();
-        let direction = to.point - base;
-        let direction = if direction.hypot() > 1e-9 {
-            direction
-        } else {
-            end_direction(&curve)
-        };
-        (shaft, arrowhead(to.point, direction, width))
-    } else {
-        (
-            curve.subsegment(0. ..0.),
-            arrowhead(to.point, end_direction(&curve), width),
-        )
-    };
+    let (shaft, head) = shaft_and_head(&curve, head_length(width));
     let label = if length > 1e-9 {
         curve.eval(curve.inv_arclen(length / 2., 1e-3))
     } else {

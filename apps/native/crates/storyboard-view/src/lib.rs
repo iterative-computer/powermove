@@ -30,6 +30,8 @@ mod keys;
 #[cfg(target_os = "macos")]
 mod live;
 #[cfg(target_os = "macos")]
+mod locate;
+#[cfg(target_os = "macos")]
 pub mod media;
 #[cfg(target_os = "macos")]
 pub mod paint;
