@@ -11,7 +11,7 @@ import {
   type MenuOption,
   returnHint,
 } from "./view";
-import { FAILED_SCRIPT, fixture, state, states, withRows } from "./fixtures";
+import { FAILED_SCRIPT, STORYBOARD_CARD, fixture, state, states, withRows } from "./fixtures";
 import type { Action, AgentModel, Publication, Row } from "./contract";
 
 function mount() {
@@ -3208,5 +3208,39 @@ test("reply files stay flat until a folder is returned, with separate Finder act
     reveal: true,
   });
   assertWire(commits);
+  root.dispose();
+});
+
+test("a storyboard's card shows its picture, name and counts, and opens the board", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
+  await root.render(
+    <AgentView publication={states["storyboard-kickoff"]!()} send={(a) => actions.push(a)} />,
+  );
+  const card = byLabel(root, "Open storyboard ENT");
+  expect(card.props.metadata.kind).toBe("storyboard");
+  const nodes = root.inspect().nodes;
+  const inside = (id: number): any[] => {
+    const n = nodes.find((x) => x.id === id)!;
+    return [n, ...(n.children ?? []).flatMap(inside)];
+  };
+  const parts = inside(card.id);
+  expect(parts.some((n) => n.text === "ENT")).toBe(true);
+  expect(parts.some((n) => n.text === "12 clips · 4 frames · 3 comments")).toBe(true);
+  expect(parts.some((n) => n.props.resource === STORYBOARD_CARD.thumbnail)).toBe(true);
+  // The request reads beside it; the card is not counted as a file.
+  expect(nodes.some((n) => n.text === "Build the edit from “ENT”.")).toBe(true);
+  expect(has(root, "ENT, attachment")).toBe(false);
+  await root.drive(card.id, "click");
+  expect(actions).toEqual([{ type: "openAttachment", id: "storyboard-1" }]);
+  assertWire(commits);
+  root.dispose();
+});
+
+test("a storyboard waiting in the composer is a tile with its counts", async () => {
+  const { root } = mount();
+  await root.render(<AgentView publication={states["storyboard-waiting"]!()} send={() => {}} />);
+  expect(has(root, "ENT, attachment")).toBe(true);
+  expect(root.inspect().nodes.some((n) => n.text === "12 clips · 4 frames · 3 comments")).toBe(true);
   root.dispose();
 });

@@ -60,6 +60,7 @@ mod properties;
 mod publication;
 mod settings;
 pub mod speech;
+pub mod storyboard_kickoff;
 mod timeline_easing;
 
 /// The same handle pair the Easing panel shows for the current selection.
