@@ -264,16 +264,21 @@ impl Backend {
                 };
                 rows.push(action(
                     row("openai", OPENAI, "Sign in with ChatGPT"),
-                    "providers.openai.sign-in",
+                    // A fault asks Codex again (a saved sign-in's runtime
+                    // comes back); a sign-in that failed starts again.
+                    if fault { "providers.openai.retry" } else { "providers.openai.sign-in" },
                     if retry { "Try Again" } else { "Sign In…" },
                     detail,
                 ));
-                rows.push(action(
-                    row("openai-key", OPENAI, "API key"),
-                    "providers.openai.key",
-                    "Add Key…",
-                    format!("Not added. {both}"),
-                ));
+                // A fault can't say whether a key is saved: only Codex can.
+                if !fault {
+                    rows.push(action(
+                        row("openai-key", OPENAI, "API key"),
+                        "providers.openai.key",
+                        "Add Key…",
+                        format!("Not added. {both}"),
+                    ));
+                }
             }
         }
         // Anthropic: Claude Code's own sign-in, or an API key it runs on
@@ -285,11 +290,14 @@ impl Backend {
             let who = [claude.email.clone(), claude.plan.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
             let r = match claude.state {
                 State::Connected => {
+                    // What didn't finish (Sign In Again, its models) reads
+                    // after who is signed in.
+                    let detail = claude.detail.as_deref().map_or_else(String::new, |d| format!(" {d}"));
                     let mut r = action(
                         row("claude", ANTHROPIC, "Sign in with Claude"),
                         "providers.claude.sign-out",
                         "Sign Out",
-                        format!("Signed in as {who}. {terms}"),
+                        format!("Signed in as {who}. {terms}{detail}"),
                     );
                     r["target"] = json!(who);
                     r
@@ -344,7 +352,7 @@ impl Backend {
                 // out": the runtime didn't say so), and Try Again is at hand.
                 State::Unavailable => action(
                     row("claude", ANTHROPIC, "Sign in with Claude"),
-                    "providers.claude.sign-in",
+                    "providers.claude.retry",
                     "Try Again",
                     format!("{} {terms}", claude.detail.clone().unwrap_or_default()).trim().to_owned(),
                 ),
@@ -1475,6 +1483,10 @@ impl Backend {
                     "providers.openai.sign-out" => accounts.disconnect(Provider::Chatgpt),
                     "providers.claude.sign-in" => accounts.connect(Provider::Claude),
                     "providers.claude.sign-out" => accounts.disconnect(Provider::Claude),
+                    // Try Again on a fault asks the runtime again: a saved
+                    // sign-in stays saved while its runtime comes back.
+                    "providers.openai.retry" => accounts.refresh(Provider::Chatgpt),
+                    "providers.claude.retry" => accounts.refresh(Provider::Claude),
                     // Cancel stops the sign-in or download; it signs nobody out.
                     "providers.openai.cancel" => accounts.cancel(Provider::Chatgpt),
                     "providers.claude.cancel" => accounts.cancel(Provider::Claude),

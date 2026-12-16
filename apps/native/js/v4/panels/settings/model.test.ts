@@ -324,6 +324,36 @@ test("a published account row replaces the disabled catalogue row and performs i
     { type: "row", id: "account.chatgpt", action: "account.connect" },
   ]);
 });
+test("a sign-in waiting on the browser performs Cancel and Open Sign-In Page, and nothing else", async () => {
+  const { model, actions } = fixture();
+  model.publish(
+    publication({
+      revision: 2,
+      rows: [
+        {
+          id: "providers.claude",
+          section: "providers",
+          group: "Anthropic (Claude Code)",
+          label: "Sign in with Claude",
+          control: "action",
+          action: "providers.claude.cancel",
+          actionLabel: "Cancel",
+          secondaryAction: "providers.claude.open-sign-in",
+          secondaryActionLabel: "Open Sign-In Page",
+        },
+      ],
+    }),
+  );
+  for (const action of ["providers.claude.open-sign-in", "providers.claude.cancel"])
+    expect(await model.perform({ type: "row", id: "providers.claude", action })).toBe(true);
+  expect(
+    await model.perform({ type: "row", id: "providers.claude", action: "providers.claude.sign-out" }),
+  ).toBe(false);
+  expect(actions).toEqual([
+    { type: "row", id: "providers.claude", action: "providers.claude.open-sign-in" },
+    { type: "row", id: "providers.claude", action: "providers.claude.cancel" },
+  ]);
+});
 test("secure input cannot be persisted or published through ordinary row writes", async () => {
   const { model, actions, requests } = fixture();
   expect(await model.write("account.key", "synthetic-key")).toBe(false);
