@@ -2,8 +2,8 @@
 //! script's result, and its sound: the sound itself (one WAV) for a model
 //! that hears, what was said and where it sounds for one that doesn't;
 //! within a watch's, a script's and a conversation's caps, and never
-//! failing on transcription. Synthetic fixtures only: no provider, window
-//! or user's profile.
+//! failing on transcription. pm.review goes on when transcription fails.
+//! Synthetic fixtures only: no provider, window or user's profile.
 use base64::Engine as _;
 use pm_kernel::{MediaCommand, Origin};
 use pm_mcp::media_tools::{FrameRequest, MediaSource, Probe, SheetRequest, Sound, SoundRequest};
@@ -450,4 +450,25 @@ fn a_watch_names_what_it_takes() {
         assert_eq!(reply["ok"], false, "{script}: {reply}");
         assert!(reply["error"].as_str().unwrap_or_default().contains(says), "{script}: {reply}");
     }
+}
+
+/// pm.review with transcription failing: the checks on words are left out
+/// and said, and the rest of the review stands.
+#[test]
+fn review_goes_on_when_transcription_fails() {
+    let refused = Error {
+        code: "invalid_request".into(),
+        message: "Powermove Cloud answered but couldn’t transcribe right now (transcription unavailable). The problem is on Powermove’s side, not your connection.".into(),
+        backing: None,
+    };
+    let f = Fixture::new(Some(refused));
+    let (_, reply) = f.run(CLAUDE, "return await pm.review({ frames: false, loudness: false });");
+    let r = &reply["value"];
+    assert!(r["verdict"].as_str().unwrap().ends_with("; cuts inside words not checked (transcription failed)"), "{r}");
+    let unchecked = r["unchecked"][0].as_str().unwrap();
+    assert!(
+        unchecked.starts_with("Cuts inside words and the joins: transcription failed (Powermove Cloud answered but couldn’t transcribe right now"),
+        "{unchecked}"
+    );
+    assert!(r["findings"].is_array());
 }

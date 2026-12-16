@@ -84,7 +84,7 @@ declare namespace pm {
   /** Watch a span as a person does: its frames in time order, handed back with the script's result (each after a line with its time), and its sound. A model that hears gets the sound itself (16 kHz mono WAV after the frames, at most 120 s a watch); one that doesn't gets what was said (`transcript`, kept per media file, never waited on past 20 s) and where it holds speech, music and silence (`sound`). `heard` and `why` say what reached you. Use it to judge timing, motion, delivery and sound together; pm.look for a still you mean to compare. */
   /** `of`: a clip (composition time: its own picture and sound as it plays there), a media file (source time), or "composition" (what the person sees and hears). Without `fps` it takes the fastest rate whose frames fit (a 9 s clip at 3 fps is 27 frames; a minute at 0.75 fps). At most 48 frames a watch (32 where frames come four to a contact sheet, as on Claude and Aero, each cell stamped with its time) and 96 (48) frames and 240 s of sound a script; at most 10 minutes a watch, and 12 minutes of sound a conversation (then what was said). Never fails on sound or transcription: what it couldn't hear is said in `why` and `left`. */
   function watch(of: MediaSource | "composition", options?: WatchOptions): Promise<Watch>;
-  /** Check the edit like an editor before delivery: flash frames, blank or offline spans, jump cuts (same footage, same framing), vertical captions outside the safe zone, cuts inside words (parallel transcription, skips music-only clips), rendered mix loudness (LUFS, true peak, LRA) and clipping, clips past their media; each problem with a frame to look at. Pass `transcript: false` to skip cut-in-word checks; failures are thrown rather than swallowed. */
+  /** Check the edit like an editor before delivery: flash frames, blank or offline spans, jump cuts (same footage, same framing), vertical captions outside the safe zone, cuts inside words (parallel transcription, skips music-only clips), rendered mix loudness (LUFS, true peak, LRA) and clipping, clips past their media; each problem with a frame to look at. Pass `transcript: false` to skip cut-in-word checks. Transcription that fails (no speech model, the cloud refusing) skips them too, said in the verdict and `unchecked`; other failures are thrown rather than swallowed. */
   function review(options?: ReviewOptions): Promise<Review>;
   /** A video or audio clip (the same as pm.layers.isClip): `(await pm.layers.list()).filter(pm.isClip)`, or `pm.layers.list({ clips: true })`. */
   function isClip<L extends Layer>(layer: L): layer is L & ClipLayer;
@@ -951,6 +951,8 @@ interface Review {
   verdict: string;
   /** What blocks: the joins ranked blocking (joinRanks.blocking: a join with a blocking finding at it is one) plus blocking findings at no join. A review of some joins (`joins`) counts only those. */
   blocking: number;
+  /** What this review couldn't check, and why (transcription failed: cuts inside words and the joins went unchecked). */
+  unchecked?: string[];
   /** With `joins`: how many joins were reviewed, and findings away from them (not counted in the totals; listed in `outside`). */
   scope?: { joins: number; heard: number; outside: number; outsideBlocking?: number; note?: string };
   outside?: { kind: string; rank: string; time: Seconds | null; message: string }[];

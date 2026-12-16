@@ -7035,6 +7035,16 @@
       // never silently swallow transcription failures into empty lists.
       let joins = [];
       let listened;
+      // Transcription that fails (no speech model, the cloud refusing)
+      // leaves the checks on words unchecked, said in the verdict and
+      // `unchecked`, never fails the whole review (PMV-3: a day of failed
+      // cloud transcription failed every review).
+      const unheard = [];
+      const unread = (e) => {
+        let why = String(e?.message ?? e).replace(/^.*?Error: /, "").replace(/^Call #\d+ \([^,]+, args [\s\S]*?\): /, "");
+        try { const j = JSON.parse(why); if (j?.status === "model-required") why = "no speech model can transcribe it on this Mac yet (Settings › Transcription)"; } catch { /* plain words */ }
+        if (!unheard.includes(why)) unheard.push(why);
+      };
       if ((o.transcript !== false || o.listen === true) && sound.length) {
         const beds = Array.isArray(safeStateGet("__music_beds")) ? safeStateGet("__music_beds") : [];
         const audioOnlyIds = sound.filter((c) => c.type === "audio").map((c) => c.id);
@@ -7047,13 +7057,14 @@
         const uniqueAssets = [...new Set(speechClips.map((c) => c.assetId))];
         // The dialogue read's words (aligned and brought to the measured
         // sound), the same edges tighten, cut and the gate use.
-        const transcribed = await Promise.all(uniqueAssets.map(async (assetId) => [assetId, await dialogueWords(assetId)]));
+        const transcribed = await Promise.all(uniqueAssets.map(async (assetId) => { try { return [assetId, await dialogueWords(assetId)]; } catch (e) { unread(e); return [assetId, []]; } }));
         const wordsByAsset = new Map(transcribed);
         // Every join as heard (pause, edge in a sounding word, voice entry,
         // doubled words): at a join its audit is the one verdict on a cut in
         // a word; edges with no join beside them are checked below on the
         // same dialogue words.
-        const read = await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), ...(o.listen === true ? { listen: true } : {}), ...(hearAt ? { at: hearAt } : {}) });
+        let read = {};
+        try { read = await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), ...(o.listen === true ? { listen: true } : {}), ...(hearAt ? { at: hearAt } : {}) }); } catch (e) { unread(e); }
         joins = (read.joins ?? []).filter((j) => !hearAt || hearAt.some((t) => Math.abs(j.at - t) < 0.02));
         if (read.listened) {
           listened = read.listened;
@@ -7249,8 +7260,9 @@
       return {
         ...(cached.length ? { cached } : {}),
         ok: blocking === 0,
-        verdict: (blocking ? `${blocking} blocking problem${blocking === 1 ? "" : "s"} to fix (${byRank("blocking")} at joins)` : counted.length || byRank("listen") ? `nothing blocking; ${counted.length + byRank("listen")} worth a listen` : "nothing to fix") + (hearAt ? ` in the ${hearAt.length} join${hearAt.length === 1 ? "" : "s"} asked` : ""),
+        verdict: (blocking ? `${blocking} blocking problem${blocking === 1 ? "" : "s"} to fix (${byRank("blocking")} at joins)` : counted.length || byRank("listen") ? `nothing blocking; ${counted.length + byRank("listen")} worth a listen` : "nothing to fix") + (hearAt ? ` in the ${hearAt.length} join${hearAt.length === 1 ? "" : "s"} asked` : "") + (unheard.length ? "; cuts inside words not checked (transcription failed)" : ""),
         blocking,
+        ...(unheard.length ? { unchecked: [`Cuts inside words and the joins: transcription failed (${unheard.join("; ")}). Watch the joins instead (pm.watch), or fix transcription and review again.`] } : {}),
         ...(hearAt ? { scope: { joins: hearAt.length, heard: joins.length, outside: scopedOut.length, ...(scopedOut.length ? { outsideBlocking: scopedOut.filter((f) => f.rank === "blocking").length, note: "Findings away from the joins asked (outside) are not counted in this review's totals: review without joins for the whole edit." } : {}) } } : {}),
         ...(joins.length ? { joinRanks: { blocking: byRank("blocking"), listen: byRank("listen"), info: byRank("info"), clean: byRank("clean") } } : {}),
         composition: currentCompId(),
