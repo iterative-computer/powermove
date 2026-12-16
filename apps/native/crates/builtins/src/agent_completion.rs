@@ -174,13 +174,16 @@ fn failures(report: &Value) -> Vec<String> {
 /// The turn that fixes failed checks: the admitted request, never the
 /// current picker settings, continuing the run's session when it has one.
 /// Only the real window is attached, for interface work; composition
-/// frames are the run's to render when it needs them.
+/// frames are the run's to render when it needs them. What the person said
+/// as the turn ran (`live`: the words and images each direction was sent
+/// with) is only in its session: a new one is told it too.
 fn repair_request(
     original: &Request,
     session: Option<&str>,
     report: &mut Value,
     pass: u8,
     memory: &str,
+    live: &[(String, Vec<String>)],
 ) -> Result<(Request, Option<Resume>), String> {
     use base64::Engine;
     let images = report.as_object_mut().and_then(|v| v.remove("images"));
@@ -232,11 +235,22 @@ fn repair_request(
             (false, _) => String::new(),
         }
     );
-    // A new session starts from what the project remembers now.
+    // A new session starts from what the project remembers now. It is also
+    // what runs when the provider can't resume the session after all.
+    let directions = live
+        .iter()
+        .map(|(text, _)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     request.prompt = pm_agents::context::with_memory(
         &format!(
-            "{brief}\nYour earlier session isn't available: read the project's current state before editing.\n\nORIGINAL REQUEST CONTEXT\n{}",
-            &original.prompt
+            "{brief}\nYour earlier session isn't available: read the project's current state before editing.\n\nORIGINAL REQUEST CONTEXT\n{}{}",
+            &original.prompt,
+            if directions.is_empty() {
+                String::new()
+            } else {
+                format!("\n\nNEW DIRECTION\n{directions}")
+            }
         ),
         memory,
     );
@@ -255,6 +269,7 @@ fn repair_request(
                 .any(|dir| std::path::Path::new(path).starts_with(dir))
         })
         .cloned()
+        .chain(live.iter().flat_map(|(_, images)| images.iter().cloned()))
         .chain(captured)
         .collect();
     // Composition editor sessions are ephemeral: nothing to continue.
@@ -413,6 +428,7 @@ pub(crate) fn poll(
                                     &mut report,
                                     run.repairs,
                                     &memory,
+                                    &state.runs.live_directions(&id),
                                 )
                             })
                         .and_then(|(request, resume)| {
@@ -639,7 +655,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut report = json!({"revision":9,"changed":true,"errors":["Imported asset a1: not ready",{"id":"glow","health":{"state":"error"}}],"images":frames,"interface":{"changed":false}});
         let (repair, resume) =
-            repair_request(&original, Some("thread-7"), &mut report, 1, "").unwrap();
+            repair_request(&original, Some("thread-7"), &mut report, 1, "", &[]).unwrap();
         let resume = resume.unwrap();
         assert_eq!(resume.session, "thread-7");
         assert!(resume.prompt.starts_with("POWERMOVE CHECKS"));
@@ -671,7 +687,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let original = original(root.path());
         let mut report = json!({"changed":true,"errors":["The run changed the interface"],"images":[{"data":"AA==","mimeType":"image/png","surface":"window"},{"data":"AA==","mimeType":"image/png"}],"interface":{"changed":true}});
-        let (repair, resume) = repair_request(&original, None, &mut report, 2, "").unwrap();
+        let (repair, resume) = repair_request(&original, None, &mut report, 2, "", &[]).unwrap();
         assert!(resume.is_none());
         assert_eq!(repair.images.len(), 2);
         assert_eq!(repair.images[0], original.images[0]);
@@ -691,7 +707,7 @@ mod tests {
         ];
         // The window couldn't be captured: nothing says one is attached.
         let mut report = json!({"changed":true,"errors":["The run changed the interface"],"images":[{"data":"AA==","mimeType":"image/png"}],"interface":{"changed":true}});
-        let (repair, _) = repair_request(&original, None, &mut report, 1, "").unwrap();
+        let (repair, _) = repair_request(&original, None, &mut report, 1, "", &[]).unwrap();
         assert_eq!(repair.images, [reference.to_string_lossy().into_owned()]);
         assert!(!repair.prompt.contains("attached image"));
         assert!(repair.prompt.contains("couldn't be captured"));
@@ -705,16 +721,17 @@ mod tests {
         original.prompt = "THREAD CONTEXT\nEarlier\n\nUSER REQUEST\nWarmer".into();
         let memory = "\n\nPROJECT MEMORY (kept)\nRules:\n- Keep the guitar bed [m1]";
         let failed = || json!({"changed":true,"errors":["Final frames: render failed."]});
-        let (repair, resume) = repair_request(&original, None, &mut failed(), 1, memory).unwrap();
+        let (repair, resume) =
+            repair_request(&original, None, &mut failed(), 1, memory, &[]).unwrap();
         assert!(resume.is_none());
         let at = repair.prompt.find("PROJECT MEMORY").unwrap();
         assert!(at < repair.prompt.rfind("\n\nUSER REQUEST\nWarmer").unwrap());
         // Memory turned off: nothing of it.
-        let (repair, _) = repair_request(&original, None, &mut failed(), 1, "").unwrap();
+        let (repair, _) = repair_request(&original, None, &mut failed(), 1, "", &[]).unwrap();
         assert!(!repair.prompt.contains("PROJECT MEMORY"));
         // A session that continues was sent it with the run.
         let (_, resume) =
-            repair_request(&original, Some("019b"), &mut failed(), 1, memory).unwrap();
+            repair_request(&original, Some("019b"), &mut failed(), 1, memory, &[]).unwrap();
         assert!(!resume.unwrap().prompt.contains("PROJECT MEMORY"));
     }
     /// Subagent 3: a repair continued the run's session even after a note
@@ -760,6 +777,42 @@ mod tests {
                 .contains("signed out or into another account")
         );
         assert_eq!(other.session.as_deref(), Some("old-session"));
+    }
+    /// Subagent 3, rounds three and four: a repair that had to start a new
+    /// session (a note it was sent removed, an editor run, or a provider
+    /// that wouldn't resume the session after all) got only the original
+    /// request, undoing what the person said as the turn ran.
+    #[test]
+    fn a_repair_in_a_new_session_is_told_what_the_turn_was_told_live() {
+        let root = tempfile::tempdir().unwrap();
+        let original = original(root.path());
+        let failed = || json!({"changed":true,"errors":["Final frames: render failed."]});
+        let window = json!({"changed":true,"errors":["The run changed the interface"],"images":[{"data":"AA==","mimeType":"image/png","surface":"window"}],"interface":{"changed":true}});
+        let live = [
+            ("Make it blue".to_owned(), vec!["blue.png".to_owned()]),
+            ("Then darker".to_owned(), vec![]),
+        ];
+        let (repair, resume) =
+            repair_request(&original, Some("019b"), &mut failed(), 1, "", &live).unwrap();
+        // The session it continues heard them as they were said.
+        assert!(!resume.unwrap().prompt.contains("Make it blue"));
+        // A new one is told them after the request, in order, with their
+        // images.
+        let request = repair.prompt.find(&original.prompt).unwrap();
+        let said = repair
+            .prompt
+            .find("\n\nNEW DIRECTION\nMake it blue\n\nThen darker")
+            .unwrap();
+        assert!(said > request);
+        assert_eq!(repair.images, ["original.png", "blue.png"]);
+        // The window stays the last image, as the brief says.
+        let (repair, _) =
+            repair_request(&original, None, &mut window.clone(), 1, "", &live).unwrap();
+        assert_eq!(repair.images.len(), 3);
+        assert!(repair.images[2].ends_with("1-window.png"));
+        // Nothing said live: nothing added.
+        let (repair, _) = repair_request(&original, None, &mut failed(), 1, "", &[]).unwrap();
+        assert!(!repair.prompt.contains("NEW DIRECTION"));
     }
     /// Subagent 3: a direction sent while checks ran restarted the turn,
     /// yet the replaced turn's check and session stayed with the run; and a

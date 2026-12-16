@@ -20,6 +20,8 @@ struct PendingAction {
     effect: Option<u64>,
     restart: Option<ContinueRun>,
     composer: Option<Effect>,
+    /// A composer direction going in live: the words and images it sent.
+    direction: Option<(String, Vec<String>)>,
     pending: Receiver<bool>,
     result: Option<bool>,
 }
@@ -28,6 +30,10 @@ struct Running {
     original: String,
     attachments: Vec<serde_json::Value>,
     directions: Vec<String>,
+    /// Directions from the composer that went in live since the host last
+    /// restarted or steered the run (`steer`), as they were sent: the
+    /// request the host holds for the turn doesn't carry them.
+    live: Vec<(String, Vec<String>)>,
     handle: Handle,
     sequence: u64,
     pending: Option<Event>,
@@ -172,6 +178,7 @@ impl ProviderRuns {
                 _ => vec![],
             },
             directions: vec![],
+            live: vec![],
             handle,
             sequence: 0,
             pending: None,
@@ -270,6 +277,15 @@ impl ProviderRuns {
         if let Some(running) = self.live_mut(run).filter(|r| r.held.is_some()) {
             running.release = true;
         }
+    }
+    /// Directions the run took from the composer live, as they were sent,
+    /// that the request the host holds for its turn doesn't carry: a new
+    /// session for the turn needs them.
+    pub fn live_directions(&self, run: &str) -> Vec<(String, Vec<String>)> {
+        self.runs
+            .iter()
+            .find(|r| r.target.run.as_deref() == Some(run))
+            .map_or_else(Vec::new, |r| r.live.clone())
     }
     /// A held turn the host has settled (`complete`), until its completion
     /// is delivered and saved: its checks are done and its session kept, so
@@ -455,6 +471,7 @@ impl ProviderRuns {
                         result: None,
                         restart: Some(restart),
                         composer: None,
+                        direction: None,
                     })
                 }
                 Err(TrySendError::Full(_)) => return Err(Error::Busy),
@@ -465,6 +482,7 @@ impl ProviderRuns {
             running.attachments.extend(attachments.clone());
         }
         running.directions.push(direction);
+        running.live.clear();
         self.ended
             .retain(|(run, _)| Some(run) != effect.target.run.as_ref());
         self.finalizing
@@ -481,6 +499,7 @@ impl ProviderRuns {
         prompt: String,
         images: Vec<String>,
     ) -> Result<()> {
+        let direction = (prompt.clone(), images.clone());
         if let Some(run) = effect.target.run.as_deref()
             && self.live_steerable(run)
             && let Some(running) = self
@@ -497,6 +516,7 @@ impl ProviderRuns {
                 effect: None,
                 restart: None,
                 composer: Some(effect.clone()),
+                direction: Some(direction),
                 pending,
                 result: None,
             });
@@ -636,6 +656,7 @@ impl ProviderRuns {
                     effect: ack.then_some(effect.id),
                     restart: None,
                     composer: effect.has_composer_submission().then(|| effect.clone()),
+                    direction: None,
                     pending,
                     result: None,
                 });
@@ -693,6 +714,7 @@ impl ProviderRuns {
                             {
                                 running.directions.push(text.clone());
                                 running.attachments.extend(attachments.clone());
+                                running.live.extend(action.direction.take());
                             }
                             panel.settle_direction(effect, now)?;
                         } else {
