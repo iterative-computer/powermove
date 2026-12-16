@@ -27,12 +27,26 @@ pub struct Options {
     pub mcp_servers: Vec<Value>,
 }
 
-/// A held `session/request_permission` request waiting for the person's answer.
-struct Held {
-    rpc: Value,
-    allow_once: Option<String>,
-    allow_always: Option<String>,
-    reject: Option<String>,
+/// A held permission or question request waiting for the person's answer.
+enum Held {
+    Permission {
+        rpc: Value,
+        allow_once: Option<String>,
+        allow_always: Option<String>,
+        reject: Option<String>,
+    },
+    Elicitation {
+        rpc: Value,
+        fields: Vec<ElicitationField>,
+    },
+}
+
+struct ElicitationField {
+    key: String,
+    title: String,
+    options: Vec<(Value, String)>,
+    multi: bool,
+    other: Option<String>,
 }
 
 pub struct Client {
@@ -328,6 +342,68 @@ fn path_outside_workspace(raw: &Value, cwd: &str) -> bool {
     outside
 }
 
+fn elicitation_choices(value: &Value) -> Vec<(Value, String)> {
+    let mut out = Vec::new();
+    let entries = value["oneOf"]
+        .as_array()
+        .or_else(|| value["anyOf"].as_array());
+    if let Some(entries) = entries {
+        for entry in entries {
+            let label = entry["title"]
+                .as_str()
+                .or_else(|| entry["const"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(label) = label else {
+                continue;
+            };
+            let choice = entry.get("const").cloned().unwrap_or_else(|| json!(label));
+            if !out.iter().any(|(_, existing)| existing == label) {
+                out.push((choice, label.to_owned()));
+            }
+        }
+    } else if let Some(entries) = value["enum"].as_array() {
+        for entry in entries {
+            let Some(label) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if !out.iter().any(|(_, existing)| existing == label) {
+                out.push((json!(label), label.to_owned()));
+            }
+        }
+    }
+    out
+}
+fn elicitation_fields(schema: &Value) -> Vec<ElicitationField> {
+    let Some(properties) = schema["properties"].as_object() else {
+        return vec![];
+    };
+    let mut fields = Vec::new();
+    for (key, property) in properties {
+        if key.ends_with("_other") && properties.contains_key(&key[..key.len() - 6]) {
+            continue;
+        }
+        let other_key = format!("{key}_other");
+        let other = properties.contains_key(&other_key).then_some(other_key);
+        let multi = property["type"] == "array";
+        let source = if multi { &property["items"] } else { property };
+        let title = property["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key)
+            .to_owned();
+        fields.push(ElicitationField {
+            key: key.clone(),
+            title,
+            options: elicitation_choices(source),
+            multi,
+            other,
+        });
+    }
+    fields
+}
+
 impl Client {
     pub fn new(options: Options, authority: Authority) -> Result<Self, String> {
         if let Some(model) = options.model.as_deref().filter(|m| !m.is_empty())
@@ -393,7 +469,8 @@ impl Client {
                 "protocolVersion": 1,
                 "clientCapabilities": {
                     "fs": {"readTextFile": false, "writeTextFile": false},
-                    "terminal": false
+                    "terminal": false,
+                    "elicitation": {"form": true}
                 },
                 "clientInfo": {"name": "powermove", "title": "Powermove", "version": env!("CARGO_PKG_VERSION")}
             }),
@@ -494,10 +571,14 @@ impl Client {
         self.done = true;
         let mut e = Effects::default();
         for (_, held) in std::mem::take(&mut self.held) {
+            let (rpc, result) = match held {
+                Held::Permission { rpc, .. } => (rpc, json!({"outcome": {"outcome": "cancelled"}})),
+                Held::Elicitation { rpc, .. } => (rpc, json!({"action": "cancel"})),
+            };
             e.outgoing.push(json!({
                 "jsonrpc": "2.0",
-                "id": held.rpc,
-                "result": {"outcome": {"outcome": "cancelled"}}
+                "id": rpc,
+                "result": result
             }));
         }
         self.approvals.close(&self.run);
@@ -556,23 +637,89 @@ impl Client {
         answers: &BTreeMap<String, Vec<String>>,
     ) -> Option<Effects> {
         let held = self.held.remove(item)?;
-        let (allowed, _) = self.approvals.decide(
-            &self.run,
-            answers.get("decision").map(Vec::as_slice).unwrap_or(&[]),
-        );
-        // "Allow for this run" stays in Powermove's in-memory Approvals:
-        // Antigravity's allow_always would save a durable project rule.
-        let option = if allowed {
-            held.allow_once.or(held.allow_always)
-        } else {
-            held.reject
-        };
-        let result = match option {
-            Some(option_id) => json!({"outcome": {"outcome": "selected", "optionId": option_id}}),
-            None => json!({"outcome": {"outcome": "cancelled"}}),
+        let (rpc, result) = match held {
+            Held::Permission {
+                rpc,
+                allow_once,
+                allow_always,
+                reject,
+            } => {
+                let (allowed, _) = self.approvals.decide(
+                    &self.run,
+                    answers.get("decision").map(Vec::as_slice).unwrap_or(&[]),
+                );
+                // "Allow for this run" stays in Powermove's in-memory Approvals:
+                // Antigravity's allow_always would save a durable project rule.
+                let option = if allowed {
+                    allow_once.or(allow_always)
+                } else {
+                    reject
+                };
+                let result = match option {
+                    Some(option_id) => {
+                        json!({"outcome": {"outcome": "selected", "optionId": option_id}})
+                    }
+                    None => json!({"outcome": {"outcome": "cancelled"}}),
+                };
+                (rpc, result)
+            }
+            Held::Elicitation { rpc, fields } => {
+                let mut content = serde_json::Map::new();
+                for field in &fields {
+                    let given = answers.get(&field.key).map(Vec::as_slice).unwrap_or(&[]);
+                    let mut selected: Vec<Value> = Vec::new();
+                    let mut other: Vec<String> = Vec::new();
+                    for answer in given.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        if let Some((value, _)) =
+                            field.options.iter().find(|(_, label)| label == answer)
+                        {
+                            if field.multi {
+                                if !selected.contains(value) {
+                                    selected.push(value.clone());
+                                }
+                            } else if selected.is_empty() {
+                                selected.push(value.clone());
+                            }
+                        } else {
+                            other.push(answer.to_owned());
+                        }
+                    }
+                    if field.multi {
+                        if let Some(key) = &field.other {
+                            content.insert(field.key.clone(), Value::Array(selected.clone()));
+                            if !other.is_empty() {
+                                content.insert(key.clone(), json!(other.join(", ")));
+                            }
+                        } else if !other.is_empty() {
+                            let mut values = selected;
+                            values.push(json!(other.join(", ")));
+                            content.insert(field.key.clone(), Value::Array(values));
+                        } else {
+                            content.insert(field.key.clone(), Value::Array(selected));
+                        }
+                    } else {
+                        if let Some(value) = selected.first() {
+                            content.insert(field.key.clone(), value.clone());
+                        }
+                        if let Some(key) = &field.other {
+                            if !other.is_empty() {
+                                content.insert(key.clone(), json!(other.join(", ")));
+                            }
+                        } else if let Some(text) = other.first() {
+                            content.insert(field.key.clone(), json!(text));
+                        }
+                    }
+                }
+                let result = if content.is_empty() {
+                    json!({"action": "decline"})
+                } else {
+                    json!({"action": "accept", "content": Value::Object(content)})
+                };
+                (rpc, result)
+            }
         };
         Some(Effects {
-            outgoing: vec![json!({"jsonrpc": "2.0", "id": held.rpc, "result": result})],
+            outgoing: vec![json!({"jsonrpc": "2.0", "id": rpc, "result": result})],
             ..Effects::default()
         })
     }
@@ -582,6 +729,72 @@ impl Client {
             "id": id,
             "result": {"outcome": outcome}
         }));
+    }
+    fn respond_action(&mut self, e: &mut Effects, id: &Value, action: &str) {
+        e.outgoing.push(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {"action": action}
+        }));
+    }
+    fn elicitation(&mut self, id: &Value, params: &Value, e: &mut Effects) {
+        if self.done {
+            self.respond_action(e, id, "cancel");
+            return;
+        }
+        let fields = elicitation_fields(&params["requestedSchema"]);
+        if fields.is_empty() {
+            self.respond_action(e, id, "decline");
+            return;
+        }
+        let item =
+            id_string(id).map_or_else(|| "elicitation".into(), |s| format!("elicitation-{s}"));
+        if self.held.contains_key(&item) {
+            return;
+        }
+        let questions = fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                let mut question = json!({
+                    "id": field.key,
+                    "header": if fields.len() == 1 {
+                        "Question".to_owned()
+                    } else {
+                        format!("Question {}", index + 1)
+                    },
+                    "question": field.title,
+                    "options": field
+                        .options
+                        .iter()
+                        .map(|(_, label)| json!({"label": label, "description": ""}))
+                        .collect::<Vec<_>>(),
+                    "allowOther": true,
+                    "secret": false,
+                });
+                if field.multi {
+                    question["multiSelect"] = json!(true);
+                }
+                question
+            })
+            .collect::<Vec<_>>();
+        e.trace(
+            &self.run,
+            json!({
+                "kind": "question",
+                "itemId": item,
+                "transport": "reply",
+                "blocking": true,
+                "questions": questions
+            }),
+        );
+        self.held.insert(
+            item,
+            Held::Elicitation {
+                rpc: id.clone(),
+                fields,
+            },
+        );
     }
     fn select(&mut self, e: &mut Effects, id: &Value, option: Option<String>) {
         let outcome = match option {
@@ -688,7 +901,7 @@ impl Client {
                 e.trace(&self.run, question_card(&item, &title, &detail, reason));
                 self.held.insert(
                     item,
-                    Held {
+                    Held::Permission {
                         rpc: id.clone(),
                         allow_once,
                         allow_always,
@@ -806,6 +1019,7 @@ impl Client {
             if let Some(id) = v.get("id") {
                 match v["method"].as_str().unwrap_or_default() {
                     "session/request_permission" => self.permission(id, &v["params"], &mut e),
+                    "elicitation/create" => self.elicitation(id, &v["params"], &mut e),
                     _ => e.outgoing.push(json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -917,6 +1131,10 @@ mod tests {
     fn ready(client: &mut Client) -> Effects {
         let start = client.start();
         assert_eq!(start[0]["method"], "initialize");
+        assert_eq!(
+            start[0]["params"]["clientCapabilities"]["elicitation"]["form"],
+            true
+        );
         let initialized =
             client.receive(json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}));
         assert_eq!(initialized.outgoing[0]["method"], "session/new");
@@ -1148,5 +1366,118 @@ mod tests {
             Some(Event::Completed { result: RunResult::Failure { error, cancelled: false, .. }, .. })
                 if error.contains("model unavailable")
         ));
+    }
+    #[test]
+    fn elicitation_question_card_accepts_choices_and_free_text() {
+        let mut client = client(Access::Editor);
+        let _ = ready(&mut client);
+        let held = client.receive(json!({
+            "jsonrpc":"2.0","id":"9","method":"elicitation/create",
+            "params":{
+                "sessionId":"ses_1",
+                "toolCallId":"call_1",
+                "mode":"form",
+                "message":"The agent has 2 questions.",
+                "requestedSchema":{
+                    "type":"object",
+                    "properties":{
+                        "q1":{"type":"string","title":"Which drink?","oneOf":[
+                            {"const":"1","title":"Coffee"},
+                            {"const":"2","title":"Tea"}
+                        ]},
+                        "q1_other":{"type":"string","title":"Other","description":"Optional free-form answer to: Which drink?"},
+                        "q2":{"type":"array","title":"Which toppings?","items":{"anyOf":[
+                            {"const":"1","title":"Boba"},
+                            {"const":"2","title":"Whipped cream"}
+                        ]}},
+                        "q2_other":{"type":"string","title":"Other"}
+                    }
+                }
+            }
+        }));
+        assert!(held.events.iter().any(|event| matches!(
+            event,
+            Event::Trace { value, .. }
+                if value["kind"] == "question"
+                    && value["itemId"] == "elicitation-9"
+                    && value["questions"][0]["id"] == "q1"
+                    && value["questions"][1]["multiSelect"] == true
+                    && value["questions"][1]["options"][1]["label"] == "Whipped cream"
+        )));
+        let answered = client
+            .answer(
+                "elicitation-9",
+                &BTreeMap::from([
+                    ("q1".to_string(), vec!["Coffee".to_string()]),
+                    (
+                        "q2".to_string(),
+                        vec!["Whipped cream".to_string(), "Sprinkles".to_string()],
+                    ),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(answered.outgoing[0]["id"], "9");
+        assert_eq!(answered.outgoing[0]["result"]["action"], "accept");
+        assert_eq!(answered.outgoing[0]["result"]["content"]["q1"], "1");
+        assert_eq!(
+            answered.outgoing[0]["result"]["content"]["q2"],
+            json!(["2"])
+        );
+        assert_eq!(
+            answered.outgoing[0]["result"]["content"]["q2_other"],
+            "Sprinkles"
+        );
+    }
+
+    #[test]
+    fn elicitation_free_text_declines_on_skip_and_cancels_with_run() {
+        let schema = json!({
+            "type":"object",
+            "properties":{
+                "q1":{"type":"string","title":"Favorite drink?","oneOf":[
+                    {"const":"1","title":"Coffee"},
+                    {"const":"2","title":"Tea"}
+                ]},
+                "q1_other":{"type":"string","title":"Other"}
+            }
+        });
+        let mut client = client(Access::Project);
+        let _ = ready(&mut client);
+        let _ = client.receive(json!({
+            "jsonrpc":"2.0","id":"10","method":"elicitation/create",
+            "params":{"sessionId":"ses_1","requestedSchema":schema}
+        }));
+        let answered = client
+            .answer(
+                "elicitation-10",
+                &BTreeMap::from([("q1".to_string(), vec!["Mango juice".to_string()])]),
+            )
+            .unwrap();
+        assert_eq!(answered.outgoing[0]["result"]["action"], "accept");
+        assert_eq!(
+            answered.outgoing[0]["result"]["content"]["q1_other"],
+            "Mango juice"
+        );
+        assert!(
+            answered.outgoing[0]["result"]["content"]
+                .get("q1")
+                .is_none()
+        );
+        let _ = client.receive(json!({
+            "jsonrpc":"2.0","id":"11","method":"elicitation/create",
+            "params":{"sessionId":"ses_1","requestedSchema":schema}
+        }));
+        let skipped = client.answer("elicitation-11", &BTreeMap::new()).unwrap();
+        assert_eq!(skipped.outgoing[0]["result"]["action"], "decline");
+        let _ = client.receive(json!({
+            "jsonrpc":"2.0","id":"12","method":"elicitation/create",
+            "params":{"sessionId":"ses_1","requestedSchema":schema}
+        }));
+        let cancelled = client.cancel("run").unwrap();
+        assert!(
+            cancelled.outgoing.iter().any(|message| {
+                message["id"] == "12" && message["result"]["action"] == "cancel"
+            })
+        );
     }
 }

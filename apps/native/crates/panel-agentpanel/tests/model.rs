@@ -1571,7 +1571,7 @@ fn an_effort_is_carried_to_a_new_model_that_takes_it_else_its_default() {
 
 #[test]
 fn citations_survive_save_reopen_and_send_structured_context() {
-    for provider in ["chatgpt", "claude", "compatible"] {
+    for provider in ["chatgpt", "claude", "antigravity", "compatible"] {
         let mut store = Memory::default();
         store.values.insert("agentThreads.p".into(), json!({"version":1,"activeId":"t","threads":[{"id":"t","provider":provider,"conversation":[],"composerDraft":"","attachments":[]}]}));
         let mut p = Panel::load(&mut store, "p", "t", 0).unwrap();

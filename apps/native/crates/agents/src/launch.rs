@@ -1158,6 +1158,14 @@ mod antigravity_tests {
             ..Default::default()
         };
         assert_eq!(env.antigravity_binary().as_deref(), Some(fake.as_path()));
+        let agy = Environment {
+            vars: BTreeMap::from([
+                ("AGY_BINARY".into(), fake.display().to_string()),
+                ("PATH".into(), String::new()),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(agy.antigravity_binary().as_deref(), Some(fake.as_path()));
         let missing = Environment {
             vars: BTreeMap::from([("ANTIGRAVITY_BINARY".into(), String::new())]),
             ..Default::default()

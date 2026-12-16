@@ -53,8 +53,10 @@ workers. Access has no Full choice, because no consent alert exists. Question an
 approval cards answer through their own buttons. Antigravity's status comes from
 `agy login --status` and its models from an ACP `session/new` config option; to
 map each model's effort levels it selects each model in that temporary session
-(closed with `session/close`) and reads the returned `thought_level` config
-option. Its picker groups Google and Anthropic models under their upstream
+(closed with `session/close` and removed from Antigravity's conversation
+history), and reads the returned `thought_level` config option. Antigravity runs
+advertise ACP form elicitation so its `ask_question` tool becomes Powermove
+question cards (single/multi-select and free text). Its picker groups Google and Anthropic models under their upstream
 provider and offers a Default effort plus the model's own levels. Antigravity
 runs share the person's installed environment, while Powermove selects the ACP
 session mode by access: Editor stays on Default and the client allows only
@@ -100,7 +102,8 @@ Open:
   home), skips SSE user MCP servers, and only shares Powermove's editing skill
   library under `.agents/skills`, not Claude/Codex user skills. Editor runs gate
   Antigravity's shell/edit tools through ACP permission requests, but read-only
-  provider tools that never ask permission are not blocked by ACP.
+  provider tools that never ask permission are not blocked by ACP. Signing in is
+  done with `agy login` in Terminal; Settings only checks the status again.
 
 The sections below are older dated notes.
 

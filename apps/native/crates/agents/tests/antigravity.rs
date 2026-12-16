@@ -20,6 +20,11 @@ import json, os, sys
 if len(sys.argv) > 1 and sys.argv[1] == "login":
     print("Signed in as person@example.invalid (Google OAuth).")
     sys.exit(0)
+if len(sys.argv) > 1 and sys.argv[1] == "conversations":
+    if os.environ.get("ANTIGRAVITY_RECORD"):
+        with open(os.environ["ANTIGRAVITY_RECORD"] + ".cleanup", "w") as file:
+            file.write(" ".join(sys.argv[1:]))
+    sys.exit(0)
 record = {"configs": [], "session": None}
 model_option = {"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"},{"value":"claude-opus-5-5","name":"Claude Opus 5.5"}]}
 def options(model):
@@ -120,7 +125,7 @@ fn wait_accounts(accounts: &Accounts) {
 #[test]
 fn antigravity_status_and_models_come_from_its_cli_and_acp_session() {
     let temp = Temp::new();
-    let (environment, _) = environment(&temp);
+    let (environment, record) = environment(&temp);
     let accounts = Accounts::new(environment, Arc::new(|_| Ok(())), Arc::new(|| {}));
     accounts.refresh(Provider::Antigravity);
     wait_accounts(&accounts);
@@ -130,6 +135,8 @@ fn antigravity_status_and_models_come_from_its_cli_and_acp_session() {
         status.detail.as_deref(),
         Some("Signed in with Antigravity: person@example.invalid.")
     );
+    let cleanup = fs::read_to_string(record.with_extension("json.cleanup")).unwrap();
+    assert!(cleanup.contains("conversations clean -y ses_1"), "{cleanup}");
     let models = accounts.models(Provider::Antigravity);
     let listed: Vec<_> = models
         .iter()

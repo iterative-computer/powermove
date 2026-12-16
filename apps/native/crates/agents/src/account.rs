@@ -859,7 +859,7 @@ fn antigravity_models(
     cancel: &AtomicBool,
 ) -> Result<Vec<Model>, String> {
     std::fs::create_dir_all(cwd).map_err(|error| error.to_string())?;
-    let mut peer = Peer::start(binary, &["acp"], vars.clone())?;
+    let mut peer = Peer::start_in(binary, &["acp"], vars.clone(), Some(cwd))?;
     let deadline = Instant::now() + timeout;
     let remaining = |cancel: &AtomicBool| -> Result<Duration, String> {
         if cancel.load(Ordering::Acquire) {
@@ -958,6 +958,16 @@ fn antigravity_models(
         "session/close",
         json!({"sessionId": session_id}),
         Duration::from_secs(2),
+    );
+    drop(peer);
+    // `session/new` saves an empty conversation in Antigravity's history;
+    // remove the temporary discovery one so it does not clutter the person's list.
+    let _ = run(
+        binary,
+        &["conversations", "clean", "-y", &session_id],
+        vars,
+        Duration::from_secs(5),
+        cancel,
     );
     Ok(models)
 }
@@ -1384,13 +1394,26 @@ impl Peer {
         args: &[&str],
         vars: BTreeMap<String, String>,
     ) -> Result<Self, String> {
-        let mut child = Command::new(binary)
+        Self::start_in(binary, args, vars, None)
+    }
+    pub(crate) fn start_in(
+        binary: &PathBuf,
+        args: &[&str],
+        vars: BTreeMap<String, String>,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
+        let mut command = Command::new(binary);
+        command
             .args(args)
             .env_clear()
             .envs(vars)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        let mut child = command
             .spawn()
             .map_err(|e| format!("The agent runtime could not be started: {e}"))?;
         let stdin = child.stdin.take().ok_or("Runtime stdin is unavailable")?;
