@@ -1153,6 +1153,74 @@ fn builtin_panels_get_a_higher_heap_ceiling() {
     assert_eq!(f.admission.used(), 0);
 }
 
+fn shared_panels(f: &Fixture) -> (Realm, Realm) {
+    let wake = || -> Arc<dyn Fn() + Send + Sync> { Arc::new(|| {}) };
+    let agent = f.pool.shared_builtin_panel_realm("agent", wake()).unwrap();
+    let easing = f.pool.shared_builtin_panel_realm("easing", wake()).unwrap();
+    assert_eq!(
+        eval(&agent, "globalThis.panel = {updates: 0}; 'mounted'"),
+        "mounted"
+    );
+    assert_eq!(eval(&easing, "'mounted'"), "mounted");
+    (agent, easing)
+}
+#[test]
+fn closing_a_shared_panel_never_ends_another_panels_running_script() {
+    let f = fixture_with(|config| config.watchdog.prompt = Duration::from_secs(5));
+    let (agent, easing) = shared_panels(&f);
+    // The agent panel's update holds the isolate the built-in panels share,
+    // the easing panel's waits for it, and a workspace switch parks easing.
+    let update = agent
+        .eval("(() => { const until = Date.now() + 400; while (Date.now() < until); return String(++panel.updates) })()")
+        .unwrap();
+    thread::sleep(Duration::from_millis(100));
+    let waiting = easing.eval("'easing'").unwrap();
+    thread::sleep(Duration::from_millis(100));
+    close(&easing);
+    drop(waiting);
+    assert_eq!(wait(update).unwrap().value, "1");
+    assert_eq!(eval(&agent, "String(++panel.updates)"), "2");
+    close(&agent);
+}
+#[test]
+fn a_stop_never_waits_on_a_shared_isolate_for_the_next_panels_script() {
+    let f = fixture();
+    let (agent, easing) = shared_panels(&f);
+    // Easing waits on a timer, no script running anywhere, when it closes.
+    let waiting = easing
+        .eval("new Promise((resolve) => setTimeout(resolve, 10_000))")
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    close(&easing);
+    assert!(matches!(
+        wait(waiting),
+        Err(Error::Terminated | Error::Closed)
+    ));
+    assert_eq!(eval(&agent, "String(++panel.updates)"), "1");
+    assert_eq!(eval(&agent, "String(++panel.updates)"), "2");
+    close(&agent);
+}
+#[test]
+fn a_stopped_shared_panel_still_stops_once_its_script_runs() {
+    let f = fixture_with(|config| config.watchdog.prompt = Duration::from_secs(5));
+    let (agent, easing) = shared_panels(&f);
+    let update = agent
+        .eval("(() => { const until = Date.now() + 300; while (Date.now() < until); return String(++panel.updates) })()")
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    // Closed while it waits for the isolate, easing's endless script ends
+    // as it starts, and the agent panel goes on.
+    let endless = easing.eval("for (;;) {}").unwrap();
+    thread::sleep(Duration::from_millis(50));
+    close(&easing);
+    assert!(matches!(
+        wait(endless),
+        Err(Error::Terminated | Error::Closed)
+    ));
+    assert_eq!(wait(update).unwrap().value, "1");
+    assert_eq!(eval(&agent, "String(++panel.updates)"), "2");
+    close(&agent);
+}
 #[test]
 fn builtin_panel_memory_failure_wakes_the_host_without_a_ticket() {
     let f = fixture_with(|config| config.watchdog.prompt = Duration::from_secs(2));
@@ -1173,6 +1241,7 @@ fn builtin_panel_memory_failure_wakes_the_host_without_a_ticket() {
                         let _ = tx.send(());
                     }
                 })),
+                None,
             )
             .unwrap()
     };

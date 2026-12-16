@@ -1067,6 +1067,7 @@ pub(crate) struct SharedBuiltinIsolate {
     blob: &'static [u8],
     cache_prefix: crate::cache::CachePrefix,
     native_map: Arc<Mutex<HashMap<u64, Arc<Mutex<NativeState>>>>>,
+    turn: Arc<Turn>,
 }
 impl SharedBuiltinIsolate {
     pub(crate) fn new(kind: SnapshotKind, limits: &Limits, reservation: Reservation) -> Result<Self> {
@@ -1113,6 +1114,7 @@ impl SharedBuiltinIsolate {
             blob,
             cache_prefix,
             native_map,
+            turn: Arc::default(),
         })
     }
 }
@@ -1128,6 +1130,42 @@ impl Drop for SharedBuiltinIsolate {
             );
         }
         drop(self.isolate.take());
+    }
+}
+/// The context whose script holds a shared built-in isolate (0: none).
+/// Terminating an isolate ends whatever script it runs, so a panel's stop
+/// lands only during its own turn, and a turn's end withdraws one that
+/// didn't: closing one panel never ends another panel's script.
+#[derive(Default)]
+struct Turn(Mutex<u64>);
+/// Ends one realm's running script, never another realm's.
+#[derive(Clone)]
+pub(crate) struct Stop {
+    handle: v8::IsolateHandle,
+    shared: Option<(Arc<Turn>, u64)>,
+}
+impl Stop {
+    pub(crate) fn terminate(&self) {
+        let Some((turn, ctx)) = &self.shared else {
+            self.handle.terminate_execution();
+            return;
+        };
+        if *turn.0.lock().unwrap() == *ctx {
+            self.handle.terminate_execution();
+        }
+    }
+}
+/// A context's turn on a shared isolate, taken with the isolate's lock and
+/// ended before the lock goes.
+struct OnTurn {
+    turn: Arc<Turn>,
+    handle: v8::IsolateHandle,
+}
+impl Drop for OnTurn {
+    fn drop(&mut self) {
+        let mut ctx = self.turn.0.lock().unwrap();
+        *ctx = 0;
+        self.handle.cancel_terminate_execution();
     }
 }
 
@@ -1448,6 +1486,30 @@ impl Vm {
     pub fn handle(&self) -> v8::IsolateHandle {
         self.quota.handle.clone()
     }
+    pub(crate) fn stop(&self) -> Stop {
+        Stop {
+            handle: self.quota.handle.clone(),
+            shared: self
+                .shared
+                .as_ref()
+                .map(|shared| (shared.turn.clone(), self.ctx_id)),
+        }
+    }
+    /// On a shared isolate, with its lock held: this context's turn. A task
+    /// stopped while it waited for the lock ends as its script starts.
+    fn take_turn(&self) -> Option<OnTurn> {
+        let shared = self.shared.as_ref()?;
+        let mut ctx = shared.turn.0.lock().unwrap();
+        *ctx = self.ctx_id;
+        if self.task_cancelled() {
+            self.quota.handle.terminate_execution();
+        }
+        drop(ctx);
+        Some(OnTurn {
+            turn: shared.turn.clone(),
+            handle: self.quota.handle.clone(),
+        })
+    }
     pub fn now(&self) -> f64 {
         self.native.lock().unwrap().start.elapsed().as_secs_f64() * 1000.
     }
@@ -1461,6 +1523,7 @@ impl Vm {
         let key = cached.then(|| self.cache_prefix.key(code.as_bytes()));
         let cache = key.and_then(|key| self.cache.get_shared(key));
         let mut isolate = self.isolate.as_ref().unwrap().lock();
+        let _turn = self.take_turn();
         v8::scope!(let hs,&mut *isolate);
         let context = v8::Local::new(hs, self.context.as_ref().unwrap());
         let cs = &mut v8::ContextScope::new(hs, context);
@@ -1509,6 +1572,7 @@ impl Vm {
     }
     pub fn settle(&self, value: &v8::Global<v8::Value>) -> Result<Option<String>> {
         let mut isolate = self.isolate.as_ref().unwrap().lock();
+        let _turn = self.take_turn();
         v8::scope!(let hs,&mut *isolate);
         let context = v8::Local::new(hs, self.context.as_ref().unwrap());
         let cs = &mut v8::ContextScope::new(hs, context);
@@ -1558,6 +1622,7 @@ impl Vm {
     }
     fn control(&mut self, method: &str, args: Value) -> Result<String> {
         let mut isolate = self.isolate.as_ref().unwrap().lock();
+        let turn = self.take_turn();
         let value = {
             v8::scope!(let hs,&mut *isolate);
             let context = v8::Local::new(hs, self.context.as_ref().unwrap());
@@ -1582,6 +1647,7 @@ impl Vm {
             })();
             result.ok_or_else(|| exception(s))?
         };
+        drop(turn);
         drop(isolate);
         self.settle(&value)?
             .ok_or(Error::Invalid("Pending control operation"))
@@ -1589,6 +1655,7 @@ impl Vm {
     /// Keep cleanup callable even when extension code replaces global __pm.
     pub fn retire(&mut self) -> Result<()> {
         let mut isolate = self.isolate.as_ref().unwrap().lock();
+        let _turn = self.take_turn();
         v8::scope!(let hs,&mut *isolate);
         let context = v8::Local::new(hs, self.context.as_ref().unwrap());
         let cs = &mut v8::ContextScope::new(hs, context);
