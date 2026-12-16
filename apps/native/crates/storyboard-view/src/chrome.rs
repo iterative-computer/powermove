@@ -354,18 +354,18 @@ pub fn ns_rect(b: Bounds<Pixels>) -> NSRect {
 
 /// A Liquid Glass capsule (the system's material, or the HUD material
 /// before macOS 26) and the view its controls go in. The glass is the
-/// system's regular style carrying the window's ground as its tint
-/// ([`pm_design::glass::FLOATING_TINT`]), as the editor's tinted glass
-/// does: over bright footage clear glass takes the backdrop's lightness and
-/// its white symbols and titles wash out.
+/// system's clear style tinted with the floating surface colour
+/// ([`pm_design::glass::FLOATING_TINT`]): untinted, or the regular style
+/// tinted dark, it takes a bright backdrop's lightness and its white symbols
+/// and titles wash out.
 pub(crate) fn glass(radius: f64, mtm: MainThreadMarker) -> (Retained<NSView>, Retained<NSView>) {
     let body = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
     let glass: Retained<NSView> = if AnyClass::get(c"NSGlassEffectView").is_some() {
         let v = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
         v.setContentView(Some(&body));
         v.setCornerRadius(radius);
-        v.setStyle(NSGlassEffectViewStyle::Regular);
-        v.setTintColor(Some(&ns_color(theme::ui().ground).colorWithAlphaComponent(pm_design::glass::FLOATING_TINT)));
+        v.setStyle(NSGlassEffectViewStyle::Clear);
+        v.setTintColor(Some(&ns_color(theme::ui().glass_tint).colorWithAlphaComponent(pm_design::glass::FLOATING_TINT)));
         Retained::into_super(v)
     } else {
         let v = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::ZERO);

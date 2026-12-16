@@ -16,8 +16,8 @@ pub const CANVAS: u32 = 0x0b0b0c;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ui {
     pub accent: u32,
-    /// The window's ground: the floating glass's tint.
-    pub ground: u32,
+    /// The floating surface colour: the floating glass's tint.
+    pub glass_tint: u32,
     /// Quiet ink that still reads (4.5:1): comment times, the empty board's
     /// hint.
     pub muted: u32,
@@ -45,7 +45,7 @@ impl Ui {
         let t = &tokens.typography;
         Ui {
             accent: tokens.colors.accent,
-            ground: tokens.colors.window,
+            glass_tint: tokens.colors.floating,
             muted: tokens.colors.muted,
             send_idle: tokens.colors.composer_send_idle,
             label: t.label,

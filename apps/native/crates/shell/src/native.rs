@@ -2544,13 +2544,10 @@ impl TabView {
                 }
             })
         } else if floats(self.window().as_deref()) {
-            // Floating over a board's pictures, a title never drops to the
-            // background window's tertiary ink, which the backdrop swallows.
-            if selected.get() {
-                NSColor::labelColor()
-            } else {
-                NSColor::secondaryLabelColor()
-            }
+            // Floating over a board's pictures every title keeps label ink
+            // (the showing tab is marked by its pill): secondary and the
+            // background window's tertiary ink sink into bright footage.
+            NSColor::labelColor()
         } else {
             match (selected.get(), active) {
                 (true, true) => NSColor::labelColor(),
@@ -11926,21 +11923,14 @@ impl Host {
         if self.tabs_float.replace(float) == float {
             return;
         }
-        // Over a board's pictures the system's clear glass takes the
-        // backdrop's lightness: floating, the strip's glass and the gear's
-        // carry the window's ground as a tint, as the board's own bars do,
-        // so their titles and glyphs stay legible over bright footage.
-        let tint = float.then(|| {
-            native_color(self.tokens.colors.window).colorWithAlphaComponent(pm_design::glass::FLOATING_TINT)
-        });
-        for item in self._toolbar.items().to_vec() {
-            let id = item.itemIdentifier().to_string();
-            if id == "title" {
-                item.setBordered(float);
-            }
-            if id == "title" || id == "settings" {
-                item.setBackgroundTintColor(tint.as_deref());
-            }
+        if let Some(item) = self
+            ._toolbar
+            .items()
+            .to_vec()
+            .into_iter()
+            .find(|item| item.itemIdentifier().to_string() == "title")
+        {
+            item.setBordered(float);
         }
         self.sync_toolbar_centering();
         // Laid out again in its new room.
