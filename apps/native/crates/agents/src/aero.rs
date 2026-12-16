@@ -1201,7 +1201,17 @@ fn drive(
         run: run.clone(),
         id: id.into(),
     })?;
-    let id_prompt = format!("{run}-prompt");
+    // Each request a run is launched with is an input of its own. The host
+    // launches a run again with new words (a direction that restarted its
+    // turn, a continuation after its tasks, a task's next turn): only the
+    // same request launched again, a retry, runs the input it stored.
+    let id_prompt = format!(
+        "{run}-prompt-{}",
+        &format!(
+            "{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(request.prompt.as_bytes())
+        )[..16]
+    );
     let mut retry = journal.retry(&request.prompt)?;
     journal.save_retry(&retry)?;
     let retried = journal.input(&id_prompt);
