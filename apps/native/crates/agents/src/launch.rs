@@ -707,9 +707,12 @@ pub fn aero_session(profile: &Path, project: &str, workspace: &Path) -> (String,
 /// named for the working directory (every character but an ASCII letter or
 /// digit made `-`); `--resume` finds the session only there, and only one
 /// that holds a whole message of it: an empty, cut-off or foreign transcript
-/// fails the run.
+/// fails the run. Only a plain file is read, and only its first
+/// `TRANSCRIPT_SCAN` bytes (a message holding a large image can pass that,
+/// and the run then starts anew).
 fn claude_session_saved(home: &Path, workspace: &Path, session: &str) -> bool {
-    use std::io::BufRead as _;
+    use std::io::{BufRead as _, Read as _};
+    const TRANSCRIPT_SCAN: u64 = 8 << 20;
     let folder = |cwd: &Path| -> String {
         cwd.to_string_lossy()
             .chars()
@@ -717,10 +720,13 @@ fn claude_session_saved(home: &Path, workspace: &Path, session: &str) -> bool {
             .collect()
     };
     let whole = |path: &Path| {
+        if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+            return false;
+        }
         let Ok(file) = fs::File::open(path) else {
             return false;
         };
-        let mut lines = std::io::BufReader::new(file);
+        let mut lines = std::io::BufReader::new(file.take(TRANSCRIPT_SCAN));
         let mut line = Vec::new();
         for _ in 0..400 {
             line.clear();
@@ -731,6 +737,8 @@ fn claude_session_saved(home: &Path, workspace: &Path, session: &str) -> bool {
             if serde_json::from_slice::<serde_json::Value>(&line).is_ok_and(|entry| {
                 entry["sessionId"] == session
                     && matches!(entry["type"].as_str(), Some("user" | "assistant"))
+                    && entry["message"]["role"].is_string()
+                    && !entry["message"]["content"].is_null()
             }) {
                 return true;
             }
@@ -1123,6 +1131,8 @@ mod tests {
             message.trim_end().to_owned(),
             message.replace(session, "another-session"),
             "{\"type\":\"summary\",\"summary\":\"Warmer\"}\n".to_owned(),
+            // An entry of the session with no message in it.
+            format!("{{\"type\":\"user\",\"sessionId\":\"{session}\"}}\n"),
         ] {
             std::fs::write(&transcript, &unusable).unwrap();
             assert!(
