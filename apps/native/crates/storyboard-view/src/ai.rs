@@ -38,10 +38,12 @@ const BAND: f32 = 0.4;
 const BAND_LEAST: f32 = 48.;
 const BAND_ALPHA: f32 = 0.08;
 /// The working button: a disc round the AI symbol, its track and the arc
-/// turning on it once a second.
+/// turning on it once a second. The arc is dots this many degrees apart,
+/// close enough to read as one stroke with round ends.
 const DISC: f32 = 22.;
 const RING: f32 = 1.5;
 const ARC_DEGREES: f32 = 100.;
+const DOT_DEGREES: f32 = 2.;
 const TURN_SECONDS: f64 = 1.;
 const TRACK_ALPHA: f32 = 0.12;
 /// The ground of the disc and the notice: the inset card's.
@@ -400,29 +402,31 @@ fn shimmer(b: Bounds<Pixels>, radius: Pixels, t: f64, window: &mut Window) {
 }
 
 /// The working button centred on `at`: the AI symbol (Stop under the
-/// pointer) on a disc, with an arc turning round it. Its bounds.
+/// pointer) on a disc ringed by its track, with an arc turning round it.
+/// Its bounds. Quads and the symbol only: a path would cost each frame
+/// a render pass of its own for every button at work.
 fn button(at: Point<Pixels>, t: f64, lit: bool, window: &mut Window) -> Bounds<Pixels> {
     let d = px(DISC);
     let b = Bounds::new(point(at.x - d / 2., at.y - d / 2.), size(d, d));
-    window.paint_quad(PaintQuad::new(b).corner_radii(d / 2.).background(theme::hex(CARD, 1.)));
+    window.paint_quad(
+        PaintQuad::new(b)
+            .corner_radii(d / 2.)
+            .background(theme::hex(CARD, 1.))
+            .border_widths(px(RING))
+            .border_color(theme::white(TRACK_ALPHA)),
+    );
     let r = DISC / 2. - RING / 2.;
-    let on = |degrees: f32| {
-        let a = degrees.to_radians();
-        point(at.x + px(r * a.cos()), at.y + px(r * a.sin()))
-    };
-    let mut track = PathBuilder::stroke(px(RING));
-    track.move_to(on(0.));
-    track.arc_to(point(px(r), px(r)), px(0.), false, true, on(180.));
-    track.arc_to(point(px(r), px(r)), px(0.), false, true, on(360.));
-    if let Ok(path) = track.build() {
-        window.paint_path(path, theme::white(TRACK_ALPHA));
-    }
-    let start = ((t / TURN_SECONDS).fract() * 360.) as f32 - 90.;
-    let mut arc = PathBuilder::stroke(px(RING));
-    arc.move_to(on(start));
-    arc.arc_to(point(px(r), px(r)), px(0.), false, true, on(start + ARC_DEGREES));
-    if let Ok(path) = arc.build() {
-        window.paint_path(path, theme::accent(1.));
+    let start = (t / TURN_SECONDS).fract() as f32 * 360. - 90.;
+    let dots = (ARC_DEGREES / DOT_DEGREES).ceil() as usize;
+    let dot = px(RING);
+    for k in 0..=dots {
+        let a = (start + ARC_DEGREES * k as f32 / dots as f32).to_radians();
+        let c = point(at.x + px(r * a.cos()), at.y + px(r * a.sin()));
+        window.paint_quad(
+            PaintQuad::new(Bounds::new(point(c.x - dot / 2., c.y - dot / 2.), size(dot, dot)))
+                .corner_radii(dot / 2.)
+                .background(theme::accent(1.)),
+        );
     }
     let (name, s) = if lit { ("stop.fill", 8.) } else { ("sparkles", theme::SPARKLE) };
     if let Some(image) = pm_shell::symbol::rasterize(name, s, pm_shell::symbol::Weight::Medium, theme::ACCENT, window.scale_factor()) {
