@@ -254,12 +254,15 @@ impl Controller {
             .filter(|(id, _)| only.is_none_or(|only| only == id.as_str()))
             .map(|(_, page)| page.board.clone())
             .collect();
-        boards
-            .into_iter()
-            .filter_map(|board| {
-                board.update(cx, |b, _| b.flush().err().map(|e| (b.name().to_owned(), e.to_string())))
-            })
-            .collect()
+        let mut unsaved = Vec::new();
+        for board in boards {
+            let (name, written) = board.update(cx, |b, _| (b.name().to_owned(), b.flush()));
+            match written {
+                Ok(()) => self.clear_save_notice(&name, cx),
+                Err(e) => unsaved.push((name, e.to_string())),
+            }
+        }
+        unsaved
     }
 
     /// Whether the storyboard page `id` stays open because its last edits
@@ -382,6 +385,10 @@ impl Controller {
             BoardEvent::SaveFailed(why) => {
                 let name = board.read(cx).name().to_owned();
                 self.storyboard_notice(format!("Couldn’t save “{name}”: {why}"), cx);
+            }
+            BoardEvent::Saved => {
+                let name = board.read(cx).name().to_owned();
+                self.clear_save_notice(&name, cx);
             }
             BoardEvent::Changed { .. } => {}
         }
@@ -604,6 +611,15 @@ impl Controller {
         self.errors.borrow_mut().push("Storyboard", &message);
         self.message = message;
         cx.notify();
+    }
+
+    /// A storyboard that couldn't be written is saved now: the status stops
+    /// saying it couldn't (the Error Log keeps what happened).
+    fn clear_save_notice(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.message.starts_with(&format!("Couldn’t save “{name}”")) {
+            self.message.clear();
+            cx.notify();
+        }
     }
 
     fn canvas_event(&mut self, event: &CanvasEvent, cx: &mut Context<Self>) {

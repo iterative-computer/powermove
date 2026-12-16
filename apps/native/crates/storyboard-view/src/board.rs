@@ -33,6 +33,8 @@ pub enum Event {
     Renamed,
     /// Writing the file failed: a sentence to show.
     SaveFailed(String),
+    /// The file is written again after writing it failed.
+    Saved,
 }
 
 /// Who made an edit. Undo and redo step through the person's edits and the
@@ -314,6 +316,7 @@ impl Board {
                     b.saved = b.saved.max(version);
                     Arc::make_mut(&mut b.doc).modified = modified;
                     if b.failed.take().is_some() {
+                        cx.emit(Event::Saved);
                         cx.notify();
                     }
                 }
