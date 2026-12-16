@@ -2113,7 +2113,7 @@ mod tests {
     }
 
     fn scene_at(doc: &Document, zoom: f64) -> Scene<'_> {
-        Scene { doc, camera: Camera { x: 0., y: 0., zoom }, origin: Point::default(), size: size(px(1440.), px(900.)) }
+        Scene { doc, version: None, camera: Camera { x: 0., y: 0., zoom }, origin: Point::default(), size: size(px(1440.), px(900.)) }
     }
 
     fn image(id: &str, x: f64, y: f64, w: f64, h: f64) -> Element {
