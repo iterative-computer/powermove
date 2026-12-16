@@ -175,7 +175,8 @@ it.
   change before it was recorded with the same `coalesce` key (one drag, one
   burst of typing). When every op of a step restores a whole value, only the
   oldest value of each target is kept, so a long drag stays one small step.
-  Changes to the saved view alone are not steps.
+  Restores that put a target back at a position all stay, since moving one
+  target shifts the others. Changes to the saved view alone are not steps.
 - `seal()` ends the open step, so the next change starts a new one whatever its
   key.
 - `undo` and `redo` apply a step to the document and return its `Change`.

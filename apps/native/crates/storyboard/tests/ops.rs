@@ -317,6 +317,70 @@ fn a_drag_is_one_undo_step_that_restores_where_it_started() {
 }
 
 #[test]
+fn undoing_coalesced_restacks_restores_the_order_they_started_from() {
+    let [a, b, c, d] = ["AAAAAAAA", "BBBBBBBB", "CCCCCCCC", "DDDDDDDD"];
+    let ids = |names: [&str; 4]| names.map(id);
+    let moves = [(a, 3), (b, 0), (a, 0)];
+
+    let mut document = Document::new("Elements");
+    for name in [a, c, b, d] {
+        document
+            .apply(&ops(
+                json!({"op": "add", "element": {"id": name, "type": "note", "x": 0, "y": 0, "text": name}}),
+            ))
+            .unwrap();
+    }
+    let order = |document: &Document| document.elements().iter().map(|e| e.id).collect::<Vec<_>>();
+    let start = document.to_json();
+    let mut history = History::default();
+    for (name, index) in moves {
+        let element = document.element(id(name)).unwrap().clone();
+        let change = document
+            .apply(&[Op::Put {
+                element,
+                index: Some(index),
+            }])
+            .unwrap();
+        history.record(&change, Some("restack"));
+    }
+    assert_eq!(order(&document), ids([a, b, c, d]));
+    history.undo(&mut document).unwrap().unwrap();
+    assert_eq!(order(&document), ids([a, c, b, d]));
+    assert_eq!(document.to_json(), start);
+    history.redo(&mut document).unwrap().unwrap();
+    assert_eq!(order(&document), ids([a, b, c, d]));
+
+    let mut document = Document::new("Threads");
+    for name in [a, c, b, d] {
+        document
+            .apply(&ops(
+                json!({"op": "comment", "id": name, "on": {"x": 0, "y": 0}, "text": name,
+                       "author": {"kind": "person", "name": "Jude"}}),
+            ))
+            .unwrap();
+    }
+    let order = |document: &Document| document.comments().iter().map(|c| c.id).collect::<Vec<_>>();
+    let start = document.to_json();
+    let mut history = History::default();
+    for (name, index) in moves {
+        let comment = document.comment(id(name)).unwrap().clone();
+        let change = document
+            .apply(&[Op::Thread {
+                comment,
+                index: Some(index),
+            }])
+            .unwrap();
+        history.record(&change, Some("restack"));
+    }
+    assert_eq!(order(&document), ids([a, b, c, d]));
+    history.undo(&mut document).unwrap().unwrap();
+    assert_eq!(order(&document), ids([a, c, b, d]));
+    assert_eq!(document.to_json(), start);
+    history.redo(&mut document).unwrap().unwrap();
+    assert_eq!(order(&document), ids([a, b, c, d]));
+}
+
+#[test]
 fn the_history_knows_when_the_file_is_up_to_date() {
     let mut document = board();
     let mut history = History::default();
