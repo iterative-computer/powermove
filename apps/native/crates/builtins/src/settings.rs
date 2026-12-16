@@ -969,6 +969,26 @@ impl Backend {
         }
         let shortcuts = |op: &str, value: &Value| json!({"name": "shortcuts", "args": [{"op": op, "value": value}]});
         match action["type"].as_str() {
+            Some("row") if action["id"] == "memory.forget" => {
+                let id = action["action"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && id.len() <= 120)
+                    .ok_or("Missing project note to forget")?;
+                let p = self.published().ok_or("No open project")?;
+                let root = p.snapshot.root().ok_or("Project closed")?;
+                Ok(NativeCommand::Kernel(
+                    Request::new(
+                        self.caller,
+                        pm_kernel::MemoryCall::Mutate {
+                            expected: root.get("memory").map(pm_model::Node::to_value),
+                            operation: pm_model::memory::Operation::Remove { id: id.into() },
+                            now: crate::agent_host::now_ms() as f64,
+                            id: Default::default(),
+                        },
+                    )
+                    .with_document(p.snapshot.doc_id),
+                ))
+            }
             Some("write") if action["id"] == "shortcuts.preset" => {
                 let options = &self.native.facts["shortcuts"]["presets"];
                 if !options

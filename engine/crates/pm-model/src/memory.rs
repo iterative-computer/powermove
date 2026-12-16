@@ -152,7 +152,9 @@ pub fn apply(
     operation: &Operation,
     context: &Context,
 ) -> Result<(Value, Option<Value>), &'static str> {
-    if !enabled(project) {
+    if !enabled(project)
+        && !(context.author == "user" && matches!(operation, Operation::Remove { .. }))
+    {
         return Err("project memory is disabled");
     }
     if !context.now.is_finite() || !["user", "agent"].contains(&context.author) {

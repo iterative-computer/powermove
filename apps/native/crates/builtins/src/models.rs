@@ -1158,7 +1158,7 @@ impl Backend {
                     "resolved":note.get("resolved")==Some(&pm_model::Value::Bool(true))})
             }).collect::<Vec<_>>();
             publication["memory"] =
-                json!({"enabled":pm_model::memory::enabled(&root),"entries":entries});
+                json!({"enabled":pm_model::memory::enabled(&root),"entries":entries,"forget":true});
         }
         // Settings › Shortcuts, General › Timeline and Storage show with or
         // without a project.
