@@ -91,7 +91,7 @@ pub fn kickoff(name: &str, path: &Path, summary: &str) -> String {
         "POWERMOVE STORYBOARD
 This project was made from the storyboard “{name}” ({path}). The storyboard is the brief: the footage, references, frames, arrows and comments the person laid out for this edit. Build the edit it describes.
 
-Read the whole board before deciding anything. pm.storyboard.describe() gives the outline, pm.storyboard.flow() the order its arrows give, pm.storyboard.footage() every clip and YouTube download with its file and facts, and pm.storyboard.view() shows it as the person sees it (the board, { frame }, { element } or { region }; pm.show the result). run_script types ["storyboard"] documents the calls.
+Read the whole board before deciding anything. pm.storyboard.describe() gives the outline, pm.storyboard.flow() the order its arrows give, pm.storyboard.footage() every clip and downloaded YouTube video with its file and facts, and pm.storyboard.view() shows it as the person sees it (the board, {{ frame }}, {{ element }} or {{ region }}; pm.show the result). run_script types [\"storyboard\"] documents the calls.
 
 Decide from the board, without asking, unless it contradicts itself:
 - Format and aspect ratio: what the edit is for. Frames drawn as a phone, a note naming a platform, or the footage itself tell you. Set it with pm.project.settings.set before you cut.
