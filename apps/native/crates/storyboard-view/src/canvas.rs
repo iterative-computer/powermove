@@ -10,13 +10,13 @@ use crate::{
     geometry::{self, P},
     input::Gesture,
     media::MediaCache,
-    paint::{self, Draft, Look, Painted, Scene, Sketches},
+    paint::{self, Draft, Fix, Look, Painted, Scene, Sketches},
     theme,
     tool::Tool,
 };
 use gpui::{prelude::*, *};
 use pm_storyboard::{ArrowStyle, Author, Id, Op, View, geometry::Guide};
-use std::{collections::HashSet, time::Instant};
+use std::{collections::HashSet, path::Path, time::Instant};
 
 /// What the canvas asks of its host.
 #[derive(Clone, Debug, PartialEq)]
@@ -75,6 +75,8 @@ pub struct Canvas {
     pub(crate) selected: Vec<Id>,
     pub(crate) hover: Option<Hover>,
     pub(crate) sparkle_hover: Option<Id>,
+    /// A tile's Locate… or Try Again under the pointer.
+    pub(crate) fix_hover: Option<(Id, Fix)>,
     /// The pointer a handle or element under it asks for (select tool).
     pub(crate) hover_cursor: Option<CursorStyle>,
     pub(crate) gesture: Option<Gesture>,
@@ -91,6 +93,12 @@ pub struct Canvas {
     pub(crate) bind: Option<Id>,
     pub(crate) sparkles: Vec<(Id, Bounds<Pixels>)>,
     pub(crate) pins: Vec<(Id, Bounds<Pixels>)>,
+    /// Where the last paint put each tile's Locate… and Try Again.
+    pub(crate) fixes: Vec<(Id, Fix, Bounds<Pixels>)>,
+    /// The element the open menu is for, and the Open sheet that locates a
+    /// file, while it is open.
+    pub(crate) menu_for: Option<Id>,
+    pub(crate) locating: Option<crate::locate::Locating>,
     pub(crate) media: MediaCache,
     sketches: Sketches,
     /// Clips the person paused: they stay paused until played again.
@@ -144,7 +152,13 @@ impl Focusable for Canvas {
 impl Canvas {
     pub fn new(board: Entity<Board>, tokens: pm_design::Tokens, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscription = cx.subscribe(&board, |canvas, _, event: &board::Event, cx| {
-            if let board::Event::Changed { removed, created, author, .. } = event {
+            if let board::Event::Changed { touched, removed, created, author } = event {
+                let doc = canvas.board.read(cx).doc();
+                for id in touched {
+                    if let Some(file) = doc.element(*id).and_then(crate::locate::file_of) {
+                        canvas.media.follow(*id, Path::new(&file.path));
+                    }
+                }
                 canvas.selected.retain(|id| !removed.contains(id));
                 for id in removed {
                     canvas.media.forget(*id);
@@ -195,6 +209,7 @@ impl Canvas {
             selected: Vec::new(),
             hover: None,
             sparkle_hover: None,
+            fix_hover: None,
             hover_cursor: None,
             gesture: None,
             space: false,
@@ -207,6 +222,9 @@ impl Canvas {
             bind: None,
             sparkles: Vec::new(),
             pins: Vec::new(),
+            fixes: Vec::new(),
+            menu_for: None,
+            locating: None,
             media,
             sketches: Sketches::default(),
             paused: HashSet::new(),
@@ -529,6 +547,7 @@ impl Canvas {
     fn painted(&mut self, painted: Painted, window: &mut Window, cx: &mut Context<Self>) {
         self.sparkles = painted.sparkles;
         self.pins = painted.pins;
+        self.fixes = painted.fixes;
         self.place_live(painted.live, window);
         let mut clips = painted.footage;
         for c in &clips {
@@ -632,6 +651,7 @@ impl Canvas {
                     drop_frame: c.drop_frame,
                     hover,
                     sparkle_hover: c.sparkle_hover,
+                    fix_hover: c.fix_hover,
                     marquee: c.marquee,
                     guides: &c.guides,
                     draft: c.draft.as_ref(),

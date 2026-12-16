@@ -105,6 +105,8 @@ pub struct Look<'a> {
     pub hover: Option<(Id, f32)>,
     /// A frame whose AI button is under the pointer.
     pub sparkle_hover: Option<Id>,
+    /// A tile's Locate… or Try Again under the pointer.
+    pub fix_hover: Option<(Id, Fix)>,
     pub marquee: Option<Rect>,
     pub guides: &'a [Guide],
     pub draft: Option<&'a Draft>,
@@ -184,6 +186,9 @@ pub struct Painted {
     pub sparkles: Vec<(Id, Bounds<Pixels>)>,
     /// Where each comment pin stands.
     pub pins: Vec<(Id, Bounds<Pixels>)>,
+    /// Where each Locate… and Try Again of a tile whose file couldn't be
+    /// shown stands.
+    pub fixes: Vec<(Id, Fix, Bounds<Pixels>)>,
     /// Where the HTML page in use stands, while it is on screen.
     pub live: Option<Bounds<Pixels>>,
 }
@@ -201,6 +206,25 @@ pub struct Clip {
     pub range: Option<(f64, f64)>,
     /// Wide enough on screen to play by itself (and to carry its badges).
     pub wide: bool,
+}
+
+/// What a tile whose file couldn't be shown offers: to find the file, or
+/// to read it again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fix {
+    Locate,
+    TryAgain,
+}
+
+impl Fix {
+    pub const ALL: [Fix; 2] = [Fix::Locate, Fix::TryAgain];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Fix::Locate => "Locate…",
+            Fix::TryAgain => "Try Again",
+        }
+    }
 }
 
 /// Paints the board's elements.
@@ -242,7 +266,7 @@ pub fn board(
                 let shown = media.still(e.id, &Source::Image(PathBuf::from(&k.media.path)), drawn);
                 tile(b, shown.as_ref(), window);
                 if shown.is_none() && let Some(sentence) = media.failure(e.id) {
-                    trouble(b, &sentence, window, cx);
+                    missing(b, e.id, &sentence, media.failure_symbol(e.id), look, painted, window, cx);
                 }
             }
             Kind::Youtube(k) => match k.media.as_ref().filter(|_| k.download == pm_storyboard::Download::Ready) {
@@ -373,7 +397,7 @@ fn clip(
     tile(b, shown.as_ref(), window);
     let failure = shown.is_none().then(|| media.failure(id)).flatten();
     if let Some(sentence) = &failure {
-        trouble(b, sentence, window, cx);
+        missing(b, id, sentence, media.failure_symbol(id), look, painted, window, cx);
     }
     let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
     painted.footage.push(Clip {
@@ -417,6 +441,121 @@ fn skim_line(b: Bounds<Pixels>, fraction: f64, window: &mut Window) {
     window.paint_quad(PaintQuad::new(foot).background(theme::white(0.18)));
     let done = Bounds::new(foot.origin, size(foot.size.width * fraction.clamp(0., 1.) as f32, h));
     window.paint_quad(PaintQuad::new(done).background(theme::white(0.92)));
+}
+
+/// The symbol for what is wrong with a tile's file (screen points), drawn
+/// in white at the words' strength over the tile's well; the least tile
+/// that carries it.
+const MISSING_GLYPH: f32 = 24.;
+const MISSING_INK: u32 = 0x939393;
+const MISSING_LEAST: f32 = 12.;
+/// Locate… and Try Again: capsules 24 tall, their titles 10 in, 8 apart.
+const FIX_HEIGHT: f32 = 24.;
+const FIX_PAD: f32 = 10.;
+const FIX_GAP: f32 = 8.;
+
+/// A tile whose file couldn't be shown. A narrow tile shows the symbol for
+/// what is wrong in its middle; a wider one the symbol over the sentence
+/// that says it, and Locate… and Try Again under that, as much of them as
+/// its height holds (the symbol goes first, then the buttons).
+#[allow(clippy::too_many_arguments)]
+fn missing(
+    b: Bounds<Pixels>,
+    id: Id,
+    sentence: &str,
+    symbol: Option<&str>,
+    look: &Look<'_>,
+    painted: &mut Painted,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+    let symbol = symbol.unwrap_or("exclamationmark.triangle");
+    if w < theme::BADGE_FROM {
+        let side = w.min(h);
+        if side >= MISSING_LEAST {
+            missing_glyph(symbol, (side * 0.4).clamp(8., MISSING_GLYPH), b.center(), window);
+        }
+        return;
+    }
+    let pad = 12.;
+    let font = theme::CAPTION_SIZE;
+    let line = px(font * theme::TEXT_LEADING);
+    let wrap = px(w - 2. * pad);
+    let quiet = theme::white(0.54);
+    let text: SharedString = sentence.to_string().into();
+    let words = (!sentence.is_empty())
+        .then(|| {
+            let runs = [run(sentence.len(), quiet, FontWeight::NORMAL)];
+            window.text_system().shape_text(text, px(font), &runs, Some(wrap), Some(3)).ok()
+        })
+        .flatten();
+    let words_h = words.as_ref().map_or(0., |s| f32::from(s.size(line).height));
+    let titles: Vec<(Fix, ShapedLine)> = Fix::ALL
+        .iter()
+        .map(|fix| {
+            let title: SharedString = fix.title().into();
+            let runs = [run(title.len(), theme::white(0.92), FontWeight::MEDIUM)];
+            (*fix, window.text_system().shape_line(title, px(font), &runs))
+        })
+        .collect();
+    let row = titles.iter().map(|(_, t)| f32::from(t.width) + 2. * FIX_PAD).sum::<f32>()
+        + FIX_GAP * (titles.len() - 1) as f32;
+    let tall = |glyph: bool, fixes: bool| {
+        (if glyph { MISSING_GLYPH + 8. } else { 0. }) + words_h + if fixes { 10. + FIX_HEIGHT } else { 0. }
+    };
+    let room = h - 2. * pad;
+    let mut fixes = row <= w - 2. * pad;
+    let glyph = tall(true, fixes) <= room;
+    if tall(glyph, fixes) > room {
+        fixes = false;
+    }
+    let mut y = b.origin.y + px((h - tall(glyph, fixes)) / 2.);
+    if glyph {
+        missing_glyph(symbol, MISSING_GLYPH, point(b.center().x, y + px(MISSING_GLYPH / 2.)), window);
+        y += px(MISSING_GLYPH + 8.);
+    }
+    if let Some(words) = words {
+        let at = point(b.origin.x + px(pad), y);
+        let along = Some(Bounds::new(at, size(wrap, line)));
+        window.with_content_mask(Some(mask(b)), |window| {
+            let _ = words.paint(at, line, TextAlign::Center, along, window, cx);
+        });
+        y += px(words_h);
+    }
+    if !fixes {
+        return;
+    }
+    y += px(10.);
+    let mut x = b.center().x - px(row / 2.);
+    for (fix, title) in titles {
+        let wide = f32::from(title.width) + 2. * FIX_PAD;
+        let at = Bounds::new(point(x, y), size(px(wide), px(FIX_HEIGHT)));
+        let lit = look.fix_hover == Some((id, fix));
+        let fill = theme::white(if lit { 0.22 } else { 0.14 });
+        window.paint_quad(PaintQuad::new(at).corner_radii(px(FIX_HEIGHT / 2.)).background(fill));
+        let origin = point(at.origin.x + px(FIX_PAD), at.origin.y + (at.size.height - line) / 2.);
+        let _ = title.paint(origin, line, TextAlign::Left, None, window, cx);
+        painted.fixes.push((id, fix, at));
+        x += px(wide + FIX_GAP);
+    }
+}
+
+/// The symbol `name`, `points` tall, centred on `c`, in [`MISSING_INK`];
+/// drawn from the nearest larger of [`SYMBOL_SIZES`] so a zoom draws each
+/// once.
+fn missing_glyph(name: &str, points: f32, c: Point<Pixels>, window: &mut Window) {
+    let scale = window.scale_factor();
+    let drawn = SYMBOL_SIZES.iter().copied().find(|s| *s >= points).unwrap_or(SYMBOL_SIZES[SYMBOL_SIZES.len() - 1]);
+    let Some(image) = pm_shell::symbol::rasterize(name, drawn, pm_shell::symbol::Weight::Regular, MISSING_INK, scale)
+    else {
+        return;
+    };
+    let s = image.size(0);
+    let k = points / drawn;
+    let (w, h) = (s.width.0 as f32 / scale * k, s.height.0 as f32 / scale * k);
+    let at = Bounds::new(point(c.x - px(w / 2.), c.y - px(h / 2.)), size(px(w), px(h)));
+    let _ = window.paint_image(at, at, Corners::default(), 0., image, 0, false);
 }
 
 /// Why a picture couldn't be made, in a calm sentence across its tile (on

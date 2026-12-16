@@ -29,8 +29,25 @@ const VIDEO: &[&str] = &["mov", "mp4", "m4v", "mkv", "webm", "avi", "mxf", "mts"
 const PICTURE: &[&str] = &["png", "jpg", "jpeg", "gif", "heic", "heif", "webp", "tif", "tiff", "bmp", "avif", "psd"];
 const PAGE: &[&str] = &["html", "htm"];
 
-fn extension(path: &Path) -> String {
+pub(crate) fn extension(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase()
+}
+
+/// The extensions of the files that can take the place of a `kind`'s file:
+/// a clip's, a picture's, a page's; any file for a file card.
+pub(crate) fn extensions_for(kind: &Kind) -> Option<&'static [&'static str]> {
+    match kind {
+        Kind::Footage(_) | Kind::Youtube(_) => Some(VIDEO),
+        Kind::Image(_) => Some(PICTURE),
+        Kind::Html(_) => Some(PAGE),
+        _ => None,
+    }
+}
+
+/// What a file card says a file at `path` is, from its extension.
+pub(crate) fn file_kind(path: &Path) -> Option<String> {
+    let ext = extension(path);
+    (!ext.is_empty()).then(|| format!("{} file", ext.to_ascii_uppercase()))
 }
 
 /// Where a storyboard keeps the pictures it makes and is given: a folder
@@ -201,7 +218,7 @@ pub(crate) fn element_for(path: &Path, id: Id) -> Element {
         (kind, size)
     } else {
         let mut m = media(path, None);
-        m.kind = (!ext.is_empty()).then(|| format!("{} file", ext.to_ascii_uppercase()));
+        m.kind = file_kind(path);
         let kind = Kind::File(pm_storyboard::File { media: m });
         let size = kind.default_size();
         (kind, size)

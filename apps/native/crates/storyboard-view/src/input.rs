@@ -5,7 +5,7 @@ use crate::{
     camera::Rect,
     canvas::{Canvas, CanvasEvent, Hover},
     geometry::{self, Handle, P},
-    paint::{self, Draft, DraftBox},
+    paint::{self, Draft, DraftBox, Fix},
     theme,
     tool::Tool,
 };
@@ -55,6 +55,8 @@ pub(crate) enum Target {
     Play(Id),
     /// A playing clip's speaker mark.
     Sound(Id),
+    /// Locate… or Try Again on a tile whose file couldn't be shown.
+    Fix(Id, Fix),
 }
 
 pub(crate) enum Gesture {
@@ -147,6 +149,9 @@ impl Canvas {
         if let Some((id, _)) = self.pins.iter().rev().find(|(_, b)| b.contains(&at)) {
             return Target::Pin(*id);
         }
+        if let Some((id, fix, _)) = self.fixes.iter().find(|(_, _, b)| b.contains(&at)) {
+            return Target::Fix(*id, *fix);
+        }
         let zoom = self.camera.zoom;
         if self.tool == Tool::Select
             && self.editor.is_none()
@@ -220,6 +225,10 @@ impl Canvas {
         if e.button == MouseButton::Middle || self.space || self.tool == Tool::Hand {
             self.gesture = Some(Gesture::Pan { last: e.position });
             cx.notify();
+            return;
+        }
+        if e.button == MouseButton::Right {
+            self.open_element_menu(e.position, cx);
             return;
         }
         if e.button != MouseButton::Left {
@@ -338,7 +347,7 @@ impl Canvas {
                 }
                 self.gesture = Some(Gesture::Press { at: e.position, from: p, target, alt: false });
             }
-            Target::Sparkle(_) | Target::Pin(_) | Target::Play(_) | Target::Sound(_) => {
+            Target::Sparkle(_) | Target::Pin(_) | Target::Play(_) | Target::Sound(_) | Target::Fix(..) => {
                 self.gesture = Some(Gesture::Press { at: e.position, from: p, target, alt: false });
             }
         }
@@ -570,6 +579,8 @@ impl Canvas {
                 Target::Pin(id) => self.open_thread(id, cx),
                 Target::Play(id) => self.toggle_play(id, cx),
                 Target::Sound(id) => self.toggle_sound(id, cx),
+                Target::Fix(id, Fix::Locate) => self.locate(id, window, cx),
+                Target::Fix(id, Fix::TryAgain) => self.try_again(id, cx),
                 Target::Body(id) if self.board.read(cx).doc().element(id).is_some_and(Element::is_frame) => {
                     if !e.modifiers.shift {
                         self.selected = vec![id];
@@ -623,6 +634,7 @@ impl Canvas {
         let mut hovered = None;
         let mut cursor = None;
         let mut sparkle = None;
+        let mut fix = None;
         let mut magnets = None;
         let mut skim = None;
         match self.tool {
@@ -642,6 +654,11 @@ impl Canvas {
                 Target::Play(id) | Target::Sound(id) => {
                     cursor = Some(CursorStyle::PointingHand);
                     hovered = Some(id);
+                }
+                Target::Fix(id, f) => {
+                    cursor = Some(CursorStyle::PointingHand);
+                    hovered = Some(id);
+                    fix = Some((id, f));
                 }
                 Target::Pin(_) => cursor = Some(CursorStyle::PointingHand),
                 Target::Empty => {}
@@ -672,12 +689,18 @@ impl Canvas {
             }
             (None, None) => {}
         }
-        if self.hover_cursor != cursor || self.sparkle_hover != sparkle || self.magnets != magnets || self.skim != skim {
+        if self.hover_cursor != cursor
+            || self.sparkle_hover != sparkle
+            || self.fix_hover != fix
+            || self.magnets != magnets
+            || self.skim != skim
+        {
             changed = true;
         }
         self.skim = skim;
         self.hover_cursor = cursor;
         self.sparkle_hover = sparkle;
+        self.fix_hover = fix;
         self.magnets = magnets;
         if changed {
             cx.notify();
