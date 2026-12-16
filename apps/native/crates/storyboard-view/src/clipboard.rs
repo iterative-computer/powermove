@@ -124,13 +124,13 @@ impl Canvas {
         if self.bounds.contains(&at) {
             self.canvas_point(at)
         } else {
-            self.canvas_point(self.bounds.center())
+            self.view_middle()
         }
     }
 
     /// Adds copies made by `ops` as one undo step, puts each that landed
     /// on a frame in it, and selects them.
-    fn add_and_select(&mut self, ops: Vec<Op>, cx: &mut Context<Self>) {
+    pub(crate) fn add_and_select(&mut self, ops: Vec<Op>, cx: &mut Context<Self>) {
         if ops.is_empty() {
             return;
         }
@@ -221,10 +221,8 @@ impl Canvas {
         }
         let doc = self.board.read(cx).shared();
         let id = doc.fresh_id();
-        let element = if let Some(video) = pm_storyboard::video_id(text).filter(|_| !text.contains(char::is_whitespace)) {
-            let (w, h) = (480., 270.);
-            let kind = Kind::Youtube(pm_storyboard::Youtube { url: text.to_owned(), video: video.to_owned(), ..Default::default() });
-            Element::new(id, at.0 - w / 2., at.1 - h / 2., w, h, kind)
+        let element = if let Some(video) = crate::youtube::element_for(text, id, at) {
+            video
         } else {
             let k = pm_storyboard::Text { text: text.to_owned(), ..Default::default() };
             let w = theme::TEXT_WIDTH;

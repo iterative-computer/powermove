@@ -74,14 +74,20 @@ pub const SHAPE_EDGE: f32 = 0.55;
 pub const SHAPE_STROKE: f64 = 2.;
 pub const SHAPE_TEXT: f64 = 16.;
 
-/// A file or page card's corner (scene).
+/// A file or page card's corner, and the room inside its edge (scene).
 pub const CARD_RADIUS: f64 = 12.;
+pub const CARD_PAD: f64 = 16.;
 
 /// A clip's play mark: its disc (screen), the inset from the tile's corner,
-/// and the narrowest tile that carries one.
+/// and the narrowest tile that carries one (and plays inline); the gap to
+/// the speaker beside it.
 pub const BADGE: f32 = 26.;
 pub const BADGE_INSET: f32 = 10.;
 pub const BADGE_FROM: f32 = 120.;
+pub const BADGE_GAP: f32 = 6.;
+/// The line along a clip's foot that shows how far a skim or a download
+/// has come (screen).
+pub const SKIM_LINE: f32 = 2.;
 /// A tile's caption (screen).
 pub const CAPTION_SIZE: f32 = 12.;
 

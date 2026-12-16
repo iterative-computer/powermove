@@ -747,6 +747,7 @@ impl Controller {
         }));
         runtime.set_agent_notices(crate::notifications::sink(self.window_key));
         crate::media_thumbs::set_agent_cache(self.profile.join("caches").join("agent-thumbnails"));
+        pm_storyboard_view::media::configure(&self.profile);
         runtime.share_effect_clipboard(crate::extensions::effect_clipboard());
         let mut tickets = vec![];
         for panel in BUILTIN_PANELS.iter() {
