@@ -166,6 +166,7 @@ impl Canvas {
             }
             cx.notify();
         });
+        theme::set_tokens(&tokens);
         let device = metal::Device::system_default();
         let chrome = crate::chrome::Chrome::new(window, cx);
         let comment_field = GlassField::new(window, "Comment", Canvas::comment_field_event, cx);
@@ -254,6 +255,7 @@ impl Canvas {
     }
 
     pub fn set_tokens(&mut self, tokens: pm_design::Tokens) {
+        theme::set_tokens(&tokens);
         self.tokens = tokens;
     }
 

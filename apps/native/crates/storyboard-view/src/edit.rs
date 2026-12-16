@@ -285,7 +285,7 @@ fn text_place(scene: &Scene<'_>, e: &Element, body: &str, window: &mut Window) -
 /// Where a frame's title is laid out on screen.
 fn title_place(scene: &Scene<'_>, e: &Element, body: &str, window: &mut Window) -> Option<Placed> {
     let b = scene.bounds(&crate::geometry::element_rect(e));
-    let size_ = theme::FRAME_TITLE_SIZE;
+    let size_ = theme::ui().label;
     let line_height = px(size_ * 1.25);
     let origin = point(b.origin.x, b.origin.y - px(theme::FRAME_TITLE_GAP) - line_height);
     let width = b.size.width.max(px(120.));
@@ -293,7 +293,7 @@ fn title_place(scene: &Scene<'_>, e: &Element, body: &str, window: &mut Window) 
         .then(|| {
             window
                 .text_system()
-                .shape_text(body.to_string(), px(size_), &[paint::run(body.len(), theme::white(1.), FontWeight::MEDIUM)], None, None)
+                .shape_text(body.to_string(), px(size_), &[paint::run(body.len(), theme::white(1.), theme::ui().medium)], None, None)
                 .ok()
         })
         .flatten();

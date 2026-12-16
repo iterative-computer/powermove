@@ -154,7 +154,7 @@ impl GlassField {
             None => unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str("Send"), Some(&target), Some(sel!(send:)), mtm) },
         };
         send.setBordered(false);
-        send.setContentTintColor(Some(&chrome::ns_color(theme::ACCENT)));
+        send.setContentTintColor(Some(&chrome::ns_color(theme::ui().accent)));
         send.setToolTip(Some(&NSString::from_str("Send (Return)")));
         body.addSubview(&send);
         let root = chrome::slot_root(&glass, mtm);

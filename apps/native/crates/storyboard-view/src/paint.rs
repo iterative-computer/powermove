@@ -1252,7 +1252,7 @@ fn frame_titles(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, windo
         }
         let selected = look.selected.contains(&e.id);
         let hovered = look.hover.is_some_and(|(id, _)| id == e.id);
-        let size_ = theme::FRAME_TITLE_SIZE;
+        let size_ = theme::ui().label;
         let line = size_ * 1.25;
         let title = if k.title.trim().is_empty() { "Frame" } else { k.title.as_str() };
         let color = if selected { theme::accent(1.) } else { theme::white(theme::FRAME_TITLE_ALPHA) };
@@ -1262,16 +1262,16 @@ fn frame_titles(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, windo
         let text: SharedString = title.to_string().into();
         let shaped = window
             .text_system()
-            .shape_line(text.clone(), px(size_), &[run(text.len(), color, FontWeight::MEDIUM)]);
+            .shape_line(text.clone(), px(size_), &[run(text.len(), color, theme::ui().medium)]);
         let room = (f32::from(b.size.width) - sparkle_room).max(0.);
         let width = f32::from(shaped.width).min(room);
-        single_line(title, Bounds::new(point(b.origin.x, top), size(px(room), px(line))), size_, FontWeight::MEDIUM, color, window, cx);
+        single_line(title, Bounds::new(point(b.origin.x, top), size(px(room), px(line))), size_, theme::ui().medium, color, window, cx);
         if shown {
             let s = theme::SPARKLE;
             let at = point(b.origin.x + px(width + theme::SPARKLE_GAP), top + px((line - s) / 2.));
             let bounds = Bounds::new(at, size(px(s), px(s)));
             let lit = look.sparkle_hover == Some(e.id);
-            let ink = if lit { theme::ACCENT } else { 0xffffff };
+            let ink = if lit { theme::ui().accent } else { 0xffffff };
             let alpha = if lit { 1. } else { 0.4 };
             if let Some(image) = pm_shell::symbol::rasterize("sparkles", s, pm_shell::symbol::Weight::Medium, ink, window.scale_factor()) {
                 window.paint_layer(bounds, |window| {
