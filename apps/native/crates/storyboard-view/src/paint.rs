@@ -235,7 +235,8 @@ pub fn board(
                 let range = k.out_point.map(|out| (k.in_point.unwrap_or(0.), out));
                 let poster = k.poster.or(k.in_point).unwrap_or(0.);
                 let path = Path::new(&k.media.path);
-                clip(look, media, at, e.id, path, poster, range, b, drawn, painted, window, cx);
+                let rest = Source::Poster(path.to_path_buf(), poster);
+                clip(look, media, at, e.id, path, &rest, range, b, drawn, painted, window, cx);
             }
             Kind::Image(k) => {
                 let shown = media.still(e.id, &Source::Image(PathBuf::from(&k.media.path)), drawn);
@@ -247,7 +248,11 @@ pub fn board(
             Kind::Youtube(k) => match k.media.as_ref().filter(|_| k.download == pm_storyboard::Download::Ready) {
                 Some(m) => {
                     let path = Path::new(&m.path);
-                    clip(look, media, at, e.id, path, 0., None, b, drawn, painted, window, cx);
+                    let rest = k.thumbnail.as_ref().map_or_else(
+                        || Source::Poster(path.to_path_buf(), 0.),
+                        |t| Source::Image(PathBuf::from(t)),
+                    );
+                    clip(look, media, at, e.id, path, &rest, None, b, drawn, painted, window, cx);
                     let resting = !look.playing.contains(&e.id) && look.skim.is_none_or(|(id, _)| id != e.id);
                     if resting {
                         caption(b, k.title.as_deref().unwrap_or(&k.url), None, window, cx);
@@ -342,8 +347,9 @@ fn frame(scene: &Scene<'_>, look: &Look<'_>, e: &Element, window: &mut Window) {
 }
 
 /// A clip: the strip frame under the pointer while it is skimmed, its
-/// frames while it has a player, its poster otherwise; then the line a skim
-/// draws and the clip's badges (none on a clip that can't play).
+/// frames while it has a player, its picture at rest otherwise (footage's
+/// poster frame, a YouTube video's thumbnail); then the line a skim draws
+/// and the clip's badges (none on a clip that can't play).
 #[allow(clippy::too_many_arguments)]
 fn clip(
     look: &Look<'_>,
@@ -351,7 +357,7 @@ fn clip(
     at: f64,
     id: Id,
     path: &Path,
-    poster: f64,
+    rest: &Source,
     range: Option<(f64, f64)>,
     b: Bounds<Pixels>,
     drawn: f64,
@@ -363,7 +369,7 @@ fn clip(
     let shown = skim
         .and_then(|f| media.skim(path, f, drawn))
         .or_else(|| media.frame(id, at))
-        .or_else(|| media.still(id, &Source::Poster(path.to_path_buf(), poster), drawn));
+        .or_else(|| media.still(id, rest, drawn));
     tile(b, shown.as_ref(), window);
     let failure = shown.is_none().then(|| media.failure(id)).flatten();
     if let Some(sentence) = &failure {
