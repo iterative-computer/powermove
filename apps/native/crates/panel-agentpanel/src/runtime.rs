@@ -271,7 +271,9 @@ impl ProviderRuns {
             running.release = true;
         }
     }
-    /// The run's next turn (a continuation) runs in a new process.
+    /// The run's next turn (a continuation) runs in a new process. What it
+    /// says starts a message of its own: the held completion, which would
+    /// have ended the previous one, never arrives.
     pub fn resume(&mut self, run: &str, handle: Handle) -> Result<()> {
         let running = self
             .live_mut(run)
@@ -280,6 +282,10 @@ impl ProviderRuns {
         running.held = None;
         running.release = false;
         running.handle = handle;
+        running.injected.push_back(Event::Trace {
+            run: run.into(),
+            value: serde_json::json!({"kind":"answer-end"}),
+        });
         Ok(())
     }
     /// Queue a host event (task row, progress) on the run's conversation.

@@ -1937,6 +1937,14 @@ impl Panel {
                 let final_answer = flat(&reply);
                 let spoke = !final_answer.is_empty() && streamed.contains(&final_answer)
                     || text.trim().is_empty() && !streamed.is_empty();
+                // The run's own answer is the turn's reply, wherever it streamed:
+                // a status after it, or a note before it, is part of the work.
+                if !error
+                    && !final_answer.is_empty()
+                    && let Some(row) = s.trace.reply_row(&final_answer)
+                {
+                    s.trace.rows.update(&row, |v| v["reply"] = json!(true))?;
+                }
                 s.archive_trace(now, false)?;
                 let held: Vec<_> = s
                     .conversation

@@ -1129,6 +1129,86 @@ fn steering_a_held_turn_discards_its_previous_completion() {
 }
 
 #[test]
+fn a_repair_answers_in_a_message_of_its_own() {
+    let temp = Temp::new();
+    let (mut store, mut panel, effect) = setup();
+    let mut runs = ProviderRuns::default();
+    runs.start(&mut panel, &mut store, &effect, 10, || {
+        Ok(peer(&temp, "idle"))
+    })
+    .unwrap();
+    assert!(runs.orchestrate("run"));
+    let answer = |text: &str| Event::Trace {
+        run: "run".into(),
+        value: json!({"kind":"answer","text":text}),
+    };
+    runs.inject("run", answer("Done."));
+    runs.inject(
+        "run",
+        Event::Completed {
+            run: "run".into(),
+            result: RunResult::success("Done.".into(), Access::Editor),
+        },
+    );
+    runs.poll(&mut panel, &mut store, 11, 16).unwrap();
+    assert!(runs.held("run"));
+    // The check failed: the next turn runs in a new process, which answers
+    // straight away, with no step between.
+    runs.resume("run", peer(&temp, "idle")).unwrap();
+    runs.inject("run", answer("Actually blocked."));
+    runs.poll(&mut panel, &mut store, 12, 16).unwrap();
+    let texts: Vec<_> = panel
+        .session("t")
+        .unwrap()
+        .trace
+        .rows
+        .values()
+        .filter(|row| row["kind"] == "text")
+        .map(|row| row["text"].clone())
+        .collect();
+    assert_eq!(texts, [json!("Done."), json!("Actually blocked.")]);
+}
+
+#[test]
+fn the_answer_a_run_settles_on_stays_its_reply_with_a_status_after_it() {
+    let temp = Temp::new();
+    let (mut store, mut panel, effect) = setup();
+    let mut runs = ProviderRuns::default();
+    runs.start(&mut panel, &mut store, &effect, 10, || {
+        Ok(peer(&temp, "idle"))
+    })
+    .unwrap();
+    let trace = |value: Value| Event::Trace {
+        run: "run".into(),
+        value,
+    };
+    runs.inject("run", trace(json!({"kind":"answer","text":"authored"})));
+    runs.inject("run", trace(json!({"kind":"answer-end"})));
+    runs.inject("run", trace(json!({"kind":"answer","text":"status"})));
+    runs.inject(
+        "run",
+        Event::Completed {
+            run: "run".into(),
+            result: RunResult::success("authored".into(), Access::Editor),
+        },
+    );
+    runs.poll(&mut panel, &mut store, 11, 16).unwrap();
+    let session = panel.session("t").unwrap();
+    assert!(session.run.is_none());
+    let steps = session.conversation.last().unwrap().value["steps"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let replies: Vec<_> = steps
+        .iter()
+        .filter(|step| step["reply"] == true)
+        .map(|step| step["text"].clone())
+        .collect();
+    assert_eq!(replies, [json!("authored")]);
+    assert!(steps.iter().any(|step| step["text"] == "status"));
+}
+
+#[test]
 fn rejected_steer_with_failed_restart_reports_a_quiet_notice() {
     let temp = Temp::new();
     let (mut store, mut panel, effect) = setup();

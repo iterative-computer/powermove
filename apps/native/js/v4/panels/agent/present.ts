@@ -1034,10 +1034,14 @@ export function rememberedNotes(steps: Obj[]): string[] {
   return [...new Set(notes)];
 }
 const isPrompt = (m: Message) => m.role === "user" && !m.steering;
-/** A turn has one reply: its last message, what the agent said after its
- * last step. Any message before it (a note between steps, an answer a
- * repair replaced) is part of the work. */
+/** A turn has one reply: the message its run settled on (`reply`), or else
+ * its last message, what the agent said after its last step. Any other
+ * message (a note between steps, an answer a repair replaced, a status after
+ * the answer) is part of the work. */
 function trailing(steps: Row[]) {
+  for (let i = steps.length - 1; i >= 0; i--)
+    if (steps[i]!.value.reply === true)
+      return { work: steps.filter((_, k) => k !== i), reply: [steps[i]!] };
   const cut = steps.at(-1)?.value.kind === "text" ? steps.length - 1 : steps.length;
   return { work: steps.slice(0, cut), reply: steps.slice(cut) };
 }
@@ -1063,7 +1067,10 @@ function fold(
     reply.push(last);
     end -= 1;
     const before = body[end - 1];
-    if (before?.role === "trace" && !before.steering) {
+    // An answer of its own is the reply, and the prose before it is work; an
+    // error or a result card keeps the words that led to it.
+    const answered = last.value.error !== true && str(last.value.text).trim() !== "";
+    if (!answered && before?.role === "trace" && !before.steering) {
       const split = trailing(before.steps);
       if (split.reply.length) {
         end -= 1;

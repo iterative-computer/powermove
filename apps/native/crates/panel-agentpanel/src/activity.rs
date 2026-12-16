@@ -394,6 +394,26 @@ impl Trace {
         }
         Ok(())
     }
+    /// The text row holding a finished run's reply (whitespace folded): the
+    /// last that is the reply, or else the last that holds it whole.
+    pub(crate) fn reply_row(&self, reply: &str) -> Option<String> {
+        let rows: Vec<_> = self
+            .rows
+            .order
+            .iter()
+            .filter(|r| r.value["kind"] == "text")
+            .map(|r| r.id.clone())
+            .zip(
+                self.settled_answers()
+                    .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" ")),
+            )
+            .collect();
+        rows.iter()
+            .rev()
+            .find(|(_, text)| text == reply)
+            .or_else(|| rows.iter().rev().find(|(_, text)| text.contains(reply)))
+            .map(|(id, _)| id.clone())
+    }
     pub(crate) fn settled_answers(&self) -> impl Iterator<Item = String> + '_ {
         self.rows.order.iter().filter(|r| r.value["kind"] == "text").map(|row| {
             self.answer_sources.get(&row.id).map_or_else(

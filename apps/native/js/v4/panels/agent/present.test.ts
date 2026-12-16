@@ -398,6 +398,50 @@ test("a turn shows one reply: its last message; one a repair replaced folds into
     "**New runtime: 23.67 seconds.**\n\nTrimmed 2.13 seconds.",
   ]);
 });
+test("the answer a run settled on is its reply; a status after it, or a note before an answer of its own, is work", () => {
+  const trace = { id: "t", durationMs: 9_000, steering: false };
+  const prompt = step("history:u", { role: "user", text: "Title the cut" });
+  const script = step("history:t/step-0:a", { id: "a", kind: "tool", toolName: "run_script", label: "Run script", status: "done" }, trace);
+  const said = (list: ReturnType<typeof entries>) =>
+    list.map((e) =>
+      e.kind === "work"
+        ? e.items.flatMap((m) => m.steps.map((s) => s.value.text ?? s.value.label))
+        : e.kind === "message"
+          ? e.message.steps.length
+            ? e.message.steps.map((s) => s.value.text)
+            : e.message.value.text
+          : e.kind,
+    );
+  const settled = [
+    prompt,
+    script,
+    step("history:t/step-1:b", { id: "b", kind: "text", text: "Titled it “Harbour”.", reply: true }, trace),
+    step("history:t/step-2:c", { id: "c", kind: "text", text: "Still checking the render." }, trace),
+  ];
+  expect(said(entries(withRows(settled).snapshot))).toEqual([
+    "Title the cut",
+    ["Run script", "Still checking the render."],
+    ["Titled it “Harbour”."],
+  ]);
+  const answered = [
+    prompt,
+    script,
+    step("history:t/step-1:b", { id: "b", kind: "text", text: "Checking the cut." }, trace),
+    step("history:r", { role: "assistant", text: "Titled it “Harbour”." }),
+  ];
+  expect(said(entries(withRows(answered).snapshot))).toEqual([
+    "Title the cut",
+    ["Run script", "Checking the cut."],
+    "Titled it “Harbour”.",
+  ]);
+  const failed = [...answered.slice(0, 3), step("history:r", { role: "assistant", text: "Rate limited.", error: true })];
+  expect(said(entries(withRows(failed).snapshot))).toEqual([
+    "Title the cut",
+    ["Run script"],
+    ["Checking the cut."],
+    "Rate limited.",
+  ]);
+});
 test("what a turn kept in project memory sits under its reply, from scripts and memory calls", () => {
   const trace = { id: "t", durationMs: 30_000, steering: false };
   const script = JSON.stringify({
