@@ -424,7 +424,13 @@ impl Controller {
                 let name = board.read(cx).name().to_owned();
                 self.clear_save_notice(&name, cx);
             }
-            BoardEvent::Changed { .. } => {}
+            BoardEvent::Changed { .. } => {
+                if let Some(canvas) = self.storyboards.values().find(|page| page.board == board)
+                    .and_then(|page| page.canvas.clone())
+                {
+                    self.storyboard_agent_choice_changed(&canvas, cx);
+                }
+            }
         }
     }
 
