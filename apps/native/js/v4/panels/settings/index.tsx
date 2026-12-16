@@ -1054,15 +1054,26 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
     </>
   );
 }
+/** In the order agents are given them (PROJECT MEMORY). */
 const memoryGroups = [
   ["goal", "Goal"],
   ["constraint", "Rules"],
-  ["fact", "Facts"],
   ["open", "Open Items"],
+  ["fact", "Facts"],
   ["decision", "Decisions"],
-  ["rejected", "Rejected Ideas"],
   ["feedback", "Feedback"],
+  ["rejected", "Rejected Ideas"],
 ] as const;
+/** When a note was kept: today's by the time, so the one an agent just kept
+ * reads apart from the rest; earlier ones by the date. */
+export function noteDate(updatedAt: unknown, now = Date.now()): string {
+  if (typeof updatedAt !== "number" || !Number.isFinite(updatedAt)) return "";
+  const at = new Date(updatedAt);
+  const today = new Date(now);
+  return at.toDateString() === today.toDateString()
+    ? `Today, ${at.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`
+    : at.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+}
 function MemoryNotes({ model }: { model: SettingsModel }) {
   const memory = model.publication.memory;
   if (!memory) return null;
@@ -1099,25 +1110,14 @@ function MemoryNotes({ model }: { model: SettingsModel }) {
         return (
           <Group key={kind} title={title} muted={!memory.enabled}>
             {notes.map((note, index) => {
-              const date =
-                typeof note.updatedAt === "number" &&
-                Number.isFinite(note.updatedAt)
-                  ? new Date(note.updatedAt).toLocaleDateString(undefined, {
-                      month: "short",
-                      day: "numeric",
-                      year: "numeric",
-                    })
-                  : "";
+              const date = noteDate(note.updatedAt);
               const meta = `${note.author === "user" ? "You" : "Agent"}${date ? ` · ${date}` : ""}${note.resolved ? " · Resolved" : ""}`;
-              return (
-                <div
-                  key={`${kind}.${index}`}
-                  role="group"
-                  label={note.text}
-                  metadata={{ settingsLayout: "note" }}
-                >
+              const copy = (
+                <>
                   <text>{note.text}</text>
-                  {note.why && <text>{note.why}</text>}
+                  {note.why && (
+                    <text metadata={{ settingsLayout: "secondary" }}>{note.why}</text>
+                  )}
                   <text
                     metadata={{
                       settingsLayout: "secondary",
@@ -1126,6 +1126,36 @@ function MemoryNotes({ model }: { model: SettingsModel }) {
                   >
                     {meta}
                   </text>
+                </>
+              );
+              // A note can be forgotten here once the host takes it
+              // (`memory.forget`): a row, its words over its reason, with
+              // Forget at the trailing edge.
+              return memory.forget ? (
+                <div
+                  key={`${kind}.${index}`}
+                  role="group"
+                  label={note.text}
+                  metadata={{ settingsLayout: "row" }}
+                >
+                  <div metadata={{ settingsLayout: "copy" }}>{copy}</div>
+                  <Button
+                    label="Forget"
+                    accessibilityLabel={`Forget ${note.text}`}
+                    disabled={!model.services}
+                    onClick={() =>
+                      void model.perform({ type: "row", id: "memory.forget", action: note.id })
+                    }
+                  />
+                </div>
+              ) : (
+                <div
+                  key={`${kind}.${index}`}
+                  role="group"
+                  label={note.text}
+                  metadata={{ settingsLayout: "note" }}
+                >
+                  {copy}
                 </div>
               );
             })}
