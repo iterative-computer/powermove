@@ -124,7 +124,7 @@ pub struct Look<'a> {
     /// Resolved threads show their pins too.
     pub show_resolved: bool,
     /// The pin of a comment being written (where it goes) and its author.
-    pub new_pin: Option<((f64, f64), &'a str)>,
+    pub new_pin: Option<(&'a Anchor, &'a str)>,
     /// Footage playing now.
     pub playing: &'a [Id],
     /// The clip the person listens to.
@@ -1863,11 +1863,54 @@ pub fn anchor_point(doc: &Document, on: &Anchor) -> Option<(f64, f64)> {
     }
 }
 
-/// A pin's disc for a thread pinned at window point `at`: a bubble whose
-/// square corner sits on the point.
-pub fn pin_bounds(at: Point<Pixels>) -> Bounds<Pixels> {
+/// Which of a pin's corners is its tail: the square one, resting on the
+/// point or the edge it names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tail {
+    BottomLeft,
+    TopLeft,
+    BottomRight,
+}
+
+/// A pin's disc for a thread pinned at window point `at`, and its tail. A
+/// loose pin's disc stands above and right of its point. One on an element
+/// (`on`, its box on screen) stands outside it, its tail on the edge nearest
+/// the point, so it never covers what the element shows. A frame's shows
+/// nothing where it was pressed, so its pin keeps the point, lifted clear of
+/// the title over the frame.
+pub fn pin_place(at: Point<Pixels>, on: Option<(Bounds<Pixels>, bool)>) -> (Bounds<Pixels>, Tail) {
     let d = theme::PIN;
-    Bounds::new(point(at.x, at.y - px(d)), size(px(d), px(d)))
+    let disc = |x: f32, y: f32| Bounds::new(point(px(x), px(y)), size(px(d), px(d)));
+    let (ax, ay) = (f32::from(at.x), f32::from(at.y));
+    let Some((b, frame)) = on else { return (disc(ax, ay - d), Tail::BottomLeft) };
+    let (l, t, r, bt) = (f32::from(b.left()), f32::from(b.top()), f32::from(b.right()), f32::from(b.bottom()));
+    if frame {
+        let title = f32::from(crate::comments::with_title(b, true).top());
+        let y = if ay - d < t { ay.min(title) } else { ay };
+        return (disc(ax, y - d), Tail::BottomLeft);
+    }
+    let (x, y) = (ax.clamp(l, r.max(l)), ay.clamp(t, bt.max(t)));
+    let to = [y - t, r - x, bt - y, x - l];
+    let side = (0..4).fold(0, |best, i| if to[i] < to[best] { i } else { best });
+    match side {
+        0 => (disc(x, t - d), Tail::BottomLeft),
+        1 => (disc(r, y - d), Tail::BottomLeft),
+        2 => (disc(x, bt), Tail::TopLeft),
+        _ => (disc(l - d, y - d), Tail::BottomRight),
+    }
+}
+
+/// Where thread pinned at `on` shows its pin on screen, and its tail.
+fn pin_on(scene: &Scene<'_>, on: &Anchor) -> Option<(Bounds<Pixels>, Tail)> {
+    let (x, y) = anchor_point(scene.doc, on)?;
+    let element = match on {
+        Anchor::Element { element, .. } => {
+            let e = scene.doc.element(*element)?;
+            Some((scene.bounds(&Rect::new(e.x, e.y, e.w, e.h)), e.is_frame()))
+        }
+        Anchor::Canvas { .. } => None,
+    };
+    Some(pin_place(scene.point(x, y), element))
 }
 
 /// What a pin shows.
@@ -1899,7 +1942,7 @@ fn pins(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, window: &mut 
         if !view.contains(x, y) {
             continue;
         }
-        let b = pin_bounds(scene.point(x, y));
+        let Some((b, tail)) = pin_on(scene, &c.on) else { continue };
         let author = c.messages.first().map(|m| &m.author);
         let mark = if c.resolved && !open {
             Mark::Resolved
@@ -1908,19 +1951,26 @@ fn pins(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, window: &mut 
         } else {
             Mark::Initial(author.map_or_else(|| "·".into(), |a| initial(&a.name)))
         };
-        pin(b, open, mark, window, cx);
+        pin(b, tail, open, mark, window, cx);
         painted.pins.push((c.id, b));
     }
-    if let Some(((x, y), name)) = look.new_pin {
-        pin(pin_bounds(scene.point(x, y)), true, Mark::Initial(initial(name)), window, cx);
+    if let Some((on, name)) = look.new_pin
+        && let Some((b, tail)) = pin_on(scene, on)
+    {
+        pin(b, tail, true, Mark::Initial(initial(name)), window, cx);
     }
 }
 
-fn pin(b: Bounds<Pixels>, open: bool, mark: Mark, window: &mut Window, cx: &mut App) {
+fn pin(b: Bounds<Pixels>, tail: Tail, open: bool, mark: Mark, window: &mut Window, cx: &mut App) {
     let ui = theme::ui();
-    let d = theme::PIN;
+    let (round, square) = (px(theme::PIN / 2.), px(ui.space.hair));
     let resolved = matches!(mark, Mark::Resolved);
-    let corners = Corners { top_left: px(d / 2.), top_right: px(d / 2.), bottom_right: px(d / 2.), bottom_left: px(ui.space.hair) };
+    let mut corners = Corners::all(round);
+    match tail {
+        Tail::BottomLeft => corners.bottom_left = square,
+        Tail::TopLeft => corners.top_left = square,
+        Tail::BottomRight => corners.bottom_right = square,
+    }
     let (fill, edge) = match (open, resolved) {
         (true, _) => (theme::accent(1.), theme::white(0.)),
         (false, true) => (theme::hex(0x1c1c1e, 0.72), theme::white(0.1)),
@@ -1985,6 +2035,40 @@ mod tests {
 
     fn p(x: f64, y: f64) -> kurbo::Point {
         kurbo::Point::new(x, y)
+    }
+
+    fn screen_box(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    #[test]
+    fn a_pin_on_an_element_stands_outside_it_on_the_edge_nearest_its_point() {
+        let note = screen_box(100., 100., 300., 300.);
+        let d = px(theme::PIN);
+        let cases = [
+            ((346., 154.), Tail::BottomLeft, point(px(346.), px(100.) - d)),
+            ((380., 250.), Tail::BottomLeft, point(px(400.), px(250.) - d)),
+            ((200., 390.), Tail::TopLeft, point(px(200.), px(400.))),
+            ((110., 250.), Tail::BottomRight, point(px(100.) - d, px(250.) - d)),
+        ];
+        for ((x, y), tail, origin) in cases {
+            let (b, t) = pin_place(point(px(x), px(y)), Some((note, false)));
+            assert_eq!((t, b.origin), (tail, origin), "pin pressed at {x},{y}");
+            assert!(!b.intersects(&note), "the pin at {x},{y} covers its element: {b:?}");
+        }
+    }
+
+    #[test]
+    fn a_loose_pin_keeps_its_point_and_a_frames_clears_its_title() {
+        let d = px(theme::PIN);
+        let (b, tail) = pin_place(point(px(50.), px(60.)), None);
+        assert_eq!((b.origin, tail), (point(px(50.), px(60.) - d), Tail::BottomLeft));
+        let frame = screen_box(0., 100., 600., 400.);
+        let (inside, _) = pin_place(point(px(300.), px(300.)), Some((frame, true)));
+        assert_eq!(inside.origin, point(px(300.), px(300.) - d));
+        let title = crate::comments::with_title(frame, true).top();
+        let (top, _) = pin_place(point(px(40.), px(100.)), Some((frame, true)));
+        assert_eq!(top.bottom(), title, "a pin on a frame's top edge stands over its title");
     }
 
     #[test]

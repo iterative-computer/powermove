@@ -384,7 +384,7 @@ pub(crate) struct CardPlace {
 /// An element's box on screen as a comment keeps clear of it: a frame's
 /// takes in the title over it where the frame is wide enough to show one,
 /// so a field flipped over the frame never covers its title.
-fn with_title(b: Bounds<Pixels>, frame: bool) -> Bounds<Pixels> {
+pub(crate) fn with_title(b: Bounds<Pixels>, frame: bool) -> Bounds<Pixels> {
     if !frame || f32::from(b.size.width) < theme::FRAME_TITLE_FROM {
         return b;
     }

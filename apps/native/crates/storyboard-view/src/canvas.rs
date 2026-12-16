@@ -778,7 +778,7 @@ impl Canvas {
                     open_comment: c.open_comment,
                     show_resolved: c.show_resolved,
                     new_pin: match &c.composing {
-                        Some(Composing::New(on)) => paint::anchor_point(&doc, on).map(|at| (at, c.person.name.as_str())),
+                        Some(Composing::New(on)) => Some((on, c.person.name.as_str())),
                         _ => None,
                     },
                     playing: &c.playing,
