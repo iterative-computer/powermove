@@ -4561,7 +4561,7 @@ impl Controller {
                     let page = match request.input["section"].as_str() {
                         Some("transcription") => "transcription",
                         Some("account") => "account",
-                        Some("project") => "project",
+                        Some("memory") => "memory",
                         _ => "providers",
                     };
                     self.builtins.settings_page = Some(page.into());

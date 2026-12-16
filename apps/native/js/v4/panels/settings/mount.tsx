@@ -128,7 +128,7 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
     await dispose();
   };
   mounted.show = async (target?: string) => {
-    model.show(settingsSection(target));
+    model.show(settingsSection(target), target === "memory" ? "memory" : undefined);
     await r.flush();
   };
   // The window's sidebar and search field are AppKit's: they act on the

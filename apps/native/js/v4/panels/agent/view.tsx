@@ -3554,7 +3554,7 @@ function Conversation({
     }
     if (e.kind === "kept")
       // What the turn kept in project memory, quietly under its reply, in
-      // the work row's shape; pressed, Settings › Project lists every note.
+      // the work row's shape; pressed, Settings opens at the project's notes.
       return (
         <button
           key={e.key}
@@ -3562,7 +3562,7 @@ function Conversation({
           role="button"
           label={`Remembered: ${e.notes.join("; ")}`}
           tabIndex={0}
-          onClick={() => send({ type: "openSettings", section: "project" })}
+          onClick={() => send({ type: "openSettings", section: "memory" })}
           metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
           style={{
             ...target,

@@ -367,6 +367,7 @@ function RowCopy({
   );
 }
 function Group({
+  id,
   title,
   symbol,
   muted,
@@ -374,6 +375,8 @@ function Group({
   note,
   children,
 }: {
+  /** Where Settings can be opened scrolled to (settings.section.…). */
+  id?: string;
   title: string;
   symbol?: string;
   muted?: boolean;
@@ -392,7 +395,7 @@ function Group({
     </text>
   );
   return (
-    <div role="group" label={title} metadata={{ settingsLayout: "group" }}>
+    <div id={id} role="group" label={title} metadata={{ settingsLayout: "group" }}>
       {untitled ? null : <div metadata={{ settingsLayout: "headingLine" }}>
         {symbol ? (
           <div metadata={{ settingsLayout: "line" }}>
@@ -1517,6 +1520,7 @@ function SectionContent({
       {groups.map((group) => (
         <Group
           key={group}
+          id={section === "project" && group === "Project Memory" ? "settings.section.memory" : undefined}
           title={group}
           note={
             !searching && section === "agents" && group === "MCP Server (External Agent Apps)"

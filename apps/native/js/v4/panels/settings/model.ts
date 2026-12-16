@@ -199,7 +199,8 @@ export interface SettingsWindow {
   present(section: Section): void;
   closeAndRestoreFocus(): void;
   title(section: Section): void;
-  scrollTo(section: Section, options: { reduceMotion: boolean }): void;
+  /** A section, or "memory": Project's memory notes. */
+  scrollTo(section: Section | "memory", options: { reduceMotion: boolean }): void;
   focusSearch(): void;
   announce(message: string): void;
 }
@@ -424,7 +425,7 @@ export class SettingsModel {
     );
     this.changed();
   }
-  show(target?: Section) {
+  show(target?: Section, at?: "memory") {
     if (!this.alive) return;
     this.open = true;
     this.query = "";
@@ -434,7 +435,7 @@ export class SettingsModel {
         ? target
         : "general";
     this.window.present(this.active);
-    this.window.scrollTo(this.active, { reduceMotion: true });
+    this.window.scrollTo(at && this.active === "project" ? at : this.active, { reduceMotion: true });
     this.changed();
   }
   close() {

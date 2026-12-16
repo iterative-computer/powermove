@@ -3124,7 +3124,7 @@ impl Backend {
                                 "section": match page {
                                     SettingsPage::Account => "account",
                                     SettingsPage::Providers => "providers",
-                                    SettingsPage::Project => "project",
+                                    SettingsPage::Memory => "memory",
                                 }
                             }),
                         )),

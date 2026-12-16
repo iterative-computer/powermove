@@ -206,6 +206,15 @@ test("reduced motion navigation jumps through the host contract", () => {
     { section: "agents", reduceMotion: true },
   ]);
 });
+test("a turn's Remembered row opens Project at its memory notes", () => {
+  const { model, effects } = fixture({ project: { id: "p", name: "Fixture" } });
+  model.show("project", "memory");
+  expect(model.active).toBe("project");
+  expect(effects.at(-1)).toEqual(["scroll", { section: "memory", reduceMotion: true }]);
+  model.show("general", "memory");
+  expect(effects.at(-1)).toEqual(["scroll", { section: "general", reduceMotion: true }]);
+  model.dispose();
+});
 test("Escape clears search, then closes detail, then window and restores editor focus", async () => {
   const { model, effects } = fixture({ extensions: [extension()] });
   model.show();
