@@ -102,6 +102,35 @@ fn give_way(view: &NSView) {
         cell.setTruncatesLastVisibleLine(true);
     }
 }
+/// A row whose title wraps keeps its controls whole instead: each holds its
+/// own width, and the title takes what is left.
+fn hold_width(view: &NSView) {
+    if let Some(stack) = view.downcast_ref::<NSStackView>() {
+        for child in stack.arrangedSubviews().iter() {
+            hold_width(&child);
+        }
+    } else if view.downcast_ref::<SettingsLine>().is_some() {
+        for child in view.subviews().iter() {
+            hold_width(&child);
+        }
+    }
+    view.setContentCompressionResistancePriority_forOrientation(
+        NSLayoutPriorityRequired,
+        NSLayoutConstraintOrientation::Horizontal,
+    );
+    view.setContentHuggingPriority_forOrientation(
+        NSLayoutPriorityDefaultHigh,
+        NSLayoutConstraintOrientation::Horizontal,
+    );
+}
+/// The lines a row's title may wrap to (`wrapTitle` on its copy), for a
+/// title that is words to read, such as a project note beside its Forget.
+fn wrap_title(copy: &Node) -> Option<usize> {
+    metadata(copy)["wrapTitle"]
+        .as_u64()
+        .filter(|lines| *lines > 0)
+        .map(|lines| lines.min(6) as usize)
+}
 /// A `Space` step in points.
 fn space() -> pm_design::Space {
     pm_shell::scale().space
@@ -1902,6 +1931,9 @@ struct DirectRow {
     /// never detaches the focused recorder.
     band: Option<Retained<NSLayoutGuide>>,
     title_line: Option<(Pile, Retained<NSView>)>,
+    /// The title wraps (`wrapTitle`): it fills the line beside the controls
+    /// and the first line grows with it.
+    wrap: bool,
     padding: f64,
     gap: f64,
     line_height: f64,
@@ -1917,6 +1949,7 @@ impl DirectRow {
             container,
             band: None,
             title_line: None,
+            wrap: false,
             padding,
             gap,
             line_height,
@@ -1948,6 +1981,14 @@ impl DirectRow {
         Retained::into_super(title_line.stack.clone())
     }
 
+    fn set_wrap(&mut self, wrap: bool) {
+        if self.wrap != wrap {
+            self.wrap = wrap;
+            // The same views, laid out another way.
+            self.last = (None, Vec::new(), Vec::new());
+        }
+    }
+
     fn set(
         &mut self,
         leading: Option<Retained<NSView>>,
@@ -1964,7 +2005,7 @@ impl DirectRow {
         }
         deactivate_constraints(&self.layout);
         self.layout.clear();
-        let fast = footers.is_empty() && is_fast_row(&leading, &trailing);
+        let fast = !self.wrap && footers.is_empty() && is_fast_row(&leading, &trailing);
 
         // Every view of the row is a direct subview in every layout: only
         // views that left the row are removed, so a control keeps its place
@@ -1991,9 +2032,14 @@ impl DirectRow {
             }
         }
         // A row's controls give way before its title: a narrow column
-        // truncates a button's words, never the row's name.
+        // truncates a button's words, never the row's name. A wrapping title
+        // gives way instead, to more lines.
         for view in &trailing {
-            give_way(view);
+            if self.wrap {
+                hold_width(view);
+            } else {
+                give_way(view);
+            }
         }
 
         if fast {
@@ -2023,7 +2069,11 @@ impl DirectRow {
         }
         if let Some(leading) = &leading {
             leading.setContentCompressionResistancePriority_forOrientation(
-                NSLayoutPriorityDefaultHigh - 1.,
+                if self.wrap {
+                    NSLayoutPriorityDefaultLow
+                } else {
+                    NSLayoutPriorityDefaultHigh - 1.
+                },
                 NSLayoutConstraintOrientation::Horizontal,
             );
         }
@@ -2068,8 +2118,16 @@ impl DirectRow {
             band.heightAnchor()
                 .constraintGreaterThanOrEqualToConstant(self.line_height),
         );
+        let wrap = self.wrap;
+        let line_middle = self.line_height / 2.;
         let in_band = |view: &NSView, next: &mut Vec<Retained<NSLayoutConstraint>>| {
-            next.push(view.centerYAnchor().constraintEqualToAnchor(&band.centerYAnchor()));
+            // A wrapping title's controls stay beside its first line.
+            next.push(if wrap {
+                view.centerYAnchor()
+                    .constraintEqualToAnchor_constant(&band.topAnchor(), line_middle)
+            } else {
+                view.centerYAnchor().constraintEqualToAnchor(&band.centerYAnchor())
+            });
             next.push(
                 view.topAnchor()
                     .constraintGreaterThanOrEqualToAnchor(&band.topAnchor()),
@@ -2080,7 +2138,23 @@ impl DirectRow {
             );
         };
         if let Some(l) = leading {
-            in_band(l, &mut next);
+            if wrap {
+                // Its first line sits where a one-line title's would, and the
+                // band grows to hold the rest, with the same air under it.
+                next.push(
+                    l.topAnchor()
+                        .constraintEqualToAnchor_constant(&band.topAnchor(), title_air()),
+                );
+                next.push(
+                    band.bottomAnchor()
+                        .constraintGreaterThanOrEqualToAnchor_constant(&l.bottomAnchor(), title_air()),
+                );
+                let snug = band.heightAnchor().constraintEqualToConstant(self.line_height);
+                snug.setPriority(NSLayoutPriorityDefaultLow);
+                next.push(snug);
+            } else {
+                in_band(l, &mut next);
+            }
             next.push(l.leadingAnchor().constraintEqualToAnchor(&band.leadingAnchor()));
         }
         for (i, t) in trailing.iter().enumerate() {
@@ -2093,6 +2167,15 @@ impl DirectRow {
             });
         }
         match (leading, trailing.first()) {
+            // A wrapping label has no width of its own: it takes the line.
+            (Some(l), Some(first)) if wrap => next.push(
+                l.trailingAnchor()
+                    .constraintEqualToAnchor_constant(&first.leadingAnchor(), -self.gap),
+            ),
+            (Some(l), None) if wrap => next.push(
+                l.trailingAnchor()
+                    .constraintEqualToAnchor(&band.trailingAnchor()),
+            ),
             (Some(l), Some(first)) => next.push(
                 l.trailingAnchor()
                     .constraintLessThanOrEqualToAnchor_constant(&first.leadingAnchor(), -self.gap),
@@ -2240,6 +2323,12 @@ impl Row {
         match self {
             Self::Direct(row) => row.set_title_with_help(title, help),
             Self::IconCopy(row) => row.set_title_with_help(title, help),
+        }
+    }
+
+    fn set_wrap(&mut self, wrap: bool) {
+        if let Self::Direct(row) = self {
+            row.set_wrap(wrap);
         }
     }
 
@@ -2889,9 +2978,11 @@ impl Render<'_, '_> {
                 let mut leading = None;
                 let mut footers = Vec::new();
                 let mut trailing = Vec::new();
+                let mut wrap = false;
                 for child in node.children.iter().filter_map(|id| self.surface.node(*id)) {
                     match self::layout(child) {
                         "copy" => {
+                            wrap = wrap_title(child).is_some();
                             let mut title = None;
                             let mut help = vec![];
                             for (i, &part) in child.children.iter().enumerate() {
@@ -2926,6 +3017,7 @@ impl Render<'_, '_> {
                         _ => trailing.extend(self.node(child.id)),
                     }
                 }
+                row.set_wrap(wrap);
                 row.set(leading, trailing, footers);
             }
             Widget::Pile(pile) => pile.set(&self.children(&node.children)),
@@ -3558,18 +3650,31 @@ fn text_label(
         == Some("nowrap");
     // Row titles sit beside controls. A wrapping label has no intrinsic
     // width, so the spacer can take all its drawable width on a later pass.
-    let row_title = node
-        .parent
-        .and_then(|id| surface.node(id))
-        .is_some_and(|copy| {
-            layout(copy) == "copy"
-                && copy.children.first() == Some(&node.id)
-                && copy
-                    .parent
-                    .and_then(|id| surface.node(id))
-                    .is_some_and(|row| layout(row) == "row")
-        });
-    let field = if nowrap || row_title || heading {
+    let row_copy = node.parent.and_then(|id| surface.node(id)).filter(|copy| {
+        layout(copy) == "copy"
+            && copy.children.first() == Some(&node.id)
+            && copy
+                .parent
+                .and_then(|id| surface.node(id))
+                .is_some_and(|row| layout(row) == "row")
+    });
+    let row_title = row_copy.is_some();
+    // A row title that is words to read (`wrapTitle`) wraps, at most so many
+    // lines, and its last line ends in an ellipsis; it yields width to the
+    // row's controls, which keep theirs (`hold_width`).
+    let field = if let Some(lines) = row_copy.and_then(wrap_title).filter(|_| !heading) {
+        let field = NSTextField::wrappingLabelWithString(&title, mtm);
+        field.setMaximumNumberOfLines(lines as isize);
+        field.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+        if let Some(cell) = field.cell() {
+            cell.setTruncatesLastVisibleLine(true);
+        }
+        field.setContentCompressionResistancePriority_forOrientation(
+            NSLayoutPriorityDefaultLow,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        field
+    } else if nowrap || row_title || heading {
         let field = NSTextField::labelWithString(&title, mtm);
         field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         // An error keeps its words; a row's title holds against its

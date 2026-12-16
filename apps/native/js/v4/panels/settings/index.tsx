@@ -1163,7 +1163,8 @@ function MemoryNotes({ model }: { model: SettingsModel }) {
                   label={note.text}
                   metadata={{ settingsLayout: "row" }}
                 >
-                  <div metadata={{ settingsLayout: "copy" }}>{copy}</div>
+                  {/* Its words wrap (three lines at most) and Forget keeps its width. */}
+                  <div metadata={{ settingsLayout: "copy", wrapTitle: 3 }}>{copy}</div>
                   <Button
                     label="Forget"
                     accessibilityLabel={`Forget ${note.text}`}

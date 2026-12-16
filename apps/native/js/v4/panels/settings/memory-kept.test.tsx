@@ -50,3 +50,38 @@ test("the notes a turn kept read so, and the first of them is where the window s
   expect(anchors.map((n) => n.props.label)).toEqual(["The client is Acme"]);
   await root.dispose();
 });
+
+test("a note beside its Forget asks its words to wrap, so Forget keeps its width (bug 4)", async () => {
+  const text = "IMG_6476 0:02–0:05: the power bank changes hands, then the guest laughs and the camera pans to the street sign";
+  const { model } = fixture({
+    project: { id: "p", name: "Fixture" },
+    memory: {
+      enabled: true,
+      forget: true,
+      entries: [{ id: "n1", kind: "fact", text, author: "agent", updatedAt: 1, resolved: false }],
+    },
+  });
+  model.show("project", "memory");
+  const root = createRoot(async (commit) => ({ accepted: true, revision: commit.baseRevision + 1 }));
+  await root.render(<SettingsPanel model={model} bindings={bindings} />);
+  await root.flush();
+  const nodes = root.inspect().nodes;
+  const row = nodes.find((n) => n.props.role === "group" && n.props.label === text)!;
+  const children = row.children.map((id) => nodes.find((n) => n.id === id)!);
+  const copy = children.find(
+    (n) => (n.props.metadata as { settingsLayout?: string } | undefined)?.settingsLayout === "copy",
+  )!;
+  expect(copy.props.metadata).toEqual({ settingsLayout: "copy", wrapTitle: 3 });
+  const words = (id: number): string => {
+    const node = nodes.find((n) => n.id === id)!;
+    return (node.text ?? "") + node.children.map(words).join("");
+  };
+  // The note's words are the copy's first child: the row's title.
+  expect(words(copy.children[0]!)).toBe(text);
+  // Forget stands beside it, outside the copy: the row's trailing control.
+  const trailing = children.filter((n) => n !== copy);
+  expect(trailing.map((n) => [n.props.label, words(n.id)])).toContainEqual(
+    expect.arrayContaining(["Forget"]),
+  );
+  await root.dispose();
+});
