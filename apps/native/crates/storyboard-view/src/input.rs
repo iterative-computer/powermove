@@ -838,7 +838,7 @@ impl Canvas {
         let doc = self.board.read(cx).doc();
         let id = doc.fresh_id();
         let text = pm_storyboard::Text { hug: true, ..Default::default() };
-        let h = text.size * f64::from(theme::TEXT_LEADING);
+        let h = text.size * f64::from(theme::text_leading(text.size));
         let w = crate::edit::hug_width(&self.text_system, &text, "");
         let element = Element::new(id, p.0, p.1 - h / 2., w, h, Kind::Text(text));
         let mut ops = vec![Op::Add { element, index: None }];

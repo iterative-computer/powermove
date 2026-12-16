@@ -85,12 +85,7 @@ fn capitalized(name: &str) -> String {
 /// A colour's swatch in the palette: its ink, the colour the note reads
 /// as (the gray note's, a gray that reads as one).
 fn swatch(color: NoteColor) -> u32 {
-    if color == NoteColor::Gray {
-        return 0x98989d;
-    }
-    let ink = theme::note_colors(color).1;
-    let c = |v: f32| ((v.clamp(0., 1.) * 255.).round() as u32) & 0xff;
-    (c(ink.red) << 16) | (c(ink.green) << 8) | c(ink.blue)
+    theme::note_colors(color).swatch
 }
 
 /// What a selection's notes and texts have now: how many of each, and the
@@ -424,8 +419,9 @@ mod tests {
 
     #[test]
     fn the_palette_is_the_notes_own_colours() {
-        assert_eq!(swatch(NoteColor::Pink), 0xff637e);
-        assert_eq!(swatch(NoteColor::Yellow), 0xf0b100);
+        assert_eq!(swatch(NoteColor::Pink), 0xf089aa);
+        assert_eq!(swatch(NoteColor::Yellow), 0xd0a83e);
+        assert!(COLORS.iter().all(|c| swatch(*c) == theme::note_colors(*c).swatch));
         assert_eq!(COLORS.len(), NoteColor::ALL.len());
         assert!(NoteColor::ALL.iter().all(|c| COLORS.contains(c)));
     }

@@ -119,7 +119,7 @@ fn set_op(id: Id, field: Field, value: &str) -> Op {
 /// The height (canvas units) a text element's words need at its width.
 pub fn text_height(body: &str, size: f64, w: Weight, width: f64, window: &mut Window, cx: &mut App) -> f64 {
     let _ = cx;
-    let line = size * f64::from(theme::TEXT_LEADING);
+    let line = size * f64::from(theme::text_leading(size));
     if body.is_empty() {
         return line;
     }

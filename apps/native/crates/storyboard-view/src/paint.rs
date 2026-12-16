@@ -960,23 +960,26 @@ fn inset(b: Bounds<Pixels>, by: Pixels) -> Bounds<Pixels> {
 /// No glyphs are shaped below the size text is legible at.
 pub fn layout_text(scene: &Scene<'_>, e: &Element, body: &str, window: &mut Window) -> Option<Laid> {
     let b = scene.bounds(&geometry::element_rect(e));
-    let (inner, font_size, w, alignment, color, centred) = match &e.kind {
+    let ui = theme::ui();
+    let (inner, font_size, w, alignment, color, centred, leading) = match &e.kind {
         Kind::Note(k) => (
             inset(b, px(scene.len(theme::NOTE_PAD))),
             scene.len(theme::NOTE_TEXT),
-            FontWeight::MEDIUM,
+            ui.regular,
             TextAlign::Left,
-            gpui::rgb_to_hsla(theme::note_colors(k.color).1),
+            gpui::rgb_to_hsla(theme::note_colors(k.color).ink),
             false,
+            ui.reading_leading,
         ),
-        Kind::Text(k) => (b, scene.len(k.size), weight(k.weight), align(k.align), theme::hex(k.color.0, 1.), false),
+        Kind::Text(k) => (b, scene.len(k.size), weight(k.weight), align(k.align), theme::hex(k.color.0, 1.), false, theme::text_leading(k.size)),
         Kind::Shape(_) => (
             inset(b, px(scene.len(12.))),
             scene.len(theme::SHAPE_TEXT),
-            FontWeight::MEDIUM,
+            ui.medium,
             TextAlign::Center,
             theme::white(0.92),
             true,
+            ui.dense_leading,
         ),
         _ => return None,
     };
@@ -984,7 +987,7 @@ pub fn layout_text(scene: &Scene<'_>, e: &Element, body: &str, window: &mut Wind
         return None;
     }
     let wrap = (!matches!(&e.kind, Kind::Text(k) if k.hug)).then_some(inner.size.width);
-    let line_height = px(font_size * theme::TEXT_LEADING);
+    let line_height = px(font_size * leading);
     let shaped = if body.is_empty() || font_size < theme::GREEK_BELOW {
         None
     } else {
@@ -1053,15 +1056,16 @@ fn greek(b: Bounds<Pixels>, body: &str, font_size: f32, line_height: Pixels, col
     }
 }
 
-/// A sticky note: its paper, a radius of 4 % of its short side (16 at
-/// most), and its text inset 16.
+/// A sticky note: its paper with a hairline edge, in the card's corner
+/// ([`theme::note_radius`]), and its words inset.
 fn note(scene: &Scene<'_>, e: &Element, b: Bounds<Pixels>, body: &str, color: NoteColor, window: &mut Window, cx: &mut App) {
-    let (paper, _) = theme::note_colors(color);
-    let radius = (e.w.min(e.h) * 0.04).min(16.);
+    let paper = theme::note_colors(color);
     window.paint_quad(
         PaintQuad::new(b)
-            .corner_radii(px(scene.len(radius)))
-            .background(theme::hex(paper, 1.)),
+            .corner_radii(px(scene.len(theme::note_radius(e.w, e.h))))
+            .background(theme::hex(paper.paper, 1.))
+            .border_widths(px(1.))
+            .border_color(theme::white(theme::NOTE_EDGE)),
     );
     words(scene, e, body, window, cx);
 }
@@ -1440,8 +1444,10 @@ fn draft(scene: &Scene<'_>, d: &Draft, window: &mut Window) {
                 ),
                 DraftBox::Note => window.paint_quad(
                     PaintQuad::new(b)
-                        .corner_radii(px(scene.len((r.w.min(r.h) * 0.04).min(16.))))
-                        .background(theme::hex(theme::note_colors(NoteColor::default()).0, 1.)),
+                        .corner_radii(px(scene.len(theme::note_radius(r.w, r.h))))
+                        .background(theme::hex(theme::note_colors(NoteColor::default()).paper, 1.))
+                        .border_widths(px(1.))
+                        .border_color(theme::white(theme::NOTE_EDGE)),
                 ),
             }
         }
@@ -1847,6 +1853,30 @@ mod tests {
         // Never more than half a short arrow, nor shorter than the model's own.
         assert_eq!(head_on_screen(zoom, 100.), 50.);
         assert_eq!(head_on_screen(zoom, 10.), own);
+    }
+
+    #[test]
+    fn notes_read_quietly_on_their_papers() {
+        fn luminance(c: Rgba) -> f32 {
+            let l = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * l(c.red) + 0.7152 * l(c.green) + 0.0722 * l(c.blue)
+        }
+        for color in crate::style::COLORS {
+            let p = theme::note_colors(color);
+            let (ink, paper) = (luminance(p.ink), luminance(rgb(p.paper)));
+            let contrast = (ink + 0.05) / (paper + 0.05);
+            assert!(contrast >= 11., "{color:?}: {contrast:.1}:1");
+        }
+    }
+
+    #[test]
+    fn large_type_sets_tighter_than_body_type() {
+        let dense = theme::ui().dense_leading;
+        assert_eq!(theme::text_leading(12.), dense);
+        assert_eq!(theme::text_leading(16.), dense);
+        assert!(theme::text_leading(24.) < dense && theme::text_leading(24.) > theme::text_leading(40.));
+        assert!((theme::text_leading(40.) - 1.15).abs() < 1e-6);
+        assert_eq!(theme::text_leading(96.), theme::text_leading(40.));
     }
 
     #[test]
