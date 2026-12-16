@@ -255,7 +255,7 @@ pub fn board(
                     clip(look, media, at, e.id, path, &rest, None, b, drawn, painted, window, cx);
                     let resting = !look.playing.contains(&e.id) && look.skim.is_none_or(|(id, _)| id != e.id);
                     if resting {
-                        caption(b, k.title.as_deref().unwrap_or(&k.url), None, window, cx);
+                        caption(b, youtube_title(k), None, window, cx);
                     }
                 }
                 None => {
@@ -452,7 +452,7 @@ fn trouble(b: Bounds<Pixels>, sentence: &str, window: &mut Window, cx: &mut App)
 /// A YouTube video on its way: its thumbnail (once read) under its title,
 /// how far the download has come, or why it failed.
 fn youtube_status(b: Bounds<Pixels>, k: &pm_storyboard::Youtube, fetch: Option<&Fetch>, window: &mut Window, cx: &mut App) {
-    let title = k.title.as_deref().unwrap_or(&k.url);
+    let title = youtube_title(k);
     let failed = fetch.and_then(Fetch::failure);
     let status = match (failed, fetch, k.download) {
         (Some(_), _, _) => None,
@@ -475,6 +475,12 @@ fn youtube_status(b: Bounds<Pixels>, k: &pm_storyboard::Youtube, fetch: Option<&
         let done = Bounds::new(foot.origin, size(foot.size.width * fraction.clamp(0., 1.) as f32, h));
         window.paint_quad(PaintQuad::new(done).background(theme::accent(1.)));
     }
+}
+
+/// A YouTube video's name on its tile: its title once read, never the
+/// link (Copy puts the link on the pasteboard).
+fn youtube_title(k: &pm_storyboard::Youtube) -> &str {
+    k.title.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or("YouTube video")
 }
 
 /// The bounds a picture of `aspect` takes to cover `b`, centred.

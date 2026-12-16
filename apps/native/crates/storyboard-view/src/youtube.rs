@@ -35,17 +35,16 @@ pub struct Fetch {
 }
 
 impl Fetch {
-    /// What it is doing, for the tile.
+    /// What it is doing, for the tile, in the person's words: everything
+    /// before the video itself comes down is preparing.
     pub fn label(&self) -> String {
-        let percent = |p: &Progress| p.fraction.map(|f| format!(" {:.0}%", (f * 100.).clamp(0., 100.))).unwrap_or_default();
         match &self.progress {
-            None => "Starting…".into(),
-            Some(p) => match p.stage {
-                Stage::Runtime => format!("Getting yt-dlp…{}", percent(p)),
-                Stage::Reading => "Reading video…".into(),
-                Stage::Downloading => format!("Downloading…{}", percent(p)),
-                Stage::Combining => "Combining picture and sound…".into(),
+            Some(Progress { stage: Stage::Downloading, fraction }) => match fraction {
+                Some(f) => format!("Downloading… {:.0}%", (f * 100.).clamp(0., 100.)),
+                None => "Downloading…".into(),
             },
+            Some(Progress { stage: Stage::Combining, .. }) => "Finishing…".into(),
+            _ => "Preparing download…".into(),
         }
     }
 
@@ -172,7 +171,7 @@ impl LinkSheet {
         let alert = NSAlert::new(mtm);
         alert.setMessageText(&NSString::from_str("Insert a YouTube Video"));
         alert.setInformativeText(&NSString::from_str(
-            "Paste the video’s link. It downloads into the folder beside this storyboard.",
+            "Paste a YouTube link. Powermove saves the video beside this storyboard.",
         ));
         let insert = alert.addButtonWithTitle(&NSString::from_str("Insert"));
         alert.addButtonWithTitle(&NSString::from_str("Cancel"));
@@ -468,6 +467,18 @@ mod tests {
     use super::*;
     // `gpui::*` brings GPUI's own `test` attribute; these are plain tests.
     use core::prelude::v1::test;
+
+    #[test]
+    fn a_download_says_what_it_is_doing_not_how() {
+        let label = |progress| Fetch { progress, failed: None, cancel: Cancel::new() }.label();
+        let at = |stage, fraction| label(Some(Progress { stage, fraction }));
+        assert_eq!(label(None), "Preparing download…");
+        assert_eq!(at(Stage::Runtime, Some(0.4)), "Preparing download…");
+        assert_eq!(at(Stage::Reading, None), "Preparing download…");
+        assert_eq!(at(Stage::Downloading, None), "Downloading…");
+        assert_eq!(at(Stage::Downloading, Some(0.424)), "Downloading… 42%");
+        assert_eq!(at(Stage::Combining, Some(0.5)), "Finishing…");
+    }
 
     #[test]
     fn only_a_link_to_one_video_becomes_a_video() {
