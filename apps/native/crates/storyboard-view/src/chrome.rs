@@ -9,6 +9,7 @@ use crate::{
     canvas::{Canvas, CanvasEvent},
     import::Insert,
     paint::Fix,
+    theme,
     tool::{Tool, arrow_look},
 };
 use gpui::{prelude::*, *};
@@ -271,13 +272,19 @@ pub fn ns_rect(b: Bounds<Pixels>) -> NSRect {
 }
 
 /// A Liquid Glass capsule (the system's material, or the HUD material
-/// before macOS 26) and the view its controls go in.
+/// before macOS 26) and the view its controls go in. The glass is the
+/// system's regular style carrying the window's ground as its tint
+/// ([`pm_design::glass::FLOATING_TINT`]), as the editor's tinted glass
+/// does: over bright footage clear glass takes the backdrop's lightness and
+/// its white symbols and titles wash out.
 pub(crate) fn glass(radius: f64, mtm: MainThreadMarker) -> (Retained<NSView>, Retained<NSView>) {
     let body = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
     let glass: Retained<NSView> = if AnyClass::get(c"NSGlassEffectView").is_some() {
         let v = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
         v.setContentView(Some(&body));
         v.setCornerRadius(radius);
+        v.setStyle(NSGlassEffectViewStyle::Regular);
+        v.setTintColor(Some(&ns_color(theme::ui().ground).colorWithAlphaComponent(pm_design::glass::FLOATING_TINT)));
         Retained::into_super(v)
     } else {
         let v = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::ZERO);
@@ -334,6 +341,7 @@ fn title_button(title: &str, target: &Target, action: objc2::runtime::Sel, mtm: 
     let b = unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(title), Some(target), Some(action), mtm) };
     b.setBordered(false);
     b.setFont(Some(&NSFont::systemFontOfSize_weight(TITLE, unsafe { NSFontWeightMedium })));
+    b.setContentTintColor(Some(&NSColor::labelColor()));
     b
 }
 
@@ -432,6 +440,7 @@ impl Chrome {
                 }
                 b.setBezelStyle(NSBezelStyle::Toolbar);
                 b.setShowsBorderOnlyWhileMouseInside(true);
+                b.setContentTintColor(Some(&NSColor::labelColor()));
                 b.setTag(index);
                 b.setToolTip(Some(&NSString::from_str(&label)));
                 b.setAccessibilityLabel(Some(&NSString::from_str(tool.name())));
@@ -457,6 +466,7 @@ impl Chrome {
         };
         add.setBezelStyle(NSBezelStyle::Toolbar);
         add.setShowsBorderOnlyWhileMouseInside(true);
+        add.setContentTintColor(Some(&NSColor::labelColor()));
         add.setToolTip(Some(&NSString::from_str("Add")));
         add.setAccessibilityLabel(Some(&NSString::from_str("Add")));
         bar_body.addSubview(&add);
@@ -469,6 +479,7 @@ impl Chrome {
         };
         model.setBezelStyle(NSBezelStyle::Toolbar);
         model.setShowsBorderOnlyWhileMouseInside(true);
+        model.setContentTintColor(Some(&NSColor::labelColor()));
         model.setFont(Some(&NSFont::systemFontOfSize_weight(TITLE, unsafe { NSFontWeightMedium })));
         if let Some(chevron) = symbol("chevron.up.chevron.down", "Choose", 10.) {
             model.setImage(Some(&chevron));

@@ -16,6 +16,8 @@ pub const CANVAS: u32 = 0x0b0b0c;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ui {
     pub accent: u32,
+    /// The window's ground: the floating glass's tint.
+    pub ground: u32,
     /// Frame titles, comment authors and times, the Resolve button.
     pub label: f32,
     /// A pin's initial.
@@ -38,6 +40,7 @@ impl Ui {
         let t = &tokens.typography;
         Ui {
             accent: tokens.colors.accent,
+            ground: tokens.colors.window,
             label: t.label,
             minimum: t.minimum,
             reading: t.reading,
