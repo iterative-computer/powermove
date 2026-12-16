@@ -88,11 +88,17 @@ impl Drop for Turn {
 /// running one stays.
 fn evict(jobs: &mut Vec<Heard>) {
     while jobs.len() > KEPT_JOBS {
-        let Some(done) = jobs.iter().position(|h| h.job.wait(Duration::ZERO).is_some()) else {
+        let Some(done) = jobs.iter().position(|h| h.job.done()) else {
             break;
         };
         jobs.remove(done);
     }
+}
+/// Whether another job may start: at most [`KEPT_JOBS`] wait or run at
+/// once (each waits on a thread of its own), so the jobs kept never grow
+/// past that either.
+fn room_for_another(jobs: &[Heard]) -> bool {
+    jobs.iter().filter(|h| !h.job.done()).count() < KEPT_JOBS
 }
 
 /// Who asked for a job: the runs that can be stopped, each by its Stop,
@@ -163,6 +169,10 @@ impl<T: Clone + Send + 'static> Job<T> {
         }
         let askers = self.askers.lock().unwrap_or_else(|e| e.into_inner());
         !askers.anyone && !askers.runs.is_empty() && askers.runs.iter().all(Stop::now)
+    }
+    /// Whether it has its answer.
+    fn done(&self) -> bool {
+        self.answer.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
     /// Whether it ended cancelled: nobody wanted it any more.
     fn cancelled(&self) -> bool {
@@ -525,10 +535,10 @@ impl AgentSpeech {
     }
     /// The transcription job of `path`'s source `start`–`end`: one already
     /// asked for with the same file, span, language and model, else a new
-    /// one, asked for by a run that `stopped` says has stopped (or by a call
-    /// that can't be). A word-timed transcript of the whole file is
-    /// completed by dialogue perception (its holes read again) before it
-    /// answers.
+    /// one (when fewer than [`KEPT_JOBS`] wait or run), asked for by a run
+    /// that `stopped` says has stopped (or by a call that can't be). A
+    /// word-timed transcript of the whole file is completed by dialogue
+    /// perception (its holes read again) before it answers.
     fn job(
         &self,
         path: &std::path::Path,
@@ -537,7 +547,7 @@ impl AgentSpeech {
         language: Option<String>,
         word_timed: bool,
         stopped: &Stop,
-    ) -> (String, Arc<TranscriptJob>) {
+    ) -> Result<(String, Arc<TranscriptJob>)> {
         // The model as the cache names it: once the aligner lands, a job of
         // the model's own times is not reused.
         let model = transcription::cache_id_now(word_timed);
@@ -547,7 +557,12 @@ impl AgentSpeech {
         jobs.retain(|h| h.key != key || !h.job.cancelled());
         if let Some(found) = jobs.iter().find(|h| h.key == key) {
             found.job.ask(stopped);
-            return (key, found.job.clone());
+            return Ok((key, found.job.clone()));
+        }
+        if !room_for_another(&jobs) {
+            return Err(Error::invalid(format!(
+                "{KEPT_JOBS} transcriptions for agents already wait or run in Powermove. Call again once one finishes."
+            )));
         }
         let request = transcription::Request {
             path: path.to_path_buf(),
@@ -584,7 +599,7 @@ impl AgentSpeech {
             job: job.clone(),
         });
         evict(&mut jobs);
-        (key, job)
+        Ok((key, job))
     }
 }
 type FileReading = (Arc<crate::dialogue::Reading>, Arc<crate::dialogue::Sound>);
@@ -655,7 +670,7 @@ impl AgentSpeech {
         language: Option<String>,
         args: &Value,
     ) -> Result<std::result::Result<Arc<crate::dialogue::Reading>, Value>> {
-        let (key, job) = self.job(path, None, None, language.clone(), true, &Stop::default());
+        let (key, job) = self.job(path, None, None, language.clone(), true, &Stop::default())?;
         match job.wait(wait_limit(args, TRANSCRIBE_WAIT)) {
             None => Ok(Err(
                 json!({"status":"transcribing","progress":job.progress(),
@@ -1806,7 +1821,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
         // Word times run on a model that times each word when one is
         // installed, whatever model is active.
         let word_timed = args["format"] == "words" && Self::ready(true);
-        let (key, job) = self.job(&path, start, end, language, word_timed, stopped);
+        let (key, job) = self.job(&path, start, end, language, word_timed, stopped)?;
         let header = json!({"asset":{"id":asset,"name":name},"layer":layer});
         match job.wait_unless(wait_limit(args, TRANSCRIBE_WAIT), stopped) {
             None => Ok(
@@ -2163,6 +2178,33 @@ mod tests {
         evict(&mut jobs);
         assert_eq!(jobs.len(), KEPT_JOBS);
         assert_eq!(jobs[0].key, "2", "then the oldest finished");
+    }
+
+    /// At most eight agent transcriptions wait or run at once: with eight
+    /// unfinished, another isn't started until one of them finishes.
+    #[test]
+    fn at_most_eight_transcriptions_wait_or_run() {
+        let gates: Vec<Arc<AtomicBool>> = (0..KEPT_JOBS).map(|_| Arc::default()).collect();
+        let heard = |n: usize| {
+            let gate = gates[n].clone();
+            let job: Arc<TranscriptJob> = Job::start(0, move |_| {
+                while !gate.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(Failure::Cancelled)
+            });
+            Heard { key: format!("{n}"), path: PathBuf::new(), start: None, end: None, job }
+        };
+        let mut jobs: Vec<Heard> = (0..KEPT_JOBS - 1).map(heard).collect();
+        assert!(room_for_another(&jobs));
+        jobs.push(heard(KEPT_JOBS - 1));
+        assert!(!room_for_another(&jobs), "eight unfinished: no room");
+        gates[0].store(true, Ordering::Release);
+        jobs[0].job.wait(Duration::from_secs(5)).unwrap().unwrap_err();
+        assert!(room_for_another(&jobs), "one finished: room for one more");
+        for gate in &gates {
+            gate.store(true, Ordering::Release);
+        }
     }
     /// The no-model answer, as every harness relays it (bare, or after an
     /// `Error: ` prefix), is what the panel turns into its Settings button.

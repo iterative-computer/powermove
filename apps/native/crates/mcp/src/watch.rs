@@ -1258,19 +1258,42 @@ fn fallback_voices(target: &Target, plan: &Plan) -> Vec<Voice> {
     vec![Voice { clip: (target.kind == Kind::Clip).then(|| target.id.clone()), name: target.name.clone(), asset, runs }]
 }
 
-/// The media a voice plays, in its own seconds, with a second either side
-/// (a word over an edge is read whole), to the tenth.
-fn media_window(voice: &Voice) -> Option<[f64; 2]> {
-    let media = voice.runs.iter().flatten().map(|[_, m]| *m).filter(|m| m.is_finite());
-    let (lo, hi) = media.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), m| (lo.min(m), hi.max(m)));
-    (lo <= hi).then(|| [((lo - 1.).max(0.) * 10.).floor() / 10., ((hi + 1.) * 10.).ceil() / 10.])
+/// The media a voice plays where it can say words, in its own seconds: a
+/// window for each stretch it plays on at a speed words are read at (a
+/// remap's jump or a hold ends one), with a second either side (a word over
+/// an edge is read whole), to the tenth, and the seconds it plays there.
+fn media_windows(voice: &Voice) -> Vec<([f64; 2], f64)> {
+    let window = |(lo, hi, seconds): (f64, f64, f64)| ([((lo - 1.).max(0.) * 10.).floor() / 10., ((hi + 1.) * 10.).ceil() / 10.], seconds);
+    let mut out = vec![];
+    for run in &voice.runs {
+        let mut stretch: Option<(f64, f64, f64)> = None;
+        for pair in run.windows(2) {
+            let ([t0, m0], [t1, m1]) = (pair[0], pair[1]);
+            let speed = (m1 - m0) / (t1 - t0);
+            if t1 - t0 <= 1e-9 || !speed.is_finite() || speed.abs() < 1e-6 || speed.abs() > WORDS_SPEED_MAX {
+                out.extend(stretch.take().map(window));
+                continue;
+            }
+            let (lo, hi, seconds) = stretch.get_or_insert((m0.min(m1), m0.max(m1), 0.));
+            (*lo, *hi, *seconds) = (lo.min(m0.min(m1)), hi.max(m0.max(m1)), *seconds + t1 - t0);
+        }
+        out.extend(stretch.take().map(window));
+    }
+    out
+}
+
+/// The most of their media a watch's transcriptions read: as much as three
+/// voices playing its whole `span` at their own speed, a minute at least.
+fn read_seconds_max(span: f64) -> f64 {
+    (span * WATCH_TRANSCRIBES as f64).max(60.)
 }
 
 /// The words said in the watched span, in its seconds: each voice's media's
 /// words where it plays them, and a note when some of it isn't known. Only
-/// what the voices play is read (a window of each file, windows of one file
-/// within 30 s read as one); a watch that waits (`wait`) starts at most
-/// [`WATCH_TRANSCRIBES`] of them, those heard longest first.
+/// what the voices play is read (windows of each file, those within 30 s of
+/// each other read as one); a watch that waits (`wait`) starts at most
+/// [`WATCH_TRANSCRIBES`] of them, those heard longest first, reading at most
+/// [`read_seconds_max`] of their media.
 fn said(target: &Target, plan: &Plan, voices: &[Voice], ears: &mut dyn Ears, wait: bool) -> std::result::Result<(Vec<Word>, Option<String>), String> {
     let project = &target.request.snapshot.project;
     // A clip whose file plays more than one audio stream is a voice for
@@ -1294,59 +1317,82 @@ fn said(target: &Target, plan: &Plan, voices: &[Voice], ears: &mut dyn Ears, wai
         }
         Ok(())
     };
-    // The windows read: (asset, window, seconds heard), and each voice's.
+    // The windows read, (asset, window, seconds heard), each file's in
+    // order and those within 30 s of each other as one; and each voice's.
+    let mut stretches: Vec<(usize, [f64; 2], f64)> = vec![];
+    for (i, (v, _)) in heard.iter().enumerate() {
+        stretches.extend(media_windows(v).into_iter().map(|(window, seconds)| (i, window, seconds)));
+    }
+    stretches.sort_by(|a, b| heard[a.0].0.asset.cmp(&heard[b.0].0.asset).then(a.1[0].total_cmp(&b.1[0])));
     let mut reads: Vec<(String, [f64; 2], f64)> = vec![];
-    let mut read_of: Vec<Option<usize>> = vec![];
-    for (v, d) in &heard {
-        let Some(window) = media_window(v) else {
-            read_of.push(None);
-            continue;
-        };
-        let near = reads.iter().position(|(a, w, _)| *a == v.asset && window[0] <= w[1] + 30. && window[1] >= w[0] - 30.);
-        read_of.push(Some(match near {
-            Some(k) => {
-                let (_, w, seconds) = &mut reads[k];
-                *w = [w[0].min(window[0]), w[1].max(window[1])];
-                *seconds += d;
-                k
-            }
-            None => {
-                reads.push((v.asset.clone(), window, *d));
-                reads.len() - 1
-            }
-        }));
+    let mut read_of: Vec<Vec<usize>> = vec![vec![]; heard.len()];
+    for (i, window, seconds) in stretches {
+        let asset = &heard[i].0.asset;
+        if reads.last().is_some_and(|(a, w, _)| a == asset && window[0] <= w[1] + 30.) {
+            let (_, w, total) = reads.last_mut().unwrap();
+            w[1] = w[1].max(window[1]);
+            *total += seconds;
+        } else {
+            reads.push((asset.clone(), window, seconds));
+        }
+        let k = reads.len() - 1;
+        if !read_of[i].contains(&k) {
+            read_of[i].push(k);
+        }
     }
     let mut longest: Vec<usize> = (0..reads.len()).filter(|k| readable(&reads[*k].0).is_ok()).collect();
     longest.sort_by(|a, b| reads[*b].2.total_cmp(&reads[*a].2));
-    let started: Vec<usize> = if wait { longest.into_iter().take(WATCH_TRANSCRIBES).collect() } else { vec![] };
+    let most = read_seconds_max(plan.end - plan.start);
+    let (mut started, mut over, mut left) = (vec![], vec![], most);
+    for k in longest.into_iter().filter(|_| wait) {
+        let seconds = reads[k].1[1] - reads[k].1[0];
+        if started.len() == WATCH_TRANSCRIBES {
+            break;
+        } else if seconds > left {
+            over.push(k);
+        } else {
+            left -= seconds;
+            started.push(k);
+        }
+    }
     if !started.is_empty() {
         ears.start(&started.iter().map(|k| (reads[*k].0.clone(), reads[*k].1)).collect::<Vec<_>>());
     }
     let mut known: std::collections::HashMap<usize, std::result::Result<Vec<Word>, String>> = Default::default();
     let mut words = vec![];
+    let mut read_any = false;
     let mut unknown: Vec<(String, String)> = vec![];
-    for ((voice, _), k) in heard.iter().zip(&read_of) {
-        let read = match k {
-            None => &Err("nothing of it plays here".to_owned()),
-            Some(k) => &*known.entry(*k).or_insert_with(|| {
+    for ((voice, _), ks) in heard.iter().zip(&read_of) {
+        // One that plays too fast for words, or holds a frame, says none.
+        read_any |= ks.is_empty();
+        for k in ks {
+            let read = known.entry(*k).or_insert_with(|| {
                 readable(&voice.asset)?;
                 let waits = started.contains(k);
                 ears.words(&voice.asset, reads[*k].1, waits).map_err(|why| {
-                    if wait && !waits { format!("{why}; a watch starts at most {WATCH_TRANSCRIBES} transcriptions") } else { why }
+                    if !wait || waits {
+                        why
+                    } else if over.contains(k) {
+                        format!("{why}; a watch transcribes at most {most:.0} s of its media")
+                    } else {
+                        format!("{why}; a watch starts at most {WATCH_TRANSCRIBES} transcriptions")
+                    }
                 })
-            }),
-        };
-        match read {
-            Ok(said) => words.extend(voice_words(said, voice)),
-            Err(why) => {
-                if !unknown.iter().any(|(n, _)| *n == voice.name) {
-                    unknown.push((voice.name.clone(), why.clone()));
+            });
+            match read {
+                Ok(said) => {
+                    read_any = true;
+                    words.extend(voice_words(said, voice));
+                }
+                Err(why) => {
+                    if !unknown.iter().any(|(n, _)| *n == voice.name) {
+                        unknown.push((voice.name.clone(), why.clone()));
+                    }
                 }
             }
         }
     }
-    let silent_names = heard.iter().filter(|(v, _)| !unknown.iter().any(|(n, _)| *n == v.name)).count();
-    if silent_names == 0 {
+    if !read_any {
         return Err(unknown.remove(0).1);
     }
     let note = (!unknown.is_empty()).then(|| {
@@ -1528,6 +1574,64 @@ mod tests {
             picture: Some((1920., 1080.)),
             silent: None,
         }
+    }
+
+    /// A remap that jumps from a file's first seconds to its hour mark
+    /// reads the seconds it plays either side of the jump, not the hour
+    /// between. A watch reads at most three times its span of media: a clip
+    /// at 8x over a minute isn't transcribed, and the note says why, while
+    /// another clip of that minute is.
+    #[test]
+    fn a_watch_reads_only_the_media_it_plays_and_a_bounded_amount() {
+        #[derive(Default)]
+        struct Asked {
+            started: Vec<(String, [f64; 2])>,
+        }
+        impl Ears for Asked {
+            fn start(&mut self, reads: &[(String, [f64; 2])]) {
+                self.started.extend(reads.iter().cloned());
+            }
+            fn words(&mut self, asset: &str, window: [f64; 2], wait: bool) -> std::result::Result<Vec<Word>, String> {
+                if wait { Ok(vec![w(asset, window[0] + 1., window[0] + 1.2)]) } else { Err("not transcribed yet".into()) }
+            }
+        }
+        let target = composition();
+        let voice = |name: &str, asset: &str, run: &[[f64; 2]]| Voice { clip: Some(name.into()), name: name.into(), asset: asset.into(), runs: vec![run.to_vec()] };
+        let jump = voice("talk", "m", &[[0., 1.], [2.5, 3.5], [2.75, 3600.], [5., 3602.25]]);
+        let mut ears = Asked::default();
+        let plan = Plan { start: 0., end: 5., fps: 1., times: vec![], capped: None };
+        let (words, note) = super::said(&target, &plan, &[jump], &mut ears, true).unwrap();
+        assert_eq!(ears.started, [("m".into(), [0., 4.5]), ("m".into(), [3599., 3603.3])]);
+        assert_eq!((said(&words), note), (vec![("m", 0., 0.2), ("m", 2.75, 2.95)], None));
+        let fast = voice("fast", "f", &[[0., 0.], [60., 480.]]);
+        let calm = voice("calm", "n", &[[0., 100.], [60., 160.]]);
+        let mut ears = Asked::default();
+        let plan = Plan { start: 0., end: 60., fps: 1., times: vec![], capped: None };
+        let (words, note) = super::said(&target, &plan, &[fast, calm], &mut ears, true).unwrap();
+        assert_eq!(ears.started, [("n".into(), [99., 161.])]);
+        assert_eq!(said(&words), [("n", 0., 0.2)]);
+        assert_eq!(
+            note.as_deref(),
+            Some("what “fast” says isn't known yet (not transcribed yet; a watch transcribes at most 180 s of its media)")
+        );
+    }
+
+    /// Two clips of different files, both named “Video”: one's read fails,
+    /// and what the other says is still said (the note names what isn't
+    /// known) rather than dropped for sharing its name.
+    #[test]
+    fn a_failed_read_keeps_what_another_clip_of_its_name_says() {
+        struct Half;
+        impl Ears for Half {
+            fn words(&mut self, asset: &str, window: [f64; 2], _: bool) -> std::result::Result<Vec<Word>, String> {
+                if asset == "v1" { Ok(vec![w("hello", window[0] + 1., window[0] + 1.4)]) } else { Err("transcription failed: the cloud was busy".into()) }
+            }
+        }
+        let plan = Plan { start: 0., end: 20., fps: 1., times: vec![], capped: None };
+        let video = |clip: &str, asset: &str, at: f64| Voice { clip: Some(clip.into()), name: "Video".into(), asset: asset.into(), runs: vec![vec![[at, 0.], [at + 5., 5.]]] };
+        let (words, note) = super::said(&composition(), &plan, &[video("L1", "v1", 0.), video("L2", "v2", 10.)], &mut Half, true).unwrap();
+        assert_eq!(said(&words), [("hello", 1., 1.4)]);
+        assert_eq!(note.as_deref(), Some("what “Video” says isn't known yet (transcription failed: the cloud was busy)"));
     }
 
     /// A clip whose file plays two audio streams is a voice for each, on
