@@ -503,6 +503,15 @@ test("what a turn kept in project memory sits under its reply, from scripts and 
     rows[3]!,
   ];
   expect(entries(withRows(cased).snapshot).some((e) => e.kind === "kept")).toBe(false);
+  // Round five: nor a server whose name starts with Powermove's, which names
+  // its tools inside Powermove's namespace.
+  const nested = [
+    rows[0]!,
+    { ...rows[1]!, value: { ...rows[1]!.value, toolName: "mcp__powermove__aux__run_script" } },
+    { ...rows[2]!, value: { ...rows[2]!.value, toolName: "mcp__powermove__aux__project_memory" } },
+    rows[3]!,
+  ];
+  expect(entries(withRows(nested).snapshot).some((e) => e.kind === "kept")).toBe(false);
 });
 test("a turn's notes fold by id from what each call committed, past a cut output", () => {
   const trace = { id: "t", durationMs: 30_000, steering: false };

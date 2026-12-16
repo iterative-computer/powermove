@@ -426,6 +426,8 @@ mod effects_tests {
             "mcp__POWERMOVE__run_script",
             "MCP__powermove__run_script",
             "mcp__other__run_script",
+            "mcp__powermove__aux__run_script",
+            "mcp__powermove__aux__project_memory",
         ] {
             assert_eq!(effects(foreign, &json!({}), &output), None, "{foreign}");
         }

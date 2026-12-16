@@ -220,11 +220,17 @@ function activeAction(toolName?: unknown): string {
 }
 const isScriptTool = (toolName: unknown) =>
   /^(run_script|script)$/.test(short(toolName));
-/** Powermove's own tool: Codex and Aero name it bare, Claude Code and
- * compatible clients in Powermove's namespace. Another server's is never. */
-const ownTool = (toolName: unknown) => {
+/** Powermove's own tool, by its own name: Codex and Aero name it bare,
+ * Claude Code and compatible clients `mcp__powermove__<name>`, exactly. A
+ * server named `powermove__aux` names its tools `mcp__powermove__aux__…`:
+ * another server's tool is never Powermove's. */
+const ownTool = (toolName: unknown): string | undefined => {
   const name = str(toolName).trim();
-  return !name.toLowerCase().startsWith("mcp__") || name.startsWith("mcp__powermove__");
+  if (name.startsWith("mcp__powermove__")) {
+    const own = name.slice("mcp__powermove__".length);
+    return own && !own.includes("__") ? own.toLowerCase() : undefined;
+  }
+  return name.toLowerCase().startsWith("mcp__") ? undefined : name.toLowerCase();
 };
 /** True when a string looks like raw JS/TS source rather than a human label. */
 export function looksLikeScript(text: string): boolean {
@@ -1076,9 +1082,10 @@ export function rememberedNotes(steps: Obj[]): string[] {
     }
     // A row saved before calls said what they did reads its own output, if
     // the call was Powermove's.
-    if (!ownTool(step.toolName)) continue;
+    const own = ownTool(step.toolName);
+    if (!own) continue;
     const output = str(step.output);
-    if (isScriptTool(step.toolName)) {
+    if (own === "run_script" || own === "script") {
       for (const call of scriptTrace(output)?.steps ?? [])
         if (call.ok && /^project_memory\.(add|update)$/.test(call.op) && call.label.startsWith("Remember: ")) {
           const text = call.label.slice("Remember: ".length);
@@ -1086,7 +1093,7 @@ export function rememberedNotes(steps: Obj[]): string[] {
         }
       continue;
     }
-    if (!["project_memory", "project"].includes(short(step.toolName))) continue;
+    if (own !== "project_memory" && own !== "project") continue;
     const reply = replyObject(output);
     const entry = obj(reply?.entry);
     const text = str(entry.text).trim();
