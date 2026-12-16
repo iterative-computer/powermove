@@ -4069,12 +4069,13 @@ const MUSIC_JOIN: f64 = 0.5;
 
 /// Where a watched span (16 kHz mono) holds speech and music. The voice
 /// check leans towards speech, so what it calls speech-like (its 1.6 s
-/// windows 0.8 s apart, the one ending at the span's end, and 0.8 s windows
-/// 0.4 s apart, which catch a short line) counts as speech only when the
-/// music detector's steps don't explain it: deeply tonal steps are notes,
-/// and a stretch with too little sound over the floor is a knock or a
-/// breath. Music is the detector's runs outside speech and notes, with the
-/// notes, joined across short gaps, and never over speech.
+/// windows 0.8 s apart and 0.8 s windows 0.4 s apart, which catch a short
+/// line, each with one ending at the span's end when they leave a tail)
+/// counts as speech only when the music detector's steps don't explain it:
+/// deeply tonal steps are notes, and a stretch with too little sound over
+/// the floor is a knock or a breath. Music is the detector's runs outside
+/// speech and notes, with the notes, joined across short gaps, and never
+/// over speech.
 fn speech_and_music(mono: &[f32], rate: u32) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
     let hz = f64::from(rate);
     let length = mono.len() as f64 / hz;
@@ -4087,7 +4088,7 @@ fn speech_and_music(mono: &[f32], rate: u32) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
         }
     }
     let window = (1.6 * hz) as usize;
-    if windows.len() > 1
+    if !windows.is_empty()
         && (windows.len() - 1) as f64 * 0.8 + 1.6 < length - 0.02
         && mono.len() > window
         && speechlike(&mono[mono.len() - window..])
@@ -4101,6 +4102,9 @@ fn speech_and_music(mono: &[f32], rate: u32) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
             candidates.push([at as f64 / hz, (at + short) as f64 / hz]);
         }
         at += hop.max(1);
+    }
+    if at > 0 && at - hop.max(1) + short + ((0.02 * hz) as usize) < mono.len() && speechlike(&mono[mono.len() - short..]) {
+        candidates.push([(mono.len() - short) as f64 / hz, length]);
     }
     let (floor, steps) = pm_transcribe::music::steps(mono, hz);
     let step = (hz * 0.032).round().max(1.) / hz;
@@ -5182,6 +5186,17 @@ mod tests {
         }
         fn seconds(spans: &[[f64; 2]]) -> f64 {
             spans.iter().map(|[a, b]| b - a).sum()
+        }
+
+        /// A span 2.39 s long whose only speech is in its last 0.8 s, past
+        /// the voice check's one full window (0–1.6 s) and its last short
+        /// one (1.2–2 s), is still heard: the tail they leave is checked.
+        #[test]
+        fn speech_in_a_short_spans_tail_is_speech() {
+            let mut pcm = pcm(&[room(3., 0.004, 13), exclaim(3., 1.65, 0.08, 17)]);
+            pcm.truncate((2.39 * RATE) as usize);
+            let (speech, _) = speech_and_music(&pcm, 16_000);
+            assert!(speech.iter().any(|[a, b]| *a <= 1.7 && *b >= 2.3), "{speech:?}");
         }
 
         #[test]
