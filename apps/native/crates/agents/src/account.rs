@@ -170,6 +170,8 @@ struct Slot {
     import_checked: Option<Instant>,
     /// The shared login as Settings last saw it (from metadata alone).
     shared_print: Option<String>,
+    /// Who the shared login was last confirmed as.
+    shared_account: Option<String>,
 }
 pub type Opener = dyn Fn(&str) -> Result<(), String> + Send + Sync;
 /// The browser hop, a parameter because it is the one step a test must not take.
@@ -250,6 +252,7 @@ impl Accounts {
             upgrading: false,
             import_checked: None,
             shared_print: None,
+            shared_account: None,
         };
         Arc::new(Self {
             environment,
@@ -589,8 +592,25 @@ impl Accounts {
             .shared
             .then(|| crate::auth_import::source_print(&self.environment, provider))
             .flatten();
-        if let Some(slot) = self.slots.lock().unwrap().get_mut(provider.name()) {
-            slot.shared_print = print;
+        let account = status.shared.then(|| status.email.clone()).flatten();
+        let switched = {
+            let mut slots = self.slots.lock().unwrap();
+            slots.get_mut(provider.name()).is_some_and(|slot| {
+                slot.shared_print = print;
+                let before = std::mem::replace(&mut slot.shared_account, account.clone());
+                before.is_some() && account.is_some() && before != account
+            })
+        };
+        // The person switched accounts in the CLI: no turn or saved session
+        // of the old account carries on under the new one.
+        if switched {
+            crate::workspace::sign_in_changed(&self.environment.profile, provider);
+            if provider == Provider::Chatgpt {
+                crate::hearing::codex_inputs(Default::default());
+                if self.environment.provider_keys() {
+                    crate::codex_auth::identity_changed();
+                }
+            }
         }
         status
     }
@@ -1572,17 +1592,19 @@ fn claude_account(vars: &BTreeMap<String, String>) -> Value {
     let Some(dir) = vars.get("CLAUDE_CONFIG_DIR").map(PathBuf::from) else {
         return Value::Null;
     };
-    let own = account(&dir, dir.join(".claude.json"));
-    if own.is_object() {
-        return own;
-    }
-    match vars.get("CLAUDE_SECURESTORAGE_CONFIG_DIR").map(PathBuf::from) {
+    // A shared login's account is the person's, whatever an earlier
+    // sign-in of Powermove's own left in its config.
+    let shared = match vars.get("CLAUDE_SECURESTORAGE_CONFIG_DIR").map(PathBuf::from) {
         Some(store) if !store.as_os_str().is_empty() => account(&store, store.join(".claude.json")),
-        Some(_) => vars.get("HOME").map(PathBuf::from).map_or(own, |home| {
+        Some(_) => vars.get("HOME").map(PathBuf::from).map_or(Value::Null, |home| {
             account(&home.join(".claude"), home.join(".claude.json"))
         }),
-        None => own,
+        None => Value::Null,
+    };
+    if shared.is_object() {
+        return shared;
     }
+    account(&dir, dir.join(".claude.json"))
 }
 /// Claude Code says "max" for both $100 and $200 plans; the rate-limit tier
 /// its bootstrap stores in `oauthAccount` tells them apart: 20x is Ultra, 5x
@@ -2880,7 +2902,8 @@ for line in sys.stdin:
         calls.write(m + '\n')
     result = {}
     if m == 'account/read':
-        result = {'account': {'type': 'chatgpt', 'email': 'person@example.com', 'planType': 'plus'} if os.path.exists(auth) else None}
+        email = json.load(open(auth)).get('email', 'person@example.com') if os.path.exists(auth) else None
+        result = {'account': {'type': 'chatgpt', 'email': email, 'planType': 'plus'} if email else None}
     elif m == 'account/logout':
         os.remove(auth)
     elif m == 'model/list':
@@ -2994,6 +3017,28 @@ for line in sys.stdin:
         assert_eq!(ended.detail.as_deref(), Some(crate::auth_import::CODEX_ENDED));
         assert!(!ended.importable);
         assert!(std::fs::symlink_metadata(home.join("auth.json")).is_err());
+    }
+    /// The person switches accounts in their CLI while Powermove shares it:
+    /// the old account's saved sessions don't carry on under the new one.
+    #[test]
+    fn switching_accounts_in_the_cli_ends_the_old_accounts_sessions() {
+        let (profile, accounts, _) = import_lane("account-import-switch");
+        let cancel = AtomicBool::default();
+        let person = profile.0.join(".codex");
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::write(person.join("auth.json"), r#"{"tokens":{"refresh_token":"rt-1"}}"#).unwrap();
+        assert!(accounts.run(Provider::Chatgpt, Job::Import, &cancel).shared);
+        let mark = profile.path().join("Agent State").join(format!("sign-in-{}.txt", Provider::Chatgpt.name()));
+        let read = || std::fs::read_to_string(&mark).ok();
+        let first = read();
+        let same = accounts.run(Provider::Chatgpt, Job::Refresh, &cancel);
+        assert_eq!(same.email.as_deref(), Some("person@example.com"));
+        assert_eq!(read(), first, "the same account keeps its sessions");
+        std::fs::write(person.join("auth.json"), r#"{"email":"other@example.com","tokens":{"refresh_token":"rt-9"}}"#)
+            .unwrap();
+        let other = accounts.run(Provider::Chatgpt, Job::Refresh, &cancel);
+        assert_eq!((other.email.as_deref(), other.shared), (Some("other@example.com"), true));
+        assert_ne!(read(), first, "another account starts over");
     }
     /// Settings open on a shared login notices it ended (signed out in
     /// Codex) without a run failing first, and offers sign-in again.
