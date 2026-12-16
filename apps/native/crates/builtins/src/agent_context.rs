@@ -90,6 +90,18 @@ pub fn append(
     }
     prompt.push_str(&format!("\n\nREPRESENTATIVE FRAMES\n{}\nInspect attached beginning/middle/end/playhead frames before visual edits; use render_frames for transitions and additional moments. Unavailable capture is not a visual pass.",json!(reports)));
 }
+/// The project's memory notes for a run's input, whichever harness runs it
+/// (`pm_agents::context::memory`).
+pub fn memory(kernel: &KernelHandle, project: &str) -> Option<String> {
+    let p = kernel.published(project)?;
+    let root = p.snapshot.root()?;
+    let field = |key: &str| {
+        root.get(key)
+            .map(|node| json_value(&node.to_value()))
+            .unwrap_or(Value::Null)
+    };
+    context::memory(&json!({"memory":field("memory"),"memoryEnabled":field("memoryEnabled")}))
+}
 fn same_document(kernel: &KernelHandle, p: &Published) -> bool {
     kernel.published(&p.project).is_some_and(|now| {
         now.snapshot.doc_id == p.snapshot.doc_id

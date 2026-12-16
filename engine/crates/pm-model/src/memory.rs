@@ -5,9 +5,10 @@
 //! removed/evicted notes are archived, rather than discarded (N4).
 use crate::{JsString, Map, Value};
 
-pub const KINDS: [&str; 6] = [
+pub const KINDS: [&str; 7] = [
     "goal",
     "constraint",
+    "fact",
     "decision",
     "rejected",
     "feedback",

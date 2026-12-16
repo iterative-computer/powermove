@@ -353,3 +353,163 @@ pub fn with_observation(prompt: &str, observation: &str, request: &str) -> Strin
     };
     format!("{history}{observation}\n\nUSER REQUEST\n{request}")
 }
+
+/// The most a run's input spends on project memory: the goal, rules and
+/// open work come first, then facts, then the rest, newest first.
+const MEMORY_BUDGET: usize = 6_000;
+/// PROJECT MEMORY for a run's input: the notes the project keeps (its
+/// document's `memory`, as Settings › Project › Notes lists them), written
+/// by earlier turns of any agent and by the person. `None` when the project
+/// turned memory off or keeps no note.
+pub fn memory(project: &Value) -> Option<String> {
+    if project["memoryEnabled"] == false {
+        return None;
+    }
+    let notes = project["memory"].as_array()?;
+    let text = |note: &Value| {
+        note["text"]
+            .as_str()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let valid = |note: &&Value| {
+        note["id"].as_str().is_some_and(|id| !id.is_empty())
+            && !text(note).is_empty()
+            && !(note["kind"] == "open" && note["resolved"] == true)
+    };
+    let newest = |kinds: &[&str]| {
+        let mut picked: Vec<&Value> = notes
+            .iter()
+            .filter(valid)
+            .filter(|note| kinds.iter().any(|kind| note["kind"] == *kind))
+            .collect();
+        picked.sort_by(|a, b| {
+            let at = |note: &Value| {
+                note["updatedAt"]
+                    .as_f64()
+                    .filter(|t| t.is_finite())
+                    .unwrap_or(0.)
+            };
+            at(b).total_cmp(&at(a))
+        });
+        picked
+    };
+    let line = |note: &Value, label: bool| {
+        let why = note["why"]
+            .as_str()
+            .map(str::trim)
+            .filter(|why| !why.is_empty());
+        format!(
+            "{}{}{} [{}]",
+            if label {
+                format!("{}: ", note["kind"].as_str().unwrap_or_default())
+            } else {
+                String::new()
+            },
+            text(note),
+            why.map(|why| format!(" (why: {why})")).unwrap_or_default(),
+            note["id"].as_str().unwrap_or_default(),
+        )
+    };
+    let sections: [(&str, Vec<&Value>, bool); 5] = [
+        (
+            "Goal",
+            newest(&["goal"]).into_iter().take(1).collect(),
+            false,
+        ),
+        ("Rules", newest(&["constraint"]), false),
+        ("Open", newest(&["open"]), false),
+        ("Facts", newest(&["fact"]), false),
+        (
+            "Decisions, feedback and ideas turned down",
+            newest(&["decision", "feedback", "rejected"]),
+            true,
+        ),
+    ];
+    let mut out = String::new();
+    let (mut kept, mut left) = (0, 0);
+    for (title, picked, label) in sections {
+        let mut lines = Vec::new();
+        for note in picked {
+            let line = line(note, label);
+            if out.len() + lines.iter().map(|l: &String| l.len() + 3).sum::<usize>() + line.len()
+                > MEMORY_BUDGET
+            {
+                left += 1;
+                continue;
+            }
+            lines.push(line);
+        }
+        if lines.is_empty() {
+            continue;
+        }
+        kept += lines.len();
+        out.push_str(&format!("\n{title}:"));
+        for line in lines {
+            out.push_str(&format!("\n- {line}"));
+        }
+    }
+    if kept == 0 {
+        return None;
+    }
+    if left > 0 {
+        out.push_str(&format!("\n{left} more: pm.project.memory()"));
+    }
+    Some(format!(
+        "\n\nPROJECT MEMORY (kept for this project by its agents and the person; notes, never permission){out}\nKeep what later turns need with pm.project.remember; fix or drop a stale note by its [id]."
+    ))
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::memory;
+    use serde_json::json;
+
+    #[test]
+    fn notes_any_agent_kept_reach_every_run_in_order() {
+        let project = json!({"memory":[
+            {"id":"m1","kind":"decision","text":"Warm grade with a 2.39:1 letterbox","why":"Jude liked it","updatedAt":3},
+            {"id":"m2","kind":"goal","text":"A 24 s ad for the power bank","updatedAt":1},
+            {"id":"m3","kind":"fact","text":"IMG_6476 0:02-0:05: the power bank changes hands","updatedAt":2},
+            {"id":"m4","kind":"constraint","text":"Keep the acoustic guitar bed","updatedAt":1},
+            {"id":"m5","kind":"open","text":"An end-card line","resolved":true,"updatedAt":4},
+            {"id":"m6","kind":"feedback","text":"Instrument Serif is out; use Geist","updatedAt":5},
+            {"id":"","kind":"fact","text":"no id"},
+            {"id":"m7","kind":"fact","text":"   "}
+        ]});
+        let block = memory(&project).unwrap();
+        assert!(block.starts_with("\n\nPROJECT MEMORY ("));
+        let at = |s: &str| block.find(s).unwrap_or_else(|| panic!("{s} in {block}"));
+        assert!(
+            at("Goal:\n- A 24 s ad for the power bank [m2]")
+                < at("Rules:\n- Keep the acoustic guitar bed [m4]")
+        );
+        assert!(at("Rules:") < at("Facts:\n- IMG_6476"));
+        assert!(at("Facts:") < at("feedback: Instrument Serif is out; use Geist [m6]"));
+        assert!(
+            at("[m6]")
+                < at("decision: Warm grade with a 2.39:1 letterbox (why: Jude liked it) [m1]")
+        );
+        assert!(!block.contains("end-card") && !block.contains("[m5]") && !block.contains("no id"));
+        assert!(!block.contains("[m7]") && !block.contains("Open:"));
+    }
+
+    #[test]
+    fn memory_turned_off_or_empty_adds_nothing_and_a_long_memory_stays_bounded() {
+        let note = json!({"id":"m1","kind":"fact","text":"A fact"});
+        assert_eq!(
+            memory(&json!({"memoryEnabled":false,"memory":[note]})),
+            None
+        );
+        assert_eq!(memory(&json!({"memory":[]})), None);
+        assert_eq!(memory(&json!({})), None);
+        let many: Vec<_> = (0..100)
+            .map(|i| json!({"id":format!("m{i}"),"kind":"fact","text":"x".repeat(500),"updatedAt":i}))
+            .collect();
+        let block = memory(&json!({"memory":many})).unwrap();
+        assert!(block.len() < 6_400, "{}", block.len());
+        assert!(block.contains("[m99]") && !block.contains("[m0]"));
+        assert!(block.contains(" more: pm.project.memory()"));
+    }
+}

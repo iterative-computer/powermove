@@ -142,9 +142,9 @@ declare namespace pm {
     function state(): Promise<ProjectState>;
     /** Lint: blank spans, layers that never show, offline media, clips past their media, clipping audio. Run before finishing. */
     function check(): Promise<ProjectCheck>;
-    /** The project's memory notes: goal, rules, decisions (read). */
+    /** The project's memory, shared by every agent (Aero, Claude Code, Codex) and the person (Settings ▸ Project ▸ Notes): goal, rules, facts, decisions (read). Each run already gets it as PROJECT MEMORY; read this for older notes. */
     function memory(): Promise<ProjectMemory>;
-    /** Add, update or remove a memory entry: a lasting rule (constraint), a decision and why, a rejected idea, feedback, open work or the goal. */
+    /** Keep, update or remove a memory note, one plain sentence, for later turns of any agent: the goal, a lasting rule or preference (constraint), what footage shows or says and where its beats are, names and brand values (fact), a decision and why, a rejected idea, feedback, or open work. `{ operation: "update" | "remove", id }` fixes or drops a stale note. */
     function remember(entry: Omit<ToolArgs["project_memory"], "operation" | "limit"> & { operation?: "add" | "update" | "remove" }): Promise<JsonObject>;
     /** Settings ▸ Project in one place. get: the project's id and name and the open composition's settings. set: rename the project (name) and change the composition (size, rate, duration, background, work area, colour depth, audio gain/limit, shutter) — document edits, each set one Undo step; an unknown field is an error listing the valid ones. To show the person the Project Settings page, add { builtin: "projectSettings" } to pm.chrome.projectMenu or run the "projectSettings" command. */
     namespace settings {

@@ -319,12 +319,20 @@ pub fn call_op_and_label(tool: &str, args: &Value) -> (String, String) {
         }
         "project_memory" => {
             let sub = args["operation"].as_str().unwrap_or("list");
+            let note = args["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
             (
                 format!("project_memory.{sub}"),
-                if sub == "list" {
-                    "Read project memory".into()
-                } else {
-                    "Update project memory".into()
+                match (sub, note) {
+                    ("list", _) => "Read project memory".into(),
+                    ("remove", _) => "Forget a memory note".into(),
+                    (_, Some(note)) if note.chars().count() > 80 => {
+                        format!("Remember: {}…", note.chars().take(79).collect::<String>())
+                    }
+                    (_, Some(note)) => format!("Remember: {note}"),
+                    _ => "Update project memory".into(),
                 },
             )
         }

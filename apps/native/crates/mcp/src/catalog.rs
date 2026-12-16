@@ -43,6 +43,20 @@ pub fn catalog() -> &'static Value {
                 .expect("existing media tool");
             *tool = replacement.clone();
         }
+        // Project memory is shared by every harness and keeps facts too
+        // (what footage shows, names, brand values).
+        let memory: Value =
+            serde_json::from_str(include_str!("../fixtures/memory-native-catalog.json"))
+                .expect("native memory catalog");
+        for replacement in memory["tools"].as_array().unwrap() {
+            let tool = value["tools"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|t| t["name"] == replacement["name"])
+                .expect("existing memory tool");
+            *tool = replacement.clone();
+        }
         // Native authoring guidance extends the frozen compatibility catalog.
         let viewer_handles: Value =
             serde_json::from_str(include_str!("../fixtures/viewer-handles-native-catalog.json"))

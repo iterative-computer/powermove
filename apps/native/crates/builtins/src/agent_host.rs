@@ -923,6 +923,12 @@ pub fn run_effect(
             &focus,
         );
     }
+    // Every harness starts from what the project remembers.
+    if let EffectKind::Send { steer: false, .. } = &effect.kind
+        && let Some(memory) = crate::agent_context::memory(kernel, &effect.target.project)
+    {
+        observation.0.push_str(&memory);
+    }
     let staged = match (&effect.kind, &observation_environment) {
         (
             EffectKind::Send {

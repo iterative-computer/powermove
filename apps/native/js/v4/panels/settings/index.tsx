@@ -1054,6 +1054,7 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
 const memoryGroups = [
   ["goal", "Goal"],
   ["constraint", "Rules"],
+  ["fact", "Facts"],
   ["open", "Open Items"],
   ["decision", "Decisions"],
   ["rejected", "Rejected Ideas"],
@@ -1080,7 +1081,7 @@ function MemoryNotes({ model }: { model: SettingsModel }) {
         >
           <RowCopy
             title="No Notes Yet"
-            detail="When an agent records a goal, rule or decision for this project, it will show up here."
+            detail="When an agent keeps a goal, rule, fact or decision for this project, it will show up here."
           />
         </div>
       </Group>

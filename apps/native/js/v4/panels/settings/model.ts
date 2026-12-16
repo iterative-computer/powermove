@@ -104,7 +104,7 @@ export interface SpeechModel {
 }
 export interface MemoryNote {
   id: string;
-  kind: "goal" | "constraint" | "open" | "decision" | "rejected" | "feedback";
+  kind: "goal" | "constraint" | "fact" | "open" | "decision" | "rejected" | "feedback";
   text: string;
   why?: string;
   author: string;
