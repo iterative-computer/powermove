@@ -1940,19 +1940,19 @@ impl Panel {
                 // so escaping and hidden placement metadata cannot duplicate it.
                 let text = if error { text } else { pm_agents::launch::reply_text(&text) };
                 let reply = crate::placement::split(&text, false).text;
-                let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-                let streamed = flat(&s.trace.settled_answers().collect::<Vec<_>>().join(" "));
-                let final_answer = flat(&reply);
-                let spoke = !final_answer.is_empty() && streamed.contains(&final_answer)
-                    || text.trim().is_empty() && !streamed.is_empty();
+                let streamed = s.trace.settled_answers().any(|t| !t.trim().is_empty());
                 // The run's own answer is the turn's reply, wherever it streamed:
                 // a status after it, or a note before it, is part of the work.
-                if !error
-                    && !final_answer.is_empty()
-                    && let Some(row) = s.trace.reply_row(&final_answer)
-                {
-                    s.trace.rows.update(&row, |v| v["reply"] = json!(true))?;
+                // An answer no row says whole is a message of its own.
+                let replied = if error {
+                    vec![]
+                } else {
+                    s.trace.reply_rows(&reply)
+                };
+                for row in &replied {
+                    s.trace.rows.update(row, |v| v["reply"] = json!(true))?;
                 }
+                let spoke = !replied.is_empty() || text.trim().is_empty() && streamed;
                 s.archive_trace(now, false)?;
                 let held: Vec<_> = s
                     .conversation

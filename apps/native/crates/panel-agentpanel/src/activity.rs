@@ -398,25 +398,45 @@ impl Trace {
         }
         Ok(())
     }
-    /// The text row holding a finished run's reply (whitespace folded): the
-    /// last that is the reply, or else the last that holds it whole.
-    pub(crate) fn reply_row(&self, reply: &str) -> Option<String> {
-        let rows: Vec<_> = self
+    /// The text rows holding a finished run's reply, whatever whitespace
+    /// separates them: the last row that is the reply whole, or else the
+    /// last run of rows streamed one after another that together are. None
+    /// when no row says it whole, even one that holds its words among
+    /// others ("Not ready." holds "ready."): the reply is then its own.
+    pub(crate) fn reply_rows(&self, reply: &str) -> Vec<String> {
+        let bare = |text: &str| text.split_whitespace().collect::<String>();
+        let reply = bare(reply);
+        if reply.is_empty() {
+            return vec![];
+        }
+        let mut answers = self.settled_answers();
+        let rows: Vec<(String, Option<String>)> = self
             .rows
             .order
             .iter()
-            .filter(|r| r.value["kind"] == "text")
-            .map(|r| r.id.clone())
-            .zip(
-                self.settled_answers()
-                    .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" ")),
-            )
+            .map(|r| {
+                let text = (r.value["kind"] == "text")
+                    .then(|| answers.next().map(|text| bare(&text)))
+                    .flatten();
+                (r.id.clone(), text)
+            })
             .collect();
-        rows.iter()
-            .rev()
-            .find(|(_, text)| text == reply)
-            .or_else(|| rows.iter().rev().find(|(_, text)| text.contains(reply)))
-            .map(|(id, _)| id.clone())
+        for end in (0..rows.len()).rev() {
+            let mut joined = String::new();
+            for start in (0..=end).rev() {
+                let Some(text) = &rows[start].1 else {
+                    break;
+                };
+                joined.insert_str(0, text);
+                if joined.len() > reply.len() {
+                    break;
+                }
+                if joined == reply {
+                    return rows[start..=end].iter().map(|(id, _)| id.clone()).collect();
+                }
+            }
+        }
+        vec![]
     }
     pub(crate) fn settled_answers(&self) -> impl Iterator<Item = String> + '_ {
         self.rows.order.iter().filter(|r| r.value["kind"] == "text").map(|row| {

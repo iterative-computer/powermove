@@ -1278,6 +1278,81 @@ fn the_answer_a_run_settles_on_stays_its_reply_with_a_status_after_it() {
     assert!(steps.iter().any(|step| step["text"] == "status"));
 }
 
+/// Subagent 3: a reply matched any row that held its words, so "ready."
+/// marked "Not ready." as the turn's answer, and an answer streamed in two
+/// messages marked neither. Only rows that say it whole are the reply.
+#[test]
+fn the_reply_is_only_rows_that_say_it_whole() {
+    let settle = |rows: &[&str], answer: &str| {
+        let temp = Temp::new();
+        let (mut store, mut panel, effect) = setup();
+        let mut runs = ProviderRuns::default();
+        runs.start(&mut panel, &mut store, &effect, 10, || {
+            Ok(peer(&temp, "idle"))
+        })
+        .unwrap();
+        for (i, text) in rows.iter().enumerate() {
+            if i > 0 {
+                runs.inject(
+                    "run",
+                    Event::Trace {
+                        run: "run".into(),
+                        value: json!({"kind":"answer-end"}),
+                    },
+                );
+            }
+            runs.inject(
+                "run",
+                Event::Trace {
+                    run: "run".into(),
+                    value: json!({"kind":"answer","text":text}),
+                },
+            );
+        }
+        runs.inject(
+            "run",
+            Event::Completed {
+                run: "run".into(),
+                result: RunResult::success(answer.into(), Access::Editor),
+            },
+        );
+        runs.poll(&mut panel, &mut store, 11, 16).unwrap();
+        let session = panel.session("t").unwrap();
+        assert!(session.run.is_none());
+        let messages: Vec<Value> = session.conversation.values().cloned().collect();
+        let trace = messages
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "trace")
+            .unwrap();
+        let replies: Vec<Value> = trace["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|step| step["reply"] == true)
+            .map(|step| step["text"].clone())
+            .collect();
+        let last = messages.last().unwrap();
+        let own = (last["role"] == "assistant").then(|| last["text"].clone());
+        (replies, own)
+    };
+    // A row that holds the answer's words among others isn't the answer.
+    assert_eq!(
+        settle(&["Not ready."], "ready."),
+        (vec![], Some(json!("ready.")))
+    );
+    // An answer streamed in two messages is the reply in both.
+    assert_eq!(
+        settle(&["First.", "Second.", "Checking."], "First.\n\nSecond."),
+        (vec![json!("First."), json!("Second.")], None)
+    );
+    // The last row that says it whole wins over an earlier one.
+    assert_eq!(
+        settle(&["Done.", "Checking.", "Done."], "Done."),
+        (vec![json!("Done.")], None)
+    );
+}
+
 #[test]
 fn rejected_steer_with_failed_restart_reports_a_quiet_notice() {
     let temp = Temp::new();

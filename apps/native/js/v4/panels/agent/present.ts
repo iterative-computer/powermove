@@ -1087,14 +1087,14 @@ export function rememberedNotes(steps: Obj[]): string[] {
   return [...new Set(notes.values())];
 }
 const isPrompt = (m: Message) => m.role === "user" && !m.steering;
-/** A turn has one reply: the message its run settled on (`reply`), or else
- * its last message, what the agent said after its last step. Any other
- * message (a note between steps, an answer a repair replaced, a status after
- * the answer) is part of the work. */
+/** A turn has one reply: the message its run settled on (`reply`, in as
+ * many rows as it streamed in), or else its last message, what the agent
+ * said after its last step. Any other message (a note between steps, an
+ * answer a repair replaced, a status after the answer) is part of the work. */
 function trailing(steps: Row[]) {
-  for (let i = steps.length - 1; i >= 0; i--)
-    if (steps[i]!.value.reply === true)
-      return { work: steps.filter((_, k) => k !== i), reply: [steps[i]!] };
+  const settled = steps.filter((step) => step.value.reply === true);
+  if (settled.length)
+    return { work: steps.filter((step) => step.value.reply !== true), reply: settled };
   const cut = steps.at(-1)?.value.kind === "text" ? steps.length - 1 : steps.length;
   return { work: steps.slice(0, cut), reply: steps.slice(cut) };
 }

@@ -441,6 +441,19 @@ test("the answer a run settled on is its reply; a status after it, or a note bef
     ["Checking the cut."],
     "Rate limited.",
   ]);
+  // An answer streamed in two messages is the reply in both.
+  const split = [
+    prompt,
+    script,
+    step("history:t/step-1:b", { id: "b", kind: "text", text: "Titled it “Harbour”.", reply: true }, trace),
+    step("history:t/step-2:c", { id: "c", kind: "text", text: "The render is next.", reply: true }, trace),
+    step("history:t/step-3:d", { id: "d", kind: "text", text: "Still checking the render." }, trace),
+  ];
+  expect(said(entries(withRows(split).snapshot))).toEqual([
+    "Title the cut",
+    ["Run script", "Still checking the render."],
+    ["Titled it “Harbour”.", "The render is next."],
+  ]);
 });
 test("what a turn kept in project memory sits under its reply, from scripts and memory calls", () => {
   const trace = { id: "t", durationMs: 30_000, steering: false };
