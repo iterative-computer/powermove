@@ -242,7 +242,7 @@ impl YouTube {
                     stage: Stage::Combining,
                     fraction: None,
                 });
-                super::mux(video, audio, &partial, cancel)?;
+                super::mux(video, audio, &partial, metadata.duration, cancel)?;
             }
             _ => unreachable!("one or two files"),
         }
