@@ -20,7 +20,6 @@ use pm_storyboard::{
 };
 use std::{
     collections::HashMap,
-    hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -145,19 +144,7 @@ pub struct Sketches {
 
 impl Sketches {
     fn outlines(&mut self, e: &Element, strokes: &[pm_storyboard::Stroke]) -> Arc<Vec<Vec<kurbo::Point>>> {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        e.w.to_bits().hash(&mut h);
-        e.h.to_bits().hash(&mut h);
-        for s in strokes {
-            s.width.to_bits().hash(&mut h);
-            s.points.len().hash(&mut h);
-            if let (Some(a), Some(b)) = (s.points.first(), s.points.last()) {
-                for v in a.iter().chain(b.iter()) {
-                    v.to_bits().hash(&mut h);
-                }
-            }
-        }
-        let key = h.finish();
+        let key = fingerprint(e, strokes);
         if let Some((k, outlines)) = self.outlines.get(&e.id)
             && *k == key
         {
@@ -177,6 +164,28 @@ impl Sketches {
     pub fn retain(&mut self, doc: &Document) {
         self.outlines.retain(|id, _| doc.element(*id).is_some());
     }
+}
+
+/// A fingerprint of everything a sketch's outlines are drawn from: its box,
+/// and each stroke's width and every point with its pressure, so an edit to
+/// any of them (an agent moving one point in the middle) draws it anew. Any
+/// one number changed changes it. Taken for every sketch in view every
+/// frame, it mixes each point's numbers into one and folds that in with
+/// FxHash's step rather than SipHash: a fraction of a percent of what the
+/// same frame spends tessellating the sketch.
+fn fingerprint(e: &Element, strokes: &[pm_storyboard::Stroke]) -> u64 {
+    let mut key = 0u64;
+    let mut fold = |v: u64| key = (key.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    fold(e.w.to_bits());
+    fold(e.h.to_bits());
+    for s in strokes {
+        fold(s.width.to_bits());
+        fold(s.points.len() as u64);
+        for [x, y, pressure] in &s.points {
+            fold(x.to_bits() ^ y.to_bits().rotate_left(21) ^ pressure.to_bits().rotate_left(42));
+        }
+    }
+    key
 }
 
 /// What the paint found out, for the canvas to act on after it.
@@ -1856,5 +1865,37 @@ mod tests {
         assert_eq!(mark, Bounds::new(point(px(173.), px(45.)), size(px(18.), px(18.))));
         assert!(compact_badge(tile(36., 20.)).is_none());
         assert!(compact_badge(tile(28., 28.)).is_some() && compact_badge(tile(27., 40.)).is_none());
+    }
+
+    #[test]
+    fn a_sketch_is_drawn_anew_when_any_point_of_it_moves() {
+        use pm_storyboard::{Sketch, Stroke};
+        let id = Id::random();
+        let sketch = |middle: [f64; 3]| {
+            let stroke = Stroke {
+                points: vec![[0., 0., 0.5], [10., 2., 0.5], middle, [30., 2., 0.5], [40., 0., 0.5]],
+                color: Color(0xffffff),
+                width: 4.,
+                extra: Default::default(),
+            };
+            Element::new(id, 0., 0., 40., 40., Kind::Sketch(Sketch { strokes: vec![stroke] }))
+        };
+        let mut sketches = Sketches::default();
+        let mut drawn = |e: &Element| {
+            let Kind::Sketch(k) = &e.kind else { unreachable!() };
+            sketches.outlines(e, &k.strokes)
+        };
+        let still = sketch([20., 0., 0.5]);
+        let first = drawn(&still);
+        // Painted again as it was, it draws the outlines it kept.
+        assert!(Arc::ptr_eq(&first, &drawn(&still)));
+        // An agent moves a point in the middle, or presses it harder: the
+        // outline is the stroke's as it now stands.
+        for middle in [[20., 30., 0.5], [20., 0., 0.9]] {
+            let moved = sketch(middle);
+            let Kind::Sketch(k) = &moved.kind else { unreachable!() };
+            let outline = freehand::outline(&k.strokes[0].points, &freehand::Options::stored(4.));
+            assert_eq!(drawn(&moved)[0], outline);
+        }
     }
 }
