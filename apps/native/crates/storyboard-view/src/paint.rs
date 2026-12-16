@@ -16,7 +16,7 @@ use pm_storyboard::{
     Color, Comment, Document, Element, Fill, Id, Kind, NoteColor, ShapeKind, Side, Weight,
     freehand,
     geometry::{self as model, ArrowPath, Axis, Guide},
-    kurbo::{self, PathSeg},
+    kurbo::{self, ParamCurveArclen, PathSeg},
 };
 use std::{
     collections::HashMap,
@@ -983,18 +983,35 @@ fn segment(builder: &mut PathBuilder, scene: &Scene<'_>, seg: &PathSeg) {
     }
 }
 
-/// An arrow: its shaft and its filled head.
+/// The shortest an arrowhead is drawn, in screen points: zoomed out, the
+/// model's head would shrink to a speck and the arrow lose its direction.
+const ARROW_HEAD_MIN: f64 = 7.;
+
+/// An arrowhead's length in canvas units at `zoom` on an arrow `length`
+/// long: the model's, or long enough to read on screen when zoomed out,
+/// though never more than half the arrow.
+fn head_on_screen(zoom: f64, length: f64) -> f64 {
+    let own = model::head_length(model::ARROW_WIDTH);
+    own.max((ARROW_HEAD_MIN / zoom.max(1e-6)).min(length / 2.))
+}
+
+/// An arrow: its shaft and its filled head, never shorter on screen than
+/// [`ARROW_HEAD_MIN`].
 pub fn arrow(scene: &Scene<'_>, path: &ArrowPath, color: Hsla, window: &mut Window) {
     let width = scene.len(model::ARROW_WIDTH).max(1.);
+    let zoom = scene.zoom();
+    let legible = (zoom * model::head_length(model::ARROW_WIDTH) < ARROW_HEAD_MIN)
+        .then(|| model::shaft_and_head(&path.curve, head_on_screen(zoom, path.curve.arclen(1e-3))));
+    let (shaft_seg, tip) = legible.as_ref().map_or((&path.shaft, &path.head), |(s, h)| (s, h));
     let mut shaft = PathBuilder::stroke(px(width));
-    segment(&mut shaft, scene, &path.shaft);
+    segment(&mut shaft, scene, shaft_seg);
     if let Ok(p) = shaft.build() {
         window.paint_path(p, color);
     }
     let mut head = PathBuilder::fill();
-    head.move_to(scene.kpoint(path.head[0]));
-    head.line_to(scene.kpoint(path.head[1]));
-    head.line_to(scene.kpoint(path.head[2]));
+    head.move_to(scene.kpoint(tip[0]));
+    head.line_to(scene.kpoint(tip[1]));
+    head.line_to(scene.kpoint(tip[2]));
     head.close();
     if let Ok(p) = head.build() {
         window.paint_path(p, color);
@@ -1364,4 +1381,23 @@ fn hint(scene: &Scene<'_>, window: &mut Window, cx: &mut App) {
         .shape_line(text.clone(), px(13.), &[run(text.len(), theme::white(0.4), FontWeight::NORMAL)]);
     let c = scene.whole().center();
     let _ = line.paint(point(c.x - line.width / 2., c.y - px(8.)), px(16.), TextAlign::Left, None, window, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui::*` brings GPUI's own `test` attribute; these are plain tests.
+    use core::prelude::v1::test;
+
+    #[test]
+    fn arrowheads_stay_legible_zoomed_out() {
+        let own = model::head_length(model::ARROW_WIDTH);
+        assert_eq!(head_on_screen(1., 400.), own);
+        assert_eq!(head_on_screen(4., 400.), own);
+        let zoom = 0.11;
+        assert!((head_on_screen(zoom, 4000.) * zoom - ARROW_HEAD_MIN).abs() < 1e-9);
+        // Never more than half a short arrow, nor shorter than the model's own.
+        assert_eq!(head_on_screen(zoom, 100.), 50.);
+        assert_eq!(head_on_screen(zoom, 10.), own);
+    }
 }

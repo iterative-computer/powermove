@@ -185,20 +185,27 @@ impl Canvas {
     /// The A key on the arrow tool: new arrows bend or run straight, and so
     /// do the selected ones.
     pub(crate) fn toggle_arrow_style(&mut self, cx: &mut Context<Self>) {
-        self.arrow_style = match self.arrow_style {
+        let style = match self.arrow_style {
             ArrowStyle::Curved => ArrowStyle::Straight,
-            _ => ArrowStyle::Curved,
+            ArrowStyle::Straight => ArrowStyle::Curved,
         };
+        self.set_arrow_style(style, cx);
+    }
+
+    /// The style new arrows take, given to the selected arrows too (one undo
+    /// step); the arrow tool's button and menu show it.
+    pub(crate) fn set_arrow_style(&mut self, style: ArrowStyle, cx: &mut Context<Self>) {
+        self.arrow_style = style;
         let doc = self.board.read(cx).doc();
-        let style = serde_json::to_value(self.arrow_style).unwrap_or_default();
+        let value = serde_json::to_value(style).unwrap_or_default();
         let ops: Vec<Op> = self
             .selected
             .iter()
             .filter_map(|id| doc.element(*id))
-            .filter(|e| e.is_arrow())
+            .filter(|e| matches!(&e.kind, Kind::Arrow(a) if a.style != style))
             .map(|e| {
                 let mut set = serde_json::Map::new();
-                set.insert("style".into(), style.clone());
+                set.insert("style".into(), value.clone());
                 Op::Update { id: e.id, set }
             })
             .collect();

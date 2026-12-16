@@ -2,7 +2,7 @@
 use pm_storyboard::geometry::{
     self, ARROW_WIDTH, ArrowEnd, Axis, Corner, Guide, Hit, HitTest, MAX_REACH, Part, Port,
 };
-use pm_storyboard::kurbo::{ParamCurve, PathSeg, Point, Rect, Vec2};
+use pm_storyboard::kurbo::{Line, ParamCurve, PathSeg, Point, Rect, Vec2};
 use pm_storyboard::{ArrowStyle, Document, End, Id, Op, Side};
 use serde_json::{Value, json};
 
@@ -142,13 +142,10 @@ fn the_head_sits_on_the_tip_and_the_shaft_stops_at_its_base() {
         "F0000000",
         json!({"x": 0, "y": 0}),
         json!({"x": 100, "y": 0}),
-        "curved"
+        "straight"
     ),]));
     let path = geometry::arrow_path(&d, d.element(id("F0000000")).unwrap()).unwrap();
-    assert!(
-        matches!(path.curve, PathSeg::Line(_)),
-        "free ends draw straight"
-    );
+    assert!(matches!(path.curve, PathSeg::Line(_)));
     let length = geometry::head_length(ARROW_WIDTH);
     assert_eq!(path.head[0], Point::new(100., 0.));
     assert!((path.shaft.end().x - (100. - length)).abs() < 1e-6);
@@ -160,6 +157,64 @@ fn the_head_sits_on_the_tip_and_the_shaft_stops_at_its_base() {
     assert_eq!(path.label, Point::new(50., 0.));
     let arrow = d.element(id("F0000000")).unwrap();
     assert_eq!(arrow.rect(), Rect::new(-1., -6., 101., 6.));
+}
+
+#[test]
+fn a_curved_arrow_between_free_points_bows_to_the_left_of_its_way() {
+    let d = document(json!([
+        arrow(
+            "R0000000",
+            json!({"x": 0, "y": 0}),
+            json!({"x": 400, "y": 0}),
+            "curved"
+        ),
+        arrow(
+            "L0000000",
+            json!({"x": 400, "y": 0}),
+            json!({"x": 0, "y": 0}),
+            "curved"
+        ),
+        arrow(
+            "F0000000",
+            json!({"x": 0, "y": 0}),
+            json!({"x": 4000, "y": 0}),
+            "curved"
+        ),
+    ]));
+    let path = |arrow: &str| geometry::arrow_path(&d, d.element(id(arrow)).unwrap()).unwrap();
+    // Left to right it rises (y runs down): its handles stand a fifth of its
+    // length off the line, and its middle three quarters of that.
+    let rising = path("R0000000");
+    let PathSeg::Cubic(c) = rising.curve else {
+        panic!("{:?}", rising.curve)
+    };
+    assert_eq!((c.p0, c.p3), (Point::new(0., 0.), Point::new(400., 0.)));
+    assert!((c.eval(0.5).y + 60.).abs() < 1e-9);
+    assert!((rising.label.y + 60.).abs() < 0.5 && (rising.label.x - 200.).abs() < 0.5);
+    // The other way it falls: always to the left of its way.
+    assert!((path("L0000000").curve.eval(0.5).y - 60.).abs() < 1e-9);
+    // A long one bows no more than half the longest reach.
+    let PathSeg::Cubic(c) = path("F0000000").curve else {
+        panic!()
+    };
+    assert_eq!(c.p1.y, -MAX_REACH / 2.);
+    // The head still sits on the tip, its base where the shaft stops.
+    assert_eq!(rising.head[0], Point::new(400., 0.));
+    let base = rising.head[1].midpoint(rising.head[2]);
+    assert!(base.distance(rising.shaft.end()) < 0.05);
+    assert!(d.element(id("R0000000")).unwrap().y < -55.);
+}
+
+#[test]
+fn a_head_can_be_drawn_longer_than_the_strokes_own() {
+    let curve = PathSeg::Line(Line::new(Point::new(0., 0.), Point::new(100., 0.)));
+    let (shaft, head) = geometry::shaft_and_head(&curve, 40.);
+    assert_eq!(head[0], Point::new(100., 0.));
+    assert!((shaft.end().x - 60.).abs() < 1e-6);
+    assert!((head[1].y - 16.).abs() < 1e-9 && (head[2].y + 16.).abs() < 1e-9);
+    let (shaft, head) = geometry::shaft_and_head(&curve, 150.);
+    assert_eq!(shaft.end(), shaft.start());
+    assert_eq!(head[0], Point::new(100., 0.));
 }
 
 #[test]
