@@ -642,6 +642,20 @@ impl Canvas {
         self.sync_downloads(cx);
     }
 
+    /// The page stopped showing (another page, Home or a project came in
+    /// front of it): its clips stop and go silent and the page in use
+    /// closes, so nothing plays where it can't be seen. The next paint plays
+    /// what it finds on screen again; a clip the person paused stays paused.
+    pub fn hidden(&mut self, cx: &mut Context<Self>) {
+        for id in std::mem::take(&mut self.playing) {
+            self.media.pause(id);
+        }
+        self.heard = None;
+        if self.live.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// The play mark: pauses a playing clip, or plays a paused one with its
     /// sound. The person's pause holds until they play it again.
     pub(crate) fn toggle_play(&mut self, id: Id, cx: &mut Context<Self>) {

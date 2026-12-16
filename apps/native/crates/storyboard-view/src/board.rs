@@ -304,6 +304,14 @@ impl Board {
         Ok(())
     }
 
+    /// Forgets what waits to be written: the file stays as it was last
+    /// written, and closing the board writes nothing (an edit whose save
+    /// failed, given up).
+    pub fn discard(&mut self) {
+        self.saving = None;
+        self.saved = self.version;
+    }
+
     /// Lets go of the file (it is going to the Trash): what waits to be
     /// written is written first, a write already under way finishes, and
     /// then nothing writes the file again. Later edits stay in memory.

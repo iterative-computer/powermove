@@ -61,6 +61,14 @@ pub(crate) fn find(path: &Path, cx: &App) -> Option<Entity<Board>> {
         .find(|b| same_file(b.read(cx).path(), path))
 }
 
+/// What says the file at `path` changed: when it was written, its length
+/// and which file it is (a save replaces it). None when it isn't there.
+pub(crate) fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len(), meta.ino()))
+}
+
 /// `board`, open: the board already open for its file when there is one.
 pub(crate) fn adopt(board: Board, cx: &mut App) -> Entity<Board> {
     if let Some(open) = find(board.path(), cx) {
@@ -485,42 +493,73 @@ impl StoryboardHost for Agents {
     }
 
     fn edit(&self, board: &api::Board, ops: &[Value], author: &api::Author) -> pm_mcp::Result<Value> {
-        let ops = Op::list_from_value(Value::Array(ops.to_vec()))
-            .map_err(|e| api::rejected(e.to_string()))?;
-        let file = match self.locate(board)? {
-            Located::Open(_) => None,
-            Located::File(path) => Some(path),
-        };
-        let named = board.clone();
-        let undo = format!("{}’s Edit", author.name);
-        self.on_main(WAIT, move |cx| {
-            let board = match file {
-                // The board isn't open: open it for the edit; it is written
-                // as it closes again (unless a page has opened it meanwhile).
-                Some(path) => match find(&path, cx) {
-                    Some(open) => open,
-                    None => adopt(
-                        Board::open(&path).map_err(|e| api::rejected(format!("This storyboard can’t be read: {e}")))?,
-                        cx,
-                    ),
-                },
-                None => open_match(&named, cx)?
-                    .ok_or_else(|| api::not_found("The storyboard closed before the edit."))?,
-            };
-            let change = board
-                .update(cx, |b, cx| b.apply(&ops, Author::Agent, None, cx))
-                .map_err(|e| api::rejected(e.to_string()))?;
-            let mut seen = HashSet::new();
-            let touched: Vec<String> = change
-                .touched
-                .iter()
-                .chain(&change.created)
-                .filter(|id| seen.insert(**id))
-                .map(|id| id.as_str().to_owned())
-                .collect();
-            Ok(json!({"applied": ops.len(), "touched": touched, "undo": undo}))
+        let ops = Arc::new(
+            Op::list_from_value(Value::Array(ops.to_vec())).map_err(|e| api::rejected(e.to_string()))?,
+        );
+        let undo = undo_name(&ops, &author.name);
+        // An open board is found and edited in one go on the main thread, so
+        // the board edited is the one named (or in front) as it's edited.
+        let (named, first, label) = (board.clone(), ops.clone(), undo.clone());
+        let done = self.on_main(WAIT, move |cx| {
+            open_match(&named, cx)?
+                .map(|board| apply_edit(&board, &first, false, label, cx))
+                .transpose()
+        })?;
+        if let Some(done) = done {
+            return Ok(done);
+        }
+        // It isn't open: its file, opened for the edit (unless a page has
+        // opened it meanwhile).
+        let path = self.file(board)?;
+        self.on_main(WAIT, move |cx| match find(&path, cx) {
+            Some(open) => apply_edit(&open, &ops, false, undo, cx),
+            None => {
+                let board = Board::open(&path).map_err(|e| api::rejected(format!("This storyboard can’t be read: {e}")))?;
+                apply_edit(&adopt(board, cx), &ops, true, undo, cx)
+            }
         })
     }
+}
+
+/// The Undo step an agent's `ops` make, by its name: none when they only
+/// rename, since a rename names the file and is no Undo step.
+fn undo_name(ops: &[Op], agent: &str) -> Option<String> {
+    (!ops.iter().all(|op| matches!(op, Op::Rename { .. }))).then(|| format!("{agent}’s Edit"))
+}
+
+/// An agent's `ops` on `board`, as one Undo step named `undo`: what they
+/// touched and made. A board opened only for this edit (`only_for_this`) is
+/// written before the agent hears the edit applied; when that fails, the
+/// edit is given up (closing the board writes nothing) and the agent hears
+/// why.
+fn apply_edit(
+    board: &Entity<Board>,
+    ops: &[Op],
+    only_for_this: bool,
+    undo: Option<String>,
+    cx: &mut App,
+) -> pm_mcp::Result<Value> {
+    let change = board
+        .update(cx, |b, cx| b.apply(ops, Author::Agent, None, cx))
+        .map_err(|e| api::rejected(e.to_string()))?;
+    if only_for_this {
+        board.update(cx, |b, _| match b.flush() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                b.discard();
+                Err(api::rejected(format!("The edit couldn’t be saved, so it wasn’t made: {e}")))
+            }
+        })?;
+    }
+    let mut seen = HashSet::new();
+    let touched: Vec<String> = change
+        .touched
+        .iter()
+        .chain(&change.created)
+        .filter(|id| seen.insert(**id))
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    Ok(json!({"applied": ops.len(), "touched": touched, "undo": undo}))
 }
 
 #[cfg(test)]
@@ -528,6 +567,31 @@ mod tests {
     use super::*;
     // `gpui::*` brings GPUI's own `test` attribute; these are plain tests.
     use core::prelude::v1::test;
+
+    #[test]
+    fn an_edit_that_only_renames_names_no_undo_step() {
+        let ops = |v: Value| Op::list_from_value(v).unwrap();
+        let rename = ops(json!([{"op": "rename", "name": "ENT"}]));
+        assert_eq!(undo_name(&rename, "Codex"), None);
+        let mixed = ops(json!([{"op": "rename", "name": "ENT"}, {"op": "remove", "id": "a1B2c3D4"}]));
+        assert_eq!(undo_name(&mixed, "Codex").as_deref(), Some("Codex’s Edit"));
+    }
+
+    #[test]
+    fn a_storyboard_saved_again_reads_as_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Opening.pmstoryboard");
+        let mut doc = Document::new("Opening");
+        doc.save(&path).unwrap();
+        let read = file_stamp(&path);
+        assert!(read.is_some());
+        assert_eq!(file_stamp(&path), read);
+        doc.name = "Opening, cut".into();
+        doc.save(&path).unwrap();
+        assert_ne!(file_stamp(&path), read);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(file_stamp(&path), None);
+    }
 
     #[test]
     fn the_library_lists_storyboards_newest_first_by_id() {

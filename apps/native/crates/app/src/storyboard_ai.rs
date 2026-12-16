@@ -69,6 +69,8 @@ pub(crate) struct Ai {
     pick: Option<Pick>,
     picks: u64,
     jobs: Vec<Job>,
+    /// The last job's token.
+    job_tokens: u64,
     images: Images,
     /// What the agent setting's harness runs, as last read: its harness,
     /// the accounts' revision it was read at, and its label.
@@ -106,11 +108,22 @@ struct Pick {
 }
 
 /// A redraw or an image being made: its canvas, what it is (the frame, or
-/// the new image's id) and its stop.
+/// the new image's id), its stop, and the token its answer comes back with
+/// (a redraw stopped and asked again is another job).
 struct Job {
     canvas: EntityId,
     work: Id,
     stop: Arc<AtomicBool>,
+    token: u64,
+}
+
+/// A window closing stops what its storyboards' AI was making.
+impl Drop for Ai {
+    fn drop(&mut self) {
+        for job in &self.jobs {
+            job.stop.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// What the AI is asked for and where it shows on the canvas.
@@ -542,7 +555,9 @@ impl Controller {
         ask: impl FnOnce() -> Result<Request, String> + Send + 'static,
     ) {
         let stop = Arc::new(AtomicBool::new(false));
-        self.storyboard_ai.jobs.push(Job { canvas: canvas.entity_id(), work: work.id, stop: stop.clone() });
+        self.storyboard_ai.job_tokens += 1;
+        let token = self.storyboard_ai.job_tokens;
+        self.storyboard_ai.jobs.push(Job { canvas: canvas.entity_id(), work: work.id, stop: stop.clone(), token });
         let folder = canvas.read(cx).media_folder(cx);
         canvas.update(cx, |c, cx| c.start_working(work.id, work.place, &work.prompt, cx));
         let (tx, rx) = async_channel::bounded(1);
@@ -558,27 +573,46 @@ impl Controller {
         let canvas = canvas.downgrade();
         cx.spawn(async move |this, cx| {
             let Ok(made) = rx.recv().await else { return };
-            let _ = this.update(cx, |v, cx| v.landed(canvas, work, made, cx));
+            let mut made = Some(made);
+            let _ = this.update(cx, |v, cx| {
+                if let Some(made) = made.take() {
+                    v.landed(canvas, token, work, made, cx);
+                }
+            });
+            // Its window closed meanwhile: the image it made goes too.
+            if let Some(Ok((_, saved))) = made {
+                let _ = std::fs::remove_file(&saved.path);
+            }
         })
         .detach();
     }
 
-    /// `work` came back: its image lands, or the canvas says why not. A
-    /// stopped one is dropped.
+    /// `work` came back (as job `token`): its image lands, or the canvas says
+    /// why not. One that was stopped, or whose board closed, lands nothing,
+    /// leaves the canvas as it is (a newer try may be showing there) and
+    /// takes the image it made with it.
     fn landed(
         &mut self,
         canvas: WeakEntity<Canvas>,
+        token: u64,
         work: Work,
         made: Result<(String, Saved), Result<Failure, String>>,
         cx: &mut Context<Self>,
     ) {
-        let Some(canvas) = canvas.upgrade() else { return };
-        let at = self.storyboard_ai.jobs.iter().position(|j| j.canvas == canvas.entity_id() && j.work == work.id);
-        let stopped = at.map(|i| self.storyboard_ai.jobs.remove(i)).is_none_or(|j| j.stop.load(Ordering::Acquire));
-        match made {
-            Ok((_, saved)) if stopped => {
+        let job = self
+            .storyboard_ai
+            .jobs
+            .iter()
+            .position(|j| j.token == token)
+            .map(|i| self.storyboard_ai.jobs.remove(i));
+        let stopped = job.is_none_or(|j| j.stop.load(Ordering::Acquire));
+        let Some(canvas) = canvas.upgrade().filter(|_| !stopped) else {
+            if let Ok((_, saved)) = made {
                 let _ = std::fs::remove_file(&saved.path);
             }
+            return;
+        };
+        match made {
             Ok((prompt, saved)) => {
                 let doc = canvas.read(cx).board().read(cx).shared();
                 let id = if doc.element(work.image).is_some() { doc.fresh_id() } else { work.image };
@@ -614,13 +648,20 @@ impl Controller {
                     }),
                 }
             }
-            Err(_) if stopped => canvas.update(cx, |c, cx| c.stop_working(work.id, None, cx)),
             Err(Ok(failure)) if failure.code == Code::Cancelled => canvas.update(cx, |c, cx| c.stop_working(work.id, None, cx)),
             Err(failure) => {
                 let reason = failure.map_or_else(|why| why, |f| f.reason);
                 self.errors.borrow_mut().push("Storyboard", &reason);
                 canvas.update(cx, |c, cx| c.stop_working(work.id, Some(reason), cx));
             }
+        }
+    }
+
+    /// A storyboard's page closed: what its AI was making stops, and nothing
+    /// it made lands.
+    pub(crate) fn stop_storyboard_jobs(&mut self, canvas: EntityId) {
+        for job in self.storyboard_ai.jobs.iter().filter(|j| j.canvas == canvas) {
+            job.stop.store(true, Ordering::Release);
         }
     }
 

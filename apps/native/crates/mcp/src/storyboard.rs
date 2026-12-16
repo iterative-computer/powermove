@@ -124,7 +124,9 @@ pub trait StoryboardHost: Send + Sync {
     /// Applies ops (the document's op vocabulary) together, as one Undo step
     /// on the board named for `author`, live in any canvas showing it:
     /// `{applied, touched: [element and comment ids], undo: "<step's name>"}`.
-    /// An op that can't apply refuses them all with [`rejected`].
+    /// A rename names the board's file too and is no part of the step, so an
+    /// edit that only renames has `undo: null`. An op that can't apply
+    /// refuses them all with [`rejected`].
     fn edit(&self, board: &Board, ops: &[Value], author: &Author) -> Result<Value>;
     /// A new comment thread `on` an element (`{element, x?, y?}`, x/y as
     /// fractions of its box) or the canvas (`{x, y}`).
@@ -267,7 +269,7 @@ pub fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "storyboard_edit",
-            "description": "Edit a Powermove Storyboard with ops, applied together as one Undo step on the board and shown live in its open canvas: add {element, index?}, update {id, set}, remove {id}, move {ids, dx, dy}, resize {id, x, y, w, h}, order {id, to}, frame {ids, frame}, rename {name}, and comment {on, text}, reply {comment, text}, resolve {comment, resolved?}, anchor {comment, on}, signed with your name. The board is the person's brief: change it only when they ask. Returns {applied, touched, undo}; an op that can't apply refuses them all and says why.",
+            "description": "Edit a Powermove Storyboard with ops, applied together as one Undo step on the board and shown live in its open canvas: add {element, index?}, update {id, set}, remove {id}, move {ids, dx, dy}, resize {id, x, y, w, h}, order {id, to}, frame {ids, frame}, rename {name} (renames its file; not undoable), and comment {on, text}, reply {comment, text}, resolve {comment, resolved?}, anchor {comment, on}, signed with your name. The board is the person's brief: change it only when they ask. Returns {applied, touched, undo} (null undo for a rename alone); an op that can't apply refuses them all and says why.",
             "inputSchema": {"type": "object", "additionalProperties": false, "required": ["ops"], "properties": {
                 "board": board,
                 "ops": {"type": "array", "minItems": 1, "maxItems": 500, "items": {"type": "object"}}
