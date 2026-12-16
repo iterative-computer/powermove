@@ -83,7 +83,14 @@ impl Board {
         Self::with(path, doc)
     }
 
-    fn with(path: PathBuf, doc: Document) -> Self {
+    fn with(path: PathBuf, mut doc: Document) -> Self {
+        // The file's name is the board's, as Home and the strip show it
+        // (Finder's ":" reads as "/"): a file renamed in Finder names it.
+        if let Some(shown) = path.file_stem().map(|s| s.to_string_lossy().replace(':', "/"))
+            && !shown.trim().is_empty()
+        {
+            doc.name = shown;
+        }
         Self {
             path,
             doc: Arc::new(doc),
@@ -144,7 +151,27 @@ impl Board {
         if ops.is_empty() {
             return Ok(Change::default());
         }
-        let change = Arc::make_mut(&mut self.doc).apply(ops)?;
+        // A rename (an agent's) names the file too, as the bar's Rename
+        // does, and is no undo step: the board and its file never part.
+        let rename = ops.iter().rev().find_map(|op| match op {
+            Op::Rename { name } => Some(name.clone()),
+            _ => None,
+        });
+        if rename.as_ref().is_some_and(|name| name.trim().is_empty()) {
+            return Err(Error::Invalid(vec!["a storyboard needs a name".into()]));
+        }
+        let rest: Vec<Op> = ops.iter().filter(|op| !matches!(op, Op::Rename { .. })).cloned().collect();
+        if let Some(name) = rename {
+            // All or nothing: the file is renamed only for edits that apply.
+            if !rest.is_empty() {
+                (*self.doc).clone().apply(&rest)?;
+            }
+            self.rename(&name, cx)?;
+        }
+        if rest.is_empty() {
+            return Ok(Change::default());
+        }
+        let change = Arc::make_mut(&mut self.doc).apply(&rest)?;
         self.history.record(&change, coalesce);
         self.changed(&change, author, cx);
         Ok(change)
@@ -437,6 +464,16 @@ mod tests {
         board.flush().unwrap();
         drop(board);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_board_is_named_by_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // Renamed in Finder: the file's name wins over the one written in it.
+        let board = Board::loaded(dir.path().join("Studio B-Roll.pmstoryboard"), Document::new("Studio Session"));
+        assert_eq!(board.name(), "Studio B-Roll");
+        let board = Board::loaded(dir.path().join("Act 1:2.pmstoryboard"), Document::new("Act"));
+        assert_eq!(board.name(), "Act 1/2");
     }
 
     #[test]
