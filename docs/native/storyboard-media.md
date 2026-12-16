@@ -77,8 +77,10 @@ and HDR) or to `Failed(Error)`, whose `Display` is a sentence for the person
   pump thread, while anything plays or waits for a frame, runs twice per 120 Hz
   refresh. It takes the frame due 40 ms ahead, wraps it as a Metal texture
   through a `CVMetalTextureCache` without copying, and publishes it with the
-  player's clock. AVFoundation needs the main run loop turning, as it always
-  is in the app.
+  player's clock. When a clip pauses or reaches its end, the pump publishes
+  the clock stopped where the clip stopped before it rests, so `time()`
+  holds still and the frames fetched ahead wait for playback to go on.
+  AVFoundation needs the main run loop turning, as it always is in the app.
 - Seeks while one is under way are chased, so only the latest one is made.
 - Resizing does not stall. Adding an output to a playing item restarts it at
   a sync frame, so a new bucket gets a second player instead. That player

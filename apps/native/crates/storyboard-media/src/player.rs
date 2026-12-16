@@ -1800,6 +1800,10 @@ struct Pumped {
     generation: u64,
     loop_sent: bool,
     waiting_since: Option<Instant>,
+    /// The clock last published runs. The pump reads it again until it
+    /// stops (a pause or the clip's end reaching the player), so a paused
+    /// player's clock stands where its clip stopped.
+    running: bool,
 }
 
 fn pump_thread(
@@ -1817,7 +1821,9 @@ fn pump_thread(
     let mut flushed = Instant::now();
     loop {
         let active = players.values().any(|p| {
-            p.shared.playing.load(Ordering::Relaxed) || p.shared.wants_frame.load(Ordering::Relaxed)
+            p.shared.playing.load(Ordering::Relaxed)
+                || p.shared.wants_frame.load(Ordering::Relaxed)
+                || p.running
         });
         let message = if active {
             let wait = next_tick.saturating_duration_since(Instant::now());
@@ -1837,6 +1843,7 @@ fn pump_thread(
                                 generation: 0,
                                 loop_sent: false,
                                 waiting_since: None,
+                                running: false,
                             },
                         );
                     }
@@ -1910,7 +1917,8 @@ fn pump(
         return;
     };
     let playing = shared.playing.load(Ordering::Relaxed);
-    if !playing && !shared.wants_frame.load(Ordering::Relaxed) && next.is_none() {
+    let idle = !playing && !shared.wants_frame.load(Ordering::Relaxed) && next.is_none();
+    if idle && !p.running {
         p.waiting_since = None;
         return;
     }
@@ -1931,6 +1939,14 @@ fn pump(
         rate,
     };
     shared.set_time(item_now);
+    p.running = rate != 0.;
+    if idle && !p.running {
+        if let Ok(mut published) = shared.published.lock() {
+            published.clock = clock;
+        }
+        p.waiting_since = None;
+        return;
+    }
     let loop_out = shared.loop_out();
     let ahead = now + LOOKAHEAD * rate.abs().clamp(1., 4.);
     let mut published_frame = false;
