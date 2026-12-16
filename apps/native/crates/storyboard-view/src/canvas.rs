@@ -641,6 +641,7 @@ impl Canvas {
                 c.paint_working(&scene, &painted, window, cx);
             });
             c.sketches.retain(&doc);
+            drop(doc);
             window.set_cursor_style(c.cursor(), hitbox);
             c.painted(painted, window, cx);
             c.fit_edited(cx);

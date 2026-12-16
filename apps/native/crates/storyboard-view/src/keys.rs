@@ -189,7 +189,7 @@ impl Canvas {
             ArrowStyle::Curved => ArrowStyle::Straight,
             _ => ArrowStyle::Curved,
         };
-        let doc = self.board.read(cx).shared();
+        let doc = self.board.read(cx).doc();
         let style = serde_json::to_value(self.arrow_style).unwrap_or_default();
         let ops: Vec<Op> = self
             .selected
@@ -210,8 +210,7 @@ impl Canvas {
 
     /// Moves the selection by a step; a held key is one undo step.
     fn nudge(&mut self, dx: f64, dy: f64, held: bool, cx: &mut Context<Self>) {
-        let doc = self.board.read(cx).shared();
-        let ids: Vec<Id> = self.movable(&doc);
+        let ids: Vec<Id> = self.movable(self.board.read(cx).doc());
         if ids.is_empty() {
             return;
         }
@@ -239,26 +238,25 @@ impl Canvas {
     /// Return edits the one selected note, text or shape (or frame title).
     fn edit_selected(&mut self, cx: &mut Context<Self>) -> bool {
         let [id] = self.selected[..] else { return false };
-        let doc = self.board.read(cx).shared();
-        match doc.element(id).map(|e| &e.kind) {
-            Some(Kind::Note(_) | Kind::Text(_) | Kind::Shape(_) | Kind::Frame(_)) => {
-                self.edit_text(id, None, cx);
-                true
-            }
-            _ => false,
+        let editable = matches!(
+            self.board.read(cx).doc().element(id).map(|e| &e.kind),
+            Some(Kind::Note(_) | Kind::Text(_) | Kind::Shape(_) | Kind::Frame(_))
+        );
+        if editable {
+            self.edit_text(id, None, cx);
         }
+        editable
     }
 
     /// Selects everything on the board (frames carry what is in them).
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        let doc = self.board.read(cx).shared();
-        self.selected = doc.elements().iter().filter(|e| e.frame.is_none()).map(|e| e.id).collect();
+        self.selected = self.board.read(cx).doc().elements().iter().filter(|e| e.frame.is_none()).map(|e| e.id).collect();
         cx.notify();
     }
 
     /// Removes the selection (a frame takes its elements), as one undo step.
     pub fn delete_selection(&mut self, cx: &mut Context<Self>) {
-        let doc = self.board.read(cx).shared();
+        let doc = self.board.read(cx).doc();
         let ops: Vec<Op> = self
             .selected
             .iter()

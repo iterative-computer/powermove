@@ -191,14 +191,31 @@ impl Document {
         self.write(path)
     }
 
+    /// The file's text stamped as modified now, without changing the
+    /// document (one others share is written as it stands): the stamp, and
+    /// the text for [`write_text`](Document::write_text).
+    pub fn to_json_now(&self) -> (String, String) {
+        let modified = crate::time::now();
+        let mut value = self.to_value();
+        if let Value::Object(map) = &mut value {
+            map.insert("modified".into(), Value::String(modified.clone()));
+        }
+        (modified, pretty(&value))
+    }
+
     /// Writes the storyboard to `path` atomically: a sibling temporary file,
     /// flushed, renamed over the old one. Refuses to replace a storyboard a
     /// newer Powermove wrote.
     pub fn write(&self, path: &Path) -> Result<(), Error> {
+        Document::write_text(path, &self.to_json())
+    }
+
+    /// Writes a storyboard's file text to `path` as [`write`](Document::write) does.
+    pub fn write_text(path: &Path, text: &str) -> Result<(), Error> {
         if let Some(version) = newer_on_disk(path)? {
             return Err(Error::Newer(version));
         }
-        atomic_write(path, self.to_json().as_bytes())?;
+        atomic_write(path, text.as_bytes())?;
         Ok(())
     }
 }

@@ -269,6 +269,7 @@ impl Canvas {
             .filter(|e| matches!(&e.kind, Kind::Youtube(k) if video_of(k).is_some_and(|v| waiting.iter().any(|w| w.0 == v))))
             .map(|e| update(e.id, [("download", Value::from("downloading"))]))
             .collect();
+        drop(doc);
         for (video, url, _) in waiting {
             self.start_download(video, url, folder.clone(), cx);
         }
@@ -365,8 +366,10 @@ impl Canvas {
 
     /// Sets `fields` on every element showing `video` that hasn't landed.
     fn updates_for(&self, video: &str, fields: &[(&str, Value)], cx: &App) -> Vec<Op> {
-        let doc = self.board.read(cx).shared();
-        doc.elements()
+        self.board
+            .read(cx)
+            .doc()
+            .elements()
             .iter()
             .filter(|e| match &e.kind {
                 Kind::Youtube(k) => k.download != Download::Ready && video_of(k).as_deref() == Some(video),
@@ -389,8 +392,7 @@ impl Canvas {
 
     /// Double-click on a video whose download failed: tries again.
     pub(crate) fn retry_download(&mut self, id: Id, cx: &mut Context<Self>) -> bool {
-        let doc = self.board.read(cx).shared();
-        let Some(Kind::Youtube(k)) = doc.element(id).map(|e| &e.kind) else { return false };
+        let Some(Kind::Youtube(k)) = self.board.read(cx).doc().element(id).map(|e| &e.kind) else { return false };
         let Some(video) = video_of(k) else { return false };
         let failed = k.download == Download::Failed || self.downloads.fetches.get(&video).is_some_and(|f| f.failed.is_some());
         if !failed {

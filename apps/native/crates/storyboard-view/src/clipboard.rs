@@ -141,9 +141,9 @@ impl Canvas {
         if self.apply(ops, Some(&key), cx).is_none() {
             return;
         }
-        let doc = self.board.read(cx).shared();
-        let landing = geometry::union(&doc, &tops).and_then(|r| geometry::frame_under(&doc, &r, &tops));
-        let into = frame_membership(&doc, &tops, landing);
+        let doc = self.board.read(cx).doc();
+        let landing = geometry::union(doc, &tops).and_then(|r| geometry::frame_under(doc, &r, &tops));
+        let into = frame_membership(doc, &tops, landing);
         if !into.is_empty() {
             self.apply(into, Some(&key), cx);
         }
@@ -153,8 +153,7 @@ impl Canvas {
     }
 
     pub fn copy(&mut self, cx: &mut Context<Self>) {
-        let doc = self.board.read(cx).shared();
-        let elements = gather(&doc, &self.selected);
+        let elements = gather(self.board.read(cx).doc(), &self.selected);
         if elements.is_empty() {
             return;
         }
@@ -169,8 +168,7 @@ impl Canvas {
 
     /// Copies of the selection, a step down and right.
     pub fn duplicate(&mut self, cx: &mut Context<Self>) {
-        let doc = self.board.read(cx).shared();
-        let ops = copies(&doc, &self.selected, (DUPLICATE_OFFSET, DUPLICATE_OFFSET));
+        let ops = copies(self.board.read(cx).doc(), &self.selected, (DUPLICATE_OFFSET, DUPLICATE_OFFSET));
         self.add_and_select(ops, cx);
     }
 
@@ -207,8 +205,7 @@ impl Canvas {
         let Some(first) = elements.first() else { return };
         let r = elements.iter().skip(1).fold(geometry::element_rect(first), |r, e| r.union(&geometry::element_rect(e)));
         let offset = (at.0 - (r.x + r.w / 2.), at.1 - (r.y + r.h / 2.));
-        let doc = self.board.read(cx).shared();
-        let ops = add_copies(&doc, elements, offset);
+        let ops = add_copies(self.board.read(cx).doc(), elements, offset);
         self.add_and_select(ops, cx);
     }
 
@@ -219,8 +216,7 @@ impl Canvas {
         if text.is_empty() {
             return;
         }
-        let doc = self.board.read(cx).shared();
-        let id = doc.fresh_id();
+        let id = self.board.read(cx).doc().fresh_id();
         let element = if let Some(video) = crate::youtube::element_for(text, id, at) {
             video
         } else {
@@ -246,8 +242,7 @@ impl Canvas {
         };
         let board = self.board.read(cx);
         let folder = crate::import::media_folder(board.path(), board.name());
-        let doc = board.shared();
-        let id = doc.fresh_id();
+        let id = board.doc().fresh_id();
         let path = folder.join(format!("Pasted {id}.{ext}"));
         if let Err(e) = std::fs::create_dir_all(&folder).and_then(|_| std::fs::write(&path, &image.bytes)) {
             cx.emit(CanvasEvent::Notice(format!("The picture couldn't be saved: {e}")));
