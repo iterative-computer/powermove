@@ -42,6 +42,57 @@ fn wait_limit(args: &Value, most: Duration) -> Duration {
         .map_or(most, |ms| Duration::from_millis(ms).min(most))
 }
 
+/// Agent transcriptions that run at once (each a whole model run: more at
+/// once only slows them all); the others wait their turn, cancellable.
+const RUNNING_MAX: usize = 2;
+/// The agent jobs kept for sharing and paging. A running job is always kept
+/// (an identical call joins it); past this, finished ones go, oldest first.
+const KEPT_JOBS: usize = 8;
+fn turns() -> &'static (Mutex<usize>, Condvar) {
+    static TURNS: std::sync::OnceLock<(Mutex<usize>, Condvar)> = std::sync::OnceLock::new();
+    TURNS.get_or_init(Default::default)
+}
+/// A transcription's turn to run, given back when dropped.
+struct Turn;
+impl Turn {
+    /// Waits for a turn; none when `cancel` is set while it waits.
+    fn take(cancel: &AtomicBool) -> Option<Self> {
+        let (running, freed) = turns();
+        let mut running = running.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            if *running < RUNNING_MAX {
+                *running += 1;
+                return Some(Self);
+            }
+            running = freed
+                .wait_timeout(running, Duration::from_millis(250))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let (running, freed) = turns();
+        let mut running = running.lock().unwrap_or_else(|e| e.into_inner());
+        *running = running.saturating_sub(1);
+        freed.notify_one();
+    }
+}
+/// Keeps at most [`KEPT_JOBS`]: finished jobs go first, oldest first; a
+/// running one stays.
+fn evict(jobs: &mut Vec<Heard>) {
+    while jobs.len() > KEPT_JOBS {
+        let Some(done) = jobs.iter().position(|h| h.job.wait(Duration::ZERO).is_some()) else {
+            break;
+        };
+        jobs.remove(done);
+    }
+}
+
 /// One background job and its eventual answer.
 struct Job<T> {
     cancel: Arc<AtomicBool>,
@@ -448,6 +499,9 @@ impl AgentSpeech {
         // it already running (transcribe on import).
         let transcripts = crate::transcripts::shared(&self.profile);
         let job = Job::start(0, move |job| {
+            let Some(_turn) = Turn::take(&job.cancel) else {
+                return Err(Failure::Cancelled);
+            };
             let progress = job.clone();
             let transcript =
                 transcripts.transcribe(request, job.cancel.clone(), move |p| progress.report(p))?;
@@ -464,9 +518,7 @@ impl AgentSpeech {
             end,
             job: job.clone(),
         });
-        if jobs.len() > 8 {
-            jobs.remove(0);
-        }
+        evict(&mut jobs);
         (key, job)
     }
 }
@@ -1966,6 +2018,77 @@ mod tests {
 
     use super::*;
     use pm_transcribe::pipeline::{Segment, Word};
+
+    /// At most two agent transcriptions run at once; the rest wait their
+    /// turn, and one cancelled while it waits never runs.
+    #[test]
+    fn agent_transcriptions_take_turns() {
+        let peak = Arc::new((Mutex::new((0usize, 0usize)), Condvar::new()));
+        let workers: Vec<_> = (0..6)
+            .map(|_| {
+                let peak = peak.clone();
+                std::thread::spawn(move || {
+                    let _turn = Turn::take(&AtomicBool::new(false)).unwrap();
+                    {
+                        let mut at = peak.0.lock().unwrap();
+                        at.0 += 1;
+                        at.1 = at.1.max(at.0);
+                    }
+                    std::thread::sleep(Duration::from_millis(60));
+                    peak.0.lock().unwrap().0 -= 1;
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert_eq!(peak.0.lock().unwrap().1, RUNNING_MAX);
+        let held: Vec<_> = (0..RUNNING_MAX).map(|_| Turn::take(&AtomicBool::new(false)).unwrap()).collect();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let waiting = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || Turn::take(&cancel).is_some())
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        cancel.store(true, Ordering::Release);
+        assert!(!waiting.join().unwrap(), "cancelled while it waited");
+        drop(held);
+    }
+
+    /// A running job is never dropped from the jobs an identical call
+    /// joins: past eight, finished ones go first.
+    #[test]
+    fn running_jobs_stay_shared() {
+        let gate = Arc::new(AtomicBool::new(false));
+        let heard = |n: usize, running: bool| {
+            let gate = gate.clone();
+            let job: Arc<TranscriptJob> = Job::start(0, move |_| {
+                while running && !gate.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(Failure::Cancelled)
+            });
+            if !running {
+                job.wait(Duration::from_secs(5)).unwrap().unwrap_err();
+            }
+            Heard { key: format!("{n}"), path: PathBuf::new(), start: None, end: None, job }
+        };
+        let mut jobs: Vec<Heard> = (0..9).map(|n| heard(n, true)).collect();
+        evict(&mut jobs);
+        assert_eq!(jobs.len(), 9, "all nine run: none is dropped");
+        jobs.push(heard(9, false));
+        jobs.push(heard(10, true));
+        evict(&mut jobs);
+        let kept: Vec<&str> = jobs.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(kept, ["0", "1", "2", "3", "4", "5", "6", "7", "8", "10"], "the finished one went");
+        gate.store(true, Ordering::Release);
+        for h in &jobs {
+            h.job.wait(Duration::from_secs(5)).unwrap().unwrap_err();
+        }
+        evict(&mut jobs);
+        assert_eq!(jobs.len(), KEPT_JOBS);
+        assert_eq!(jobs[0].key, "2", "then the oldest finished");
+    }
     /// The no-model answer, as every harness relays it (bare, or after an
     /// `Error: ` prefix), is what the panel turns into its Settings button.
     #[test]
