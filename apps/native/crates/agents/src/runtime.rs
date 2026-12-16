@@ -172,15 +172,23 @@ pub(crate) fn real_dir(path: &Path) -> io::Result<()> {
         // root; a link a user (or another process running as the user) planted is not.
         Ok(m) if m.file_type().is_symlink() && root_owned_dir_link(path, &m) => Ok(()),
         Ok(_) => Err(error("Refusing a linked or non-directory parent")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir(path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+                }
+                Ok(())
             }
-            Ok(())
-        }
+            // Another installer (the other runtime's) made it first: it
+            // passes the same check.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match fs::symlink_metadata(path) {
+                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(()),
+                _ => Err(error("Refusing a linked or non-directory parent")),
+            },
+            Err(e) => Err(e),
+        },
         Err(e) => Err(e),
     }
 }
@@ -694,7 +702,7 @@ impl NpmRegistry {
         // Read on its own thread: a request stalled on DNS or a dead
         // connection never holds the worker past a Cancel.
         let (send, chunks) = std::sync::mpsc::sync_channel(4);
-        std::thread::Builder::new()
+        let reader = std::thread::Builder::new()
             .name("pm-runtime-download".into())
             .spawn(move || {
                 let mut buf = vec![0; 256 * 1024];
@@ -703,7 +711,12 @@ impl NpmRegistry {
                         break;
                     }
                 }
-            })?;
+            });
+        if let Err(error) = reader {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
         Ok(Download {
             child,
             chunks,
