@@ -5,10 +5,12 @@
 //! pm.storyboard calls mean it. Once the project has settled in its window,
 //! the Agent panel shows and a new thread on the board's provider, model
 //! and effort starts with the board's card and the request to build the
-//! edit, carrying the brief (`pm_agents::storyboard`).
+//! edit, carrying the brief (`pm_agents::storyboard`). It runs on exactly
+//! that choice or waits in the composer for the person to choose; a board
+//! that chose no agent model runs the one the agent setting names.
 use crate::session::Controller;
 use gpui::{prelude::*, *};
-use pm_builtins::storyboard_kickoff::StoryboardKickoff;
+use pm_builtins::storyboard_kickoff::{Kickoff, StoryboardKickoff};
 use pm_kernel::session::{SessionSource, ShellCall, ShellReply};
 use pm_kernel::storyboard_link::{self, StoryboardLink};
 use std::collections::HashMap;
@@ -131,9 +133,17 @@ impl Controller {
     /// (`finish_open` sends `storyboardKickoff`).
     pub(crate) fn create_project_from_storyboard(
         &mut self,
-        request: FromStoryboard,
+        mut request: FromStoryboard,
         cx: &mut Context<Self>,
     ) {
+        // A board that chose only its images has no agent model of its own:
+        // its agent is the agent setting's, as its bar names it.
+        if request.model.model.is_empty() {
+            let state = self.kernel.state();
+            let setting = state.settings.get("agentProvider").and_then(|v| v.as_str());
+            request.model.provider = setting.unwrap_or("aero").to_owned();
+            request.model.effort.clear();
+        }
         let kernel = self.kernel.clone();
         let opened = cx.background_executor().spawn(async move {
             let key = request.picture.as_deref().and_then(thumbnail);
@@ -176,8 +186,8 @@ impl Controller {
 
     /// `storyboardKickoff`: the project this window shows was made from a
     /// storyboard and has settled. Its Agent panel shows and the kickoff
-    /// starts there (sent at once when the board's provider is signed in,
-    /// else waiting in the composer).
+    /// starts there (sent at once when the board's provider is signed in
+    /// and offers its model and effort, else waiting in the composer).
     pub(crate) fn start_storyboard_kickoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.session.as_ref().map(|s| s.project.clone()) else {
             return;
@@ -207,9 +217,14 @@ impl Controller {
             let result = started.await;
             let _ = this.update(cx, |v, cx| {
                 v.message = match result {
-                    Ok(true) => "Your agent is building the edit from the storyboard".into(),
-                    Ok(false) => {
+                    Ok(Kickoff::Sent) => {
+                        "Your agent is building the edit from the storyboard".into()
+                    }
+                    Ok(Kickoff::SignIn) => {
                         "Connect your agent, then send the storyboard in the Agent panel".into()
+                    }
+                    Ok(Kickoff::Held(why)) => {
+                        format!("The storyboard is waiting in the Agent panel. {why}")
                     }
                     Err(_) => {
                         "Could not start the agent. Send the storyboard from the Agent panel."

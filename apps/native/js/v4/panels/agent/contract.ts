@@ -82,6 +82,10 @@ export interface Snapshot {
   /** What the run is doing before its first step lands. */
   activity?: string;
   showJump: boolean;
+  /** Why the thread's model can't run now (a storyboard's model its
+   *  provider doesn't offer): the composer offers Choose Model… until one
+   *  is chosen. */
+  chooseModel?: string | null;
   draft: {
     citations?: Citation[];
     text: string;

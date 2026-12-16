@@ -119,6 +119,11 @@ pub struct Session {
     recovery: Option<Value>,
     resume_request: Option<Value>,
     pub stop_error: Option<String>,
+    /// Why the thread's model can't run now, when the host put it on a
+    /// choice made elsewhere that its provider doesn't offer (a
+    /// storyboard's AI): the composer offers Choose Model… until the person
+    /// chooses one. Never saved.
+    pub choose_model: Option<String>,
     pub disclosures: HashMap<String, bool>,
     pub(crate) questions: HashMap<String, QuestionDraft>,
     pub(crate) next_message: u64,
@@ -218,6 +223,7 @@ impl Session {
             recovery: (v["lastRunStatus"] == "interrupted").then(|| recovery::notice(v)),
             resume_request: None,
             stop_error: None,
+            choose_model: None,
             disclosures: HashMap::new(),
             questions: HashMap::new(),
             next_message: messages.len() as u64,
@@ -2290,6 +2296,41 @@ impl Panel {
         s.settings.model = model;
         s.settings.effort.clear();
         s.catalog = catalog;
+        s.choose_model = None;
+        Ok(())
+    }
+    /// Puts thread `id` on a choice made elsewhere (a storyboard's AI)
+    /// exactly as it was made, whether or not `catalog` lists its model
+    /// now: nothing runs on another model in its place. A provider this
+    /// install doesn't offer at all leaves the thread's own. `why` it can't
+    /// run now, when it can't: the composer says so and offers Choose
+    /// Model… until the person chooses one.
+    pub fn hold_choice(
+        &mut self,
+        id: &str,
+        provider: Provider,
+        model: String,
+        effort: String,
+        catalog: Catalog,
+        why: Option<String>,
+    ) -> Result<()> {
+        let s = self
+            .sessions
+            .get_mut(id)
+            .ok_or_else(|| Error::UnknownId(id.into()))?;
+        if s.run.is_some() || s.applying {
+            return Err(Error::Busy);
+        }
+        s.choose_model = why;
+        if !catalog.providers.iter().any(|(p, _)| p == provider.name()) {
+            return Ok(());
+        }
+        s.settings_dirty = true;
+        s.provider_unset = false;
+        s.settings.provider = provider;
+        s.settings.model = model;
+        s.settings.effort = effort;
+        s.catalog = catalog;
         Ok(())
     }
     /// A thread whose record names no provider takes the host's default
@@ -2350,6 +2391,7 @@ impl Panel {
         s.settings_dirty = true;
         s.settings.model = model;
         s.settings.effort = effort;
+        s.choose_model = None;
         Ok(())
     }
     pub fn set_catalog(&mut self, id: &str, catalog: Catalog) -> Result<()> {

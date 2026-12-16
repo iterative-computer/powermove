@@ -3244,3 +3244,35 @@ test("a storyboard waiting in the composer is a tile with its counts", async () 
   expect(root.inspect().nodes.some((n) => n.text === "12 clips · 4 frames · 3 comments")).toBe(true);
   root.dispose();
 });
+test("a storyboard whose model can't run waits with why and Choose Model…, which opens the model menu", async () => {
+  const { root } = mount();
+  const p = states["storyboard-waiting"]!();
+  p.snapshot.catalog = {
+    ...p.snapshot.catalog,
+    models: [["gpt-6.1-sol", "GPT-6.1 Sol"]],
+    providers: [["chatgpt", "ChatGPT"]],
+  };
+  p.snapshot.settings.provider = "chatgpt";
+  p.snapshot.settings.model = "gpt-6.3-astra";
+  const why = "The storyboard’s model isn’t one ChatGPT offers now. Choose a model to send it.";
+  p.snapshot.chooseModel = why;
+  const asked: Parameters<Menu>[0][] = [];
+  const menu: Menu = async (r) => {
+    asked.push(r);
+    return null;
+  };
+  await root.render(<AgentView publication={p} menu={menu} send={() => {}} />);
+  expect(byId(root, "agent-choose-model-note").props.label).toBe(why);
+  // The board's model stays shown, never another in its place.
+  expect(byId(root, "agent-model").props.label).toBe("Model, gpt-6.3-astra");
+  await root.drive(byId(root, "agent-choose-model").id, "click");
+  await Promise.resolve();
+  expect(asked.length).toBe(1);
+  expect(asked[0]!.options.some((o) => o.value === "model:gpt-6.1-sol")).toBe(true);
+  // Once a model is chosen, neither shows.
+  p.snapshot.chooseModel = null;
+  await root.render(<AgentView publication={p} menu={menu} send={() => {}} />);
+  const ids = root.inspect().nodes.map((n) => n.props.id);
+  expect(ids.includes("agent-choose-model") || ids.includes("agent-choose-model-note")).toBe(false);
+  root.dispose();
+});
