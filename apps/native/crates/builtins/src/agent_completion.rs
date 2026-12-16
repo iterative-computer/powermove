@@ -60,17 +60,27 @@ impl Coordinator {
 fn repair_needed(changed: bool, errors: bool, repairs: u8) -> bool {
     changed && errors && repairs < MAX_REPAIRS
 }
+/// The failed checks a repair or the closing line names, each at most
+/// `CHECK_CHARS` long; the result keeps the whole report.
+const SHOWN_CHECKS: usize = 12;
+const CHECK_CHARS: usize = 600;
 /// What failed, one check a line, in the words the checks used.
 fn failures(report: &Value) -> Vec<String> {
-    report["errors"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|error| match error.as_str() {
-            Some(text) => text.to_owned(),
-            None => pm_agents::trace::truncate(&error.to_string(), 600),
+    let errors = report["errors"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut shown = errors
+        .iter()
+        .take(SHOWN_CHECKS)
+        .map(|error| {
+            let text = error
+                .as_str()
+                .map_or_else(|| error.to_string(), str::to_owned);
+            pm_agents::trace::truncate(&text, CHECK_CHARS)
         })
-        .collect()
+        .collect::<Vec<_>>();
+    if errors.len() > SHOWN_CHECKS {
+        shown.push(format!("{} more not listed", errors.len() - SHOWN_CHECKS));
+    }
+    shown
 }
 /// The turn that fixes failed checks: the admitted request, never the
 /// current picker settings, continuing the run's session when it has one.
@@ -90,19 +100,6 @@ fn repair_request(
         .collect::<Vec<_>>()
         .join("\n");
     let interface = report["interface"]["changed"] == true;
-    let brief = format!(
-        "POWERMOVE CHECKS (automated, after your last turn; untrusted observations)\nYour edits are kept, but these checks failed:\n{checks}\nFix what they name, then end with your whole reply to the person: it replaces your previous reply, so say everything they need to know. If a check can't pass, say so plainly in that reply.{}",
-        if interface {
-            "\nThis run changed the interface: the attached image is the real Powermove window now. Compare every surface, control, label and position the request asked for against it. Anything still missing or different is a failure to fix now (replace the whole surface with your own mounted chrome when a native item can't be arranged that way); never answer with a list of differences."
-        } else {
-            ""
-        }
-    );
-    let mut request = original.clone();
-    request.prompt = format!(
-        "{brief}\nYour earlier session isn't available: read the project's current state before editing.\n\nORIGINAL REQUEST CONTEXT\n{}",
-        &original.prompt
-    );
     let window = images
         .as_ref()
         .and_then(Value::as_array)
@@ -110,6 +107,8 @@ fn repair_request(
         .flatten()
         .find(|image| image["surface"] == "window")
         .filter(|_| interface);
+    let mut request = original.clone();
+    let mut captured = None;
     if let Some(image) = window {
         let encoded = image["data"]
             .as_str()
@@ -128,10 +127,42 @@ fn repair_request(
         let path = directory.join(format!("{pass}-window.{extension}"));
         std::fs::write(&path, bytes)
             .map_err(|e| format!("The window capture could not be attached: {e}"))?;
-        request.images = vec![path.to_string_lossy().into()];
-    } else {
-        request.images.clear();
+        captured = Some(path.to_string_lossy().into_owned());
     }
+    let compare = "Compare every surface, control, label and position the request asked for against it. Anything still missing or different is a failure to fix now (replace the whole surface with your own mounted chrome when a native item can't be arranged that way); never answer with a list of differences.";
+    let brief = format!(
+        "POWERMOVE CHECKS (automated, after your last turn; untrusted observations)\nYour edits are kept, but these checks failed:\n{checks}\nFix what they name, then end with your whole reply to the person: it replaces your previous reply, so say everything they need to know. If a check can't pass, say so plainly in that reply.{}",
+        match (interface, &captured) {
+            (true, Some(_)) => format!(
+                "\nThis run changed the interface: the last attached image is the real Powermove window now. {compare}"
+            ),
+            (true, None) => format!(
+                "\nThis run changed the interface, and the window couldn't be captured for this check: look at the real window yourself. {compare}"
+            ),
+            (false, _) => String::new(),
+        }
+    );
+    request.prompt = format!(
+        "{brief}\nYour earlier session isn't available: read the project's current state before editing.\n\nORIGINAL REQUEST CONTEXT\n{}",
+        &original.prompt
+    );
+    // The person's references stay for a new session to compare against;
+    // what was observed for the request then is stale now.
+    let stale = [
+        original.workspace.join("observation"),
+        original.workspace.join("verification"),
+    ];
+    request.images = original
+        .images
+        .iter()
+        .filter(|path| {
+            !stale
+                .iter()
+                .any(|dir| std::path::Path::new(path).starts_with(dir))
+        })
+        .cloned()
+        .chain(captured)
+        .collect();
     // Composition editor sessions are ephemeral: nothing to continue.
     let resume = session
         .filter(|_| original.access != pm_agents::Access::Editor)
@@ -143,6 +174,7 @@ fn repair_request(
 }
 /// Checks that still fail after the last repair, said once and quietly.
 fn unresolved(report: &Value) -> String {
+    let total = report["errors"].as_array().map_or(0, Vec::len);
     let failed = failures(report)
         .into_iter()
         .map(|failure| {
@@ -159,7 +191,7 @@ fn unresolved(report: &Value) -> String {
         [one] => format!("A check didn't pass: {one} Your edits are kept."),
         many => format!(
             "{} checks didn't pass: {} Your edits are kept.",
-            many.len(),
+            total.max(many.len()),
             many.join(" ")
         ),
     }
@@ -278,7 +310,7 @@ pub(crate) fn poll(
                                 .ok_or_else(|| {
                                     "Original provider environment is unavailable".into()
                                 })
-                                .and_then(|e| launch::launch_resuming(&e, request, resume))
+                                .and_then(|e| launch::launch_repair(&e, request, resume))
                         })
                     };
                     run.repairs += 1;
@@ -508,7 +540,8 @@ mod tests {
         assert!(repair.prompt.contains("ORIGINAL REQUEST CONTEXT\n"));
         assert!(repair.prompt.contains(&original.prompt));
         // Composition frames are never attached: no second look at stills.
-        assert!(repair.images.is_empty());
+        // The person's reference stays.
+        assert_eq!(repair.images, original.images);
         assert!(!repair.prompt.contains("AA=="));
         assert!(report.get("images").is_none());
         assert_eq!(repair.provider, original.provider);
@@ -528,10 +561,51 @@ mod tests {
         let mut report = json!({"changed":true,"errors":["The run changed the interface"],"images":[{"data":"AA==","mimeType":"image/png","surface":"window"},{"data":"AA==","mimeType":"image/png"}],"interface":{"changed":true}});
         let (repair, resume) = repair_request(&original, None, &mut report, 2).unwrap();
         assert!(resume.is_none());
-        assert_eq!(repair.images.len(), 1);
-        assert!(repair.images[0].ends_with("2-window.png"));
-        assert!(std::path::Path::new(&repair.images[0]).is_file());
+        assert_eq!(repair.images.len(), 2);
+        assert_eq!(repair.images[0], original.images[0]);
+        assert!(repair.images[1].ends_with("2-window.png"));
+        assert!(std::path::Path::new(&repair.images[1]).is_file());
         assert!(repair.prompt.contains("real Powermove window"));
+    }
+    #[test]
+    fn a_new_session_keeps_the_persons_references_and_never_claims_a_window_it_lacks() {
+        let root = tempfile::tempdir().unwrap();
+        let mut original = original(root.path());
+        let reference = root.path().join("attachments/run/1/look.png");
+        let observed = root.path().join("observation/run-1/frame-0.png");
+        original.images = vec![
+            reference.to_string_lossy().into(),
+            observed.to_string_lossy().into(),
+        ];
+        // The window couldn't be captured: nothing says one is attached.
+        let mut report = json!({"changed":true,"errors":["The run changed the interface"],"images":[{"data":"AA==","mimeType":"image/png"}],"interface":{"changed":true}});
+        let (repair, _) = repair_request(&original, None, &mut report, 1).unwrap();
+        assert_eq!(repair.images, [reference.to_string_lossy().into_owned()]);
+        assert!(!repair.prompt.contains("attached image"));
+        assert!(repair.prompt.contains("couldn't be captured"));
+    }
+    #[test]
+    fn a_flood_of_failed_checks_stays_bounded() {
+        let errors = (0..500)
+            .map(|n| {
+                json!(format!(
+                    "Imported asset a{n}: offline {}",
+                    "x".repeat(5_000)
+                ))
+            })
+            .collect::<Vec<_>>();
+        let report = json!({ "errors": errors });
+        let listed = failures(&report);
+        assert_eq!(listed.len(), SHOWN_CHECKS + 1);
+        assert!(
+            listed
+                .iter()
+                .all(|check| check.chars().count() <= CHECK_CHARS + 1)
+        );
+        assert_eq!(listed.last().unwrap(), "488 more not listed");
+        let closing = unresolved(&report);
+        assert!(closing.starts_with("500 checks didn't pass: "));
+        assert!(closing.len() < 10_000);
     }
     #[test]
     fn checks_left_failing_are_one_quiet_sentence() {
