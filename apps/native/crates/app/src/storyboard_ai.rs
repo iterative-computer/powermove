@@ -30,6 +30,7 @@ use pm_storyboard_view::{
     ai::{self, ImageMaker, ImageMakers, Maker},
     board::Author,
     camera::Rect,
+    canvas::AgentModel,
 };
 use serde_json::{Value, json};
 use std::{
@@ -72,9 +73,7 @@ pub(crate) struct Ai {
     /// The last job's token.
     job_tokens: u64,
     images: Images,
-    /// What the agent setting's harness runs, as last read: its harness,
-    /// the accounts' revision it was read at, and its label.
-    default: Option<(Harness, u64, Option<String>)>,
+    accounts: Option<(Harness, Option<u64>)>,
     /// The image models are being read again (`images` keeps the list
     /// shown meanwhile).
     rereading: bool,
@@ -93,6 +92,7 @@ enum Asked {
 struct Attached {
     canvas: WeakEntity<Canvas>,
     _events: Subscription,
+    model: Option<(Harness, Option<u64>, Option<String>)>,
 }
 
 /// The picker while it is open.
@@ -179,39 +179,38 @@ impl Controller {
         ai.canvases.retain(|a| a.canvas.upgrade().is_some());
         if !ai.canvases.iter().any(|a| *canvas == a.canvas) {
             let events = cx.subscribe(canvas, |v, canvas, event: &CanvasEvent, cx| v.storyboard_ai_event(&canvas, event, cx));
-            ai.canvases.push(Attached { canvas: canvas.downgrade(), _events: events });
-            let label = ai.default.as_ref().and_then(|d| d.2.clone());
+            ai.canvases.push(Attached { canvas: canvas.downgrade(), _events: events, model: None });
             let makers = ai.makers.clone();
-            canvas.update(cx, |c, cx| {
-                c.set_default_model(label, cx);
-                if let Some(makers) = makers {
-                    c.set_image_makers(makers, cx);
-                }
-            });
+            if let Some(makers) = makers {
+                canvas.update(cx, |c, cx| c.set_image_makers(makers, cx));
+            }
             if self.storyboard_ai.images == Images::Unread {
                 self.read_image_models(false, cx);
             }
         }
         self.follow_storyboard_ai(cx);
+        self.storyboard_agent_choice_changed(canvas, cx);
     }
 
-    /// The agent setting or a sign-in changed: each board that chose no AI
-    /// names the one it would use now.
+    pub(crate) fn storyboard_agent_choice_changed(&mut self, canvas: &Entity<Canvas>, cx: &mut Context<Self>) {
+        if let Some((harness, revision)) = self.storyboard_ai.accounts {
+            self.sync_storyboard_agent_button(canvas, harness, revision, cx);
+        }
+    }
+
+    /// An agent setting or sign-in changed: refresh the open boards' model buttons.
     pub(crate) fn follow_storyboard_ai(&mut self, cx: &mut Context<Self>) {
         let Some(runtime) = self.builtins.runtime.clone() else { return };
         let harness = self.agent_harness();
-        let revision = runtime.agent_accounts().map_or(0, |a| a.revision());
-        if self.storyboard_ai.default.as_ref().is_some_and(|d| d.0 == harness && d.1 == revision) {
+        let revision = runtime.agent_accounts().map(|a| a.revision());
+        if self.storyboard_ai.accounts == Some((harness, revision)) {
             return;
         }
-        let picker = runtime.agent_picker(harness);
-        let label = default_model(&picker.models)
-            .map(|m| chooser_name(&picker.models, m))
-            .or_else(|| Some(harness_name(harness).to_owned()));
-        let signed = self.storyboard_ai.default.as_ref().is_some_and(|d| d.1 != revision);
-        self.storyboard_ai.default = Some((harness, revision, label.clone()));
-        for canvas in self.storyboard_ai.canvases.iter().filter_map(|a| a.canvas.upgrade()) {
-            canvas.update(cx, |c, cx| c.set_default_model(label.clone(), cx));
+        let signed = self.storyboard_ai.accounts.is_some_and(|(_, previous)| previous != revision);
+        self.storyboard_ai.accounts = Some((harness, revision));
+        let canvases: Vec<_> = self.storyboard_ai.canvases.iter().filter_map(|a| a.canvas.upgrade()).collect();
+        for canvas in canvases {
+            self.sync_storyboard_agent_button(&canvas, harness, revision, cx);
         }
         // A sign-in changed what can make images: ChatGPT's at once, the
         // catalogue's once it is read again.
@@ -219,6 +218,21 @@ impl Controller {
         if signed {
             self.read_image_models(true, cx);
         }
+    }
+
+    fn sync_storyboard_agent_button(&mut self, canvas: &Entity<Canvas>, default: Harness, revision: Option<u64>, cx: &mut Context<Self>) {
+        let Some(runtime) = self.builtins.runtime.as_ref() else { return };
+        let Some(attached) = self.storyboard_ai.canvases.iter_mut().find(|a| *canvas == a.canvas) else { return };
+        let choice = canvas.read(cx).board().read(cx).doc().model.as_ref().filter(|m| !m.model.is_empty());
+        let harness = choice.map_or(default, |choice| harness_named(choice.provider.name()));
+        let selected = choice.map(|choice| choice.model.as_str());
+        if attached.model.as_ref().is_some_and(|(h, r, model)| (*h, *r, model.as_deref()) == (harness, revision, selected)) {
+            return;
+        }
+        let picker = runtime.agent_picker(harness);
+        let button = agent_button(harness, &picker, selected);
+        attached.model = Some((harness, revision, selected.map(str::to_owned)));
+        canvas.update(cx, |c, cx| c.set_agent_model(button, cx));
     }
 
     /// Tells each storyboard what can make its images now.
@@ -743,6 +757,32 @@ pub(crate) fn picker_rows(f: &Facts<'_>) -> (Value, Vec<String>) {
 /// The heading over the board's agent choices.
 const AGENT: &str = "Project Agent";
 
+fn agent_button(harness: Harness, picker: &AgentPicker, selected: Option<&str>) -> AgentModel {
+    let name = provider_name(harness);
+    if picker.needs_plan {
+        return AgentModel::Choose("Subscribe to Aerolite to use Aero as the project agent.".into());
+    }
+    if picker.connection != "connected" {
+        return AgentModel::Choose(match picker.connection {
+            "waiting" => format!("Finish signing in to {name} in your browser."),
+            "checking" => format!("Checking your {name} connection."),
+            _ if picker.signed_out && harness == Harness::Aero => "Sign in to Powermove to use Aero as the project agent.".into(),
+            _ if picker.signed_out => format!("Connect {name} in Settings › Providers to use it as the project agent."),
+            _ if !picker.reason.is_empty() => picker.reason.clone(),
+            _ => format!("Connect {name} or choose another provider for the project agent."),
+        });
+    }
+    let model = match selected {
+        Some(id) => picker.models.iter().find(|model| model.id == id),
+        None => default_model(&picker.models),
+    };
+    match model {
+        Some(model) => AgentModel::Ready(chooser_name(&picker.models, model)),
+        None if picker.finding_models => AgentModel::Choose(format!("Finding models for {name}.")),
+        None => AgentModel::Choose(format!("Choose an available {name} model or another provider.")),
+    }
+}
+
 /// How the harness stands when it has no models to choose from (none when
 /// it has): a few words for the Project Agent heading, and the one thing
 /// to do about it, as its row's label and value (none while it is only
@@ -1187,6 +1227,25 @@ mod tests {
             usage: vec![("Credits".into(), "4,200 left".into())],
             ..AgentPicker::default()
         }
+    }
+
+    #[test]
+    fn the_model_button_names_a_model_only_when_it_can_connect() {
+        let selected = Some("pm/anthropic/claude-opus-5-5");
+        let mut picker = aero();
+        picker.connection = "unavailable";
+        picker.signed_out = true;
+        assert_eq!(
+            agent_button(Harness::Aero, &picker, selected),
+            AgentModel::Choose("Sign in to Powermove to use Aero as the project agent.".into()),
+        );
+        picker.connection = "connected";
+        picker.signed_out = false;
+        assert_eq!(agent_button(Harness::Aero, &picker, selected), AgentModel::Ready("Claude Opus 5.5".into()));
+        assert_eq!(agent_button(Harness::Aero, &picker, None), AgentModel::Ready("GPT-6.3 Astra".into()));
+        assert!(matches!(agent_button(Harness::Aero, &picker, Some("unlisted")), AgentModel::Choose(_)));
+        picker.needs_plan = true;
+        assert!(matches!(agent_button(Harness::Aero, &picker, selected), AgentModel::Choose(_)));
     }
 
     fn image(id: &str, name: &str, provider: &str, reason: Option<&str>) -> ImageModel {

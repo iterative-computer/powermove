@@ -424,7 +424,13 @@ impl Controller {
                 let name = board.read(cx).name().to_owned();
                 self.clear_save_notice(&name, cx);
             }
-            BoardEvent::Changed { .. } => {}
+            BoardEvent::Changed { .. } => {
+                if let Some(canvas) = self.storyboards.values().find(|page| page.board == board)
+                    .and_then(|page| page.canvas.clone())
+                {
+                    self.storyboard_agent_choice_changed(&canvas, cx);
+                }
+            }
         }
     }
 
@@ -496,7 +502,7 @@ impl Controller {
         self.pages.shown.as_deref().is_some_and(|id| path_of(id).is_some())
     }
 
-    /// An Edit or View row of the menu bar with a storyboard in front
+    /// A Storyboard, Edit or View row of the menu bar with a storyboard in front
     /// (`storyboard.edit`): a field being typed in takes the Edit rows
     /// first, as it does over a project; the rest act on the board.
     pub(crate) fn storyboard_edit(&mut self, row: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -515,7 +521,9 @@ impl Controller {
         // Words being typed on the board, or a comment: only the zoom rows
         // reach past them, so Delete never takes the element being typed in.
         let typing = canvas.read(cx).editing().is_some() || canvas.read(cx).composing();
-        if typing && !matches!(row, "zoomIn" | "zoomOut" | "actualSize" | "fitComposition") {
+        if typing && !row.starts_with("storyboard.zoom")
+            && !matches!(row, "zoomIn" | "zoomOut" | "actualSize" | "fitComposition")
+        {
             return true;
         }
         canvas.update(cx, |c, cx| match row {
@@ -532,10 +540,15 @@ impl Controller {
             "sendBackward" => c.restack(pm_storyboard::Order::Backward, cx),
             "bringToFront" => c.restack(pm_storyboard::Order::Front, cx),
             "sendToBack" => c.restack(pm_storyboard::Order::Back, cx),
-            "zoomIn" => c.zoom_step(false, cx),
-            "zoomOut" => c.zoom_step(true, cx),
-            "actualSize" => c.zoom_actual(cx),
-            "fitComposition" => c.zoom_fit(cx),
+            "zoomIn" | "storyboard.zoomIn" => c.zoom_step(false, cx),
+            "zoomOut" | "storyboard.zoomOut" => c.zoom_step(true, cx),
+            "actualSize" | "storyboard.zoomActual" => c.zoom_actual(cx),
+            "fitComposition" | "storyboard.zoomFit" => c.zoom_fit(cx),
+            "storyboard.zoomSelection" => c.zoom_selection(cx),
+            "storyboard.insertFiles" => c.insert(pm_storyboard_view::import::Insert::Files, window, cx),
+            "storyboard.insertYouTube" => c.insert(pm_storyboard_view::import::Insert::YouTube, window, cx),
+            "storyboard.generate" => c.begin_prompt(cx),
+            "storyboard.showResolved" => c.set_show_resolved(!c.shows_resolved(), cx),
             _ => {}
         });
         true

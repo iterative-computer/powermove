@@ -58,6 +58,17 @@ pub fn pixels(rect: &Rect, width: u32) -> (u32, u32) {
     (w.round().max(1.) as u32, h.round().max(1.) as u32)
 }
 
+fn picture_camera(rect: &Rect, (w, h): (f64, f64), margin: f64) -> Camera {
+    let zoom = ((w - 2. * margin).max(1.) / rect.w.max(1.))
+        .min((h - 2. * margin).max(1.) / rect.h.max(1.))
+        .min(Camera::MAX_ZOOM);
+    Camera {
+        x: rect.x + rect.w / 2. - w / (2. * zoom),
+        y: rect.y + rect.h / 2. - h / (2. * zoom),
+        zoom,
+    }
+}
+
 /// Paints pictures, with its own decoded images (kept a while, so an
 /// agent's next look at the same board is quick).
 pub struct Pictures {
@@ -90,10 +101,23 @@ impl Pictures {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<Option<(GpuSnapshot, Rect)>> {
+        self.paint_with_margin(doc, rect, pixels, MARGIN, window, cx)
+    }
+
+    /// Like [`Self::paint`], with a caller's inset in picture points.
+    pub fn paint_with_margin(
+        &mut self,
+        doc: &Document,
+        rect: &Rect,
+        pixels: (u32, u32),
+        margin: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Option<(GpuSnapshot, Rect)>> {
         self.media.sweep();
         let scale = f64::from(window.scale_factor());
         let points = (f64::from(pixels.0) / scale, f64::from(pixels.1) / scale);
-        let camera = Camera::fit(rect, points.0, points.1, MARGIN, Camera::MAX_ZOOM);
+        let camera = picture_camera(rect, points, margin);
         let area = size(px(points.0 as f32), px(points.1 as f32));
         let mut painted = Painted::default();
         let (media, sketches) = (&mut self.media, &mut self.sketches);
@@ -143,5 +167,16 @@ mod tests {
         assert_eq!(subject(&doc, &Subject::Board), Some(EMPTY));
         let missing = Id::random();
         assert_eq!(subject(&doc, &Subject::Element(missing)), None);
+    }
+
+    #[test]
+    fn a_large_note_fits_whole_with_the_posters_safe_inset() {
+        let note = Rect::new(-10., 45., 9000., 16_000.);
+        let camera = picture_camera(&note, (320., 180.), 12.);
+        assert!(camera.zoom < Camera::MIN_ZOOM);
+        let fitted = camera.rect_to_screen(&note);
+        assert!((fitted.y - 12.).abs() < 1e-6);
+        assert!((fitted.bottom() - 168.).abs() < 1e-6);
+        assert!(fitted.x >= 12. && fitted.right() <= 308.);
     }
 }

@@ -145,6 +145,54 @@ pub const STORYBOARD_ROWS: [&str; 17] = [
     "actualSize",
     "fitComposition",
 ];
+const STORYBOARD_ZOOM: [(&str, &str, &str); 6] = [
+    ("Zoom In", "storyboard.zoomIn", "cmd+="),
+    ("Zoom Out", "storyboard.zoomOut", "cmd+-"),
+    ("", "storyboard.zoomDivider", ""),
+    ("Zoom to Fit", "storyboard.zoomFit", "shift+1"),
+    ("Zoom to Selection", "storyboard.zoomSelection", "shift+2"),
+    ("Zoom to 100%", "storyboard.zoomActual", "cmd+0"),
+];
+const STORYBOARD_COMMANDS: [(&str, &str); 11] = [
+    ("Choose Files…", "storyboard.insertFiles"),
+    ("YouTube Video…", "storyboard.insertYouTube"),
+    ("Generate Image…", "storyboard.generate"),
+    ("", ""),
+    ("Bring to Front", "bringToFront"),
+    ("Bring Forward", "bringForward"),
+    ("Send Backward", "sendBackward"),
+    ("Send to Back", "sendToBack"),
+    ("", ""),
+    ("Show Resolved Comments", "storyboard.showResolved"),
+    ("Create Project", "storyboard.createProject"),
+];
+
+pub(crate) fn native_menus() -> Vec<(&'static str, Vec<Item>)> {
+    let mut menus = menus();
+    if let Some(view) = menus.iter().position(|(title, _)| *title == "View") {
+        menus[view].1.splice(0..0, STORYBOARD_ZOOM.map(|(label, command, chord)| Item::command(label, command, chord)));
+        menus.insert(view, ("Storyboard", STORYBOARD_COMMANDS.map(|(label, command)| Item::command(label, command, "")).into()));
+    }
+    menus
+}
+
+pub(crate) fn menu_context(title: &str) -> Option<bool> {
+    match title {
+        "Storyboard" => Some(true),
+        "Composition" | "Layer" | "Timeline" | "Playback" => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn view_context(command: &str) -> Option<bool> {
+    if STORYBOARD_ZOOM.iter().any(|(_, name, _)| *name == command) {
+        Some(true)
+    } else if matches!(command, "zoomIn" | "zoomOut" | "actualSize" | "fitComposition" | "fitView" | "viewer.zoom200") {
+        Some(false)
+    } else {
+        None
+    }
+}
 /// A row's title where a storyboard in front changes what it acts on (the
 /// board duplicates its elements, not a project's layers): the board's
 /// word while one is in front, the row's own otherwise.
@@ -201,13 +249,19 @@ pub enum WithStoryboard {
     Project,
 }
 pub fn with_storyboard(command: &str) -> WithStoryboard {
-    if STORYBOARD_ROWS.contains(&command) {
+    if storyboard_row(command) {
         WithStoryboard::Board
     } else if storyboard_dims().contains(command) {
         WithStoryboard::Project
     } else {
         WithStoryboard::App
     }
+}
+
+pub(crate) fn storyboard_row(command: &str) -> bool {
+    !command.is_empty() && (STORYBOARD_ROWS.contains(&command)
+        || STORYBOARD_ZOOM.iter().any(|(title, name, _)| !title.is_empty() && *name == command)
+        || (command != "storyboard.createProject" && STORYBOARD_COMMANDS.iter().any(|(_, name)| *name == command)))
 }
 /// The rows that dim while a storyboard is in front: every row of the menu
 /// bar (its submenus' too) but the app's and those the board answers.
@@ -1334,6 +1388,32 @@ mod storyboard_tests {
         assert_eq!(storyboard_title("duplicate", false).as_deref(), Some("Duplicate Layers"));
         assert_eq!(storyboard_title("bringForward", true), None);
         assert_eq!(storyboard_title("contextCopy", true), None);
+    }
+    #[test]
+    fn the_native_view_menu_matches_the_board_zoom_pill_only_on_storyboards() {
+        let menus = native_menus();
+        let (_, view) = menus.iter().find(|(title, _)| *title == "View").unwrap();
+        let board_rows: Vec<_> = view.iter().filter(|row| {
+            !row.label.is_empty() && view_context(&row.command) == Some(true)
+        }).map(|row| (row.label.as_str(), glyphs(&row.chord))).collect();
+        assert_eq!(board_rows, [
+            ("Zoom In", "⌘=".into()),
+            ("Zoom Out", "⌘-".into()),
+            ("Zoom to Fit", "⇧1".into()),
+            ("Zoom to Selection", "⇧2".into()),
+            ("Zoom to 100%", "⌘0".into()),
+        ]);
+        assert_eq!(view_context("fitComposition"), Some(false));
+        assert_eq!(view_context("actualSize"), Some(false));
+        assert_eq!(view_context("look.reset"), None);
+        for title in ["Composition", "Layer", "Timeline", "Playback"] {
+            assert_eq!(menu_context(title), Some(false));
+        }
+        assert_eq!(menu_context("Storyboard"), Some(true));
+        let (_, board) = menus.iter().find(|(title, _)| *title == "Storyboard").unwrap();
+        for row in board.iter().filter(|row| !row.label.is_empty() && row.command != "storyboard.createProject") {
+            assert_eq!(with_storyboard(&row.command), Board);
+        }
     }
     /// A storyboard keeps the app's keys (Settings, a new document, Quit,
     /// Escape out of a field); the project's keys go on to its canvas.

@@ -37,6 +37,13 @@ pub enum CanvasEvent {
     Notice(String),
 }
 
+/// The project agent's name when available, or the reason to choose or connect one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentModel {
+    Ready(String),
+    Choose(String),
+}
+
 /// How long hover outlines take to leave.
 const HOVER_OUT: f64 = 0.12;
 /// Zoom steps by key or button: the factor and the time they take.
@@ -136,7 +143,7 @@ pub struct Canvas {
     pub(crate) person: Author,
     pub(crate) chrome: Option<crate::chrome::Chrome>,
     /// The AI the host would use when the board names none.
-    pub(crate) default_model: Option<String>,
+    pub(crate) agent_model: AgentModel,
     /// The window's AppKit view, which native text views join.
     pub(crate) host: Option<objc2::rc::Retained<objc2_app_kit::NSView>>,
     pub(crate) comment_field: Option<GlassField>,
@@ -258,7 +265,7 @@ impl Canvas {
             gestures: 0,
             person: Author::person("You"),
             chrome,
-            default_model: None,
+            agent_model: AgentModel::Choose("Choose a model for the project agent.".into()),
             host: crate::chrome::gpui_view(window),
             comment_field,
             ai,
@@ -281,11 +288,12 @@ impl Canvas {
         }
     }
 
-    /// The AI the bar names when the board has chosen none (the one a
-    /// project made from it would get).
-    pub fn set_default_model(&mut self, label: Option<String>, cx: &mut Context<Self>) {
-        self.default_model = label;
-        cx.notify();
+    /// The AI the bar can name, or why it needs a choice.
+    pub fn set_agent_model(&mut self, model: AgentModel, cx: &mut Context<Self>) {
+        if self.agent_model != model {
+            self.agent_model = model;
+            cx.notify();
+        }
     }
 
     pub fn set_tokens(&mut self, tokens: pm_design::Tokens) {

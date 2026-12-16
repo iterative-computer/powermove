@@ -897,11 +897,14 @@ impl Canvas {
 
     /// Shows the canvas's state in the chrome: the tool, the zoom and the AI.
     pub(crate) fn sync_chrome(&mut self, cx: &mut Context<Self>) {
-        let label = self.model_label(cx);
+        let (label, agent) = match &self.agent_model {
+            crate::canvas::AgentModel::Ready(name) => (name.as_str(), format!("Project Agent: {name}")),
+            crate::canvas::AgentModel::Choose(reason) => ("Choose AI…", reason.clone()),
+        };
         let tip = match self.image_maker(cx) {
-            Maker::Ready(name) => format!("Project Agent: {label}\nImages: {name}"),
-            Maker::Blocked(why) => format!("Project Agent: {label}\nImages: {why}"),
-            Maker::Unknown => format!("Project Agent: {label}"),
+            Maker::Ready(name) => format!("{agent}\nImages: {name}"),
+            Maker::Blocked(why) => format!("{agent}\nImages: {why}"),
+            Maker::Unknown => agent,
         };
         let (tool, style, zoom) = (self.tool, self.arrow_style, self.camera.zoom);
         let resolved = self.show_resolved;
@@ -910,21 +913,8 @@ impl Canvas {
             chrome.show_resolved(resolved);
             chrome.show_arrow_style(style);
             chrome.show_zoom(zoom);
-            chrome.show_model(&label, &tip);
+            chrome.show_model(label, &tip);
         }
-    }
-
-    /// The storyboard's project agent as the bar names it: its own choice,
-    /// or the one its host would use (a board that chose only its images
-    /// names no agent model).
-    fn model_label(&self, cx: &App) -> String {
-        let doc = self.board.read(cx).doc();
-        doc.model
-            .as_ref()
-            .filter(|m| !m.model.is_empty())
-            .map(|m| m.label.clone().unwrap_or_else(|| m.model.clone()))
-            .or_else(|| self.default_model.clone())
-            .unwrap_or_else(|| "Choose AI".into())
     }
 
     fn chrome_pressed(&mut self, tag: isize, window: &mut Window, cx: &mut Context<Self>) {
