@@ -40,6 +40,7 @@ pub mod script;
 pub mod services;
 pub mod session;
 pub mod store;
+pub mod storyboard;
 pub mod strips;
 pub mod structure;
 pub mod transport;

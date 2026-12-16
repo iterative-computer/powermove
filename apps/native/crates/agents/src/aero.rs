@@ -162,6 +162,9 @@ pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
         // an Editor run's script reads but can't edit.
         "project" | "docs" | "script" | "ask_user_question" | "agent" | "skill" => Allow,
         "look" if op != "effect_lab" || access != Access::Editor => Allow,
+        // The project's storyboard: every run reads and sees it; only one
+        // that edits the project edits or comments on it.
+        "storyboard" if matches!(op, "read" | "view") => Allow,
         // As over MCP: a caption file is inspection; a render is not.
         "export" if op == "captions" => Allow,
         _ if access == Access::Editor => Deny,
@@ -182,7 +185,8 @@ pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
             | "grep_files"
             | "web_fetch"
             | "web_search"
-            | "mcp" => Allow,
+            | "mcp"
+            | "storyboard" => Allow,
             _ => Deny,
         },
         "extension"
@@ -219,7 +223,8 @@ pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
         | "grep_files"
         | "web_fetch"
         | "web_search"
-        | "mcp" => Allow,
+        | "mcp"
+        | "storyboard" => Allow,
         _ => Deny,
     }
 }

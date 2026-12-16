@@ -341,6 +341,9 @@ impl Tools {
             "docs" => docs(&self.session.script_registry(), input.op, &input.args),
             "plan" => self.plan(input.op, &input.args),
             "export" => self.export(input.op, &input.args),
+            // The project's storyboard: the app's, not the project's, so no
+            // revision applies.
+            "storyboard" => self.session.dispatch(route("storyboard", input.op)?, &input.args),
             "script" => self.script(input.op, input.revision, &input.args, approve),
             _ => Err(Error::invalid("Unknown Aero tool. Read docs with op list.")),
         }
@@ -1339,6 +1342,10 @@ pub(crate) const ROUTES: &[(&str, &str, &str)] = &[
         "store_publish_prepare",
     ),
     ("extension", "store_publish", "store_publish"),
+    ("storyboard", "read", "storyboard_read"),
+    ("storyboard", "view", "storyboard_view"),
+    ("storyboard", "edit", "storyboard_edit"),
+    ("storyboard", "comment", "storyboard_comment"),
     ("script", "run", crate::script::TOOL),
     ("script", "types", crate::script::TOOL),
 ];
