@@ -301,6 +301,12 @@ impl Environment {
         let mut vars = self.vars.clone();
         let home = self.home("claude-runtime")?;
         vars.insert("CLAUDE_CONFIG_DIR".into(), home.display().to_string());
+        // Its credentials are the person's own Claude Code login only when
+        // they chose to share it (Settings › Providers), never by inheritance.
+        match crate::auth_import::claude_storage(self) {
+            Some(storage) => vars.insert("CLAUDE_SECURESTORAGE_CONFIG_DIR".into(), storage),
+            None => vars.remove("CLAUDE_SECURESTORAGE_CONFIG_DIR"),
+        };
         // A script's result (up to 64 KB of value with its trace) whole:
         // Claude Code's default cuts MCP results at 25k tokens (w255).
         vars.entry("MAX_MCP_OUTPUT_TOKENS".into())
@@ -309,8 +315,9 @@ impl Environment {
     }
     /// Where Codex keeps its login: Powermove's own Codex home in the
     /// profile, with Codex's file store (`auth.json`, 0600). The person signs
-    /// in to Codex inside Powermove; their own Codex home and login are never
-    /// read, copied or shared, and nothing here touches the Keychain (Codex
+    /// in to Codex inside Powermove; their own Codex home is never read or
+    /// copied, and their login is shared (`auth.json` a link to theirs) only
+    /// when they choose it (`auth_import`). Nothing here touches the Keychain (Codex
     /// is never told to use it, Powermove asks Codex who is signed in). A
     /// login an earlier build parked beside `auth.json` comes back as it was.
     /// With Settings › Providers on, every Codex process refreshes through

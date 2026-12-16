@@ -160,6 +160,11 @@ impl Backend {
         };
         let mut rows = self.powermove_provider_rows(&row, &action);
         let accounts = self.native.agent_link.accounts();
+        // Signed out, whether the person's own CLI has signed in since.
+        if let Some(accounts) = &accounts {
+            accounts.recheck_import(Provider::Chatgpt);
+            accounts.recheck_import(Provider::Claude);
+        }
         // OpenAI: Sign in with ChatGPT (Codex's sign-in) or an API key, in
         // Codex's own Keychain item.
         const OPENAI: &str = "OpenAI (Codex)";
@@ -188,8 +193,12 @@ impl Backend {
                     let mut r = action(
                         row("openai-key", OPENAI, "API key"),
                         "providers.openai.sign-out",
-                        "Remove",
-                        format!("Added. {both}"),
+                        if status.shared { "Stop Using" } else { "Remove" },
+                        if status.shared {
+                            format!("Added in Codex on this Mac, and shared with it. {both}")
+                        } else {
+                            format!("Added. {both}")
+                        },
                     );
                     // Codex never hands out the key: the sign-in it was
                     // added under stands for it (a new key moves it on).
@@ -201,15 +210,18 @@ impl Backend {
                         .flatten()
                         .collect::<Vec<_>>()
                         .join(" · ");
-                    let detail = if name.is_empty() {
-                        format!("Signed in. {both}")
+                    let who = if name.is_empty() { String::new() } else { format!(" as {name}") };
+                    let detail = if status.shared {
+                        format!("Signed in{who}, shared with Codex on this Mac. {both}")
                     } else {
-                        format!("Signed in as {name}. {both}")
+                        format!("Signed in{who}. {both}")
                     };
+                    // A shared login is let go of, never signed out: that
+                    // would sign Codex out on this Mac too.
                     let mut r = action(
                         row("openai", OPENAI, "Sign in with ChatGPT"),
                         "providers.openai.sign-out",
-                        "Sign Out",
+                        if status.shared { "Stop Using" } else { "Sign Out" },
                         detail,
                     );
                     r["target"] = json!(name);
@@ -256,12 +268,22 @@ impl Backend {
                 // say) is no sign-out: it says what happened beside Try Again.
                 let fault = openai.as_ref().is_some_and(|s| s.state == State::Unavailable);
                 let retry = fault || openai.as_ref().is_some_and(failed);
+                let importable = openai.as_ref().is_some_and(|s| s.importable && !fault);
                 let detail = openai.and_then(|s| s.detail);
                 let detail = match (retry, detail) {
                     (true, Some(d)) => d,
                     (_, None) => format!("Signed out. {both}"),
                     (_, Some(d)) => format!("Signed out. {d}"),
                 };
+                // The person's own Codex is signed in: one click uses it.
+                if importable {
+                    rows.push(action(
+                        row("openai-import", OPENAI, "Use your existing Codex login"),
+                        "providers.openai.import",
+                        "Use Login",
+                        "Codex is signed in on this Mac. Powermove can share its login, so you don’t sign in again.".into(),
+                    ));
+                }
                 rows.push(action(
                     row("openai", OPENAI, "Sign in with ChatGPT"),
                     // A fault asks Codex again (a saved sign-in's runtime
@@ -293,11 +315,14 @@ impl Backend {
                     // What didn't finish (Sign In Again, its models) reads
                     // after who is signed in.
                     let detail = claude.detail.as_deref().map_or_else(String::new, |d| format!(" {d}"));
+                    let shared = if claude.shared { ", shared with Claude Code on this Mac" } else { "" };
+                    // A shared login is let go of, never signed out: that
+                    // would sign Claude Code out on this Mac too.
                     let mut r = action(
                         row("claude", ANTHROPIC, "Sign in with Claude"),
                         "providers.claude.sign-out",
-                        "Sign Out",
-                        format!("Signed in as {who}. {terms}{detail}"),
+                        if claude.shared { "Stop Using" } else { "Sign Out" },
+                        format!("Signed in as {who}{shared}. {terms}{detail}"),
                     );
                     r["target"] = json!(who);
                     r
@@ -357,6 +382,15 @@ impl Backend {
                     format!("{} {terms}", claude.detail.clone().unwrap_or_default()).trim().to_owned(),
                 ),
             };
+            // The person's own Claude Code is signed in: one click uses it.
+            if claude.state == State::Disconnected && claude.importable {
+                rows.push(action(
+                    row("claude-import", ANTHROPIC, "Use your existing Claude Code login"),
+                    "providers.claude.import",
+                    "Use Login",
+                    "Claude Code is signed in on this Mac. Powermove can share its login, so you don’t sign in again.".into(),
+                ));
+            }
             rows.push(r);
             let key = accounts.anthropic();
             let used = "Used by Claude Code while signed out of Claude.";
@@ -1503,6 +1537,9 @@ impl Backend {
                     "providers.openai.sign-out" => accounts.disconnect(Provider::Chatgpt),
                     "providers.claude.sign-in" => accounts.connect(Provider::Claude),
                     "providers.claude.sign-out" => accounts.disconnect(Provider::Claude),
+                    // Use the person's own CLI login (they chose it here).
+                    "providers.openai.import" => accounts.import(Provider::Chatgpt),
+                    "providers.claude.import" => accounts.import(Provider::Claude),
                     // Try Again on a fault asks the runtime again: a saved
                     // sign-in stays saved while its runtime comes back.
                     "providers.openai.retry" => accounts.refresh(Provider::Chatgpt),

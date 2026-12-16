@@ -56,6 +56,11 @@ pub struct Status {
     /// The provider's sign-in page while a sign-in waits for the browser,
     /// so the person can open it (again) from Powermove.
     pub sign_in_url: Option<String>,
+    /// Signed in with the person's own CLI login, shared (auth import).
+    pub shared: bool,
+    /// Signed out here while the person's own CLI is signed in: Powermove
+    /// can use that login (they choose; nothing of it has been read).
+    pub importable: bool,
 }
 impl Status {
     fn of(state: State, detail: Option<String>) -> Self {
@@ -67,6 +72,8 @@ impl Status {
             api_key: false,
             download: None,
             sign_in_url: None,
+            shared: false,
+            importable: false,
         }
     }
     fn waiting_on(url: &str, detail: &str) -> Self {
@@ -159,6 +166,10 @@ struct Slot {
     /// The worker is fetching this build's runtime after an older one
     /// answered: anything the person asks for comes first.
     upgrading: bool,
+    /// When Settings last looked for the person's own CLI login.
+    import_checked: Option<Instant>,
+    /// The shared login as Settings last saw it (from metadata alone).
+    shared_print: Option<String>,
 }
 pub type Opener = dyn Fn(&str) -> Result<(), String> + Send + Sync;
 /// The browser hop, a parameter because it is the one step a test must not take.
@@ -219,6 +230,8 @@ enum Job {
     Disconnect,
     /// Sign Codex in with the pending OpenAI API key.
     ConnectKey,
+    /// Use the person's own CLI login (auth import), as they asked.
+    Import,
 }
 impl Accounts {
     pub fn new(
@@ -235,6 +248,8 @@ impl Accounts {
             next: None,
             cancel: Arc::default(),
             upgrading: false,
+            import_checked: None,
+            shared_print: None,
         };
         Arc::new(Self {
             environment,
@@ -286,6 +301,71 @@ impl Accounts {
     /// sign-in, even while the runtime still reports the old one.
     pub fn sign_in_again(self: &Arc<Self>, provider: Provider) {
         self.start(provider, Job::Reauth);
+    }
+    /// Use the login the person's own Claude Code or Codex has on this Mac
+    /// (they asked): shared with it, never copied.
+    pub fn import(self: &Arc<Self>, provider: Provider) {
+        self.start(provider, Job::Import);
+    }
+    /// Looks again, off this thread, at the person's own CLI login, at most
+    /// every few seconds and from metadata alone: while signed out, whether
+    /// they've signed in to it since; while sharing it, whether it changed
+    /// (signed out, or refused and cleared), which a refresh then confirms.
+    pub fn recheck_import(self: &Arc<Self>, provider: Provider) {
+        if !matches!(provider, Provider::Claude | Provider::Chatgpt) {
+            return;
+        }
+        let sharing = {
+            let mut slots = self.slots.lock().unwrap();
+            let Some(slot) = slots.get_mut(provider.name()) else {
+                return;
+            };
+            let sharing = slot.status.state == State::Connected && slot.status.shared;
+            if slot.worker
+                || !(sharing || slot.status.state == State::Disconnected)
+                || slot.import_checked.is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+            {
+                return;
+            }
+            slot.import_checked = Some(Instant::now());
+            sharing
+        };
+        let this = self.clone();
+        if sharing {
+            std::thread::spawn(move || {
+                let print = crate::auth_import::source_print(&this.environment, provider);
+                let changed = {
+                    let mut slots = this.slots.lock().unwrap();
+                    let slot = slots.get_mut(provider.name()).unwrap();
+                    print.is_none() || slot.shared_print != print
+                };
+                if changed {
+                    this.refresh(provider);
+                }
+            });
+            return;
+        }
+        std::thread::spawn(move || {
+            let importable = crate::auth_import::offer(&this.environment, provider);
+            let changed = {
+                let mut slots = this.slots.lock().unwrap();
+                let slot = slots.get_mut(provider.name()).unwrap();
+                let still = !slot.worker && slot.status.state == State::Disconnected;
+                let changed = still && slot.status.importable != importable;
+                if changed {
+                    slot.status.importable = importable;
+                    // A new login in the CLI: the old one ending is past news.
+                    let ended = [crate::auth_import::CLAUDE_ENDED, crate::auth_import::CODEX_ENDED];
+                    if importable && slot.status.detail.as_deref().is_some_and(|d| ended.contains(&d)) {
+                        slot.status.detail = None;
+                    }
+                }
+                changed
+            };
+            if changed {
+                this.bump();
+            }
+        });
     }
     /// OpenAI's second way in: Codex saves `key` in the shared Keychain item.
     pub fn connect_openai_key(self: &Arc<Self>, key: String) {
@@ -458,7 +538,7 @@ impl Accounts {
             slot.cancel = Arc::default();
             slot.cancel.clone()
         };
-        if matches!(job, Job::Connect | Job::ConnectKey | Job::Reauth) {
+        if matches!(job, Job::Connect | Job::ConnectKey | Job::Reauth | Job::Import) {
             self.publish(provider, Status::of(State::Checking, None));
         }
         let this = self.clone();
@@ -493,9 +573,24 @@ impl Accounts {
             Provider::Claude => self.claude(job, cancel, MODELS),
             Provider::Compatible | Provider::Aero => Ok(Status::of(State::Disconnected, None)),
         };
-        let status = result.unwrap_or_else(|detail| Status::of(State::Unavailable, Some(detail)));
+        let mut status = result.unwrap_or_else(|detail| Status::of(State::Unavailable, Some(detail)));
         if matches!(job, Job::Refresh | Job::Reauth) && status.state == State::Connected {
             self.upgrade(provider, &status, cancel);
+        }
+        if status.state == State::Disconnected {
+            status.importable = crate::auth_import::offer(&self.environment, provider);
+            if let Some(slot) = self.slots.lock().unwrap().get_mut(provider.name()) {
+                slot.import_checked = Some(Instant::now());
+            }
+        }
+        // The shared login as it was when it last worked: what Settings
+        // compares against to notice it ended.
+        let print = status
+            .shared
+            .then(|| crate::auth_import::source_print(&self.environment, provider))
+            .flatten();
+        if let Some(slot) = self.slots.lock().unwrap().get_mut(provider.name()) {
+            slot.shared_print = print;
         }
         status
     }
@@ -715,13 +810,62 @@ impl Accounts {
         let _ = self.install(runtime, cancel, &mut |_| !cancel.load(Ordering::Acquire));
         upgrading(false);
     }
+    /// Every turn on the OpenAI sign-in Powermove used ends, and its models go.
+    fn forget_chatgpt(&self) {
+        crate::workspace::sign_in_changed(&self.environment.profile, Provider::Chatgpt);
+        crate::hearing::codex_inputs(Default::default());
+        if self.environment.provider_keys() {
+            crate::codex_auth::identity_changed();
+        }
+        self.set_models(Provider::Chatgpt, vec![]);
+    }
     fn chatgpt(&self, job: Job, cancel: &AtomicBool) -> Result<Status, String> {
+        let env = &self.environment;
+        let shared = crate::auth_import::shared(env, Provider::Chatgpt);
+        // Stopping a shared login only unlinks it: Codex's sign-out would
+        // revoke its tokens and sign the person's own Codex out too.
+        if job == Job::Disconnect && shared {
+            crate::auth_import::stop(env, Provider::Chatgpt);
+            self.forget_chatgpt();
+            return Ok(Status::of(State::Disconnected, None));
+        }
+        // A sign-in in Powermove is its own, never written into theirs.
+        if matches!(job, Job::Reauth | Job::ConnectKey) && shared {
+            crate::auth_import::stop(env, Provider::Chatgpt);
+        }
         let binary = match self.ensure_runtime(Provider::Chatgpt, Runtime::Codex, job, cancel) {
             Ok(binary) => binary,
             Err(status) => return Ok(status),
         };
+        // Shared once Codex is here: a download that fails shares nothing.
+        if job == Job::Import && !shared {
+            crate::auth_import::share(env, Provider::Chatgpt)?;
+        }
+        let status = self.chatgpt_with(&binary, job, cancel);
+        if !crate::auth_import::shared(env, Provider::Chatgpt) {
+            return status;
+        }
+        match status {
+            Ok(mut status) if status.state == State::Connected => {
+                status.shared = true;
+                Ok(status)
+            }
+            // The person's login stopped working (signed out in Codex, or
+            // its refresh token refused): Powermove stops using it, and
+            // its own sign-in is one click away.
+            Ok(Status { state: State::Disconnected, .. }) => Ok(self.chatgpt_ended()),
+            Err(why) if why.to_lowercase().contains("refresh token") => Ok(self.chatgpt_ended()),
+            other => other,
+        }
+    }
+    fn chatgpt_ended(&self) -> Status {
+        crate::auth_import::ended(&self.environment, Provider::Chatgpt);
+        self.forget_chatgpt();
+        Status::of(State::Disconnected, Some(crate::auth_import::CODEX_ENDED.into()))
+    }
+    fn chatgpt_with(&self, binary: &PathBuf, job: Job, cancel: &AtomicBool) -> Result<Status, String> {
         let mut peer = Peer::start(
-            &binary,
+            binary,
             &["app-server"],
             self.environment.codex_vars()?,
         )?;
@@ -733,11 +877,12 @@ impl Accounts {
         )?;
         peer.notify("initialized", json!({}))?;
         // A new sign-in or key is a new identity: turns on the old one end.
-        let mut new_identity = false;
+        // So is the person's own login, newly shared.
+        let mut new_identity = job == Job::Import;
         // Sign In Again that didn't finish while the old sign-in still works.
         let mut unfinished = None;
         match job {
-            Job::Refresh => {}
+            Job::Refresh | Job::Import => {}
             Job::Disconnect => {
                 peer.request("account/logout", json!({}), REQUEST)?;
                 // Signed out only once Codex itself says so (P1-4): live runs
@@ -748,12 +893,7 @@ impl Accounts {
                         Some("Codex couldn’t remove the sign-in. Try Sign Out again.".into());
                     return Ok(status);
                 }
-                crate::workspace::sign_in_changed(&self.environment.profile, Provider::Chatgpt);
-                crate::hearing::codex_inputs(Default::default());
-                if self.environment.provider_keys() {
-                    crate::codex_auth::identity_changed();
-                }
-                self.set_models(Provider::Chatgpt, vec![]);
+                self.forget_chatgpt();
                 return Ok(Status::of(State::Disconnected, None));
             }
             Job::ConnectKey => {
@@ -777,6 +917,11 @@ impl Accounts {
             Job::Connect | Job::Reauth => {
                 if cancel.load(Ordering::Acquire) {
                     return Ok(Status::of(State::Disconnected, Some("Sign-in was cancelled.".into())));
+                }
+                // Powermove's own sign-in: a shared login that stopped
+                // working is let go first, so this one never lands in theirs.
+                if crate::auth_import::shared(&self.environment, Provider::Chatgpt) {
+                    crate::auth_import::ended(&self.environment, Provider::Chatgpt);
                 }
                 let started = peer.request(
                     "account/login/start",
@@ -847,11 +992,29 @@ impl Accounts {
         cancel: &AtomicBool,
         discovery_timeout: Duration,
     ) -> Result<Status, String> {
+        let env = &self.environment;
+        let shared = crate::auth_import::shared(env, Provider::Claude);
+        // Stopping a shared login only lets go of it: Claude Code's sign-out
+        // would revoke it and sign the person's own Claude Code out too.
+        if job == Job::Disconnect && shared {
+            crate::auth_import::stop(env, Provider::Claude);
+            crate::workspace::sign_in_changed(&env.profile, Provider::Claude);
+            self.set_models(Provider::Claude, vec![]);
+            return Ok(Status::of(State::Disconnected, None));
+        }
+        // Sign In Again is Powermove's own sign-in, never written into theirs.
+        if job == Job::Reauth && shared {
+            crate::auth_import::stop(env, Provider::Claude);
+        }
         let mut binary = match self.ensure_runtime(Provider::Claude, Runtime::Claude, job, cancel) {
             Ok(binary) => binary,
             Err(status) => return Ok(status),
         };
-        let vars = self.environment.claude_vars()?;
+        // Shared once Claude Code is here: a download that fails shares nothing.
+        if job == Job::Import && !shared {
+            crate::auth_import::share(env, Provider::Claude)?;
+        }
+        let mut vars = self.environment.claude_vars()?;
         if job == Job::Disconnect {
             let (code, output) = run(&binary, &["auth", "logout"], &vars, REQUEST, cancel)?;
             if code != Some(0) {
@@ -869,7 +1032,35 @@ impl Accounts {
             self.set_models(Provider::Claude, vec![]);
             return Ok(Status::of(State::Disconnected, None));
         }
-        let mut status = claude_status(&binary, &vars, cancel)?;
+        // The first look at a newly shared login is the one macOS may ask
+        // about (only if its Keychain item doesn't already trust Claude
+        // Code's `security`): time to answer.
+        let wait = if job == Job::Import { LOGIN_START } else { REQUEST };
+        let mut status = claude_status_within(&binary, &vars, wait, cancel)?;
+        if crate::auth_import::shared(env, Provider::Claude) {
+            if status.state == State::Connected {
+                status.shared = true;
+                if job == Job::Import {
+                    crate::workspace::sign_in_changed(&env.profile, Provider::Claude);
+                }
+            } else {
+                // The person's login stopped working (signed out in Claude
+                // Code, or refused when it refreshed): Powermove lets go of
+                // it, and its own sign-in is one click away.
+                crate::auth_import::ended(env, Provider::Claude);
+                crate::workspace::sign_in_changed(&env.profile, Provider::Claude);
+                self.set_models(Provider::Claude, vec![]);
+                if job != Job::Connect {
+                    return Ok(Status::of(
+                        State::Disconnected,
+                        Some(crate::auth_import::CLAUDE_ENDED.into()),
+                    ));
+                }
+                // Sign In goes on to Powermove's own sign-in.
+                vars = self.environment.claude_vars()?;
+                status = claude_status(&binary, &vars, cancel)?;
+            }
+        }
         if job == Job::Reauth || job == Job::Connect && status.state == State::Disconnected {
             self.publish(
                 Provider::Claude,
@@ -1095,6 +1286,8 @@ fn saved_sign_in(environment: &Environment, runtime: Runtime) -> bool {
             let home = environment.profile.join("codex-runtime");
             home.join("auth.json").is_file() || home.join("auth.json.powermove-file-store").is_file()
         }
+        // The person's own login, shared: theirs is saved, not Powermove's.
+        Runtime::Claude if crate::auth_import::shared(environment, Provider::Claude) => true,
         Runtime::Claude => {
             let home = environment.profile.join("claude-runtime");
             let vars = BTreeMap::from([("CLAUDE_CONFIG_DIR".to_owned(), home.display().to_string())]);
@@ -1184,13 +1377,9 @@ fn chatgpt_status(peer: &mut Peer) -> Result<Status, String> {
         return Ok(Status::of(State::Disconnected, None));
     }
     Ok(Status {
-        state: State::Connected,
         email: text(&account["email"], 320),
         plan: text(&account["planType"], 80).map(|p| plan_name(&p)),
-        detail: None,
-        api_key: false,
-        download: None,
-        sign_in_url: None,
+        ..Status::of(State::Connected, None)
     })
 }
 fn chatgpt_models(peer: &mut Peer) -> Result<Vec<Model>, String> {
@@ -1337,7 +1526,15 @@ fn claude_status(
     vars: &BTreeMap<String, String>,
     cancel: &AtomicBool,
 ) -> Result<Status, String> {
-    let (code, output) = run(binary, &["auth", "status"], vars, REQUEST, cancel)?;
+    claude_status_within(binary, vars, REQUEST, cancel)
+}
+fn claude_status_within(
+    binary: &PathBuf,
+    vars: &BTreeMap<String, String>,
+    wait: Duration,
+    cancel: &AtomicBool,
+) -> Result<Status, String> {
+    let (code, output) = run(binary, &["auth", "status"], vars, wait, cancel)?;
     if matches!(code, Some(126 | 127)) {
         return Err("Claude could not be started. Check its installation and try again.".into());
     }
@@ -1348,32 +1545,44 @@ fn claude_status(
         Some(true) => {}
         None => return Err("Claude Code did not return an account status.".into()),
     }
+    let account = claude_account(vars);
     Ok(Status {
-        state: State::Connected,
-        email: text(&value["email"], 320),
+        email: text(&value["email"], 320).or_else(|| text(&account["emailAddress"], 320)),
         // The plan in words; how it signed in (`authMethod`, e.g. a token) is
         // no plan and never shown.
-        plan: text(&value["subscriptionType"], 80).map(|p| claude_plan(&p, &claude_account(vars))),
-        detail: None,
-        api_key: false,
-        download: None,
-        sign_in_url: None,
+        plan: text(&value["subscriptionType"], 80).map(|p| claude_plan(&p, &account)),
+        ..Status::of(State::Connected, None)
     })
 }
 /// The `oauthAccount` Claude Code keeps in its config file in our
 /// `CLAUDE_CONFIG_DIR` (`.config.json` when present, else `.claude.json`),
-/// or null. Never its credentials, which may live in the Keychain.
+/// or null. Never its credentials, which may live in the Keychain. On the
+/// person's shared login, theirs (who it is), where their Claude Code keeps
+/// it: `~/.claude.json` for the default store, else in the store's folder.
 fn claude_account(vars: &BTreeMap<String, String>) -> Value {
+    // A config dir's `.config.json` when present, else `file`.
+    let account = |dir: &Path, file: PathBuf| {
+        let legacy = dir.join(".config.json");
+        std::fs::read(if legacy.is_file() { legacy } else { file })
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .map(|config| config["oauthAccount"].clone())
+            .unwrap_or_default()
+    };
     let Some(dir) = vars.get("CLAUDE_CONFIG_DIR").map(PathBuf::from) else {
         return Value::Null;
     };
-    let legacy = dir.join(".config.json");
-    let path = if legacy.is_file() { legacy } else { dir.join(".claude.json") };
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .map(|config| config["oauthAccount"].clone())
-        .unwrap_or_default()
+    let own = account(&dir, dir.join(".claude.json"));
+    if own.is_object() {
+        return own;
+    }
+    match vars.get("CLAUDE_SECURESTORAGE_CONFIG_DIR").map(PathBuf::from) {
+        Some(store) if !store.as_os_str().is_empty() => account(&store, store.join(".claude.json")),
+        Some(_) => vars.get("HOME").map(PathBuf::from).map_or(own, |home| {
+            account(&home.join(".claude"), home.join(".claude.json"))
+        }),
+        None => own,
+    }
 }
 /// Claude Code says "max" for both $100 and $200 plans; the rate-limit tier
 /// its bootstrap stores in `oauthAccount` tells them apart: 20x is Ultra, 5x
@@ -2637,4 +2846,203 @@ exit 2
             assert_eq!(trusted_claude_url(url, fake).is_some(), trusted, "{url}");
         }
     }
+
+    /// Claude Code 2.1.334 as far as auth import goes: `auth status` reads
+    /// the store `CLAUDE_SECURESTORAGE_CONFIG_DIR` names (else its own config
+    /// dir), and a login is one whose credentials still hold a token.
+    const SHARED_CLAUDE: &str = r#"#!/bin/sh
+echo "$*" >> "$PM_CALLS"
+store="${CLAUDE_SECURESTORAGE_CONFIG_DIR-$CLAUDE_CONFIG_DIR}"
+case "$*" in
+"auth status")
+    if grep -q token "$store/.credentials.json" 2>/dev/null; then
+        echo '{"loggedIn":true,"email":null,"subscriptionType":"max"}'
+    else
+        echo '{"loggedIn":false}'
+    fi
+    exit ;;
+"auth logout") rm -f "$store/.credentials.json"; exit ;;
+esac
+exit 2
+"#;
+    /// Codex 0.169's App Server as far as auth import goes: signed in while
+    /// its home's `auth.json` (a link included) is there; its sign-out
+    /// revokes and removes it.
+    const SHARED_CODEX: &str = r#"#!/usr/bin/python3
+import json, os, sys
+auth = os.path.join(os.environ['CODEX_HOME'], 'auth.json')
+for line in sys.stdin:
+    r = json.loads(line)
+    m, i = r.get('method'), r.get('id')
+    if i is None:
+        continue
+    with open(os.environ['PM_CALLS'], 'a') as calls:
+        calls.write(m + '\n')
+    result = {}
+    if m == 'account/read':
+        result = {'account': {'type': 'chatgpt', 'email': 'person@example.com', 'planType': 'plus'} if os.path.exists(auth) else None}
+    elif m == 'account/logout':
+        os.remove(auth)
+    elif m == 'model/list':
+        result = {'data': [{'model': 'gpt-6.2-sol', 'displayName': 'GPT-6.2-Sol', 'isDefault': True}]}
+    print(json.dumps({'id': i, 'result': result}), flush=True)
+"#;
+    fn import_lane(name: &str) -> (Profile, Arc<Accounts>, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let profile = Profile::new(name);
+        let calls = profile.0.join("calls");
+        let mut vars = vec![("PM_CALLS", calls.display().to_string()), ("USER", "import-test".to_owned())];
+        for (name, script) in [("claude", SHARED_CLAUDE), ("codex", SHARED_CODEX)] {
+            let binary = profile.0.join(name);
+            std::fs::write(&binary, script).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            vars.push((if name == "claude" { "CLAUDE_BINARY" } else { "CODEX_BINARY" }, binary.display().to_string()));
+        }
+        let accounts = quiet(profile.environment(&Npm::refused(), &vars));
+        (profile, accounts, calls)
+    }
+    /// The person's Claude Code login is offered while Powermove is signed
+    /// out, used only once they choose it, let go of (never signed out) when
+    /// they stop, and given up cleanly when it ends.
+    #[test]
+    fn claude_uses_the_persons_own_login_only_when_asked_and_never_signs_it_out() {
+        let (profile, accounts, calls) = import_lane("account-import-claude");
+        let cancel = AtomicBool::default();
+        let person = profile.0.join(".claude");
+        let refresh = || accounts.run(Provider::Claude, Job::Refresh, &cancel);
+        assert!(!refresh().importable, "nothing to offer yet");
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::write(person.join(".credentials.json"), r#"{"claudeAiOauth":{"accessToken":"token-1"}}"#).unwrap();
+        std::fs::write(person.join(".claude.json"), r#"{"oauthAccount":{"emailAddress":"person@example.com","organizationRateLimitTier":"default_claude_max_5x"}}"#).unwrap();
+        let offered = refresh();
+        assert_eq!((offered.state, offered.importable, offered.shared), (State::Disconnected, true, false));
+        let status = accounts.run(Provider::Claude, Job::Import, &cancel);
+        assert_eq!(status.state, State::Connected, "{status:?}");
+        assert!(status.shared && !status.importable);
+        assert_eq!(status.email.as_deref(), Some("person@example.com"));
+        assert_eq!(status.plan.as_deref(), Some("Max"));
+        let vars = accounts.environment.claude_vars().unwrap();
+        assert_eq!(vars["CLAUDE_SECURESTORAGE_CONFIG_DIR"], person.display().to_string());
+        assert_eq!(PathBuf::from(&vars["CLAUDE_CONFIG_DIR"]), profile.path().join("claude-runtime"));
+        assert!(refresh().shared, "a refresh keeps using it");
+        // Stop Using lets go of it: the person's Claude Code stays signed in.
+        let status = accounts.run(Provider::Claude, Job::Disconnect, &cancel);
+        assert_eq!(status.state, State::Disconnected);
+        assert!(!std::fs::read_to_string(&calls).unwrap().contains("auth logout"));
+        assert!(person.join(".credentials.json").is_file());
+        assert!(!accounts.environment.claude_vars().unwrap().contains_key("CLAUDE_SECURESTORAGE_CONFIG_DIR"));
+        assert!(status.importable, "still on offer");
+        // It ends (refused at a refresh, Claude Code clears its tokens):
+        // Powermove lets go, says so, and doesn't offer that login again.
+        assert!(accounts.run(Provider::Claude, Job::Import, &cancel).shared);
+        std::fs::write(person.join(".credentials.json"), r#"{"claudeAiOauth":{"accessToken":""}}"#).unwrap();
+        let ended = refresh();
+        assert_eq!(ended.state, State::Disconnected);
+        assert_eq!(ended.detail.as_deref(), Some(crate::auth_import::CLAUDE_ENDED));
+        assert!(!ended.shared && !ended.importable);
+        assert!(!crate::auth_import::shared(&accounts.environment, Provider::Claude));
+        // Signed in again in Claude Code: offered again.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(person.join(".credentials.json"), r#"{"claudeAiOauth":{"accessToken":"token-2"}}"#).unwrap();
+        assert!(refresh().importable);
+    }
+    /// Sign In Again on a shared login is Powermove's own sign-in: it lets
+    /// go of the person's first, so the new login never lands in theirs.
+    #[test]
+    fn signing_in_again_lets_go_of_the_persons_login_first() {
+        let (profile, accounts, _) = import_lane("account-import-reauth");
+        let person = profile.0.join(".claude");
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::write(person.join(".credentials.json"), r#"{"accessToken":"token"}"#).unwrap();
+        assert!(accounts.run(Provider::Claude, Job::Import, &AtomicBool::default()).shared);
+        let cancel = AtomicBool::new(true);
+        let _ = accounts.run(Provider::Claude, Job::Reauth, &cancel);
+        assert!(!crate::auth_import::shared(&accounts.environment, Provider::Claude));
+        assert!(!accounts.environment.claude_vars().unwrap().contains_key("CLAUDE_SECURESTORAGE_CONFIG_DIR"));
+    }
+    /// Codex shares the person's login file (a link), never their config,
+    /// and stopping never runs Codex's sign-out, which would revoke it.
+    #[test]
+    fn codex_shares_the_persons_login_and_stopping_never_revokes_it() {
+        let (profile, accounts, calls) = import_lane("account-import-codex");
+        let cancel = AtomicBool::default();
+        let person = profile.0.join(".codex");
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::write(person.join("auth.json"), r#"{"tokens":{"refresh_token":"rt-1"}}"#).unwrap();
+        std::fs::write(person.join("config.toml"), "[mcp_servers.personal]\ncommand = \"secret-server\"\n").unwrap();
+        let offered = accounts.run(Provider::Chatgpt, Job::Refresh, &cancel);
+        assert_eq!((offered.state, offered.importable), (State::Disconnected, true));
+        let status = accounts.run(Provider::Chatgpt, Job::Import, &cancel);
+        assert_eq!(status.state, State::Connected, "{status:?}");
+        assert!(status.shared);
+        assert_eq!(status.email.as_deref(), Some("person@example.com"));
+        assert_eq!(accounts.models(Provider::Chatgpt).len(), 1);
+        let home = profile.path().join("codex-runtime");
+        assert_eq!(std::fs::read_link(home.join("auth.json")).unwrap(), person.join("auth.json"));
+        let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        assert!(!config.contains("secret-server"), "{config}");
+        let status = accounts.run(Provider::Chatgpt, Job::Disconnect, &cancel);
+        assert_eq!(status.state, State::Disconnected);
+        assert!(!std::fs::read_to_string(&calls).unwrap().contains("account/logout"));
+        assert!(person.join("auth.json").is_file());
+        assert!(accounts.models(Provider::Chatgpt).is_empty());
+        // Signed out in Codex: Powermove lets go and says so.
+        assert!(accounts.run(Provider::Chatgpt, Job::Import, &cancel).shared);
+        std::fs::remove_file(person.join("auth.json")).unwrap();
+        let ended = accounts.run(Provider::Chatgpt, Job::Refresh, &cancel);
+        assert_eq!(ended.state, State::Disconnected);
+        assert_eq!(ended.detail.as_deref(), Some(crate::auth_import::CODEX_ENDED));
+        assert!(!ended.importable);
+        assert!(std::fs::symlink_metadata(home.join("auth.json")).is_err());
+    }
+    /// Settings open on a shared login notices it ended (signed out in
+    /// Codex) without a run failing first, and offers sign-in again.
+    #[test]
+    fn settings_notices_when_a_shared_login_ends() {
+        let (profile, accounts, calls) = import_lane("account-import-recheck");
+        let person = profile.0.join(".codex");
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::write(person.join("auth.json"), r#"{"tokens":{"refresh_token":"rt-1"}}"#).unwrap();
+        accounts.import(Provider::Chatgpt);
+        until(&accounts, Provider::Chatgpt, "shared", |s| s.shared && s.state == State::Connected);
+        let recheck = || {
+            accounts.slots.lock().unwrap().get_mut(Provider::Chatgpt.name()).unwrap().import_checked = None;
+            accounts.recheck_import(Provider::Chatgpt);
+        };
+        let reads = || std::fs::read_to_string(&calls).unwrap().matches("account/read").count();
+        let idle = |what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while accounts.slots.lock().unwrap()[Provider::Chatgpt.name()].worker {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        // Unchanged since it was shared: left alone.
+        let before = reads();
+        recheck();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(reads(), before, "an unchanged login is left alone");
+        // Changed (Codex saved a new token) before Settings ever looked:
+        // asked again, still shared, and that is the new baseline.
+        std::fs::write(person.join("auth.json"), r#"{"tokens":{"refresh_token":"rt-1b"}}"#).unwrap();
+        recheck();
+        until(&accounts, Provider::Chatgpt, "asked again", |_| reads() > before);
+        idle("the check finishes");
+        assert!(accounts.status(Provider::Chatgpt).shared);
+        let after = reads();
+        recheck();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(reads(), after, "the new token is the baseline");
+        std::fs::remove_file(person.join("auth.json")).unwrap();
+        recheck();
+        let ended = until(&accounts, Provider::Chatgpt, "ended", |s| s.state == State::Disconnected);
+        assert_eq!(ended.detail.as_deref(), Some(crate::auth_import::CODEX_ENDED));
+        assert!(!ended.shared);
+        // Signed in to Codex again: offered, and the old ending forgotten.
+        std::fs::write(person.join("auth.json"), r#"{"tokens":{"refresh_token":"rt-2"}}"#).unwrap();
+        recheck();
+        let offered = until(&accounts, Provider::Chatgpt, "offered again", |s| s.importable);
+        assert_eq!(offered.detail, None);
+    }
 }
+
