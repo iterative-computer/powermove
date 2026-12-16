@@ -24,8 +24,20 @@ pub const WINDOW: ImageWindow = ImageWindow {
 /// the window's six, no request carries more than the Powermove cloud's 20.
 pub const TURN_IMAGES: usize = 14;
 
-/// The most images one `look view` opens (the core's limit for one result).
+/// The most images one result opens: the core's limits for one tool
+/// result (8 images, 8 MiB of base64 in all and 5 MiB for one). Past any of
+/// them the core answers with an error in place of the whole result.
 const VIEW_IMAGES: usize = 8;
+const VIEW_BYTES: usize = (8 << 20) / 4 * 3;
+const IMAGE_BYTES: usize = (5 << 20) / 4 * 3;
+
+/// Whether one result can open `images` (within [`VIEW_IMAGES`],
+/// [`VIEW_BYTES`] and [`IMAGE_BYTES`]).
+fn opens(images: &[(String, Vec<u8>)]) -> bool {
+    images.len() <= VIEW_IMAGES
+        && images.iter().all(|(_, bytes)| bytes.len() <= IMAGE_BYTES)
+        && images.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() <= VIEW_BYTES
+}
 
 /// The prefix and length of a handle: `img-` and the first 12 hex digits of
 /// the image's name in the store, its SHA-256.
@@ -139,13 +151,14 @@ pub fn file(
             facts(mime, bytes)
         ));
     }
-    // The core takes at most VIEW_IMAGES images with one result and
-    // answers more with an error in place of the whole result.
-    let shown = view && count <= VIEW_IMAGES && budget.take(count);
+    let fits = opens(&result.images);
+    let shown = view && fits && budget.take(count);
     let note = if shown {
         "Opened here; when they leave the conversation, look view opens them again by handle."
     } else if view && count > VIEW_IMAGES {
         "Not attached: one result opens at most 8 images. Call look view with the handles you need, up to 8 at a time."
+    } else if view && !fits {
+        "Not attached: more than one result opens (6 MB in all, 3.75 MB for one image). Call look view with the handles you need, a few at a time."
     } else if view {
         "Not attached: this turn already holds the most images one turn can (older captures from this turn are still in front of you). Keep working: compare against the latest capture you have, and say in your reply which surfaces you could not re-check."
     } else {
@@ -195,6 +208,12 @@ pub fn view(scope: &Path, input: &str, budget: &mut Budget) -> Result<ToolResult
         let mime = mime(&bytes).ok_or_else(|| format!("{wanted} is not an image."))?;
         lines.push(format!("{}: {}", handle(name), facts(mime, &bytes)));
         result.images.push((mime.to_owned(), bytes));
+    }
+    if !opens(&result.images) {
+        return Err(format!(
+            "These are more than look view opens at once ({:.1} MB; it opens at most 6 MB, and 3.75 MB for one image). Open fewer at a time.",
+            result.images.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() as f64 / f64::from(1 << 20)
+        ));
     }
     if !budget.take(result.images.len()) {
         return Err(format!(
@@ -394,6 +413,38 @@ mod tests {
         assert_eq!(nine.text.matches(PREFIX).count(), 9, "each named by its handle");
         let eight = file(&folder, "script", input, result(8), true, &mut budget).unwrap();
         assert_eq!(eight.images.len(), 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Eight 800 KB sheets (6.25 MB) are more than the core takes with one
+    /// result (6 MB), which it would replace with an error: with view: true
+    /// they stay in the store, named, and look view won't open them all at
+    /// once. Seven open, from the call and from look view.
+    #[test]
+    fn a_result_opens_at_most_six_megabytes_of_images() {
+        let dir = std::env::temp_dir().join(format!("aero-image-bytes-{}", std::process::id()));
+        let folder = SessionFolder::open(&dir).unwrap();
+        let sheet = |k: usize| {
+            let mut bytes = vec![0xff, 0xd8, 0xff, 0xe0];
+            bytes.resize(800 << 10, k as u8);
+            ("image/jpeg".to_owned(), bytes)
+        };
+        let result = |count: usize| ToolResult { text: "{}".into(), images: (0..count).map(sheet).collect() };
+        let input = r#"{"op":"run","args":{}}"#;
+        let mut budget = Budget::default();
+        let eight = file(&folder, "script", input, result(8), true, &mut budget).unwrap();
+        assert!(eight.images.is_empty(), "eight sheets stay in the store");
+        assert!(eight.text.contains("more than one result opens (6 MB in all, 3.75 MB for one image)"), "{}", eight.text);
+        let handles: Vec<String> = eight.text.lines().filter_map(|line| line.split(':').next()).filter(|h| h.starts_with(PREFIX)).map(str::to_owned).collect();
+        assert_eq!(handles.len(), 8, "each named by its handle");
+        let seven = file(&folder, "script", input, result(7), true, &mut budget).unwrap();
+        assert_eq!(seven.images.len(), 7);
+        let look = |handles: &[String]| serde_json::json!({"op": "view", "args": {"images": handles}}).to_string();
+        let mut budget = Budget::default();
+        let Err(refused) = view(&dir, &look(&handles), &mut budget) else { panic!("look view opened eight sheets at once") };
+        assert!(refused.contains("Open fewer at a time"), "{refused}");
+        let opened = view(&dir, &look(&handles[..7]), &mut budget).unwrap();
+        assert_eq!(opened.images.len(), 7);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
