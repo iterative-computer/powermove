@@ -213,8 +213,7 @@ impl Canvas {
 
     /// Where the board keeps the pictures it makes: a folder beside its file.
     pub fn media_folder(&self, cx: &App) -> PathBuf {
-        let board = self.board.read(cx);
-        crate::import::media_folder(board.path(), board.name())
+        self.board.read(cx).media_folder()
     }
 
     /// Puts an image the AI made on the board as the person's edit, one

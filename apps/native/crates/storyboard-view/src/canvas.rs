@@ -10,7 +10,7 @@ use crate::{
     geometry::{self, P},
     input::Gesture,
     media::MediaCache,
-    paint::{self, Draft, Fix, Look, Painted, Scene, Sketches},
+    paint::{self, Draft, Fix, Look, Painted, Scene, Sketches, Titles},
     theme,
     tool::Tool,
 };
@@ -101,9 +101,12 @@ pub struct Canvas {
     pub(crate) locating: Option<crate::locate::Locating>,
     pub(crate) media: MediaCache,
     sketches: Sketches,
+    titles: Titles,
     /// Clips the person paused: they stay paused until played again.
     pub(crate) paused: HashSet<Id>,
     pub(crate) playing: Vec<Id>,
+    /// Each refresh is looked at for a clip frame due ([`Self::await_frame`]).
+    awaiting_frame: bool,
     /// The clip the person listens to: it plays with its sound, the others
     /// silent.
     pub(crate) heard: Option<Id>,
@@ -235,8 +238,10 @@ impl Canvas {
             locating: None,
             media,
             sketches: Sketches::default(),
+            titles: Titles::default(),
             paused: HashSet::new(),
             playing: Vec::new(),
+            awaiting_frame: false,
             heard: None,
             skim: None,
             downloads: Default::default(),
@@ -635,8 +640,9 @@ impl Canvas {
             self.media.play(c.id, &c.path, c.range, c.drawn, self.heard == Some(c.id));
         }
         self.playing = wanted;
-        if !self.playing.is_empty() {
-            window.request_animation_frame();
+        if !self.playing.is_empty() && !self.awaiting_frame {
+            self.awaiting_frame = true;
+            Self::await_frame(cx.weak_entity(), window);
         }
         self.media.sweep();
         self.sync_downloads(cx);
@@ -654,6 +660,30 @@ impl Canvas {
         if self.live.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// While clips play, looks at each refresh for a new frame due when it
+    /// reaches the screen, and paints the board only then: a 30 fps clip
+    /// paints it 30 times a second, not at every refresh of the display.
+    fn await_frame(this: WeakEntity<Self>, window: &mut Window) {
+        window.on_next_frame(move |window, cx| {
+            let Some(canvas) = this.upgrade() else { return };
+            let wait = canvas.update(cx, |c, cx| {
+                if c.playing.is_empty() {
+                    c.awaiting_frame = false;
+                    return false;
+                }
+                if !c.media.frame_due(paint::on_screen()) {
+                    return true;
+                }
+                c.awaiting_frame = false;
+                cx.notify();
+                false
+            });
+            if wait {
+                Self::await_frame(this, window);
+            }
+        });
     }
 
     /// The play mark: pauses a playing clip, or plays a paused one with its
@@ -715,11 +745,11 @@ impl Canvas {
         this.update(cx, |c, cx| {
             c.bounds = bounds;
             c.place(cx);
-            let doc = c.board.read(cx).shared();
+            let (doc, version) = (c.board.read(cx).shared(), c.board.read(cx).version());
             let hover = c.hover_strength(window);
             let editing = c.editor.as_ref().map(|e| e.id);
             let mut painted = Painted::default();
-            let scene = Scene { doc: &doc, camera: c.camera, origin: bounds.origin, size: bounds.size };
+            let scene = Scene { doc: &doc, version: Some(version), camera: c.camera, origin: bounds.origin, size: bounds.size };
             window.with_content_mask(Some(paint::mask(bounds)), |window| {
                 window.paint_quad(PaintQuad::new(bounds).background(theme::hex(theme::CANVAS, 1.)));
                 let look = Look {
@@ -752,7 +782,7 @@ impl Canvas {
                 if let Some(editor) = c.editor.as_mut() {
                     editor.paint(&scene, window, cx);
                 }
-                paint::overlay(&scene, &look, &mut painted, window, cx);
+                paint::overlay(&scene, &look, &mut c.titles, &mut painted, window, cx);
                 c.paint_working(&scene, &painted, window, cx);
             });
             c.sketches.retain(&doc);

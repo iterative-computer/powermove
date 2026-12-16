@@ -50,12 +50,6 @@ pub(crate) fn file_kind(path: &Path) -> Option<String> {
     (!ext.is_empty()).then(|| format!("{} file", ext.to_ascii_uppercase()))
 }
 
-/// Where a storyboard keeps the pictures it makes and is given: a folder
-/// beside its file.
-pub(crate) fn media_folder(file: &Path, name: &str) -> PathBuf {
-    file.parent().unwrap_or(Path::new(".")).join(format!("{name} Media"))
-}
-
 /// A picture's pixel size as it shows (its orientation applied), read from
 /// its header.
 pub(crate) fn picture_size(path: &Path) -> Option<(u32, u32)> {

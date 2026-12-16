@@ -55,11 +55,9 @@ pub struct Board {
     saved: u64,
     saving: Option<Task<()>>,
     failed: Option<String>,
-    /// Held while the file is written or renamed, and says where it is: a
-    /// write meant for anywhere else (the file was renamed since its save
-    /// took the board) writes nothing, and once the board has let go of its
-    /// file ([`Board::release`]) nothing writes it again.
-    writes: Arc<Mutex<Option<PathBuf>>>,
+    /// The file as its writes find it, held while it is written or renamed
+    /// ([`Disk`]).
+    writes: Arc<Mutex<Disk>>,
     /// Whole copies of the document made so far: an edit while something
     /// else still held it. Dragging on a big board must make none (the
     /// bench reports it).
@@ -68,6 +66,18 @@ pub struct Board {
     /// written in at once when nothing else holds it, else with the next
     /// edit, so a save never copies the board just to stamp it.
     stamp: Option<String>,
+}
+
+/// A board's file as its writes find it, behind the lock they take: where
+/// it is, and the board's version written there last. A write meant for
+/// where the file was before a rename, or of a version older than the one
+/// written, writes nothing, so no save puts back what a later one wrote.
+struct Disk {
+    /// Nothing once the board has let go of its file ([`Board::release`]):
+    /// nothing writes it again.
+    path: Option<PathBuf>,
+    /// The version written there last (the one read, until a write).
+    version: u64,
 }
 
 impl EventEmitter<Event> for Board {}
@@ -80,13 +90,12 @@ impl Board {
     }
 
     /// Writes a new, empty storyboard into `folder` named `name` (or
-    /// "`name` 2", "`name` 3" … when a file of that name stands there)
-    /// and opens it.
+    /// "`name` 2", "`name` 3" … when a file of that name stands there,
+    /// even one made at the same moment) and opens it.
     pub fn create(folder: &Path, name: &str) -> Result<Self, Error> {
         std::fs::create_dir_all(folder)?;
-        let (path, name) = free_name(folder, name);
         let mut doc = Document::new(name);
-        doc.save(&path)?;
+        let path = publish(folder, name, &mut doc)?;
         Ok(Self::with(path, doc))
     }
 
@@ -103,7 +112,7 @@ impl Board {
         {
             doc.name = shown;
         }
-        let writes = Arc::new(Mutex::new(Some(path.clone())));
+        let writes = Arc::new(Mutex::new(Disk { path: Some(path.clone()), version: 1 }));
         Self {
             path,
             doc: Arc::new(doc),
@@ -133,6 +142,16 @@ impl Board {
 
     pub fn name(&self) -> &str {
         &self.doc.name
+    }
+
+    /// Where the storyboard keeps the pictures it makes and is given, and
+    /// the videos it downloads: a folder beside its file, named for the
+    /// file ("Opening Media" beside "Opening.pmstoryboard"). Named for the
+    /// file rather than the board, so a "/" in the board's name (a ":" in
+    /// the file's) never makes folders of its own or leads elsewhere.
+    pub fn media_folder(&self) -> PathBuf {
+        let stem = self.path.file_stem().unwrap_or_default().to_string_lossy();
+        self.path.with_file_name(format!("{stem} Media"))
     }
 
     /// Bumped by every change.
@@ -274,9 +293,9 @@ impl Board {
     /// the old name back.
     fn move_file(&mut self, path: PathBuf) -> Result<(), Error> {
         if path != self.path {
-            let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut disk = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
             std::fs::rename(&self.path, &path)?;
-            if let Some(file) = writes.as_mut() {
+            if let Some(file) = disk.path.as_mut() {
                 *file = path.clone();
             }
         }
@@ -291,13 +310,14 @@ impl Board {
             return Ok(());
         }
         let lock = self.writes.clone();
-        let writes = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if writes.is_none() {
+        let mut disk = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if disk.path.is_none() {
             return Ok(());
         }
         let (modified, text) = self.doc.to_json_now();
         Document::write_text(&self.path, &text)?;
-        drop(writes);
+        disk.version = self.version;
+        drop(disk);
         self.saved = self.version;
         self.failed = None;
         self.stamp(modified);
@@ -317,7 +337,7 @@ impl Board {
     /// then nothing writes the file again. Later edits stay in memory.
     pub fn release(&mut self) -> Result<(), Error> {
         self.flush()?;
-        *self.writes.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.writes.lock().unwrap_or_else(PoisonError::into_inner).path = None;
         Ok(())
     }
 
@@ -344,7 +364,7 @@ impl Board {
             }) else {
                 return;
             };
-            let result = cx.background_spawn(async move { (write(doc, &path, &writes), path) }).await;
+            let result = cx.background_spawn(async move { (write(doc, &path, version, &writes), path) }).await;
             let _ = this.update(cx, |b, cx| match result {
                 (Ok(Some(modified)), path) if path == b.path => {
                     b.saved = b.saved.max(version);
@@ -405,35 +425,58 @@ impl Drop for Board {
     }
 }
 
-/// A save's write, off the main thread: `doc` as the file's text, written
-/// to `path` once no other write or rename is under way. The stamp it was
-/// written with, or nothing when the file is no longer there to write: it
-/// was renamed meanwhile (the rename saves the board again), or let go of.
-fn write(doc: Arc<Document>, path: &Path, writes: &Mutex<Option<PathBuf>>) -> Result<Option<String>, Error> {
-    let writes = writes.lock().unwrap_or_else(PoisonError::into_inner);
-    if writes.as_deref() != Some(path) {
+/// A save's write, off the main thread: `doc`, the board at `version`, as
+/// the file's text, written to `path` once no other write or rename is
+/// under way. The stamp it was written with, or nothing when it has nothing
+/// to write: the file was renamed meanwhile (the rename saves the board
+/// again) or let go of, or a later version is written there already (the
+/// board closed meanwhile and wrote it).
+fn write(doc: Arc<Document>, path: &Path, version: u64, writes: &Mutex<Disk>) -> Result<Option<String>, Error> {
+    let mut disk = writes.lock().unwrap_or_else(PoisonError::into_inner);
+    if disk.path.as_deref() != Some(path) || disk.version >= version {
         return Ok(None);
     }
     let (modified, text) = doc.to_json_now();
     drop(doc);
     Document::write_text(path, &text)?;
+    disk.version = version;
     Ok(Some(modified))
 }
 
 /// `name` in `folder` as a storyboard file, numbered past any file of
 /// that name already there: the path and the name it ends up with.
 pub fn free_name(folder: &Path, name: &str) -> (PathBuf, String) {
+    names(name)
+        .map(|name| (file_named(folder, &name), name))
+        .find(|(path, _)| !path.exists())
+        .expect("a free name")
+}
+
+/// The names a storyboard named `name` takes, in turn: `name` itself
+/// (without the extension; "Untitled Storyboard" when it is empty), then
+/// "`name` 2", "`name` 3" ….
+fn names(name: &str) -> impl Iterator<Item = String> {
     let ext = pm_storyboard::EXTENSION;
     let base = name.trim().trim_end_matches(&format!(".{ext}")).to_string();
     let base = if base.is_empty() { "Untitled Storyboard".to_string() } else { base };
-    if !file_named(folder, &base).exists() {
-        return (file_named(folder, &base), base);
+    std::iter::once(base.clone()).chain((2..).map(move |n| format!("{base} {n}")))
+}
+
+/// Writes `doc` into `folder` as a new storyboard file under the first of
+/// `name`'s free names ([`free_name`]'s), named for it and stamped. The
+/// file is made only where none stands, so storyboards made at once (New
+/// in two windows, one board duplicated twice) never share one: the one
+/// that finds its name taken takes the next. Where it went.
+fn publish(folder: &Path, name: &str, doc: &mut Document) -> Result<PathBuf, Error> {
+    for name in names(name).filter(|name| !file_named(folder, name).exists()) {
+        let path = file_named(folder, &name);
+        doc.name = name;
+        match doc.save_new(&path) {
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            saved => return saved.map(|()| path),
+        }
     }
-    (2..)
-        .map(|n| format!("{base} {n}"))
-        .find(|name| !file_named(folder, name).exists())
-        .map(|name| (file_named(folder, &name), name))
-        .expect("a free name")
+    unreachable!("a storyboard's names never run out")
 }
 
 /// The storyboard file named `name` in `folder`. A "/" in the name is a
@@ -472,13 +515,12 @@ fn same_file(a: &Path, b: &Path) -> bool {
 pub fn duplicate(doc: &Document, path: &Path) -> Result<(PathBuf, Document), Error> {
     let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = path.file_stem().map(|s| s.to_string_lossy().replace(':', "/"));
-    let (path, name) = free_name(&folder, &format!("{} copy", stem.unwrap_or_else(|| doc.name.clone())));
-    let fresh = Document::new(name);
+    let name = format!("{} copy", stem.unwrap_or_else(|| doc.name.clone()));
+    let fresh = Document::new(name.as_str());
     let mut copy = doc.clone();
     copy.id = fresh.id;
-    copy.name = fresh.name;
     copy.created = fresh.created;
-    copy.save(&path)?;
+    let path = publish(&folder, &name, &mut copy)?;
     Ok((path, copy))
 }
 
@@ -557,11 +599,13 @@ mod tests {
             names.sort();
             names
         };
-        // A save took the board to write, and its write gets its turn only
-        // after the board is renamed: it writes nothing.
-        let (doc, path, writes) = (board.shared(), board.path().to_owned(), board.writes.clone());
+        // A save took the board after an edit, and its write gets its turn
+        // only after the board is renamed: it writes nothing.
+        Arc::make_mut(&mut board.doc).name = "Edited".into();
+        board.version += 1;
+        let (doc, path, version, writes) = (board.shared(), board.path().to_owned(), board.version, board.writes.clone());
         board.move_file(dir.path().join("Middle.pmstoryboard")).unwrap();
-        let written = write(doc, &path, &writes).unwrap();
+        let written = write(doc, &path, version, &writes).unwrap();
         assert_eq!(files(), ["Middle.pmstoryboard"]);
         assert_eq!(written, None);
         // A write under way as the board is renamed finishes first, and the
@@ -585,6 +629,72 @@ mod tests {
         board.flush().unwrap();
         assert_eq!(files(), ["Ending.pmstoryboard"]);
         assert_eq!(Document::load(board.path()).unwrap().name, "Ending");
+    }
+
+    #[test]
+    fn a_save_that_waited_its_turn_never_writes_over_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = Board::create(dir.path(), "Opening").unwrap();
+        let path = board.path().to_owned();
+        // An autosave takes the board as it stands after an edit, and its
+        // write waits for its turn...
+        Arc::make_mut(&mut board.doc).name = "Edited".into();
+        board.version += 1;
+        let (doc, version, writes) = (board.shared(), board.version, board.writes.clone());
+        // ...while the person edits again and closes the board, which
+        // writes the later edit.
+        Arc::make_mut(&mut board.doc).name = "Edited again".into();
+        board.version += 1;
+        board.flush().unwrap();
+        // Its turn comes: it writes nothing, and the later edit stays.
+        assert_eq!(write(doc, &path, version, &writes).unwrap(), None);
+        assert_eq!(Document::load(&path).unwrap().name, "Edited again");
+    }
+
+    #[test]
+    fn storyboards_made_at_once_never_share_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = Board::create(dir.path(), "Opening").unwrap();
+        let (doc, path) = (original.shared(), original.path().to_owned());
+        // New in some windows and Duplicate in others, all at the same moment.
+        let start = std::sync::Barrier::new(16);
+        let made: Vec<(PathBuf, Id)> = std::thread::scope(|s| {
+            let making: Vec<_> = (0..16)
+                .map(|n| {
+                    let (start, dir, doc, path) = (&start, dir.path(), doc.clone(), path.clone());
+                    s.spawn(move || {
+                        start.wait();
+                        if n % 2 == 0 {
+                            let board = Board::create(dir, "Untitled Storyboard").unwrap();
+                            (board.path().to_owned(), board.doc().id)
+                        } else {
+                            let (path, copy) = duplicate(&doc, &path).unwrap();
+                            (path, copy.id)
+                        }
+                    })
+                })
+                .collect();
+            making.into_iter().map(|m| m.join().unwrap()).collect()
+        });
+        // Each has a file of its own, and the file holds it.
+        let paths: std::collections::HashSet<_> = made.iter().map(|(path, _)| path).collect();
+        assert_eq!(paths.len(), made.len());
+        for (path, id) in &made {
+            assert_eq!(Document::load(path).unwrap().id, *id);
+        }
+    }
+
+    #[test]
+    fn a_boards_media_stays_in_one_folder_beside_it_whatever_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = |file: &str| Board::loaded(dir.path().join(file), Document::new("Board")).media_folder();
+        // A plain name keeps the folder boards have always had.
+        assert_eq!(media("Opening.pmstoryboard"), dir.path().join("Opening Media"));
+        // Named "Client/Rough Cut": one folder, named as its file is.
+        assert_eq!(media("Client:Rough Cut.pmstoryboard"), dir.path().join("Client:Rough Cut Media"));
+        // A name that starts with "/", or climbs, stays beside the board.
+        assert_eq!(media(":Users.pmstoryboard"), dir.path().join(":Users Media"));
+        assert_eq!(media("..:..:Elsewhere.pmstoryboard"), dir.path().join("..:..:Elsewhere Media"));
     }
 
     #[test]
