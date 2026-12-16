@@ -323,6 +323,7 @@ impl Client {
         }
         let method = if let Some(thread) = &run.resume_thread {
             p["threadId"] = json!(thread);
+            p["excludeTurns"] = json!(true);
             "thread/resume"
         } else {
             "thread/start"
@@ -1462,6 +1463,17 @@ mod continuation_guard_tests {
             access: Access::Project,
             supervised: false,
         })
+    }
+
+    #[test]
+    fn a_resume_requests_metadata_without_the_threads_turns() {
+        let mut c = start_client("Warmer", project_access());
+        c.turns.get_mut("r1").unwrap().run.resume_thread = Some("t1".into());
+        let mut outgoing = Effects::default();
+        c.start_thread("r1", 4, &mut outgoing);
+        let request = &outgoing.outgoing[0];
+        assert_eq!(request["method"], "thread/resume");
+        assert_eq!(request["params"]["excludeTurns"], true);
     }
 
     fn complete_turn(c: &mut Client, turn_id: &str, reply: &str, now: u64) -> Effects {
