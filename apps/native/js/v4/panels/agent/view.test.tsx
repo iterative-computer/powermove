@@ -3218,7 +3218,7 @@ test("a storyboard's card shows its picture, name and counts, and opens the boar
     <AgentView publication={states["storyboard-kickoff"]!()} send={(a) => actions.push(a)} />,
   );
   const card = byLabel(root, "Open storyboard ENT");
-  expect(card.props.metadata.kind).toBe("storyboard");
+  expect(card.props.metadata).toMatchObject({ kind: "storyboard" });
   const nodes = root.inspect().nodes;
   const inside = (id: number): any[] => {
     const n = nodes.find((x) => x.id === id)!;
