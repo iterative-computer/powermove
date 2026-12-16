@@ -1198,25 +1198,40 @@ fn head_on_screen(zoom: f64, length: f64) -> f64 {
 }
 
 /// An arrow: its shaft and its filled head, never shorter on screen than
-/// [`ARROW_HEAD_MIN`].
+/// [`ARROW_HEAD_MIN`], both over a dark stroke a screen point outside
+/// them so the cut's direction holds over pale footage.
 pub fn arrow(scene: &Scene<'_>, path: &ArrowPath, color: Hsla, window: &mut Window) {
     let width = scene.len(model::ARROW_WIDTH).max(1.);
     let zoom = scene.zoom();
     let legible = (zoom * model::head_length(model::ARROW_WIDTH) < ARROW_HEAD_MIN)
         .then(|| model::shaft_and_head(&path.curve, head_on_screen(zoom, path.curve.arclen(1e-3))));
     let (shaft_seg, tip) = legible.as_ref().map_or((&path.shaft, &path.head), |(s, h)| (s, h));
-    let mut shaft = PathBuilder::stroke(px(width));
-    segment(&mut shaft, scene, shaft_seg);
-    if let Ok(p) = shaft.build() {
-        window.paint_path(p, color);
-    }
-    let mut head = PathBuilder::fill();
-    head.move_to(scene.kpoint(tip[0]));
-    head.line_to(scene.kpoint(tip[1]));
-    head.line_to(scene.kpoint(tip[2]));
-    head.close();
-    if let Ok(p) = head.build() {
-        window.paint_path(p, color);
+    let under = hsla(0., 0., 0., theme::HALO_ALPHA);
+    let head = |builder: &mut PathBuilder| {
+        builder.move_to(scene.kpoint(tip[0]));
+        builder.line_to(scene.kpoint(tip[1]));
+        builder.line_to(scene.kpoint(tip[2]));
+        builder.close();
+    };
+    let shaft = |w: f32| {
+        let mut b = PathBuilder::stroke(px(w));
+        segment(&mut b, scene, shaft_seg);
+        b.build().ok()
+    };
+    let mut rim = PathBuilder::stroke(px(2. * theme::HALO_WIDTH));
+    head(&mut rim);
+    let mut fill = PathBuilder::fill();
+    head(&mut fill);
+    let layers = [
+        (shaft(width + 2. * theme::HALO_WIDTH), under),
+        (rim.build().ok(), under),
+        (shaft(width), color),
+        (fill.build().ok(), color),
+    ];
+    for (path, paint) in layers {
+        if let Some(p) = path {
+            window.paint_path(p, paint);
+        }
     }
 }
 

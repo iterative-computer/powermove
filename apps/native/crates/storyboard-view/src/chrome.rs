@@ -185,11 +185,13 @@ fn styled(tag: isize) -> Option<ArrowStyle> {
 }
 
 /// The arrow tool's menu: the styles new arrows can take, the one they take
-/// checked (see [`Chrome::show_arrow_style`]). The tool's button opens it
-/// when pressed again, and on a secondary click.
+/// checked (see [`Chrome::show_arrow_style`]), under a header saying so:
+/// arrows already drawn keep theirs. The tool's button opens it when
+/// pressed again, and on a secondary click.
 fn arrow_menu(target: &Target, mtm: MainThreadMarker) -> Retained<NSMenu> {
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Arrow"));
     menu.setAutoenablesItems(false);
+    menu.addItem(&NSMenuItem::sectionHeaderWithTitle(&NSString::from_str("New Arrows"), mtm));
     for (i, style) in ArrowStyle::ALL.iter().enumerate() {
         let (_, title, glyph) = arrow_look(*style);
         let item = unsafe {
@@ -850,14 +852,8 @@ impl Canvas {
                 } else if let Some(fix) = fixed(index) {
                     self.element_menu_chosen(fix, window, cx);
                 } else if let Some(style) = styled(index) {
-                    // A style picked for the selected arrows leaves the tool
-                    // as it is; with none selected, it is for the next arrow.
-                    let doc = self.board.read(cx).doc();
-                    let arrows = self.selected.iter().any(|id| doc.element(*id).is_some_and(|e| e.is_arrow()));
                     self.set_arrow_style(style, cx);
-                    if !arrows {
-                        self.set_tool(Tool::Arrow, cx);
-                    }
+                    self.set_tool(Tool::Arrow, cx);
                 } else if let Some(tool) = usize::try_from(index).ok().and_then(|i| Tool::all().nth(i)) {
                     self.set_tool(tool, cx);
                 }
