@@ -1752,7 +1752,7 @@ fn frame_titles(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, windo
                     let _ = window.paint_image(bounds, bounds, Corners::default(), 0., image, 0, false);
                 });
             }
-            painted.sparkles.push((e.id, bounds.dilate(px(4.))));
+            painted.sparkles.push((e.id, bounds.dilate(px((theme::SPARKLE_HIT - s) / 2.))));
         }
     }
 }
@@ -1871,7 +1871,7 @@ fn hint(scene: &Scene<'_>, window: &mut Window, cx: &mut App) {
     let text: SharedString = HINT.into();
     let line = window
         .text_system()
-        .shape_line(text.clone(), px(ui.reading), &[run(text.len(), theme::white(0.4), ui.regular)]);
+        .shape_line(text.clone(), px(ui.reading), &[run(text.len(), theme::hex(ui.muted, 1.), ui.regular)]);
     let h = px(ui.reading * ui.reading_leading);
     let c = scene.whole().center();
     let _ = line.paint(point(c.x - line.width / 2., c.y - h / 2.), h, TextAlign::Left, None, window, cx);

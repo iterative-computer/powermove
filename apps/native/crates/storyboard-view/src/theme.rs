@@ -201,6 +201,8 @@ pub const END_HANDLE: f32 = 10.;
 /// its ink at rest (white at 40 % over the canvas).
 pub const SPARKLE: f32 = 12.;
 pub const SPARKLE_GAP: f32 = 6.;
+/// The sparkle answers presses this big (`metrics.hit`), round its middle.
+pub const SPARKLE_HIT: f32 = 24.;
 pub const SPARKLE_INK: u32 = 0x6d6d6e;
 
 /// The room round content that zoom to fit leaves (screen).
