@@ -341,6 +341,16 @@ impl Canvas {
         point(self.bounds.origin.x + px(x as f32), self.bounds.origin.y + px(y as f32))
     }
 
+    /// The part of the view no bar covers, in canvas units: below the bar
+    /// floating over its top and above the tool bar.
+    pub(crate) fn uncovered(&self) -> Rect {
+        let (w, h) = self.view_size();
+        let top = self.top_inset.min(h / 2.);
+        let bottom = f64::from(crate::chrome::BAR_TOP).min((h - top) / 2.);
+        let zoom = self.camera.zoom.max(1e-6);
+        Rect::new(self.camera.x, self.camera.y + top / zoom, w / zoom, (h - top - bottom).max(0.) / zoom)
+    }
+
     pub(crate) fn view_size(&self) -> (f64, f64) {
         (
             f64::from(f32::from(self.bounds.size.width)),
