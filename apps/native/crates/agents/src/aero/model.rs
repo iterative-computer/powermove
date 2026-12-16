@@ -180,10 +180,31 @@ pub(super) fn deliver(
     headers: &[(String, String)],
     body: &[u8],
 ) {
+    deliver_with_progress(model, remote, fetch, url, headers, body, &|_| {})
+}
+
+pub(super) fn deliver_with_progress(
+    model: &Model,
+    remote: Remote,
+    fetch: u64,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    progress: &dyn Fn(String),
+) {
     let result = match &model.transport {
         Transport::Live(live) => {
             *model.failure.lock().unwrap() = None;
-            let result = deliver_live(live, remote, fetch, url, headers, body, &model.failure);
+            let result = deliver_live(
+                live,
+                remote,
+                fetch,
+                url,
+                headers,
+                body,
+                &model.failure,
+                progress,
+            );
             let mut failure = model.failure.lock().unwrap();
             match &result {
                 Ok(()) => {}
@@ -261,43 +282,80 @@ fn deliver_live(
     headers: &[(String, String)],
     body: &[u8],
     failed: &std::sync::Mutex<Option<String>>,
+    progress: &dyn Fn(String),
 ) -> Result<(), String> {
     use crate::edge::{Chunk, NetRequest};
     let origin = pm_aero_core::origin_of(url);
-    let mut rejected: Option<String> = None;
-    for attempt in 0..2 {
-        let (trusted, credentials) = match (live.credentials)(rejected.as_deref()) {
-            Ok(found) => found,
-            Err(reason) => {
-                // The core reads why from the body of a refusal.
-                let body =
-                    json!({"error":{"message":reason,"code":"powermove_account"}}).to_string();
-                return status(remote, fetch, 401)
-                    .and_then(|_| push(remote, fetch, body.as_bytes()));
-            }
+    let (trusted, mut credentials) = (live.credentials)(None)?;
+    if origin.as_deref() != Some(trusted.as_str()) {
+        return Err("Aero refused a request outside the account’s inference origin.".into());
+    }
+    let mut entered = false;
+    let mut frames = 0usize;
+    let mut resume = false;
+    let mut repaired = None;
+    let mut refreshed = false;
+    let mut throttled = false;
+    let mut delay = Duration::ZERO;
+    for attempt in 0..4 {
+        let get = |key: &str| {
+            credentials
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                .map(|(_, value)| value.as_str())
         };
-        let mut all: Vec<(String, String)> = headers
-            .iter()
-            .filter(|(name, _)| {
-                !credentials
-                    .iter()
-                    .any(|(c, _)| c.eq_ignore_ascii_case(name))
-            })
-            .cloned()
-            .collect();
-        let bearer = credentials
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-            .map(|(_, value)| value.clone());
-        if origin.as_deref() == Some(trusted.as_str()) {
-            all.extend(credentials);
+        let id = get("x-powermove-request-id");
+        let explain = |words: &str| match id {
+            Some(id) => format!("{words} Request ID: {id}"),
+            None => words.to_owned(),
+        };
+        let until = Instant::now() + delay;
+        if attempt > 0 {
+            progress(if resume {
+                "Reconnecting to the same reply…".into()
+            } else if delay.as_secs() >= 1 {
+                format!("Aero is busy. Retrying in {} seconds…", delay.as_secs())
+            } else {
+                "Retrying the model request…".into()
+            });
         }
-        let mut retry = false;
+        while Instant::now() < until {
+            if remote.fetch_disposition(fetch) == Disposition::Retired {
+                return Ok(());
+            }
+            if !(live.current)() {
+                return Err(crate::inference::CHANGED.into());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if !(live.current)() {
+            return Err(crate::inference::CHANGED.into());
+        }
+        delay = Duration::from_millis(300 << attempt);
+        let mut all = credentials.clone();
+        all.push(("x-powermove-stream".into(), "resume-v1".into()));
+        if resume {
+            all.push(("x-powermove-frame".into(), frames.to_string()));
+        } else {
+            all.extend(
+                headers
+                    .iter()
+                    .filter(|(name, _)| {
+                        get(name).is_none()
+                            && !name.to_ascii_lowercase().starts_with("x-powermove-")
+                    })
+                    .cloned(),
+            );
+        }
         let request = NetRequest {
-            method: "POST",
+            method: if resume { "GET" } else { "POST" },
             url,
             headers: &all,
-            body,
+            body: if resume {
+                &[]
+            } else {
+                repaired.as_deref().unwrap_or(body)
+            },
         };
         // Stops the request when the core retires it, or when the account
         // the turn started on is signed out or replaced (read every 250 ms).
@@ -323,20 +381,10 @@ fn deliver_live(
         let mut failure = Vec::new();
         let mut guard = SseGuard::default();
         let streamed = live.net.stream(&request, &stop, &mut |chunk| match chunk {
-            Chunk::Status(401) if attempt == 0 && bearer.is_some() => {
-                retry = true;
-                Ok(())
-            }
             Chunk::Status(got) => {
                 code = got;
-                // A failure's status goes with its safe body, below.
-                if (200..300).contains(&got) {
-                    status(remote, fetch, got)
-                } else {
-                    Ok(())
-                }
+                Ok(())
             }
-            Chunk::Data(_) if retry => Ok(()),
             Chunk::Data(bytes) if !(200..300).contains(&code) => {
                 if failure.len() < 64 * 1024 {
                     failure.extend_from_slice(bytes);
@@ -345,52 +393,150 @@ fn deliver_live(
             }
             Chunk::Data(bytes) => {
                 let safe = guard.feed(bytes);
-                // Recorded before the core reads the event: it stops at an
-                // error and retires the request, ending this delivery early.
-                if let Some(words) = guard.failure.take() {
-                    *failed.lock().unwrap() = Some(words);
+                if guard.failure.is_some() {
+                    return Err("Aero stream failed.".into());
+                }
+                if safe.is_empty() {
+                    return Ok(());
+                }
+                if !entered {
+                    status(remote, fetch, code)?;
+                    entered = true;
                 }
                 push(remote, fetch, &safe)
             }
         });
         done.store(true, std::sync::atomic::Ordering::Release);
+        if remote.fetch_disposition(fetch) == Disposition::Retired {
+            return Ok(());
+        }
         // A reply that finished after the account changed is discarded:
         // none of its tool calls may run.
         if !(live.current)() {
             *failed.lock().unwrap() = Some(crate::inference::CHANGED.into());
             return Err(crate::inference::CHANGED.into());
         }
-        if let Err(error) = streamed {
-            return Err(if error.starts_with("The model stopped responding") {
-                error
-            } else if (200..300).contains(&code) {
-                "The connection to the model dropped before its reply finished. Try again.".into()
-            } else {
-                format!("Aero couldn't reach Powermove inference ({error}). Try again.")
-            });
+        if guard.complete {
+            return Ok(());
         }
-        if retry {
-            rejected = bearer.map(|b| b.trim_start_matches("Bearer ").to_owned());
+        let retry = attempt < 3 && id.is_some();
+        if let Some(words) = &guard.failure {
+            if retry && !entered && repaired.is_none() && guard.repair && guard.retry_after <= 60 {
+                let lean = compact_history(body);
+                if lean.is_some() || guard.limited {
+                    repaired = Some(lean.unwrap_or_else(|| body.to_vec()));
+                    delay = delay.max(Duration::from_secs(guard.retry_after));
+                    credentials = (live.credentials)(None)?.1;
+                    resume = false;
+                    frames = 0;
+                    continue;
+                }
+            }
+            return Err(explain(words));
+        }
+        if code == 401
+            && !refreshed
+            && !entered
+            && !resume
+            && attempt < 3
+            && let Some(token) = get("authorization").and_then(|s| s.strip_prefix("Bearer "))
+        {
+            let (_, next) = (live.credentials)(Some(token)).map_err(|e| explain(&e))?;
+            credentials = next;
+            refreshed = true;
             continue;
         }
-        if !(200..300).contains(&code) {
-            // Never the provider's own bytes: a careless server may repeat the
-            // credential it was sent (P1-6, ABI rule 13).
-            let shown: Vec<&str> = all.iter().map(|(_, v)| v.as_str()).collect();
-            let safe = safe_failure(code, &failure, &shown);
-            // The turn ends with Powermove's words for the refusal, set
-            // before the core reads it: never its "HTTP 400: {…}" account.
-            *failed.lock().unwrap() = Some(refused_words(code, &failure, &shown));
-            return status(remote, fetch, code).and_then(|_| push(remote, fetch, &safe));
+        if (200..300).contains(&code) || code == 0 {
+            frames += guard.frames;
+            if retry {
+                resume |= code != 0;
+                continue;
+            }
+            return Err(explain(
+                if streamed
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("The model stopped responding"))
+                {
+                    "Aero timed out waiting for the model. Check the connection and try again."
+                } else if resume || code != 0 {
+                    "Aero lost the stream and couldn’t reconnect. Try again to continue."
+                } else {
+                    "Aero couldn’t reach Powermove. Check the connection and try again."
+                },
+            ));
         }
-        let rest = guard.finish();
-        if let Some(words) = guard.failure.take() {
-            *failed.lock().unwrap() = Some(words);
+        let parsed: Value = serde_json::from_slice(&failure).unwrap_or_default();
+        let reason = parsed["error"]["code"].as_str().unwrap_or_default();
+        if retry && code == 503 && reason == "admission_timeout" && !resume && !entered {
+            credentials = (live.credentials)(None)?.1;
+            continue;
         }
-        push(remote, fetch, &rest)?;
-        return Ok(());
+        if retry
+            && matches!(code, 408 | 429 | 500 | 502..=504 | 520..=524)
+            && !matches!(
+                reason,
+                "capacity_exhausted"
+                    | "inference_unavailable"
+                    | "misconfigured"
+                    | "admission_unavailable"
+                    | "upstream_timeout"
+            )
+        {
+            if code == 429 {
+                let seconds = parsed["error"]["retryAfter"].as_u64().unwrap_or(60);
+                if seconds <= 60 && !throttled {
+                    throttled = true;
+                    delay = Duration::from_secs(seconds.max(1));
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+        if retry && code == 409 && !resume && reason == "duplicate_request" {
+            resume = true;
+            continue;
+        }
+        if resume && matches!(code, 404 | 409) {
+            return Err(explain(
+                "The connection dropped and this reply is no longer available. Try again to continue.",
+            ));
+        }
+        let shown: Vec<&str> = all.iter().map(|(_, v)| v.as_str()).collect();
+        let safe = safe_failure(code, &failure, &shown);
+        let words = explain(&refused_words(code, &failure, &shown));
+        if entered {
+            return Err(words);
+        }
+        *failed.lock().unwrap() = Some(words);
+        return status(remote, fetch, code).and_then(|_| push(remote, fetch, &safe));
     }
-    Err("The provider refused the refreshed credential.".into())
+    Err("Aero couldn’t reconnect. Try again.".into())
+}
+
+fn compact_history(body: &[u8]) -> Option<Vec<u8>> {
+    let mut request: Value = serde_json::from_slice(body).ok()?;
+    let messages = request["messages"].as_array_mut()?;
+    let last_user = messages.iter().rposition(|m| m["role"] == "user")?;
+    let mut changed = false;
+    for message in &mut messages[..last_user] {
+        if message["role"] == "assistant" {
+            for key in ["reasoning", "reasoning_details", "reasoning_content"] {
+                changed |= message.as_object_mut()?.remove(key).is_some();
+            }
+        } else if message["role"] == "tool"
+            && let Some(text) = message["content"].as_str()
+            && text.len() > 4096
+        {
+            let keep = text.floor_char_boundary(2048);
+            message["content"] = json!(format!(
+                "{}\n[Earlier tool output shortened. Read it again if needed.]",
+                &text[..keep]
+            ));
+            changed = true;
+        }
+    }
+    changed.then(|| request.to_string().into_bytes())
 }
 
 /// Aero's words for a 402: paused extra usage (`extra_usage_paused`, the plan's
@@ -417,11 +563,20 @@ pub(crate) fn unpaid_words(body: &[u8]) -> &'static str {
 pub(crate) fn refused_words(code: u16, body: &[u8], sent: &[&str]) -> String {
     let value: Value = serde_json::from_slice(body).unwrap_or_default();
     match (code, value["error"]["code"].as_str()) {
+        (402, Some("request_exceeds_balance")) => "The remaining credits won’t cover this request. Try a shorter thread, a less expensive model, or add extra usage in Settings › Account.".into(),
+        (402, Some("plan_required")) => "Subscribe to Aerolite in Settings › Account to use Aero.".into(),
+        (403, Some("account_review")) => "Your account is under review. Contact Powermove support.".into(),
+        (413, _) => "This request is too large. Remove some attachments or start a new thread.".into(),
+        (429, Some("too_many_calls")) => "You have several Aero calls running. Wait for one to finish and try again.".into(),
+        (503, Some("capacity_exhausted")) => "Aero’s daily capacity is full. Try again later or contact Powermove support.".into(),
+        (503, Some("session_unavailable")) => "Powermove couldn’t verify your session. Try again in a moment.".into(),
+        (503, Some("upstream_timeout" | "admission_timeout")) => "Aero timed out starting this request. Try again.".into(),
+        (503, Some("inference_unavailable" | "misconfigured")) => "Aero isn’t configured on the server. Contact Powermove support.".into(),
         (402, _) => unpaid_words(body).into(),
         (400, Some("unknown_model")) => {
             "This model isn’t in Powermove’s catalogue anymore. Choose another model for Aero.".into()
         }
-        (400 | 413, _) => match identifier(&value["error"]["reason"], sent) {
+        (400, _) => match identifier(&value["error"]["reason"], sent) {
             Some(reason) => format!(
                 "Powermove couldn’t send this turn to the model (invalid request: {reason}). Try again; if it happens again, start a new thread."
             ),
@@ -473,55 +628,58 @@ pub(crate) fn safe_failure(code: u16, body: &[u8], sent: &[&str]) -> Vec<u8> {
         .into_bytes()
 }
 
-/// A provider error's category, kept only when it is one of these, and the
-/// words Powermove shows for it. Nothing else of the provider's error is kept.
-fn error_words(kind: &str) -> (&'static str, &'static str) {
+fn error_words(kind: &str) -> &'static str {
     let kind = kind.to_ascii_lowercase();
-    if kind.contains("overload") {
-        (
-            "overloaded_error",
-            "The model is overloaded right now. Try again in a moment.",
-        )
-    } else if kind.contains("rate_limit") || kind.contains("quota") {
-        (
-            "rate_limit_error",
-            "The provider's rate limit was reached. Wait a moment and try again.",
-        )
-    } else if kind.contains("auth")
-        || kind.contains("permission")
-        || kind.contains("api_key")
-        || kind.contains("unauthorized")
-    {
-        (
-            "authentication_error",
-            "Powermove refused the session. Sign in to Powermove again in Settings › Providers.",
-        )
-    } else if kind.contains("invalid_request") {
-        (
-            "invalid_request_error",
-            "The provider refused the request as invalid.",
-        )
-    } else {
-        (
-            "api_error",
-            "The provider failed while answering. Try again.",
-        )
+    match kind.as_str() {
+        "provider_model" => "This model is no longer available. Choose another model.",
+        "provider_history" => {
+            "The model rejected the saved reasoning in this thread. Start a new thread or choose another model."
+        }
+        "provider_context" => {
+            "There’s too much history for this model. Start a new thread or remove attachments."
+        }
+        "provider_timeout" => {
+            "The model stopped responding. Usage may be estimated. Try again to continue or choose another model."
+        }
+        "provider_unavailable" => {
+            "The model service is unavailable. Usage may be estimated. Try again later or choose another model."
+        }
+        "provider_interrupted" => {
+            "The model’s reply was interrupted. Usage may be estimated. Try again to continue."
+        }
+        code if code.contains("overload") => {
+            "The model is overloaded right now. Try again in a moment."
+        }
+        code if code.contains("rate_limit") || code.contains("quota") => {
+            "The model’s rate limit was reached. Wait a minute or choose another model."
+        }
+        code if code == "provider_access"
+            || code.contains("auth")
+            || code.contains("permission")
+            || code.contains("api_key") =>
+        {
+            "Powermove couldn’t access this model. Choose another model or contact support."
+        }
+        code if code.contains("invalid_request") => {
+            "The model rejected this request. Remove attachments or start a new thread."
+        }
+        _ => "Aero didn’t get a complete reply. Try another model or contact Powermove support.",
     }
 }
 
-/// Error events inside a successful (2xx) server-sent stream, rewritten
-/// before the core reads them: the provider's own message can quote the
-/// prompt, a header or a key, and the core would show it as the reply
-/// (P1-6). The event keeps its place and an allowlisted category; its words
-/// are Powermove's. Other events pass through whole, each as soon as it ends.
 #[derive(Default)]
-pub(crate) struct SseGuard {
+struct SseGuard {
     pending: Vec<u8>,
+    frames: usize,
+    complete: bool,
+    repair: bool,
+    limited: bool,
+    retry_after: u64,
     /// Powermove's words for the error the stream carried.
-    pub(crate) failure: Option<String>,
+    failure: Option<String>,
 }
 impl SseGuard {
-    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+    fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.pending.extend_from_slice(bytes);
         let mut out = Vec::new();
         let end_of = |bytes: &[u8]| {
@@ -537,18 +695,13 @@ impl SseGuard {
         };
         while let Some(end) = end_of(&self.pending) {
             let event: Vec<u8> = self.pending.drain(..end).collect();
+            self.frames += 1;
             out.extend(self.event(&event));
+            if self.failure.is_some() || self.complete {
+                break;
+            }
         }
         out
-    }
-    /// What is left when the stream ends.
-    pub(crate) fn finish(&mut self) -> Vec<u8> {
-        let rest = std::mem::take(&mut self.pending);
-        if rest.is_empty() {
-            rest
-        } else {
-            self.event(&rest)
-        }
     }
     fn event(&mut self, raw: &[u8]) -> Vec<u8> {
         let text = String::from_utf8_lossy(raw);
@@ -558,6 +711,10 @@ impl SseGuard {
             .map(str::trim_start)
             .collect::<Vec<_>>()
             .join("\n");
+        if data.is_empty() {
+            return vec![];
+        }
+        self.complete = data.trim() == "[DONE]";
         if !data.contains("error") && !data.contains("response.failed") {
             return raw.to_vec();
         }
@@ -571,38 +728,27 @@ impl SseGuard {
                 .unwrap_or("")
                 .to_owned()
         };
-        let safe = match value["type"].as_str() {
-            Some("error") => {
-                let kind = if value["error"].is_object() {
-                    kind_of(&value["error"])
-                } else {
-                    kind_of(&value)
-                };
-                let (kind, words) = error_words(&kind);
-                self.failure = Some(words.into());
-                json!({"type":"error","code":kind,"message":words,
-                    "error":{"type":kind,"message":words}})
-            }
-            Some("response.failed") => {
-                let (kind, words) = error_words(&kind_of(&value["response"]["error"]));
-                self.failure = Some(words.into());
-                let mut safe = value.clone();
-                safe["response"]["error"] = json!({"code":kind,"message":words});
-                safe
-            }
+        let kind = match value["type"].as_str() {
+            Some("error") if !value["error"].is_object() => kind_of(&value),
+            Some("error") => kind_of(&value["error"]),
+            Some("response.failed") => kind_of(&value["response"]["error"]),
             None if value["error"].is_object() => {
-                let (kind, words) = error_words(&kind_of(&value["error"]));
-                self.failure = Some(words.into());
-                json!({"error":{"type":kind,"code":kind,"message":words}})
+                let code = kind_of(&value["error"]);
+                self.limited = code == "provider_rate_limit";
+                self.repair = self.limited
+                    || matches!(
+                        code.as_str(),
+                        "provider_invalid_request" | "provider_history" | "provider_context"
+                    );
+                self.retry_after = value["error"]["retryAfter"]
+                    .as_u64()
+                    .unwrap_or(if self.limited { 5 } else { 0 });
+                code
             }
             _ => return raw.to_vec(),
         };
-        let name = text
-            .lines()
-            .find_map(|line| line.strip_prefix("event:"))
-            .map(|name| format!("event: {}\n", name.trim()))
-            .unwrap_or_default();
-        format!("{name}data: {safe}\n\n").into_bytes()
+        self.failure = Some(error_words(&kind).into());
+        Vec::new()
     }
 }
 
