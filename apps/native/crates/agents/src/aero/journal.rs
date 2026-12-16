@@ -2,6 +2,7 @@
 //! folder): each prompt and steer before the core takes it (the open sets
 //! inputs_durable), and the project context the next turn's delta is
 //! measured against.
+use crate::continuation_guard::host_sections_at;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
@@ -21,14 +22,18 @@ pub(super) struct Retry {
 }
 
 impl Retry {
+    /// The request, then the directions it was given, then what the host
+    /// added after the person's words.
     pub fn text(&self) -> String {
         if self.steers.is_empty() {
             return self.prompt.clone();
         }
+        let at = host_sections_at(&self.prompt);
         format!(
-            "{}\n\nAdditional instructions from the interrupted turn, in order:\n{}\n\nContinue from the current project state. Do not repeat completed edits.",
-            self.prompt,
-            self.steers.join("\n\n")
+            "{}\n\nAdditional instructions from the interrupted turn, in order:\n{}\n\nContinue from the current project state. Do not repeat completed edits.{}",
+            &self.prompt[..at],
+            self.steers.join("\n\n"),
+            &self.prompt[at..]
         )
     }
 }
@@ -38,9 +43,21 @@ impl Journal {
         Self { dir: dir.into() }
     }
 
+    /// An interrupted turn asked again, from its request or its last steer,
+    /// by the person's words: what the host adds after them (the project's
+    /// state and memory) is the current one, never the interrupted turn's.
     pub fn retry(&self, prompt: &str) -> Result<Retry, String> {
+        let words = |text: &str| text[..host_sections_at(text)].trim().to_owned();
+        let asked = words(prompt);
+        let now = &prompt[host_sections_at(prompt)..];
         Ok(read::<Retry>(&self.dir, "retry.json")?
-            .filter(|r| r.prompt == prompt || r.steers.last().is_some_and(|s| s == prompt))
+            .filter(|r| {
+                words(&r.prompt) == asked || r.steers.last().is_some_and(|s| words(s) == asked)
+            })
+            .map(|r| Retry {
+                prompt: format!("{}{now}", &r.prompt[..host_sections_at(&r.prompt)]),
+                steers: r.steers,
+            })
             .unwrap_or_else(|| Retry {
                 prompt: prompt.into(),
                 steers: vec![],
@@ -178,6 +195,39 @@ mod tests {
         assert_eq!(
             journal.retry("Edit the opening").unwrap().text(),
             "Edit the opening"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_retry_finds_its_turn_by_the_persons_words_and_carries_todays_memory() {
+        let dir = std::env::temp_dir().join(format!("aero-retry-words-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let journal = Journal::new(&dir);
+        let memory = |note: &str| {
+            format!("\n\nPROJECT MEMORY (kept for this project)\nRules:\n- {note} [m1]")
+        };
+        let mut retry = journal
+            .retry(&format!(
+                "Edit the opening{}",
+                memory("Keep the guitar bed")
+            ))
+            .unwrap();
+        retry.steers.push("Make it shorter".into());
+        journal.save_retry(&retry).unwrap();
+        // Try Again on the last steer: memory is added to it now, and the
+        // note was edited since.
+        let again = journal
+            .retry(&format!("Make it shorter{}", memory("Keep the piano bed")))
+            .unwrap();
+        let text = again.text();
+        assert!(text.starts_with("Edit the opening\n\nAdditional instructions"));
+        assert!(text.ends_with(&memory("Keep the piano bed")));
+        assert!(!text.contains("guitar"));
+        assert!(text.contains("Make it shorter"));
+        assert_eq!(
+            crate::continuation_guard::user_brief(&text),
+            text[..text.find("\n\nPROJECT MEMORY").unwrap()].trim()
         );
         fs::remove_dir_all(dir).unwrap();
     }
