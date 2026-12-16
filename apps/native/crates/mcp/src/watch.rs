@@ -1151,6 +1151,7 @@ pub fn watch(
     let mut sound: Option<Sound> = None;
     let mut no_sound: Option<String> = None;
     let mut unread = false;
+    let mut silent_clip = false;
     if !ask.sound {
         no_sound = Some("sound: false was asked".into());
     } else if let Some(why) = &target.silent {
@@ -1176,12 +1177,42 @@ pub fn watch(
                     }
                     .into(),
                 );
+                silent_clip = target.kind == Kind::Clip;
             }
             Ok(s) => sound = Some(s),
             Err(e) => {
                 unread = true;
                 no_sound = Some(format!("its sound couldn't be read ({})", e.message.trim_end_matches('.')));
             }
+        }
+    }
+    // A clip silent in the cut whose file sounds where it plays: what its
+    // file holds there is said, its words too, unheard in the cut.
+    let mut silent_file: Option<&str> = None;
+    if silent_clip && !cut_off {
+        let file = fallback_voices(&target, &plan);
+        let window = file.iter().flat_map(|v| v.runs.iter().flatten()).fold(None, |w: Option<[f64; 2]>, [_, m]| {
+            Some(w.map_or([*m, *m], |[a, b]| [a.min(*m), b.max(*m)]))
+        });
+        if let Some([a, b]) = window.filter(|[a, b]| b - a >= 0.05) {
+            let request = MediaRequest { layer: None, arguments: json!({}), ..target.request.clone() };
+            let read = engine.sound(&SoundRequest { request, start: a, end: b, rate: SOUND_RATE, stop: stop.clone() });
+            cut_off |= stop.now();
+            if let (Ok(f), false) = (read, cut_off) {
+                silent_file = if !f.speech.is_empty() {
+                    Some("speech")
+                } else if sounds(&f) {
+                    Some("sound")
+                } else {
+                    None
+                };
+            }
+        }
+        if let (Some(what), Some(why)) = (silent_file, no_sound.as_mut()) {
+            why.push_str(&format!(
+                "; its file has {what} where the clip plays, unheard in the cut{}",
+                if what == "speech" { " (what it says is the transcript)" } else { "" }
+            ));
         }
     }
     let mut audio: Option<(Vec<u8>, f64)> = None;
@@ -1255,6 +1286,7 @@ pub fn watch(
         Some(s) if !s.voices.is_empty() => s.voices.clone(),
         Some(_) => fallback_voices(&target, &plan),
         None if unread && target.kind != Kind::Composition => fallback_voices(&target, &plan),
+        None if silent_file == Some("speech") => fallback_voices(&target, &plan),
         None => vec![],
     };
     if cut_off {

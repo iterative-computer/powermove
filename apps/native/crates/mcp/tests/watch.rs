@@ -48,6 +48,8 @@ struct Footage {
     /// How long each stalled draw took to be stopped.
     stalls: Mutex<Vec<Duration>>,
     unnamed: AtomicBool,
+    /// Its clip muted in the cut: the mix plays nothing of it.
+    muted: AtomicBool,
     broken: AtomicBool,
     /// Called as it draws a media file's frames or sheet.
     drawing: Mutex<Option<Box<dyn Fn() + Send>>>,
@@ -159,6 +161,8 @@ impl EngineHook for Footage {
         };
         let (voices, sounds) = if self.unnamed.load(Ordering::Relaxed) && !media {
             (vec![], true)
+        } else if self.muted.load(Ordering::Relaxed) && !media {
+            (vec![], false)
         } else {
             (voices.clone(), !voices.is_empty())
         };
@@ -589,6 +593,28 @@ fn a_watch_reads_no_transcript_of_media_relinked_during_it() {
     assert_eq!(w["transcript"], json!([]), "{w}");
     assert!(w["why"].as_str().unwrap().contains("relinked"), "{w}");
     assert!(f.speech.asked.lock().unwrap().is_empty(), "the relinked file wasn't transcribed");
+}
+
+/// A clip muted in the cut whose file speaks where it plays says so, with
+/// what its file says there (read where the clip plays, in composition
+/// time), unheard in the cut.
+#[test]
+fn a_muted_clip_says_what_its_file_says_where_it_plays() {
+    let f = Fixture::new(None);
+    f.engine.muted.store(true, Ordering::Relaxed);
+    let (content, reply) = f.run(CODEX, "return await pm.watch(\"clip\" as LayerId, { start: 2, end: 6 });");
+    let w = &reply["value"];
+    assert!(of_type(&content, "audio").is_empty(), "{w}");
+    assert_eq!(w["heard"], "transcript", "{w}");
+    assert_eq!(
+        w["why"],
+        "the clip plays no sound of its own (its sound is off, muted, or on a separate audio layer); its file has speech where the clip plays, unheard in the cut (what it says is the transcript)"
+    );
+    assert_eq!(w["transcript"][0], json!({"start":2.5,"end":3.4,"text":"Can I borrow it?"}), "{w}");
+    let heard = f.engine.heard.lock().unwrap();
+    let file = heard.last().unwrap();
+    assert!(file.request.layer.is_none(), "its file");
+    assert!(file.start.abs() < 1e-6 && (file.end - 4.).abs() < 1e-6, "where the clip plays: {:?}", (file.start, file.end));
 }
 
 /// Arguments say what they take, in their units.
