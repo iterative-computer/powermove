@@ -120,8 +120,16 @@ impl Controller {
         self.sync_pages();
         cx.notify();
     }
-    /// Closes page `id`: what it showed over comes back.
+    /// Closes page `id`: what it showed over comes back. A storyboard whose
+    /// last edits can't be written stays open and asks first.
     pub(crate) fn close_tab_page(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.hold_unsaved_page(id, cx) {
+            return;
+        }
+        self.close_page_now(id, cx);
+    }
+    /// Closes page `id` as it stands.
+    pub(crate) fn close_page_now(&mut self, id: &str, cx: &mut Context<Self>) {
         self.pages.close(id);
         if id == "store" {
             self.store = None;

@@ -387,6 +387,9 @@ pub struct Controller {
     pub(crate) store: Option<Entity<crate::store_window::StoreWindow>>,
     /// The storyboards open in the strip, by page id (`storyboards.rs`).
     pub(crate) storyboards: std::collections::HashMap<String, crate::storyboards::Page>,
+    /// The person chose to close this window (or quit) without the
+    /// storyboard edits that couldn't be written.
+    pub(crate) storyboards_let_go: bool,
     /// A page was drawn last frame.
     pub(crate) page_drawn: bool,
     /// A restored window is checking whether its project reopens.
@@ -1896,6 +1899,7 @@ impl Controller {
             pages: Default::default(),
             store: None,
             storyboards: Default::default(),
+            storyboards_let_go: false,
             page_drawn: false,
             reopening: false,
             restoring: false,
@@ -5848,6 +5852,8 @@ impl Controller {
             "duplicateStoryboard" => self.duplicate_storyboard(cx),
             "trashStoryboard" => self.trash_storyboard(cx),
             "storyboard.createProject" => self.create_project_from_shown_storyboard(cx),
+            // A storyboard card's Open, in the Agent panel.
+            "storyboard.open" => self.open_linked_storyboard(&cmd.args, cx),
             // A mounted page tab (a mash's page bar, Resolve's) switches to
             // its workspace, as the script's pm.workspace.activate does; a
             // mounted panel button (Resolve's interface toolbar: Media Pool,

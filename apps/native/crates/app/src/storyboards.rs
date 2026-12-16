@@ -88,6 +88,76 @@ pub(crate) fn title(id: &str) -> Option<String> {
     Some(path.file_stem()?.to_string_lossy().replace(':', "/"))
 }
 
+/// The file of the storyboard a project was made from: `path` while the
+/// board there is still the one with `id`, else the library's board with
+/// that id (moved or renamed since). A link with no id goes by its path.
+/// Reads files: off the main thread.
+pub(crate) fn linked_file(path: &Path, id: &str, folder: &Path) -> Option<PathBuf> {
+    let here = crate::storyboard_store::listed(path);
+    if here.is_some_and(|board| id.is_empty() || board.id == id) {
+        return Some(path.to_owned());
+    }
+    if id.is_empty() {
+        return None;
+    }
+    crate::storyboard_store::library(folder)
+        .into_iter()
+        .find(|board| board.id == id)
+        .map(|board| board.path)
+}
+
+/// What closes over storyboards whose last edits couldn't be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Closing {
+    Page,
+    Window,
+    Quit,
+}
+
+/// The person's answer about storyboards that couldn't be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unsaved {
+    TryAgain,
+    Cancel,
+    LetGo,
+}
+
+/// The question for storyboards whose last edits couldn't be written as
+/// `closing` closes them: each one's name, with why.
+pub(crate) fn unsaved_alert(unsaved: &[(String, String)], closing: Closing) -> crate::alert::Alert<Unsaved> {
+    use crate::alert::{Alert, Button, Key};
+    let verb = if closing == Closing::Quit { "quit" } else { "close" };
+    let (message, informative) = match unsaved {
+        [(name, why)] => (
+            format!("“{name}” couldn’t be saved."),
+            format!(
+                "{why}\n\nIts latest changes are only in Powermove. Try again once its folder can be written to, or {verb} and lose them."
+            ),
+        ),
+        many => (
+            format!("{} storyboards couldn’t be saved.", many.len()),
+            format!(
+                "{}\n\nTheir latest changes are only in Powermove. Try again once their folders can be written to, or {verb} and lose them.",
+                many.iter()
+                    .map(|(name, why)| format!("“{name}”: {why}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        ),
+    };
+    let let_go = if closing == Closing::Quit { "Quit Without Saving" } else { "Close Without Saving" };
+    Alert::new(
+        message,
+        informative,
+        vec![
+            Button::new("Try Again", Unsaved::TryAgain).default(),
+            Button::new("Cancel", Unsaved::Cancel).key(Key::Escape),
+            Button::new(let_go, Unsaved::LetGo).destructive(),
+        ],
+    )
+    .critical()
+}
+
 impl Controller {
     /// File ▸ New Storyboard and Home's Create menu.
     pub(crate) fn new_storyboard(&mut self, cx: &mut Context<Self>) {
@@ -137,6 +207,132 @@ impl Controller {
                     v.storyboard_notice(format!("Couldn’t open “{name}”: {e}"), cx);
                 }
             });
+        })
+        .detach();
+    }
+
+    /// A storyboard card's Open, in the Agent panel: the board the project
+    /// was made from (`args`: its file, id and name), found by its id once
+    /// its file has moved or another board has taken its name.
+    pub(crate) fn open_linked_storyboard(&mut self, args: &[serde_json::Value], cx: &mut Context<Self>) {
+        let arg = |i: usize| args.get(i).and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+        let (path, id, name) = (PathBuf::from(arg(0)), arg(1), arg(2));
+        let open = crate::storyboard_store::open_boards(cx)
+            .into_iter()
+            .find(|board| !id.is_empty() && board.read(cx).doc().id.as_str() == id);
+        if let Some(board) = open {
+            self.show_board(board, cx);
+            return;
+        }
+        let name = match name.trim() {
+            "" => path.file_stem().map(|s| s.to_string_lossy().replace(':', "/")).unwrap_or_default(),
+            name => name.to_owned(),
+        };
+        let folder = crate::document_paths::save_folder(&self.profile);
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { linked_file(&path, &id, &folder) })
+                .await;
+            let _ = this.update(cx, |v, cx| match found {
+                Some(path) => v.open_storyboard(path, cx),
+                None => v.storyboard_notice(
+                    format!("Couldn’t open “{name}”: it was moved out of the library or deleted."),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    /// This window's storyboards (`only`: one page's) write their last
+    /// edits now: each that couldn't, by name, with why.
+    fn unsaved_storyboards(&mut self, only: Option<&str>, cx: &mut Context<Self>) -> Vec<(String, String)> {
+        let boards: Vec<_> = self
+            .storyboards
+            .iter()
+            .filter(|(id, _)| only.is_none_or(|only| only == id.as_str()))
+            .map(|(_, page)| page.board.clone())
+            .collect();
+        boards
+            .into_iter()
+            .filter_map(|board| {
+                board.update(cx, |b, _| b.flush().err().map(|e| (b.name().to_owned(), e.to_string())))
+            })
+            .collect()
+    }
+
+    /// Whether the storyboard page `id` stays open because its last edits
+    /// couldn't be written: a sheet asks to try again, keep it, or close it
+    /// and lose them.
+    pub(crate) fn hold_unsaved_page(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let unsaved = self.unsaved_storyboards(Some(id), cx);
+        if unsaved.is_empty() {
+            return false;
+        }
+        let id = id.to_owned();
+        self.ask_unsaved(&unsaved, Closing::Page, cx, move |v, answer, cx| match answer {
+            Unsaved::TryAgain => v.close_tab_page(&id, cx),
+            Unsaved::LetGo => v.close_page_now(&id, cx),
+            Unsaved::Cancel => {}
+        });
+        true
+    }
+
+    /// Before this window closes, or the app quits, its storyboards write
+    /// their last edits. One that can't holds the close and asks; once the
+    /// person lets them go, nothing holds it. Closing only the project
+    /// leaves the storyboards open, and a quit signal never comes here.
+    pub(crate) fn hold_unsaved_storyboards(
+        &mut self,
+        intent: crate::lifecycle::Intent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::lifecycle::Intent;
+        let closing = match intent {
+            _ if self.storyboards_let_go => return false,
+            Intent::Window => Closing::Window,
+            Intent::Quit => Closing::Quit,
+            Intent::Project => return false,
+        };
+        let unsaved = self.unsaved_storyboards(None, cx);
+        if unsaved.is_empty() {
+            return false;
+        }
+        if intent == Intent::Quit {
+            crate::quit_limit::cancel();
+            self.bring_forward();
+        }
+        self.ask_unsaved(&unsaved, closing, cx, move |v, answer, cx| match answer {
+            Unsaved::TryAgain => v.request_close(intent, cx),
+            Unsaved::LetGo => {
+                v.storyboards_let_go = true;
+                v.request_close(intent, cx);
+            }
+            Unsaved::Cancel if intent == Intent::Quit => crate::lifecycle::cancel_quit(cx),
+            Unsaved::Cancel => {}
+        });
+        true
+    }
+
+    /// Asks about `unsaved` on this window and runs `then` with the answer
+    /// (a dismissed sheet is Cancel). A question already on the window is
+    /// answered first: nothing more is asked over it.
+    fn ask_unsaved(
+        &mut self,
+        unsaved: &[(String, String)],
+        closing: Closing,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Unsaved, &mut Context<Self>) + 'static,
+    ) {
+        let window = self.host.borrow().window.clone();
+        if window.attachedSheet().is_some() {
+            return;
+        }
+        let answer = unsaved_alert(unsaved, closing).sheet(&window);
+        cx.spawn(async move |this, cx| {
+            let answer = answer.recv().await.ok().flatten().unwrap_or(Unsaved::Cancel);
+            let _ = this.update(cx, |v, cx| then(v, answer, cx));
         })
         .detach();
     }
@@ -436,6 +632,47 @@ mod tests {
         assert!(is_storyboard(path));
         assert!(is_storyboard(Path::new("/a/B.PMSTORYBOARD")));
         assert!(!is_storyboard(Path::new("/a/B.pmv")));
+    }
+
+    fn write_board(path: &Path, id: &str) {
+        let json = format!(r#"{{"format":"powermove.storyboard","version":1,"id":"{id}","name":"Ent"}}"#);
+        std::fs::write(path, json).unwrap();
+    }
+
+    #[test]
+    fn a_card_finds_its_board_where_it_was_or_by_its_id_once_it_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let was = dir.path().join("Ent.pmstoryboard");
+        write_board(&was, "ent00001");
+        assert_eq!(linked_file(&was, "ent00001", dir.path()).as_deref(), Some(was.as_path()));
+        // Renamed in Finder: found by its id.
+        let now = dir.path().join("Ent Final.pmstoryboard");
+        std::fs::rename(&was, &now).unwrap();
+        assert_eq!(linked_file(&was, "ent00001", dir.path()).as_deref(), Some(now.as_path()));
+        // Another board took its old name: still the one with its id.
+        write_board(&was, "other001");
+        assert_eq!(linked_file(&was, "ent00001", dir.path()).as_deref(), Some(now.as_path()));
+        // A card with no id goes by its path; a board that's gone is none.
+        assert_eq!(linked_file(&was, "", dir.path()).as_deref(), Some(was.as_path()));
+        std::fs::remove_file(&now).unwrap();
+        assert_eq!(linked_file(&now, "ent00001", dir.path()), None);
+    }
+
+    #[test]
+    fn a_storyboard_that_couldnt_be_saved_asks_before_it_closes() {
+        let one = vec![("Ent".to_owned(), "The storyboard could not be read or written: Permission denied (os error 13).".to_owned())];
+        let alert = unsaved_alert(&one, Closing::Page);
+        assert_eq!(alert.message, "“Ent” couldn’t be saved.");
+        assert!(alert.informative.starts_with("The storyboard could not be read or written"), "{}", alert.informative);
+        assert!(alert.informative.ends_with("or close and lose them."), "{}", alert.informative);
+        assert_eq!(alert.labels(), ["Try Again", "Cancel", "Close Without Saving"]);
+        assert!(alert.critical && alert.buttons[0].default && alert.buttons[2].destructive);
+        let two = vec![one[0].clone(), ("Opening".to_owned(), "No space left.".to_owned())];
+        let alert = unsaved_alert(&two, Closing::Quit);
+        assert_eq!(alert.message, "2 storyboards couldn’t be saved.");
+        assert!(alert.informative.contains("“Opening”: No space left."), "{}", alert.informative);
+        assert!(alert.informative.ends_with("or quit and lose them."), "{}", alert.informative);
+        assert_eq!(alert.labels(), ["Try Again", "Cancel", "Quit Without Saving"]);
     }
 
     #[test]
