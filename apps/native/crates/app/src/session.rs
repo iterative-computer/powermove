@@ -2155,13 +2155,18 @@ impl Controller {
     /// on unless turned off).
     fn reopen_restored(&mut self, cx: &mut Context<Self>) {
         // The pages open in this window's strip at the last quit open again,
-        // behind the project.
+        // behind the project; a storyboard that showed over it shows again.
         let pages = std::mem::take(&mut self.host.borrow_mut().restored_pages);
+        let shown = self.host.borrow_mut().restored_shown_page.take();
         if !pages.is_empty() {
             for page in &pages {
                 self.pages.open(page);
             }
             self.pages.leave();
+            if let Some(id) = shown.filter(|id| pages.contains(id) && crate::storyboards::path_of(id).is_some()) {
+                self.pages.open(&id);
+                self.storyboard_shown(&id);
+            }
             self.sync_pages();
         }
         let Some((project, keep)) = self.host.borrow().restored_project.clone() else {

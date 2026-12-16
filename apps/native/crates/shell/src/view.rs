@@ -1754,6 +1754,7 @@ impl Editor {
             tab_group: host.tab_leader(),
             tab_index: host.tab_index(),
             pages: host.page_ids(),
+            shown_page: host.shown_page(),
             fullscreen: host.is_fullscreen(),
             name: (!self.project.is_empty()).then(|| host.shown_project_name()).flatten(),
         })
@@ -9683,6 +9684,7 @@ mod tests {
                 tab_group: None,
                 tab_index: 0,
                 pages: vec![],
+                shown_page: None,
                 fullscreen: false,
                 name: None,
             });

@@ -9413,6 +9413,8 @@ pub struct Host {
     /// The pages (Settings, the Store) open in this window's strip at the
     /// last quit, which open again behind the project.
     pub restored_pages: Vec<String>,
+    /// The one of them that showed over the project at the last quit.
+    pub restored_shown_page: Option<String>,
     /// The restored project's name as the window last showed it.
     pub restored_name: Option<String>,
     menu_state: RefCell<Option<MenuState>>,
@@ -9664,6 +9666,7 @@ impl Host {
             restored_project: None,
             restored_front: false,
             restored_pages: Vec::new(),
+            restored_shown_page: None,
             restored_name: None,
             menu_state: RefCell::new(None),
             sheet: RefCell::new(None),
