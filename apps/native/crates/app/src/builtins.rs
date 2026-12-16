@@ -1748,6 +1748,10 @@ impl Controller {
             self.font_picked("");
         }
     }
+    /// The Agent menu waits for its answer.
+    pub(crate) fn agent_menu_waiting(&self) -> bool {
+        self.builtins.agent_pick.is_some()
+    }
     /// The Agent menu's answer: a row's value, or none when it closed unchosen.
     pub fn agent_picked(&mut self, index: &str) {
         if let Some((runtime, id, values, _)) = self.builtins.agent_pick.take() {

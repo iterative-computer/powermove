@@ -1,0 +1,1174 @@
+//! Powermove Storyboard's AI. The bar's AI button opens the Agent
+//! composer's model picker: the harnesses' rail, the models the chosen one
+//! runs under their account headings, then the board's image models under
+//! Images (each one Powermove can't run greyed under why); a model with
+//! reasoning levels lists them next. A choice is saved in the board as one
+//! undo step, and the bar names it at once; a board that chose none names
+//! the model the agent setting's harness runs.
+//!
+//! A frame's AI button redraws it: the frame alone is pictured, and sent
+//! with a prompt made of its words to the board's image model (Aero's
+//! catalogue through the Powermove Cloud Worker, or ChatGPT through Codex);
+//! the image lands over the frame. Generate Image… lands one at the view's
+//! centre. Images are saved beside the board, and every wait runs off the
+//! main thread.
+use crate::session::Controller;
+use gpui::*;
+use pm_agents::{
+    Provider as Harness,
+    account::Model,
+    imagegen::{self, Code, Failure, Generated as Made, ImageModel, Request},
+};
+use pm_builtins::AgentPicker;
+use pm_storyboard::{Document, Generated, Id, Media, ModelChoice, Op, Provider};
+use pm_storyboard_view::{Canvas, CanvasEvent, ai, board::Author, camera::Rect};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// The harnesses, as the composer's rail names them.
+const HARNESSES: [(Harness, &str); 3] =
+    [(Harness::Aero, "Aero"), (Harness::Claude, "Claude Code"), (Harness::Chatgpt, "Codex")];
+/// The account headings' order in the picker.
+const HEADINGS: [&str; 6] = ["Powermove", "ChatGPT", "OpenAI API key", "Claude", "Anthropic API key", "Development"];
+/// The development switch's demo model.
+const FAKE_MODEL: &str = "fake/model";
+/// What Generate Image… makes: a frame of film.
+const GENERATE_ASPECT: &str = "16:9";
+/// A redraw's picture: the frame this many pixels on its long side.
+const REDRAW_PIXELS: f64 = 2048.;
+/// How long a redraw waits for its picture to be painted.
+const PICTURE_WAIT: Duration = Duration::from_secs(60);
+/// While Powermove is still making an image, or took too long to answer, it
+/// is collected again with the same request id (never paid for twice): at
+/// most this many times, after the wait it asks for, else a minute.
+const COLLECTS: u32 = 2;
+const COLLECT_AFTER: Duration = Duration::from_secs(60);
+/// How long the catalogue's image models are kept before they are read again.
+const IMAGES_KEPT: Duration = Duration::from_secs(300);
+
+/// The storyboard AI in one window.
+#[derive(Default)]
+pub(crate) struct Ai {
+    canvases: Vec<Attached>,
+    pick: Option<Pick>,
+    picks: u64,
+    jobs: Vec<Job>,
+    images: Images,
+    /// What the agent setting's harness runs, as last read: its harness,
+    /// the accounts' revision it was read at, and its label.
+    default: Option<(Harness, u64, Option<String>)>,
+}
+
+struct Attached {
+    canvas: WeakEntity<Canvas>,
+    _events: Subscription,
+}
+
+/// The picker while it is open.
+struct Pick {
+    id: u64,
+    canvas: WeakEntity<Canvas>,
+    /// The harness whose card shows.
+    harness: Harness,
+    /// The model whose reasoning levels show instead of the card.
+    levels: Option<Model>,
+    /// Each row's value.
+    values: Vec<String>,
+}
+
+/// A redraw or an image being made: its canvas, what it is (the frame, or
+/// the new image's id) and its stop.
+struct Job {
+    canvas: EntityId,
+    work: Id,
+    stop: Arc<AtomicBool>,
+}
+
+/// What the AI is asked for and where it shows on the canvas.
+struct Work {
+    /// The frame redrawn, or the image made.
+    id: Id,
+    /// Where a made image will land; none for a redraw.
+    place: Option<Rect>,
+    /// Where the image lands when its frame went while it was redrawn.
+    area: Rect,
+    prompt: String,
+    /// The new image's id (its file is named for it).
+    image: Id,
+}
+
+/// The catalogue's image models, as far as they have been read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum Images {
+    #[default]
+    Unread,
+    Reading,
+    Listed(Vec<ImageModel>, Instant),
+    Failed(String, Instant),
+}
+
+/// What the picker shows for one harness: how it stands, the board's
+/// choice, and how images can be made.
+pub(crate) struct Facts<'a> {
+    pub harness: Harness,
+    pub picker: &'a AgentPicker,
+    /// The model that runs when the board names none.
+    pub shown: Option<&'a str>,
+    pub chosen: Option<&'a ModelChoice>,
+    pub images: &'a Images,
+    /// Why ChatGPT can't make images now, or none when it can.
+    pub chatgpt: Option<String>,
+}
+
+/// An image the AI made, saved beside the board.
+struct Saved {
+    path: PathBuf,
+    made: Made,
+    width: u32,
+    height: u32,
+    bytes: u64,
+}
+
+impl Controller {
+    /// The canvas of a storyboard page, every time the page draws: its AI's
+    /// events come here, and the bar names the AI the board would use.
+    pub(crate) fn attach_storyboard_ai(&mut self, canvas: &Entity<Canvas>, cx: &mut Context<Self>) {
+        let ai = &mut self.storyboard_ai;
+        ai.canvases.retain(|a| a.canvas.upgrade().is_some());
+        if !ai.canvases.iter().any(|a| *canvas == a.canvas) {
+            let events = cx.subscribe(canvas, |v, canvas, event: &CanvasEvent, cx| v.storyboard_ai_event(&canvas, event, cx));
+            ai.canvases.push(Attached { canvas: canvas.downgrade(), _events: events });
+            let label = ai.default.as_ref().and_then(|d| d.2.clone());
+            canvas.update(cx, |c, cx| c.set_default_model(label, cx));
+        }
+        self.follow_storyboard_ai(cx);
+    }
+
+    /// The agent setting or a sign-in changed: each board that chose no AI
+    /// names the one it would use now.
+    pub(crate) fn follow_storyboard_ai(&mut self, cx: &mut Context<Self>) {
+        let Some(runtime) = self.builtins.runtime.clone() else { return };
+        let harness = self.agent_harness();
+        let revision = runtime.agent_accounts().map_or(0, |a| a.revision());
+        if self.storyboard_ai.default.as_ref().is_some_and(|d| d.0 == harness && d.1 == revision) {
+            return;
+        }
+        let picker = runtime.agent_picker(harness);
+        let label = default_model(&picker.models)
+            .map(|m| chooser_name(&picker.models, m))
+            .or_else(|| Some(harness_name(harness).to_owned()));
+        self.storyboard_ai.default = Some((harness, revision, label.clone()));
+        for canvas in self.storyboard_ai.canvases.iter().filter_map(|a| a.canvas.upgrade()) {
+            canvas.update(cx, |c, cx| c.set_default_model(label.clone(), cx));
+        }
+    }
+
+    /// The harness the person chose for agents (Settings), Aero by default.
+    fn agent_harness(&self) -> Harness {
+        let state = self.kernel.state();
+        harness_named(state.settings.get("agentProvider").and_then(|v| v.as_str()).unwrap_or("aero"))
+    }
+
+    fn storyboard_ai_event(&mut self, canvas: &Entity<Canvas>, event: &CanvasEvent, cx: &mut Context<Self>) {
+        match event {
+            CanvasEvent::Model { anchor } => self.open_storyboard_picker(canvas, *anchor, cx),
+            CanvasEvent::Redraw(frame) => self.redraw(canvas, *frame, cx),
+            CanvasEvent::Generate { at, prompt } => self.generate_image(canvas, *at, prompt, cx),
+            CanvasEvent::Stop(work) => self.stop_ai(canvas, *work, cx),
+            CanvasEvent::Library | CanvasEvent::Notice(_) => {}
+        }
+    }
+
+    // The picker.
+
+    fn open_storyboard_picker(&mut self, canvas: &Entity<Canvas>, anchor: Bounds<Pixels>, cx: &mut Context<Self>) {
+        // A composer menu still waiting is answered: this picker replaces it.
+        self.agent_picked("");
+        let doc = canvas.read(cx).board().read(cx).shared();
+        let harness = doc.model.as_ref().map_or_else(|| self.agent_harness(), |m| harness_named(m.provider.name()));
+        self.storyboard_ai.picks += 1;
+        let id = self.storyboard_ai.picks;
+        self.storyboard_ai.pick = Some(Pick { id, canvas: canvas.downgrade(), harness, levels: None, values: Vec::new() });
+        self.read_image_models(cx);
+        let Some(request) = self.picker_request(cx) else {
+            self.storyboard_ai.pick = None;
+            return;
+        };
+        let rect = pm_shell::layout::Rect {
+            x: f32::from(anchor.origin.x),
+            y: f32::from(anchor.origin.y),
+            w: f32::from(anchor.size.width),
+            h: f32::from(anchor.size.height),
+        };
+        let spec = pm_shell::ChooserSpec::from_request(&request);
+        self.host.borrow_mut().open_chooser(None, rect, spec, Some(format!("dismissStoryboardPicker:{id}")));
+    }
+
+    /// The open picker's request (`ChooserSpec`'s), its rows' values kept for
+    /// the choice.
+    fn picker_request(&mut self, cx: &App) -> Option<Value> {
+        let runtime = self.builtins.runtime.clone()?;
+        let pick = self.storyboard_ai.pick.as_ref()?;
+        let canvas = pick.canvas.upgrade()?;
+        let doc = canvas.read(cx).board().read(cx).shared();
+        let (request, values) = match &pick.levels {
+            Some(model) => levels(model, doc.model.as_ref()),
+            None => {
+                let picker = runtime.agent_picker(pick.harness);
+                let chatgpt = runtime.agent_picker(Harness::Chatgpt);
+                let facts = Facts {
+                    harness: pick.harness,
+                    picker: &picker,
+                    shown: default_model(&picker.models).map(|m| m.id.as_str()),
+                    chosen: doc.model.as_ref(),
+                    images: &self.storyboard_ai.images,
+                    chatgpt: (chatgpt.connection != "connected").then(|| "Sign in to ChatGPT in Settings › Providers to make images with it.".to_owned()),
+                };
+                picker_rows(&facts)
+            }
+        };
+        self.storyboard_ai.pick.as_mut()?.values = values;
+        Some(request)
+    }
+
+    /// The open picker's rows again, in place (a harness chosen, the image
+    /// models read); false when it closed.
+    fn refresh_storyboard_picker(&mut self, cx: &App) -> bool {
+        let Some(request) = self.picker_request(cx) else { return false };
+        let spec = pm_shell::ChooserSpec::from_request(&request);
+        let shown = self.host.borrow_mut().update_chooser(spec, None);
+        if !shown {
+            self.storyboard_ai.pick = None;
+        }
+        shown
+    }
+
+    /// The picker closed unchosen.
+    pub(crate) fn dismiss_storyboard_picker(&mut self, id: u64) {
+        if self.storyboard_ai.pick.as_ref().is_some_and(|p| p.id == id) {
+            self.storyboard_ai.pick = None;
+        }
+    }
+
+    /// A row of the picker was chosen: false when the open menu is the
+    /// composer's, whose choice it is.
+    pub(crate) fn storyboard_picked(&mut self, index: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.agent_menu_waiting() {
+            self.storyboard_ai.pick = None;
+            return false;
+        }
+        let Some(pick) = self.storyboard_ai.pick.as_ref() else { return false };
+        let value = index.parse::<usize>().ok().and_then(|i| pick.values.get(i).cloned()).unwrap_or_default();
+        let (harness, canvas) = (pick.harness, pick.canvas.upgrade());
+        let (kind, rest) = value.split_once(':').unwrap_or((value.as_str(), ""));
+        let Some(runtime) = self.builtins.runtime.clone() else { return true };
+        let Some(canvas) = canvas else {
+            self.storyboard_ai.pick = None;
+            return true;
+        };
+        let doc = canvas.read(cx).board().read(cx).shared();
+        match kind {
+            "harness" => {
+                if let Some(pick) = self.storyboard_ai.pick.as_mut() {
+                    pick.harness = harness_named(rest);
+                }
+                self.refresh_storyboard_picker(cx);
+            }
+            "model" => {
+                let models = runtime.agent_picker(harness).models;
+                let Some(model) = models.iter().find(|m| m.id == rest) else { return true };
+                let choice = model_choice(doc.model.as_ref(), harness, model, &chooser_name(&models, model));
+                self.save_storyboard_model(&canvas, choice, cx);
+                if model.efforts.len() > 1 {
+                    if let Some(pick) = self.storyboard_ai.pick.as_mut() {
+                        pick.levels = Some(model.clone());
+                    }
+                    self.refresh_storyboard_picker(cx);
+                } else {
+                    self.storyboard_ai.pick = None;
+                }
+            }
+            "effort" => {
+                self.storyboard_ai.pick = None;
+                if let Some(choice) = doc.model.clone() {
+                    self.save_storyboard_model(&canvas, ModelChoice { effort: Some(rest.to_owned()), ..choice }, cx);
+                }
+            }
+            "image" => {
+                self.storyboard_ai.pick = None;
+                let picker = runtime.agent_picker(harness);
+                let choice = image_choice(doc.model.as_ref(), harness, &picker.models, rest);
+                if let Some(choice) = choice {
+                    self.save_storyboard_model(&canvas, choice, cx);
+                }
+            }
+            other => {
+                self.storyboard_ai.pick = None;
+                match other {
+                    "providers" | "account" => {
+                        self.builtins.settings_page = Some(if other == "account" { "account" } else { "providers" }.into());
+                        self.show_builtin("settings", window, cx);
+                    }
+                    "subscribe" => crate::cloud::subscribe_offered(cx),
+                    "retry" => {
+                        if let Some(accounts) = runtime.agent_accounts() {
+                            accounts.refresh(harness);
+                        }
+                    }
+                    "signInPage" => {
+                        if let Some(Err(why)) = runtime.agent_accounts().map(|a| a.open_sign_in(harness)) {
+                            canvas.update(cx, |c, cx| c.notice(why, cx));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
+    /// Saves the board's AI, one undo step; the bar names it at once.
+    fn save_storyboard_model(&mut self, canvas: &Entity<Canvas>, choice: ModelChoice, cx: &mut Context<Self>) {
+        let board = canvas.read(cx).board().clone();
+        if board.read(cx).doc().model.as_ref() == Some(&choice) {
+            return;
+        }
+        let saved = board.update(cx, |b, cx| b.apply(&[Op::Model { model: Some(choice) }], Author::Person, None, cx));
+        if let Err(e) = saved {
+            canvas.update(cx, |c, cx| c.notice(format!("The storyboard’s AI couldn’t be saved: {e}"), cx));
+        }
+    }
+
+    /// Reads the catalogue's image models off the main thread when they
+    /// haven't been, failed, or were read a while ago; an open picker shows
+    /// them as they arrive.
+    fn read_image_models(&mut self, cx: &mut Context<Self>) {
+        let fresh = match &self.storyboard_ai.images {
+            Images::Reading => true,
+            Images::Listed(_, at) => at.elapsed() < IMAGES_KEPT,
+            Images::Unread | Images::Failed(..) => false,
+        };
+        let Some(env) = self.builtins.runtime.as_ref().and_then(|r| r.agent_environment()) else { return };
+        if fresh {
+            return;
+        }
+        self.storyboard_ai.images = Images::Reading;
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(imagegen::image_models(&env));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(read) = rx.recv().await else { return };
+            let _ = this.update(cx, |v, cx| {
+                v.storyboard_ai.images = match read {
+                    Ok(models) => Images::Listed(models, Instant::now()),
+                    Err(failure) => Images::Failed(failure.reason, Instant::now()),
+                };
+                if v.storyboard_ai.pick.as_ref().is_some_and(|p| p.levels.is_none()) {
+                    v.refresh_storyboard_picker(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    // Redraw and Generate Image….
+
+    /// Redraws frame `frame`: its picture, with its words, to the image model.
+    fn redraw(&mut self, canvas: &Entity<Canvas>, frame: Id, cx: &mut Context<Self>) {
+        if canvas.read(cx).is_working(frame) {
+            return;
+        }
+        let doc = canvas.read(cx).board().read(cx).shared();
+        let (Some(copy), Some(request)) = (ai::frame_copy(&doc, frame), redraw_request(&doc, frame)) else { return };
+        let Some(env) = self.image_environment(canvas, cx) else { return };
+        let Some(area) = doc.element(frame).map(pm_storyboard_view::geometry::element_rect) else { return };
+        let content = pm_storyboard_view::geometry::content(&copy).unwrap_or(area);
+        let scale = REDRAW_PIXELS / area.w.max(area.h).max(1.);
+        let width = (content.w * scale).round().clamp(64., 4096.) as u32;
+        let picture = crate::storyboard_store::picture(Arc::new(copy), width, cx);
+        let work = Work { id: frame, place: None, area, prompt: String::new(), image: doc.fresh_id() };
+        self.start_job(canvas, work, env, cx, move || {
+            let view = picture
+                .recv_timeout(PICTURE_WAIT)
+                .map_err(|_| "The frame couldn’t be pictured in time. Try again.".to_owned())?
+                .map_err(|e| format!("The frame couldn’t be pictured: {e}"))?;
+            let png = crop(&view, &area)?;
+            Ok(Request { images: vec![png], ..request })
+        });
+    }
+
+    /// Generate Image…: an image of `prompt`, landing centred on `at`.
+    fn generate_image(&mut self, canvas: &Entity<Canvas>, at: (f64, f64), prompt: &str, cx: &mut Context<Self>) {
+        let doc = canvas.read(cx).board().read(cx).shared();
+        let Some(env) = self.image_environment(canvas, cx) else { return };
+        let image = doc.fresh_id();
+        let place = ai::landing(at, aspect(GENERATE_ASPECT));
+        let request = Request {
+            model: Some(image_model(&doc)),
+            prompt: prompt.trim().to_owned(),
+            aspect: Some(GENERATE_ASPECT.into()),
+            ..Request::default()
+        };
+        let work = Work { id: image, place: Some(place), area: place, prompt: request.prompt.clone(), image };
+        self.start_job(canvas, work, env, cx, move || Ok(request));
+    }
+
+    /// What agent runs use, to make images with; the canvas says when the
+    /// AI isn't ready yet.
+    fn image_environment(&self, canvas: &Entity<Canvas>, cx: &mut Context<Self>) -> Option<pm_agents::launch::Environment> {
+        let env = self.builtins.runtime.as_ref().and_then(|r| r.agent_environment());
+        if env.is_none() {
+            canvas.update(cx, |c, cx| c.notice("Powermove Storyboard’s AI is still starting. Try again in a moment.".into(), cx));
+        }
+        env
+    }
+
+    /// Shows `work` in progress on the canvas and makes its image on a
+    /// thread of its own: `ask` makes the request there (a redraw waits for
+    /// its picture), the image is saved beside the board, and it lands when
+    /// it is back.
+    fn start_job(
+        &mut self,
+        canvas: &Entity<Canvas>,
+        work: Work,
+        env: pm_agents::launch::Environment,
+        cx: &mut Context<Self>,
+        ask: impl FnOnce() -> Result<Request, String> + Send + 'static,
+    ) {
+        let stop = Arc::new(AtomicBool::new(false));
+        self.storyboard_ai.jobs.push(Job { canvas: canvas.entity_id(), work: work.id, stop: stop.clone() });
+        let folder = canvas.read(cx).media_folder(cx);
+        canvas.update(cx, |c, cx| c.start_working(work.id, work.place, &work.prompt, cx));
+        let (tx, rx) = async_channel::bounded(1);
+        let image = work.image;
+        std::thread::spawn(move || {
+            let made = ask().map_err(Err).and_then(|request| {
+                let made = make(&env, request.clone(), &stop).map_err(Ok)?;
+                let saved = save(&folder, image, made).map_err(Err)?;
+                Ok((request.prompt, saved))
+            });
+            let _ = tx.send_blocking(made);
+        });
+        let canvas = canvas.downgrade();
+        cx.spawn(async move |this, cx| {
+            let Ok(made) = rx.recv().await else { return };
+            let _ = this.update(cx, |v, cx| v.landed(canvas, work, made, cx));
+        })
+        .detach();
+    }
+
+    /// `work` came back: its image lands, or the canvas says why not. A
+    /// stopped one is dropped.
+    fn landed(
+        &mut self,
+        canvas: WeakEntity<Canvas>,
+        work: Work,
+        made: Result<(String, Saved), Result<Failure, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(canvas) = canvas.upgrade() else { return };
+        let at = self.storyboard_ai.jobs.iter().position(|j| j.canvas == canvas.entity_id() && j.work == work.id);
+        let stopped = at.map(|i| self.storyboard_ai.jobs.remove(i)).is_none_or(|j| j.stop.load(Ordering::Acquire));
+        match made {
+            Ok((_, saved)) if stopped => {
+                let _ = std::fs::remove_file(&saved.path);
+            }
+            Ok((prompt, saved)) => {
+                let doc = canvas.read(cx).board().read(cx).shared();
+                let id = if doc.element(work.image).is_some() { doc.fresh_id() } else { work.image };
+                let from = work.place.is_none().then_some(work.id);
+                let generated = generated(&prompt, &saved.made.model, from);
+                let mut media = Media::new(saved.path.to_string_lossy());
+                media.width = Some(saved.width);
+                media.height = Some(saved.height);
+                media.size = Some(saved.bytes);
+                let ops = match doc.element(work.id).filter(|e| e.is_frame() && work.place.is_none()) {
+                    Some(frame) => ai::redraw_ops(frame, id, media, generated),
+                    // A made image, or a redraw whose frame went meanwhile:
+                    // it lands where it was asked for, in no frame.
+                    None => ai::generated_ops(&work.area, id, media, generated),
+                };
+                canvas.update(cx, |c, cx| {
+                    c.stop_working(work.id, None, cx);
+                    c.land(ops, cx);
+                });
+            }
+            Err(_) if stopped => canvas.update(cx, |c, cx| c.stop_working(work.id, None, cx)),
+            Err(Ok(failure)) if failure.code == Code::Cancelled => canvas.update(cx, |c, cx| c.stop_working(work.id, None, cx)),
+            Err(failure) => {
+                let reason = failure.map_or_else(|why| why, |f| f.reason);
+                self.errors.borrow_mut().push("Storyboard", &reason);
+                canvas.update(cx, |c, cx| c.stop_working(work.id, Some(reason), cx));
+            }
+        }
+    }
+
+    /// Stops the redraw of `work` or the image being made: the canvas lets
+    /// go of it at once, and what comes back after is dropped.
+    fn stop_ai(&mut self, canvas: &Entity<Canvas>, work: Id, cx: &mut Context<Self>) {
+        for job in self.storyboard_ai.jobs.iter().filter(|j| j.canvas == canvas.entity_id() && j.work == work) {
+            job.stop.store(true, Ordering::Release);
+        }
+        canvas.update(cx, |c, cx| c.stop_working(work, None, cx));
+    }
+}
+
+// What the picker lists.
+
+/// The picker's rows for one harness (`ChooserSpec`'s request) and each
+/// row's value: the composer's card, then Images.
+pub(crate) fn picker_rows(f: &Facts<'_>) -> (Value, Vec<String>) {
+    let mut rows: Vec<Value> = Vec::new();
+    let mut values: Vec<String> = Vec::new();
+    let mut row = |rows: &mut Vec<Value>, value: String, mut r: Value| {
+        if r.get("value").is_none() {
+            r["value"] = json!(value);
+        }
+        rows.push(r);
+        values.push(value);
+    };
+    for (h, label) in HARNESSES {
+        row(&mut rows, format!("harness:{}", h.name()), json!({"kind": "harness", "label": label, "checked": h == f.harness, "icon": format!("provider.{}", harness_mark(h)), "stays": true}));
+    }
+    let p = f.picker;
+    let name = provider_name(f.harness);
+    let usage: Vec<Value> = p.usage.iter().map(|(l, v)| json!([l, v])).collect();
+    let done = |rows: Vec<Value>, values: Vec<String>, usage: Vec<Value>| {
+        let mut request = json!({"picker": "chooser", "placeholder": "Search models", "options": rows});
+        if !usage.is_empty() {
+            request["usage"] = json!(usage);
+        }
+        (request, values)
+    };
+    if p.needs_plan {
+        row(&mut rows, String::new(), json!({"kind": "status", "label": "Subscribe to Aerolite."}));
+        row(&mut rows, "subscribe:".into(), json!({"kind": "action", "label": "Subscribe…"}));
+        return done(rows, values, Vec::new());
+    }
+    let waiting = p.connection == "waiting";
+    let signed_out = waiting || (p.connection == "unavailable" && p.signed_out);
+    let fault = !signed_out && p.connection == "unavailable";
+    if signed_out || fault || p.models.is_empty() {
+        let status = if fault {
+            format!("{} couldn’t start.", harness_name(f.harness))
+        } else if waiting {
+            format!("Finish signing in to {name} in your browser.")
+        } else if p.connection == "checking" {
+            format!("Checking your {name} sign-in…")
+        } else if p.finding_models && !signed_out {
+            "Finding models…".into()
+        } else {
+            format!("Sign in to {} in Settings › Providers", if f.harness == Harness::Aero { "Powermove" } else { name })
+        };
+        row(&mut rows, String::new(), json!({"kind": "status", "label": status}));
+        let (label, value) = if fault {
+            ("Try Again", "retry:")
+        } else if waiting && p.sign_in_page {
+            ("Open Sign-In Page", "signInPage:")
+        } else if f.harness == Harness::Aero {
+            ("Sign In to Powermove…", "providers:")
+        } else {
+            ("Connect a provider…", "providers:")
+        };
+        row(&mut rows, value.into(), json!({"kind": "action", "label": label}));
+        return done(rows, values, Vec::new());
+    }
+    let chosen = f.chosen.filter(|c| c.provider.name() == f.harness.name() && !c.model.is_empty()).map(|c| c.model.as_str());
+    let shown = chosen.or(f.shown).or(p.models.first().map(|m| m.id.as_str()));
+    let mut groups: Vec<(String, Vec<&Model>)> = Vec::new();
+    for m in &p.models {
+        let heading = account_heading(f.harness, &m.id, p.api_key);
+        match groups.iter_mut().find(|(h, _)| *h == heading) {
+            Some((_, list)) => list.push(m),
+            None => groups.push((heading, vec![m])),
+        }
+    }
+    groups.sort_by_key(|(h, _)| HEADINGS.iter().position(|x| *x == h.as_str()).unwrap_or(HEADINGS.len()));
+    for (heading, models) in groups {
+        let icon = heading_icon(&heading);
+        row(&mut rows, String::new(), json!({"kind": "heading", "label": heading, "icon": icon}));
+        for m in models {
+            let icon = if f.harness == Harness::Aero { aero_mark(&m.id) } else { harness_mark(f.harness) };
+            row(&mut rows, format!("model:{}", m.id), json!({"kind": "model", "label": chooser_name(&p.models, m), "checked": Some(m.id.as_str()) == shown, "icon": format!("provider.{icon}"), "stays": m.efforts.len() > 1}));
+        }
+    }
+    let (images, values_) = image_rows(f.images, f.chatgpt.as_deref(), f.chosen.map_or(pm_storyboard::DEFAULT_IMAGE_MODEL, |c| c.image_model()));
+    for (r, v) in images.into_iter().zip(values_) {
+        row(&mut rows, v, r);
+    }
+    row(&mut rows, "providers:".into(), json!({"kind": "add", "label": "Providers…"}));
+    done(rows, values, if f.harness == Harness::Aero { usage } else { Vec::new() })
+}
+
+/// The Images section: the image models that can run, then the ones that
+/// can't, greyed under one faint heading for each reason.
+fn image_rows(images: &Images, chatgpt: Option<&str>, chosen: &str) -> (Vec<Value>, Vec<String>) {
+    let mut ready: Vec<(String, String, &str)> = Vec::new();
+    let mut held: Vec<(String, Vec<(String, String, &str)>)> = Vec::new();
+    let mut hold = |reason: String, entry: Option<(String, String, &'static str)>| {
+        match held.iter_mut().find(|(r, _)| *r == reason) {
+            Some((_, list)) => list.extend(entry),
+            None => held.push((reason, entry.into_iter().collect())),
+        }
+    };
+    match images {
+        Images::Listed(models, _) => {
+            for m in models {
+                let entry = (m.id.clone(), m.name.clone(), image_mark(m.provider.as_deref()));
+                match (m.available, &m.reason) {
+                    (true, _) => ready.push(entry),
+                    (false, reason) => hold(reason.clone().unwrap_or_else(|| "This model isn’t available right now.".into()), Some(entry)),
+                }
+            }
+        }
+        Images::Unread | Images::Reading => hold("Finding image models…".into(), None),
+        Images::Failed(reason, _) => hold(reason.clone(), None),
+    }
+    let chatgpt_row = (imagegen::CHATGPT.to_owned(), "ChatGPT".to_owned(), "chatgpt");
+    match chatgpt {
+        None => ready.push(chatgpt_row),
+        Some(reason) => hold(reason.to_owned(), Some(chatgpt_row)),
+    }
+    let (mut rows, mut values) = (Vec::new(), Vec::new());
+    rows.push(json!({"kind": "heading", "label": "Images", "icon": "photo", "disabled": ready.is_empty()}));
+    values.push(String::new());
+    for (id, name, mark) in ready {
+        rows.push(json!({"kind": "model", "label": name, "checked": id == chosen, "icon": format!("provider.{mark}")}));
+        values.push(format!("image:{id}"));
+    }
+    for (reason, entries) in held {
+        rows.push(json!({"kind": "heading", "label": reason, "disabled": true}));
+        values.push(String::new());
+        for (id, name, mark) in entries {
+            rows.push(json!({"kind": "model", "label": name, "disabled": true, "icon": format!("provider.{mark}")}));
+            values.push(format!("image:{id}"));
+        }
+    }
+    (rows, values)
+}
+
+/// A model's reasoning levels (the composer's reasoning menu), the one in
+/// use ticked.
+fn levels(model: &Model, chosen: Option<&ModelChoice>) -> (Value, Vec<String>) {
+    let now = effort_for(model, chosen.and_then(|c| c.effort.as_deref()));
+    let options: Vec<Value> = model
+        .efforts
+        .iter()
+        .map(|e| json!({"kind": "effort", "label": effort_label(e), "value": format!("effort:{e}"), "checked": Some(e.as_str()) == now.as_deref()}))
+        .collect();
+    let values = model.efforts.iter().map(|e| format!("effort:{e}")).collect();
+    (json!({"picker": "chooser", "menu": "effort", "placeholder": "", "options": options}), values)
+}
+
+/// The level a model runs at: `wanted` when it offers it, else its default,
+/// else its first (none for a model without levels).
+fn effort_for(model: &Model, wanted: Option<&str>) -> Option<String> {
+    let offers = |e: &str| model.efforts.iter().any(|x| x == e);
+    wanted
+        .filter(|e| offers(e))
+        .or(model.default_effort.as_deref().filter(|e| offers(e)))
+        .or(model.efforts.first().map(String::as_str))
+        .map(str::to_owned)
+}
+
+/// The board's AI after `model` of `harness` is chosen: its level kept
+/// when the model offers it, and its image model kept.
+pub(crate) fn model_choice(chosen: Option<&ModelChoice>, harness: Harness, model: &Model, label: &str) -> ModelChoice {
+    let mut choice = chosen.cloned().unwrap_or_else(|| ModelChoice {
+        provider: Provider::Aero,
+        model: String::new(),
+        label: None,
+        effort: None,
+        image: None,
+        extra: Default::default(),
+    });
+    choice.provider = provider_of(harness);
+    choice.model = model.id.clone();
+    choice.label = Some(label.to_owned());
+    choice.effort = effort_for(model, chosen.and_then(|c| c.effort.as_deref()));
+    choice
+}
+
+/// The board's AI after image model `image` is chosen. A board that chose
+/// no AI takes the one it would run (`harness`'s default).
+pub(crate) fn image_choice(chosen: Option<&ModelChoice>, harness: Harness, models: &[Model], image: &str) -> Option<ModelChoice> {
+    let mut choice = match chosen {
+        Some(c) => c.clone(),
+        None => {
+            let model = default_model(models)?;
+            model_choice(None, harness, model, &chooser_name(models, model))
+        }
+    };
+    choice.image = (image != pm_storyboard::DEFAULT_IMAGE_MODEL).then(|| image.to_owned());
+    Some(choice)
+}
+
+/// The image model a board makes images with.
+fn image_model(doc: &Document) -> imagegen::Model {
+    imagegen::Model::named(doc.model.as_ref().map_or(pm_storyboard::DEFAULT_IMAGE_MODEL, |m| m.image_model()))
+}
+
+/// The request that redraws `frame` (its picture is added when painted):
+/// the board's image model, the frame's prompt and its nearest aspect.
+pub(crate) fn redraw_request(doc: &Document, frame: Id) -> Option<Request> {
+    let f = doc.element(frame).filter(|e| e.is_frame())?;
+    Some(Request {
+        model: Some(image_model(doc)),
+        prompt: ai::redraw_prompt(doc, frame)?,
+        aspect: Some(imagegen::nearest_aspect(f.w, f.h).to_owned()),
+        ..Request::default()
+    })
+}
+
+/// How a made image remembers it was made.
+pub(crate) fn generated(prompt: &str, model: &str, from: Option<Id>) -> Generated {
+    Generated {
+        prompt: prompt.to_owned(),
+        model: model.to_owned(),
+        provider: if model == imagegen::CHATGPT { Provider::Chatgpt } else { Provider::Aero },
+        from,
+        at: pm_storyboard::time::now(),
+        extra: Default::default(),
+    }
+}
+
+/// `aspect` (`16:9`) as width and height.
+fn aspect(aspect: &str) -> (f64, f64) {
+    let (w, h) = aspect.split_once(':').unwrap_or(("1", "1"));
+    (w.parse().unwrap_or(1.), h.parse().unwrap_or(1.))
+}
+
+// Off the main thread.
+
+/// Makes the image, collecting it again with its request id while
+/// Powermove is still making it or took too long to answer (the same
+/// request and id are answered with that image, never paid for twice).
+fn make(env: &pm_agents::launch::Environment, mut request: Request, stop: &AtomicBool) -> Result<Made, Failure> {
+    let mut collects = 0;
+    loop {
+        match imagegen::generate(env, &request, stop) {
+            Err(failure)
+                if collects < COLLECTS
+                    && failure.id.is_some()
+                    && matches!(failure.code, Code::DuplicateRequest | Code::Timeout) =>
+            {
+                collects += 1;
+                let until = Instant::now() + failure.retry_after.unwrap_or(COLLECT_AFTER).min(COLLECT_AFTER);
+                while Instant::now() < until {
+                    if stop.load(Ordering::Acquire) {
+                        return Err(failure);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                request.id = failure.id;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// The part of a board's picture `view` that `area` (canvas units)
+/// covers, as a PNG.
+fn crop(view: &pm_mcp::storyboard::View, area: &Rect) -> Result<Vec<u8>, String> {
+    let [bx, by, bw, bh] = view.bounds;
+    let (sx, sy) = (f64::from(view.width) / bw.max(1e-9), f64::from(view.height) / bh.max(1e-9));
+    let x0 = ((area.x - bx) * sx).floor().clamp(0., f64::from(view.width)) as u32;
+    let y0 = ((area.y - by) * sy).floor().clamp(0., f64::from(view.height)) as u32;
+    let x1 = ((area.right() - bx) * sx).ceil().clamp(0., f64::from(view.width)) as u32;
+    let y1 = ((area.bottom() - by) * sy).ceil().clamp(0., f64::from(view.height)) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        return Err("The frame couldn’t be pictured.".into());
+    }
+    let picture = image::load_from_memory(&view.png).map_err(|e| format!("The frame’s picture couldn’t be read: {e}"))?;
+    let frame = picture.crop_imm(x0, y0, x1 - x0, y1 - y0);
+    let mut png = Vec::new();
+    frame
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| format!("The frame’s picture couldn’t be written: {e}"))?;
+    Ok(png)
+}
+
+/// Saves the first image of `made` in `folder` as "Generated `id`".
+fn save(folder: &Path, id: Id, mut made: Made) -> Result<Saved, String> {
+    if made.images.is_empty() {
+        return Err("The image model sent no image. Try again.".into());
+    }
+    let image = made.images.remove(0);
+    let ext = match image.mime {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    };
+    let path = folder.join(format!("Generated {id}.{ext}"));
+    std::fs::create_dir_all(folder)
+        .and_then(|()| std::fs::write(&path, &image.bytes))
+        .map_err(|e| format!("The image couldn’t be saved beside the storyboard: {e}"))?;
+    Ok(Saved { path, width: image.width, height: image.height, bytes: image.bytes.len() as u64, made })
+}
+
+// Names and marks, as the composer shows them.
+
+fn harness_named(name: &str) -> Harness {
+    match name {
+        "chatgpt" => Harness::Chatgpt,
+        "claude" => Harness::Claude,
+        _ => Harness::Aero,
+    }
+}
+
+fn provider_of(harness: Harness) -> Provider {
+    match harness {
+        Harness::Chatgpt => Provider::Chatgpt,
+        Harness::Claude => Provider::Claude,
+        _ => Provider::Aero,
+    }
+}
+
+fn harness_name(harness: Harness) -> &'static str {
+    HARNESSES.iter().find(|(h, _)| *h == harness).map_or("Aero", |(_, n)| n)
+}
+
+/// The account a harness runs on, in its sign-in copy.
+fn provider_name(harness: Harness) -> &'static str {
+    match harness {
+        Harness::Aero => "Aero",
+        Harness::Claude => "Claude",
+        _ => "ChatGPT",
+    }
+}
+
+fn harness_mark(harness: Harness) -> &'static str {
+    match harness {
+        Harness::Aero => "powermove",
+        Harness::Chatgpt => "chatgpt",
+        _ => "claude",
+    }
+}
+
+/// An Aero catalogue model's mark, from its provider (`pm/<provider>/…`).
+fn aero_mark(model: &str) -> &'static str {
+    match model.strip_prefix("pm/").and_then(|m| m.split('/').next()) {
+        Some("anthropic") => "claude",
+        Some("openai") => "chatgpt",
+        _ => "compatible",
+    }
+}
+
+/// An image model's mark, from who runs it.
+fn image_mark(provider: Option<&str>) -> &'static str {
+    match provider {
+        Some("openai") => "chatgpt",
+        Some("anthropic") => "claude",
+        _ => "compatible",
+    }
+}
+
+fn account_heading(harness: Harness, model: &str, api_key: bool) -> String {
+    match harness {
+        Harness::Chatgpt if api_key => "OpenAI API key".into(),
+        Harness::Chatgpt => "ChatGPT".into(),
+        Harness::Claude => "Claude".into(),
+        _ if model == FAKE_MODEL => "Development".into(),
+        _ => "Powermove".into(),
+    }
+}
+
+fn heading_icon(heading: &str) -> &'static str {
+    match heading {
+        "ChatGPT" | "OpenAI API key" => "provider.chatgpt",
+        "Claude" | "Anthropic API key" => "provider.claude",
+        "Powermove" => "provider.powermove",
+        _ => "provider.compatible",
+    }
+}
+
+/// The model a harness runs when none is chosen: its default, else its first.
+fn default_model(models: &[Model]) -> Option<&Model> {
+    models.iter().find(|m| m.default).or(models.first())
+}
+
+/// How the picker names a model: its label without a context note ("Opus
+/// 5.5 (1M context)" → "Opus 5.5"), keeping a short one ("Opus 5.5 (1M)")
+/// when another model shares the name.
+fn chooser_name(models: &[Model], model: &Model) -> String {
+    let (base, context) = split_context(&model.label);
+    let shared = models.iter().any(|o| o.id != model.id && split_context(&o.label).0 == base);
+    match context {
+        Some(context) if shared => format!("{base} ({context})"),
+        _ => base,
+    }
+}
+
+fn split_context(label: &str) -> (String, Option<String>) {
+    if let Some(open) = label.find('(')
+        && let Some(close) = label[open..].find(')')
+    {
+        let inside = &label[open + 1..open + close];
+        if let Some(at) = inside.to_lowercase().find("context") {
+            let base = format!("{}{}", label[..open].trim_end(), &label[open + close + 1..]);
+            let note = inside[..at].trim();
+            return (base.trim().to_owned(), (!note.is_empty()).then(|| note.to_owned()));
+        }
+    }
+    (label.to_owned(), None)
+}
+
+/// A reasoning level as the composer names it.
+fn effort_label(effort: &str) -> String {
+    match effort {
+        "none" => "None".into(),
+        "minimal" => "Minimal".into(),
+        "low" => "Low".into(),
+        "medium" => "Medium".into(),
+        "high" => "High".into(),
+        "xhigh" => "Extra high".into(),
+        "max" => "Max".into(),
+        "ultra" => "Ultra".into(),
+        other => {
+            let mut chars = other.chars();
+            chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui::*` brings GPUI's own `test` attribute; these are plain tests.
+    use core::prelude::v1::test;
+    use pm_storyboard::{Element, Frame, Kind, Note};
+
+    fn model(id: &str, label: &str, efforts: &[&str], default: bool) -> Model {
+        Model {
+            id: id.into(),
+            label: label.into(),
+            efforts: efforts.iter().map(|e| (*e).to_owned()).collect(),
+            default,
+            aliases: vec![],
+            default_effort: efforts.get(1).map(|e| (*e).to_owned()),
+        }
+    }
+
+    fn aero() -> AgentPicker {
+        AgentPicker {
+            connection: "connected",
+            models: vec![
+                model("pm/openai/gpt-6.3-astra", "GPT-6.3 Astra", &["low", "medium", "high"], true),
+                model("pm/anthropic/claude-opus-5-5", "Claude Opus 5.5 (1M context)", &[], false),
+            ],
+            usage: vec![("Credits".into(), "4,200 left".into())],
+            ..AgentPicker::default()
+        }
+    }
+
+    fn image(id: &str, name: &str, provider: &str, reason: Option<&str>) -> ImageModel {
+        ImageModel {
+            id: id.into(),
+            name: name.into(),
+            default: false,
+            provider: Some(provider.into()),
+            available: reason.is_none(),
+            reason: reason.map(str::to_owned),
+            credits_per_image: None,
+        }
+    }
+
+    fn catalogue() -> Images {
+        let keys = "Nano Banana isn’t set up on Powermove yet.";
+        Images::Listed(
+            vec![
+                image("gpt-image-2.6-sunburst", "GPT Image 2.6 Sunburst", "openai", None),
+                image("gpt-image-2.6-flare", "GPT Image 2.6 Flare", "openai", None),
+                image("nano-banana-pro", "Nano Banana Pro", "google", Some(keys)),
+                image("nano-banana-3", "Nano Banana 3", "google", Some(keys)),
+            ],
+            Instant::now(),
+        )
+    }
+
+    fn rows(f: &Facts<'_>) -> Vec<(String, String, bool, bool, String)> {
+        let (request, values) = picker_rows(f);
+        let options = request["options"].as_array().unwrap();
+        assert_eq!(options.len(), values.len());
+        options
+            .iter()
+            .zip(values)
+            .map(|(o, v)| {
+                let text = |k: &str| o[k].as_str().unwrap_or_default().to_owned();
+                (text("kind"), text("label"), o["checked"] == true, o["disabled"] == true, v)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_storyboard_picker_lists_the_harness_models_then_images_with_unavailable_ones_greyed_by_reason() {
+        let picker = aero();
+        let images = catalogue();
+        let chosen = ModelChoice {
+            provider: Provider::Aero,
+            model: "pm/openai/gpt-6.3-astra".into(),
+            label: Some("GPT-6.3 Astra".into()),
+            effort: Some("high".into()),
+            image: Some("gpt-image-2.6-flare".into()),
+            extra: Default::default(),
+        };
+        let facts = Facts { harness: Harness::Aero, picker: &picker, shown: None, chosen: Some(&chosen), images: &images, chatgpt: Some("Sign in to ChatGPT in Settings › Providers to make images with it.".into()) };
+        let listed = rows(&facts);
+        let labels: Vec<&str> = listed.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Aero", "Claude Code", "Codex",
+                "Powermove", "GPT-6.3 Astra", "Claude Opus 5.5",
+                "Images", "GPT Image 2.6 Sunburst", "GPT Image 2.6 Flare",
+                "Nano Banana isn’t set up on Powermove yet.", "Nano Banana Pro", "Nano Banana 3",
+                "Sign in to ChatGPT in Settings › Providers to make images with it.", "ChatGPT",
+                "Providers…",
+            ]
+        );
+        let row = |label: &str| listed.iter().find(|r| r.1 == label).unwrap();
+        assert!(row("Aero").2 && !row("Codex").2, "the board's harness is chosen");
+        assert!(row("GPT-6.3 Astra").2 && !row("Claude Opus 5.5").2);
+        assert_eq!(row("GPT-6.3 Astra").4, "model:pm/openai/gpt-6.3-astra");
+        assert!(row("GPT Image 2.6 Flare").2 && !row("GPT Image 2.6 Sunburst").2, "the board's image model is ticked");
+        assert_eq!(row("GPT Image 2.6 Flare").4, "image:gpt-image-2.6-flare");
+        assert!(!row("Images").3, "Images heads models that run");
+        for greyed in ["Nano Banana isn’t set up on Powermove yet.", "Nano Banana Pro", "Nano Banana 3", "ChatGPT"] {
+            assert!(row(greyed).3, "{greyed} is greyed");
+        }
+        assert_eq!(row("Providers…").4, "providers:");
+        let (request, _) = picker_rows(&facts);
+        assert_eq!(request["usage"][0][1], "4,200 left", "Aero's usage monitor");
+        assert_eq!(request["options"][4]["stays"], true, "a model with levels keeps the picker for them");
+        assert_eq!(request["options"][5]["stays"], false);
+        assert_eq!(request["options"][4]["icon"], "provider.chatgpt");
+        assert_eq!(request["options"][5]["icon"], "provider.claude");
+    }
+
+    #[test]
+    fn a_signed_out_harness_leads_to_settings_and_shows_no_images() {
+        let picker = AgentPicker { connection: "unavailable", signed_out: true, ..AgentPicker::default() };
+        let images = catalogue();
+        let facts = Facts { harness: Harness::Claude, picker: &picker, shown: None, chosen: None, images: &images, chatgpt: None };
+        let listed = rows(&facts);
+        assert_eq!(listed.len(), 5);
+        assert_eq!(listed[3].1, "Sign in to Claude in Settings › Providers");
+        assert_eq!((listed[4].1.as_str(), listed[4].4.as_str()), ("Connect a provider…", "providers:"));
+        assert!(listed[1].2, "the card is Claude Code's");
+        let aero = AgentPicker { connection: "unavailable", signed_out: true, ..AgentPicker::default() };
+        let facts = Facts { harness: Harness::Aero, picker: &aero, shown: None, chosen: None, images: &images, chatgpt: None };
+        let listed = rows(&facts);
+        assert_eq!(listed[3].1, "Sign in to Powermove in Settings › Providers");
+        assert_eq!(listed[4].1, "Sign In to Powermove…");
+        let plan = AgentPicker { connection: "unavailable", needs_plan: true, ..AgentPicker::default() };
+        let facts = Facts { harness: Harness::Aero, picker: &plan, shown: None, chosen: None, images: &images, chatgpt: None };
+        assert_eq!(rows(&facts)[4].4, "subscribe:");
+        let reading = Images::Reading;
+        let picker = aero();
+        let facts = Facts { harness: Harness::Aero, picker: &picker, shown: None, chosen: None, images: &reading, chatgpt: None };
+        let listed = rows(&facts);
+        let at = listed.iter().position(|r| r.1 == "Images").unwrap();
+        assert!(!listed[at].3);
+        assert_eq!((listed[at + 1].1.as_str(), listed[at + 1].2), ("ChatGPT", false));
+        assert!(listed.iter().any(|r| r.1 == "Finding image models…" && r.3));
+        let none = AgentPicker { connection: "connected", models: vec![], finding_models: true, ..AgentPicker::default() };
+        let facts = Facts { harness: Harness::Chatgpt, picker: &none, shown: None, chosen: None, images: &reading, chatgpt: None };
+        assert_eq!(rows(&facts)[3].1, "Finding models…");
+    }
+
+    #[test]
+    fn choosing_keeps_what_the_new_model_offers() {
+        let picker = aero();
+        let astra = &picker.models[0];
+        let fresh = model_choice(None, Harness::Aero, astra, "GPT-6.3 Astra");
+        assert_eq!((fresh.provider, fresh.model.as_str(), fresh.effort.as_deref(), fresh.image), (Provider::Aero, "pm/openai/gpt-6.3-astra", Some("medium"), None));
+        let high = ModelChoice { effort: Some("high".into()), image: Some("nano-banana-pro".into()), ..fresh.clone() };
+        let codex = model("gpt-6.3-codex", "GPT-6.3 Codex", &["low", "medium", "high", "xhigh"], true);
+        let moved = model_choice(Some(&high), Harness::Chatgpt, &codex, "GPT-6.3 Codex");
+        assert_eq!((moved.provider, moved.effort.as_deref(), moved.image.as_deref()), (Provider::Chatgpt, Some("high"), Some("nano-banana-pro")));
+        let opus = &picker.models[1];
+        assert_eq!(model_choice(Some(&high), Harness::Aero, opus, "Claude Opus 5.5").effort, None, "no levels, none kept");
+        let image = image_choice(None, Harness::Aero, &picker.models, "chatgpt").unwrap();
+        assert_eq!((image.model.as_str(), image.image.as_deref()), ("pm/openai/gpt-6.3-astra", Some("chatgpt")));
+        assert_eq!(image_choice(Some(&image), Harness::Aero, &[], pm_storyboard::DEFAULT_IMAGE_MODEL).unwrap().image, None);
+        assert_eq!(image_choice(None, Harness::Aero, &[], "chatgpt"), None, "no model to run, no choice");
+        let (menu, values) = levels(&codex, Some(&moved));
+        assert_eq!(menu["menu"], "effort");
+        assert_eq!(values, ["effort:low", "effort:medium", "effort:high", "effort:xhigh"]);
+        assert_eq!(menu["options"][3]["label"], "Extra high");
+        assert_eq!(menu["options"][2]["checked"], true);
+    }
+
+    #[test]
+    fn the_picker_names_models_as_the_composer_does() {
+        let models = vec![
+            model("opus", "Opus 5.5", &[], true),
+            model("opus-1m", "Opus 5.5 (1M context)", &[], false),
+            model("sonnet", "Sonnet 5 (200K context)", &[], false),
+        ];
+        assert_eq!(chooser_name(&models, &models[0]), "Opus 5.5");
+        assert_eq!(chooser_name(&models, &models[1]), "Opus 5.5 (1M)");
+        assert_eq!(chooser_name(&models, &models[2]), "Sonnet 5");
+        assert_eq!(effort_label("xhigh"), "Extra high");
+        assert_eq!(effort_label("turbo"), "Turbo");
+        assert_eq!(aero_mark("pm/google/gemini"), "compatible");
+        assert_eq!(default_model(&models).map(|m| m.id.as_str()), Some("opus"));
+    }
+
+    #[test]
+    fn a_storyboard_redraw_asks_the_boards_image_model_for_its_frame_in_its_shape() {
+        let mut doc = Document::new("Ent");
+        let frame = doc.fresh_id();
+        let k = Kind::Frame(Frame { title: "Opening".into(), ..Default::default() });
+        doc.apply(&[Op::Add { element: Element::new(frame, 0., 0., 1920., 1080., k), index: None }]).unwrap();
+        let note = doc.fresh_id();
+        let mut n = Element::new(note, 10., 10., 200., 200., Kind::Note(Note { text: "Skyline at dusk".into(), ..Default::default() }));
+        n.frame = Some(frame);
+        doc.apply(&[Op::Add { element: n, index: None }]).unwrap();
+        let request = redraw_request(&doc, frame).unwrap();
+        assert_eq!(request.model, Some(imagegen::Model::Aero(pm_storyboard::DEFAULT_IMAGE_MODEL.into())));
+        assert_eq!(request.aspect.as_deref(), Some("16:9"));
+        assert!(request.prompt.contains("Frame: “Opening”") && request.prompt.contains("Notes: Skyline at dusk"), "{}", request.prompt);
+        assert!(request.images.is_empty(), "the frame's picture is added once painted");
+        let picture = Request { images: vec![vec![1, 2, 3]], ..request };
+        assert_eq!(picture.images[0], [1, 2, 3], "the frame is the first image");
+        doc.apply(&[Op::Model { model: Some(ModelChoice { provider: Provider::Chatgpt, model: "gpt-6.3".into(), label: None, effort: None, image: Some("chatgpt".into()), extra: Default::default() }) }]).unwrap();
+        assert_eq!(redraw_request(&doc, frame).unwrap().model, Some(imagegen::Model::Chatgpt));
+        assert!(redraw_request(&doc, note).is_none(), "only a frame is redrawn");
+    }
+
+    #[test]
+    fn a_made_storyboard_image_remembers_how_it_was_made() {
+        let frame = Id::parse("abcd1234").unwrap();
+        let g = generated("Redraw this", "nano-banana-pro", Some(frame));
+        assert_eq!((g.provider, g.from, g.prompt.as_str()), (Provider::Aero, Some(frame), "Redraw this"));
+        assert!(g.at.ends_with('Z'), "{}", g.at);
+        assert_eq!(generated("a kite", "chatgpt", None).provider, Provider::Chatgpt);
+        assert_eq!(aspect("16:9"), (16., 9.));
+    }
+
+    #[test]
+    fn a_storyboard_frame_is_cropped_from_its_picture() {
+        let mut picture = image::RgbaImage::new(200, 100);
+        for (x, _, p) in picture.enumerate_pixels_mut() {
+            *p = if x < 100 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 255, 255]) };
+        }
+        let mut png = Vec::new();
+        picture.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let view = pm_mcp::storyboard::View { png, width: 200, height: 100, bounds: [-100., -50., 400., 200.] };
+        let cropped = crop(&view, &Rect::new(100., -50., 200., 200.)).unwrap();
+        let read = image::load_from_memory(&cropped).unwrap().to_rgba8();
+        assert_eq!(read.dimensions(), (100, 100));
+        assert_eq!(read.get_pixel(50, 50).0, [0, 0, 255, 255]);
+        assert!(crop(&view, &Rect::new(900., 900., 10., 10.)).is_err());
+    }
+}

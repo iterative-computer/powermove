@@ -387,6 +387,8 @@ pub struct Controller {
     pub(crate) store: Option<Entity<crate::store_window::StoreWindow>>,
     /// The storyboards open in the strip, by page id (`storyboards.rs`).
     pub(crate) storyboards: std::collections::HashMap<String, crate::storyboards::Page>,
+    /// Powermove Storyboard's AI: its model picker and the images it makes.
+    pub(crate) storyboard_ai: crate::storyboard_ai::Ai,
     /// A page was drawn last frame.
     pub(crate) page_drawn: bool,
     /// A restored window is checking whether its project reopens.
@@ -1896,6 +1898,7 @@ impl Controller {
             pages: Default::default(),
             store: None,
             storyboards: Default::default(),
+            storyboard_ai: Default::default(),
             page_drawn: false,
             reopening: false,
             restoring: false,
@@ -5252,8 +5255,14 @@ impl Controller {
             self.dismiss_font_picker(id);
             return true;
         }
+        if let Some(id) = cmd.name.strip_prefix("dismissStoryboardPicker:").and_then(|id| id.parse().ok()) {
+            self.dismiss_storyboard_picker(id);
+            return true;
+        }
         if let Some(index) = cmd.name.strip_prefix("agentPick:") {
-            self.agent_picked(index);
+            if !self.storyboard_picked(index, window, cx) {
+                self.agent_picked(index);
+            }
             return true;
         }
         if let Some(index) = cmd.name.strip_prefix("agentPickDelete:") {
