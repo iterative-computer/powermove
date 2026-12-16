@@ -55,11 +55,9 @@ pub struct Board {
     saved: u64,
     saving: Option<Task<()>>,
     failed: Option<String>,
-    /// Held while the file is written or renamed, and says where it is: a
-    /// write meant for anywhere else (the file was renamed since its save
-    /// took the board) writes nothing, and once the board has let go of its
-    /// file ([`Board::release`]) nothing writes it again.
-    writes: Arc<Mutex<Option<PathBuf>>>,
+    /// The file as its writes find it, held while it is written or renamed
+    /// ([`Disk`]).
+    writes: Arc<Mutex<Disk>>,
     /// Whole copies of the document made so far: an edit while something
     /// else still held it. Dragging on a big board must make none (the
     /// bench reports it).
@@ -68,6 +66,18 @@ pub struct Board {
     /// written in at once when nothing else holds it, else with the next
     /// edit, so a save never copies the board just to stamp it.
     stamp: Option<String>,
+}
+
+/// A board's file as its writes find it, behind the lock they take: where
+/// it is, and the board's version written there last. A write meant for
+/// where the file was before a rename, or of a version older than the one
+/// written, writes nothing, so no save puts back what a later one wrote.
+struct Disk {
+    /// Nothing once the board has let go of its file ([`Board::release`]):
+    /// nothing writes it again.
+    path: Option<PathBuf>,
+    /// The version written there last (the one read, until a write).
+    version: u64,
 }
 
 impl EventEmitter<Event> for Board {}
@@ -103,7 +113,7 @@ impl Board {
         {
             doc.name = shown;
         }
-        let writes = Arc::new(Mutex::new(Some(path.clone())));
+        let writes = Arc::new(Mutex::new(Disk { path: Some(path.clone()), version: 1 }));
         Self {
             path,
             doc: Arc::new(doc),
@@ -274,9 +284,9 @@ impl Board {
     /// the old name back.
     fn move_file(&mut self, path: PathBuf) -> Result<(), Error> {
         if path != self.path {
-            let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut disk = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
             std::fs::rename(&self.path, &path)?;
-            if let Some(file) = writes.as_mut() {
+            if let Some(file) = disk.path.as_mut() {
                 *file = path.clone();
             }
         }
@@ -291,13 +301,14 @@ impl Board {
             return Ok(());
         }
         let lock = self.writes.clone();
-        let writes = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if writes.is_none() {
+        let mut disk = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if disk.path.is_none() {
             return Ok(());
         }
         let (modified, text) = self.doc.to_json_now();
         Document::write_text(&self.path, &text)?;
-        drop(writes);
+        disk.version = self.version;
+        drop(disk);
         self.saved = self.version;
         self.failed = None;
         self.stamp(modified);
@@ -309,7 +320,7 @@ impl Board {
     /// then nothing writes the file again. Later edits stay in memory.
     pub fn release(&mut self) -> Result<(), Error> {
         self.flush()?;
-        *self.writes.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.writes.lock().unwrap_or_else(PoisonError::into_inner).path = None;
         Ok(())
     }
 
@@ -336,7 +347,7 @@ impl Board {
             }) else {
                 return;
             };
-            let result = cx.background_spawn(async move { (write(doc, &path, &writes), path) }).await;
+            let result = cx.background_spawn(async move { (write(doc, &path, version, &writes), path) }).await;
             let _ = this.update(cx, |b, cx| match result {
                 (Ok(Some(modified)), path) if path == b.path => {
                     b.saved = b.saved.max(version);
@@ -397,18 +408,21 @@ impl Drop for Board {
     }
 }
 
-/// A save's write, off the main thread: `doc` as the file's text, written
-/// to `path` once no other write or rename is under way. The stamp it was
-/// written with, or nothing when the file is no longer there to write: it
-/// was renamed meanwhile (the rename saves the board again), or let go of.
-fn write(doc: Arc<Document>, path: &Path, writes: &Mutex<Option<PathBuf>>) -> Result<Option<String>, Error> {
-    let writes = writes.lock().unwrap_or_else(PoisonError::into_inner);
-    if writes.as_deref() != Some(path) {
+/// A save's write, off the main thread: `doc`, the board at `version`, as
+/// the file's text, written to `path` once no other write or rename is
+/// under way. The stamp it was written with, or nothing when it has nothing
+/// to write: the file was renamed meanwhile (the rename saves the board
+/// again) or let go of, or a later version is written there already (the
+/// board closed meanwhile and wrote it).
+fn write(doc: Arc<Document>, path: &Path, version: u64, writes: &Mutex<Disk>) -> Result<Option<String>, Error> {
+    let mut disk = writes.lock().unwrap_or_else(PoisonError::into_inner);
+    if disk.path.as_deref() != Some(path) || disk.version >= version {
         return Ok(None);
     }
     let (modified, text) = doc.to_json_now();
     drop(doc);
     Document::write_text(path, &text)?;
+    disk.version = version;
     Ok(Some(modified))
 }
 
@@ -549,11 +563,13 @@ mod tests {
             names.sort();
             names
         };
-        // A save took the board to write, and its write gets its turn only
-        // after the board is renamed: it writes nothing.
-        let (doc, path, writes) = (board.shared(), board.path().to_owned(), board.writes.clone());
+        // A save took the board after an edit, and its write gets its turn
+        // only after the board is renamed: it writes nothing.
+        Arc::make_mut(&mut board.doc).name = "Edited".into();
+        board.version += 1;
+        let (doc, path, version, writes) = (board.shared(), board.path().to_owned(), board.version, board.writes.clone());
         board.move_file(dir.path().join("Middle.pmstoryboard")).unwrap();
-        let written = write(doc, &path, &writes).unwrap();
+        let written = write(doc, &path, version, &writes).unwrap();
         assert_eq!(files(), ["Middle.pmstoryboard"]);
         assert_eq!(written, None);
         // A write under way as the board is renamed finishes first, and the
@@ -577,6 +593,26 @@ mod tests {
         board.flush().unwrap();
         assert_eq!(files(), ["Ending.pmstoryboard"]);
         assert_eq!(Document::load(board.path()).unwrap().name, "Ending");
+    }
+
+    #[test]
+    fn a_save_that_waited_its_turn_never_writes_over_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = Board::create(dir.path(), "Opening").unwrap();
+        let path = board.path().to_owned();
+        // An autosave takes the board as it stands after an edit, and its
+        // write waits for its turn...
+        Arc::make_mut(&mut board.doc).name = "Edited".into();
+        board.version += 1;
+        let (doc, version, writes) = (board.shared(), board.version, board.writes.clone());
+        // ...while the person edits again and closes the board, which
+        // writes the later edit.
+        Arc::make_mut(&mut board.doc).name = "Edited again".into();
+        board.version += 1;
+        board.flush().unwrap();
+        // Its turn comes: it writes nothing, and the later edit stays.
+        assert_eq!(write(doc, &path, version, &writes).unwrap(), None);
+        assert_eq!(Document::load(&path).unwrap().name, "Edited again");
     }
 
     #[test]
