@@ -19,6 +19,7 @@ fn run(id: &str) -> codex::Run {
         config: json!({"mcp_servers":{}}),
         resume_thread: None,
         project: None,
+        image_generation: false,
     }
 }
 fn started() -> codex::Client {
@@ -817,4 +818,68 @@ fn project_success_carries_its_access() {
         "{:?}",
         e.events
     );
+}
+/// An image generation thread (`imagegen`) asks for the raw Responses items
+/// (a failed image's reason is in them) and hands each finished image to
+/// the host whole. Its row shows what the image shows, never its base64.
+#[test]
+fn an_image_generation_thread_hands_each_finished_image_to_the_host() {
+    let thread_start = |image_generation: bool| {
+        let mut c = codex::Client::default();
+        let mut sent = c
+            .run(
+                codex::Run {
+                    image_generation,
+                    ..run("img")
+                },
+                0,
+            )
+            .unwrap()
+            .outgoing;
+        sent.extend(c.receive(json!({"id":1,"result":{}}), 0).outgoing);
+        c.receive(json!({"id":2,"result":{"thread":{"id":"t"}}}), 0);
+        c.receive(json!({"id":3,"result":{"turn":{"id":"u"}}}), 0);
+        let start = sent
+            .into_iter()
+            .find(|m| m["method"] == "thread/start")
+            .unwrap();
+        (c, start)
+    };
+    let item = json!({"type":"imageGeneration","id":"ig_1","status":"completed",
+        "revisedPrompt":"A red kite over the dunes at dusk","result":"iVBORw0KGgoAAAANSUhEUg==",
+        "savedPath":"/codex/generated_images/t/ig_1.png","failure":null,"generationId":null});
+    let done =
+        json!({"method":"item/completed","params":{"threadId":"t","turnId":"u","item":item}});
+
+    let (mut c, start) = thread_start(true);
+    assert_eq!(start["params"]["experimentalRawEvents"], true);
+    let e = c.receive(done.clone(), 1);
+    assert!(e.events.contains(&Event::Notification(done.clone())));
+    let end = e
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::Trace { value, .. } if value["kind"] == "tool-end" => Some(value.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(end["output"], "A red kite over the dunes at dusk");
+    assert_eq!(end["isError"], false);
+
+    let (mut c, start) = thread_start(false);
+    assert!(start["params"].get("experimentalRawEvents").is_none());
+    let e = c.receive(done, 1);
+    assert!(
+        !e.events.iter().any(|e| matches!(e, Event::Notification(_))),
+        "an ordinary thread keeps the image to its row"
+    );
+    let end = e
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::Trace { value, .. } if value["kind"] == "tool-end" => Some(value.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(end["output"], "A red kite over the dunes at dusk");
 }
