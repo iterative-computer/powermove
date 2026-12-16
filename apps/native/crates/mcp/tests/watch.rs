@@ -935,3 +935,17 @@ fn conformed_media_is_watched_in_the_seconds_it_plays() {
     let value = &reply["value"];
     assert_eq!((value[0]["start"].as_f64(), value[0]["end"].as_f64(), value[1].as_f64()), (Some(12.), Some(14.01), Some(13.976)), "{reply}");
 }
+
+/// A watch reads what a kept transcript of the whole file says in its span
+/// (pm.media.words reads the whole file) rather than asking for the span
+/// again, so a model that hears and doesn't wait for words still gets them.
+#[test]
+fn a_watch_reads_a_kept_transcript_of_the_whole_file() {
+    let f = Fixture::new(None);
+    let script = "await pm.media.words({ asset: \"talk\" as MediaId }, { dialogue: false }); return await pm.watch(\"talk\" as MediaId, { end: 10 });";
+    let (_, reply) = f.run(CODEX, script);
+    assert_eq!(reply["value"]["transcript"][0]["text"], "Can I borrow it?", "{reply}");
+    let asked = f.speech.asked.lock().unwrap();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].get("start").is_none(), "{asked:?}");
+}

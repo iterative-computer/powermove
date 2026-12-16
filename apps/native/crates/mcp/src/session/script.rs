@@ -412,8 +412,9 @@ fn cached_script_tools(allowed: &dyn Fn(&str) -> bool) -> Vec<String> {
     tools
 }
 
-/// Transcripts for a watch: a kept read when there is one, else (when the
-/// watch waits) the app's speech service, waiting until `until`. Nothing
+/// Transcripts for a watch: a kept read when there is one (of its window,
+/// or of the whole file as pm.media.words reads it), else (when the watch
+/// waits) the app's speech service, waiting until `until`. Nothing
 /// starts and no page is read once the watch stops (`stop`); what it
 /// started is for its run (`run`), dropped before it starts if the run
 /// stops, not when the script's time runs out.
@@ -438,6 +439,25 @@ impl WatchEars<'_> {
         let found = key.as_ref().and_then(|key| kept().lock().unwrap().get(key));
         (key, found)
     }
+    /// What a kept read of the whole file says in `window`, when each of its
+    /// pages is kept.
+    fn covering(&self, asset: &str, window: [f64; 2]) -> Option<Vec<crate::watch::Word>> {
+        let mut words = vec![];
+        let mut cursor = None;
+        for _ in 0..256 {
+            let mut args = json!({"assetId": asset, "format": "words"});
+            if let Some(cursor) = cursor {
+                args["cursor"] = json!(cursor);
+            }
+            let page = self.kept(&args).1?;
+            words.extend(crate::watch::page_words(&page).into_iter().filter(|w| w.end > window[0] && w.start < window[1]));
+            match page["nextCursor"].as_u64() {
+                Some(next) => cursor = Some(next),
+                None => return Some(words),
+            }
+        }
+        None
+    }
 }
 /// Why a transcript couldn't be read, in a line for the watch's summary.
 fn unheard(error: &Error) -> String {
@@ -457,6 +477,9 @@ impl crate::watch::Ears for WatchEars<'_> {
             }
             let args = Self::args(asset, *window, None);
             if let (key, None) = self.kept(&args) {
+                if self.covering(asset, *window).is_some() {
+                    continue;
+                }
                 let mut asked = args;
                 asked["_waitMs"] = json!(0);
                 // One already read comes back at once: kept for words().
@@ -467,6 +490,11 @@ impl crate::watch::Ears for WatchEars<'_> {
         }
     }
     fn words(&mut self, asset: &str, window: [f64; 2], wait: bool) -> std::result::Result<Vec<crate::watch::Word>, String> {
+        if self.kept(&Self::args(asset, window, None)).1.is_none() {
+            if let Some(words) = self.covering(asset, window) {
+                return Ok(words);
+            }
+        }
         let mut words = vec![];
         let mut cursor = None;
         for _ in 0..256 {
