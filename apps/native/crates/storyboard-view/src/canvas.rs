@@ -397,21 +397,24 @@ impl Canvas {
     }
 
     /// Brings `r` (canvas units) into view whole when it isn't: the camera
-    /// glides to centre it above the bar at its zoom, zooming out only when
-    /// `r` is too big for the view.
+    /// glides to centre it between the bars at its zoom, zooming out only
+    /// when `r` is too big for the view.
     pub(crate) fn reveal(&mut self, r: Rect, cx: &mut Context<Self>) {
         let (w, h) = self.view_size();
-        let h = h - f64::from(crate::chrome::BAR_TOP);
+        let top = self.top_inset.min(h / 2.);
+        let h = h - top - f64::from(crate::chrome::BAR_TOP);
         if w <= 0. || h <= 0. {
             return;
         }
         let now = self.zoom_to.as_ref().map_or(self.camera, |z| z.to);
         let margin = theme::FIT_MARGIN;
         let s = now.rect_to_screen(&r);
-        if s.x >= margin && s.y >= margin && s.right() <= w - margin && s.bottom() <= h - margin {
+        if s.x >= margin && s.y >= top + margin && s.right() <= w - margin && s.bottom() <= top + h - margin {
             return;
         }
-        self.glide(Camera::fit(&r, w, h, margin, now.zoom), cx);
+        let mut to = Camera::fit(&r, w, h, margin, now.zoom);
+        to.y -= top / to.zoom;
+        self.glide(to, cx);
     }
 
     /// Zooms in or out a step about the view's centre.
