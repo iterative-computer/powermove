@@ -450,7 +450,7 @@ impl Controller {
     }
 
     /// Whether the board's images can be made now. When they can't, the
-    /// canvas says why and opens the picker; while the image models are
+    /// canvas opens the picker, which says why; while the image models are
     /// still read, `asked` waits for them.
     fn images_ready(&mut self, canvas: &Entity<Canvas>, asked: Asked, cx: &mut Context<Self>) -> bool {
         let Some(runtime) = self.builtins.runtime.clone() else { return false };
@@ -1299,6 +1299,19 @@ mod tests {
         let failed = image_makers(&Images::Failed("Powermove couldn’t list its image models.".into(), Instant::now()), None);
         assert_eq!(failed.maker("gpt-image-2.6-flare"), Maker::Blocked("Powermove couldn’t list its image models.".into()));
         assert_eq!(failed.maker("chatgpt"), Maker::Ready("ChatGPT".into()), "ChatGPT's images need no catalogue");
+        for (images, chatgpt, id) in [
+            (Images::Reading, Some("Sign in to ChatGPT in Settings › Providers"), "chatgpt"),
+            (catalogue(), None, "nano-banana-pro"),
+            (Images::Failed("Powermove couldn’t list its image models.".into(), Instant::now()), None, "gpt-image-2.6-flare"),
+        ] {
+            let makers = image_makers(&images, chatgpt.map(str::to_owned));
+            let Maker::Blocked(why) = makers.maker(id) else { panic!("{id} can't make images") };
+            assert!(makers.says(&why), "the picker says why, so the canvas needn't: {why}");
+            let rows = image_rows(&images, chatgpt, id).0;
+            assert!(rows.iter().any(|r| r["kind"] == "heading" && r["label"] == why.as_str()), "{why}: {rows:?}");
+        }
+        let Maker::Blocked(why) = listed.maker("retired-model") else { panic!("a retired model can't make images") };
+        assert!(!listed.says(&why), "one the picker doesn't list, the canvas says why");
     }
 
     #[test]

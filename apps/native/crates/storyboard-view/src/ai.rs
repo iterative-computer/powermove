@@ -103,6 +103,12 @@ impl ImageMakers {
             None => Maker::Blocked(self.unlisted.clone().unwrap_or_else(|| "This storyboard’s image model isn’t available now.".into())),
         }
     }
+
+    /// Whether the AI's choice says `why` over the images it greys: a
+    /// listed model's reason, or why the catalogue couldn't be read.
+    pub fn says(&self, why: &str) -> bool {
+        self.unlisted.as_deref() == Some(why) || self.models.iter().any(|m| m.unavailable.as_deref() == Some(why))
+    }
 }
 
 /// What the AI is making, and Generate Image…'s field.
@@ -241,12 +247,17 @@ impl Canvas {
         self.ai.makers.maker(doc.model.as_ref().map_or(DEFAULT_IMAGE_MODEL, |m| m.image_model()))
     }
 
-    /// The board's images can't be made now: says why above the bar and
-    /// opens the AI's choice, where its Images are.
+    /// The board's images can't be made now: opens the AI's choice, whose
+    /// Images say why over what they grey. Why is said above the bar only
+    /// when the choice can't say it (a model it doesn't list) or there is
+    /// no bar to open it from.
     pub fn choose_images(&mut self, why: String, cx: &mut Context<Self>) {
-        self.notice(sentence(why), cx);
-        if let Some(chrome) = self.chrome.as_ref() {
-            cx.emit(CanvasEvent::Model { anchor: chrome.model_anchor() });
+        let anchor = self.chrome.as_ref().map(|chrome| chrome.model_anchor());
+        if anchor.is_none() || !self.ai.makers.says(&why) {
+            self.notice(sentence(why), cx);
+        }
+        if let Some(anchor) = anchor {
+            cx.emit(CanvasEvent::Model { anchor });
         }
     }
 
@@ -299,7 +310,6 @@ impl Canvas {
         cx.notify();
         true
     }
-
 
     /// Generate Image…: the field for its prompt, above the bar, naming the
     /// image model that will make it; the AI's choice instead when the
@@ -463,7 +473,8 @@ impl Canvas {
                     buttons.push((w.id, button(c, t, lit, window)));
                     let room = (b.size.width - px(24.)).max(px(0.));
                     let line = px(theme::CAPTION_SIZE * 1.4);
-                    if f32::from(b.size.height) > DISC * 2. + 24. && room > px(40.) {
+                    let top = c.y + px(DISC / 2. + 10.);
+                    if top + line + px(8.) <= b.bottom() && room > px(40.) {
                         let text: SharedString = w.prompt.clone().into();
                         let shaped = window.text_system().shape_line(
                             text.clone(),
@@ -471,7 +482,6 @@ impl Canvas {
                             &[paint::run(text.len(), theme::white(theme::FRAME_TITLE_ALPHA), FontWeight::NORMAL)],
                         );
                         let width = shaped.width.min(room);
-                        let top = c.y + px(DISC / 2. + 10.);
                         let at = Bounds::new(point(c.x - width / 2., top), size(width, line));
                         paint::single_line(
                             &w.prompt,
