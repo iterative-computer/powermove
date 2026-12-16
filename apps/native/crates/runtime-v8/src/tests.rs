@@ -1222,6 +1222,48 @@ fn a_stopped_shared_panel_still_stops_once_its_script_runs() {
     close(&agent);
 }
 #[test]
+fn a_stop_lands_before_its_panels_turn_passes_to_another_panel() {
+    let f = fixture_with(|config| config.watchdog.prompt = Duration::from_secs(5));
+    let (agent, easing) = shared_panels(&f);
+    let busy = easing
+        .eval("(() => { const until = Date.now() + 200; while (Date.now() < until); return 'easing' })()")
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    let update = agent
+        .eval("(() => { const until = Date.now() + 400; while (Date.now() < until); return String(++panel.updates) })()")
+        .unwrap();
+    // The stop finds easing's turn, then pauses while easing's script ends
+    // and the agent panel's script would start.
+    crate::vm::STOPPING.with(|pause| pause.set(Some(|| thread::sleep(Duration::from_millis(400)))));
+    assert!(easing.stop(busy.execution));
+    assert!(matches!(wait(busy), Err(Error::Terminated)));
+    assert_eq!(wait(update).unwrap().value, "1");
+    assert_eq!(eval(&easing, "'easing'"), "easing");
+    close(&easing);
+    close(&agent);
+}
+#[test]
+fn a_closed_panels_promise_jobs_never_run_in_another_panels_turn() {
+    let f = fixture_with(|config| config.watchdog.prompt = Duration::from_secs(5));
+    let (agent, easing) = shared_panels(&f);
+    // Easing queues a promise job, and closes before its script settles.
+    let busy = easing
+        .eval("Promise.resolve().then(() => performance.now()); (() => { const until = Date.now() + 2_000; while (Date.now() < until); })()")
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    close(&easing);
+    assert!(matches!(wait(busy), Err(Error::Terminated | Error::Closed)));
+    assert_eq!(eval(&agent, "String(++panel.updates)"), "1");
+    assert_eq!(
+        eval(
+            &agent,
+            "Promise.resolve().then(() => String(++panel.updates))"
+        ),
+        "2"
+    );
+    close(&agent);
+}
+#[test]
 fn builtin_panel_memory_failure_wakes_the_host_without_a_ticket() {
     let f = fixture_with(|config| config.watchdog.prompt = Duration::from_secs(2));
     let (tx, rx) = std::sync::mpsc::channel();

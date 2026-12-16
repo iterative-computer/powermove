@@ -341,14 +341,22 @@ struct Native(Arc<Mutex<NativeState>>);
 struct NativeMap(Arc<Mutex<HashMap<u64, Arc<Mutex<NativeState>>>>>);
 static NEXT_CTX_ID: AtomicU64 = AtomicU64::new(1);
 
-fn native_of(s: &mut v8::PinScope, a: &v8::FunctionCallbackArguments) -> Arc<Mutex<NativeState>> {
-    if let Some(id) = a.data().number_value(s).filter(|v| *v > 0.0)
-        && let Some(map) = s.get_slot::<NativeMap>()
-        && let Some(state) = map.0.lock().unwrap().get(&(id as u64))
-    {
-        return state.clone();
+/// A context whose panel has closed has no state left: its callbacks throw
+/// rather than panic inside V8.
+fn native_of(
+    s: &mut v8::PinScope,
+    a: &v8::FunctionCallbackArguments,
+) -> Option<Arc<Mutex<NativeState>>> {
+    let state = match a.data().number_value(s).filter(|v| *v > 0.0) {
+        Some(id) => s
+            .get_slot::<NativeMap>()
+            .and_then(|map| map.0.lock().unwrap().get(&(id as u64)).cloned()),
+        None => s.get_slot::<Native>().map(|native| native.0.clone()),
+    };
+    if state.is_none() {
+        throw(s, "Panel closed");
     }
-    s.get_slot::<Native>().unwrap().0.clone()
+    state
 }
 struct Quota {
     handle: v8::IsolateHandle,
@@ -535,19 +543,18 @@ pub(crate) fn throw(s: &mut v8::PinScope, msg: &str) {
 /// (empty: none), for the watchdog to say whose task ran away.
 fn task(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, _: v8::ReturnValue) {
     let tags = a.get(0).to_rust_string_lossy(s);
-    let state = native_of(s, &a);
+    let Some(state) = native_of(s, &a) else {
+        return;
+    };
     let mut n = state.lock().unwrap();
     n.task.clear();
     n.task.extend(tags.lines().filter(|t| !t.is_empty()).take(8).map(str::to_owned));
 }
 fn now(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
-    let elapsed = native_of(s, &a)
-        .lock()
-        .unwrap()
-        .start
-        .elapsed()
-        .as_secs_f64()
-        * 1000.;
+    let Some(state) = native_of(s, &a) else {
+        return;
+    };
+    let elapsed = state.lock().unwrap().start.elapsed().as_secs_f64() * 1000.;
     rv.set_double(elapsed);
 }
 fn native(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
@@ -555,7 +562,9 @@ fn native(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::Re
     let Some(text) = a.get(1).to_string(s) else {
         return;
     };
-    let state = native_of(s, &a);
+    let Some(state) = native_of(s, &a) else {
+        return;
+    };
     // Refresh at the allocation boundary, not only at the next microtask or
     // watchdog interrupt. JS may have retained buffers earlier in this stack.
     state.lock().unwrap().sampled_external = s.get_heap_statistics().external_memory();
@@ -644,7 +653,9 @@ fn fetch_op(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::
         return;
     };
     let request = a.get(1).to_rust_string_lossy(s);
-    let state = native_of(s, &a);
+    let Some(state) = native_of(s, &a) else {
+        return;
+    };
     state.lock().unwrap().sampled_external = s.get_heap_statistics().external_memory();
     let limits = state.lock().unwrap().limits.clone();
     if len > limits.max_response_bytes || request.len() > limits.max_op_bytes {
@@ -671,7 +682,9 @@ fn bytes_op(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::
         return;
     };
     let input = a.get(2).to_rust_string_lossy(s);
-    let state = native_of(s, &a);
+    let Some(state) = native_of(s, &a) else {
+        return;
+    };
     let limits = state.lock().unwrap().limits.clone();
     if bytes.len() > limits.max_response_bytes || input.len() > limits.max_op_bytes {
         throw(s, "Host argument quota");
@@ -702,7 +715,9 @@ fn bytes_op(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::
 fn read_op(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let op = a.get(0).to_rust_string_lossy(s);
     let input = a.get(1).to_rust_string_lossy(s);
-    let state = native_of(s, &a);
+    let Some(state) = native_of(s, &a) else {
+        return;
+    };
     let max = state.lock().unwrap().limits.max_response_bytes;
     let mut bytes = None;
     let result = serde_json::from_str::<Value>(&input)
@@ -742,7 +757,9 @@ fn read_op(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::R
 /// Rust filled (as `__read`): a JSON number array costs dozens of bytes per byte.
 fn body_op(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let id = a.get(0).number_value(s).unwrap_or(-1.);
-    let state = native_of(s, &a);
+    let Some(state) = native_of(s, &a) else {
+        return;
+    };
     let Some(bytes) = (id >= 0.)
         .then(|| state.lock().unwrap().bodies.remove(&(id as u64)))
         .flatten()
@@ -1033,11 +1050,10 @@ fn clone_value(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v
         return;
     }
     let bytes = serializer.release();
-    let limit = native_of(s, &a)
-        .lock()
-        .unwrap()
-        .limits
-        .external_bytes;
+    let Some(state) = native_of(s, &a) else {
+        return;
+    };
+    let limit = state.lock().unwrap().limits.external_bytes;
     if bytes.len() > limit {
         throw(s, "Structured clone quota");
         return;
@@ -1150,10 +1166,21 @@ impl Stop {
             self.handle.terminate_execution();
             return;
         };
-        if *turn.0.lock().unwrap() == *ctx {
+        let current = turn.0.lock().unwrap();
+        if *current == *ctx {
+            #[cfg(test)]
+            if let Some(pause) = STOPPING.with(std::cell::Cell::take) {
+                pause();
+            }
             self.handle.terminate_execution();
         }
     }
+}
+#[cfg(test)]
+thread_local! {
+    /// Runs on a stopping thread once its stop has found its panel's turn,
+    /// before the stop lands.
+    pub(crate) static STOPPING: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 /// A context's turn on a shared isolate, taken with the isolate's lock and
 /// ended before the lock goes.
@@ -1175,6 +1202,9 @@ pub(crate) struct Vm {
     isolate: Option<Arc<v8::SharedIsolate>>,
     shared: Option<Arc<SharedBuiltinIsolate>>,
     ctx_id: u64,
+    /// On a shared isolate, the context's own promise jobs: another panel's
+    /// checkpoint never runs them, and they end with the panel.
+    microtasks: Option<v8::MicrotaskQueueHandle>,
     quota: Arc<Quota>,
     pub native: Arc<Mutex<NativeState>>,
     blob: &'static [u8],
@@ -1297,6 +1327,7 @@ impl Vm {
             isolate: Some(Arc::new(isolate)),
             shared: None,
             ctx_id: 0,
+            microtasks: None,
             quota,
             native: native_state,
             blob,
@@ -1359,10 +1390,19 @@ impl Vm {
             .unwrap()
             .insert(ctx_id, native_state.clone());
         let isolate_arc = shared.isolate.as_ref().unwrap().clone();
-        let (context, retire_function) = {
+        let (context, retire_function, microtasks) = {
             let mut isolate = isolate_arc.lock();
+            let microtasks = v8::MicrotaskQueue::new(&mut isolate, v8::MicrotasksPolicy::Explicit);
             v8::scope!(let s, &mut *isolate);
-            let context = v8::Context::new(s, Default::default());
+            let context = v8::Context::new(
+                s,
+                v8::ContextOptions {
+                    microtask_queue: Some(
+                        std::ptr::from_ref::<v8::MicrotaskQueue>(&microtasks).cast_mut(),
+                    ),
+                    ..Default::default()
+                },
+            );
             let cs = &mut v8::ContextScope::new(s, context);
             let id_val: v8::Local<v8::Value> = v8::Number::new(cs, ctx_id as f64).into();
             for (name, function) in [
@@ -1392,7 +1432,11 @@ impl Vm {
             let key = v8::String::new(cs, "retire").unwrap();
             let function =
                 v8::Local::<v8::Function>::try_from(object.get(cs, key.into()).unwrap()).unwrap();
-            (v8::Global::new(cs, context), v8::Global::new(cs, function))
+            (
+                v8::Global::new(cs, context),
+                v8::Global::new(cs, function),
+                microtasks,
+            )
         };
         let quota = shared.quota.clone();
         let blob = shared.blob;
@@ -1403,6 +1447,7 @@ impl Vm {
             isolate: Some(isolate_arc),
             shared: Some(shared),
             ctx_id,
+            microtasks: Some(microtasks),
             quota,
             native: native_state,
             blob,
@@ -1578,9 +1623,9 @@ impl Vm {
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let s = &mut tc.init();
-        s.perform_microtask_checkpoint();
+        self.checkpoint(s);
         if pump_platform(s) {
-            s.perform_microtask_checkpoint();
+            self.checkpoint(s);
         }
         self.quota.guard.check(s);
         if s.is_execution_terminating() || self.quota.guard.exceeded.load(Ordering::Acquire) {
@@ -1614,6 +1659,12 @@ impl Vm {
             .to_string(s)
             .map(|text| Some(text.to_rust_string_lossy(s)))
             .ok_or_else(|| exception(s))
+    }
+    fn checkpoint(&self, isolate: &mut v8::Isolate) {
+        match &self.microtasks {
+            Some(queue) => queue.perform_checkpoint(isolate),
+            None => isolate.perform_microtask_checkpoint(),
+        }
     }
     pub fn text(&mut self, code: &str) -> Result<String> {
         let value = self.compile_run(code, false)?;
@@ -1706,6 +1757,7 @@ impl Drop for Vm {
                 let mut guard = isolate.lock();
                 drop(self.retire_function.take());
                 drop(self.context.take());
+                drop(self.microtasks.take());
                 crate::modules::clear_context(&mut guard, self.ctx_id);
                 shared.native_map.lock().unwrap().remove(&self.ctx_id);
                 guard.low_memory_notification();
