@@ -133,10 +133,13 @@ description.
   block (`continuation_guard::host_sections_at`).
 - A request that starts with `/<skill>` carries the skill's guide right after
   the person's words, before anything the host adds: the thread so far, memory,
-  the composition (`skills::pin_request`, from `launch::start`). The guide is a
-  section of its own (`skills::PINNED`), so the turn guard still reads the
-  words alone, and Aero's Try Again from a steer keeps it with the request's
-  files.
+  the composition. The host pins it where it builds the request from the words
+  (`agent_host::asked`), never at launch, so nothing a run is sent later (a
+  task's result, a continuation, a check) picks one, and a subagent's task
+  never gets one. The request kept for recovery, repairs and restarts holds
+  the guide. The guide is a section of its own (`skills::PINNED`), so the
+  turn guard still reads the words alone, and Aero's Try Again from a steer
+  keeps it with the request's files.
 - Agents keep notes with `pm.project.remember({ kind, text, why })` in a script,
   which Aero routes as project › memory. They fix or drop a note with
   `{ operation: "update" | "remove", id }`. `agent/instructions.md` says what's
@@ -149,9 +152,10 @@ description.
   it shows, which is cut at 600 characters (1,000 for Aero). Each harness
   attaches `trace::effects` to the call's tool-end event, for Powermove's own
   tools only: Codex names another MCP server's tool `mcp__<server>__<tool>`,
-  only `mcp__powermove__…` exactly is Powermove's (a user server can't take
-  that name in any case, `user_mcp::load`), and a row saved before calls said
-  what they did is read only for Powermove's. For a script, that is whether
+  only `mcp__powermove__<tool>` exactly is Powermove's (a user server can't
+  take that name in any case, nor one inside it like `powermove__aux`,
+  `user_mcp::load`), and a row saved before calls said what they did is read
+  only for Powermove's. For a script, that is whether
   it succeeded and changed the project, its first 24 calls as its trace words
   them, its call count, its Undo, its error and failing call, and the notes
   it added, updated or removed. For a `project_memory` call, it is the note
@@ -185,7 +189,12 @@ latest run. It no longer starts from zero on every message.
 - Sign Out, and a sign-in as someone new, forget every session the profile's
   threads kept for that provider and move its sign-in mark
   (`workspace::sign_in_changed`, called from `account.rs`).
-- A recovery launch forgets the thread's sessions and keeps none. A direction
+- A recovery launch forgets the thread's sessions and keeps none. It asks the
+  saved request again with what the turn was told on the way: each direction
+  it took, live or by restarting it, is saved with that request as it was
+  sent (`Panel::host_accepted_direction`, `nativeRunRequest.directions`) and
+  asked again as NEW DIRECTION, its images with it. A direction that restarts
+  a resumed turn joins them. A direction
   that restarts a finished turn waiting on its checks drops that check; the new
   process is checked, repaired and kept as itself
   (`ProviderRuns::steer` returns whether it restarted;
@@ -193,9 +202,14 @@ latest run. It no longer starts from zero on every message.
   passed, its session kept, `ProviderRuns::releasing`), until its completion
   is saved, a failed save and its retry included, a direction never restarts
   it or reaches its process, from the composer or another thread: it waits to
-  be the next turn, and `thread_send` answers `delivery: "queued"` with no
-  `runId`. The completion is told to the host (settled, notices, sessions)
-  only once it is saved, so a retry never tells it twice. Composition editor
+  be the next turn. Stop and the window closing leave its result as it
+  finished. A turn stopped after its checks passed keeps no session. The
+  completion is told to the host (settled, notices, sessions) only once it is
+  saved, so a retry never tells it twice.
+- `thread_send` says where a direction went as its dispatch left it, under
+  the same lock (`agent_host::Delivery`): `delivery: "queued"` with no
+  `runId` when it waits to be the next turn, else `live` with the run that
+  took it. A direction that never reached the run is an error to the caller. Composition editor
   runs keep no session and continue none.
 - Aero keeps a thread in its own journal. The host records marks of the notes
   each of its processes was sent, the record open from a turn's launch
@@ -213,6 +227,11 @@ latest run. It no longer starts from zero on every message.
   stage stay. The turn then starts a new conversation, as a thread's first
   Aero turn does, with the thread so far after the person's words (EARLIER IN
   THIS THREAD, a host section).
+- Each request an Aero run is launched with is an input of its own
+  (`<run>-prompt-<hash of the request>` in its journal). The host launches a
+  run again with new words: a direction that restarts its turn, a
+  continuation after its tasks, a task's next turn. Only the same request
+  launched again runs the input it stored.
 - A continued run (`launch::Resume`) gets this request with its observation,
   without the thread history. Codex Project and Full access threads are no longer
   ephemeral, so the next run resumes them with `thread/resume`. If Codex no
