@@ -449,6 +449,7 @@ pub(crate) struct Chrome {
     library_size: (f64, f64),
     shown_tool: Option<Tool>,
     shown_arrow: Option<ArrowStyle>,
+    shown_resolved: Option<bool>,
     shown_zoom: i64,
     shown_model: String,
     shown_tip: String,
@@ -659,6 +660,7 @@ impl Chrome {
             library_size: (library_w, PILL),
             shown_tool: None,
             shown_arrow: None,
+            shown_resolved: None,
             shown_zoom: 100,
             shown_model: String::new(),
             shown_tip: String::new(),
@@ -770,7 +772,11 @@ impl Chrome {
     }
 
     /// Whether the comment tool's menu checks Show Resolved Comments.
-    pub(crate) fn show_resolved(&self, shown: bool) {
+    pub(crate) fn show_resolved(&mut self, shown: bool) {
+        if self.shown_resolved == Some(shown) {
+            return;
+        }
+        self.shown_resolved = Some(shown);
         let state = if shown { NSControlStateValueOn } else { NSControlStateValueOff };
         if let Some(item) = self.target.ivars().comment_menu.borrow().as_ref().and_then(|m| m.itemWithTag(SHOW_RESOLVED)) {
             item.setState(state);
