@@ -5826,6 +5826,7 @@ impl Controller {
             }
             "agent" => self.toggle_agent(window, cx),
             "bringWorkspace" => self.bring_workspace(window, cx),
+            "storyboardKickoff" => self.start_storyboard_kickoff(window, cx),
             // A mounted page tab (a mash's page bar, Resolve's) switches to
             // its workspace, as the script's pm.workspace.activate does; a
             // mounted panel button (Resolve's interface toolbar: Media Pool,

@@ -3139,6 +3139,15 @@ impl Backend {
                         // its dock's Close, which returns it to the popover).
                         EffectKind::Shell(ShellAction::Pin) => Some(("agent.pin", Value::Null)),
                         EffectKind::ChooseFiles => Some(("agent.attach", Value::Null)),
+                        // A storyboard card opens its board, in Powermove.
+                        EffectKind::OpenAttachment { attachment, .. }
+                            if pm_agents::storyboard::is_card(attachment) =>
+                        {
+                            Some((
+                                "command",
+                                json!({"name": crate::storyboard_kickoff::OPEN_COMMAND, "args": [attachment["sourcePath"]]}),
+                            ))
+                        }
                         EffectKind::OpenAttachment { attachment, .. } => {
                             let hydrate = |store: &mut KernelStore, item: &mut Value| -> Result<(), String> {
                                 if item["payloadStored"] == true

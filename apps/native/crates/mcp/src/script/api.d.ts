@@ -855,6 +855,31 @@ declare namespace pm {
     function list(): Promise<JsonObject[]>;
     function call(name: string, args?: JsonInput): Promise<JsonObject>;
   }
+
+  // #topic storyboard
+  /** The Powermove Storyboard this project was made from: the person's brief for the edit (footage, references, frames, arrows and comments on a canvas). Every call means that board, else the frontmost open one; `{ board }` names another by id or file path. Read and see it before deciding the edit. It is the person's: change it only when they ask, and leave a comment for a question. Edits apply at once as their own Undo step on the board (never the script's, and a failing script does not take them back), live in its open canvas. The format and op types follow (StoryboardDocument, StoryboardElement, StoryboardOp). */
+  namespace storyboard {
+    /** The open and recent storyboards, frontmost first. */
+    function list(): Promise<StoryboardInfo[]>;
+    /** The whole document, as its .pmstoryboard file holds it. */
+    function get(options?: StoryboardOptions): Promise<StoryboardDocument>;
+    /** A concise outline for deciding the edit: frames, footage, text and open comments in flow order. */
+    function describe(options?: StoryboardOptions): Promise<string>;
+    /** Elements in arrow order (a frame and its contents as one unit, ties in reading order). */
+    function flow(options?: StoryboardOptions): Promise<StoryboardFlow>;
+    /** Every footage element and YouTube download in flow order, with its absolute file and media facts: import these (pm.media.add) and watch and listen to them (pm.media.understand) before you cut. A YouTube video not downloaded yet is left out (describe() lists it). */
+    function footage(options?: StoryboardOptions): Promise<StoryboardFootage[]>;
+    /** See the board as the person does: the whole board, one frame, one element or a region [x, y, w, h] in canvas units, at most `width` pixels wide (default 1600). pm.show the frame to look at it. */
+    function view(options?: StoryboardViewOptions): Promise<FrameHandle>;
+    /** Apply ops together, as one Undo step on the board: all apply, or none and the error says why. `touched` names the elements and comments changed (an added element's new id). */
+    function edit(ops: readonly StoryboardOp[], options?: StoryboardOptions): Promise<StoryboardEdited>;
+    /** Start a comment thread, signed with your name: on an element (its id, or { element, x?, y? } with x/y fractions of its box) or the canvas ({ x, y }). `touched` names the new thread. */
+    function comment(on: string | StoryboardCommentAnchor, text: string, options?: StoryboardOptions): Promise<StoryboardEdited>;
+    /** Reply in a comment thread. */
+    function reply(thread: string, text: string, options?: StoryboardOptions): Promise<StoryboardEdited>;
+    /** Resolve a comment thread (false opens it again). */
+    function resolve(thread: string, resolved?: boolean, options?: StoryboardOptions): Promise<StoryboardEdited>;
+  }
 }
 
 // #topic results
@@ -1885,3 +1910,75 @@ type Command = HandEditOption & (
   | { type: "create_section"; section: { [key: string]: Json } }
   | { type: "update_section"; sectionId: string; layers: readonly { [key: string]: Json }[]; thumb?: string | null; at?: number; version?: { [key: string]: Json } }
 );
+
+// #topic storyboard-format
+/** A storyboard's id, or the absolute path of its .pmstoryboard file. */
+type StoryboardRef = string;
+interface StoryboardOptions { board?: StoryboardRef }
+interface StoryboardViewOptions extends StoryboardOptions { frame?: string; element?: string; region?: readonly [number, number, number, number]; width?: number }
+interface StoryboardInfo { id: string; name: string; path: string; open: boolean; modified?: string }
+/** A storyboard file (format v1). Canvas units are points at zoom 1, y down; elements are listed back to front. */
+interface StoryboardDocument {
+  format: "powermove.storyboard";
+  version: 1;
+  id: string;
+  name: string;
+  created: string;
+  modified: string;
+  /** The storyboard's AI, which a project made from it runs on. */
+  model?: { provider: StoryboardProvider; model: string; label?: string; effort?: string; image?: string };
+  view: { x: number; y: number; zoom: number };
+  elements: StoryboardElement[];
+  comments: StoryboardComment[];
+}
+interface StoryboardMedia { path: string; duration?: Seconds; width?: number; height?: number; fps?: number; audio?: boolean; kind?: string; size?: number }
+interface StoryboardBox { x: number; y: number; w: number; h: number }
+/** Every element: `frame` is the frame it sits in (frames move their children; frames don't nest). */
+interface StoryboardCommon { id: string; frame?: string; name?: string; locked?: boolean }
+/** An arrow's end: on an element's side ("auto" picks the nearest), or a free point. */
+type StoryboardEnd = { element: string; side?: "top" | "right" | "bottom" | "left" | "auto" } | { x: number; y: number };
+type StoryboardProvider = "aero" | "chatgpt" | "claude";
+type StoryboardNoteColor = "yellow" | "orange" | "pink" | "violet" | "blue" | "green" | "gray";
+type StoryboardElement = StoryboardCommon & (
+  /** A clip: in/out/poster in source seconds. */
+  | (StoryboardBox & { type: "footage"; media: StoryboardMedia; in?: Seconds; out?: Seconds; poster?: Seconds; muted?: boolean })
+  | (StoryboardBox & { type: "image"; media: StoryboardMedia; generated?: { prompt: string; model: string; provider: StoryboardProvider; from?: string; at: string } })
+  /** A YouTube video; `media` once downloaded (download "ready"). */
+  | (StoryboardBox & { type: "youtube"; url: string; video: string; title?: string; channel?: string; duration?: Seconds; thumbnail?: string; media?: StoryboardMedia; download: "none" | "downloading" | "ready" | "failed" })
+  | (StoryboardBox & { type: "html"; media: { path: string }; viewport: { w: number; h: number }; snapshot?: string })
+  | (StoryboardBox & { type: "file"; media: StoryboardMedia })
+  | (StoryboardBox & { type: "text"; text: string; size: number; weight: "regular" | "medium" | "semibold" | "bold"; color: Color; align: "left" | "center" | "right" })
+  | (StoryboardBox & { type: "note"; text: string; color: StoryboardNoteColor })
+  | (StoryboardBox & { type: "shape"; shape: "rectangle" | "ellipse" | "diamond"; fill?: Color | null; stroke?: Color; strokeWidth?: number; text?: string })
+  /** A scene: its contents read in order. */
+  | (StoryboardBox & { type: "frame"; title: string; fill?: Color | null })
+  /** Freehand strokes; points [x, y, pressure] relative to the element. */
+  | (StoryboardBox & { type: "sketch"; strokes: { points: [number, number, number][]; color: Color; width: number }[] })
+  /** The one connection: always an arrow. Its box is derived from its ends. */
+  | (Partial<StoryboardBox> & { type: "arrow"; from: StoryboardEnd; to: StoryboardEnd; style: "curved" | "straight"; label?: string; color?: Color })
+);
+/** A new element for an add op: an id is made when left out. */
+type StoryboardNew<E> = E extends StoryboardElement ? Omit<E, "id"> & { id?: string } : never;
+type StoryboardNewElement = StoryboardNew<StoryboardElement>;
+/** Where a comment sits: on an element (x/y fractions of its box) or the canvas. */
+type StoryboardCommentAnchor = { element: string; x?: number; y?: number } | { x: number; y: number };
+interface StoryboardComment { id: string; on: StoryboardCommentAnchor; resolved: boolean; messages: { id: string; author: { kind: "person" | "agent"; name: string }; text: string; at: string }[] }
+/** The edit vocabulary: the same ops the canvas applies. update's `set` merges into the element (validated); removing an element leaves arrows to it a free end where it was. */
+type StoryboardOp =
+  | { op: "add"; element: StoryboardNewElement; index?: number }
+  | { op: "update"; id: string; set: { [key: string]: Json } }
+  | { op: "remove"; id: string }
+  | { op: "move"; ids: readonly string[]; dx: number; dy: number }
+  | { op: "resize"; id: string; x: number; y: number; w: number; h: number }
+  | { op: "order"; id: string; to: "front" | "back" | "forward" | "backward" | number }
+  | { op: "frame"; ids: readonly string[]; frame: string | null }
+  | { op: "comment"; on: StoryboardCommentAnchor; text: string }
+  | { op: "reply"; comment: string; text: string }
+  | { op: "resolve"; comment: string; resolved?: boolean }
+  /** Moves a thread's pin. */
+  | { op: "anchor"; comment: string; on: StoryboardCommentAnchor }
+  | { op: "rename"; name: string };
+interface StoryboardEdited { applied: number; touched: string[]; undo: string }
+/** The order a reader follows: along the arrows, then top to bottom and left to right. `order` is every element but arrows; `steps` are the frames and the elements in no frame, each with its contents and the arrows leading on. */
+interface StoryboardFlow { order: string[]; steps: { id: string; contents: string[]; next: { to: string; arrow: string; label?: string }[]; connected: boolean }[] }
+interface StoryboardFootage { element: string; type: "footage" | "youtube"; path: string; duration?: Seconds; width?: number; height?: number; fps?: number; audio?: boolean; in?: Seconds; out?: Seconds; frame?: string; url?: string }

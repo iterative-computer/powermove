@@ -86,6 +86,7 @@ pub mod pro_jobs;
 pub mod project_io;
 pub mod queries;
 pub mod selection;
+pub mod storyboard_link;
 pub mod text_host;
 pub mod tx;
 

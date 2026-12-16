@@ -721,6 +721,11 @@ pub(crate) fn expand_request(text: &str) -> std::borrow::Cow<'_, str> {
     expand_attached_request(text, &[])
 }
 fn expand_attached_request<'a>(text: &'a str, attached: &[Value]) -> std::borrow::Cow<'a, str> {
+    // A storyboard card carries its project's brief: the agent receives the
+    // request, then the brief.
+    if let Some(brief) = pm_agents::storyboard::brief_of(attached) {
+        return format!("{text}\n\n{brief}").into();
+    }
     if attached.is_empty() && text != WORKSPACE_IMPORT_LABEL {
         return text.into();
     }
@@ -1403,6 +1408,10 @@ pub(crate) fn lay_out(
 ) -> std::io::Result<(Vec<String>, Vec<Value>)> {
     let (mut images, mut files) = (vec![], vec![]);
     for (index, record) in attached.iter().enumerate() {
+        // A storyboard card's brief is already the request's.
+        if pm_agents::storyboard::is_card(record) {
+            continue;
+        }
         let name = record["name"].as_str().unwrap_or("attachment");
         let mime = record["type"]
             .as_str()

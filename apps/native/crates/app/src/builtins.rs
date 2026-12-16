@@ -890,6 +890,10 @@ impl Controller {
             if shown && std::mem::take(&mut self.workspace_after_open) {
                 self.host.borrow().send_command("bringWorkspace", vec![]);
             }
+            // A project made from a storyboard starts its kickoff.
+            if shown && crate::storyboard_project::waits(project) {
+                self.host.borrow().send_command("storyboardKickoff", vec![]);
+            }
             if shown && let Some(mash) = self.mash_after_open.take() {
                 self.host
                     .borrow()

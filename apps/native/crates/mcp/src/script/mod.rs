@@ -348,7 +348,8 @@ pub fn overview(registry: &Registry) -> String {
                  pm.edit(commands, opts?)\n\
                  pm.ui: tree(opts?), surfaces(), read(id), act(...), place(id, placement), bind(...), present(...), presented()\n\
                  Control (types [\"control\"|\"tools\"|\"layout\"|\"workspace\"|\"theme\"|\"chrome\"|\"keymap\"|\"viewport\"|\"timelineUi\"|\"fonts\"|\"controls\"]):\n\
-                 pm.{tools,layout,workspace,theme,chrome,keymap,viewport,timelineUi,fonts,controls} (mount chrome.topBar/bottomBar/leftRail/rightRail; capture_panel(\"window\"|\"toolbar\"))\n",
+                 pm.{tools,layout,workspace,theme,chrome,keymap,viewport,timelineUi,fonts,controls} (mount chrome.topBar/bottomBar/leftRail/rightRail; capture_panel(\"window\"|\"toolbar\"))\n\
+                 pm.storyboard: the project's Powermove Storyboard (the brief): list, get, describe, flow, footage, view, edit, comment, reply, resolve (types [\"storyboard\"])\n",
             );
             in_control = true;
             continue;
@@ -555,6 +556,12 @@ pub fn topic(registry: &Registry, name: &str) -> Result<String, String> {
             });
         }
         "toolargs" => return Ok(tool_args().to_owned()),
+        // The calls, then the format and ops they take.
+        "storyboard" | "pm.storyboard" => {
+            let secs = sections();
+            let part = |name: &str| secs.iter().find(|(n, _)| *n == name).map_or("", |(_, b)| *b);
+            return Ok(format!("{}\n\n{}", part("storyboard"), part("storyboard-format")));
+        }
         _ => {}
     }
     for (kind, list) in [("effect", "effects"), ("transition", "transitions")] {

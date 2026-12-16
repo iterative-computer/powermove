@@ -22,7 +22,7 @@
   // this list may change the document and clears them (w247: three reels
   // read the timeline 739 times).
   const read = new Map();
-  const PURE = new Set(["get_timeline", "get_project_state", "probe_media", "transcribe_media", "media_waveform", "sample_media_frames", "list_media", "check_project", "render_frames", "script.state", "script.progress", "script.card", "script.show", "script.result", "script.skills", "media_contact_sheet", "list_commands", "get_panel_state", "get_panel_layout"]);
+  const PURE = new Set(["get_timeline", "get_project_state", "probe_media", "transcribe_media", "media_waveform", "sample_media_frames", "list_media", "check_project", "render_frames", "script.state", "script.progress", "script.card", "script.show", "script.result", "script.skills", "media_contact_sheet", "list_commands", "get_panel_state", "get_panel_layout", "storyboard_read", "storyboard_view", "storyboard_edit", "storyboard_comment"]);
   const CACHED = new Set(["get_timeline", "get_project_state"]);
   Object.defineProperty(globalThis, "__settle", {
     value: (id, ok, text) => {
@@ -9843,6 +9843,28 @@
         list: async () => control("agentTools.list", {}),
         call: async (name, args) => control("agentTools.call", { name, args: args ?? [] }),
       },
+      // The project's Powermove Storyboard: storyboard_* host tools.
+      storyboard: (() => {
+        const on = (o) => (o?.board !== undefined ? { board: o.board } : {});
+        const read = (what, o) => call("storyboard_read", { read: what, ...on(o) });
+        return {
+          list: async () => read("boards").boards,
+          get: async (o) => read("document", o),
+          describe: async (o) => read("summary", o).summary,
+          flow: async (o) => read("flow", o).flow,
+          footage: async (o) => read("footage", o).footage,
+          view: async (o = {}) => {
+            const picked = Object.fromEntries(["frame", "element", "region", "width"].filter((k) => o[k] !== undefined).map((k) => [k, k === "region" ? [...o[k]] : o[k]]));
+            const r = call("storyboard_view", { ...picked, ...on(o) });
+            const what = o.frame ? `frame ${o.frame}` : o.element ? `element ${o.element}` : o.region ? `region [${[...o.region].join(", ")}]` : "the whole board";
+            return framesOf(r, () => ({ label: `storyboard, ${what}`, time: null }))[0] ?? fail("The storyboard view came back without an image.");
+          },
+          edit: async (ops, o) => call("storyboard_edit", { ops: [...ops], ...on(o) }),
+          comment: async (where, text, o) => call("storyboard_comment", { on: where, text, ...on(o) }),
+          reply: async (thread, text, o) => call("storyboard_comment", { thread, text, ...on(o) }),
+          resolve: async (thread, resolved = true, o) => call("storyboard_comment", { thread, resolved, ...on(o) }),
+        };
+      })(),
       ui: (() => {
         const layout = () => call("get_panel_layout", {});
         const docked = (l) => {

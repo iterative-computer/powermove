@@ -168,6 +168,31 @@ export const states: Record<string, () => Publication> = {
     return p;
   },
   "drag-drop": () => state({}, { dropTarget: true }),
+  /** Create Project from a storyboard: its card and request start the thread. */
+  "storyboard-kickoff": () =>
+    withRows(
+      [
+        {
+          id: "history:message-0",
+          commandId: "",
+          chosen: {},
+          open: false,
+          value: {
+            role: "user",
+            text: "Build the edit from “ENT”.",
+            attachments: [STORYBOARD_CARD],
+          },
+        },
+      ],
+      {},
+    ),
+  /** The kickoff waiting in the composer until the provider is connected. */
+  "storyboard-waiting": () =>
+    state({
+      sendable: true,
+      draft: { text: "Build the edit from “ENT”.", selection: [26, 26], armed: null },
+      attachments: [{ ...STORYBOARD_CARD, payloadAvailable: true }],
+    }),
   "multi-select-na": () => withRows(messages()),
   "60k": () => {
     const p = withRows(messages());
@@ -184,6 +209,15 @@ export const states: Record<string, () => Publication> = {
   "increase-contrast": () => state({}, { increaseContrast: true }),
   "reduce-transparency": () => state({}, { reduceTransparency: true }),
   "reduce-motion": () => state({}, { reduceMotion: true }),
+};
+
+/** A storyboard's card as the panel publishes it (`pm_agents::storyboard::card`). */
+export const STORYBOARD_CARD = {
+  id: "storyboard-1",
+  name: "ENT",
+  type: "application/vnd.powermove.storyboard",
+  thumbnail: "agent-thumb/0123456789abcdef0123456789abcdef",
+  caption: "12 clips · 4 frames · 3 comments",
 };
 
 /** A failed run_script reply, as the host sends it (`script.rs` outcome). */

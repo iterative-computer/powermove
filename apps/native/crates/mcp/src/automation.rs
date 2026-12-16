@@ -296,6 +296,8 @@ pub struct Automation {
     pub creative: Arc<dyn crate::creative::CreativeInspection>,
     /// Extension authoring: staging, publication, forks and rebases.
     pub extensions: Option<Arc<dyn crate::extensions::ExtensionHost>>,
+    /// The app's open Powermove Storyboards (\`storyboard_*\`, pm.storyboard).
+    pub storyboards: Option<Arc<dyn crate::storyboard::StoryboardHost>>,
     pub(crate) completions: HashMap<String, crate::completion::Receipt>,
     pub(crate) completion_owners: HashMap<String, String>,
     /// Shared read-only realized project JSON cache keyed by
@@ -370,6 +372,7 @@ impl Automation {
             export_child: Arc::new(crate::services::NativeExportChild),
             store_reads: None,
             extensions: None,
+            storyboards: None,
             completions: Default::default(),
             completion_owners: Default::default(),
             creative: Arc::new(crate::creative::CreativeReader::default()),

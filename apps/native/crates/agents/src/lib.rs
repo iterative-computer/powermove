@@ -33,6 +33,7 @@ pub mod protocol;
 pub mod refresh_broker;
 pub mod runtime;
 pub mod skills;
+pub mod storyboard;
 pub mod trace;
 pub mod transport;
 pub mod ui_gate;

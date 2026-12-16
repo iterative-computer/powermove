@@ -134,9 +134,12 @@ const citationChip: Style = {
   textOverflow: "middle",
   ...shrink,
 };
+/** A Powermove Storyboard's card (Create Project's first turn). */
+export const STORYBOARD_TYPE = "application/vnd.powermove.storyboard";
 export function attachmentKind(a: Record<string, unknown>) {
   const name = String(a.name ?? "").toLowerCase();
   const type = String(a.type ?? "");
+  if (type === STORYBOARD_TYPE) return "storyboard";
   if (a.screenPick || /^Frame .*selection\.png$/i.test(name)) return "pick";
   if (type.startsWith("image/") || /\.(png|jpe?g|heic|webp|gif)$/.test(name))
     return "image";
@@ -187,7 +190,9 @@ export function AttachmentTile({
   const symbol =
     kind === "pick"
       ? "rectangle.dashed"
-      : kind === "image"
+      : kind === "storyboard"
+        ? "rectangle.3.group"
+        : kind === "image"
         ? "photo"
         : kind === "video"
           ? "film"
@@ -351,9 +356,11 @@ export function AttachmentTile({
             </text>
             <text style={faint}>
               {a.duration ||
-                (kind === "audio"
-                  ? "Audio"
-                  : String(a.name).split(".").at(-1)?.toUpperCase() || "File")}
+                (kind === "storyboard"
+                  ? a.caption || "Storyboard"
+                  : kind === "audio"
+                    ? "Audio"
+                    : String(a.name).split(".").at(-1)?.toUpperCase() || "File")}
             </text>
           </div>
         )}
@@ -396,6 +403,91 @@ export function AttachmentTile({
         />
       )}
     </div>
+  );
+}
+/**
+ * A storyboard in a sent message: its picture, name and counts. Pressing it
+ * opens the board. The picture is inset by the card's padding, so its
+ * corners follow the card's (inner radius = card radius − padding).
+ */
+function StoryboardCard({ a, send }: { key?: string | number; a: Record<string, any>; send: Send }) {
+  const side = t("metrics.agent_attachment_sent");
+  const radius = t("metrics.inner_radius");
+  const open = () => send({ type: "openAttachment", id: a.id });
+  return (
+    <UI.ToolbarItem
+      role="button"
+      label={`Open storyboard ${a.name}`}
+      title={`Open ${a.name}`}
+      tabIndex={0}
+      metadata={{ focusOnClick: true, kind: "storyboard" }}
+      preventDefault={{ keydown: ["Enter", " "] }}
+      onClick={open}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") open();
+      }}
+      style={{
+        ...row,
+        ...target,
+        ...shrink,
+        gap: t("metrics.gap"),
+        padding: t("metrics.gap"),
+        paddingRight: t("metrics.inset"),
+        background: t("colors.fill"),
+        borderRadius: t("metrics.panel_radius"),
+      }}
+    >
+      <div
+        metadata={a.thumbnail ? undefined : { symbol: "rectangle.3.group" }}
+        style={{
+          ...row,
+          justifyContent: "center",
+          width: side,
+          height: side,
+          flexShrink: 0,
+          position: "relative",
+          overflow: "hidden",
+          borderRadius: radius,
+          background: t("colors.panel_secondary"),
+          color: t("colors.secondary"),
+          symbolSize: t("metrics.symbol_panel"),
+        }}
+      >
+        {a.thumbnail && (
+          <img
+            resource={a.thumbnail}
+            alt={a.name}
+            metadata={{ pmKit: { presence: true } }}
+            style={{ position: "absolute", inset: "fill", borderRadius: radius }}
+          />
+        )}
+      </div>
+      <div style={{ ...column, ...shrink }}>
+        <text
+          style={{
+            color: t("colors.text"),
+            fontSize: t("typography.reading"),
+            lineHeight: t("typography.reading_leading"),
+            whiteSpace: "nowrap",
+            textOverflow: "ellipsis",
+            ...shrink,
+          }}
+        >
+          {a.name}
+        </text>
+        <text
+          style={{
+            color: t("colors.secondary"),
+            fontSize: t("typography.minimum"),
+            whiteSpace: "nowrap",
+            textOverflow: "ellipsis",
+            ...shrink,
+          }}
+        >
+          {a.caption || "Storyboard"}
+        </text>
+      </div>
+    </UI.ToolbarItem>
   );
 }
 const cardControl: Style = { borderRadius: t("radius.xs") };
@@ -1810,6 +1902,8 @@ function UserMessageView({
 }) {
   const text = str(m.value.text);
   const files = Array.isArray(m.value.attachments) ? m.value.attachments : [];
+  const boards = files.filter((f) => attachmentKind(obj(f)) === "storyboard");
+  const others = files.filter((f) => !boards.includes(f));
   const citations = Array.isArray(m.value.citations) ? m.value.citations : [];
   const delivery =
     m.value.delivery === "steering"
@@ -1837,7 +1931,10 @@ function UserMessageView({
       <div
         style={{ ...column, ...shrink, alignItems: "end", gap: t("metrics.gap") }}
       >
-        {files.length > 0 && (
+        {boards.map((f, i) => (
+          <StoryboardCard key={`storyboard-${i}`} a={obj(f)} send={send} />
+        ))}
+        {others.length > 0 && (
           <div
             style={{
               ...row,
@@ -1846,7 +1943,7 @@ function UserMessageView({
               gap: t("metrics.gap"),
             }}
           >
-            {files.map((f, i) => (
+            {others.map((f, i) => (
               <AttachmentTile key={i} a={obj(f)} small send={send} />
             ))}
           </div>
