@@ -3,10 +3,11 @@ import type { Env } from '../env';
 import { refusal, spendable } from '../billing/ledger';
 import { clientIp, consume } from '../abuse';
 import { AERO_BODY_BYTES, readJsonLimited } from '../body';
-import { MODELS, modelById } from '../aero/catalogue';
+import { IMAGE_MODELS, type ImageModel, MODELS, modelById } from '../aero/catalogue';
 import type { CallStart } from '../aero/call';
-import { endpointFor } from '../aero/providers';
-import { pricingOf } from '../aero/pricing';
+import { endpointFor, imageEndpoint } from '../aero/providers';
+import { type Pricing, imageCost, imagePriceOf, pricingOf } from '../aero/pricing';
+import { imageRefusal, typicalImageTokens } from '../aero/imagegen';
 import { ChatRequest, UnsupportedRequest, invalidRequest, prepare } from '../aero/translate';
 import { V2Error } from '../v2-error';
 
@@ -26,14 +27,67 @@ async function cacheKey(c: Context<Env>, userId: string, request: ChatRequest): 
 
 const REQUEST_ID = /^[A-Za-z0-9._:-]{8,128}$/;
 
+/** An image model as the app's picker shows it: available when the Worker has its provider's key and its price,
+    with what a typical image costs in credits (rounded up to a tenth). */
+function imageListing(env: CloudflareBindings, pricing: Pricing, model: ImageModel) {
+  const price = imagePriceOf(pricing, model);
+  const available = price !== null && imageEndpoint(env, model.provider) !== null;
+  return {
+    id: model.id, name: model.name, provider: model.provider, ...(model.default && { default: true }), available,
+    ...(!available && { reason: `${model.name} isn’t available right now.` }),
+    ...(price && { credits: { perImage: Math.ceil(imageCost(price, { textInput: 0, imageInput: 0, textOutput: 0, imageOutput: typicalImageTokens(model) }) * 10 / pricing.creditNanoUsd) / 10 } }),
+  };
+}
+
 export const aero = new Hono<Env>()
   // Aero (and only Aero) needs the pricing secret: without a usable one every Aero route answers 503 `misconfigured`.
   .use('*', async (c, next) => { pricingOf(c.env); await next(); })
   .get('/models', (c) => {
     if (!c.var.session) throw new V2Error(401, 'unauthorized');
+    const pricing = pricingOf(c.env);
     return c.json({
       data: MODELS.map(model => ({ id: model.id, name: model.name, efforts: model.efforts, defaultEffort: model.defaultEffort, context: model.context, ...(model.default && { default: true }) })),
+      images: IMAGE_MODELS.map(model => imageListing(c.env, pricing, model)),
     });
+  })
+  // Image generation (aero/imagegen.ts): each request runs in a Durable Object of its own, named by its one ledger
+  // row, which checks it, holds its cost, calls the provider once, settles, and keeps the answer for the request's
+  // repeats. Its errors carry a reason for a person, and their retry time in the body too.
+  .post('/images', async (c) => {
+    try {
+      const session = c.var.session;
+      if (!session) throw new V2Error(401, 'unauthorized', undefined, 'Sign in to Powermove to make images.');
+      const busy = (retryAfter: number) => new V2Error(429, 'rate_limited', retryAfter, 'Too many image requests. Try again in a moment.', { cause: 'too_many_requests' });
+      const edge = await c.env.RL_AERO?.limit({ key: clientIp(c) });
+      if (edge && !edge.success) throw busy(60);
+      const rate = await consume(c.var.data.db, 'aero_image_user', session.userId);
+      if (!rate.ok) throw busy(rate.retryAfterSeconds);
+      const clientId = c.req.header('X-Powermove-Request-Id');
+      if (clientId !== undefined && !REQUEST_ID.test(clientId)) {
+        throw new V2Error(400, 'invalid_request', undefined, 'The request id must be 8 to 128 letters, digits, periods, underscores, colons or hyphens.', { cause: 'request_id' });
+      }
+      const declared = c.req.header('content-length');
+      if (declared !== undefined && (!/^\d+$/.test(declared) || Number(declared) > AERO_BODY_BYTES)) {
+        throw new V2Error(413, 'invalid_request', undefined, 'This request is too large. Send smaller reference images (32 MB in all at most).', { cause: 'too_large' });
+      }
+      const images = c.env.AERO_IMAGES;
+      if (!images) throw new V2Error(503, 'unavailable', undefined, 'Image generation isn’t available right now. Try again later, or contact Powermove support.', { cause: 'not_configured' });
+      const requestId = clientId ?? c.var.requestId;
+      const key = `image:${session.userId}:${requestId}`;
+      const response = await images.get(images.idFromName(key)).fetch('https://aero-image/', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'X-Powermove-User': session.userId, 'X-Powermove-Request-Id': requestId, 'X-Powermove-Key': key },
+        body: c.req.raw.body, signal: c.req.raw.signal,
+        // @ts-expect-error: a streamed request body (Bun and undici need it; Workers ignore it).
+        duplex: 'half',
+      });
+      const answer = new Response(response.body, response);
+      answer.headers.set('X-Powermove-Request-Id', requestId);
+      return answer;
+    } catch (error) {
+      if (error instanceof V2Error) return imageRefusal(error);
+      throw error;
+    }
   })
   .use('/chat/completions', async (c, next) => {
     const session = c.var.session;
