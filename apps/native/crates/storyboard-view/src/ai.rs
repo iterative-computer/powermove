@@ -313,7 +313,7 @@ impl Canvas {
     /// Generate Image…: the field for its prompt, above the bar, naming the
     /// image model that will make it; the AI's choice instead when the
     /// board's images can't be made now.
-    pub(crate) fn begin_prompt(&mut self, cx: &mut Context<Self>) {
+    pub fn begin_prompt(&mut self, cx: &mut Context<Self>) {
         let placeholder = match self.image_maker(cx) {
             Maker::Blocked(why) => return self.choose_images(why, cx),
             Maker::Ready(name) => format!("Describe an image for {name} to make"),

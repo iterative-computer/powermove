@@ -87,6 +87,7 @@ thread_local! {
     static OPEN_MENU:RefCell<Option<Retained<NSMenu>>>=const{RefCell::new(None)};
     /// View ▸ 3D items with their (group, value), for checkmarks.
     static VIEW3D_ITEMS:RefCell<Vec<(String,String,Retained<NSMenuItem>)>>=const{RefCell::new(Vec::new())};
+    static CONTEXT_MENUS: RefCell<ContextMenus> = RefCell::new(ContextMenus::default());
 }
 /// Checkmarks for View ▸ 3D (3d-studio.md §2: the same names and checkmarks
 /// as the viewer bar): `on(group, value)` says whether a row is current.
@@ -546,10 +547,32 @@ fn active_state() -> MenuState {
         .and_then(|n| MENU_STATES.with(|m| m.borrow().get(&n).cloned()))
         .unwrap_or_default()
 }
+
+#[derive(Default)]
+struct ContextMenus {
+    storyboard: Option<bool>,
+    items: Vec<(Retained<NSMenuItem>, bool)>,
+}
+
+fn sync_context_menus() {
+    let storyboard = storyboard_in_front();
+    CONTEXT_MENUS.with(|menus| {
+        let mut menus = menus.borrow_mut();
+        if menus.storyboard == Some(storyboard) {
+            return;
+        }
+        menus.storyboard = Some(storyboard);
+        for (item, on_storyboard) in &menus.items {
+            item.setHidden(*on_storyboard != storyboard);
+        }
+    });
+}
+
 /// A storyboard is in front of the window the menu bar acts on: rows the
 /// app adds for the project (the viewer's) dim, as the menu bar's own do.
 pub fn storyboard_in_front() -> bool {
-    active_state().storyboard
+    editor_window_number()
+        .is_some_and(|n| MENU_STATES.with(|m| m.borrow().get(&n).is_some_and(|s| s.storyboard)))
 }
 /// Settings › General › Interface › Reduce Interface Motion: this Mac's
 /// choice, off until turned on. Views read it through [`settings`], as they
@@ -1550,11 +1573,11 @@ define_class!(
                 let stateful = state.storyboard
                     || STATEFUL_MENUS.contains(&title.as_str())
                     || menu::DISPLAY_ONLY.contains(&title.as_str());
-                // A storyboard answers its rows in Edit and View (Layer's
-                // Delete is the project's).
+                // A storyboard answers its rows in Edit, View and Storyboard
+                // (Layer's Delete is the project's).
                 let elsewhere = state.storyboard
-                    && menu::STORYBOARD_ROWS.contains(&name.as_str())
-                    && !matches!(title.as_str(), "Edit" | "View");
+                    && menu::storyboard_row(name)
+                    && !matches!(title.as_str(), "Edit" | "View" | "Storyboard");
                 beside
                     && !elsewhere
                     && (workspace_history || !(stateful && state.disabled.contains(name)))
@@ -10245,6 +10268,7 @@ impl Host {
                     for tab in strip_tabs(&strip) {
                         tab.restyle();
                     }
+                    sync_context_menus();
                 },
             )
         };
@@ -10258,6 +10282,7 @@ impl Host {
             block2::RcBlock::new(
                 move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
                     hide_system_tab_bar(&window);
+                    sync_context_menus();
                     let _ = sender.try_send(Command {
                         name: "shellTabShown".into(),
                         args: vec![],
@@ -13088,6 +13113,7 @@ impl Host {
                 .insert(self.window.windowNumber(), state.clone())
         });
         *self.menu_state.borrow_mut() = Some(state.clone());
+        sync_context_menus();
         self.enable_tools(&state.disabled);
     }
     /// Selects the toolbar tool for a `tool*` command (keyboard/menu/palette).
@@ -13823,6 +13849,7 @@ impl Drop for Host {
             r.borrow_mut().remove(&self.window.windowNumber());
         });
         MENU_STATES.with(|m| m.borrow_mut().remove(&self.window.windowNumber()));
+        sync_context_menus();
         HOSTS.with(|h| h.borrow_mut().remove(&self.window.windowNumber()));
         WINDOW_IDS.with(|m| m.borrow_mut().remove(&self.window.windowNumber()));
         self.registration.take();
@@ -18102,7 +18129,8 @@ pub fn install_menus() {
     let app = NSApplication::sharedApplication(mtm);
     let root = NSMenu::new(mtm);
     let mut commands: Vec<(String, Vec<serde_json::Value>)> = vec![];
-    let menus = menu::menus();
+    let menus = menu::native_menus();
+    let mut context_items = Vec::new();
     for (_, items) in &menus {
         for item in items {
             commands.push((item.command.clone(), item.args.clone()));
@@ -18158,8 +18186,13 @@ pub fn install_menus() {
             delegate(&submenu, MenuKind::DisplayOnly);
         }
         for spec in items {
+            let context = (title == "View").then(|| menu::view_context(&spec.command)).flatten();
             if spec.label.is_empty() {
-                submenu.addItem(&NSMenuItem::separatorItem(mtm));
+                let separator = NSMenuItem::separatorItem(mtm);
+                submenu.addItem(&separator);
+                if let Some(on_storyboard) = context {
+                    context_items.push((separator, on_storyboard));
+                }
                 index += 1;
                 continue;
             }
@@ -18309,6 +18342,10 @@ pub fn install_menus() {
             // action is disabled in an auto-enabling menu, and through the
             // shell's `validateMenuItem` the parent dims only for a sheet.
             submenu.addItem(&item);
+            if let Some(on_storyboard) = context {
+                item.setAllowsKeyEquivalentWhenHidden(false);
+                context_items.push((item, on_storyboard));
+            }
             index += 1;
         }
         let top = unsafe {
@@ -18321,6 +18358,9 @@ pub fn install_menus() {
         };
         top.setSubmenu(Some(&submenu));
         root.addItem(&top);
+        if let Some(on_storyboard) = menu::menu_context(title) {
+            context_items.push((top, on_storyboard));
+        }
         if title == "Help" {
             app.setHelpMenu(Some(&submenu));
         }
@@ -18328,6 +18368,8 @@ pub fn install_menus() {
             app.setWindowsMenu(Some(&submenu));
         }
     }
+    CONTEXT_MENUS.with(|menus| *menus.borrow_mut() = ContextMenus { storyboard: None, items: context_items });
+    sync_context_menus();
     app.setMainMenu(Some(&root));
     // What the app adds to the bar (the viewer's View section) goes back in.
     MENUS_INSTALLED.with(|hooks| {
