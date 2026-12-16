@@ -552,49 +552,44 @@ pub(crate) struct AgentState {
     /// Subagent tasks and run watches (`agent_tasks`).
     pub tasks: crate::agent_tasks::Tasks,
     pub completion: crate::agent_completion::Coordinator,
-    /// What the host kept of a run's request before each direction it sent
-    /// live: one the person is told to send again takes it back (`forget`).
+    /// What the host kept of a run's request before the directions it has
+    /// sent live and the run hasn't answered yet, one for each such run:
+    /// one the person is told to send again takes it back
+    /// (`settle_directions`).
     steered: Vec<Before>,
     worker: Option<std::thread::Thread>,
 }
 pub(crate) struct Before {
-    effect: u64,
     run: String,
     completion: Option<Request>,
     tasks: Option<Request>,
 }
-/// Directions forgotten together (`ProviderRuns::take_forgotten`): when they
-/// are a run's newest, what the host kept before the first of them, for its
-/// repairs and its tasks' continuations to go back to.
-fn forget(
-    steered: &mut Vec<Before>,
-    run: &str,
-    effects: &[u64],
-) -> Option<(Option<Request>, Option<Request>)> {
-    let forgotten = |before: &Before| before.run == run && effects.contains(&before.effect);
-    let first = steered.iter().position(forgotten)?;
-    let newest = steered[first..]
-        .iter()
-        .all(|before| before.run != run || forgotten(before));
-    let kept = newest.then(|| {
-        let before = &steered[first];
-        (before.completion.clone(), before.tasks.clone())
-    });
-    steered.retain(|before| !forgotten(before));
-    kept
-}
-/// Words the person is told to send again (`ProviderRuns::take_forgotten`)
-/// leave what the host keeps of the run's request too: its repairs and its
-/// tasks' continuations start from what they were before them.
-fn take_back_forgotten(state: &mut AgentState) {
-    for (run, effects) in state.runs.take_forgotten() {
-        if let Some((completion, tasks)) = forget(&mut state.steered, &run, &effects) {
-            if let Some(request) = completion {
+/// Batches of directions the runs answered (`ProviderRuns::take_settled_directions`).
+/// One the person was told to send again leaves what the host keeps of the
+/// request: its repairs and its tasks' continuations start from what they
+/// were before the batch, and what the run took of it is asked with the
+/// words it took live (`ProviderRuns::live_directions`). A restart that
+/// carried the batch begins a turn of its own (`Coordinator::restarted`).
+/// Either way, nothing is kept for the batch any longer.
+fn settle_directions(state: &mut AgentState) {
+    for settled in state.runs.take_settled_directions() {
+        let before = state
+            .steered
+            .iter()
+            .position(|before| before.run == settled.run)
+            .map(|at| state.steered.remove(at));
+        if !settled.forgotten.is_empty()
+            && let Some(before) = before
+        {
+            if let Some(request) = before.completion {
                 state.completion.restore(&request);
             }
-            if let Some(request) = tasks {
+            if let Some(request) = before.tasks {
                 state.tasks.restore(&request);
             }
+        }
+        if settled.restarted {
+            state.completion.restarted(&settled.run);
         }
     }
     let runs = &state.runs;
@@ -1458,7 +1453,9 @@ pub(crate) fn dispatch_effect(
                     .published(&target.project)
                     .map_or(0, |p| p.snapshot.doc_id);
                 let told = directing(text, files, images, attachments, &target.project, document);
-                state.runs.steer_live(&mut state.panel, effect, now(), told)
+                state
+                    .runs
+                    .steer_live(&mut state.panel, &mut store, effect, now(), told)
             })()
         }
         EffectKind::Send {
@@ -1538,7 +1535,6 @@ pub(crate) fn dispatch_effect(
                             .map_err(Error::Host)?;
                     }
                     let before = Before {
-                        effect: effect.id,
                         run: kept.run.clone(),
                         completion: state.completion.original_of(&kept.run),
                         tasks: state.tasks.request_of(&kept.run),
@@ -1553,7 +1549,11 @@ pub(crate) fn dispatch_effect(
                             launch::launch(&environment, request).map_err(Error::Host)
                         }),
                     )?;
-                    if !restarted {
+                    // Only what it kept before the batch is kept; a restart
+                    // carried every direction the run had.
+                    if restarted {
+                        state.steered.retain(|before| before.run != kept.run);
+                    } else if !state.steered.iter().any(|before| before.run == kept.run) {
                         state.steered.push(before);
                     }
                     // A turn it restarted was checked or waiting to settle:
@@ -1815,6 +1815,12 @@ fn launch_request(
                 "An original attachment is unavailable. Restore it or start a new task.".into(),
             )
         };
+        // A long file's text, left where it was written, is read back, the
+        // request's own and then each direction's, all within one budget.
+        let mut budget = pm_agents::context::RESTORED_TEXT;
+        for file in &mut request.files {
+            pm_agents::context::restore_file(file, &root, &mut budget).map_err(|_| unavailable())?;
+        }
         // What the turn was told since it started, live or by a restart, in
         // order, made whole again: nothing else the thread keeps carries it.
         let directions = serde_json::from_value::<Vec<Told>>(
@@ -1826,7 +1832,7 @@ fn launch_request(
         )
         .map_err(|e| Error::Host(e.to_string()))?
         .into_iter()
-        .map(|told| told.restored(&root))
+        .map(|told| told.restored(&root, &mut budget))
         .collect::<std::io::Result<Vec<_>>>()
         .map_err(|_| unavailable())?;
         let dropped = saved["directionsDropped"].as_u64().unwrap_or(0);
@@ -1844,19 +1850,9 @@ fn launch_request(
                 .iter()
                 .flat_map(|told| told.images.iter().cloned()),
         );
-        // A long file's text, left where it was written, is read back.
-        for file in &mut request.files {
-            pm_agents::context::restore_file(file, &root).map_err(|_| unavailable())?;
-        }
         for image in &request.images {
-            let path = std::path::Path::new(image);
-            if !path.is_file()
-                || !path
-                    .canonicalize()
-                    .is_ok_and(|path| path.starts_with(&root))
-            {
-                return Err(unavailable());
-            }
+            pm_agents::context::open_inside(std::path::Path::new(image), &root)
+                .map_err(|_| unavailable())?;
         }
         request.workspace = directory;
         // Requests saved before runs carried their project resume in it too.
@@ -2094,7 +2090,7 @@ fn deliver(shared: SharedAgent, link: Arc<AgentLink>, kernel: KernelHandle, appl
                 for (run, session) in state.runs.take_sessions() {
                     state.completion.session(&run, &session);
                 }
-                take_back_forgotten(state);
+                settle_directions(state);
                 let tasks = crate::agent_tasks::Tasks::poll(state, &link, &kernel, now());
                 crate::agent_completion::poll(state, &link, &kernel, &mut store, now());
                 failed = polled.is_err();
@@ -2581,6 +2577,7 @@ mod tests {
         panel.host_accepted_direction(
             "thread",
             "old",
+            None,
             &Told::words("Make it blue", vec![blue.clone()]),
             2,
         );
@@ -2610,7 +2607,13 @@ mod tests {
         );
         assert_eq!(resumed.images, [blue.clone()]);
         // What it is told once resumed joins what it was told before.
-        panel.host_accepted_direction("thread", "fresh", &Told::words("Keep it short", vec![]), 5);
+        panel.host_accepted_direction(
+            "thread",
+            "fresh",
+            None,
+            &Told::words("Keep it short", vec![]),
+            5,
+        );
         let again = launched(&panel).unwrap().1;
         assert!(
             again.prompt.contains(
@@ -2632,7 +2635,10 @@ mod tests {
     /// was kept only as its path, which a run in Editor access can't read,
     /// and words that looked like a file list were read as one. A direction
     /// is saved in its parts, a long file as the path it was written to, and
-    /// a recovery reads the text back and asks it whole.
+    /// a recovery reads the text back. Round eight: it read every one back
+    /// whole, 51 MiB here, past the 32 MiB one message to Claude Code can
+    /// carry; all of them together are read back within `RESTORED_TEXT`, the
+    /// request's own first, each past it given by its start and where it is.
     #[test]
     fn a_long_file_a_turn_was_given_is_saved_as_where_it_is() {
         let profile = tempfile::tempdir().unwrap();
@@ -2678,7 +2684,7 @@ mod tests {
             written.push(files[0]["path"].as_str().unwrap().to_owned());
             let told = directing(words, files, images, &attached, "project", 0);
             assert!(told.prompt().contains(&notes), "the turn is sent all of it");
-            panel.host_accepted_direction("thread", "old", &told, id);
+            panel.host_accepted_direction("thread", "old", None, &told, id);
         }
         // Words that look like a file list are words; a binary file is
         // the person's attachment as much as text is.
@@ -2688,7 +2694,7 @@ mod tests {
             lay_out_direction(&directory.join("attachments/old/7"), &pdf).unwrap();
         written.push(files[0]["path"].as_str().unwrap().to_owned());
         let told = directing(typed, files, images, &pdf, "project", 0);
-        panel.host_accepted_direction("thread", "old", &told, 7);
+        panel.host_accepted_direction("thread", "old", None, &told, 7);
         panel.save(&mut store, 8).unwrap();
         let saved = serde_json::to_vec(&store.0["agentThreads.project"]).unwrap();
         assert!(saved.len() < 256 * 1024, "{} bytes saved", saved.len());
@@ -2708,8 +2714,17 @@ mod tests {
             )
         };
         let resumed = launched(&panel).unwrap().1;
-        assert_eq!(resumed.files, request.files, "read back whole");
-        assert_eq!(resumed.prompt.matches(&notes).count(), 2);
+        let budget = pm_agents::context::RESTORED_TEXT;
+        assert_eq!(resumed.files[0]["content"], notes[..budget]);
+        let rest = |given: usize| {
+            format!(
+                "Only its first {given} of {} bytes are given here; the whole file is at path.",
+                notes.len()
+            )
+        };
+        assert_eq!(resumed.files[0]["contentKept"], rest(budget));
+        assert!(!resumed.prompt.contains(&notes[..1024]), "nothing past the budget");
+        assert_eq!(resumed.prompt.matches(&rest(0)).count(), 2);
         assert!(
             resumed
                 .prompt
@@ -2723,7 +2738,6 @@ mod tests {
         assert!(resumed.prompt.contains(&format!(
             "\n\n{typed}\n\nATTACHED FILES\n[{{\"name\":\"cue.pdf\""
         )));
-        assert!(!resumed.prompt.contains("contentKept"));
         // Each is the person's attachment: gone, the turn can't be resumed
         // as it was.
         for path in &written {
@@ -2735,12 +2749,21 @@ mod tests {
         }
         launched(&panel).unwrap();
     }
-    /// Subagent 3, round seven: a direction the run refused, whose restart
-    /// then failed, stayed in what the host keeps of the run's request, so a
-    /// cold repair or a task's continuation still asked it. Forgotten as the
-    /// run's newest, the host goes back to what it kept before the first.
+    /// Subagent 3, round eight: the run refused one direction and took the
+    /// next, and the restart that would have carried the first failed. The
+    /// host kept both in its copies of the request, for the one it took was
+    /// built on the first, so a cold repair or a task's continuation still
+    /// asked the one the person was told to send again. It also kept two
+    /// whole requests for every direction it sent live until the run ended.
+    /// Its copies go back to before the batch, the one the run took is asked
+    /// with the words it took live, and nothing is kept once the run answered.
     #[test]
-    fn a_forgotten_direction_leaves_what_the_host_keeps_of_the_request() {
+    fn a_refused_direction_leaves_the_hosts_copies_and_the_one_taken_stays_asked() {
+        let profile = tempfile::tempdir().unwrap();
+        let link = AgentLink::with_environment(Environment {
+            profile: profile.path().into(),
+            ..Default::default()
+        });
         let request = |prompt: &str| Request {
             run: "run".into(),
             prompt: prompt.into(),
@@ -2750,34 +2773,133 @@ mod tests {
             access: pm_agents::Access::Editor,
             approval: pm_agents::ApprovalMode::Auto,
             computer_consent: false,
-            workspace: "/synthetic".into(),
+            workspace: profile.path().into(),
             images: vec![],
             files: vec![],
             role: None,
             project: None,
         };
-        let before = |effect: u64, run: &str, prompt: &str| Before {
-            effect,
-            run: run.into(),
-            completion: Some(request(prompt)),
-            tasks: Some(request(prompt)),
+        let mut store = Records::default();
+        let mut panel = Panel::load(&mut store, "project", "thread", 0).unwrap();
+        panel
+            .draft_mut("thread")
+            .unwrap()
+            .insert_text("Brief", 1, false);
+        let start = panel.submit("thread", "run", "request", 1).unwrap();
+        let mut state = AgentState::new(panel);
+        let (handle, actions, _events) =
+            pm_agents::transport::worker(pm_agents::delivery::Surface::Compatible);
+        state
+            .runs
+            .start(&mut state.panel, &mut store, &start, 2, || Ok(handle))
+            .unwrap();
+        state.completion.begin(
+            &link,
+            "project",
+            "thread",
+            &request("Brief"),
+            Default::default(),
+            false,
+        );
+        state.tasks.launched("project", "thread", &request("Brief"));
+        // The host sends a direction live, as `handle_effect` does.
+        let direct = |state: &mut AgentState, store: &mut Records, words: &str, at: u64| {
+            state
+                .panel
+                .draft_mut("thread")
+                .unwrap()
+                .insert_text(words, at, false);
+            let steer = state.panel.submit("thread", "run", "direction", at).unwrap();
+            let before = Before {
+                run: "run".into(),
+                completion: state.completion.original_of("run"),
+                tasks: state.tasks.request_of("run"),
+            };
+            let restarted = state
+                .runs
+                .steer(
+                    &mut state.panel,
+                    store,
+                    &steer,
+                    at,
+                    Told::words(words, vec![]),
+                    Box::new(|| Err(Error::Host("synthetic restart refused".into()))),
+                )
+                .unwrap();
+            assert!(!restarted);
+            if !state.steered.iter().any(|before| before.run == "run") {
+                state.steered.push(before);
+            }
+            let prompt = format!("{}, {words}", state.completion.original_of("run").unwrap().prompt);
+            state
+                .completion
+                .directed(&request(&prompt), Default::default(), false);
+            state.tasks.directed(&request(&prompt));
         };
-        let effects = |steered: &[Before]| steered.iter().map(|b| b.effect).collect::<Vec<_>>();
-        let mut steered = vec![
-            before(1, "run", "Brief"),
-            before(2, "other", "Other brief"),
-            before(3, "run", "Brief, blue"),
-            before(4, "run", "Brief, blue, short"),
+        let answer = |accept: bool| {
+            let (_, reply) = actions.recv_timeout(Duration::from_secs(3)).unwrap();
+            reply.unwrap().send(accept).unwrap();
+        };
+        let settled = |state: &mut AgentState, store: &mut Records| {
+            let end = Instant::now() + Duration::from_secs(3);
+            while !state.steered.is_empty() {
+                assert!(Instant::now() < end, "the batch never settled");
+                state.runs.poll(&mut state.panel, store, 9, 64).unwrap();
+                settle_directions(state);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        // Taken: nothing is kept for it once the run answered.
+        direct(&mut state, &mut store, "blue", 3);
+        answer(true);
+        settled(&mut state, &mut store);
+        assert_eq!(state.completion.original_of("run").unwrap().prompt, "Brief, blue");
+        // One refused, the next taken, and the restart fails.
+        direct(&mut state, &mut store, "short", 4);
+        direct(&mut state, &mut store, "export", 5);
+        assert_eq!(state.steered.len(), 1, "one copy for the batch");
+        answer(false);
+        answer(true);
+        settled(&mut state, &mut store);
+        assert_eq!(state.completion.original_of("run").unwrap().prompt, "Brief, blue");
+        assert_eq!(state.tasks.request_of("run").unwrap().prompt, "Brief, blue");
+        assert_eq!(
+            state.runs.live_directions("run"),
+            vec![(Told::words("export", vec![]).prompt(), vec![])]
+        );
+    }
+    /// Subagent 3, round eight: what the person said as a root ran, live,
+    /// only its process heard, and a continuation after its tasks starts a
+    /// new process from what the host keeps, so it was never said again
+    /// there. It is, except to Aero, whose journal holds it.
+    #[test]
+    fn a_continuation_after_tasks_is_told_what_the_root_took_live() {
+        let mut next = Request {
+            run: "run".into(),
+            prompt: "Continue".into(),
+            provider: Provider::Claude,
+            model: None,
+            effort: None,
+            access: pm_agents::Access::Editor,
+            approval: pm_agents::ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: "/synthetic".into(),
+            images: vec!["brief.png".into()],
+            files: vec![],
+            role: None,
+            project: None,
+        };
+        let live = vec![
+            ("Make it blue".to_owned(), vec!["blue.png".to_owned()]),
+            ("Keep it short".to_owned(), vec![]),
         ];
-        let (completion, tasks) = forget(&mut steered, "run", &[3, 4]).unwrap();
-        assert_eq!(completion.unwrap().prompt, "Brief, blue");
-        assert_eq!(tasks.unwrap().prompt, "Brief, blue");
-        assert_eq!(effects(&steered), [1, 2]);
-        // One a later direction the run took was built on: it stays as it is.
-        steered.push(before(5, "run", "Brief, red"));
-        assert!(forget(&mut steered, "run", &[1]).is_none());
-        assert_eq!(effects(&steered), [2, 5]);
-        assert!(forget(&mut steered, "run", &[9]).is_none());
+        let mut aero = next.clone();
+        aero.provider = Provider::Aero;
+        crate::agent_tasks::told_again(&mut aero, live.clone());
+        assert_eq!(aero.prompt, "Continue");
+        crate::agent_tasks::told_again(&mut next, live);
+        assert_eq!(next.prompt, "Continue\n\nNEW DIRECTION\nMake it blue\n\nKeep it short");
+        assert_eq!(next.images, ["brief.png", "blue.png"]);
     }
     /// Subagent 3, round seven: a direction the run refused, whose restart
     /// then failed, left the turn's saved request but stayed in what the host
@@ -2837,7 +2959,6 @@ mod tests {
             .insert_text("Make it blue", 3, false);
         let steer = state.panel.submit("thread", "run", "direction", 3).unwrap();
         let before = Before {
-            effect: steer.id,
             run: "run".into(),
             completion: state.completion.original_of("run"),
             tasks: state.tasks.request_of("run"),
@@ -2869,7 +2990,7 @@ mod tests {
                 .runs
                 .poll(&mut state.panel, &mut store, 5, 64)
                 .unwrap();
-            take_back_forgotten(&mut state);
+            settle_directions(&mut state);
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(state.tasks.request_of("run").unwrap().prompt, "Brief");

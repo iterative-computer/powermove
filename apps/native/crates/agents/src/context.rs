@@ -1,5 +1,6 @@
 //! Launch context is bounded data, never additional authority.
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 pub const CATALOG_CHARS: usize = 72_000;
 pub const INDEX_CHARS: usize = 18_000;
@@ -160,6 +161,10 @@ pub fn visual_edit(request: &str) -> bool {
 /// run has a copy of (`path`) keeps none, read back for a recovery
 /// (`restore_file`), and one it hasn't keeps its start.
 pub const KEPT_FILE_TEXT: usize = 16 * 1024;
+/// What a recovery reads back of the text saved requests left at their
+/// paths (`restore_file`), in bytes, every file together: the turn it asks
+/// again goes in one message, and a harness takes 32 MiB at most, as JSON.
+pub const RESTORED_TEXT: usize = 12 * 1024 * 1024;
 /// What a saved request keeps of a direction's words, in bytes.
 pub const KEPT_WORDS: usize = 256 * 1024;
 /// An attached file (`ATTACHED FILES`) as a saved request keeps it.
@@ -171,38 +176,150 @@ pub fn kept_file(file: &mut Value) {
         return;
     };
     let total = text.len();
-    let (kept, note) = if file["path"].is_string() {
+    // What it said, so a recovery can tell the file changed since.
+    let (kept, note, said) = if file["path"].is_string() {
         (
             Value::Null,
             format!("Its text ({total} bytes) is in the file at path."),
+            Some(format!("{:x}", Sha256::digest(text.as_bytes()))),
         )
     } else {
         (
             json!(head(text, KEPT_FILE_TEXT)),
             format!("Only its first {KEPT_FILE_TEXT} of {total} bytes are kept here."),
+            None,
         )
     };
     file["content"] = kept;
     file["contentKept"] = json!(note);
+    if let Some(said) = said {
+        file["contentSha256"] = json!(said);
+    }
 }
 /// A saved request's file made whole for a recovery: the text `kept_file`
 /// left at its path read back, so a run that can't read files gets it all
-/// the same. Any file it names must still be there, inside `root`.
-pub fn restore_file(file: &mut Value, root: &std::path::Path) -> std::io::Result<()> {
-    let Some(path) = file["path"].as_str() else {
+/// the same, within what is left of `budget` (`RESTORED_TEXT`); past it,
+/// its start and a note. One that changed since is read as it is now, with
+/// a note saying so. Any file it names must still be there, inside `root`
+/// (`open_inside`).
+pub fn restore_file(
+    file: &mut Value,
+    root: &std::path::Path,
+    budget: &mut usize,
+) -> std::io::Result<()> {
+    // Round six saved a direction's long files as bare paths: only checked.
+    let Some(path) = file.as_str().or_else(|| file["path"].as_str()) else {
         return Ok(());
     };
-    let path = std::path::Path::new(path).canonicalize()?;
-    if !path.starts_with(root) || !path.is_file() {
-        return Err(std::io::ErrorKind::NotFound.into());
+    let opened = open_inside(std::path::Path::new(path), root)?;
+    if !(file["content"].is_null() && file["contentKept"].is_string()) {
+        return Ok(());
     }
-    if file["content"].is_null() && file["contentKept"].is_string() {
-        file["content"] = json!(std::fs::read_to_string(&path)?);
-        if let Some(fields) = file.as_object_mut() {
-            fields.remove("contentKept");
+    #[cfg(test)]
+    kept_request_tests::BETWEEN.with(|between| {
+        if let Some(between) = between.borrow_mut().take() {
+            between();
+        }
+    });
+    let (text, total, says) = read_within(opened, *budget)?;
+    let changed = file["contentSha256"]
+        .as_str()
+        .is_some_and(|said| said != says);
+    let note = if text.len() < total {
+        Some(format!(
+            "Only its first {} of {total} bytes are given here; the whole file is at path{}.",
+            text.len(),
+            if changed {
+                ", and it changed after the turn was given it"
+            } else {
+                ""
+            }
+        ))
+    } else {
+        changed.then(|| "It changed after the turn was given it: this is its text now.".to_owned())
+    };
+    *budget -= text.len();
+    file["content"] = json!(text);
+    if let Some(fields) = file.as_object_mut() {
+        fields.remove("contentSha256");
+        match note {
+            Some(note) => {
+                fields.insert("contentKept".into(), json!(note));
+            }
+            None => {
+                fields.remove("contentKept");
+            }
         }
     }
     Ok(())
+}
+/// A file opened for a recovery, then checked as it was opened: a regular
+/// file inside `root`, the last part of its path no link. Whatever takes the
+/// path after the check is never what is read.
+pub fn open_inside(
+    path: &std::path::Path,
+    root: &std::path::Path,
+) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() || !opened_path(&file)?.starts_with(root) {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    Ok(file)
+}
+/// Where an open file is, as the system resolved it.
+#[cfg(target_os = "macos")]
+fn opened_path(file: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let mut buffer = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes at most PATH_MAX bytes, NUL included.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let end = buffer.iter().position(|&byte| byte == 0).unwrap_or(buffer.len());
+    Ok(std::ffi::OsStr::from_bytes(&buffer[..end]).into())
+}
+#[cfg(not(target_os = "macos"))]
+fn opened_path(file: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+/// A text file's start within `limit` bytes, whole characters only, with
+/// its length and SHA-256: read whole, kept only to `limit`.
+fn read_within(
+    mut file: std::fs::File,
+    limit: usize,
+) -> std::io::Result<(String, usize, String)> {
+    use std::io::Read;
+    let invalid = |e| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+    let mut said = Sha256::new();
+    let (mut kept, mut total, mut chunk) = (Vec::new(), 0, vec![0; 64 * 1024]);
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        said.update(&chunk[..read]);
+        let room = limit.saturating_sub(kept.len()).min(read);
+        kept.extend_from_slice(&chunk[..room]);
+        total += read;
+    }
+    let text = match String::from_utf8(kept) {
+        Ok(text) => text,
+        // Cut inside a character: its start, whole characters only.
+        Err(error) if total > limit && error.utf8_error().error_len().is_none() => {
+            let valid = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes).map_err(invalid)?
+        }
+        Err(error) => return Err(invalid(error)),
+    };
+    Ok((text, total, format!("{:x}", said.finalize())))
 }
 /// A direction for a running turn as the host sends it, in parts: the
 /// words, the files it carries (ATTACHED FILES, as `agent_host::lay_out`
@@ -233,9 +350,11 @@ impl Told {
     /// What the run is sent: the words, then ATTACHED FILES, then targets.
     pub fn prompt(&self) -> String {
         let mut prompt = self.words.clone();
-        if !self.files.is_empty() {
+        // Round six's bare paths were checked only: its words held its files.
+        let files: Vec<&Value> = self.files.iter().filter(|file| file.is_object()).collect();
+        if !files.is_empty() {
             prompt.push_str("\n\nATTACHED FILES\n");
-            prompt.push_str(&serde_json::to_string(&self.files).unwrap_or_default());
+            prompt.push_str(&serde_json::to_string(&files).unwrap_or_default());
         }
         prompt.push_str(&self.targets);
         prompt
@@ -255,9 +374,9 @@ impl Told {
         kept
     }
     /// Made whole for a recovery: each file as `restore_file` restores it.
-    pub fn restored(mut self, root: &std::path::Path) -> std::io::Result<Self> {
+    pub fn restored(mut self, root: &std::path::Path, budget: &mut usize) -> std::io::Result<Self> {
         for file in &mut self.files {
-            restore_file(file, root)?;
+            restore_file(file, root, budget)?;
         }
         Ok(self)
     }
@@ -723,16 +842,65 @@ mod memory_tests {
 }
 #[cfg(test)]
 mod kept_request_tests {
-    use super::{KEPT_FILE_TEXT, KEPT_WORDS, Told};
+    use super::{KEPT_FILE_TEXT, KEPT_WORDS, RESTORED_TEXT, Told, kept_file, restore_file};
     use serde_json::{Value, json};
 
-    /// Subagent 3, rounds six and seven: a request saved for recovery kept
+    thread_local! {
+        /// Runs once, between a recovery's check of a file and its read.
+        pub(super) static BETWEEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Sol, round eight: a recovery checked a file's path, then opened the
+    /// path again to read it, so a file swapped for a link after the check
+    /// was read wherever the link led. What it reads is what it checked, and
+    /// a link in its place is never followed.
+    #[test]
+    fn a_file_swapped_for_a_link_after_its_check_is_never_read_through_it() {
+        let root = std::env::temp_dir().join(format!("pm-swap-{}", crate::runtime::unique()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let elsewhere =
+            std::env::temp_dir().join(format!("pm-swap-elsewhere-{}", crate::runtime::unique()));
+        std::fs::write(&elsewhere, "SECRET").unwrap();
+        let long = "a".repeat(KEPT_FILE_TEXT + 1);
+        let at = root.join("attachment-0-notes.txt");
+        std::fs::write(&at, &long).unwrap();
+        let mut file = json!({"name":"notes.txt","content":long,"path":at});
+        kept_file(&mut file);
+        let saved = file.clone();
+        let (swapped, link) = (at.clone(), elsewhere.clone());
+        BETWEEN.with(|between| {
+            *between.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(&swapped).unwrap();
+                std::os::unix::fs::symlink(&link, &swapped).unwrap();
+            }));
+        });
+        let mut budget = RESTORED_TEXT;
+        let read = restore_file(&mut file, &root, &mut budget);
+        assert!(
+            !file["content"].as_str().is_some_and(|text| text.contains("SECRET")),
+            "a file swapped after its check was read through the link"
+        );
+        assert!(read.is_ok() && file["content"] == long.as_str());
+        // A link where the file was is refused, wherever it leads.
+        let mut file = saved;
+        assert!(restore_file(&mut file, &root, &mut budget).is_err());
+        assert!(file["content"].is_null());
+        std::fs::remove_file(&elsewhere).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Subagent 3, rounds six to eight: a request saved for recovery kept
     /// its files' text whole, so two long ones put the project's thread
     /// store past its 32 MiB; then it kept a long one only as a path, which
     /// a run without file access can't read, and found files by reading the
-    /// prompt, words included. A direction is kept in its parts: a long
-    /// file's text is left at its path and read back for the recovery, and
-    /// words are only ever words.
+    /// prompt, words included; then it read back every file whole, past what
+    /// one message to a harness can carry, and took a file edited since for
+    /// what the turn was given. A direction is kept in its parts: a long
+    /// file's text is left at its path and read back for the recovery, all
+    /// files together within `RESTORED_TEXT`, saying when one changed; words
+    /// are only ever words.
     #[test]
     fn a_saved_direction_keeps_its_parts_and_a_recovery_reads_them_back() {
         let root = std::env::temp_dir().join(format!("pm-kept-{}", crate::runtime::unique()));
@@ -766,7 +934,8 @@ mod kept_request_tests {
         assert_eq!(start.len(), KEPT_FILE_TEXT - 1);
         assert!(serde_json::to_string(&kept).unwrap().len() < 2 * KEPT_FILE_TEXT);
         let saved: Told = serde_json::from_value(serde_json::to_value(&kept).unwrap()).unwrap();
-        let restored = saved.clone().restored(&root).unwrap();
+        let mut budget = RESTORED_TEXT;
+        let restored = saved.clone().restored(&root, &mut budget).unwrap();
         // The long file whole again; the one only the turn had, its start
         // with a note saying so.
         assert_eq!(
@@ -788,16 +957,57 @@ mod kept_request_tests {
             )
         );
         assert!(restored.prompt().contains(&long));
+        assert_eq!(budget, RESTORED_TEXT - long.len());
+        // Past what the recovery reads back, its start and where the rest is.
+        let mut budget = 100;
+        let mut file = saved.files[0].clone();
+        restore_file(&mut file, &root, &mut budget).unwrap();
+        assert_eq!(file["content"], "a".repeat(100));
+        assert_eq!(
+            file["contentKept"],
+            format!(
+                "Only its first 100 of {} bytes are given here; the whole file is at path.",
+                long.len()
+            )
+        );
+        assert_eq!(budget, 0);
+        let mut file = saved.files[0].clone();
+        restore_file(&mut file, &root, &mut budget).unwrap();
+        assert_eq!(file["content"], "");
+        // Edited since: read as it is now, and said so.
+        std::fs::write(&at, "b".repeat(KEPT_FILE_TEXT + 1)).unwrap();
+        let mut budget = RESTORED_TEXT;
+        let mut file = saved.files[0].clone();
+        restore_file(&mut file, &root, &mut budget).unwrap();
+        assert_eq!(file["content"], "b".repeat(KEPT_FILE_TEXT + 1));
+        assert_eq!(
+            file["contentKept"],
+            "It changed after the turn was given it: this is its text now."
+        );
+        assert!(file.get("contentSha256").is_none());
         // Gone, or outside the run's workspace, the file can't be restored.
         std::fs::remove_file(&at).unwrap();
-        assert!(saved.clone().restored(&root).is_err());
+        assert!(saved.clone().restored(&root, &mut budget).is_err());
         let elsewhere =
             std::env::temp_dir().join(format!("pm-kept-elsewhere-{}", crate::runtime::unique()));
         std::fs::write(&elsewhere, &long).unwrap();
         let mut outside = saved;
         outside.files[0]["path"] = json!(elsewhere);
-        assert!(outside.restored(&root).is_err());
-        std::fs::remove_file(&elsewhere).unwrap();
+        assert!(outside.restored(&root, &mut budget).is_err());
+        // Round six saved a direction's long files as bare paths, its words
+        // holding their section: the paths are checked, the words kept.
+        let older: Told = serde_json::from_value(json!({
+            "prompt": "Use these\n\nATTACHED FILES\n[{\"name\":\"notes.txt\",\"content\":null}]",
+            "files": [elsewhere],
+            "images": []
+        }))
+        .unwrap();
+        assert_eq!(older.prompt(), older.words);
+        assert!(older.clone().restored(&root, &mut budget).is_err());
+        std::fs::rename(&elsewhere, &at).unwrap();
+        let mut older = older;
+        older.files = vec![json!(at)];
+        assert_eq!(older.clone().restored(&root, &mut budget).unwrap(), older);
         std::fs::remove_dir_all(&root).unwrap();
         // One saved before directions kept their parts reads as words.
         let older: Told =

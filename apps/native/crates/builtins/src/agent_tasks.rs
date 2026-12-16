@@ -288,6 +288,18 @@ fn task_event(root: &str, task: Value) -> Event {
     }
 }
 /// Main's continuation prompt, after a turn whose tasks or watches finished.
+/// What the person said as a root ran, which only its process heard
+/// (`ProviderRuns::live_directions`), said again to the new process its
+/// continuation starts. Aero's journal holds it already.
+pub(crate) fn told_again(next: &mut Request, live: Vec<(String, Vec<String>)>) {
+    if next.provider == Provider::Aero || live.is_empty() {
+        return;
+    }
+    let words = live.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>();
+    next.prompt = format!("{}\n\nNEW DIRECTION\n{}", next.prompt, words.join("\n\n"));
+    next.images
+        .extend(live.into_iter().flat_map(|(_, images)| images));
+}
 fn continuation(prompt: &str, previous: &str, tasks: &[Value], watched: &[Value]) -> String {
     let share = 80_000 / (tasks.len() + watched.len()).max(1);
     let original = truncate(prompt, 80_000);
@@ -820,6 +832,9 @@ impl Tasks {
                 let Some(mut next) = base else { return };
                 next.prompt =
                     continuation(prompt.unwrap_or(&next.prompt), previous, &tasks, &watched);
+                if is_root {
+                    told_again(&mut next, runs.live_directions(run));
+                }
                 let launched = self.launch(root, next);
                 let state = self.roots.get_mut(root).expect("barrier scope");
                 state.waiting_note = None;
@@ -2001,11 +2016,8 @@ impl Tasks {
                     )
                     .map(|_| ())
                 });
-                if let Err(error) = &result {
-                    let _ = panel.observe_subthread(&child_thread(&task),run,pm_panel_agentpanel::model::Update::Trace(json!({"kind":"answer","text":format!("Your direction could not be delivered: {error}. Please send it again.")})),now_ms());
-                }
-                // Let the composer settle or restore its optimistic row.
-                // The transcript notice is already visible for a refusal.
+                // Let the composer settle or restore its optimistic row: a
+                // refused one reads as not delivered, never as the task's reply.
                 Some(result)
             }
             EffectKind::Stop => {

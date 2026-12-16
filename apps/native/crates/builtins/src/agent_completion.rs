@@ -115,6 +115,19 @@ impl Coordinator {
             entry.original = request.clone();
         }
     }
+    /// The run restarted in a new process after it was steered, once it
+    /// refused a direction (`ProviderRuns::take_settled_directions`): what
+    /// was checked or waiting to settle belonged to the turn it replaced, and
+    /// the new process is checked, repaired and kept as itself. The notes its
+    /// directions were sent already count (`directed`).
+    pub fn restarted(&mut self, run: &str) {
+        if let Some(entry) = self.runs.get_mut(run) {
+            entry.session = None;
+            entry.repairs = 0;
+            entry.ready_to_settle = false;
+            entry.checking = None;
+        }
+    }
     /// A direction reached the run. `request` is what a restart runs, with
     /// the project's notes as they are now (`notes`), which a restart is
     /// sent. When the direction restarted the run in a new process, what was
@@ -644,6 +657,31 @@ mod tests {
         assert!(repair_needed(true, true, 0));
         assert!(!repair_needed(false, true, 0));
         assert!(!repair_needed(false, false, 0));
+    }
+    /// Sol, round eight: a direction the run refused while a repair streamed
+    /// restarted it in a new process once nothing was in flight, and the
+    /// coordinator, told only that the direction went in live, still counted
+    /// the old turn's repairs, so the new turn's failed checks could go
+    /// unrepaired. The restart begins a turn of its own.
+    #[test]
+    fn a_restart_after_a_refused_direction_begins_a_turn_of_its_own() {
+        let root = tempfile::tempdir().unwrap();
+        let request = original(root.path());
+        let link = crate::agent_host::AgentLink::with_environment(Default::default());
+        let mut coordinator = Coordinator::default();
+        coordinator.begin(&link, "project", "thread", &request, BTreeSet::new(), false);
+        coordinator.session(&request.run, "thread-7");
+        let entry = coordinator.runs.get_mut(&request.run).unwrap();
+        entry.repairs = 3;
+        entry.ready_to_settle = true;
+        coordinator.directed(&request, BTreeSet::from(["note".to_owned()]), false);
+        assert_eq!(coordinator.runs[&request.run].repairs, 3);
+        coordinator.restarted(&request.run);
+        let entry = &coordinator.runs[&request.run];
+        assert_eq!(entry.repairs, 0);
+        assert_eq!(entry.session, None);
+        assert!(!entry.ready_to_settle && entry.checking.is_none());
+        assert!(entry.notes.contains("note"), "its directions' notes still count");
     }
     #[test]
     fn failing_checks_have_exactly_three_repair_passes() {

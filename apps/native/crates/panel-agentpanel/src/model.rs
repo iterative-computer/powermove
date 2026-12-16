@@ -666,11 +666,25 @@ impl Panel {
                     record["nativeInterruptedRuns"].as_array_mut()
                         .ok_or_else(|| io::Error::other("Unknown interrupted-run archive shape"))?.push(previous);
                     record["lastRunStatus"] = json!("interrupted");
-                    for row in record["conversation"].as_array_mut().into_iter().flatten() {
+                    // A direction saved before it went in is one a recovery
+                    // asks again (`steer_live`): its row reads as sent.
+                    let carried = record["nativeRunRequest"]["directions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|direction| direction["message"].as_str().map(str::to_owned))
+                        .collect::<std::collections::HashSet<_>>();
+                    for (index, row) in record["conversation"].as_array_mut().into_iter().flatten().enumerate() {
                         if row["delivery"] == "steering" {
-                            // The old provider may have accepted it before shutdown.
-                            // Keep its text visible without sending it a second time.
-                            row["delivery"] = json!("failed");
+                            if carried.contains(&format!("message-{index}"))
+                                && let Some(row) = row.as_object_mut()
+                            {
+                                row.remove("delivery");
+                            } else {
+                                // The old provider may have accepted it before shutdown.
+                                // Keep its text visible without sending it a second time.
+                                row["delivery"] = json!("failed");
+                            }
                         }
                     }
                 }

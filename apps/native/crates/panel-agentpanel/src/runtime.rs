@@ -29,27 +29,42 @@ struct PendingAction {
     result: Option<bool>,
 }
 /// A direction the host sent a running turn (`steer`): its effect and
-/// message, its words and files for the turn's continuations, and what was
-/// sent, as the request saved for recovery keeps it.
+/// message, what was sent, and the composer directions the run had taken
+/// live, which its restart request carried from then on (`Running::live`).
 struct Directed {
     effect: u64,
     message: Option<String>,
-    text: String,
-    attachments: Vec<serde_json::Value>,
     told: Told,
+    carried: Vec<(String, Vec<String>)>,
+}
+/// A batch of host directions that settled: nothing for the run was in
+/// flight any more (`ProviderRuns::take_settled_directions`).
+#[derive(Debug, PartialEq)]
+pub struct SettledDirections {
+    pub run: String,
+    /// The directions in it the person was told to send again: the run took
+    /// none of them, and no restart carried them (`Running::forget`).
+    pub forgotten: Vec<u64>,
+    /// Whether a refusal in it restarted the run in a new process, which
+    /// carries every direction the batch held.
+    pub restarted: bool,
 }
 struct Running {
     target: Target,
     original: String,
-    attachments: Vec<serde_json::Value>,
-    directions: Vec<String>,
+    /// The turn's attachments and directions so far, each with the effect
+    /// that brought it: one is taken back by its effect, never by its words,
+    /// which another direction may repeat.
+    attachments: Vec<(u64, serde_json::Value)>,
+    directions: Vec<(u64, String)>,
     /// Directions from the composer that went in live since the host last
     /// restarted or steered the run (`steer`), as they were sent: the
     /// request the host holds for the turn doesn't carry them.
     live: Vec<(String, Vec<String>)>,
-    /// Host directions the run refused, waiting for the restart a later one
-    /// makes, which carries them.
-    refused: Vec<Directed>,
+    /// Host directions the run answered while others were in flight, with
+    /// whether it took each. Once none is in flight, a refusal among them
+    /// restarts the run, or is forgotten and told (`Running::forget`).
+    batch: Vec<(Directed, bool)>,
     handle: Handle,
     sequence: u64,
     pending: Option<Event>,
@@ -72,37 +87,45 @@ impl Running {
     fn continue_with(&mut self, continuation: ContinueRun) -> Result<()> {
         self.handle = continuation()?;
         self.actions.clear();
-        self.refused.clear();
+        self.batch.clear();
         self.pending = None;
         self.held = None;
         self.release = false;
         Ok(())
     }
-    /// Refused directions no restart carried: the person is told to send
-    /// them again, so no later continuation or recovery asks them, and their
-    /// messages read as not delivered. Returns their effects.
-    fn forget_refused(&mut self, panel: &mut Panel, now: u64) -> Vec<u64> {
+    /// A batch whose refusals no restart carried. Each refused direction is
+    /// one the person is told to send again: no later continuation or
+    /// recovery asks it, and its message reads as not delivered. The host's
+    /// copy of the request goes back to before the batch, so what the run
+    /// took of it, and the composer directions its restart would have
+    /// carried, are live again (`live`), in order. Returns the refused
+    /// directions' effects.
+    fn forget(&mut self, panel: &mut Panel, now: u64) -> Vec<u64> {
         let Some(run) = self.target.run.clone() else {
             return vec![];
         };
         let mut forgotten = vec![];
-        for refused in std::mem::take(&mut self.refused) {
-            if let Some(at) = self
-                .directions
-                .iter()
-                .rposition(|text| *text == refused.text)
-            {
-                self.directions.remove(at);
+        for (directed, took) in std::mem::take(&mut self.batch) {
+            self.live.extend(directed.carried);
+            if took {
+                self.live
+                    .push((directed.told.prompt(), directed.told.images));
+                continue;
             }
-            for attachment in &refused.attachments {
-                if let Some(at) = self.attachments.iter().rposition(|kept| kept == attachment) {
-                    self.attachments.remove(at);
-                }
-            }
-            panel.host_refused_direction(&self.target.thread, &run, &refused.told, now);
+            self.directions
+                .retain(|(effect, _)| *effect != directed.effect);
+            self.attachments
+                .retain(|(effect, _)| *effect != directed.effect);
+            panel.host_refused_direction(
+                &self.target.thread,
+                &run,
+                directed.message.as_deref(),
+                &directed.told,
+                now,
+            );
             let _ =
-                panel.restore_failed_send(&self.target.thread, refused.message.as_deref(), None);
-            forgotten.push(refused.effect);
+                panel.restore_failed_send(&self.target.thread, directed.message.as_deref(), None);
+            forgotten.push(directed.effect);
         }
         forgotten
     }
@@ -139,9 +162,9 @@ pub struct ProviderRuns {
     /// Provider sessions the runs reported (run, session id), for the host
     /// to continue in the thread's next run.
     sessions: Vec<(String, String)>,
-    /// Host directions the person was told to send again (run, effects),
-    /// for the host to take back from what it keeps of the run's request.
-    forgotten: Vec<(String, Vec<u64>)>,
+    /// Host direction batches that settled, for the host to keep or take
+    /// back what it holds of the run's request.
+    settled_directions: Vec<SettledDirections>,
 }
 impl ProviderRuns {
     pub fn len(&self) -> usize {
@@ -222,12 +245,15 @@ impl ProviderRuns {
                 _ => unreachable!(),
             },
             attachments: match &effect.kind {
-                EffectKind::Send { attachments, .. } => attachments.clone(),
+                EffectKind::Send { attachments, .. } => attachments
+                    .iter()
+                    .map(|attachment| (effect.id, attachment.clone()))
+                    .collect(),
                 _ => vec![],
             },
             directions: vec![],
             live: vec![],
-            refused: vec![],
+            batch: vec![],
             handle,
             sequence: 0,
             pending: None,
@@ -253,10 +279,9 @@ impl ProviderRuns {
     pub fn take_sessions(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.sessions)
     }
-    /// Host directions forgotten since the last call (`forget_refused`):
-    /// (run, the effects that sent them), oldest first.
-    pub fn take_forgotten(&mut self) -> Vec<(String, Vec<u64>)> {
-        std::mem::take(&mut self.forgotten)
+    /// Host direction batches settled since the last call, oldest first.
+    pub fn take_settled_directions(&mut self) -> Vec<SettledDirections> {
+        std::mem::take(&mut self.settled_directions)
     }
     fn live_mut(&mut self, run: &str) -> Option<&mut Running> {
         self.runs
@@ -417,8 +442,14 @@ impl ProviderRuns {
                 panel.save(store, now)
             }
             EffectKind::Send { steer: true, .. } => {
-                self.inject(effect.target.run.as_deref().ok_or(Error::Stale)?, Event::Trace { run: effect.target.run.clone().ok_or(Error::Stale)?, value: serde_json::json!({"kind":"answer","text":format!("Your direction could not be delivered: {error}. Please send it again.")}) });
-                if restored {
+                // Its row says it wasn't delivered, one from another thread
+                // (`thread_send`) too; the run's reply never does.
+                let marked = !restored
+                    && effect.message_id().is_some()
+                    && panel
+                        .restore_failed_send(&effect.target.thread, effect.message_id(), None)
+                        .is_ok();
+                if restored || marked {
                     panel.save(store, now)?;
                 }
                 Ok(())
@@ -454,7 +485,12 @@ impl ProviderRuns {
         let mut next = effect.clone();
         if let EffectKind::Send { attachments, .. } = &mut next.kind {
             let current = std::mem::take(attachments);
-            *attachments = running.attachments.iter().cloned().chain(current).collect();
+            *attachments = running
+                .attachments
+                .iter()
+                .map(|(_, attachment)| attachment.clone())
+                .chain(current)
+                .collect();
         }
         Ok(next)
     }
@@ -470,7 +506,7 @@ impl ProviderRuns {
             running
                 .directions
                 .iter()
-                .map(String::as_str)
+                .map(|(_, direction)| direction.as_str())
                 .chain(std::iter::once(direction))
                 .collect::<Vec<_>>()
                 .join("\n\n")
@@ -514,11 +550,12 @@ impl ProviderRuns {
         // Saved before it goes in, its message settled in the same save, so
         // however soon the app stops, the message reads as sent and a
         // recovery asks it. Taken back, its message failed, if it can't go
-        // in, or once the person is told to send it again (`forget_refused`).
-        if effect.live_or_queue() {
+        // in, or once the person is told to send it again (`Running::forget`).
+        let message = effect.message_id();
+        if message.is_some() {
             panel.settle_direction(effect, now)?;
         }
-        panel.host_accepted_direction(thread, &run, &told, now);
+        panel.host_accepted_direction(thread, &run, message, &told, now);
         let sent = panel.save(store, now).and_then(|()| {
             if !running.handle.supports_live_steering() || running.held.is_some() {
                 return running.continue_with(restart).map(|()| None);
@@ -536,13 +573,18 @@ impl ProviderRuns {
         let waiting = match sent {
             Ok(waiting) => waiting,
             Err(error) => {
-                panel.host_refused_direction(thread, &run, &told, now);
-                let _ = panel.refused_composer_send(effect);
+                panel.host_refused_direction(thread, &run, message, &told, now);
+                let _ = panel.restore_failed_send(thread, message, effect.composer_submission());
                 let _ = panel.save(store, now);
                 return Err(error);
             }
         };
         let restarted = waiting.is_none();
+        if restarted {
+            panel.host_settled_directions(thread, &run, now);
+        }
+        // What the run took live so far, its restart request carries now.
+        let carried = std::mem::take(&mut running.live);
         if let Some((pending, restart)) = waiting {
             running.actions.push_back(PendingAction {
                 effect: None,
@@ -553,16 +595,16 @@ impl ProviderRuns {
                 direction: None,
                 directed: Some(Directed {
                     effect: effect.id,
-                    message: effect.message_id().map(str::to_owned),
-                    text: text.clone(),
-                    attachments: attachments.clone(),
+                    message: message.map(str::to_owned),
                     told,
+                    carried,
                 }),
             });
         }
-        running.attachments.extend(attachments);
-        running.directions.push(text);
-        running.live.clear();
+        running
+            .attachments
+            .extend(attachments.into_iter().map(|attachment| (effect.id, attachment)));
+        running.directions.push((effect.id, text));
         self.ended
             .retain(|(run, _)| Some(run) != effect.target.run.as_ref());
         self.finalizing
@@ -574,6 +616,7 @@ impl ProviderRuns {
     pub fn steer_live(
         &mut self,
         panel: &mut Panel,
+        store: &mut impl Store,
         effect: &Effect,
         now: u64,
         told: Told,
@@ -584,25 +627,44 @@ impl ProviderRuns {
                 .runs
                 .iter_mut()
                 .find(|running| running.target == effect.target)
-            && let Ok(pending) = running.handle.send_checked(Action::Steer {
-                run: run.into(),
-                prompt: told.prompt(),
-                images: told.images.clone(),
-            })
         {
-            running.actions.push_back(PendingAction {
-                effect: None,
-                restart: None,
-                composer: Some(effect.clone()),
-                direction: Some(told),
-                directed: None,
-                pending,
-                result: None,
+            // Its parts are saved before it goes in, so however soon the app
+            // stops, a recovery asks it and its row reads as sent
+            // (`Panel::load`). Taken back if it can't go in or the run
+            // refuses it.
+            let thread = &effect.target.thread;
+            let message = effect.message_id();
+            panel.host_accepted_direction(thread, run, message, &told, now);
+            let sent = panel.save(store, now).and_then(|()| {
+                running
+                    .handle
+                    .send_checked(Action::Steer {
+                        run: run.into(),
+                        prompt: told.prompt(),
+                        images: told.images.clone(),
+                    })
+                    .map_err(|_| Error::Busy)
             });
-            return Ok(());
+            match sent {
+                Ok(pending) => {
+                    running.actions.push_back(PendingAction {
+                        effect: None,
+                        restart: None,
+                        composer: Some(effect.clone()),
+                        direction: Some(told),
+                        directed: None,
+                        pending,
+                        result: None,
+                    });
+                    return Ok(());
+                }
+                Err(_) => panel.host_refused_direction(thread, run, message, &told, now),
+            }
         }
+        // Queued is saved at once: whoever sent it is told it waits.
         panel.queue_direction(effect)?;
         panel.defer_save(now);
+        let _ = panel.save(store, now);
         Ok(())
     }
     /// Whether a word for this run reaches its process now: never once the
@@ -793,27 +855,40 @@ impl ProviderRuns {
                         *panel = next;
                     }
                     if let Some(effect) = direction {
+                        let run = running.target.run.as_deref().ok_or(Error::Stale)?;
+                        let told = action.direction.take();
                         if accepted {
                             if let EffectKind::Send {
                                 text, attachments, ..
                             } = &effect.kind
                             {
-                                running.directions.push(text.clone());
-                                running.attachments.extend(attachments.clone());
-                                if let Some(told) = action.direction.take() {
-                                    panel.host_accepted_direction(
-                                        &running.target.thread,
-                                        running.target.run.as_deref().ok_or(Error::Stale)?,
-                                        &told,
-                                        now,
-                                    );
+                                running.directions.push((effect.id, text.clone()));
+                                running.attachments.extend(
+                                    attachments
+                                        .iter()
+                                        .map(|attachment| (effect.id, attachment.clone())),
+                                );
+                                if let Some(told) = told {
                                     running.live.push((told.prompt(), told.images));
                                 }
                             }
                             panel.settle_direction(effect, now)?;
+                            panel.host_settled_directions(&running.target.thread, run, now);
                         } else {
+                            // Taken back from what a recovery asks, and saved
+                            // at once: it waits to be the thread's next turn.
+                            if let Some(told) = &told {
+                                panel.host_refused_direction(
+                                    &running.target.thread,
+                                    run,
+                                    effect.message_id(),
+                                    told,
+                                    now,
+                                );
+                            }
                             panel.queue_direction(effect)?;
                             panel.defer_save(now);
+                            let _ = panel.save(store, now);
                         }
                     }
                     let handled_direction = direction.is_some();
@@ -822,27 +897,35 @@ impl ProviderRuns {
                         .pop_front()
                         .map_or((None, None), |action| (action.restart, action.directed));
                     let restartable = restart.is_some();
-                    if !accepted {
-                        running.refused.extend(directed);
+                    if let Some(directed) = directed {
+                        running.batch.push((directed, accepted));
                     }
-                    // A refused direction reaches the run only by a restart, made
-                    // once nothing else is in flight: a later steer's continuation
-                    // already includes all previous directions, so only the latest
-                    // one launches, even one the run took live.
-                    if !running.refused.is_empty() && running.actions.is_empty() {
-                        let restarted = match restart {
-                            Some(restart) => running.continue_with(restart),
-                            None => Err(Error::Host("the run didn't take it".into())),
+                    // Once nothing else is in flight, the batch settles. A
+                    // refusal in it reaches the run only by a restart: the
+                    // newest direction's continuation carries every one before
+                    // it, so only that one launches, even one the run took live.
+                    if running.actions.is_empty() && !running.batch.is_empty() {
+                        let run = running.target.run.clone().ok_or(Error::Stale)?;
+                        let mut settled = SettledDirections {
+                            run: run.clone(),
+                            forgotten: vec![],
+                            restarted: false,
                         };
-                        if let Err(error) = restarted {
-                            let run = running.target.run.clone().ok_or(Error::Stale)?;
-                            let forgotten = running.forget_refused(panel, now);
-                            self.forgotten.push((run.clone(), forgotten));
-                            running.injected.push_back(Event::Trace {
-                                run,
-                                value: serde_json::json!({"kind":"answer","text":format!("Your direction could not be delivered: {error}. Please send it again.")}),
-                            });
+                        if running.batch.iter().any(|(_, took)| !took) {
+                            settled.restarted =
+                                restart.is_some_and(|restart| running.continue_with(restart).is_ok());
+                            // Otherwise each one's row reads as not delivered,
+                            // saved at once, for the person to send it again.
+                            if !settled.restarted {
+                                settled.forgotten = running.forget(panel, now);
+                                let _ = panel.save(store, now);
+                            }
                         }
+                        // What the batch left is the run's: only now does the
+                        // saved request keep just the newest that fit.
+                        panel.host_settled_directions(&running.target.thread, &run, now);
+                        running.batch.clear();
+                        self.settled_directions.push(settled);
                     }
                     if handled_direction {
                         delivered += 1;
