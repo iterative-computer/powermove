@@ -945,6 +945,10 @@ pub fn digest(summary: &Value) -> String {
             out.push(format!("  … {} more lines (the summary's transcript has them all)", lines.len() - DIGEST_LINES));
         }
     }
+    // What the transcript leaves out (with nothing heard, its why says so).
+    if let Some(note) = summary["transcriptNote"].as_str().filter(|_| summary["heard"] != "nothing") {
+        out.push(format!("Transcript: {}.", note.trim_end_matches('.')));
+    }
     let sound = &summary["sound"];
     if sound.is_object() {
         let spans = |key: &str| -> Vec<[f64; 2]> {
@@ -1278,12 +1282,15 @@ fn fallback_voices(target: &Target, plan: &Plan) -> Vec<Voice> {
 /// The media a voice plays where it can say words, in its own seconds: a
 /// window for each stretch it plays on at a speed words are read at (a
 /// remap's jump or a hold ends one), with a second either side (a word over
-/// an edge is read whole), to the tenth, and the seconds it plays there.
-fn media_windows(voice: &Voice) -> Vec<([f64; 2], f64)> {
-    let window = |(lo, hi, seconds): (f64, f64, f64)| ([((lo - 1.).max(0.) * 10.).floor() / 10., ((hi + 1.) * 10.).ceil() / 10.], seconds);
+/// an edge is read whole), to the tenth, the seconds it plays there, and
+/// when it plays them.
+fn media_windows(voice: &Voice) -> Vec<([f64; 2], f64, [f64; 2])> {
+    let window = |(lo, hi, seconds, played): (f64, f64, f64, [f64; 2])| {
+        ([((lo - 1.).max(0.) * 10.).floor() / 10., ((hi + 1.) * 10.).ceil() / 10.], seconds, played)
+    };
     let mut out = vec![];
     for run in &voice.runs {
-        let mut stretch: Option<(f64, f64, f64)> = None;
+        let mut stretch: Option<(f64, f64, f64, [f64; 2])> = None;
         for pair in run.windows(2) {
             let ([t0, m0], [t1, m1]) = (pair[0], pair[1]);
             let speed = (m1 - m0) / (t1 - t0);
@@ -1291,8 +1298,8 @@ fn media_windows(voice: &Voice) -> Vec<([f64; 2], f64)> {
                 out.extend(stretch.take().map(window));
                 continue;
             }
-            let (lo, hi, seconds) = stretch.get_or_insert((m0.min(m1), m0.max(m1), 0.));
-            (*lo, *hi, *seconds) = (lo.min(m0.min(m1)), hi.max(m0.max(m1)), *seconds + t1 - t0);
+            let (lo, hi, seconds, played) = stretch.get_or_insert((m0.min(m1), m0.max(m1), 0., [t0, t1]));
+            (*lo, *hi, *seconds, played[1]) = (lo.min(m0.min(m1)), hi.max(m0.max(m1)), *seconds + t1 - t0, t1);
         }
         out.extend(stretch.take().map(window));
     }
@@ -1336,14 +1343,16 @@ fn said(target: &Target, plan: &Plan, voices: &[Voice], ears: &mut dyn Ears, wai
     };
     // The windows read, (asset, window, seconds heard), each file's in
     // order and those within 30 s of each other as one; and each voice's.
-    let mut stretches: Vec<(usize, [f64; 2], f64)> = vec![];
+    let mut stretches: Vec<(usize, [f64; 2], f64, [f64; 2])> = vec![];
     for (i, (v, _)) in heard.iter().enumerate() {
-        stretches.extend(media_windows(v).into_iter().map(|(window, seconds)| (i, window, seconds)));
+        stretches.extend(media_windows(v).into_iter().map(|(window, seconds, played)| (i, window, seconds, played)));
     }
     stretches.sort_by(|a, b| heard[a.0].0.asset.cmp(&heard[b.0].0.asset).then(a.1[0].total_cmp(&b.1[0])));
     let mut reads: Vec<(String, [f64; 2], f64)> = vec![];
     let mut read_of: Vec<Vec<usize>> = vec![vec![]; heard.len()];
-    for (i, window, seconds) in stretches {
+    // When each voice plays what each of its reads holds.
+    let mut plays: Vec<Vec<(usize, [f64; 2])>> = vec![vec![]; heard.len()];
+    for (i, window, seconds, played) in stretches {
         let asset = &heard[i].0.asset;
         if reads.last().is_some_and(|(a, w, _)| a == asset && window[0] <= w[1] + 30.) {
             let (_, w, total) = reads.last_mut().unwrap();
@@ -1356,6 +1365,7 @@ fn said(target: &Target, plan: &Plan, voices: &[Voice], ears: &mut dyn Ears, wai
         if !read_of[i].contains(&k) {
             read_of[i].push(k);
         }
+        plays[i].push((k, played));
     }
     let mut longest: Vec<usize> = (0..reads.len()).filter(|k| readable(&reads[*k].0).is_ok()).collect();
     longest.sort_by(|a, b| reads[*b].2.total_cmp(&reads[*a].2));
@@ -1379,7 +1389,8 @@ fn said(target: &Target, plan: &Plan, voices: &[Voice], ears: &mut dyn Ears, wai
     let mut words = vec![];
     let mut read_any = false;
     let mut unknown: Vec<(String, String)> = vec![];
-    for ((voice, _), ks) in heard.iter().zip(&read_of) {
+    let mut gaps: Vec<[f64; 2]> = vec![];
+    for (i, ((voice, _), ks)) in heard.iter().zip(&read_of).enumerate() {
         // One that plays too fast for words, or holds a frame, says none.
         read_any |= ks.is_empty();
         for k in ks {
@@ -1405,6 +1416,7 @@ fn said(target: &Target, plan: &Plan, voices: &[Voice], ears: &mut dyn Ears, wai
                     if !unknown.iter().any(|(n, _)| *n == voice.name) {
                         unknown.push((voice.name.clone(), why.clone()));
                     }
+                    gaps.extend(plays[i].iter().filter(|(of, _)| of == k).map(|(_, [a, b])| [a.max(plan.start), b.min(plan.end)]));
                 }
             }
         }
@@ -1412,11 +1424,22 @@ fn said(target: &Target, plan: &Plan, voices: &[Voice], ears: &mut dyn Ears, wai
     if !read_any {
         return Err(unknown.remove(0).1);
     }
+    // Where it isn't known, each span once.
+    gaps.retain(|[a, b]| b > a);
+    gaps.sort_by(|p, q| p[0].total_cmp(&q[0]));
+    let mut uncovered: Vec<[f64; 2]> = vec![];
+    for [a, b] in gaps {
+        match uncovered.last_mut() {
+            Some(last) if a <= last[1] + 0.05 => last[1] = last[1].max(b),
+            _ => uncovered.push([a, b]),
+        }
+    }
     let note = (!unknown.is_empty()).then(|| {
         format!(
-            "what {} say{} isn't known yet ({})",
+            "what {} say{}{} isn't known yet ({})",
             unknown.iter().map(|(n, _)| format!("“{n}”")).collect::<Vec<_>>().join(", "),
             if unknown.len() == 1 { "s" } else { "" },
+            if uncovered.is_empty() { String::new() } else { format!(" at {}", spans_text(&uncovered)) },
             unknown[0].1
         )
     });
@@ -1629,7 +1652,26 @@ mod tests {
         assert_eq!(said(&words), [("n", 0., 0.2)]);
         assert_eq!(
             note.as_deref(),
-            Some("what “fast” says isn't known yet (not transcribed yet; a watch transcribes at most 180 s of its media)")
+            Some("what “fast” says at 0:00.00–1:00.00 isn't known yet (not transcribed yet; a watch transcribes at most 180 s of its media)")
+        );
+    }
+
+    /// A transcript that is only part of what was said says so in the
+    /// digest the model reads, beside its lines: where and why it isn't
+    /// known.
+    #[test]
+    fn the_digest_says_what_the_transcript_leaves_out() {
+        let summary = json!({"watched": "Main 0:00–0:20 · 20 frames · transcript",
+            "span": {"start": 0., "end": 20., "timeBase": "composition"}, "frames": 0,
+            "heard": "transcript", "why": "this model doesn't hear sound",
+            "transcript": [{"start": 1., "end": 1.4, "text": "hello"}],
+            "transcriptNote": "what “Video” says at 0:10.00–0:15.00 isn't known yet (transcription failed: the cloud was busy)"});
+        let digest = super::digest(&summary);
+        assert!(
+            digest.ends_with(
+                "Said:\n  0:01.00–0:01.40 “hello”\nTranscript: what “Video” says at 0:10.00–0:15.00 isn't known yet (transcription failed: the cloud was busy)."
+            ),
+            "{digest}"
         );
     }
 
@@ -1648,7 +1690,7 @@ mod tests {
         let video = |clip: &str, asset: &str, at: f64| Voice { clip: Some(clip.into()), name: "Video".into(), asset: asset.into(), runs: vec![vec![[at, 0.], [at + 5., 5.]]] };
         let (words, note) = super::said(&composition(), &plan, &[video("L1", "v1", 0.), video("L2", "v2", 10.)], &mut Half, true).unwrap();
         assert_eq!(said(&words), [("hello", 1., 1.4)]);
-        assert_eq!(note.as_deref(), Some("what “Video” says isn't known yet (transcription failed: the cloud was busy)"));
+        assert_eq!(note.as_deref(), Some("what “Video” says at 0:10.00–0:15.00 isn't known yet (transcription failed: the cloud was busy)"));
     }
 
     /// A clip whose file plays two audio streams is a voice for each, on
@@ -1727,7 +1769,9 @@ mod tests {
         assert_eq!(said(&words), [("m0", 0., 0.2), ("m1", 10., 10.2), ("m4", 40., 40.2)]);
         assert_eq!(
             note.as_deref(),
-            Some("what “clip 2”, “clip 3” say isn't known yet (not transcribed yet; a watch starts at most 3 transcriptions)")
+            Some(
+                "what “clip 2”, “clip 3” say at 0:20.00–0:27.00, 0:30.00–0:36.00 isn't known yet (not transcribed yet; a watch starts at most 3 transcriptions)"
+            )
         );
     }
 
