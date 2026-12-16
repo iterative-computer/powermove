@@ -36,7 +36,7 @@ const FIELD_LOOSE: f64 = 280.;
 /// The narrowest field one types in: an element narrower on screen gets one
 /// this wide, centred under it.
 const FIELD_USABLE: f64 = 160.;
-/// The gap between the element and the field, and the field and the card.
+/// The gap between the element and the thread, and its messages and field.
 const GAP: f32 = 8.;
 /// The send button: a 28 disc 4 in from the capsule's end (radius 14
 /// inside 18, concentric).
@@ -54,8 +54,8 @@ const CARD_TALL: f32 = 320.;
 /// The Resolve and Reopen button's height: a target on the first author
 /// row that leaves the row's height alone.
 const RESOLVE: f32 = 24.;
-/// The least of a thread worth showing under the field: with less room
-/// there, the thread flips above its element.
+/// The least of a thread worth showing under its element: with less room
+/// there, the whole thread flips above it.
 const CARD_FLOOR: f32 = 160.;
 /// With less room than this the card stays shut and only the field shows.
 const CARD_LEAST: f32 = 64.;
@@ -360,18 +360,19 @@ pub(crate) enum Subject {
     Pin(Point<Pixels>),
 }
 
-/// Where the field and the thread's card stand (the canvas's own points).
+/// Where the field and the thread's card stand (the canvas's own points):
+/// one stack, the messages first and the field under them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Place {
     pub field: Bounds<Pixels>,
     pub card: Option<CardPlace>,
-    /// The field stands above its subject: there was no room under it.
+    /// The stack stands above its subject: there was no room under it.
     pub flipped: bool,
 }
 
 /// The card's left edge and width, the edge it grows from (its top under
-/// the field, its bottom when it stands over the field), and the tallest
-/// it may stand.
+/// the element, its bottom when the stack stands over the element), and
+/// the tallest it may stand.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CardPlace {
     pub x: Pixels,
@@ -419,32 +420,40 @@ pub(crate) fn place(subject: Subject, view: Size<Pixels>, top: f32, card: Option
     let fx = fx.clamp(min_x, max_x - fw);
     let under = floor - (lower + GAP);
     let over = (upper - GAP) - ceiling;
-    let least = card.map_or(0., |h| GAP + h.min(CARD_FLOOR));
-    let flipped = match (under >= field, over >= field) {
-        (true, true) => under < field + least && over > under,
-        (fits_under, _) => !fits_under,
-    };
-    let fy = if under < field && over < field {
-        floor - field
-    } else if flipped {
-        upper - GAP - field
+    let need = field + card.map_or(0., |h| GAP + h.min(CARD_FLOOR));
+    let (flipped, edge) = if under >= need {
+        (false, lower + GAP)
+    } else if over >= need {
+        (true, upper - GAP)
+    } else if under >= field && under >= over {
+        (false, lower + GAP)
+    } else if over >= field {
+        (true, upper - GAP)
     } else {
-        lower + GAP
+        (true, floor)
     };
-    let fy = fy.clamp(ceiling, (floor - field).max(ceiling));
-    let card = card.and_then(|_| {
-        let below = floor - (fy + field + GAP);
-        let above = fy - GAP - ceiling;
-        let over = if flipped || (under < field && over < field) { above >= CARD_LEAST || above > below } else { below < CARD_LEAST && above > below };
-        let (edge, room) = if over { (fy - GAP, above) } else { (fy + field + GAP, below) };
-        let tallest = room.min(CARD_TALL);
+    let (edge, room) = if flipped {
+        let edge = edge.clamp((ceiling + field).min(floor), floor);
+        (edge, edge - ceiling)
+    } else {
+        let edge = edge.clamp(ceiling, (floor - field).max(ceiling));
+        (edge, floor - edge)
+    };
+    let card = card.and_then(|h| {
+        let tallest = (room - field - GAP).min(CARD_TALL);
         (tallest >= CARD_LEAST).then(|| {
             let w = fw.min(CARD_WIDE);
             let x = fx + (fw - w) / 2.;
-            CardPlace { x: px(x.clamp(min_x, max_x - w)), w: px(w), edge: px(edge), tallest: px(tallest), over }
+            let edge = if flipped { edge - field - GAP } else { edge };
+            (CardPlace { x: px(x.clamp(min_x, max_x - w)), w: px(w), edge: px(edge), tallest: px(tallest), over: flipped }, h.min(tallest))
         })
     });
-    Place { field: Bounds::new(point(px(fx), px(fy)), size(px(fw), px(field))), card, flipped }
+    let fy = match (flipped, card) {
+        (true, _) => edge - field,
+        (false, Some((_, shown))) => edge + shown + GAP,
+        (false, None) => edge,
+    };
+    Place { field: Bounds::new(point(px(fx), px(fy)), size(px(fw), px(field))), card: card.map(|(c, _)| c), flipped }
 }
 
 /// The type and geometry of a thread's card, from the tokens: one surface
@@ -612,7 +621,8 @@ impl Canvas {
         }
     }
 
-    /// What the open thread or new comment is pinned to, on screen.
+    /// What the open thread or new comment is pinned to, on screen: an
+    /// element's box with its pin (and a frame's title).
     fn comment_subject(&self, cx: &App) -> Option<Subject> {
         let doc = self.board.read(cx).doc();
         let anchor = match self.composing.as_ref()? {
@@ -621,18 +631,23 @@ impl Canvas {
         };
         let o = self.bounds.origin;
         let local = |p: Point<Pixels>| point(p.x - o.x, p.y - o.y);
-        match anchor {
+        match &anchor {
             Anchor::Element { element, .. } => {
-                let e = doc.element(element)?;
+                let e = doc.element(*element)?;
                 let tl = local(self.window_point((e.x, e.y)));
                 let br = local(self.window_point((e.x + e.w, e.y + e.h)));
-                Some(Subject::Element(with_title(Bounds::from_corners(tl, br), e.is_frame())))
+                let b = Bounds::from_corners(tl, br);
+                let framed = with_title(b, e.is_frame());
+                let at = paint::anchor_point(doc, &anchor)?;
+                let (pin, _) = paint::pin_place(local(self.window_point(at)), Some((b, e.is_frame())));
+                let (top, bottom) = (framed.top().min(pin.top()), framed.bottom().max(pin.bottom()));
+                Some(Subject::Element(Bounds::from_corners(point(framed.left(), top), point(framed.right(), bottom))))
             }
-            Anchor::Canvas { x, y, .. } => Some(Subject::Pin(local(self.window_point((x, y))))),
+            Anchor::Canvas { x, y, .. } => Some(Subject::Pin(local(self.window_point((*x, *y))))),
         }
     }
 
-    /// The field, and the open thread's card past it.
+    /// The open thread's card and the field under it, as one stack.
     pub(crate) fn comment_element(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let doc = self.board.read(cx).shared();
         if let Some(Composing::Reply(id)) = &self.composing
@@ -659,21 +674,22 @@ impl Canvas {
         let field = self.comment_field.as_mut()?;
         field.layout(f64::from(f32::from(at.field.size.width)));
         let slot = field.element("storyboard-comment-field", 1.);
-        let field = div()
-            .absolute()
-            .left(at.field.origin.x)
-            .top(at.field.origin.y)
-            .w(at.field.size.width)
-            .h(at.field.size.height)
-            .child(slot);
-        let card = thread.zip(at.card).map(|(c, place)| self.thread_card(&c, place, view.height, cx));
-        Some(div().absolute().inset_0().child(field).children(card).into_any_element())
+        let field = div().flex_none().w(at.field.size.width).h(at.field.size.height).child(slot);
+        let stack = div().absolute().left(at.field.origin.x).w(at.field.size.width).flex().flex_col().items_center().gap(px(GAP));
+        let stack = match thread.zip(at.card) {
+            Some((c, card)) => {
+                let stack = stack.child(self.thread_card(&c, card, cx)).child(field);
+                if card.over { stack.bottom(view.height - at.field.bottom()) } else { stack.top(card.edge) }
+            }
+            None => stack.top(at.field.origin.y).child(field),
+        };
+        Some(div().absolute().inset_0().child(stack).into_any_element())
     }
 
     /// A thread's messages, oldest first and scrolling on their own past the
     /// card's cap, in one surface's well, its Resolve (or Reopen) button on
     /// the first author's row.
-    fn thread_card(&self, c: &Comment, at: CardPlace, view_h: Pixels, cx: &mut Context<Self>) -> AnyElement {
+    fn thread_card(&self, c: &Comment, at: CardPlace, cx: &mut Context<Self>) -> AnyElement {
         let ui = theme::ui();
         let t = card_type();
         let well = ui.radius.nested(t.radius, t.inset);
@@ -735,8 +751,7 @@ impl Canvas {
         let card = div()
             .id(SharedString::from(format!("thread-{id}")))
             .occlude()
-            .absolute()
-            .left(at.x)
+            .flex_none()
             .w(at.w)
             .max_h(at.tallest)
             .p(px(t.inset))
@@ -770,7 +785,6 @@ impl Canvas {
                     )
                     .child(edge_fades(self.thread_scroll.clone(), px(t.pad), WELL_BG, px(well))),
             );
-        let card = if at.over { card.bottom(view_h - at.edge) } else { card.top(at.edge) };
         card.into_any_element()
     }
 }
@@ -839,11 +853,12 @@ mod tests {
     }
 
     #[test]
-    fn the_history_stands_past_the_field_never_between_it_and_the_element() {
+    fn the_messages_come_first_and_the_reply_field_under_them() {
         let p = place(element(200., 120., 480., 200.), view(), 0., Some(200.));
         let card = p.card.expect("a card");
-        assert!(!card.over);
-        assert_eq!(f32::from(card.edge), 328. + FIELD as f32 + GAP, "under the field");
+        assert!(!card.over && !p.flipped);
+        assert_eq!(f32::from(card.edge), 328., "the messages stand under the element");
+        assert_eq!(field(&p).1, 328. + 200. + GAP, "the field under the messages");
         assert_eq!((f32::from(card.x), f32::from(card.w)), (200., 480.), "the history shares the field's outside edges");
         assert_eq!(measure(f32::from(card.w)), MEASURE, "its words keep a measure that reads");
         assert_eq!(f32::from(card.tallest), CARD_TALL);
@@ -867,8 +882,25 @@ mod tests {
         let p = place(element(200., 60., 480., 120.), view(), 0., Some(2400.));
         let card = p.card.expect("a card");
         assert_eq!(f32::from(card.tallest), CARD_TALL, "the card scrolls past its cap");
-        let bottom = f32::from(card.edge) + f32::from(card.tallest);
-        assert!(bottom <= VIEW.1 - BOTTOM_ROOM, "clear of the bar");
+        assert_eq!(field(&p).1, f32::from(card.edge) + CARD_TALL + GAP, "the field under the capped card");
+        assert!(f32::from(p.field.bottom()) <= VIEW.1 - BOTTOM_ROOM, "clear of the bar");
+    }
+
+    #[test]
+    fn the_stack_flips_whole_only_when_there_is_no_room_under_its_element() {
+        // More room above, yet the thread fits under: it stays under.
+        let p = place(element(200., 620., 480., 60.), view(), 0., Some(80.));
+        assert!(!p.flipped);
+        assert_eq!(f32::from(p.card.expect("a card").edge), 688.);
+        assert_eq!(field(&p).1, 688. + 80. + GAP);
+        // A longer one does not: messages and field stand over the element
+        // in the same order, the field nearest it.
+        let p = place(element(200., 620., 480., 60.), view(), 0., Some(300.));
+        assert!(p.flipped);
+        let card = p.card.expect("a card");
+        assert!(card.over);
+        assert_eq!(f32::from(p.field.bottom()), 620. - GAP);
+        assert_eq!(f32::from(card.edge), f32::from(p.field.top()) - GAP, "the messages over the field");
     }
 
     #[test]
