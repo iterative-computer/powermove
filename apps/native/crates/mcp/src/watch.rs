@@ -1266,13 +1266,21 @@ pub fn watch(
 
 /// What plays when the engine names nothing: media plays its own seconds,
 /// a clip its timing's (what its sound would be, read when its sound
-/// couldn't be).
+/// couldn't be): its samples inside the span, and where it plays at the
+/// span's ends, read between the samples either side.
 fn fallback_voices(target: &Target, plan: &Plan) -> Vec<Voice> {
     let asset = target.request.asset.as_ref().and_then(|a| a["id"].as_str()).unwrap_or_default().to_owned();
     let runs = match (target.kind, target.source.as_ref().and_then(|s| s.layer.as_ref())) {
         (Kind::Media, _) => vec![vec![[plan.start, plan.start], [plan.end, plan.end]]],
         (Kind::Clip, Some(timing)) => {
-            vec![timing.samples.iter().copied().filter(|[t, _]| *t >= plan.start - 1e-6 && *t <= plan.end + 1e-6).collect()]
+            let at = |t: f64| {
+                timing.samples.windows(2).find(|p| p[0][0] <= t && t <= p[1][0]).map(|p| {
+                    let ([t0, m0], [t1, m1]) = (p[0], p[1]);
+                    [t, if t1 - t0 > 1e-9 { m0 + (m1 - m0) * (t - t0) / (t1 - t0) } else { m1 }]
+                })
+            };
+            let inside = timing.samples.iter().copied().filter(|[t, _]| *t > plan.start + 1e-6 && *t < plan.end - 1e-6);
+            vec![at(plan.start).into_iter().chain(inside).chain(at(plan.end)).collect()]
         }
         _ => return vec![],
     };
@@ -1654,6 +1662,30 @@ mod tests {
             note.as_deref(),
             Some("what “fast” says at 0:00.00–1:00.00 isn't known yet (not transcribed yet; a watch transcribes at most 180 s of its media)")
         );
+    }
+
+    /// A clip whose sound couldn't be read is read by its timing: a clip
+    /// playing seconds 5–15 of its file at 0–10 s, its timing sampled only
+    /// at its ends, watched 2–3 s, reads seconds 7–8 there.
+    #[test]
+    fn a_clip_read_by_its_timing_plays_between_its_samples() {
+        let mut target = composition();
+        (target.kind, target.id, target.name) = (Kind::Clip, "L1".into(), "Video".into());
+        target.request.asset = Some(json!({"id": "m"}));
+        let timing = media_tools::LayerTiming {
+            id: "L1".into(),
+            name: "Video".into(),
+            from: 0.,
+            duration: 10.,
+            constant: true,
+            samples: vec![[0., 5.], [10., 15.]],
+            source_start: 5.,
+            source_end: 15.,
+        };
+        target.source = Some(MediaSource { asset: json!({"id": "m"}), duration: Some(20.), proxy: false, layer: Some(timing) });
+        let plan = Plan { start: 2., end: 3., fps: 1., times: vec![], capped: None };
+        let voices = fallback_voices(&target, &plan);
+        assert_eq!(voices.iter().map(|v| (v.asset.as_str(), v.runs.clone())).collect::<Vec<_>>(), [("m", vec![vec![[2., 7.], [3., 8.]]])]);
     }
 
     /// A transcript that is only part of what was said says so in the
