@@ -208,10 +208,10 @@ pub fn gateway_id(model: &str) -> Option<&str> {
 /// Where Aero's calls go for `session`: the API origin (`/v2/...` follows
 /// it), the network that reaches it and the bearer it is sent (the session,
 /// or the development credential for the test endpoint).
-struct Route {
-    origin: String,
-    net: Arc<dyn Net>,
-    bearer: String,
+pub(crate) struct Route {
+    pub(crate) origin: String,
+    pub(crate) net: Arc<dyn Net>,
+    pub(crate) bearer: String,
 }
 /// A build that may run on a local development origin: debug builds, and
 /// the Sandbox's `dev-cloud-origin` feature. Never a shipped release.
@@ -231,7 +231,7 @@ pub fn local_origin(origin: &str) -> bool {
         && url.query().is_none()
         && url.fragment().is_none()
 }
-fn route(env: &Environment, session: &Session, idle: Duration) -> Result<Route, String> {
+pub(crate) fn route(env: &Environment, session: &Session, idle: Duration) -> Result<Route, String> {
     let development = cfg!(debug_assertions) && env.providers();
     let local = |origin: String, bearer: String| Route {
         origin,
@@ -269,7 +269,7 @@ fn route(env: &Environment, session: &Session, idle: Duration) -> Result<Route, 
         bearer: session.token.clone(),
     })
 }
-fn client(env: &Environment) -> (String, String) {
+pub(crate) fn client(env: &Environment) -> (String, String) {
     (
         "x-powermove-client".into(),
         format!("desktop/{}", env.app_version),
@@ -751,14 +751,14 @@ fn configured(base: &str, model: &str, effort: &str) -> String {
 }
 
 /// The contract's request and thread ids: 8–128 of `A-Za-z0-9._:-`.
-fn request_header_value(value: &str) -> bool {
+pub(crate) fn request_header_value(value: &str) -> bool {
     (8..=128).contains(&value.len())
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
 }
 /// A fresh id for one request (`aero-` and 32 random hex digits).
-fn request_id() -> String {
+pub(crate) fn request_id() -> String {
     use std::io::Read;
     let mut bytes = [0u8; 16];
     let random = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));

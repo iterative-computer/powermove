@@ -182,6 +182,20 @@ No Electron code is pruned: its consumers still exist.
   its embedded receipt, surviving a crash before legacy metadata publication.
   Previous versions and failed staging trees are retained. OAuth homes are not
   arguments to the updater. No runtime login/logout or credential copying occurs.
+- `imagegen::generate(env, request, cancel)` makes a Powermove Storyboard image
+  on a worker and gives up after 300 seconds or on cancel. Aero sends
+  `POST /v2/aero/images` with one `X-Powermove-Request-Id` for every attempt: no
+  answer, a 500 or a 520–524 sends the same request again (five in a row at
+  most), `409 duplicate_request` waits the body's `retryAfter` (two seconds
+  without one) and asks again, and any other answer is final, with the Worker's
+  `reason`. The result and the failure keep the id: the same request sent with it
+  within 15 minutes collects the outcome without paying again. ChatGPT runs one
+  App Server turn with only Codex's image tool (`experimentalRawEvents` carries a
+  failed image's reason); the image arrives as base64 in its `imageGeneration`
+  item, and Codex's own copy under `$CODEX_HOME/generated_images` is deleted.
+  References are PNG, JPEG or WebP, at most 2048 px on the long edge and 19 MiB of
+  base64 together. `imagegen::image_models` reads the catalogue's `images`; a
+  model the Worker can't run stays listed with its reason.
 
 Each state machine can be driven without process IO, a screen, JS or a UI. The
 worker handle exposes run IDs, questions, sessions, progress, notifications and

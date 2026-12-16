@@ -22,6 +22,7 @@ pub mod conversation;
 pub mod delivery;
 pub mod edge;
 pub mod history;
+pub mod imagegen;
 pub mod inference;
 pub mod keys;
 pub mod launch;
