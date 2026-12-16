@@ -3033,6 +3033,16 @@ impl PlatformWindow for MacWindow {
         this.renderer.render_region_to_texture(scene, region)
     }
 
+    fn render_scene_to_texture(
+        &self,
+        scene: &gpui::Scene,
+        size: gpui::Size<gpui::DevicePixels>,
+    ) -> Result<gpui::GpuSnapshot> {
+        let mut this = self.0.lock();
+        let whole = gpui::Bounds::new(gpui::Point::default(), size);
+        this.renderer.render_scene_region_to_texture(scene, size, whole)
+    }
+
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
         let mut lock = self.0.lock();
 

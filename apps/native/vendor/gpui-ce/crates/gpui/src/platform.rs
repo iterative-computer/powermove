@@ -1142,6 +1142,20 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ) -> Result<crate::GpuSnapshot> {
         anyhow::bail!("render_region_to_texture not implemented for this platform")
     }
+
+    /// Pictures the whole scene into a GPU texture of `size`, which need
+    /// not fit the window, without reading it back or waiting.
+    #[cfg(all(
+        target_os = "macos",
+        any(test, feature = "headless-support", feature = "frame-capture")
+    ))]
+    fn render_scene_to_texture(
+        &self,
+        _scene: &Scene,
+        _size: Size<DevicePixels>,
+    ) -> Result<crate::GpuSnapshot> {
+        anyhow::bail!("render_scene_to_texture not implemented for this platform")
+    }
 }
 
 /// A renderer for headless windows that can produce real rendered output.
