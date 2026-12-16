@@ -1270,7 +1270,15 @@ fn media_window(voice: &Voice) -> Option<[f64; 2]> {
 /// [`WATCH_TRANSCRIBES`] of them, those heard longest first.
 fn said(target: &Target, plan: &Plan, voices: &[Voice], ears: &mut dyn Ears, wait: bool) -> std::result::Result<(Vec<Word>, Option<String>), String> {
     let project = &target.request.snapshot.project;
-    let heard: Vec<(&Voice, f64)> = voices.iter().map(|v| (v, sounding(v, plan.start, plan.end))).filter(|(_, d)| *d > 1e-3).collect();
+    // A clip whose file plays more than one audio stream is a voice for
+    // each, on one time map: its words are said once.
+    let mut heard: Vec<(&Voice, f64)> = vec![];
+    for v in voices {
+        let d = sounding(v, plan.start, plan.end);
+        if d > 1e-3 && !heard.iter().any(|(h, _)| h.asset == v.asset && h.runs == v.runs) {
+            heard.push((v, d));
+        }
+    }
     if heard.is_empty() {
         return Err(if target.kind == Kind::Composition { "no clip plays sound in this span" } else { "nothing plays sound in this span" }.into());
     }
@@ -1496,6 +1504,50 @@ mod tests {
         let words = [w("one", 1., 1.4), w("two", 2., 2.4)];
         let got = voice_words(&words, &voice(vec![vec![[5., 2.], [6., 3.]], vec![[0., 0.], [3., 3.]]]));
         assert_eq!(said(&got), [("one", 1., 1.4), ("two", 2., 2.4), ("two", 5., 5.4)]);
+    }
+
+    fn composition() -> Target {
+        Target {
+            kind: Kind::Composition,
+            id: "c".into(),
+            name: "Main".into(),
+            request: MediaRequest {
+                operation: MediaOperation::ContactSheet,
+                snapshot: FrozenProject { project_id: "p".into(), document_id: 1, revision: 1, project: std::sync::Arc::new(json!({"assets": {}})) },
+                arguments: json!({"target": "composition"}),
+                asset: None,
+                layer: None,
+            },
+            source: None,
+            from: 0.,
+            to: 60.,
+            frame: 1. / 30.,
+            picture: Some((1920., 1080.)),
+            silent: None,
+        }
+    }
+
+    /// A clip whose file plays two audio streams is a voice for each, on
+    /// one time map: what the clip says is said once. Another clip of the
+    /// take, or the same clip played again, says it again.
+    #[test]
+    fn a_clips_streams_say_its_words_once() {
+        struct Take;
+        impl Ears for Take {
+            fn words(&mut self, _: &str, _: [f64; 2], _: bool) -> std::result::Result<Vec<Word>, String> {
+                Ok(vec![w("hello", 10.5, 11.)])
+            }
+        }
+        let plan = Plan { start: 0., end: 20., fps: 1., times: vec![], capped: None };
+        let stream = |clip: &str, runs: Vec<Vec<[f64; 2]>>| Voice { clip: Some(clip.into()), name: "IMG".into(), asset: "a".into(), runs };
+        let voices = [
+            stream("L1", vec![vec![[2., 10.], [6., 14.]]]),
+            stream("L1", vec![vec![[2., 10.], [6., 14.]]]),
+            stream("L2", vec![vec![[12., 10.], [16., 14.]]]),
+            stream("L2", vec![vec![[12., 10.], [16., 14.]]]),
+        ];
+        let (words, _) = super::said(&composition(), &plan, &voices, &mut Take, true).unwrap();
+        assert_eq!(said(&words), [("hello", 2.5, 3.), ("hello", 12.5, 13.)]);
     }
 
     /// A watch reads only what its voices play (a window of each file) and
