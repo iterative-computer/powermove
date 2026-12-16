@@ -390,6 +390,29 @@ fn codex_exec_approval_profiles_preserve_supervised_and_auto_modes() {
     }
 }
 #[test]
+fn each_direction_is_answered_with_whether_the_turn_took_it() {
+    let mut c = started();
+    let e = c.steer("a", "refused", &[], 0).unwrap();
+    let refused = c.take_awaited().unwrap();
+    let id = e.outgoing[0]["id"].clone();
+    let e = c.steer("a", "taken", &[], 0).unwrap();
+    let taken = c.take_awaited().unwrap();
+    let taken_id = e.outgoing[0]["id"].clone();
+    c.steer("a", "unanswered", &[], 0).unwrap();
+    let unanswered = c.take_awaited().unwrap();
+    let e = c.receive(
+        json!({"id":id,"error":{"code":-32600,"message":"not steerable"}}),
+        0,
+    );
+    assert!(e.events.is_empty(), "{e:?}");
+    c.receive(json!({"id":taken_id,"result":{"turnId":"u"}}), 0);
+    assert_eq!(c.take_steered(), vec![(refused, false), (taken, true)]);
+    let e = c.cancel("a", 0).unwrap();
+    let id = e.outgoing.last().unwrap()["id"].clone();
+    c.receive(json!({"id":id,"result":{}}), 1);
+    assert_eq!(c.take_steered(), vec![(unanswered, false)]);
+}
+#[test]
 fn rejected_steering_does_not_destroy_active_turn() {
     let mut c = started();
     let e = c.steer("a", "update", &[], 0).unwrap();

@@ -165,7 +165,7 @@ struct Turn {
     asked_question_in_turn: bool,
     questions: BTreeMap<String, Value>,
     question_order: VecDeque<String>,
-    queued: VecDeque<Value>,
+    queued: VecDeque<(Value, u64)>,
     approvals: BTreeMap<String, Approval>,
     reconnecting: bool,
     cancelled: bool,
@@ -191,6 +191,8 @@ enum Purpose {
     Thread(String),
     Turn(String),
     Interrupt(String),
+    /// A direction for the run's live turn, answered in `steered`.
+    Steer(String, u64),
     Other,
 }
 struct Pending {
@@ -207,10 +209,24 @@ pub struct Client {
     turns: BTreeMap<String, Turn>,
     admission: VecDeque<String>,
     approvals: Approvals,
+    steering: u64,
+    awaited: Option<u64>,
+    steered: Vec<(u64, bool)>,
 }
 impl Client {
     pub(crate) fn is_idle(&self) -> bool {
         self.ready && self.turns.is_empty()
+    }
+    /// The direction `steer` last took in: whether the turn took it is
+    /// known only once the App Server answers (`take_steered`).
+    pub fn take_awaited(&mut self) -> Option<u64> {
+        self.awaited.take()
+    }
+    /// Directions answered since the last call, with whether the turn took
+    /// each. A refusal, a timeout, a stop, or the turn ending first are all
+    /// not taken.
+    pub fn take_steered(&mut self) -> Vec<(u64, bool)> {
+        std::mem::take(&mut self.steered)
     }
 
     pub fn start(&mut self, now: u64) -> Effects {
@@ -365,6 +381,8 @@ impl Client {
         images: &[String],
         now: u64,
     ) -> Result<Effects, String> {
+        self.steering += 1;
+        let token = self.steering;
         let t = self.turns.get_mut(id).ok_or("Unknown active run")?;
         if t.cancelled {
             return Err("The Codex run was cancelled.".into());
@@ -375,11 +393,18 @@ impl Client {
         let input = Self::input(prompt, images);
         let mut e = Effects::default();
         if t.turn.is_none() {
-            t.queued.push_back(input);
+            t.queued.push_back((input, token));
         } else {
             let p = json!({"threadId":t.thread,"expectedTurnId":t.turn,"input":input});
-            self.request("turn/steer", p, Purpose::Other, now, &mut e);
+            self.request(
+                "turn/steer",
+                p,
+                Purpose::Steer(id.into(), token),
+                now,
+                &mut e,
+            );
         }
+        self.awaited = Some(token);
         Ok(e)
     }
     pub fn answer(
@@ -419,7 +444,8 @@ impl Client {
             return Some(Effects::default());
         }
         t.cancelled = true;
-        t.queued.clear();
+        self.steered
+            .extend(t.queued.drain(..).map(|(_, token)| (token, false)));
         let mut e = Effects::default();
         // A held approval would keep the turn from reaching its interruption.
         e.outgoing.extend(drain_approvals(t));
@@ -454,6 +480,8 @@ impl Client {
     fn finish(&mut self, id: &str, result: RunResult, e: &mut Effects) {
         self.admission.retain(|r| r != id);
         if let Some(mut t) = self.turns.remove(id) {
+            self.steered
+                .extend(t.queued.drain(..).map(|(_, token)| (token, false)));
             for rpc in drain_questions(&mut t) {
                 e.outgoing.push(json!({"id":rpc,"result":{"answers":{}}}));
             }
@@ -467,8 +495,15 @@ impl Client {
             }
         }
         // Drop run-owned requests at the same terminal boundary.
+        let steered = &mut self.steered;
         self.pending.retain(|_, p| match &p.purpose {
             Purpose::Initialize | Purpose::Other => true,
+            Purpose::Steer(r, token) => {
+                if r == id {
+                    steered.push((*token, false));
+                }
+                r != id
+            }
             Purpose::Thread(r) | Purpose::Turn(r) | Purpose::Interrupt(r) => r != id,
         });
     }
@@ -477,7 +512,11 @@ impl Client {
         for id in self.admission.clone() {
             self.finish(&id, RunResult::failure(reason, false), &mut e);
         }
-        self.pending.clear();
+        for p in std::mem::take(&mut self.pending).into_values() {
+            if let Purpose::Steer(_, token) = p.purpose {
+                self.steered.push((token, false));
+            }
+        }
         self.ready = false;
         self.started = false;
         e.events.push(Event::Stopped(reason.into()));
@@ -502,6 +541,7 @@ impl Client {
                         self.finish(&r, RunResult::failure(msg, false), &mut e)
                     }
                     Purpose::Interrupt(r) => self.finish(&r, cancelled(), &mut e),
+                    Purpose::Steer(_, token) => self.steered.push((token, false)),
                     Purpose::Other => e.events.push(Event::Warning(msg)),
                 }
             }
@@ -565,6 +605,7 @@ impl Client {
                         self.finish(&r, RunResult::failure(err, false), &mut e)
                     }
                     Purpose::Interrupt(r) => self.finish(&r, cancelled(), &mut e),
+                    Purpose::Steer(_, token) => self.steered.push((token, false)),
                     Purpose::Other => e.events.push(Event::Warning(err)),
                 }
                 return e;
@@ -621,8 +662,8 @@ impl Client {
                             } else {
                                 let thread = t.thread.clone();
                                 let queued = std::mem::take(&mut t.queued);
-                                for input in queued {
-                                    self.request("turn/steer",json!({"threadId":thread,"expectedTurnId":turn,"input":input}),Purpose::Other,now,&mut e);
+                                for (input, token) in queued {
+                                    self.request("turn/steer",json!({"threadId":thread,"expectedTurnId":turn,"input":input}),Purpose::Steer(r.clone(), token),now,&mut e);
                                 }
                             }
                         }
@@ -635,6 +676,7 @@ impl Client {
                     }
                 }
                 Purpose::Interrupt(r) => self.finish(&r, cancelled(), &mut e),
+                Purpose::Steer(_, token) => self.steered.push((token, true)),
                 Purpose::Other => {}
             }
             return e;

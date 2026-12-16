@@ -195,26 +195,55 @@ latest run. It no longer starts from zero on every message.
   parts, its words, files, targets and images (`context::Told`,
   `Panel::host_accepted_direction`, `nativeRunRequest.directions`), never
   read back out of a prompt, and asked again as NEW DIRECTION. A direction
-  that restarts a resumed turn joins them. One from the host is saved before
-  it goes in, its message settled in the same save (`ProviderRuns::steer`),
-  so the app stopping at any point leaves the two agreeing.
+  that restarts a resumed turn joins them. Each is saved with its message
+  before it goes in, so the app stopping at any point leaves the two
+  agreeing: one from the host has its message settled in the same save
+  (`ProviderRuns::steer`), and one from the composer, still "steering" when
+  the app stopped, reads as sent when the project reopens
+  (`ProviderRuns::steer_live`, `Panel::load`). One the run refuses is taken
+  back by its message, never by its words, which a later one may repeat.
+- A direction to Codex counts as taken only once the App Server takes it:
+  its reply waits for `turn/steer`'s answer, and a refusal, a timeout, a stop
+  or the turn ending first all read as not taken, so a composer direction
+  waits to be the next turn instead of reading as sent and being dropped.
+  While a reply waits, the transport reads on past a full mailbox (the panel
+  reads no events until then). Before the App Server is ready, the startup
+  fallback carries every direction, so those are taken at once
+  (`codex::Client::take_steered`, `transport`).
 - A direction the run refuses waits until nothing else is in flight, then
   restarts the turn with the newest direction, which carries every one
-  before it. When that restart fails, the person is told to send the refused
-  ones again: their messages read as not delivered, and neither the recovery,
-  the turn's next restart, its repairs nor its tasks' continuations ask them
-  (`Panel::host_refused_direction`, `ProviderRuns::take_forgotten`,
-  `Coordinator::restore`, `Tasks::restore`).
+  before it; the new process is checked and repaired as a turn of its own
+  (`Coordinator::restarted`). When that restart fails, the person is told to
+  send the refused ones again: their messages read as not delivered, saved
+  at once, and neither the recovery, the turn's next restart, its repairs
+  nor its tasks' continuations ask them (`Panel::host_refused_direction`,
+  `ProviderRuns::take_settled_directions`, `Coordinator::restore`,
+  `Tasks::restore`). What the host keeps of the request goes back to before
+  them, and the directions the run did take there are asked with the words
+  it took live (`ProviderRuns::live_directions`), which a repair and a
+  continuation after the turn's tasks both say again. The host keeps one
+  copy of the request per run while directions are in flight, none after.
+- A direction the run can't take never reads as the run's reply: the
+  person's message says it wasn't delivered, one sent from another thread
+  (`thread_send`) too.
 - A saved request is part of its thread, and a project saves every thread in
   one 32 MiB store. A file's text over 16 KB is saved as the path it was
   written to in the run's workspace, text files included, and a recovery
   reads it back into the request, so a run that can't read files (Claude
-  Code or Aero in Editor) gets all of it (`context::kept_file`,
-  `context::restore_file`). A recovery refuses when any file or image it
-  names, binary files included, is missing or outside the thread's
-  workspace. A direction's words are kept to 256 KB, and of the directions
-  the request keeps the newest that fit 1 MiB; the recovery says how many it
-  left out (`directionsDropped`).
+  Code or Aero in Editor) gets it (`context::kept_file`,
+  `context::restore_file`): every file together within 12 MiB
+  (`RESTORED_TEXT`), the request's own first, since the turn goes in one
+  message and Claude Code takes 32 MiB at most. Past that, a file is given
+  by its start and a note saying where the rest is, and one edited since
+  the turn was given it is read as it is now, with a note saying so. A
+  recovery refuses when any file or image it names, binary files included,
+  is missing, outside the thread's workspace or a link; a file is checked
+  as it was opened, so nothing put in its place after the check is read
+  (`context::open_inside`). A direction's words are kept to 256 KB, and of
+  the directions the request keeps the newest that fit 1 MiB, counted only
+  once the run has answered them, so one it refuses never costs one it
+  took its place; the recovery says how many it left out
+  (`directionsDropped`).
 - A direction that restarts a finished turn waiting on its checks drops that
   check; the new process is checked, repaired and kept as itself
   (`ProviderRuns::steer` returns whether it restarted; `Coordinator::directed`).

@@ -57,6 +57,20 @@ pub enum Machine {
     },
 }
 impl Machine {
+    /// A direction `action` took in whose reply waits for the provider's
+    /// answer (`steered`): the App Server can still refuse it.
+    fn awaited(&mut self) -> Option<u64> {
+        match self {
+            Self::Codex(c) => c.take_awaited(),
+            _ => None,
+        }
+    }
+    fn steered(&mut self) -> Vec<(u64, bool)> {
+        match self {
+            Self::Codex(c) => c.take_steered(),
+            _ => vec![],
+        }
+    }
     fn surface(&self) -> Surface {
         match self {
             Self::Codex(_) => Surface::Codex,
@@ -332,6 +346,8 @@ fn spawn_process(
             initial.append(c.start(0));
         }
         let mut out = Outbox::new(etx);
+        // Replies held for directions the provider hasn't answered yet.
+        let mut awaiting = BTreeMap::<u64, SyncSender<bool>>::new();
         let mut stop = apply(surface, initial, &wtx, &mut out, &mut closing).is_err();
         while !stop {
             for _ in 0..128 {
@@ -379,9 +395,19 @@ fn spawn_process(
                     }
                 }
                 let (effects, accepted) = machine.action(action.action, now());
+                let awaited = machine.awaited();
                 let applied = apply(surface, effects, &wtx, &mut out, &mut closing);
                 if let Some(reply) = action.reply {
-                    let _ = reply.try_send(accepted && applied.is_ok());
+                    // Before the runtime is ready, a startup fallback carries
+                    // the direction whatever the App Server says.
+                    match awaited {
+                        Some(token) if accepted && applied.is_ok() && fallback.is_none() => {
+                            awaiting.insert(token, reply);
+                        }
+                        _ => {
+                            let _ = reply.try_send(accepted && applied.is_ok());
+                        }
+                    }
                 }
                 if let Err(err) = applied {
                     reason = err.to_string();
@@ -398,7 +424,9 @@ fn spawn_process(
                 reason = err.to_string();
                 break;
             }
-            let input = if out.waiting() {
+            // A held reply keeps the panel from reading events, so stdout is
+            // read on until the provider answers the direction.
+            let input = if out.waiting() && awaiting.is_empty() {
                 // Keep servicing actions and provider deadlines. A slow reader
                 // has no deadline of its own and cannot erase a pending result.
                 thread::sleep(Duration::from_millis(10));
@@ -462,6 +490,11 @@ fn spawn_process(
                 reason = err.to_string();
                 stop = true;
             }
+            for (token, took) in machine.steered() {
+                if let Some(reply) = awaiting.remove(&token) {
+                    let _ = reply.try_send(took);
+                }
+            }
             // Claude consumes user messages queued before stdin closed. Those
             // follow-up turns use the normal run deadline, not the reap grace.
             if matches!(&machine, Machine::Claude(c) if c.awaiting_steered_exit()) {
@@ -518,8 +551,17 @@ fn spawn_process(
         // The panel waits for checked actions before draining. Disconnect them
         // before any blocking send, once the process has been reaped.
         drop(rx);
+        // Settled before any blocking send: whatever the provider didn't
+        // answer, the turn didn't take.
+        let stopped = machine.stopped(&reason);
+        for (token, took) in machine.steered() {
+            if let Some(reply) = awaiting.remove(&token) {
+                let _ = reply.try_send(took);
+            }
+        }
+        drop(awaiting);
         let etx = out.finish();
-        for event in machine.stopped(&reason).events {
+        for event in stopped.events {
             if etx.send(event).is_err() {
                 break;
             }

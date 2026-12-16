@@ -146,6 +146,23 @@ fn supervised_project_steers_live_and_routes_the_escape_to_the_card() {
 }
 
 #[test]
+fn a_direction_the_turn_refuses_is_answered_as_not_taken() {
+    let temp = Temp::new();
+    let handle = start(&temp, "refuse-steer", Access::Project);
+    await_tool(&handle);
+    let receipt = handle
+        .send_checked(Action::Steer {
+            run: "run".into(),
+            prompt: "Make it blue".into(),
+            images: vec![],
+        })
+        .ok()
+        .unwrap();
+    assert!(!receipt.recv_timeout(Duration::from_secs(2)).unwrap());
+    assert!(matches!(completed(&handle), RunResult::Success { .. }));
+}
+
+#[test]
 fn full_access_steers_live() {
     let temp = Temp::new();
     let handle = start(&temp, "full-steer", Access::Computer);
