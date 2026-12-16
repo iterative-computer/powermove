@@ -647,7 +647,9 @@ impl Canvas {
         }
     }
 
-    /// The open thread's card and the field under it, as one stack.
+    /// The open thread's card and the field under it, as one stack over the
+    /// board's frames and titles: the glass stands on its own solid ground,
+    /// so no outline or title shows through it.
     pub(crate) fn comment_element(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let doc = self.board.read(cx).shared();
         if let Some(Composing::Reply(id)) = &self.composing
@@ -674,7 +676,8 @@ impl Canvas {
         let field = self.comment_field.as_mut()?;
         field.layout(f64::from(f32::from(at.field.size.width)));
         let slot = field.element("storyboard-comment-field", 1.);
-        let field = div().flex_none().w(at.field.size.width).h(at.field.size.height).child(slot);
+        let ground = div().absolute().inset_0().occlude().rounded(px(FIELD as f32 / 2.)).bg(theme::hex(theme::ui().glass_tint, 1.));
+        let field = div().relative().flex_none().w(at.field.size.width).h(at.field.size.height).child(ground).child(slot);
         let stack = div().absolute().left(at.field.origin.x).w(at.field.size.width).flex().flex_col().items_center().gap(px(GAP));
         let stack = match thread.zip(at.card) {
             Some((c, card)) => {
