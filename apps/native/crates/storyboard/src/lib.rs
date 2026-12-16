@@ -14,7 +14,9 @@
 //!   [`Change`] whose inverse undoes it exactly. [`History`] keeps undo steps,
 //!   coalesces a drag into one, and tracks whether the file is up to date.
 //! * **Geometry**: [`geometry`] resolves arrow paths and answers hit tests,
-//!   marquee selection and snapping in canvas units.
+//!   marquee selection and snapping in canvas units; [`freehand`] outlines
+//!   sketch strokes.
+pub mod freehand;
 pub mod geometry;
 pub mod time;
 pub mod validate;
