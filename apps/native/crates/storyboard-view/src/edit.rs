@@ -152,6 +152,11 @@ const KEEP: f64 = 40.;
 /// under it in its frame moves down (`moves`), and the frames that grow to
 /// keep it and those inside them (`grows`), in turn pushing down what
 /// stands under them. Measured from the board `doc` as editing began.
+///
+/// Everything that stood below the note's bottom edge, across the whole
+/// frame, keeps its gap to what moves above it (`KEEP` at most), and a
+/// row moves as one: what stood level with something that moves moves as
+/// far, so rows stay in line.
 #[derive(Debug, Default, PartialEq)]
 pub struct Room {
     pub moves: Vec<(Id, f64)>,
@@ -169,20 +174,23 @@ fn make_room(doc: &Document, id: Id, h: f64, room: &mut Room) {
     if h <= e.h + 0.5 {
         return;
     }
-    let across = |a: &Element, b: &Element| a.x < b.x + b.w - 0.5 && b.x < a.x + a.w - 0.5;
+    let level = |a: &Element, b: &Element| a.y < b.y + b.h - 0.5 && b.y < a.y + a.h - 0.5;
     let mut moving = vec![(e, e.y + h)];
     let mut under: Vec<&Element> =
         doc.elements().iter().filter(|o| o.frame == e.frame && o.id != id && !o.is_arrow() && o.y >= e.y + e.h - 0.5).collect();
     under.sort_by(|a, b| a.y.total_cmp(&b.y));
+    let mut row: Vec<(&Element, f64)> = Vec::new();
     for o in under {
-        let dy = moving
+        let pushed = moving
             .iter()
-            .filter(|(m, _)| across(m, o) && o.y >= m.y + m.h - 0.5)
+            .filter(|(m, _)| o.y >= m.y + m.h - 0.5)
             .map(|(m, bottom)| bottom + (o.y - (m.y + m.h)).clamp(0., KEEP) - o.y)
             .fold(0., f64::max);
+        let dy = row.iter().filter(|(m, _)| level(m, o)).map(|(_, dy)| *dy).fold(pushed, f64::max);
         if dy > 0.5 {
             room.moves.push((o.id, dy));
             moving.push((o, o.y + o.h + dy));
+            row.push((o, dy));
         }
     }
     let Some(frame) = e.frame.and_then(|f| doc.element(f)) else { return };
@@ -637,6 +645,38 @@ mod tests {
         let room = room_for(&doc, a, 330.);
         assert_eq!(room.grows, vec![(f, 730.)]);
         assert!(room.moves.contains(&(e, 70.)), "{room:?}");
+    }
+
+    #[test]
+    fn a_row_under_a_growing_note_moves_as_one_and_stays_in_line() {
+        use pm_storyboard::Note;
+        // The Type Specimen row: a 160 note, and under it, 40 apart, the big
+        // note, a card beside it, and a circle whose top sits 6 lower; a
+        // diamond off to the right, level with them.
+        let ids = ["FrameAAA", "Note0000", "NoteBig1", "Rect0001", "Ellp0001", "Diam0001"].map(|s| Id::parse(s).unwrap());
+        let [f, small, big, card, circle, diamond] = ids;
+        let at = |id, x, y, w, h| {
+            let mut n = Element::new(id, x, y, w, h, Kind::Note(Note::default()));
+            n.frame = Some(f);
+            n
+        };
+        let elements = [
+            Element::new(f, 0., 0., 1280., 780., Kind::Frame(Default::default())),
+            at(small, 40., 236., 160., 160.),
+            at(big, 40., 436., 300., 300.),
+            at(card, 380., 436., 260., 140.),
+            at(circle, 680., 442., 160., 160.),
+            at(diamond, 1080., 436., 160., 160.),
+        ];
+        let mut doc = Document::new("Row");
+        doc.apply(&elements.map(|element| Op::Add { element, index: None })).unwrap();
+        let room = room_for(&doc, small, 214.);
+        let moved = |id| room.moves.iter().find(|(m, _)| *m == id).map(|(_, dy)| *dy);
+        assert_eq!(moved(big), Some(54.));
+        for other in [card, circle, diamond] {
+            assert_eq!(moved(other), Some(54.), "{other} moves with its row");
+        }
+        assert_eq!(room.grows, vec![(f, 834.)], "the frame keeps its 44 margin under the big note");
     }
 
     #[test]
