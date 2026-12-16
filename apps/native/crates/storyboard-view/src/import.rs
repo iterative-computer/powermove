@@ -313,6 +313,9 @@ impl Canvas {
         if paths.is_empty() {
             return;
         }
+        // What a browser handed over (a link's shortcut, a promised file)
+        // lives only as long as its lease: held until the board has read it.
+        let received = gpui_macos::ReceivedDrop::for_paths(paths);
         let reads: Vec<Task<Element>> = paths
             .iter()
             .map(|path| {
@@ -328,6 +331,7 @@ impl Canvas {
             for read in reads {
                 elements.push(read.await);
             }
+            drop(received);
             let _ = this.update(cx, |c, cx| match placement {
                 Placement::Drop { at, room } => c.land_dropped(elements, at, &room, cx),
                 Placement::Row { at, free } => c.land_row(elements, at, free, cx),
