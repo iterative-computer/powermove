@@ -1219,10 +1219,27 @@ impl MetalRenderer {
                 PresentMode::Link => "link",
                 PresentMode::Queued => "queued",
             };
+            let gpu = Arc::new(Mutex::new(0f64));
+            let timed = gpu.clone();
+            let completed = ConcreteBlock::new(move |buffer: &metal::CommandBufferRef| {
+                // SAFETY: the live command buffer this handler completes;
+                // GPUStartTime and GPUEndTime are plain reads.
+                let buffer = unsafe { &*(buffer.as_ptr() as *const objc2::runtime::AnyObject) };
+                let (start, end): (f64, f64) = unsafe {
+                    (
+                        objc2::msg_send![buffer, GPUStartTime],
+                        objc2::msg_send![buffer, GPUEndTime],
+                    )
+                };
+                *timed.lock() = (end - start).max(0.) * 1000.;
+            })
+            .copy();
+            command_buffer.add_completed_handler(&completed);
             let handler = ConcreteBlock::new(move |d: &metal::DrawableRef| {
                 crate::feel::write(&format!(
-                    r#"{{"ui":"{kind}","path":"{path}","input":{input:.6},"frame":{frame:.6},"draw":{draw:.6},"target":{target:.6},"presented":{:.6}}}"#,
-                    d.presented_time()
+                    r#"{{"ui":"{kind}","path":"{path}","input":{input:.6},"frame":{frame:.6},"draw":{draw:.6},"target":{target:.6},"presented":{:.6},"gpu":{:.3}}}"#,
+                    d.presented_time(),
+                    *gpu.lock()
                 ));
             })
             .copy();
