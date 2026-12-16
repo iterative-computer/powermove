@@ -114,6 +114,8 @@ pub struct Canvas {
     pub(crate) show_resolved: bool,
     /// The open thread's messages, scrolling on their own.
     pub(crate) thread_scroll: ScrollHandle,
+    /// The selection's style menu (a secondary click), once it has opened.
+    pub(crate) style_menu: Option<crate::style::StyleMenu>,
     pub(crate) zoom_to: Option<ZoomTo>,
     /// The sketch new strokes join while the draw tool stays picked.
     pub(crate) sketch_into: Option<Id>,
@@ -226,6 +228,7 @@ impl Canvas {
             open_comment: None,
             show_resolved: false,
             thread_scroll: ScrollHandle::new(),
+            style_menu: None,
             zoom_to: None,
             sketch_into: None,
             gestures: 0,

@@ -38,6 +38,8 @@ mod quick_look;
 #[cfg(target_os = "macos")]
 pub mod snapshot;
 #[cfg(target_os = "macos")]
+pub mod style;
+#[cfg(target_os = "macos")]
 pub mod theme;
 #[cfg(target_os = "macos")]
 pub mod tool;

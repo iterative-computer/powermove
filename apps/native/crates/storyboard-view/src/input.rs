@@ -215,6 +215,13 @@ impl Canvas {
         let was_open = self.open_comment;
         self.close_comment(cx);
         self.close_prompt(cx);
+        if e.button == MouseButton::Right || (e.button == MouseButton::Left && e.modifiers.control) {
+            let doc = self.board.read(cx).shared();
+            if let Target::Body(id) | Target::Title(id) = self.target_at(e.position, p, &doc) {
+                self.style_menu(e.position, id, window, cx);
+            }
+            return;
+        }
         if e.button == MouseButton::Middle || self.space || self.tool == Tool::Hand {
             self.gesture = Some(Gesture::Pan { last: e.position });
             cx.notify();
