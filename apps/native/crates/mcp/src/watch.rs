@@ -1072,7 +1072,9 @@ pub fn watch(
         no_sound = Some(why.clone());
     } else {
         stopped(stop)?;
-        match listen(engine, &target, &plan, stop) {
+        let listened = listen(engine, &target, &plan, stop);
+        stopped(stop)?;
+        match listened {
             Ok(s) if s.voices.is_empty() && target.kind != Kind::Media => {
                 no_sound = Some(
                     if target.kind == Kind::Composition {
@@ -1085,7 +1087,6 @@ pub fn watch(
             }
             Ok(s) => sound = Some(s),
             Err(e) => {
-                stopped(stop)?;
                 unread = true;
                 no_sound = Some(format!("its sound couldn't be read ({})", e.message.trim_end_matches('.')));
             }
@@ -1152,7 +1153,9 @@ pub fn watch(
     if !voices.is_empty() {
         let speechless = sound.as_ref().is_some_and(|s| s.speech.is_empty()) && span >= VOICE_WINDOW;
         let wait = (viewer.reads || !heard_whole) && !speechless;
-        match said(&target, &plan, &voices, ears, wait) {
+        let heard = said(&target, &plan, &voices, ears, wait);
+        stopped(stop)?;
+        match heard {
             Ok((words, note)) => {
                 transcript = lines(&words, plan.start, plan.end);
                 transcript_note = note.or_else(|| {
@@ -1679,6 +1682,67 @@ mod tests {
         let room = Room::script(Layout::Frames);
         watch(&Talk, &frozen, &json!({"assetId": "talk", "end": 100}), &viewer, room, &mut ears, &Stop::default()).unwrap();
         assert_eq!(ears.0, [false]);
+    }
+
+    /// Stop while a watch listens: it ends there, and no transcription is
+    /// started or read after it (nothing goes to a cloud model once Stop
+    /// is pressed).
+    #[test]
+    fn a_watch_stopped_while_it_listens_reads_no_words() {
+        struct Talk(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl EngineHook for Talk {
+            fn capture(&self, _: &CaptureRequest) -> Result<Value> {
+                unreachable!()
+            }
+            fn resolve_media(&self, r: &MediaRequest) -> Result<MediaSource> {
+                Ok(MediaSource { asset: r.asset.clone().unwrap(), duration: Some(30.), proxy: false, layer: None })
+            }
+            fn probe(&self, _: &MediaRequest, _: &MediaSource) -> Result<media_tools::Probe> {
+                Ok(media_tools::Probe {
+                    format: None,
+                    duration: Some(30.),
+                    start: 0.,
+                    bitrate_kbps: None,
+                    video: vec![],
+                    audio: vec![json!({"index": 0, "codec": "aac", "sampleRate": 48000, "channels": 1})],
+                    other_streams: 0,
+                })
+            }
+            fn sound(&self, r: &SoundRequest) -> Result<Sound> {
+                // Stop is pressed once the sound is read.
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+                let n = ((r.end - r.start) * f64::from(r.rate)).round() as usize;
+                let voice = Voice { clip: None, name: "talk.mov".into(), asset: "talk".into(), runs: vec![vec![[r.start, r.start], [r.end, r.end]]] };
+                Ok(Sound { samples: vec![0.1; n], rate: r.rate, speech: vec![[r.start, r.end]], voices: vec![voice], ..Default::default() })
+            }
+        }
+        #[derive(Default)]
+        struct Asked(usize);
+        impl Ears for Asked {
+            fn start(&mut self, reads: &[(String, [f64; 2])]) {
+                self.0 += reads.len();
+            }
+            fn words(&mut self, _: &str, _: [f64; 2], _: bool) -> std::result::Result<Vec<Word>, String> {
+                self.0 += 1;
+                Ok(vec![w("hello", 1., 1.4)])
+            }
+        }
+        let frozen = FrozenProject {
+            project_id: "p".into(),
+            document_id: 1,
+            revision: 1,
+            project: std::sync::Arc::new(json!({"assets": {"talk": {"id": "talk", "name": "talk.mov", "kind": "video", "dur": 30}}, "layers": []})),
+        };
+        let viewer = Viewer { layout: Layout::Sheets, hears: Err("Claude reads sheets".into()), reads: true, sound_left: CONVERSATION_SOUND_SECONDS_MAX };
+        let halt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = {
+            let halt = halt.clone();
+            Stop::new(move || halt.load(std::sync::atomic::Ordering::Acquire))
+        };
+        let mut ears = Asked::default();
+        let watched = watch(&Talk(halt), &frozen, &json!({"assetId": "talk", "end": 10}), &viewer, Room::script(Layout::Sheets), &mut ears, &stop);
+        assert!(watched.is_err(), "{:?}", watched.map(|w| w.summary));
+        assert_eq!(ears.0, 0, "no transcription started or read after Stop");
     }
 
     #[test]

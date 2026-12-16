@@ -404,12 +404,17 @@ fn cached_script_tools(allowed: &dyn Fn(&str) -> bool) -> Vec<String> {
 }
 
 /// Transcripts for a watch: a kept read when there is one, else (when the
-/// watch waits) the app's speech service, waiting until `until`.
+/// watch waits) the app's speech service, waiting until `until`. Nothing
+/// starts and no page is read once the watch stops (`stop`); what it
+/// started is for its run (`run`), dropped before it starts if the run
+/// stops, not when the script's time runs out.
 struct WatchEars<'a> {
     session: &'a McpSession,
     speech: Option<Arc<dyn crate::services::Speech>>,
     frozen: crate::services::FrozenProject,
     until: Instant,
+    stop: crate::media_tools::Stop,
+    run: crate::media_tools::Stop,
 }
 impl WatchEars<'_> {
     fn args(asset: &str, window: [f64; 2], cursor: Option<u64>) -> Value {
@@ -438,12 +443,15 @@ impl crate::watch::Ears for WatchEars<'_> {
             return;
         };
         for (asset, window) in reads {
+            if self.stop.now() {
+                return;
+            }
             let args = Self::args(asset, *window, None);
             if let (key, None) = self.kept(&args) {
                 let mut asked = args;
                 asked["_waitMs"] = json!(0);
                 // One already read comes back at once: kept for words().
-                if let (Some(key), Ok(page)) = (key, speech.transcribe(&self.frozen, &asked)) {
+                if let (Some(key), Ok(page)) = (key, speech.transcribe_for_run(&self.frozen, &asked, &self.run)) {
                     keep(&key, &page);
                 }
             }
@@ -453,6 +461,9 @@ impl crate::watch::Ears for WatchEars<'_> {
         let mut words = vec![];
         let mut cursor = None;
         for _ in 0..256 {
+            if self.stop.now() {
+                return Err("the watch was stopped".into());
+            }
             let args = Self::args(asset, window, cursor);
             let page = match self.kept(&args) {
                 (_, Some(page)) => page,
@@ -465,7 +476,7 @@ impl crate::watch::Ears for WatchEars<'_> {
                     }
                     let mut asked = args.clone();
                     asked["_waitMs"] = json!(self.until.saturating_duration_since(Instant::now()).as_millis() as u64);
-                    let page = speech.transcribe(&self.frozen, &asked).map_err(|e| unheard(&e))?;
+                    let page = speech.transcribe_for_run(&self.frozen, &asked, &self.run).map_err(|e| unheard(&e))?;
                     if let Some(key) = &key {
                         keep(key, &page);
                     }
@@ -640,7 +651,7 @@ impl McpSession {
         };
         viewer.sound_left = reserved;
         let watched = {
-            let mut ears = WatchEars { session: &*self, speech, frozen: frozen.clone(), until };
+            let mut ears = WatchEars { session: &*self, speech, frozen: frozen.clone(), until, stop: stop.clone(), run: self.run_stop() };
             crate::watch::watch(engine.as_ref(), &frozen, args, &viewer, room, &mut ears, &stop)
         };
         let watched = match watched {
@@ -661,6 +672,13 @@ impl McpSession {
     /// its time), the run ended, or the connection went.
     fn watch_stop(&self) -> crate::media_tools::Stop {
         let deadline = self.script_deadline;
+        let run = self.run_stop();
+        crate::media_tools::Stop::new(move || deadline.is_some_and(|deadline| Instant::now() >= deadline) || run.now())
+    }
+
+    /// Whether the script's run stopped: Stop, the run ended, or the
+    /// connection went (the script's time running out isn't that).
+    fn run_stop(&self) -> crate::media_tools::Stop {
         let halt = self.script_halt.clone();
         let lost = self.connection_lost.clone();
         let grant = self
@@ -668,8 +686,7 @@ impl McpSession {
             .clone()
             .zip(self.host.lock().ok().and_then(|host| host.agent_grants.clone()));
         crate::media_tools::Stop::new(move || {
-            deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                || halt.as_ref().is_some_and(|halt| halt.load(Ordering::Acquire))
+            halt.as_ref().is_some_and(|halt| halt.load(Ordering::Acquire))
                 || lost.load(Ordering::Acquire)
                 || grant.as_ref().is_some_and(|(token, grants)| grants(token).is_none())
         })

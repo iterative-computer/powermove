@@ -279,6 +279,10 @@ impl Stop {
     pub fn now(&self) -> bool {
         self.0.as_ref().is_some_and(|stop| stop())
     }
+    /// Whether it never says stop (a call nothing stops).
+    pub fn never(&self) -> bool {
+        self.0.is_none()
+    }
 }
 impl std::fmt::Debug for Stop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

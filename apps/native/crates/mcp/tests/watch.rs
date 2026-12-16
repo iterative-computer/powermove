@@ -770,3 +770,48 @@ fn a_watch_reads_no_transcript_of_tracks_it_does_not_play() {
     assert_eq!(w[1]["why"], "its audio tracks are all off", "{}", w[1]);
     assert!(f.speech.asked.lock().unwrap().is_empty(), "no transcript was read");
 }
+
+/// The run ends (Stop, or its grant taken back) while a watch waits for
+/// what was said: the watch ends then, failing its script, and asks for no
+/// transcription after it.
+#[test]
+fn a_watch_ends_when_its_run_stops_while_it_waits_for_words() {
+    /// Waits as long as it is asked to, a transcript always still being
+    /// made; the run ends at its first call.
+    struct Slow {
+        ended: Arc<AtomicBool>,
+        asked: Mutex<Vec<Value>>,
+    }
+    impl Speech for Slow {
+        fn transcribe(&self, _: &FrozenProject, args: &Value) -> Result<Value> {
+            self.asked.lock().unwrap().push(args.clone());
+            self.ended.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(args["_waitMs"].as_u64().unwrap_or(0).min(30_000)));
+            Ok(json!({"status":"transcribing","progress":0.1}))
+        }
+        fn captions(&self, _: &FrozenProject, _: &Value, _: u32) -> Result<Value> {
+            unreachable!()
+        }
+    }
+    let f = Fixture::new(None);
+    grant(&f, &f.root.join("thread"), "project");
+    let ended = Arc::new(AtomicBool::new(false));
+    let speech = Arc::new(Slow { ended: ended.clone(), asked: Mutex::default() });
+    {
+        let mut host = f.host.lock().unwrap();
+        host.speech = Some(speech.clone());
+        let grants = host.agent_grants.clone().unwrap();
+        host.agent_grants = Some(Arc::new(move |token: &str| if ended.load(Ordering::Acquire) { None } else { grants(token) }));
+    }
+    let mut s = McpSession::new(f.host.clone());
+    s.set_agent_run("synthetic-grant");
+    s.set_client(CLAUDE.0, CLAUDE.1);
+    ok(s.call("start_session", json!({"prompt":"Synthetic watch"})));
+    let began = Instant::now();
+    let out = s.call("run_script", json!({"script": "return await pm.watch(\"talk\" as MediaId, { end: 10 });"}));
+    let reply: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(reply["ok"], false, "{reply}");
+    let asked = speech.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "nothing is asked after the run ended: {asked:?}");
+    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+}

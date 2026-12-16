@@ -3980,6 +3980,9 @@ fn span_sound(jobs: &EngineJobs, r: &pm_mcp::media_tools::SoundRequest) -> Resul
     // Exactly the span: the resampler's tail flush adds a few samples.
     mono.resize(((end - start) * f64::from(rate)).round() as usize, 0.);
     let seconds = |samples: usize| samples as f64 / f64::from(rate);
+    if r.stop.now() {
+        return Err(stopped());
+    }
     let (speech, music) = speech_and_music(&mono, rate);
     // Where nothing sounds: 10 ms steps under −50 dBFS for half a second.
     let quiet = 10f32.powf(-50. / 20.);

@@ -10,7 +10,7 @@ use crate::{
 };
 use pm_captions::generate::ClipTiming;
 use pm_kernel::{KernelHandle, Published};
-use pm_mcp::{Error, Result, services::FrozenProject};
+use pm_mcp::{Error, Result, media_tools::Stop, services::FrozenProject};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -19,7 +19,7 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The fade (seconds, half each side) across a join whose edge sits among
@@ -57,20 +57,22 @@ struct Turn;
 impl Turn {
     /// Waits for a turn; none when `cancel` is set while it waits.
     fn take(cancel: &AtomicBool) -> Option<Self> {
+        Self::take_unless(|| cancel.load(Ordering::Acquire))
+    }
+    /// Waits for a turn; none once `gone` says nobody wants it any more
+    /// (asked without holding the turns).
+    fn take_unless(gone: impl Fn() -> bool) -> Option<Self> {
         let (running, freed) = turns();
-        let mut running = running.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if cancel.load(Ordering::Acquire) {
+            if gone() {
                 return None;
             }
+            let mut running = running.lock().unwrap_or_else(|e| e.into_inner());
             if *running < RUNNING_MAX {
                 *running += 1;
                 return Some(Self);
             }
-            running = freed
-                .wait_timeout(running, Duration::from_millis(250))
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
+            drop(freed.wait_timeout(running, Duration::from_millis(250)));
         }
     }
 }
@@ -93,9 +95,18 @@ fn evict(jobs: &mut Vec<Heard>) {
     }
 }
 
+/// Who asked for a job: the runs that can be stopped, each by its Stop,
+/// and whether a call that can't be stopped did.
+#[derive(Default)]
+struct Askers {
+    runs: Vec<Stop>,
+    anyone: bool,
+}
+
 /// One background job and its eventual answer.
 struct Job<T> {
     cancel: Arc<AtomicBool>,
+    askers: Mutex<Askers>,
     progress: AtomicU64,
     answer: Mutex<Option<std::result::Result<T, Failure>>>,
     ready: Condvar,
@@ -108,6 +119,7 @@ impl<T: Clone + Send + 'static> Job<T> {
     ) -> Arc<Self> {
         let job = Arc::new(Self {
             cancel: Arc::default(),
+            askers: Mutex::default(),
             progress: AtomicU64::new(0f64.to_bits()),
             answer: Mutex::new(None),
             ready: Condvar::new(),
@@ -117,12 +129,44 @@ impl<T: Clone + Send + 'static> Job<T> {
         std::thread::Builder::new()
             .name("pm-agent-speech".into())
             .spawn(move || {
-                let answer = work(&running);
+                // A job that panics still answers, with a failure: nobody
+                // waits for it for good, and the next call starts it again.
+                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&running)))
+                    .unwrap_or_else(|_| Err(Failure::Failed("This speech job stopped unexpectedly. Call again to start it over.".into())));
                 *running.answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(answer);
                 running.ready.notify_all();
             })
             .expect("speech job thread");
         job
+    }
+    /// A call asks for the job: for a run that can be stopped (`stopped`,
+    /// its Stop), or for one that can't (a Stop that never says so), which
+    /// keeps the job for good.
+    fn ask(&self, stopped: &Stop) {
+        let mut askers = self.askers.lock().unwrap_or_else(|e| e.into_inner());
+        if askers.anyone {
+            return;
+        }
+        if stopped.never() {
+            *askers = Askers { runs: vec![], anyone: true };
+        } else {
+            askers.runs.retain(|run| !run.now());
+            askers.runs.push(stopped.clone());
+        }
+    }
+    /// Nobody wants the job any more: it was cancelled, or every run that
+    /// asked for it has stopped and no call that can't be stopped did. An
+    /// ordinary timeout of a call isn't that: the job keeps its place.
+    fn gone(&self) -> bool {
+        if self.cancel.load(Ordering::Acquire) {
+            return true;
+        }
+        let askers = self.askers.lock().unwrap_or_else(|e| e.into_inner());
+        !askers.anyone && !askers.runs.is_empty() && askers.runs.iter().all(Stop::now)
+    }
+    /// Whether it ended cancelled: nobody wanted it any more.
+    fn cancelled(&self) -> bool {
+        matches!(*self.answer.lock().unwrap_or_else(|e| e.into_inner()), Some(Err(Failure::Cancelled)))
     }
     fn report(&self, progress: f64) {
         self.progress
@@ -138,6 +182,20 @@ impl<T: Clone + Send + 'static> Job<T> {
             .wait_timeout_while(answer, limit, |a| a.is_none())
             .unwrap_or_else(|e| e.into_inner());
         answer.clone()
+    }
+    /// [`Self::wait`], ending at once (none) when `stopped` says so.
+    fn wait_unless(&self, limit: Duration, stopped: &Stop) -> Option<std::result::Result<T, Failure>> {
+        if stopped.never() {
+            return self.wait(limit);
+        }
+        let until = Instant::now() + limit;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let answer = self.wait(left.min(Duration::from_millis(100)));
+            if answer.is_some() || left.is_zero() || stopped.now() {
+                return answer;
+            }
+        }
     }
 }
 /// No model can serve the call. The text starts with `{"status":"model-required"`
@@ -467,8 +525,10 @@ impl AgentSpeech {
     }
     /// The transcription job of `path`'s source `start`–`end`: one already
     /// asked for with the same file, span, language and model, else a new
-    /// one. A word-timed transcript of the whole file is completed by
-    /// dialogue perception (its holes read again) before it answers.
+    /// one, asked for by a run that `stopped` says has stopped (or by a call
+    /// that can't be). A word-timed transcript of the whole file is
+    /// completed by dialogue perception (its holes read again) before it
+    /// answers.
     fn job(
         &self,
         path: &std::path::Path,
@@ -476,13 +536,17 @@ impl AgentSpeech {
         end: Option<f64>,
         language: Option<String>,
         word_timed: bool,
+        stopped: &Stop,
     ) -> (String, Arc<TranscriptJob>) {
         // The model as the cache names it: once the aligner lands, a job of
         // the model's own times is not reused.
         let model = transcription::cache_id_now(word_timed);
         let key = format!("{}|{start:?}|{end:?}|{language:?}|{model}", path.display());
         let mut jobs = self.transcripts.lock().unwrap_or_else(|e| e.into_inner());
+        // One dropped because the runs that asked for it stopped starts again.
+        jobs.retain(|h| h.key != key || !h.job.cancelled());
         if let Some(found) = jobs.iter().find(|h| h.key == key) {
+            found.job.ask(stopped);
             return (key, found.job.clone());
         }
         let request = transcription::Request {
@@ -499,7 +563,7 @@ impl AgentSpeech {
         // it already running (transcribe on import).
         let transcripts = crate::transcripts::shared(&self.profile);
         let job = Job::start(0, move |job| {
-            let Some(_turn) = Turn::take(&job.cancel) else {
+            let Some(_turn) = Turn::take_unless(|| job.gone()) else {
                 return Err(Failure::Cancelled);
             };
             let progress = job.clone();
@@ -511,6 +575,7 @@ impl AgentSpeech {
                 transcript
             })
         });
+        job.ask(stopped);
         jobs.push(Heard {
             key: key.clone(),
             path: path.to_path_buf(),
@@ -590,7 +655,7 @@ impl AgentSpeech {
         language: Option<String>,
         args: &Value,
     ) -> Result<std::result::Result<Arc<crate::dialogue::Reading>, Value>> {
-        let (key, job) = self.job(path, None, None, language.clone(), true);
+        let (key, job) = self.job(path, None, None, language.clone(), true, &Stop::default());
         match job.wait(wait_limit(args, TRANSCRIBE_WAIT)) {
             None => Ok(Err(
                 json!({"status":"transcribing","progress":job.progress(),
@@ -1672,6 +1737,9 @@ fn tight_join(join: &mut Value, layers: &[Value], out: &str, into: &str) {
 }
 impl pm_mcp::services::Speech for AgentSpeech {
     fn transcribe(&self, frozen: &FrozenProject, args: &Value) -> Result<Value> {
+        self.transcribe_for_run(frozen, args, &Stop::default())
+    }
+    fn transcribe_for_run(&self, frozen: &FrozenProject, args: &Value, stopped: &Stop) -> Result<Value> {
         match args["perceive"].as_str() {
             Some("dialogue") => return self.dialogue(frozen, args),
             Some("joins") => return self.joins(frozen, args),
@@ -1738,9 +1806,9 @@ impl pm_mcp::services::Speech for AgentSpeech {
         // Word times run on a model that times each word when one is
         // installed, whatever model is active.
         let word_timed = args["format"] == "words" && Self::ready(true);
-        let (key, job) = self.job(&path, start, end, language, word_timed);
+        let (key, job) = self.job(&path, start, end, language, word_timed, stopped);
         let header = json!({"asset":{"id":asset,"name":name},"layer":layer});
-        match job.wait(wait_limit(args, TRANSCRIBE_WAIT)) {
+        match job.wait_unless(wait_limit(args, TRANSCRIBE_WAIT), stopped) {
             None => Ok(
                 json!({"status":"transcribing","asset":{"id":asset},"progress":job.progress(),
                 "note":"Transcription is still running in Powermove. Call transcribe_media again with the same arguments to get the transcript; it keeps going in the meantime."}),
@@ -2021,8 +2089,15 @@ mod tests {
 
     /// At most two agent transcriptions run at once; the rest wait their
     /// turn, and one cancelled while it waits never runs.
+    /// The tests that take the app's transcription turns run one at a time.
+    fn turn_test() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn agent_transcriptions_take_turns() {
+        let _one = turn_test();
         let peak = Arc::new((Mutex::new((0usize, 0usize)), Condvar::new()));
         let workers: Vec<_> = (0..6)
             .map(|_| {
@@ -2281,5 +2356,75 @@ mod tests {
             slow.wait(Duration::from_secs(5)),
             Some(Err(Failure::Cancelled))
         ));
+    }
+
+    /// A transcription waiting its turn behind two running ones is dropped
+    /// once every run that asked for it has stopped. An ordinary timeout of
+    /// its call keeps it waiting, and a call that can't be stopped keeps it
+    /// for good: it runs when a turn frees.
+    #[test]
+    fn a_queued_job_goes_when_the_last_run_that_asked_for_it_stops() {
+        let _one = turn_test();
+        let held: Vec<_> = (0..RUNNING_MAX).map(|_| Turn::take(&AtomicBool::new(false)).unwrap()).collect();
+        let ran = Arc::new(AtomicU64::new(0));
+        let queued = |n: u64| -> Arc<Job<u64>> {
+            let ran = ran.clone();
+            Job::start(0, move |job| {
+                let Some(_turn) = Turn::take_unless(|| job.gone()) else {
+                    return Err(Failure::Cancelled);
+                };
+                ran.fetch_add(n, Ordering::AcqRel);
+                Ok(n)
+            })
+        };
+        let run = |stopped: &Arc<AtomicBool>| {
+            let stopped = stopped.clone();
+            Stop::new(move || stopped.load(Ordering::Acquire))
+        };
+        let (a, b) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let job = queued(1);
+        job.ask(&run(&a));
+        job.ask(&run(&b));
+        assert!(job.wait(Duration::from_millis(400)).is_none(), "a timeout keeps it waiting");
+        a.store(true, Ordering::Release);
+        assert!(job.wait(Duration::from_millis(600)).is_none(), "another run still wants it");
+        b.store(true, Ordering::Release);
+        assert!(matches!(job.wait(Duration::from_secs(3)), Some(Err(Failure::Cancelled))));
+        let kept = queued(2);
+        kept.ask(&Stop::default());
+        kept.ask(&run(&a));
+        assert!(kept.wait(Duration::from_millis(600)).is_none(), "a call that can't be stopped keeps it");
+        drop(held);
+        assert!(matches!(kept.wait(Duration::from_secs(3)), Some(Ok(2))));
+        assert_eq!(ran.load(Ordering::Acquire), 2, "only the kept one ran");
+    }
+
+    /// A call waiting for a job ends as soon as its run stops, not when its
+    /// wait runs out; the job goes on.
+    #[test]
+    fn a_wait_ends_when_its_run_stops() {
+        let gate = Arc::new(AtomicBool::new(false));
+        let open = gate.clone();
+        let job: Arc<Job<u8>> = Job::start(0, move |_| {
+            while !open.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(1)
+        });
+        let stopped = Arc::new(AtomicBool::new(true));
+        let flag = stopped.clone();
+        let started = Instant::now();
+        assert!(job.wait_unless(Duration::from_secs(20), &Stop::new(move || flag.load(Ordering::Acquire))).is_none());
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        gate.store(true, Ordering::Release);
+        assert!(matches!(job.wait(Duration::from_secs(5)), Some(Ok(1))));
+    }
+
+    /// A job whose work panics answers with a failure instead of staying
+    /// pending, so a kept job is never waited for forever.
+    #[test]
+    fn a_job_that_panics_answers_with_a_failure() {
+        let job: Arc<Job<u8>> = Job::start(0, |_| panic!("the model crashed"));
+        assert!(matches!(job.wait(Duration::from_secs(5)), Some(Err(Failure::Failed(_)))));
     }
 }
