@@ -446,8 +446,16 @@ impl Controller {
             let focus = canvas.focus_handle(cx);
             window.focus(&focus, cx);
         }
+        // The board runs under the bar: a fit frames it below.
+        let under = f64::from(self.host.borrow().toolbar_inset());
+        canvas.update(cx, |c, _| c.set_top_inset(under));
         self.attach_storyboard_ai(&canvas, cx);
         Some(canvas.into_any_element())
+    }
+
+    /// A storyboard's page is showing: its board runs under the bar.
+    pub(crate) fn storyboard_in_front(&self) -> bool {
+        self.pages.shown.as_deref().is_some_and(|id| path_of(id).is_some())
     }
 
     /// The storyboard page showing, and its board.

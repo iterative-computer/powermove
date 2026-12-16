@@ -4170,7 +4170,7 @@ impl Editor {
                 }
             })
     }
-    fn render_home(&mut self, home: AnyElement, top: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_home(&mut self, home: AnyElement, top: f32, under: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         if let Some(h) = &self.host {
             let h = h.borrow();
             h.viewer_rect.set(None);
@@ -4230,12 +4230,15 @@ impl Editor {
             .child(
                 div()
                     .absolute()
-                    .top(px(top))
+                    .top(px(if under { 0. } else { top }))
                     .left_0()
                     .right_0()
                     .bottom_0()
                     .child(home),
             )
+            // Under the bar the band stays the bar's: a press there moves the
+            // window, and only a scroll reaches what runs under it.
+            .when(under, |d| d.child(Self::titlebar_band(top).block_mouse_except_scroll()))
             // The window's notices (Update installed.) show on Home too.
             .children(self.integration.as_ref().and_then(|i| i.action_toast(cx)))
             .children(self.integration.as_ref().and_then(|i| i.offscreen(cx)))
@@ -4430,9 +4433,10 @@ impl Editor {
             if let Some(i) = &self.integration { i.publish_panel_header_regions(vec![], cx); }
             self.painted_header_tabs.borrow_mut().clear();
             let top = native_top + toolbar_strip_h;
+            let under = self.integration.as_ref().is_some_and(|i| i.home_under_toolbar(cx));
             let toolbar_strip = build_toolbar_strip(native_top, cx);
             return self
-                .render_home(home, top, cx)
+                .render_home(home, top, under, cx)
                 .children(toolbar_strip)
                 .into_any_element();
         }
