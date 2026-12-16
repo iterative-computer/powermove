@@ -191,20 +191,30 @@ latest run. It no longer starts from zero on every message.
   (`workspace::sign_in_changed`, called from `account.rs`).
 - A recovery launch forgets the thread's sessions and keeps none. It asks the
   saved request again with what the turn was told on the way: each direction
-  it was given, live or by restarting it, is saved with that request as it
-  was sent (`Panel::host_accepted_direction`, `nativeRunRequest.directions`)
-  and asked again as NEW DIRECTION, its images with it. A direction that
-  restarts a resumed turn joins them. One the person is told to send again,
-  after the run refused it and the restart that would carry it failed, is in
-  neither the recovery nor the turn's next restart
-  (`Panel::host_refused_direction`).
+  it was given, live or by restarting it, is saved with that request in its
+  parts, its words, files, targets and images (`context::Told`,
+  `Panel::host_accepted_direction`, `nativeRunRequest.directions`), never
+  read back out of a prompt, and asked again as NEW DIRECTION. A direction
+  that restarts a resumed turn joins them. One from the host is saved before
+  it goes in, its message settled in the same save (`ProviderRuns::steer`),
+  so the app stopping at any point leaves the two agreeing.
+- A direction the run refuses waits until nothing else is in flight, then
+  restarts the turn with the newest direction, which carries every one
+  before it. When that restart fails, the person is told to send the refused
+  ones again: their messages read as not delivered, and neither the recovery,
+  the turn's next restart, its repairs nor its tasks' continuations ask them
+  (`Panel::host_refused_direction`, `ProviderRuns::take_forgotten`,
+  `Coordinator::restore`, `Tasks::restore`).
 - A saved request is part of its thread, and a project saves every thread in
   one 32 MiB store. A file's text over 16 KB is saved as the path it was
-  written to in the run's workspace, text files included, and read there
-  (`context::kept_file`, `context::kept_prompt`); a recovery checks those
-  files are there, as it does images. Of the directions, the request keeps
-  the newest that fit 1 MiB, and the recovery says how many it left out
-  (`directionsDropped`).
+  written to in the run's workspace, text files included, and a recovery
+  reads it back into the request, so a run that can't read files (Claude
+  Code or Aero in Editor) gets all of it (`context::kept_file`,
+  `context::restore_file`). A recovery refuses when any file or image it
+  names, binary files included, is missing or outside the thread's
+  workspace. A direction's words are kept to 256 KB, and of the directions
+  the request keeps the newest that fit 1 MiB; the recovery says how many it
+  left out (`directionsDropped`).
 - A direction that restarts a finished turn waiting on its checks drops that
   check; the new process is checked, repaired and kept as itself
   (`ProviderRuns::steer` returns whether it restarted; `Coordinator::directed`).
