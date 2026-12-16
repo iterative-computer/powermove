@@ -2035,6 +2035,9 @@ fn trace_json(trace: &[pm_runtime_v8::ScriptCallRecord]) -> Vec<Value> {
             if let Some(error) = &c.error {
                 row["error"] = json!(error);
             }
+            if let Some(memory) = &c.memory {
+                row["memory"] = memory.clone();
+            }
             row
         })
         .collect()

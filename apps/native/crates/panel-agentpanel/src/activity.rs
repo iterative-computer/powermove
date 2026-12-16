@@ -293,6 +293,10 @@ impl Trace {
                     if let Some(code) = event.get("exitCode") {
                         v["exitCode"] = code.clone();
                     }
+                    // What the call did, whole even when its output is cut.
+                    if let Some(effects) = event.get("effects") {
+                        v["effects"] = effects.clone();
+                    }
                     if let Some(outcome) = event.get("outcome") {
                         v["outcome"] = outcome.clone();
                     } else if let Some(outcome) =

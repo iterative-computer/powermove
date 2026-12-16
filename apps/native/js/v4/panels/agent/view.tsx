@@ -3067,7 +3067,7 @@ function ToolLine({
   };
   const traceCount = d.failure
     ? d.failure.calls
-    : (d.trace?.steps.length ?? 0);
+    : (d.trace?.count ?? d.trace?.steps.length ?? 0);
   return (
     <div
       role="listitem"
@@ -3242,6 +3242,11 @@ function ScriptTraceLines({ trace }: { trace: ScriptTrace }) {
           )}
         </div>
       ))}
+      {trace.count !== undefined && trace.count > trace.steps.length && (
+        <text style={{ ...faint, color: t("colors.faint"), ...shrink }}>
+          {`${trace.count - trace.steps.length} more`}
+        </text>
+      )}
       {trace.undo && (
         <text style={{ ...faint, color: t("colors.faint"), ...shrink }}>
           {`Undo: ${trace.undo}`}

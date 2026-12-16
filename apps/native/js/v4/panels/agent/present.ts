@@ -369,13 +369,34 @@ export function workSummary(steps: Obj[], failures = true): string {
   const layers = new Set<string>();
   const recovered = recoveredToolIndices(steps);
   let failed = 0;
+  const kept = new Set<string>();
+  const dropped = new Set<string>();
   for (let i = 0; i < steps.length; i++) {
     const v = steps[i]!;
     if (v.kind !== "tool") continue;
     if (v.status === "error" && !recovered.has(i)) failed++;
     const family = toolFamily(v.toolName);
     const composition = COMPOSITION_EDITS.test(short(v.toolName));
-    const key = composition
+    // What the call did, when its reply said (`trace::effects`): a script
+    // that changed nothing kept notes, watched footage or only looked, and
+    // a memory call names the note it kept or dropped.
+    const effects = obj(v.effects);
+    const memory = Array.isArray(effects.memory) ? effects.memory.map(obj) : [];
+    const quiet =
+      v.status !== "error" &&
+      (isScriptTool(v.toolName) ? effects.changed === false : memory.length > 0);
+    if (quiet)
+      for (const m of memory) (m.operation === "remove" ? dropped : kept).add(str(m.id));
+    const watched =
+      Array.isArray(effects.trace) &&
+      effects.trace.some((s) => obj(s).op === "script.watch" && obj(s).ok !== false);
+    const said = [...(memory.length ? ["memory"] : []), ...(watched ? ["watched footage"] : [])];
+    const keys = !quiet
+      ? []
+      : said.length
+        ? said
+        : ["inspected the project"];
+    const key = keys[0] ?? (composition
       ? "composition"
       : Object.hasOwn(NAMED, short(v.toolName))
         ? toolAction(v.toolName)
@@ -387,8 +408,8 @@ export function workSummary(steps: Obj[], failures = true): string {
             ? "started a transcription"
             : v.outcome === "needs-model"
               ? "needs a transcription model"
-              : toolAction(v.toolName);
-    counts.set(key, (counts.get(key) ?? 0) + 1);
+              : toolAction(v.toolName));
+    for (const one of keys.length ? keys : [key]) counts.set(one, (counts.get(one) ?? 0) + 1);
     if (family === "edit" && !composition && key === "edit" && v.status !== "error")
       for (const f of str(v.detail).split(/,\s*/))
         if (f.trim()) files.add(basename(f.trim()));
@@ -412,6 +433,13 @@ export function workSummary(steps: Obj[], failures = true): string {
           : layers.size === 1
             ? "edited 1 layer"
             : `edited ${layers.size} layers`;
+      case "memory":
+        return [
+          kept.size ? (kept.size === 1 ? "kept a note" : `kept ${kept.size} notes`) : "",
+          dropped.size ? (dropped.size === 1 ? "dropped a note" : `dropped ${dropped.size} notes`) : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
       case "web":
         return many("searched the web", `searched the web ${n} times`);
       case "search":
@@ -501,6 +529,8 @@ export interface ScriptTrace {
   steps: ScriptTraceStep[];
   undo: string;
   changed: boolean;
+  /** How many calls the script made, when more than its steps list. */
+  count?: number;
 }
 /** A tool's reply as an object: the JSON itself, an MCP content list, or
  * JSON after a harness's prefix ("Error: {…}"). */
@@ -521,10 +551,11 @@ function replyObject(output: string): Obj | undefined {
   }
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Obj) : undefined;
 }
-/** A failed script's reply (`{ok:false, error, failedCall, trace}`), in
- * words a person reads; any other output is not one. */
-export function scriptFailure(output: string): ScriptFailure | undefined {
-  const reply = replyObject(output);
+/** A failed script's reply (`{ok:false, error, failedCall, trace}`), or
+ * what its call kept whole (`trace::effects`), in words a person reads;
+ * any other output is not one. */
+export function scriptFailure(output: string | Obj): ScriptFailure | undefined {
+  const reply = typeof output === "string" ? replyObject(output) : output;
   if (!reply || reply.ok !== false || !Array.isArray(reply.trace) || !str(reply.error)) return undefined;
   const failed = reply.failedCall ? obj(reply.failedCall) : undefined;
   const whole = str(reply.error).trim();
@@ -544,12 +575,13 @@ export function scriptFailure(output: string): ScriptFailure | undefined {
     call: str(failed?.label),
     op: str(failed?.op) || str(failed?.tool),
     args: shape === undefined || shape === null ? "" : JSON.stringify(shape),
-    calls: reply.trace.length,
+    calls: num(reply.count) ?? reply.trace.length,
   };
 }
-/** A succeeding script's structured reply (`{ok:true, trace:[...], undo?}`). */
-export function scriptTrace(output: string): ScriptTrace | undefined {
-  const reply = replyObject(output);
+/** A succeeding script's structured reply (`{ok:true, trace:[...], undo?}`),
+ * or what its call kept whole (`trace::effects`). */
+export function scriptTrace(output: string | Obj): ScriptTrace | undefined {
+  const reply = typeof output === "string" ? replyObject(output) : output;
   if (!reply || reply.ok !== true || !Array.isArray(reply.trace)) return undefined;
   const steps: ScriptTraceStep[] = [];
   for (const item of reply.trace) {
@@ -567,10 +599,12 @@ export function scriptTrace(output: string): ScriptTrace | undefined {
   }
   const undo = cleanUndoLabel(str(reply.undo));
   if (!steps.length && !undo) return undefined;
+  const count = num(reply.count) ?? 0;
   return {
     steps,
     undo,
     changed: reply.changed === true,
+    ...(count > steps.length ? { count } : {}),
   };
 }
 export interface ToolsRow {
@@ -686,8 +720,12 @@ function groupedToolRow(work: Step[]): ToolsRow {
       const thread = obj(v.thread);
       const task = v.task ? obj(v.task) : undefined;
       const rawOutput = task?.status === "cancelled" ? "" : str(v.output);
-      const failure = v.status === "error" ? scriptFailure(rawOutput) : undefined;
-      const trace = v.status !== "error" ? scriptTrace(rawOutput) : undefined;
+      // What the call kept whole beside its cut output (`trace::effects`);
+      // a row from before reads its output.
+      const effects = obj(v.effects);
+      const reply = Array.isArray(effects.trace) ? effects : rawOutput;
+      const failure = v.status === "error" ? scriptFailure(reply) : undefined;
+      const trace = v.status !== "error" ? scriptTrace(reply) : undefined;
       const rawDetail =
         str(v.detail) && str(v.detail) !== str(v.toolName) ? str(v.detail) : "";
       const script = isScriptTool(v.toolName);
@@ -730,8 +768,8 @@ function groupedToolRow(work: Step[]): ToolsRow {
           rowTarget === rawDetail.replace(/\s+/g, " ")
         ) {
           rowTarget =
-            trace && trace.steps.length > 1
-              ? `${trace.steps.length} steps`
+            trace && (trace.count ?? trace.steps.length) > 1
+              ? `${trace.count ?? trace.steps.length} steps`
               : trace &&
                   trace.steps.length === 1 &&
                   trace.steps[0]!.label !== rowVerb
@@ -1010,28 +1048,43 @@ export function messages(s: Snapshot): Message[] {
 }
 const MEMORY_KINDS = new Set(["goal", "constraint", "fact", "decision", "rejected", "feedback", "open"]);
 /**
- * The notes a turn kept in project memory, in order: a script's
- * `pm.project.remember` calls (their trace reads "Remember: …") and direct
- * memory calls (`project_memory`, Aero's project memory op).
+ * The notes a turn kept in project memory, in order, by note id: what each
+ * script or memory call committed (its `effects`, read from the whole
+ * reply), so a note changed later reads as it ended and one dropped again
+ * isn't listed. A row saved before calls said so reads its output instead:
+ * a script's trace ("Remember: …") or a direct call's entry.
  */
 export function rememberedNotes(steps: Obj[]): string[] {
-  const notes: string[] = [];
+  const notes = new Map<string, string>();
   for (const step of steps) {
     if (step.kind !== "tool") continue;
+    const effects = obj(step.effects);
+    if (Array.isArray(effects.memory)) {
+      for (const change of effects.memory.map(obj)) {
+        const id = str(change.id);
+        const text = str(change.text).trim();
+        if (change.operation === "remove") notes.delete(id);
+        else if (id && text) notes.set(id, text);
+      }
+      continue;
+    }
     const output = str(step.output);
     if (isScriptTool(step.toolName)) {
       for (const call of scriptTrace(output)?.steps ?? [])
-        if (call.ok && /^project_memory\.(add|update)$/.test(call.op) && call.label.startsWith("Remember: "))
-          notes.push(call.label.slice("Remember: ".length));
+        if (call.ok && /^project_memory\.(add|update)$/.test(call.op) && call.label.startsWith("Remember: ")) {
+          const text = call.label.slice("Remember: ".length);
+          notes.set(`text:${text}`, text);
+        }
       continue;
     }
     if (!["project_memory", "project"].includes(short(step.toolName))) continue;
     const reply = replyObject(output);
     const entry = obj(reply?.entry);
     const text = str(entry.text).trim();
-    if (reply?.ok === true && MEMORY_KINDS.has(str(entry.kind)) && text) notes.push(text);
+    if (reply?.ok === true && MEMORY_KINDS.has(str(entry.kind)) && text)
+      notes.set(str(entry.id) || `text:${text}`, text);
   }
-  return [...new Set(notes)];
+  return [...new Set(notes.values())];
 }
 const isPrompt = (m: Message) => m.role === "user" && !m.steering;
 /** A turn has one reply: the message its run settled on (`reply`), or else

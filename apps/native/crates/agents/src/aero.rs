@@ -1233,6 +1233,8 @@ fn drive(
     let mut stop_hook: Option<HookLease> = None;
     let mut gate_exhausted = None;
     let mut outputs = BTreeMap::new();
+    // What each call did, read before its output is cut (`trace::effects`).
+    let mut effects: BTreeMap<String, Value> = BTreeMap::new();
     let mut exit_codes: BTreeMap<String, i64> = BTreeMap::new();
     let mut tool_calls: HashMap<String, (String, Value)> = HashMap::new();
     let mut tool_outputs: HashMap<String, Value> = HashMap::new();
@@ -1466,6 +1468,10 @@ fn drive(
                 tool_outputs.insert(id.clone(), parsed);
             }
             outputs.insert(id.clone(), crate::trace::truncate(&result.text, 1000));
+            let input = serde_json::from_str::<Value>(call.input_json()).unwrap_or(Value::Null);
+            if let Some(done) = crate::trace::effects(call.name(), &input, &json!(result.text)) {
+                effects.insert(id.clone(), done);
+            }
             if let Some(code) = exit_code {
                 exit_codes.insert(id, code);
             }
@@ -1583,6 +1589,9 @@ fn drive(
                     }
                     let mut end_ev = json!({"kind":"tool-end","itemId":id,"isError":failed,
                         "output":outputs.remove(&id)});
+                    if let Some(done) = effects.remove(&id) {
+                        end_ev["effects"] = done;
+                    }
                     if let Some(code) = exit_codes.remove(&id) {
                         end_ev["exitCode"] = json!(code);
                     }

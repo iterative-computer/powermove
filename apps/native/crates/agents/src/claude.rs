@@ -193,10 +193,11 @@ impl Client {
                     if b["type"] == "tool_result" {
                         let tool_use_id = text(b, "tool_use_id");
                         let is_error = b["is_error"] == true;
-                        if let Some((tool_name, tool_input)) = self.tool_uses.remove(&tool_use_id) {
+                        let used = self.tool_uses.remove(&tool_use_id);
+                        if let Some((tool_name, tool_input)) = &used {
                             match continuation_guard::classify_tool_call(
-                                &tool_name,
-                                &tool_input,
+                                tool_name,
+                                tool_input,
                                 b.get("content"),
                                 is_error,
                             ) {
@@ -222,6 +223,12 @@ impl Client {
                             let mut trace = json!({"kind":"tool-end","itemId":b["tool_use_id"],"isError":is_error});
                             if let Some(output) = b.get("content") {
                                 trace["output"] = json!(crate::trace::excerpt(output));
+                                if let Some((tool_name, tool_input)) = &used
+                                    && let Some(effects) =
+                                        crate::trace::effects(tool_name, tool_input, output)
+                                {
+                                    trace["effects"] = effects;
+                                }
                             }
                             e.trace(&self.run, trace);
                         }

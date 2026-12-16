@@ -473,6 +473,106 @@ test("what a turn kept in project memory sits under its reply, from scripts and 
   const quiet = [rows[0]!, { ...rows[1]!, value: { ...rows[1]!.value, output: "{}" } }, rows[3]!];
   expect(entries(withRows(quiet).snapshot).some((e) => e.kind === "kept")).toBe(false);
 });
+test("a turn's notes fold by id from what each call committed, past a cut output", () => {
+  const trace = { id: "t", durationMs: 30_000, steering: false };
+  // The excerpt a long script return leaves: no longer JSON.
+  const cut = `{"ok":true,"value":"${"x".repeat(580)}…`;
+  const tool = (id: string, toolName: string, effects: Record<string, unknown>, output = cut) =>
+    step(`history:t/step-${id}:${id}`, { id, kind: "tool", toolName, label: "Run", status: "done", output, effects }, trace);
+  const rows = [
+    step("history:u", { role: "user", text: "Remember the client" }),
+    tool("a", "run_script", {
+      changed: false,
+      memory: [
+        { operation: "add", id: "m1", text: "The client is Acme" },
+        { operation: "add", id: "m2", text: "Cut under 45 seconds" },
+        { operation: "add", id: "m3", text: "Keep the guitar bed" },
+      ],
+    }),
+    tool("b", "mcp__powermove__project_memory", { memory: [{ operation: "update", id: "m1", text: "The client is Acme Inc" }] }, "{}"),
+    tool("c", "project_memory", { memory: [{ operation: "remove", id: "m2" }] }, "{}"),
+    step("history:t/step-3:d", { id: "d", kind: "text", text: "Noted." }, trace),
+  ];
+  const list = entries(withRows(rows).snapshot);
+  expect(list.map((e) => e.kind)).toEqual(["message", "work", "message", "kept"]);
+  expect(list[3]).toMatchObject({ notes: ["The client is Acme Inc", "Keep the guitar bed"] });
+  // A script that only kept notes says so, not that it edited.
+  expect(list[1]).toMatchObject({ summary: "Kept 3 notes · dropped a note" });
+  // Kept, then dropped again: nothing to show.
+  const undone = [rows[0]!, rows[1]!, tool("e", "project_memory", { memory: [{ operation: "remove", id: "m1" }] }, "{}"),
+    tool("f", "project_memory", { memory: [{ operation: "remove", id: "m2" }] }, "{}"),
+    tool("g", "project_memory", { memory: [{ operation: "remove", id: "m3" }] }, "{}"), rows[4]!];
+  expect(entries(withRows(undone).snapshot).some((e) => e.kind === "kept")).toBe(false);
+  // A script that only looked inspected the project; one that changed it
+  // edited it, whatever notes it kept.
+  const looked = [rows[0]!, tool("h", "run_script", { changed: false, memory: [] }), rows[4]!];
+  expect(entries(withRows(looked).snapshot)[1]).toMatchObject({ summary: "Inspected the project" });
+  const edited = [rows[0]!, tool("i", "run_script", { changed: true, memory: [{ operation: "add", id: "m4", text: "Warm grade" }] }), rows[4]!];
+  const list2 = entries(withRows(edited).snapshot);
+  expect(list2[1]).toMatchObject({ summary: "Edited the composition" });
+  expect(list2[3]).toMatchObject({ notes: ["Warm grade"] });
+});
+test("a script whose output was cut reads as what it did: a watch, its steps, its failure", () => {
+  // A watch returns frames and sound, so its output is always cut (PMV-7).
+  const cut = `{"ok":true,"value":{"frames":"${"x".repeat(580)}…`;
+  const watch = "Watched IMG_6475.MOV 0:00–0:10 · 31 frames · with sound";
+  const run = (effects: Record<string, unknown>, status = "done") =>
+    step("s", { kind: "tool", toolName: "mcp__powermove__run_script", label: "Run script", detail: "const w = await pm.watch({ clip });", output: cut, status, effects });
+  const watched = activity([
+    run({
+      ok: true,
+      changed: false,
+      memory: [],
+      count: 30,
+      trace: [
+        { label: watch, op: "script.watch", tool: "script.watch", durationMs: 7200, ok: true },
+        { label: "Read timeline", op: "get_timeline", ok: true },
+      ],
+    }),
+  ])[0]!;
+  if (watched.kind !== "tools") throw new Error("tools");
+  expect(watched.summary).toBe("Watched footage");
+  expect(watched.details[0]).toMatchObject({ verb: watch, target: "30 steps" });
+  expect(watched.details[0]!.trace).toEqual({
+    changed: false,
+    undo: "",
+    count: 30,
+    steps: [
+      { label: watch, op: "script.watch", durationMs: 7200, ok: true },
+      { label: "Read timeline", op: "get_timeline", ok: true },
+    ],
+  });
+  // Watching and keeping a note says both.
+  const both = activity([
+    run({ ok: true, changed: false, memory: [{ operation: "add", id: "m1", text: "Oh my god at 7 s" }], trace: [{ label: watch, op: "script.watch", ok: true }] }),
+  ])[0]!;
+  if (both.kind !== "tools") throw new Error("tools");
+  expect(both.summary).toBe("Kept a note · watched footage");
+  // A failed one reads as its error and the call that failed.
+  const failed = activity([
+    run(
+      {
+        ok: false,
+        changed: false,
+        memory: [],
+        count: 2,
+        error: 'Line 2: Error: No layer "l9" in this composition.',
+        failedCall: { label: "Watch l9", op: "script.watch", argsShape: { clip: "l9" }, error: 'No layer "l9" in this composition.' },
+        trace: [{ label: watch, op: "script.watch", ok: true }, { label: "Watch l9", op: "script.watch", ok: false }],
+      },
+      "error",
+    ),
+  ])[0]!;
+  if (failed.kind !== "tools") throw new Error("tools");
+  expect(failed.details[0]!.failure).toEqual({
+    error: 'No layer "l9" in this composition.',
+    line: "Line 2",
+    call: "Watch l9",
+    op: "script.watch",
+    args: '{"clip":"l9"}',
+    calls: 2,
+  });
+});
 test("a stopped turn folds whole behind “Stopped after”", () => {
   const trace = { id: "t", durationMs: 8_000, steering: false, stopped: true };
   const rows = [

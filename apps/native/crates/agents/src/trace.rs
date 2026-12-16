@@ -185,6 +185,88 @@ fn output_text(v: &Value) -> String {
         _ => String::new(),
     }
 }
+/// The calls of a script's trace that travel whole beside its cut output.
+const SCRIPT_STEPS: usize = 24;
+/// What a call did that its output, once `excerpt` cuts it, can't say, read
+/// from its whole reply. A script's: whether it succeeded and changed the
+/// project, its first calls as its trace says them ("Watched IMG_6475.MOV
+/// 0:00–0:10 · 31 frames · with sound") and how many it made, its Undo, its
+/// error and failing call, and the project memory notes it added, updated
+/// or removed, in order, by note id. A script that failed still counts the
+/// notes it committed first, since a rollback leaves memory alone. A
+/// project_memory call's: the note it changed; a removal's reply names no
+/// note, so its id comes from the call. None for any other call.
+pub fn effects(tool: &str, input: &Value, output: &Value) -> Option<Value> {
+    let text = output_text(output);
+    let text = text.trim();
+    let reply = serde_json::from_str::<Value>(text)
+        .ok()
+        .or_else(|| serde_json::from_str::<Value>(&text[text.find('{')?..]).ok())?;
+    if let Some(calls) = reply["trace"].as_array() {
+        let memory: Vec<Value> = calls
+            .iter()
+            .filter(|call| call["ok"] != false)
+            .filter_map(|call| call.get("memory").filter(|m| m.is_object()).cloned())
+            .collect();
+        let words = |v: &Value, limit: usize| v.as_str().map(|s| json!(truncate(s, limit)));
+        let steps: Vec<Value> = calls
+            .iter()
+            .take(SCRIPT_STEPS)
+            .map(|call| {
+                let mut step = json!({"ok": call["ok"] != false});
+                for (key, limit) in [("label", 160), ("op", 80), ("tool", 80)] {
+                    if let Some(text) = words(&call[key], limit) {
+                        step[key] = text;
+                    }
+                }
+                if call["durationMs"].is_number() {
+                    step["durationMs"] = call["durationMs"].clone();
+                }
+                step
+            })
+            .collect();
+        let mut done = json!({"ok": reply["ok"] == true, "changed": reply["changed"] == true,
+            "memory": memory, "trace": steps, "count": calls.len()});
+        for key in ["undo", "error"] {
+            if let Some(text) = words(&reply[key], 600) {
+                done[key] = text;
+            }
+        }
+        if let Some(failed) = reply.get("failedCall").filter(|f| f.is_object()) {
+            let mut call = json!({});
+            for key in ["label", "op", "tool", "error"] {
+                if let Some(text) = words(&failed[key], 600) {
+                    call[key] = text;
+                }
+            }
+            if let Some(shape) = failed.get("argsShape") {
+                call["argsShape"] = shape.clone();
+            }
+            done["failedCall"] = call;
+        }
+        return Some(done);
+    }
+    let lower = tool.trim().to_lowercase();
+    // Aero asks for project memory as `project` with op `memory`.
+    let args = match lower.rsplit("__").next().unwrap_or(&lower) {
+        "project_memory" => input,
+        "project" if input["op"] == "memory" => &input["args"],
+        _ => return None,
+    };
+    if reply["ok"] != true {
+        return None;
+    }
+    let change = match args["operation"].as_str()? {
+        "remove" => json!({"operation": "remove", "id": args["id"].as_str()?}),
+        operation @ ("add" | "update") => json!({
+            "operation": operation,
+            "id": reply["entry"]["id"].as_str()?,
+            "text": reply["entry"]["text"].as_str()?,
+        }),
+        _ => return None,
+    };
+    Some(json!({"memory": [change]}))
+}
 pub fn excerpt(v: &Value) -> String {
     let raw = output_text(v)
         .replace("\r\n", "\n")
@@ -271,4 +353,135 @@ pub fn subject(tool: &str, input: &Value) -> Option<Value> {
         result["target"] = input["target"].clone();
     }
     Some(result)
+}
+
+#[cfg(test)]
+mod effects_tests {
+    use super::{effects, excerpt};
+    use serde_json::json;
+
+    /// Subagent 3: the Remembered row needed the whole reply, and the
+    /// excerpt cuts any script that returns much (a watch's frames, a long
+    /// value), so its row read as "Edited the composition". What it did is
+    /// read before the cut, and a direct call says which note it changed.
+    #[test]
+    fn a_calls_memory_and_change_survive_the_excerpt() {
+        let script =
+            |output: &serde_json::Value| effects("mcp__powermove__run_script", &json!({}), output);
+        let reply = json!({
+            "calls": "project_memory, script.watch",
+            "changed": false,
+            "ok": true,
+            "trace": [
+                {"index": 0, "tool": "project_memory", "op": "project_memory.add", "ok": true,
+                 "label": "Remember: Acme", "durationMs": 4, "argsShape": {"text": "Acme"},
+                 "memory": {"operation": "add", "id": "n1", "text": "Acme"}},
+                {"index": 1, "tool": "project_memory", "op": "project_memory.remove", "ok": false},
+                {"index": 2, "tool": "script.watch", "op": "script.watch", "ok": true,
+                 "label": "Watched IMG_6475.MOV 0:00–0:10 · 31 frames · with sound"}
+            ],
+            "value": "x".repeat(5_000)
+        });
+        let output = json!([{"type": "text", "text": reply.to_string()}]);
+        assert!(serde_json::from_str::<serde_json::Value>(&excerpt(&output)).is_err());
+        assert_eq!(
+            script(&output),
+            Some(json!({"ok": true, "changed": false, "count": 3,
+            "memory": [{"operation": "add", "id": "n1", "text": "Acme"}],
+            "trace": [
+                {"ok": true, "label": "Remember: Acme", "op": "project_memory.add",
+                 "tool": "project_memory", "durationMs": 4},
+                {"ok": false, "op": "project_memory.remove", "tool": "project_memory"},
+                {"ok": true, "label": "Watched IMG_6475.MOV 0:00–0:10 · 31 frames · with sound",
+                 "op": "script.watch", "tool": "script.watch"}
+            ]}))
+        );
+        // A long script keeps its first calls and says how many it made.
+        let long = json!({"ok": true, "changed": true, "undo": "One Undo step: Agent · Grade.",
+            "trace": (0..30).map(|i| json!({"op": "apply_commands(set_property)",
+                "label": format!("Set opacity {i}"), "ok": true})).collect::<Vec<_>>()});
+        let long = script(&json!(long.to_string())).unwrap();
+        assert_eq!(long["trace"].as_array().unwrap().len(), 24);
+        assert_eq!(
+            (&long["count"], &long["changed"]),
+            (&json!(30), &json!(true))
+        );
+        assert_eq!(long["undo"], "One Undo step: Agent · Grade.");
+        // A direct call says which note it added, updated or removed, in
+        // Aero's `project` tool too.
+        let kept =
+            json!({"ok": true, "entry": {"id": "n2", "kind": "fact", "text": "Bed"}, "total": 2});
+        let kept = json!([{"type": "text", "text": kept.to_string()}]);
+        let removed = json!(json!({"ok": true, "entry": null, "total": 1}).to_string());
+        assert_eq!(
+            effects(
+                "mcp__powermove__project_memory",
+                &json!({"operation": "update", "id": "n2", "text": "Bed"}),
+                &kept
+            ),
+            Some(json!({"memory": [{"operation": "update", "id": "n2", "text": "Bed"}]}))
+        );
+        assert_eq!(
+            effects(
+                "project_memory",
+                &json!({"operation": "remove", "id": "n2"}),
+                &removed
+            ),
+            Some(json!({"memory": [{"operation": "remove", "id": "n2"}]}))
+        );
+        assert_eq!(
+            effects(
+                "project",
+                &json!({"op": "memory", "args": {"operation": "add", "kind": "fact", "text": "Bed"}}),
+                &kept
+            ),
+            Some(json!({"memory": [{"operation": "add", "id": "n2", "text": "Bed"}]}))
+        );
+        for (tool, input) in [
+            ("project_memory", json!({"operation": "list"})),
+            (
+                "project",
+                json!({"op": "layer", "args": {"operation": "add"}}),
+            ),
+            ("bash", json!({"operation": "add"})),
+        ] {
+            assert_eq!(effects(tool, &input, &kept), None, "{tool}");
+        }
+        // A script that failed says why and where, and still kept the note.
+        let failed = json!({"ok": false, "changed": false, "error": "Line 2: boom", "trace": [
+            {"op": "project_memory.add", "ok": true, "memory": {"operation": "add", "id": "n3", "text": "Cue"}},
+            {"op": "edit_video", "ok": false}
+        ], "failedCall": {"index": 1, "tool": "edit_video", "op": "edit_video", "label": "Cut",
+            "argsShape": {"layerId": "l1"}, "error": "No such layer"}});
+        let failed = script(&json!(format!("Error: {failed}"))).unwrap();
+        assert_eq!(
+            (&failed["ok"], &failed["error"]),
+            (&json!(false), &json!("Line 2: boom"))
+        );
+        assert_eq!(
+            failed["failedCall"],
+            json!({"tool": "edit_video", "op": "edit_video", "label": "Cut",
+                "argsShape": {"layerId": "l1"}, "error": "No such layer"})
+        );
+        assert_eq!(
+            failed["memory"],
+            json!([{"operation": "add", "id": "n3", "text": "Cue"}])
+        );
+        // Anything else says nothing.
+        for other in [
+            json!("ls -la\nproject.pmv"),
+            json!(json!({"ok": true}).to_string()),
+        ] {
+            assert_eq!(script(&other), None, "{other}");
+        }
+        let refused = json!(json!({"ok": false, "error": "memory entry is missing"}).to_string());
+        assert_eq!(
+            effects(
+                "project_memory",
+                &json!({"operation": "remove", "id": "n9"}),
+                &refused
+            ),
+            None
+        );
+    }
 }

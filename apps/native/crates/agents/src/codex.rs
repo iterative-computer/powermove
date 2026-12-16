@@ -1173,6 +1173,9 @@ pub(crate) fn tool_trace(item: &Value, end: bool) -> Option<Value> {
     if !output.is_empty() {
         v["output"] = json!(output);
     }
+    if let Some(effects) = trace::effects(&name, &item["arguments"], &raw) {
+        v["effects"] = effects;
+    }
     // A command's exit status, which its row shows when it isn't 0.
     if let Some(code) = item
         .get("exitCode")

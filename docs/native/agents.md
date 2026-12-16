@@ -135,7 +135,19 @@ description.
   `{ operation: "update" | "remove", id }`. `agent/instructions.md` says what's
   worth keeping. The call's trace reads "Remember: <text>".
 - A turn that kept notes shows a Remembered row under its reply
-  (`present.ts` `rememberedNotes`). The row opens Settings › Project.
+  (`present.ts` `rememberedNotes`). The row opens Settings › Project. It
+  lists the notes by id as the turn left them: a note updated later reads as
+  updated, and a note removed again isn't listed.
+- A row reads what its call did from the whole reply, never from the excerpt
+  it shows, which is cut at 600 characters (1,000 for Aero). Each harness
+  attaches `trace::effects` to the call's tool-end event. For a script, that
+  is whether it succeeded and changed the project, its first 24 calls as its
+  trace words them, its call count, its Undo, its error and failing call, and
+  the notes it added, updated or removed. For a `project_memory` call, it is
+  the note it changed. So a `pm.watch` script reads as "Watched IMG_6475.MOV
+  0:00–0:10 · 31 frames · with sound", not "Edited the composition". A script
+  that changed nothing is summarised as "Kept a note", "Watched footage" or
+  "Inspected the project".
 
 **Sessions.** A thread's next run continues the provider session that saw its
 latest run. It no longer starts from zero on every message.
