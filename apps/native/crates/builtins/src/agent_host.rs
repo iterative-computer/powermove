@@ -1033,6 +1033,20 @@ fn history(panel: &Panel, thread: &str, message: Option<&str>) -> Result<Option<
         .is_some()
         .then(|| pm_agents::conversation::indexed_context(messages, conversation.len(), thread)))
 }
+/// Where a direction for a running turn went, as its dispatch left it: read
+/// under the same lock, since once it is free the worker may make a queued
+/// one the thread's next turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    /// The run took it, live or by restarting its turn.
+    Taken,
+    /// It waits to be the thread's next turn.
+    Queued,
+    /// It never reached the run, for this reason.
+    Refused(String),
+    /// Not a direction for a running turn.
+    Other,
+}
 /// Run a panel effect that reaches a provider. Anything that keeps it from the
 /// provider settles in the conversation: a start fails its run, a Stop or an
 /// answer is acknowledged as refused. Only an unsettled refusal is an error.
@@ -1043,6 +1057,16 @@ pub fn run_effect(
     application: bool,
     effect: &Effect,
 ) -> Result<(), String> {
+    dispatch_effect(shared, link, kernel, application, effect).map(drop)
+}
+/// `run_effect`, saying where a direction went.
+pub(crate) fn dispatch_effect(
+    shared: &SharedAgent,
+    link: &Arc<AgentLink>,
+    kernel: &KernelHandle,
+    application: bool,
+    effect: &Effect,
+) -> Result<Delivery, String> {
     let mut store = KernelStore::new(kernel.clone(), application);
     let mut hydrated_effect;
     let effect = if let EffectKind::Send { attachments, .. } = &effect.kind
@@ -1069,7 +1093,9 @@ pub fn run_effect(
                 let refused = runs.refuse(panel, &mut store, effect, now(), &error);
                 drop(state);
                 ensure_worker(shared, link, kernel, application);
-                return refused.map_err(|error| format!("{error:?}"));
+                return refused
+                    .map(|()| Delivery::Refused(error.to_string()))
+                    .map_err(|error| format!("{error:?}"));
             }
         }
         &hydrated_effect
@@ -1150,6 +1176,11 @@ pub fn run_effect(
         .tasks
         .panel_effect(&mut state.runs, &mut state.panel, link, effect);
     if let Some(result) = child_result {
+        let delivered = match (&effect.kind, &result) {
+            (EffectKind::Send { .. }, Ok(())) => Delivery::Taken,
+            (EffectKind::Send { .. }, Err(error)) => Delivery::Refused(error.clone()),
+            _ => Delivery::Other,
+        };
         let result = if matches!(effect.kind, EffectKind::Send { .. }) {
             if effect.live_or_queue() {
                 match result {
@@ -1176,7 +1207,7 @@ pub fn run_effect(
         link.touch();
         link.publish_now();
         ensure_worker(shared, link, kernel, application);
-        return result;
+        return result.map(|()| delivered);
     }
     let result = match &effect.kind {
         EffectKind::Send {
@@ -1477,6 +1508,28 @@ pub fn run_effect(
             .runs
             .dispatch(&mut state.panel, &mut store, effect, now()),
     };
+    let delivered = match (&effect.kind, &result) {
+        (EffectKind::Send { steer: true, .. }, Err(error)) => Delivery::Refused(error.to_string()),
+        (EffectKind::Send { steer: true, .. }, Ok(())) => {
+            let queued = effect.message_id().is_some_and(|message| {
+                state
+                    .panel
+                    .session(&effect.target.thread)
+                    .is_ok_and(|session| {
+                        session
+                            .conversation
+                            .get(message)
+                            .is_some_and(|row| row.value["delivery"] == "queued")
+                    })
+            });
+            if queued {
+                Delivery::Queued
+            } else {
+                Delivery::Taken
+            }
+        }
+        _ => Delivery::Other,
+    };
     let refused = result.err().and_then(|error| {
         state
             .runs
@@ -1486,7 +1539,7 @@ pub fn run_effect(
     });
     drop(guard);
     ensure_worker(shared, link, kernel, application);
-    refused.map_or(Ok(()), Err)
+    refused.map_or(Ok(delivered), Err)
 }
 
 fn needs_payload(attachment: &Value) -> bool {

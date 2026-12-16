@@ -852,19 +852,25 @@ impl Builtins {
             save(&mut state)?;
             effect
         };
-        run_effect(&effect)?;
-        // A direction the running turn can't take now (it is settling, or
-        // can't read one mid-turn) waits to be the thread's next turn: no
-        // run carries it yet.
-        let queued = steer.is_some()
-            && effect.message_id().is_some_and(|message| {
-                agent.shared().panel.session(&thread).is_ok_and(|session| {
-                    session
-                        .conversation
-                        .get(message)
-                        .is_some_and(|row| row.value["delivery"] == "queued")
-                })
-            });
+        // A direction the running turn can't take now (it is settling)
+        // waits to be the thread's next turn, and no run carries it yet. Where
+        // it went is read under the lock that sent it: the worker may make it
+        // the next turn as soon as that lock is free.
+        let delivered = agent_host::dispatch_effect(
+            &agent,
+            &link,
+            &self.broker.kernel,
+            self.broker.application,
+            &effect,
+        )?;
+        if steer.is_some()
+            && let agent_host::Delivery::Refused(error) = &delivered
+        {
+            return Err(format!(
+                "Your direction could not be delivered: {error}. Please send it again."
+            ));
+        }
+        let queued = steer.is_some() && delivered == agent_host::Delivery::Queued;
         let delivery = match (&effect.kind, steer.is_some()) {
             (pm_panel_agentpanel::model::EffectKind::Answer { .. }, _) => "answered",
             (_, true) if queued => "queued",
@@ -876,6 +882,8 @@ impl Builtins {
             &thread,
             match tool {
                 "thread_send" if queued => json!({"delivery":delivery,"runId":null}),
+                // The run that took it, whatever runs by now.
+                "thread_send" if steer.is_some() => json!({"delivery":delivery,"runId":steer}),
                 "thread_send" => json!({"delivery":delivery}),
                 _ => json!({}),
             },
