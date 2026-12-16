@@ -164,6 +164,7 @@ mod shuttle;
 mod skimming;
 mod smoke;
 mod storage;
+mod storyboard_project;
 mod pages;
 mod store_motion;
 mod store_window;
