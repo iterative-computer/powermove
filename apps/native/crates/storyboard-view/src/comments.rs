@@ -45,11 +45,9 @@ const SEND_INSET: f64 = 4.;
 /// The field's text lead.
 const LEAD: f64 = 14.;
 /// The thread's card: as wide as the field it hangs from (its outside
-/// edges are the field's), never narrower than `CARD_MIN`; under a field
-/// wider than `CARD_WIDE` it stands that wide, centred, an inset history.
-/// Its messages keep a measure that reads, `MEASURE` at most. How tall it
-/// stands before its messages scroll.
-const CARD_MIN: f32 = 240.;
+/// edges are the field's); under a field wider than `CARD_WIDE` it stands
+/// that wide, centred, an inset history. Its messages keep a measure that
+/// reads, `MEASURE` at most. How tall it stands before its messages scroll.
 const CARD_WIDE: f32 = 640.;
 const MEASURE: f32 = 400.;
 const CARD_TALL: f32 = 320.;
@@ -441,7 +439,7 @@ pub(crate) fn place(subject: Subject, view: Size<Pixels>, top: f32, card: Option
         let (edge, room) = if over { (fy - GAP, above) } else { (fy + field + GAP, below) };
         let tallest = room.min(CARD_TALL);
         (tallest >= CARD_LEAST).then(|| {
-            let w = if fw > CARD_WIDE { CARD_WIDE } else { fw.max(CARD_MIN) }.min(max_x - min_x);
+            let w = fw.min(CARD_WIDE);
             let x = fx + (fw - w) / 2.;
             CardPlace { x: px(x.clamp(min_x, max_x - w)), w: px(w), edge: px(edge), tallest: px(tallest), over }
         })
@@ -655,7 +653,7 @@ impl Canvas {
         let view = self.bounds.size;
         let top = self.top_inset() as f32;
         let first = place(subject, view, top, thread.as_ref().map(|_| 0.));
-        let card_w = first.card.map_or(CARD_MIN, |c| f32::from(c.w));
+        let card_w = first.card.map_or(FIELD_USABLE as f32, |c| f32::from(c.w));
         let tall = thread.as_ref().map(|c| card_height(c, card_w, window));
         let at = place(subject, view, top, tall);
         let field = self.comment_field.as_mut()?;
@@ -852,7 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn under_a_very_wide_element_the_history_is_an_inset_region_centred_under_the_field() {
+    fn the_history_shares_the_fields_edges_or_is_an_inset_region_under_a_very_wide_one() {
         let p = place(element(40., 60., 1200., 200.), view(), 0., Some(200.));
         let (fx, _, fw) = field(&p);
         let card = p.card.expect("a card");
@@ -860,9 +858,8 @@ mod tests {
         assert_eq!(f32::from(card.x), fx + (fw - CARD_WIDE) / 2.);
         let narrow = place(element(200., 60., 120., 200.), view(), 0., Some(200.));
         let card = narrow.card.expect("a card");
-        assert_eq!(f32::from(card.w), CARD_MIN, "a narrow field's card keeps a usable width, centred");
         let (nx, _, nw) = field(&narrow);
-        assert_eq!(f32::from(card.x) + CARD_MIN / 2., nx + nw / 2.);
+        assert_eq!((f32::from(card.x), f32::from(card.w)), (nx, nw), "a narrow element's field and history share their edges");
     }
 
     #[test]
