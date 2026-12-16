@@ -128,6 +128,27 @@ pub(crate) fn picture(doc: Arc<Document>, width: u32, cx: &mut App) -> mpsc::Rec
     ask_picture(doc, rect, pixels, cx)
 }
 
+/// The least of the canvas a card's picture shows, so a board with little
+/// on it reads as a board and not as a close-up of one note.
+const CARD_LEAST: f64 = 960.;
+
+/// Home's picture of `doc`: everything on it in a card's 16:9 shape,
+/// `width` pixels wide, on the canvas's ground. Wait for it off the main
+/// thread.
+pub(crate) fn thumbnail(doc: Arc<Document>, width: u32, cx: &mut App) -> mpsc::Receiver<pm_mcp::Result<api::View>> {
+    let rect = card(snapshot::subject(&doc, &Subject::Board).unwrap_or_default());
+    let pixels = snapshot::pixels(&rect, width);
+    ask_picture(doc, rect, pixels, cx)
+}
+
+/// `content` grown about its centre to a card's 16:9 shape, at least
+/// [`CARD_LEAST`] wide.
+fn card(content: Rect) -> Rect {
+    let w = content.w.max(content.h * 16. / 9.).max(CARD_LEAST);
+    let h = w * 9. / 16.;
+    Rect::new(content.x + (content.w - w) / 2., content.y + (content.h - h) / 2., w, h)
+}
+
 /// What paints the pictures agents wait for, while any wait: a window's
 /// frame paints them offscreen.
 pub(crate) fn offscreen(cx: &App) -> Option<AnyElement> {
@@ -271,38 +292,52 @@ fn open_match(board: &api::Board, cx: &App) -> pm_mcp::Result<Option<Entity<Boar
 }
 
 /// A storyboard file in the library folder.
-struct Listed {
-    path: PathBuf,
-    id: String,
-    name: String,
+pub(crate) struct Listed {
+    pub(crate) path: PathBuf,
+    pub(crate) id: String,
+    pub(crate) name: String,
     /// When it was last saved, as the document says.
-    modified: String,
-    written: std::time::SystemTime,
+    pub(crate) modified: String,
+    pub(crate) written: std::time::SystemTime,
 }
 
 /// The storyboard files in `folder`, the one written last first.
-fn library(folder: &Path) -> Vec<Listed> {
+pub(crate) fn library(folder: &Path) -> Vec<Listed> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
     let mut found: Vec<Listed> = entries
         .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| pm_services::entrypoints::is_storyboard(p))
-        .filter_map(|path| {
-            let value: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
-            (value["format"] == "powermove.storyboard").then_some(())?;
-            Some(Listed {
-                id: value["id"].as_str()?.to_owned(),
-                name: value["name"].as_str().unwrap_or_default().to_owned(),
-                modified: value["modified"].as_str().unwrap_or_default().to_owned(),
-                written: std::fs::metadata(&path).and_then(|m| m.modified()).ok()?,
-                path,
-            })
-        })
+        .filter_map(|e| listed(&e.path()))
         .collect();
     found.sort_by(|a, b| b.written.cmp(&a.written));
     found
+}
+
+/// The storyboard file at `path`, read only as far as its id, name and
+/// date (the elements are skipped, not kept); none when it isn't one.
+pub(crate) fn listed(path: &Path) -> Option<Listed> {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        format: String,
+        id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        modified: String,
+    }
+    if !pm_services::entrypoints::is_storyboard(path) {
+        return None;
+    }
+    let header: Header = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (header.format == "powermove.storyboard").then_some(())?;
+    Some(Listed {
+        written: std::fs::metadata(path).and_then(|m| m.modified()).ok()?,
+        path: path.to_owned(),
+        id: header.id,
+        name: header.name,
+        modified: header.modified,
+    })
 }
 
 fn file_id(path: &Path) -> Option<String> {
@@ -509,5 +544,19 @@ mod tests {
         assert_eq!(found[1].id, doc.id.as_str());
         assert_eq!(found[1].modified, doc.modified);
         assert_eq!(file_id(&older).as_deref(), Some(doc.id.as_str()));
+    }
+
+    #[test]
+    fn a_cards_picture_frames_the_board_in_sixteen_by_nine_and_never_too_close() {
+        let wide = card(Rect::new(0., 0., 1920., 1080.));
+        assert_eq!(wide, Rect::new(0., 0., 1920., 1080.));
+        // A tall board is framed whole, its middle in the middle.
+        let tall = card(Rect::new(0., 0., 100., 1000.));
+        assert!((tall.w / tall.h - 16. / 9.).abs() < 1e-9);
+        assert_eq!((tall.h, tall.x + tall.w / 2., tall.y + tall.h / 2.), (1000., 50., 500.));
+        // One small note shows as a note on a board, not filling the card.
+        let note = card(Rect::new(10., 20., 200., 200.));
+        assert_eq!((note.w, note.h), (CARD_LEAST, CARD_LEAST * 9. / 16.));
+        assert_eq!((note.x + note.w / 2., note.y + note.h / 2.), (110., 120.));
     }
 }

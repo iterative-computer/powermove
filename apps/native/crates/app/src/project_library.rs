@@ -5,6 +5,8 @@
 //! window. Sidebar: search, Recents and Trash with counts, Store, the account
 //! at the foot. Main: the section with its count, grid/list, sort, Open File… and
 //! New Project; cards and rows read name, Active/Open tag and v1's facts line.
+//! Powermove Storyboards in the library's folder show beside the projects,
+//! each with a picture of its board (`project_library_boards.rs`).
 use crate::{
     library_surface::{
         appkit::new_project_sheet,
@@ -12,6 +14,7 @@ use crate::{
         form::Format,
         kernel::KernelLibraryPort,
         model::*,
+        storyboards::Storyboards,
     },
     sheets::OpenSheet,
 };
@@ -100,6 +103,18 @@ pub enum Outbound {
     },
     /// The library's open ended without a project (failed or declined).
     OpenEnded,
+    /// A storyboard opens as a page of this window, or (`new_window`) of a
+    /// window of its own.
+    OpenStoryboard {
+        path: std::path::PathBuf,
+        new_window: bool,
+    },
+}
+/// What wakes Home: the worker's finished work, and what the worker asks
+/// of the main thread about open storyboards (`boards::MainBoards`).
+pub struct Wakes {
+    wake: async_channel::Receiver<()>,
+    main: async_channel::Receiver<boards::MainCall>,
 }
 pub type Sink = Rc<dyn Fn(Outbound, &mut App)>;
 #[derive(Clone)]
@@ -152,6 +167,8 @@ pub struct ProjectLibrary {
     /// none.
     numbers: std::collections::HashMap<String, usize>,
     idle_running: bool,
+    /// Storyboards' pictures: looked for, waiting and drawn.
+    pictures: boards::Pictures,
     /// Development builds: the gallery's real controls.
     #[cfg(debug_assertions)]
     gallery_native: Vec<Entity<NativeControl>>,
@@ -209,35 +226,47 @@ impl ProjectLibrary {
             cx.notify();
         }
     }
-    /// The worker and its wake channel, started before the view exists.
+    /// The worker and what wakes Home, started before the view exists.
     pub fn port(
         kernel: KernelHandle,
         profile: PathBuf,
-    ) -> std::io::Result<(KernelLibraryPort, async_channel::Receiver<()>)> {
-        let (tx, rx) = async_channel::bounded(1);
+    ) -> std::io::Result<(KernelLibraryPort, Wakes)> {
+        let (tx, wake) = async_channel::bounded(1);
+        let (calls, main) = async_channel::unbounded();
+        let storyboards = Storyboards::library(&profile, Arc::new(boards::MainBoards { calls }));
         let port = KernelLibraryPort::start(
             kernel,
             profile,
+            storyboards,
             Arc::new(move || {
                 let _ = tx.try_send(());
             }),
         )?;
-        Ok((port, rx))
+        Ok((port, Wakes { wake, main }))
     }
     pub fn new(
         port: KernelLibraryPort,
-        rx: async_channel::Receiver<()>,
+        wakes: Wakes,
         tokens: Tokens,
         sink: Sink,
         editor: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
         kernel: KernelHandle,
         cx: &mut Context<Self>,
     ) -> Self {
+        let Wakes { wake, main } = wakes;
         cx.spawn(async move |this, cx| {
-            while rx.recv().await.is_ok() {
+            while wake.recv().await.is_ok() {
                 if this.update(cx, |v, cx| v.pump(cx)).is_err() {
                     break;
                 }
+            }
+        })
+        .detach();
+        // What the worker asks about open storyboards runs here, outside
+        // any view's update, until the worker ends.
+        cx.spawn(async move |_, cx| {
+            while let Ok(call) = main.recv().await {
+                cx.update(call);
             }
         })
         .detach();
@@ -280,6 +309,7 @@ impl ProjectLibrary {
             flat: Default::default(),
             blank: Default::default(),
             idle_running: false,
+            pictures: Default::default(),
             #[cfg(debug_assertions)]
             gallery_native: Vec::new(),
             menu: None,
@@ -416,6 +446,9 @@ impl ProjectLibrary {
                 );
             }
             HostEffect::FocusProject(id) => (self.sink)(Outbound::FocusProject(id), cx),
+            HostEffect::OpenStoryboard { path, new_window } => {
+                (self.sink)(Outbound::OpenStoryboard { path, new_window }, cx)
+            }
             HostEffect::Deleted { id, message } => {
                 if let Some(window) = self.parent() { crate::v4_native::announce(&window, &message); }
                 let weak = cx.entity().downgrade();
@@ -537,10 +570,11 @@ impl ProjectLibrary {
         let (Some(draft), Some(window)) = (self.controller.rename.clone(), self.parent()) else {
             return;
         };
+        let storyboard = self.controller.rows.iter().any(|r| r.id == id && r.is_storyboard());
         let surface = Surface::sheet(
             DialogId(format!("rename:{id}")),
             WindowId("library".into()),
-            "Rename Project",
+            if storyboard { "Rename Storyboard" } else { "Rename Project" },
             vec![Field::new(
                 "name",
                 "Name",
@@ -790,11 +824,15 @@ const MORE: f32 = 24.;
 const CARD_LEAST: f32 = 160.;
 /// Each project whose name another shares, numbered among them from 2 in the
 /// order of their ids (which never change, so an edit renumbers nothing);
-/// the first keeps its name as it is.
+/// the first keeps its name as it is. A storyboard is numbered only among
+/// storyboards: one named as a project is told apart by what it is.
 fn numbers(rows: &[Row]) -> std::collections::HashMap<String, usize> {
-    let mut alike: std::collections::HashMap<String, Vec<&str>> = Default::default();
+    let mut alike: std::collections::HashMap<(bool, String), Vec<&str>> = Default::default();
     for row in rows {
-        alike.entry(row.title()).or_default().push(&row.id);
+        alike
+            .entry((row.is_storyboard(), row.title()))
+            .or_default()
+            .push(&row.id);
     }
     let mut numbers = std::collections::HashMap::new();
     for mut ids in alike.into_values().filter(|ids| ids.len() > 1) {
@@ -844,6 +882,7 @@ mod number_tests {
             file: None,
             edited: false,
             open: false,
+            kind: Default::default(),
         }
     }
     /// Acceptance run 20: four cards read "Run6 — Native". Each alike name
@@ -868,6 +907,13 @@ mod number_tests {
         let mut edited = rows.clone();
         edited.reverse();
         assert_eq!(numbers(&edited), n, "the order cards stand in changes nothing");
+    }
+    #[test]
+    fn a_storyboard_named_as_a_project_is_not_numbered_among_projects() {
+        let mut board = row("storyboard:/a/Paper.pmstoryboard", "Paper");
+        board.kind = crate::library_surface::model::Kind::Storyboard { board: "B".into() };
+        let rows = [row("Pa", "Paper"), board];
+        assert!(numbers(&rows).is_empty());
     }
 }
 #[cfg(test)]
@@ -1171,6 +1217,7 @@ impl ProjectLibrary {
         self.idle_posters.clear();
         self.idle_tried.clear();
         self.idle_failed.clear();
+        self.pictures.again();
     }
     /// A project's thumbnail: the one v1 stored with it (a data URL, decoded
     /// once per source), else Home's own poster frame (`crate::poster`). A
@@ -1179,6 +1226,9 @@ impl ProjectLibrary {
     /// one. Until it arrives the card shows its placeholder, then the image
     /// fades in.
     fn thumbnail(&mut self, row: &Row, cx: &mut Context<Self>) -> Option<Arc<Image>> {
+        if row.is_storyboard() {
+            return self.board_picture(row, cx);
+        }
         if let Some(source) = row.summary.as_ref().and_then(|s| s.thumbnail.as_deref()) {
             if let Some((length, Some(image))) = self.thumbs.get(&row.id)
                 && *length == source.len()
@@ -1710,6 +1760,10 @@ impl ProjectLibrary {
             .size_full()
             .rounded(px(inner))
             .map(|page| match thumbnail {
+                // A storyboard: its board as the canvas paints it.
+                picture if row.is_storyboard() => {
+                    self.board_page(kit, page, row, picture, inner, fade)
+                }
                 // A flat picture: its colour, and on it what it is, when
                 // that is known: no layer that can show, or media missing.
                 // A project with a layer that shows never says Blank.
@@ -1911,17 +1965,17 @@ impl ProjectLibrary {
                 Some(tag) => format!("{}, {tag}, {facts}", self.shown_title(row)),
                 None => format!("{}, {facts}", self.shown_title(row)),
             })
-            .child(self.frame(
-                kit,
-                thumbnail,
-                row.dimensions(),
-                t.radius.xs,
-                1.,
-                (
+            .child({
+                let size = (
                     ((height - t.space.md) * 16. / 9.).round(),
                     height - t.space.md,
-                ),
-            ))
+                );
+                if row.is_storyboard() {
+                    self.board_frame(kit, thumbnail, t.radius.xs, size)
+                } else {
+                    self.frame(kit, thumbnail, row.dimensions(), t.radius.xs, 1., size)
+                }
+            })
             .child(
                 div()
                     .flex()
@@ -1959,13 +2013,18 @@ impl ProjectLibrary {
 impl Render for ProjectLibrary {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.motion.frame(window);
+        // A storyboard in the library's folder changed on disk while Home
+        // shows: the rows are read again.
+        if self.controller.port.changed() {
+            let _ = self.controller.refresh();
+        }
         let t = self.tokens.clone();
         let (c, m) = (&t.colors, &t.metrics);
         let kit = Kit::new(&t, &self.motion, Self::motion, window, cx);
         if self.search.is_none() && pm_shell::text::available(window) {
             let search = cx.new(|cx| {
                 NativeControl::header_search(
-                    "Search projects",
+                    "Search",
                     "home-search",
                     &self.controller.query.text,
                     &t,
@@ -2083,11 +2142,7 @@ impl Render for ProjectLibrary {
         // title, the search pill in the middle of the sheet, two icon
         // actions. Second row: the count, the sort as a text action and the
         // small view switch, the header's one raised element.
-        let shown = self.controller.rows.len();
-        let count = format!(
-            "{shown} {}",
-            if shown == 1 { "project" } else { "projects" }
-        );
+        let count = count(&self.controller.rows);
         let sort = self.controller.query.sort;
         let opening = self
             .controller
@@ -2939,3 +2994,5 @@ pub fn current_format(published: Option<&pm_kernel::Published>) -> Option<Format
 #[cfg(test)]
 #[path = "project_library_tests.rs"]
 mod tests;
+#[path = "project_library_boards.rs"]
+mod boards;
