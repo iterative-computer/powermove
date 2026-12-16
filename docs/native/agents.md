@@ -242,13 +242,16 @@ span and packs it. The app's `EngineHook::sound` (`span_sound` in
   Codex's own model list outranks the name: once the account has read
   `model/list`, a model listed without `audio` in its `inputModalities` does
   not hear (Codex puts a note where the sound was), so its watches wait for
-  the transcript.
+  the transcript. Only that list says a model hears for sure: before it is
+  read, and from a sign-out or a new sign-in until it is read again, a
+  model that hears by name gets the sound and the transcript, as Codex's
+  default does, since Codex's run may be without that list too.
   Claude models and the API-connected link take no sound, and Aero passes none
   until the cloud's Astra route ships (`AERO_SOUND`). A client Powermove
   didn't launch is known by `initialize`'s `clientInfo`, which the stdio
   bridge forwards to the running app.
 - **What was said.** A model that doesn't hear, or may not (Codex on its own
-  default model), or is handed only part of the span's sound, also gets the
+  default model, or on one its list hasn't confirmed), or is handed only part of the span's sound, also gets the
   span's transcript: each voice's words where it plays them (a word a remap
   plays twice is said twice; media rushed past or held says nothing). Only
   what the voices play is read (a window of each file, a second either

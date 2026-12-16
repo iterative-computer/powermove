@@ -749,6 +749,7 @@ impl Accounts {
                     return Ok(status);
                 }
                 crate::workspace::sign_in_changed(&self.environment.profile, Provider::Chatgpt);
+                crate::hearing::codex_inputs(Default::default());
                 if self.environment.provider_keys() {
                     crate::codex_auth::identity_changed();
                 }
@@ -818,6 +819,8 @@ impl Accounts {
         }
         if new_identity && status.state == State::Connected {
             crate::workspace::sign_in_changed(&self.environment.profile, Provider::Chatgpt);
+            // What the last sign-in's list said each model takes isn't this one's.
+            crate::hearing::codex_inputs(Default::default());
             if self.environment.provider_keys() {
                 crate::codex_auth::identity_changed();
             }

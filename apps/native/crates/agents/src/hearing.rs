@@ -9,9 +9,10 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
 /// Whether each model on Codex's own list takes sound (`model/list`'s
-/// `inputModalities`), as the signed-in account last read it. Codex hands a
-/// model it lists without audio a note in the sound's place, whatever the
-/// model's name says.
+/// `inputModalities`), as the signed-in account last read it, and empty
+/// once that sign-in ends (`codex_inputs`). Codex hands a model it lists
+/// without audio a note in the sound's place, whatever the model's name
+/// says.
 fn codex_list() -> &'static Mutex<BTreeMap<String, bool>> {
     static LIST: OnceLock<Mutex<BTreeMap<String, bool>>> = OnceLock::new();
     LIST.get_or_init(Default::default)
@@ -37,14 +38,16 @@ fn hearing_in(
     match provider {
         Provider::Claude => Err("Claude models take text and images, not sound".into()),
         // Codex hands a model without audio input a note in the sound's
-        // place, so a run on its default model (unnamed here) gets it. Its
-        // own list, once read, outranks the name.
+        // place, so a run on its default model (unnamed here) gets it. Only
+        // its own list for this sign-in says a model hears: one that hears
+        // by name alone gets the sound and what was said, since Codex may
+        // not have that list itself.
         Provider::Chatgpt => match named {
             None => Ok(CODEX_PASSES.into()),
             Some(id) => match codex.get(id) {
                 Some(true) => Ok(format!("{} hears it", label(id))),
                 Some(false) => Err(format!("Codex lists {} without sound input", label(id))),
-                None if model_hears(id) => Ok(format!("{} hears it", label(id))),
+                None if model_hears(id) => Ok(CODEX_PASSES.into()),
                 None => Err(not_heard(id)),
             },
         },
@@ -117,12 +120,29 @@ mod tests {
 
     #[test]
     fn each_provider_hears_only_through_a_model_that_hears() {
-        assert!(hearing(Provider::Chatgpt, Some("gpt-6.3-astra")).unwrap().ends_with("hears it"));
-        assert_eq!(hearing(Provider::Chatgpt, None).unwrap(), CODEX_PASSES, "Codex's own default: Codex drops sound a model can't take");
-        assert_eq!(hearing(Provider::Chatgpt, Some("default")).unwrap(), CODEX_PASSES);
-        assert_eq!(hearing(Provider::Chatgpt, Some("openai/gpt-6.3-astra")).unwrap(), "GPT-6.3 Astra hears it");
+        let unread = BTreeMap::new();
+        let listed = BTreeMap::from([("gpt-6.3-astra".to_owned(), true)]);
         assert_eq!(
-            hearing(Provider::Chatgpt, Some("gpt-6.2-sol")).unwrap_err(),
+            hearing_in(Provider::Chatgpt, Some("gpt-6.3-astra"), &listed).unwrap(),
+            "GPT-6.3 Astra hears it"
+        );
+        assert_eq!(
+            hearing_in(Provider::Chatgpt, None, &unread).unwrap(),
+            CODEX_PASSES,
+            "Codex's own default: Codex drops sound a model can't take"
+        );
+        assert_eq!(
+            hearing_in(Provider::Chatgpt, Some("default"), &unread).unwrap(),
+            CODEX_PASSES
+        );
+        // Before Codex's list is read (or after its sign-in ends), a model
+        // that hears by name gets the sound and what was said.
+        assert_eq!(
+            hearing_in(Provider::Chatgpt, Some("openai/gpt-6.3-astra"), &unread).unwrap(),
+            CODEX_PASSES
+        );
+        assert_eq!(
+            hearing_in(Provider::Chatgpt, Some("gpt-6.2-sol"), &unread).unwrap_err(),
             "GPT-6.2 Sol takes no sound (GPT-6.3 Astra hears)"
         );
         assert_eq!(hearing(Provider::Claude, Some("claude-opus-5-5")).unwrap_err(), "Claude models take text and images, not sound");
@@ -150,8 +170,12 @@ mod tests {
             hearing_in(Provider::Chatgpt, Some("gpt-6.4-sol"), &codex).unwrap(),
             "GPT-6.4 Sol hears it"
         );
-        // A model the list doesn't say, by its name.
-        assert!(hearing_in(Provider::Chatgpt, Some("gpt-7-astra"), &codex).is_ok());
+        // A model the list doesn't say, by its name: one that hears gets
+        // what was said too, since Codex's own run may not hear it.
+        assert_eq!(
+            hearing_in(Provider::Chatgpt, Some("gpt-7-astra"), &codex).unwrap(),
+            CODEX_PASSES
+        );
         assert!(hearing_in(Provider::Chatgpt, Some("gpt-6.2-sol"), &codex).is_err());
         assert_eq!(
             hearing_in(Provider::Chatgpt, None, &codex).unwrap(),
