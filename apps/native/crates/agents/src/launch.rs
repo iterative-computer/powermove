@@ -721,6 +721,7 @@ fn codex_app(
         config,
         resume_thread: None,
         project: None,
+        image_generation: false,
     };
     let handle = transport::spawn(spec, Machine::Codex(codex::Client::default()), vec![]);
     handle
@@ -773,6 +774,7 @@ fn codex_project(
             access: authority.access,
             supervised: authority.approval == ApprovalMode::Supervised,
         }),
+        image_generation: false,
     };
     let mut mcp_config = powermove
         .as_object()

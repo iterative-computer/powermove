@@ -31,6 +31,12 @@ pub struct Run {
     /// `None` is the read-only Composition editor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
+    /// An image generation thread (`imagegen`): it also reports the raw
+    /// Responses items (`experimentalRawEvents`, where a failed image's
+    /// reason is), and each finished image reaches the host whole, as a
+    /// notification, besides its row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_generation: bool,
 }
 /// How an autonomous (Project or Full access) run is sandboxed and approved.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -295,6 +301,9 @@ impl Client {
         }
         if let Some(m) = &run.model {
             p["model"] = json!(m);
+        }
+        if run.image_generation {
+            p["experimentalRawEvents"] = json!(true);
         }
         let method = if let Some(thread) = &run.resume_thread {
             p["threadId"] = json!(thread);
@@ -913,6 +922,12 @@ impl Client {
                 if let Some(trace) = tool_trace(item, method_is(m, "item/completed")) {
                     e.trace(&id, trace);
                 }
+                if t.run.image_generation
+                    && ty == "imagegeneration"
+                    && method_is(m, "item/completed")
+                {
+                    e.events.push(Event::Notification(msg.clone()));
+                }
             }
             return;
         }
@@ -1126,6 +1141,8 @@ pub(crate) fn tool_trace(item: &Value, end: bool) -> Option<Value> {
                 files.join(", ")
             }),
             "websearch" => item["query"].clone(),
+            // What the image shows, never its bytes (`result` is the base64).
+            "imagegeneration" => item["revisedPrompt"].clone(),
             "imageview" | "sleep" | "collabagenttoolcall" | "collabtoolcall" => Value::Null,
             "dynamictoolcall" => json!(
                 item["contentItems"]
@@ -1270,6 +1287,7 @@ fn distinct_agent_messages_emit_answer_end_boundary() {
             config: empty_config(),
             resume_thread: None,
             project: None,
+            image_generation: false,
         },
         0,
     );
@@ -1327,6 +1345,7 @@ mod continuation_guard_tests {
                 config: empty_config(),
                 resume_thread: None,
                 project,
+                image_generation: false,
             },
             0,
         );
