@@ -83,6 +83,9 @@ fn entry() -> Check {
             self.paths.push(path.into());
             Ok(())
         }
+        fn open_storyboard(&mut self, path: &Path) -> Result<()> {
+            self.open_project(path)
+        }
         fn register_associations(&mut self, _: &str, _: &str) -> Result<()> {
             Ok(())
         }

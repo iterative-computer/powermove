@@ -432,7 +432,7 @@ fn admit(queue: &mut EntryQueue, raw: &str) -> Option<&'static str> {
             Ok(path) => queue
                 .push_file(path)
                 .err()
-                .map(|_| "Powermove opens Powermove projects (.pmv files)."),
+                .map(|_| "Powermove opens projects (.pmv files) and storyboards (.pmstoryboard files)."),
             Err(()) => Some("That file couldn’t be opened."),
         },
         // Never log the link itself: a sign-in link carries a token.
@@ -578,6 +578,34 @@ impl EntryHook for Hook<'_> {
         }
         Ok(())
     }
+    /// A storyboard opens as a page: in the window already showing it, else
+    /// beside the front window's project (never in its place), else in a
+    /// new window.
+    fn open_storyboard(&mut self, path: &std::path::Path) -> pm_services::Result<()> {
+        let cx = &mut *self.cx;
+        let id = crate::storyboards::page_id(path);
+        let live: Vec<_> = cx
+            .global::<Entries>()
+            .editors
+            .iter()
+            .filter_map(|(editor, window)| Some((editor.upgrade()?, *window)))
+            .collect();
+        let active = cx.active_window();
+        let target = live
+            .iter()
+            .find(|(e, _)| e.read(cx).pages.open.contains(&id))
+            .or_else(|| live.iter().min_by_key(|(_, w)| Some(*w) != active))
+            .map(|(e, _)| e.clone());
+        match target {
+            Some(editor) => {
+                gpui_macos::child_window::raise_if_active(&editor.read(cx).host.borrow().window);
+                let path = path.to_path_buf();
+                editor.update(cx, |v, cx| v.open_storyboard(path, cx));
+            }
+            None => open_in_new_window(Pending::File(path.to_path_buf()), cx),
+        }
+        Ok(())
+    }
     /// Only the shipped bundle claims `powermove://`, as v1.2.0's packaged app
     /// does. Development and beta bundles never touch LaunchServices defaults.
     fn register_associations(&mut self, _extension: &str, scheme: &str) -> pm_services::Result<()> {
@@ -714,11 +742,12 @@ mod tests {
         let mut queue = EntryQueue::default();
         assert_eq!(admit(&mut queue, "file:///tmp/Launch%20Film.pmv"), None);
         assert_eq!(admit(&mut queue, "file:///tmp/Launch%20Film.PMV"), None);
+        assert_eq!(admit(&mut queue, "file:///tmp/Opening%20Board.pmstoryboard"), None);
         assert_eq!(admit(&mut queue, "powermove://auth?state=s&token=t"), None);
-        assert_eq!(queue.pending(), (1, 2));
+        assert_eq!(queue.pending(), (1, 3));
         assert_eq!(
             admit(&mut queue, "file:///tmp/notes.txt"),
-            Some("Powermove opens Powermove projects (.pmv files).")
+            Some("Powermove opens projects (.pmv files) and storyboards (.pmstoryboard files).")
         );
         for link in [
             "powermove://store/x",
@@ -730,7 +759,7 @@ mod tests {
                 Some("Ignored a powermove:// link that is not a sign-in.")
             );
         }
-        assert_eq!(queue.pending(), (1, 2));
+        assert_eq!(queue.pending(), (1, 3));
     }
 }
 

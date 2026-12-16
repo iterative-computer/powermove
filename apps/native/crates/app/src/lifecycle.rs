@@ -838,6 +838,10 @@ fn quit_call(signal: bool) -> ShellCall {
 /// Compacts (or, after a quit signal, only flushes) and releases the
 /// library, then quits.
 fn finish_quit(cx: &mut App) {
+    for failure in crate::storyboard_store::flush_all(cx) {
+        eprintln!("A storyboard couldn’t be written before quitting: {failure}");
+        crate::error_log::shared(cx).borrow_mut().push("Storyboard", &failure);
+    }
     crate::diag::line(serde_json::json!({"quit":"prepare_library"}));
     arm(cx, "library", crate::quit_limit::LIBRARY);
     let host = cx.global::<QuitCoordinator>().host.clone();

@@ -102,6 +102,8 @@ mod headless_input;
 mod mcp_services;
 mod media;
 mod media_import;
+mod storyboard_store;
+mod storyboards;
 mod transitions;
 mod svg_drop;
 mod svg_source;
@@ -658,6 +660,7 @@ fn main() -> Result<()> {
     let text_fonts = fonts.clone();
     let worker_profile = profile.clone();
     let (bridge, bridge_calls) = panel_bridge::channel();
+    let (storyboards, storyboard_calls) = storyboard_store::channel(profile.clone());
     let bridge_windows = panel_bridge::Shared::default();
     let job_overrides = raster_overrides::OverrideWindows::default();
     let agent_overrides = job_overrides.clone();
@@ -698,6 +701,7 @@ fn main() -> Result<()> {
         {
             let mut automation = tools.automation.lock().unwrap();
             automation.surfaces = Some(Arc::new(bridge));
+            automation.storyboards = Some(Arc::new(storyboards));
             // Only tokens this process issued to its provider runs resolve.
             automation.agent_workspace = Some(Arc::new(pm_agents::launch::grants::workspace));
             automation.agent_grants = Some(Arc::new(|token: &str| {
@@ -771,6 +775,7 @@ fn main() -> Result<()> {
                     cx.observe_keystrokes(|_, _, _| pm_engine_service::jobs::note_input())
                         .detach();
                     panel_bridge::serve(bridge_calls.clone(), bridge_windows.clone(), cx);
+                    storyboard_store::serve(storyboard_calls.clone(), cx);
                     let rx = wake_rx.clone();
                     let broker = broker.clone();
                     let service = service.clone();

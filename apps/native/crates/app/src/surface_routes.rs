@@ -37,6 +37,7 @@ impl Controller {
         }
         match name {
             "newProject" => self.new_project(cx),
+            "newStoryboard" => self.new_storyboard(cx),
             "newExtension" => {
                 let (owner, tokens) = {
                     let host = self.host.borrow();

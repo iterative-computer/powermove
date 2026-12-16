@@ -385,6 +385,8 @@ pub struct Controller {
     pub(crate) pages: crate::pages::Pages,
     /// The Store, while its page is open.
     pub(crate) store: Option<Entity<crate::store_window::StoreWindow>>,
+    /// The storyboards open in the strip, by page id (`storyboards.rs`).
+    pub(crate) storyboards: std::collections::HashMap<String, crate::storyboards::Page>,
     /// A page was drawn last frame.
     pub(crate) page_drawn: bool,
     /// A restored window is checking whether its project reopens.
@@ -821,6 +823,9 @@ impl pm_shell::integration::Integration for Bridge {
             .action_toast
             .clone()
             .map(|v| v.into_any_element())
+    }
+    fn offscreen(&self, cx: &mut App) -> Option<AnyElement> {
+        crate::storyboard_store::offscreen(cx)
     }
     fn paints_own_ground(&self, id: &str, cx: &App) -> bool {
         let c = self.0.read(cx);
@@ -1890,6 +1895,7 @@ impl Controller {
             home_visible: false,
             pages: Default::default(),
             store: None,
+            storyboards: Default::default(),
             page_drawn: false,
             reopening: false,
             restoring: false,
@@ -3321,6 +3327,10 @@ impl Controller {
         }))
     }
     pub fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if crate::storyboards::is_storyboard(&path) {
+            self.open_storyboard(path, cx);
+            return;
+        }
         self.open(SessionSource::File(path), cx);
     }
     fn open(&mut self, source: SessionSource, cx: &mut Context<Self>) {

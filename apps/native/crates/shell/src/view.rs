@@ -4238,6 +4238,7 @@ impl Editor {
             )
             // The window's notices (Update installed.) show on Home too.
             .children(self.integration.as_ref().and_then(|i| i.action_toast(cx)))
+            .children(self.integration.as_ref().and_then(|i| i.offscreen(cx)))
     }
 }
 /// Whether a control (a button, field or list) has the keyboard, so Return
@@ -7907,6 +7908,9 @@ impl Editor {
         }
         if let Some(toast) = self.integration.as_ref().and_then(|i| i.action_toast(cx)) {
             root = root.child(toast);
+        }
+        if let Some(offscreen) = self.integration.as_ref().and_then(|i| i.offscreen(cx)) {
+            root = root.child(offscreen);
         }
         let status_left = status_zones.next().flatten();
         let status_center = status_zones.next().flatten();
