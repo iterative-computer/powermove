@@ -218,7 +218,112 @@ impl Render for Driver {
             }
             window.request_animation_frame();
         }
-        div().size_full().child(self.canvas.clone())
+        div().size_full().child(self.canvas.clone()).children(pictures::offscreen(cx))
+    }
+}
+
+/// Pictures of the board as an agent gets them (`snapshot`): painted
+/// offscreen by the window's next frames until every picture they show is
+/// in, as the app paints them, then read back to a file.
+mod pictures {
+    use gpui::*;
+    use pm_storyboard::Document;
+    use pm_storyboard_view::{
+        camera::Rect,
+        snapshot::{self, Pictures, Subject},
+    };
+    use std::{path::Path, sync::Arc};
+
+    type Reply = async_channel::Sender<anyhow::Result<GpuSnapshot>>;
+
+    #[derive(Default)]
+    struct Asks {
+        waiting: Vec<(Arc<Document>, Rect, (u32, u32), Reply)>,
+        painter: Option<(Entity<Pictures>, Subscription)>,
+    }
+    impl Global for Asks {}
+
+    /// A picture of all of `doc`, `width` pixels wide, once it is painted.
+    pub fn ask(doc: Arc<Document>, width: u32, cx: &mut App) -> async_channel::Receiver<anyhow::Result<GpuSnapshot>> {
+        let rect = snapshot::subject(&doc, &Subject::Board).unwrap_or(Rect::new(0., 0., 1000., 1000.));
+        let pixels = snapshot::pixels(&rect, width);
+        let (reply, rx) = async_channel::bounded(1);
+        cx.default_global::<Asks>().waiting.push((doc, rect, pixels, reply));
+        cx.refresh_windows();
+        rx
+    }
+
+    /// What paints the pictures asked for, while any wait.
+    pub fn offscreen(cx: &App) -> Option<AnyElement> {
+        cx.try_global::<Asks>().is_some_and(|a| !a.waiting.is_empty()).then(|| {
+            canvas(|_, _, _| (), |_, _, window, cx| paint(window, cx))
+                .absolute()
+                .size(px(1.))
+                .into_any_element()
+        })
+    }
+
+    fn paint(window: &mut Window, cx: &mut App) {
+        let asks = std::mem::take(&mut cx.default_global::<Asks>().waiting);
+        let painter = match cx.global::<Asks>().painter.as_ref() {
+            Some((painter, _)) => painter.clone(),
+            None => {
+                let painter = cx.new(|_| Pictures::default());
+                let watch = cx.observe(&painter, |_, cx| cx.refresh_windows());
+                cx.global_mut::<Asks>().painter = Some((painter.clone(), watch));
+                painter
+            }
+        };
+        let mut waiting = Vec::new();
+        for (doc, rect, pixels, reply) in asks {
+            match painter.update(cx, |p, cx| p.paint(&doc, &rect, pixels, window, cx)) {
+                Ok(None) => waiting.push((doc, rect, pixels, reply)),
+                Ok(Some((picture, _))) => {
+                    let _ = reply.try_send(Ok(picture));
+                }
+                Err(e) => {
+                    let _ = reply.try_send(Err(e));
+                }
+            }
+        }
+        cx.global_mut::<Asks>().waiting.extend(waiting);
+    }
+
+    /// Writes `picture` to `path` as a PPM once the GPU has drawn it; its
+    /// size in pixels.
+    pub fn write(picture: &GpuSnapshot, path: &Path) -> anyhow::Result<(u64, u64)> {
+        let texture = &picture.texture;
+        let (w, h) = (texture.width(), texture.height());
+        let row = w * 4;
+        let device = texture.device();
+        let queue = device.new_command_queue();
+        let command = queue.new_command_buffer();
+        command.encode_wait_for_event(&picture.event, picture.value);
+        let buffer = device.new_buffer(row * h, metal::MTLResourceOptions::StorageModeShared);
+        let blit = command.new_blit_command_encoder();
+        blit.copy_from_texture_to_buffer(
+            texture,
+            0,
+            0,
+            metal::MTLOrigin { x: 0, y: 0, z: 0 },
+            metal::MTLSize { width: w, height: h, depth: 1 },
+            &buffer,
+            0,
+            row,
+            row * h,
+            metal::MTLBlitOption::empty(),
+        );
+        blit.end_encoding();
+        command.commit();
+        command.wait_until_completed();
+        // SAFETY: a shared buffer of `row * h` bytes the GPU is done with.
+        let bgra = unsafe { std::slice::from_raw_parts(buffer.contents() as *const u8, (row * h) as usize) };
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for px in bgra.chunks_exact(4) {
+            ppm.extend_from_slice(&[px[2], px[1], px[0]]);
+        }
+        std::fs::write(path, ppm)?;
+        Ok((w, h))
     }
 }
 
@@ -231,10 +336,12 @@ impl Render for Driver {
 ///   key cmd+shift+z     keydown space        keyup space      type some text
 ///   wait ms             shot file.png [sheet|panel]           state          windows
 ///   insert files|youtube                     press Insert     sync token     quit
+///   picture file.ppm [width]
 ///
 /// `shot … sheet` takes the sheet on the window, `shot … panel` Quick
 /// Look's panel; `windows` lists the app's windows on screen; `press`
-/// clicks the sheet's button with that title.
+/// clicks the sheet's button with that title; `picture` writes the board
+/// as an agent's picture of it shows it, and answers how long it took.
 ///
 /// Each line is answered on stdout as `CONTROL <line> -> <result>`.
 mod control {
@@ -599,6 +706,24 @@ mod control {
                             pause(cx, 400).await;
                             done.map(|()| "ok".into()).map_err(|e| e.to_string())
                         }
+                    }
+                }
+                "picture" => {
+                    let path = w.get(1).map(|s| (*s).to_owned()).unwrap_or_default();
+                    let width = w.get(2).and_then(|s| s.parse().ok()).unwrap_or(pm_storyboard_view::snapshot::WIDTH);
+                    let asked = std::time::Instant::now();
+                    let rx = cx.update(|cx| crate::pictures::ask(canvas.read(cx).board().read(cx).shared(), width, cx));
+                    match rx.recv().await {
+                        Ok(Ok(picture)) => {
+                            let took = asked.elapsed().as_secs_f64() * 1000.;
+                            cx.background_executor()
+                                .spawn(async move { crate::pictures::write(&picture, Path::new(&path)) })
+                                .await
+                                .map(|(w, h)| format!("{w}x{h} in {took:.0} ms"))
+                                .map_err(|e| e.to_string())
+                        }
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(e) => Err(e.to_string()),
                     }
                 }
                 "state" => Ok(cx.update(|cx| state(&canvas, cx)).to_string()),
