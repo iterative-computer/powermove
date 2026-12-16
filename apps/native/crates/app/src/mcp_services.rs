@@ -4149,7 +4149,9 @@ fn heard_voices(
         if b <= a {
             continue;
         }
-        let sounds = |p: &pm_audio::graph::Point| p.active && p.in_span && p.gain > 1e-3;
+        // The open composition's audioGain is the master fader: at 0 its
+        // mix plays nothing.
+        let sounds = |p: &pm_audio::graph::Point| p.active && p.in_span && p.gain * graph.master > 1e-3;
         let mut runs: Vec<Vec<[f64; 2]>> = vec![];
         match (plan.offset, plan.animated, plan.static_point) {
             // Media time is the span's less an offset: its window, exactly.
@@ -5388,6 +5390,33 @@ mod relink_tests {
         assert!((last[0] - 4.5).abs() < 1e-3 && (last[1] - 1.).abs() < 2e-3, "{fast:?}");
         let solo = heard(&doc(json!([layer("L1", 0., 1., json!({"solo": true})), layer("L2", 1., 1., json!({}))])));
         assert_eq!(solo.keys().map(String::as_str).collect::<Vec<_>>(), ["L1"], "{solo:?}");
+    }
+
+    /// A composition with its audioGain (the master fader) at 0 plays
+    /// nothing: none of its clips is a voice, so a watch reads no words of
+    /// it; any gain over 0 plays them again.
+    #[test]
+    fn a_composition_at_no_gain_plays_no_voices() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = clip(&root, "v.mov", &CLICKS[..1]);
+        let voices = |gain: f64| {
+            let project = json!({"id":"p","compId":"c","w":64,"h":64,"fps":25,"dur":8,"bg":"#000000","audioGain":gain,
+                "assets":{"a":{"id":"a","name":"v.mov","kind":"video","dur":1,"sourcePath":file}},"comps":{},
+                "layers":[{"id":"L1","type":"video","name":"L1","from":0,"dur":1,"on":true,"solo":false,"group":null,
+                    "parent":null,"p":{},"fx":[],"masks":[],"d":{"asset":"a","trim":0,"speed":1,"embeddedAudio":true}}]});
+            let doc = pm_model::Document::new(Some(pm_model::json::parse(&project.to_string()).unwrap()), 1);
+            let cache = pm_audio::SourceCache::new(64 << 20, 0);
+            let path = file.clone();
+            let resolver = move |_: &str| Some(path.clone());
+            let graph =
+                pm_audio::MixGraph::build(&doc, "c", &mut pm_eval::Evaluator::new(), &cache, &resolver).unwrap();
+            let voices = heard_voices(&graph, &doc, 0., 8.).unwrap();
+            cache.shutdown();
+            voices.into_iter().filter_map(|v| v.clip).collect::<Vec<_>>()
+        };
+        assert_eq!(voices(0.), Vec::<String>::new());
+        assert_eq!(voices(0.5), ["L1"]);
     }
 
     /// Media watched with Interpret Footage's rate is heard as its picture
