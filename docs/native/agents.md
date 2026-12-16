@@ -370,8 +370,9 @@ span and packs it. The app's `EngineHook::sound` (`span_sound` in
   the mixer names none of its clips is still heard, and `transcriptNote`
   says which clips sound there couldn't be told. Every watch also measures
   where speech is (the transcriber's voice check), where music is (its
-  music detector), where silence is (under −50 dBFS for half a second) and
-  the BS.1770 loudness.
+  music detector, reaching over a bed's steps that are music, so a bed
+  reads from its first note), where silence is (under −50 dBFS for half a
+  second) and the BS.1770 loudness.
 - **Who hears.** `pm_agents::hearing` decides from the run's provider and
   model; the launch grant now carries the model. Codex 0.169 turns MCP audio
   into `input_audio` and leaves it out for a model without audio input, so a

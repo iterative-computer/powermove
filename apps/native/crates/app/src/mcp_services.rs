@@ -4158,8 +4158,36 @@ fn speech_and_music(mono: &[f32], rate: u32) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
     let words: Vec<(f64, f64)> = speech.iter().chain(&notes).map(|[a, b]| (*a, *b)).collect();
     let runs = pm_transcribe::music::runs(mono, hz, &words);
     let music = joined(runs.iter().map(|run| [run.start, run.end]).chain(notes).collect(), MUSIC_JOIN);
-    let music = without(music, &speech, 0.8);
+    let music = without(reach(music, floor, &steps, step, length), &speech, 0.8);
     (speech, music)
+}
+
+/// Music reaches as far as the detector's steps (`step` seconds each over
+/// `floor`) are music: a bed's opening before the voice check's first
+/// window of its notes is too short to be read on its own, and is no pause
+/// between words (a guitar bed was read from 0.8 s).
+fn reach(music: Vec<[f64; 2]>, floor: f64, steps: &[(f64, f64)], step: f64, length: f64) -> Vec<[f64; 2]> {
+    let musical = |k: usize| {
+        steps.get(k).is_some_and(|(db, flatness)| {
+            *db >= floor + pm_transcribe::music::OVER_NOISE_DB && *flatness < pm_transcribe::music::TONAL
+        })
+    };
+    joined(
+        music
+            .into_iter()
+            .map(|[a, b]| {
+                let (mut from, mut to) = ((a / step) as usize, (b / step).ceil() as usize);
+                while from > 0 && musical(from - 1) {
+                    from -= 1;
+                }
+                while musical(to) {
+                    to += 1;
+                }
+                [(from as f64 * step).min(a), (to as f64 * step).min(length).max(b)]
+            })
+            .collect(),
+        0.,
+    )
 }
 
 /// `spans` in order, joined where they overlap or lie under `gap` apart.
@@ -5117,7 +5145,7 @@ mod tests {
     /// fingerpicked guitar and a knock on the phone pass the voice check,
     /// and a short exclamation slips between its 1.6 s windows.
     mod sound_facts {
-        use super::super::speech_and_music;
+        use super::super::{reach, speech_and_music};
         use std::f64::consts::PI;
         const RATE: f64 = 16_000.;
 
@@ -5255,6 +5283,27 @@ mod tests {
             let (speech, music) = speech_and_music(&pcm, 16_000);
             assert!(speech.is_empty(), "{speech:?}");
             assert!(seconds(&music) >= 6., "{music:?}");
+        }
+
+        /// A bed is music from its first note: the stretch before the
+        /// voice check's first window of its notes is no pause between
+        /// words. These are the detector's steps over the opening of the
+        /// guitar bed that was read as music from 0.8 s: 0.16 s of silence,
+        /// then notes.
+        #[test]
+        fn a_bed_is_music_from_its_first_note() {
+            let floor = -59.4;
+            let opening = [
+                (-40., 0.12), (-24., 0.01), (-27., 0.03), (-25., 0.12), (-8., 0.08), (12., 0.02), (17., 0.), (21., 0.),
+                (17., 0.), (15., 0.), (13., 0.), (11., 0.), (11., 0.), (10., 0.), (9., 0.01), (13., 0.01), (14., 0.),
+                (14., 0.), (13., 0.), (13., 0.), (13., 0.), (13., 0.), (12., 0.), (14., 0.01), (23., 0.), (22., 0.),
+            ];
+            let steps: Vec<(f64, f64)> =
+                opening.iter().chain(std::iter::repeat_n(&(13., 0.), 600)).map(|(db, flatness)| (floor + db, *flatness)).collect();
+            let length = steps.len() as f64 * 0.032;
+            let music = reach(vec![[0.8, 20.]], floor, &steps, 0.032, length);
+            assert_eq!(music.len(), 1, "{music:?}");
+            assert!((music[0][0] - 0.16).abs() < 1e-9 && music[0][1] == length, "{music:?}");
         }
 
         #[test]
