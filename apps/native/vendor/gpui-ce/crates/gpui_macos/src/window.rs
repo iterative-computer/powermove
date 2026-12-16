@@ -879,6 +879,7 @@ struct MacWindowState {
     frame_source: Option<WindowFrameSource>,
     // P-120: AppKit's compositor-aligned source (macOS 14+).
     ca_display_link: Option<Retained<Objc2Object>>,
+    ca_display_id: Option<CGDirectDisplayID>,
     frame_budget_seconds: f64,
     renderer: renderer::Renderer,
     /// Forces an uncached scene after GPU recovery or a transient presentation failure.
@@ -887,6 +888,7 @@ struct MacWindowState {
     /// without drawing the tree again.
     present_pending: bool,
     frame_requested: bool,
+    idle_ticks: u8,
     idle_cleanup: Option<gpui::Task<()>>,
     /// Powermove P-IDLE-WAKE: the link is paused because the window was idle
     /// (PM-407); the first input that wakes it draws at once (PM-310).
@@ -1089,7 +1091,7 @@ impl MacWindowState {
 
     fn start_display_link(&mut self) {
         self.frame_requested = true;
-        self.idle = false;
+        self.idle_ticks = 0;
         self.idle_cleanup.take();
         // Core Animation follows the layer/view's display and refresh timing.
         // Metal updates also provide a drawable and a CPU submission deadline.
@@ -1121,6 +1123,12 @@ impl MacWindowState {
             let available: Bool =
                 msg_send![view, respondsToSelector: sel!(displayLinkWithTarget:selector:)];
             if available.as_bool() && std::env::var_os("PM_GPUI_CV_DISPLAY_LINK").is_none() {
+                if self.ca_display_link.is_some()
+                    && !self.idle
+                    && self.ca_display_id == Some(display_id)
+                {
+                    return;
+                }
                 if self.ca_display_link.is_none() {
                     let link: Retained<Objc2Object>;
                     // PM-310: the view's own display link paces frames. A
@@ -1169,9 +1177,12 @@ impl MacWindowState {
                 );
                 let _: () = msg_send![&**link, setPreferredFrameRateRange: range];
                 let _: () = msg_send![&**link, setPaused: false];
+                self.idle = false;
+                self.ca_display_id = Some(display_id);
                 return;
             }
         }
+        self.idle = false;
         let data = self.native_view.as_ptr() as *mut c_void;
         self.frame_source
             .get_or_insert_with(|| WindowFrameSource::new(data, step))
@@ -1189,6 +1200,8 @@ impl MacWindowState {
                 let _: () = msg_send![&*link, invalidate];
             }
         }
+        self.ca_display_id = None;
+        self.idle_ticks = 0;
         #[cfg(not(feature = "wgpu"))]
         self.renderer.set_display_link_bound(false);
         if let Some(frame_source) = self.frame_source.as_mut() {
@@ -1245,6 +1258,8 @@ impl MacWindowState {
                 let _: () = msg_send![&**link, setPaused: true];
             }
         }
+        self.idle = true;
+        self.idle_ticks = 0;
         if let Some(frame_source) = self.frame_source.as_mut() {
             frame_source.stop();
         }
@@ -1513,11 +1528,13 @@ impl MacWindow {
                 cursor_visible,
                 frame_source: None,
                 ca_display_link: None,
+                ca_display_id: None,
                 frame_budget_seconds: 1. / 240.,
                 renderer,
                 force_render_pending: false,
                 present_pending: false,
                 frame_requested: false,
+                idle_ticks: 0,
                 idle_cleanup: None,
                 idle: false,
                 painted: false,
@@ -4396,6 +4413,8 @@ unsafe extern "C" fn metal_display_link_step(
 unsafe extern "C" fn ca_display_link_step(view: &Objc2Object, _: Sel, link: &Objc2Object) {
     unsafe {
         let target: f64 = msg_send![link, targetTimestamp];
+        #[cfg(not(feature = "wgpu"))]
+        gpui_apple::feel::set_target(target);
         if std::env::var_os("PM_FRAME_PACING").is_some() {
             println!("PM_GPUI_TARGET {target:.9}");
         }
@@ -4425,10 +4444,16 @@ extern "C" fn step(view: *mut c_void) {
             if lock.force_render_pending || lock.present_pending {
                 lock.start_display_link();
             }
-            // Only pause once GPUI has finished and no next frame was asked
-            // for. The legacy CV source has different callback threading.
-            if !lock.frame_requested {
-                if let Some(link) = &lock.ca_display_link {
+            // Keep the display link phase-locked across consecutive input
+            // events (drags, scrolls, pinches without an active animation);
+            // only pause once several quiet refreshes pass with no demand.
+            if lock.frame_requested {
+                lock.idle_ticks = 0;
+            } else if lock.ca_display_link.is_some() {
+                lock.idle_ticks = lock.idle_ticks.saturating_add(1);
+                if lock.idle_ticks >= IDLE_COAST_TICKS
+                    && let Some(link) = &lock.ca_display_link
+                {
                     let _: () = msg_send![&**link, setPaused: true];
                     lock.idle = true;
                     // Preserve the existing delayed GPU-target release without
@@ -4463,6 +4488,9 @@ extern "C" fn step(view: *mut c_void) {
         }
     });
 }
+
+/// Quiet refreshes (~100 ms at 120 Hz) before pausing the display link.
+const IDLE_COAST_TICKS: u8 = 12;
 
 /// How long a window draws nothing before its intermediates go.
 #[cfg(not(feature = "wgpu"))]

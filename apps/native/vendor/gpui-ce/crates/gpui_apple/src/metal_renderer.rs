@@ -689,23 +689,19 @@ impl MetalRenderer {
         let layer = new_window_layer(transparent);
         layer.set_device(&device);
         layer.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
-        // Powermove P-120 (PM-310): the shortest queue the system allows, and
-        // each drawable goes to the compositor when it is ready rather than
-        // queued for a vsync. With display sync, a window presenting every
-        // refresh queues about four (34 ms from draw to glass at 120 Hz on a
-        // bare layer, 17 ms without); measured in Powermove, scrolling went
-        // from 35-42 to 27-29 ms input to screen, as evenly paced, and
-        // playback holds its 24 fps without tearing. Frames stay driven by the
-        // display link alone: drawing on input as well paced unevenly.
-        // `PM_GPUI_DISPLAY_SYNC=1` keeps the vsync queue; `PM_GPUI_DRAWABLES=3`
-        // the third drawable.
+        // Powermove P-120: triple-buffered, display-synced swapchain. With
+        // display sync off and two drawables, CAMetalLayer latches frames off
+        // vsync and stalls drawable acquisition whenever a frame is in flight;
+        // display sync on with three drawables holds steady 120 Hz pacing.
+        // `PM_GPUI_DISPLAY_SYNC=0` turns display sync off; `PM_GPUI_DRAWABLES=2`
+        // drops the third drawable (measurements).
         let drawables = std::env::var("PM_GPUI_DRAWABLES")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|v| (2..=3).contains(v))
-            .unwrap_or(2);
+            .unwrap_or(3);
         layer.set_maximum_drawable_count(drawables);
-        let sync = std::env::var_os("PM_GPUI_DISPLAY_SYNC").is_some_and(|v| v == "1");
+        let sync = !std::env::var_os("PM_GPUI_DISPLAY_SYNC").is_some_and(|v| v == "0");
         layer.set_display_sync_enabled(sync);
         // Allow texture reading for visual tests (captures screenshots without ScreenCaptureKit)
         layer.set_framebuffer_only(false);
