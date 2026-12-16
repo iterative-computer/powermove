@@ -1,0 +1,261 @@
+//! The keyboard on the canvas, with FigJam's and Figma's keys: a tool's
+//! letter picks it (A again bends or straightens arrows), Space holds the
+//! hand, Escape steps back, the arrows nudge (Shift by 10) and the edit
+//! keys act on the selection. The app's menus reach the same methods.
+use crate::{canvas::Canvas, tool::Tool};
+use gpui::*;
+use pm_storyboard::{ArrowStyle, Id, Kind, Op};
+
+/// A nudge, and a nudge with Shift (canvas units).
+const NUDGE: f64 = 1.;
+const NUDGE_FAR: f64 = 10.;
+
+impl Canvas {
+    pub(crate) fn key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.is_some() {
+            return;
+        }
+        let k = &e.keystroke;
+        let m = k.modifiers;
+        let key = k.key.as_str();
+        let command = m.platform && !m.control && !m.alt;
+        let plain = !m.platform && !m.control && !m.alt && !m.function;
+        let handled = match key {
+            "space" if plain => {
+                if !self.space {
+                    self.space = true;
+                    cx.notify();
+                }
+                true
+            }
+            "escape" => {
+                self.escape(cx);
+                true
+            }
+            "backspace" | "delete" if plain => {
+                self.delete_selection(cx);
+                true
+            }
+            "left" | "right" | "up" | "down" if plain && !self.selected.is_empty() => {
+                let d = if m.shift { NUDGE_FAR } else { NUDGE };
+                let (dx, dy) = match key {
+                    "left" => (-d, 0.),
+                    "right" => (d, 0.),
+                    "up" => (0., -d),
+                    _ => (0., d),
+                };
+                self.nudge(dx, dy, e.is_held, cx);
+                true
+            }
+            "enter" if plain => self.edit_selected(cx),
+            _ if command => match (key, m.shift) {
+                ("a", false) => {
+                    self.select_all(cx);
+                    true
+                }
+                ("c", false) => {
+                    self.copy(cx);
+                    true
+                }
+                ("x", false) => {
+                    self.cut(cx);
+                    true
+                }
+                ("v", false) => {
+                    self.paste(window, cx);
+                    true
+                }
+                ("d", false) => {
+                    self.duplicate(cx);
+                    true
+                }
+                ("z", false) => {
+                    self.undo(cx);
+                    true
+                }
+                ("z", true) => {
+                    self.redo(cx);
+                    true
+                }
+                ("=" | "+", _) => {
+                    self.zoom_step(false, cx);
+                    true
+                }
+                ("-", _) => {
+                    self.zoom_step(true, cx);
+                    true
+                }
+                ("0", false) => {
+                    self.zoom_actual(cx);
+                    true
+                }
+                _ => false,
+            },
+            // AppKit names a shifted digit by what it types ("!"), with no Shift.
+            "1" | "!" if (m.shift || key == "!") && !m.platform => {
+                self.zoom_fit(cx);
+                true
+            }
+            "2" | "@" if (m.shift || key == "@") && !m.platform => {
+                self.zoom_selection(cx);
+                true
+            }
+            _ if plain && !m.shift => match Tool::for_key(key) {
+                Some(tool) => {
+                    if tool == Tool::Arrow && self.tool == Tool::Arrow {
+                        self.toggle_arrow_style(cx);
+                    }
+                    self.set_tool(tool, cx);
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        };
+        if handled {
+            cx.stop_propagation();
+        }
+    }
+
+    pub(crate) fn key_up(&mut self, e: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if e.keystroke.key == "space" && self.space {
+            self.space = false;
+            cx.notify();
+        }
+    }
+
+    /// The pointer can change with a modifier (Option to copy as it drags).
+    pub(crate) fn modifiers_changed(&mut self, _e: &ModifiersChangedEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.notify();
+    }
+
+    /// Escape steps back one thing: a drag, a comment, a tool, the selection.
+    fn escape(&mut self, cx: &mut Context<Self>) {
+        if self.gesture.take().is_some() {
+            self.draft = None;
+            self.marquee = None;
+            self.guides.clear();
+            self.magnets = None;
+            self.bind = None;
+            self.seal(cx);
+        } else if self.composing.is_some() {
+            self.close_comment(cx);
+        } else if self.tool != Tool::Select {
+            self.set_tool(Tool::Select, cx);
+        } else {
+            self.selected.clear();
+        }
+        cx.notify();
+    }
+
+    /// The A key on the arrow tool: new arrows bend or run straight, and so
+    /// do the selected ones.
+    pub(crate) fn toggle_arrow_style(&mut self, cx: &mut Context<Self>) {
+        self.arrow_style = match self.arrow_style {
+            ArrowStyle::Curved => ArrowStyle::Straight,
+            _ => ArrowStyle::Curved,
+        };
+        let doc = self.board.read(cx).shared();
+        let style = serde_json::to_value(self.arrow_style).unwrap_or_default();
+        let ops: Vec<Op> = self
+            .selected
+            .iter()
+            .filter_map(|id| doc.element(*id))
+            .filter(|e| e.is_arrow())
+            .map(|e| {
+                let mut set = serde_json::Map::new();
+                set.insert("style".into(), style.clone());
+                Op::Update { id: e.id, set }
+            })
+            .collect();
+        if !ops.is_empty() {
+            self.apply(ops, None, cx);
+        }
+        cx.notify();
+    }
+
+    /// Moves the selection by a step; a held key is one undo step.
+    fn nudge(&mut self, dx: f64, dy: f64, held: bool, cx: &mut Context<Self>) {
+        let doc = self.board.read(cx).shared();
+        let ids: Vec<Id> = self.movable(&doc);
+        if ids.is_empty() {
+            return;
+        }
+        if !held {
+            self.gestures += 1;
+            self.seal(cx);
+        }
+        let key = format!("nudge-{}", self.gestures);
+        self.apply(vec![Op::Move { ids, dx, dy }], Some(&key), cx);
+    }
+
+    /// The selected elements a move carries: not locked, and not inside a
+    /// frame that is itself selected (the frame carries them).
+    pub(crate) fn movable(&self, doc: &pm_storyboard::Document) -> Vec<Id> {
+        self.selected
+            .iter()
+            .copied()
+            .filter(|id| {
+                doc.element(*id)
+                    .is_some_and(|e| !e.locked && !e.frame.is_some_and(|f| self.selected.contains(&f)))
+            })
+            .collect()
+    }
+
+    /// Return edits the one selected note, text or shape (or frame title).
+    fn edit_selected(&mut self, cx: &mut Context<Self>) -> bool {
+        let [id] = self.selected[..] else { return false };
+        let doc = self.board.read(cx).shared();
+        match doc.element(id).map(|e| &e.kind) {
+            Some(Kind::Note(_) | Kind::Text(_) | Kind::Shape(_) | Kind::Frame(_)) => {
+                self.edit_text(id, None, cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Selects everything on the board (frames carry what is in them).
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        let doc = self.board.read(cx).shared();
+        self.selected = doc.elements().iter().filter(|e| e.frame.is_none()).map(|e| e.id).collect();
+        cx.notify();
+    }
+
+    /// Removes the selection (a frame takes its elements), as one undo step.
+    pub fn delete_selection(&mut self, cx: &mut Context<Self>) {
+        let doc = self.board.read(cx).shared();
+        let ops: Vec<Op> = self
+            .selected
+            .iter()
+            .filter_map(|id| doc.element(*id))
+            .filter(|e| !e.locked && !e.frame.is_some_and(|f| self.selected.contains(&f)))
+            .map(|e| Op::Remove { id: e.id })
+            .collect();
+        if ops.is_empty() {
+            return;
+        }
+        self.seal(cx);
+        if self.apply(ops, None, cx).is_some() {
+            self.selected.clear();
+        }
+        cx.notify();
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        self.finish_editing(cx);
+        self.seal(cx);
+        if let Err(e) = self.board.update(cx, |b, cx| b.undo(cx)) {
+            cx.emit(crate::canvas::CanvasEvent::Notice(e.to_string()));
+        }
+        cx.notify();
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        self.finish_editing(cx);
+        if let Err(e) = self.board.update(cx, |b, cx| b.redo(cx)) {
+            cx.emit(crate::canvas::CanvasEvent::Notice(e.to_string()));
+        }
+        cx.notify();
+    }
+}

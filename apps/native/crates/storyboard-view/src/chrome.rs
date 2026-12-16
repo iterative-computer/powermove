@@ -1,0 +1,547 @@
+//! The board's chrome, as in Jude's reference: the tools and the
+//! storyboard's AI in a Liquid Glass bar at the bottom centre, the zoom pill
+//! at the bottom right and the Library button at the bottom left. AppKit
+//! draws, tracks and focuses each capsule (the system's glass, buttons and
+//! menus); GPUI only places them, through native slots, and hears their
+//! presses. Nothing here is drawn to look like glass.
+use crate::{
+    canvas::{Canvas, CanvasEvent},
+    tool::Tool,
+};
+use gpui::{prelude::*, *};
+use gpui_macos::native_control::NativeControlSlot;
+use objc2::{
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    rc::Retained,
+    runtime::{AnyClass, AnyObject},
+    sel,
+};
+use objc2_app_kit::*;
+use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+/// Room round each capsule inside its slot, so the glass's edge and shadow
+/// are never clipped by the slot.
+pub(crate) const MARGIN: f64 = 10.;
+/// The tool bar (the design brief): 44 tall, 6 in, 32-point buttons 4
+/// apart, separators 16 tall, a 16 corner and 10 inside it (concentric).
+const BAR: f64 = 44.;
+const PAD: f64 = 6.;
+const BUTTON: f64 = 32.;
+const GAP: f64 = 4.;
+const SEPARATOR: f64 = 16.;
+const BAR_RADIUS: f64 = 16.;
+const INNER_RADIUS: f64 = BAR_RADIUS - PAD;
+/// The tools' symbols, in points.
+const SYMBOL: f64 = 17.;
+/// The active tool's fill: white at 14 %, never the accent.
+const ACTIVE: f64 = 0.14;
+/// The zoom pill and the Library button: capsules 32 tall, their titles in
+/// 13-point type with 12 either side.
+const PILL: f64 = 32.;
+const TITLE: f64 = 13.;
+const TITLE_PAD: f64 = 12.;
+/// How far the chrome stands in from the canvas's edges.
+const EDGE: f64 = 16.;
+
+/// What a press asks for: a tool's index in the bar, or one of these.
+const MODEL: isize = 100;
+const LIBRARY: isize = 200;
+const ZOOM_IN: isize = 301;
+const ZOOM_OUT: isize = 302;
+const ZOOM_FIT: isize = 303;
+const ZOOM_SELECTION: isize = 304;
+const ZOOM_ACTUAL: isize = 305;
+
+struct TargetState {
+    sender: async_channel::Sender<isize>,
+    zoom_menu: RefCell<Option<Retained<NSMenu>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PMStoryboardChromeTarget"]
+    #[ivars = TargetState]
+    struct Target;
+
+    unsafe impl NSObjectProtocol for Target {}
+
+    impl Target {
+        #[unsafe(method(press:))]
+        fn press(&self, sender: &AnyObject) {
+            let tag: isize = unsafe { msg_send![sender, tag] };
+            let _ = self.ivars().sender.try_send(tag);
+        }
+
+        /// The zoom pill opens its menu above itself.
+        #[unsafe(method(zoomMenu:))]
+        fn zoom_menu(&self, sender: &NSButton) {
+            let menu = self.ivars().zoom_menu.borrow().clone();
+            if let Some(menu) = menu {
+                let b = sender.bounds();
+                let above = menu.size().height + 6.;
+                let y = if sender.isFlipped() { -above } else { b.size.height + above };
+                menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(0., y), Some(sender));
+            }
+        }
+    }
+);
+
+/// The window's AppKit view GPUI draws into.
+pub(crate) fn gpui_view(window: &Window) -> Option<Retained<NSView>> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return None };
+    unsafe { Retained::retain(handle.ns_view.as_ptr().cast()) }
+}
+
+/// GPUI's window points as AppKit's (top-down, as slots take them).
+pub fn ns_rect(b: Bounds<Pixels>) -> NSRect {
+    NSRect::new(
+        NSPoint::new(f64::from(f32::from(b.origin.x)), f64::from(f32::from(b.origin.y))),
+        NSSize::new(f64::from(f32::from(b.size.width)), f64::from(f32::from(b.size.height))),
+    )
+}
+
+/// A Liquid Glass capsule (the system's material, or the HUD material
+/// before macOS 26) and the view its controls go in.
+pub(crate) fn glass(radius: f64, mtm: MainThreadMarker) -> (Retained<NSView>, Retained<NSView>) {
+    let body = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+    let glass: Retained<NSView> = if AnyClass::get(c"NSGlassEffectView").is_some() {
+        let v = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
+        v.setContentView(Some(&body));
+        v.setCornerRadius(radius);
+        Retained::into_super(v)
+    } else {
+        let v = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::ZERO);
+        v.setMaterial(NSVisualEffectMaterial::HUDWindow);
+        v.setState(NSVisualEffectState::Active);
+        v.setWantsLayer(true);
+        if let Some(layer) = v.layer() {
+            layer.setCornerRadius(radius);
+            layer.setMasksToBounds(true);
+        }
+        v.addSubview(&body);
+        Retained::into_super(v)
+    };
+    (glass, body)
+}
+
+/// The slot's view: the capsule with its margin, always in the dark look
+/// (the board is dark whatever the system's appearance).
+pub(crate) fn slot_root(glass: &NSView, mtm: MainThreadMarker) -> Retained<NSView> {
+    let root = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+    if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
+        root.setAppearance(Some(&dark));
+    }
+    root.addSubview(glass);
+    root
+}
+
+/// Sizes the capsule and its slot view.
+pub(crate) fn place_capsule(root: &NSView, glass: &NSView, body: &NSView, w: f64, h: f64) {
+    root.setFrameSize(NSSize::new(w + 2. * MARGIN, h + 2. * MARGIN));
+    glass.setFrame(NSRect::new(NSPoint::new(MARGIN, MARGIN), NSSize::new(w, h)));
+    body.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(w, h)));
+}
+
+/// An SF Symbol at `points`, as a template so the button tints it.
+pub(crate) fn symbol(name: &str, label: &str, points: f64) -> Option<Retained<NSImage>> {
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(name),
+        Some(&NSString::from_str(label)),
+    )?;
+    let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(points, unsafe { NSFontWeightRegular });
+    let image = image.imageWithSymbolConfiguration(&config).unwrap_or(image);
+    image.setTemplate(true);
+    Some(image)
+}
+
+/// `0xRRGGBB` as an AppKit colour.
+pub(crate) fn ns_color(rgb: u32) -> Retained<NSColor> {
+    let f = |shift: u32| f64::from((rgb >> shift) & 0xff) / 255.;
+    NSColor::colorWithSRGBRed_green_blue_alpha(f(16), f(8), f(0), 1.)
+}
+
+fn title_button(title: &str, target: &Target, action: objc2::runtime::Sel, mtm: MainThreadMarker) -> Retained<NSButton> {
+    let b = unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(title), Some(target), Some(action), mtm) };
+    b.setBordered(false);
+    b.setFont(Some(&NSFont::systemFontOfSize_weight(TITLE, unsafe { NSFontWeightMedium })));
+    b
+}
+
+pub(crate) struct Chrome {
+    bar: Rc<NativeControlSlot>,
+    zoom: Rc<NativeControlSlot>,
+    library: Rc<NativeControlSlot>,
+    bar_root: Retained<NSView>,
+    bar_glass: Retained<NSView>,
+    bar_body: Retained<NSView>,
+    tools: Vec<(Tool, Retained<NSButton>)>,
+    separators: Vec<(usize, Retained<NSBox>)>,
+    active: Retained<NSBox>,
+    model: Retained<NSButton>,
+    zoom_button: Retained<NSButton>,
+    /// Each capsule's size (its slot adds the margin).
+    bar_size: (f64, f64),
+    zoom_size: (f64, f64),
+    library_size: (f64, f64),
+    shown_tool: Option<Tool>,
+    shown_zoom: i64,
+    shown_model: String,
+    /// Where the bar's slot was last painted, in the window.
+    bar_at: Rc<Cell<Bounds<Pixels>>>,
+    _target: Retained<Target>,
+}
+
+impl Chrome {
+    /// The chrome for a canvas in `window`; none outside an AppKit window.
+    pub(crate) fn new(window: &Window, cx: &mut Context<Canvas>) -> Option<Chrome> {
+        let gpui = gpui_view(window)?;
+        let mtm = MainThreadMarker::new()?;
+        let (tx, rx) = async_channel::bounded::<isize>(32);
+        let target: Retained<Target> = unsafe {
+            msg_send![
+                super(Target::alloc(mtm).set_ivars(TargetState { sender: tx, zoom_menu: RefCell::new(None) })),
+                init
+            ]
+        };
+        cx.spawn(async move |this, cx| {
+            while let Ok(tag) = rx.recv().await {
+                if this.update(cx, |c, cx| c.chrome_pressed(tag, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // The tool bar.
+        let (bar_glass, bar_body) = glass(BAR_RADIUS, mtm);
+        let active = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::ZERO);
+        active.setBoxType(NSBoxType::Custom);
+        active.setTitlePosition(NSTitlePosition::NoTitle);
+        active.setBorderWidth(0.);
+        active.setCornerRadius(INNER_RADIUS);
+        active.setFillColor(&NSColor::colorWithWhite_alpha(1., ACTIVE));
+        active.setHidden(true);
+        bar_body.addSubview(&active);
+        let mut tools = Vec::new();
+        let mut separators = Vec::new();
+        for (g, group) in Tool::GROUPS.iter().enumerate() {
+            if g > 0 {
+                let sep = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(1., SEPARATOR)));
+                sep.setBoxType(NSBoxType::Separator);
+                bar_body.addSubview(&sep);
+                separators.push((tools.len(), sep));
+            }
+            for tool in group.iter().copied() {
+                let index = Tool::all().position(|t| t == tool).unwrap_or(0) as isize;
+                let label = format!("{} ({})", tool.name(), tool.key().to_uppercase());
+                let b = match symbol(tool.symbol(), tool.name(), SYMBOL) {
+                    Some(image) => unsafe { NSButton::buttonWithImage_target_action(&image, Some(&target), Some(sel!(press:)), mtm) },
+                    None => unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(tool.name()), Some(&target), Some(sel!(press:)), mtm) },
+                };
+                b.setBezelStyle(NSBezelStyle::Toolbar);
+                b.setShowsBorderOnlyWhileMouseInside(true);
+                b.setTag(index);
+                b.setToolTip(Some(&NSString::from_str(&label)));
+                b.setAccessibilityLabel(Some(&NSString::from_str(tool.name())));
+                bar_body.addSubview(&b);
+                tools.push((tool, b));
+            }
+        }
+        let sep = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(1., SEPARATOR)));
+        sep.setBoxType(NSBoxType::Separator);
+        bar_body.addSubview(&sep);
+        separators.push((tools.len(), sep));
+        let model = unsafe {
+            NSButton::buttonWithTitle_target_action(&NSString::from_str("AI"), Some(&target), Some(sel!(press:)), mtm)
+        };
+        model.setBezelStyle(NSBezelStyle::Toolbar);
+        model.setShowsBorderOnlyWhileMouseInside(true);
+        model.setFont(Some(&NSFont::systemFontOfSize_weight(TITLE, unsafe { NSFontWeightMedium })));
+        if let Some(chevron) = symbol("chevron.up.chevron.down", "Choose", 10.) {
+            model.setImage(Some(&chevron));
+            model.setImagePosition(NSCellImagePosition::ImageTrailing);
+        }
+        model.setTag(MODEL);
+        model.setToolTip(Some(&NSString::from_str("The storyboard's AI: it redraws frames and makes projects from the board")));
+        bar_body.addSubview(&model);
+        let bar_root = slot_root(&bar_glass, mtm);
+        let bar = Rc::new(NativeControlSlot::new(&gpui, bar_root.clone()));
+
+        // The zoom pill: a fixed width that fits 1600 % in tabular figures.
+        let (zoom_glass, zoom_body) = glass(PILL / 2., mtm);
+        let zoom_button = title_button("100%", &target, sel!(zoomMenu:), mtm);
+        zoom_button.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(TITLE, unsafe { NSFontWeightMedium })));
+        zoom_button.setTitle(&NSString::from_str("1600%"));
+        zoom_button.sizeToFit();
+        let zoom_w = (zoom_button.frame().size.width + 2. * TITLE_PAD).ceil();
+        zoom_button.setTitle(&NSString::from_str("100%"));
+        zoom_button.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(zoom_w, PILL)));
+        zoom_button.setToolTip(Some(&NSString::from_str("Zoom")));
+        zoom_body.addSubview(&zoom_button);
+        let zoom_root = slot_root(&zoom_glass, mtm);
+        place_capsule(&zoom_root, &zoom_glass, &zoom_body, zoom_w, PILL);
+        let zoom = Rc::new(NativeControlSlot::new(&gpui, zoom_root));
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Zoom"));
+        menu.setAutoenablesItems(false);
+        for (title, key, shift, tag) in [
+            ("Zoom In", "=", false, ZOOM_IN),
+            ("Zoom Out", "-", false, ZOOM_OUT),
+            ("", "", false, 0),
+            ("Zoom to Fit", "1", true, ZOOM_FIT),
+            ("Zoom to Selection", "2", true, ZOOM_SELECTION),
+            ("Zoom to 100%", "0", false, ZOOM_ACTUAL),
+        ] {
+            if title.is_empty() {
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+                continue;
+            }
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(title),
+                    Some(sel!(press:)),
+                    &NSString::from_str(key),
+                )
+            };
+            item.setKeyEquivalentModifierMask(if shift { NSEventModifierFlags::Shift } else { NSEventModifierFlags::Command });
+            unsafe { item.setTarget(Some(&target)) };
+            item.setTag(tag);
+            menu.addItem(&item);
+        }
+        target.ivars().zoom_menu.replace(Some(menu));
+
+        // The Library button.
+        let (library_glass, library_body) = glass(PILL / 2., mtm);
+        let library_button = title_button("Library", &target, sel!(press:), mtm);
+        if let Some(folder) = symbol("folder", "Library", 15.) {
+            library_button.setImage(Some(&folder));
+            library_button.setImagePosition(NSCellImagePosition::ImageLeading);
+            library_button.setImageHugsTitle(true);
+        }
+        library_button.setTag(LIBRARY);
+        library_button.sizeToFit();
+        let library_w = (library_button.frame().size.width + 2. * TITLE_PAD).ceil();
+        library_button.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(library_w, PILL)));
+        library_body.addSubview(&library_button);
+        let library_root = slot_root(&library_glass, mtm);
+        place_capsule(&library_root, &library_glass, &library_body, library_w, PILL);
+        let library = Rc::new(NativeControlSlot::new(&gpui, library_root));
+
+        let mut chrome = Chrome {
+            bar,
+            zoom,
+            library,
+            bar_root,
+            bar_glass,
+            bar_body,
+            tools,
+            separators,
+            active,
+            model,
+            zoom_button,
+            bar_size: (0., BAR),
+            zoom_size: (zoom_w, PILL),
+            library_size: (library_w, PILL),
+            shown_tool: None,
+            shown_zoom: 100,
+            shown_model: String::new(),
+            bar_at: Rc::new(Cell::new(Bounds::default())),
+            _target: target,
+        };
+        chrome.layout_bar();
+        Some(chrome)
+    }
+
+    /// Lays the bar out left to right: the tool groups between separators,
+    /// then the AI after the last one.
+    fn layout_bar(&mut self) {
+        let mut x = PAD;
+        let mut first = true;
+        let mut sep = self.separators.iter().peekable();
+        for (i, (_, b)) in self.tools.iter().enumerate() {
+            if let Some((_, s)) = sep.next_if(|(at, _)| *at == i) {
+                x += GAP;
+                s.setFrame(NSRect::new(NSPoint::new(x, (BAR - SEPARATOR) / 2.), NSSize::new(1., SEPARATOR)));
+                x += 1.;
+            }
+            if !first {
+                x += GAP;
+            }
+            first = false;
+            b.setFrame(NSRect::new(NSPoint::new(x, PAD), NSSize::new(BUTTON, BUTTON)));
+            x += BUTTON;
+        }
+        if let Some((_, s)) = sep.next() {
+            x += GAP;
+            s.setFrame(NSRect::new(NSPoint::new(x, (BAR - SEPARATOR) / 2.), NSSize::new(1., SEPARATOR)));
+            x += 1. + GAP;
+        }
+        self.model.sizeToFit();
+        let w = (self.model.frame().size.width + 2. * (TITLE_PAD - GAP)).ceil();
+        self.model.setFrame(NSRect::new(NSPoint::new(x, PAD), NSSize::new(w, BUTTON)));
+        x += w + PAD;
+        self.bar_size = (x, BAR);
+        place_capsule(&self.bar_root, &self.bar_glass, &self.bar_body, x, BAR);
+        if let Some(tool) = self.shown_tool {
+            self.shown_tool = None;
+            self.show_tool(tool);
+        }
+    }
+
+    /// The active tool's fill moves under its button at once (tools switch
+    /// in 0 ms).
+    pub(crate) fn show_tool(&mut self, tool: Tool) {
+        if self.shown_tool == Some(tool) {
+            return;
+        }
+        self.shown_tool = Some(tool);
+        for (t, b) in &self.tools {
+            let on = *t == tool;
+            b.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+            if on {
+                self.active.setFrame(b.frame());
+                self.active.setHidden(false);
+            }
+        }
+    }
+
+    /// The zoom, a whole percent.
+    pub(crate) fn show_zoom(&mut self, zoom: f64) {
+        let percent = (zoom * 100.).round() as i64;
+        if percent == self.shown_zoom {
+            return;
+        }
+        self.shown_zoom = percent;
+        self.zoom_button.setTitle(&NSString::from_str(&format!("{percent}%")));
+    }
+
+    /// The storyboard's AI, by name.
+    pub(crate) fn show_model(&mut self, label: &str) {
+        if self.shown_model == label {
+            return;
+        }
+        self.shown_model = label.to_owned();
+        self.model.setTitle(&NSString::from_str(label));
+        self.model.setAccessibilityLabel(Some(&NSString::from_str(&format!("AI: {label}"))));
+        self.layout_bar();
+    }
+
+    /// The AI's button, in window points (where its chooser opens).
+    pub(crate) fn model_anchor(&self) -> Bounds<Pixels> {
+        let at = self.bar_at.get();
+        let f = self.model.frame();
+        let top = MARGIN + (self.bar_size.1 - (f.origin.y + f.size.height));
+        Bounds::new(
+            point(at.origin.x + px((MARGIN + f.origin.x) as f32), at.origin.y + px(top as f32)),
+            size(px(f.size.width as f32), px(f.size.height as f32)),
+        )
+    }
+}
+
+/// A native slot's place in the layout: GPUI sizes it and stages it where it
+/// is painted.
+fn slot(id: &'static str, slot: Rc<NativeControlSlot>, capsule: (f64, f64), at: Option<Rc<Cell<Bounds<Pixels>>>>) -> Stateful<Div> {
+    let (w, h) = ((capsule.0 + 2. * MARGIN) as f32, (capsule.1 + 2. * MARGIN) as f32);
+    div().id(id).w(px(w)).h(px(h)).flex_none().child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                if let Some(at) = &at {
+                    at.set(bounds);
+                }
+                slot.stage_alpha(1.);
+                match pm_shell::slot_stage::place(bounds, window.content_mask(), window) {
+                    pm_shell::slot_stage::Place::Window { bounds, clip, fade } => slot.stage_with_scroll_fade(bounds, clip, fade),
+                    pm_shell::slot_stage::Place::Region { id, bounds, clip } => slot.stage_in_region(id, bounds, clip),
+                }
+            },
+        )
+        .absolute()
+        .inset_0(),
+    )
+}
+
+impl Canvas {
+    /// The bar, the zoom pill and the Library button, floating over the board.
+    pub(crate) fn chrome_elements(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(chrome) = self.chrome.as_ref() else { return Vec::new() };
+        let edge = px((EDGE - MARGIN) as f32);
+        vec![
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(edge)
+                .flex()
+                .justify_center()
+                .child(slot("storyboard-tools", chrome.bar.clone(), chrome.bar_size, Some(chrome.bar_at.clone())))
+                .into_any_element(),
+            div()
+                .absolute()
+                .left(edge)
+                .bottom(edge)
+                .child(slot("storyboard-library", chrome.library.clone(), chrome.library_size, None))
+                .into_any_element(),
+            div()
+                .absolute()
+                .right(edge)
+                .bottom(edge)
+                .child(slot("storyboard-zoom", chrome.zoom.clone(), chrome.zoom_size, None))
+                .into_any_element(),
+        ]
+    }
+
+    /// Shows the canvas's state in the chrome: the tool, the zoom and the AI.
+    pub(crate) fn sync_chrome(&mut self, cx: &mut Context<Self>) {
+        let label = self.model_label(cx);
+        let (tool, zoom) = (self.tool, self.camera.zoom);
+        if let Some(chrome) = self.chrome.as_mut() {
+            chrome.show_tool(tool);
+            chrome.show_zoom(zoom);
+            chrome.show_model(&label);
+        }
+    }
+
+    /// The storyboard's AI as the bar names it: its own choice, or the one
+    /// its host would use.
+    fn model_label(&self, cx: &App) -> String {
+        let doc = self.board.read(cx).doc();
+        doc.model
+            .as_ref()
+            .map(|m| m.label.clone().unwrap_or_else(|| m.model.clone()))
+            .or_else(|| self.default_model.clone())
+            .unwrap_or_else(|| "Choose AI".into())
+    }
+
+    fn chrome_pressed(&mut self, tag: isize, cx: &mut Context<Self>) {
+        match tag {
+            MODEL => {
+                if let Some(chrome) = self.chrome.as_ref() {
+                    cx.emit(CanvasEvent::Model { anchor: chrome.model_anchor() });
+                }
+            }
+            LIBRARY => cx.emit(CanvasEvent::Library),
+            ZOOM_IN => self.zoom_step(false, cx),
+            ZOOM_OUT => self.zoom_step(true, cx),
+            ZOOM_FIT => self.zoom_fit(cx),
+            ZOOM_SELECTION => self.zoom_selection(cx),
+            ZOOM_ACTUAL => self.zoom_actual(cx),
+            index => {
+                if let Some(tool) = usize::try_from(index).ok().and_then(|i| Tool::all().nth(i)) {
+                    if tool == Tool::Arrow && self.tool == Tool::Arrow {
+                        self.toggle_arrow_style(cx);
+                    }
+                    self.set_tool(tool, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+}

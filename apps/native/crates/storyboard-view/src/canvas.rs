@@ -1,0 +1,628 @@
+//! The storyboard canvas: one GPUI element that paints the board at the
+//! display's rate and takes the pointer, the trackpad and the keyboard, with
+//! the board's Liquid Glass chrome floating over it. Every edit goes to the
+//! [`Board`] as ops, so undo, saving and agents see the same changes.
+use crate::{
+    board::{self, Author as By, Board},
+    camera::{Camera, Rect},
+    comments::{CommentField, Composing},
+    edit::TextEditor,
+    geometry::{self, P},
+    input::Gesture,
+    media::MediaCache,
+    paint::{self, Draft, Look, Painted, Scene, Sketches},
+    theme,
+    tool::Tool,
+};
+use gpui::{prelude::*, *};
+use pm_storyboard::{ArrowStyle, Author, Id, Op, View, geometry::Guide};
+use std::{collections::HashSet, path::PathBuf, time::Instant};
+
+/// What the canvas asks of its host.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CanvasEvent {
+    /// Redraw frame `id` with image generation.
+    Redraw(Id),
+    /// Make an image from a prompt and put it at a canvas point.
+    Generate { at: (f64, f64) },
+    /// The Library button.
+    Library,
+    /// The AI button in the bottom bar was pressed: its host opens its
+    /// chooser at `anchor` (window points) and sets the board's model.
+    Model { anchor: Bounds<Pixels> },
+    /// Something went wrong that the person should hear about.
+    Notice(String),
+}
+
+/// How long hover outlines take to leave.
+const HOVER_OUT: f64 = 0.12;
+/// Zoom steps by key or button: the factor and the time they take.
+pub const ZOOM_STEP: f64 = 1.25;
+const ZOOM_SECONDS: f64 = 0.18;
+/// The furthest out and in the board zooms (the brief's 5 % to 1600 %).
+pub const MIN_ZOOM: f64 = Camera::MIN_ZOOM;
+pub const MAX_ZOOM: f64 = Camera::MAX_ZOOM;
+/// The most clips that play at once (the largest on screen).
+const MAX_PLAYING: usize = 8;
+
+pub(crate) struct Hover {
+    pub id: Id,
+    pub left: Option<f64>,
+}
+
+pub(crate) struct ZoomTo {
+    from: Camera,
+    to: Camera,
+    start: f64,
+}
+
+pub struct Canvas {
+    pub(crate) board: Entity<Board>,
+    pub(crate) focus: FocusHandle,
+    pub(crate) camera: Camera,
+    /// The camera has been placed for the board (its saved view, or a fit).
+    placed: bool,
+    /// Where the canvas was last painted, in the window.
+    pub(crate) bounds: Bounds<Pixels>,
+    pub(crate) tool: Tool,
+    pub(crate) arrow_style: ArrowStyle,
+    pub(crate) selected: Vec<Id>,
+    pub(crate) hover: Option<Hover>,
+    pub(crate) sparkle_hover: Option<Id>,
+    /// The pointer a handle or element under it asks for (select tool).
+    pub(crate) hover_cursor: Option<CursorStyle>,
+    pub(crate) gesture: Option<Gesture>,
+    /// Space held: the hand, for as long as it is down.
+    pub(crate) space: bool,
+    pub(crate) draft: Option<Draft>,
+    pub(crate) guides: Vec<Guide>,
+    pub(crate) marquee: Option<Rect>,
+    pub(crate) drop_frame: Option<Id>,
+    pub(crate) magnets: Option<(Id, Option<pm_storyboard::Side>)>,
+    pub(crate) bind: Option<Id>,
+    pub(crate) sparkles: Vec<(Id, Bounds<Pixels>)>,
+    pub(crate) pins: Vec<(Id, Bounds<Pixels>)>,
+    pub(crate) media: MediaCache,
+    sketches: Sketches,
+    decoding: HashSet<(PathBuf, u32)>,
+    /// Clips the person paused: they stay paused until played again.
+    pub(crate) paused: HashSet<Id>,
+    pub(crate) playing: Vec<Id>,
+    pub(crate) editor: Option<TextEditor>,
+    pub(crate) open_comment: Option<Id>,
+    pub(crate) zoom_to: Option<ZoomTo>,
+    /// The sketch new strokes join while the draw tool stays picked.
+    pub(crate) sketch_into: Option<Id>,
+    /// Numbers each gesture, so its edits coalesce into one undo step.
+    pub(crate) gestures: u64,
+    /// Who the person is, for their comments.
+    pub(crate) person: Author,
+    pub(crate) chrome: Option<crate::chrome::Chrome>,
+    /// The AI the host would use when the board names none.
+    pub(crate) default_model: Option<String>,
+    /// The window's AppKit view, which native text views join.
+    pub(crate) host: Option<objc2::rc::Retained<objc2_app_kit::NSView>>,
+    pub(crate) comment_field: Option<CommentField>,
+    /// The comment being written, or the thread being replied to.
+    pub(crate) composing: Option<Composing>,
+    pub(crate) tokens: pm_design::Tokens,
+    /// Measures words off the paint (a hugging text's width as it is typed).
+    pub(crate) text_system: std::sync::Arc<WindowTextSystem>,
+    epoch: Instant,
+    _board: Subscription,
+}
+
+impl EventEmitter<CanvasEvent> for Canvas {}
+
+impl Focusable for Canvas {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Canvas {
+    pub fn new(board: Entity<Board>, tokens: pm_design::Tokens, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.subscribe(&board, |canvas, _, event: &board::Event, cx| {
+            if let board::Event::Changed { removed, created, author, .. } = event {
+                canvas.selected.retain(|id| !removed.contains(id));
+                if *author == By::Person && !created.is_empty() && canvas.gesture.is_none() {
+                    canvas.selected = created.clone();
+                }
+                if canvas.hover.as_ref().is_some_and(|h| removed.contains(&h.id)) {
+                    canvas.hover = None;
+                }
+            }
+            cx.notify();
+        });
+        let device = metal::Device::system_default();
+        let chrome = crate::chrome::Chrome::new(window, cx);
+        let comment_field = CommentField::new(window, cx);
+        Self {
+            board,
+            focus: cx.focus_handle(),
+            camera: Camera::default(),
+            placed: false,
+            bounds: Bounds::default(),
+            tool: Tool::Select,
+            arrow_style: ArrowStyle::Curved,
+            selected: Vec::new(),
+            hover: None,
+            sparkle_hover: None,
+            hover_cursor: None,
+            gesture: None,
+            space: false,
+            draft: None,
+            guides: Vec::new(),
+            marquee: None,
+            drop_frame: None,
+            magnets: None,
+            bind: None,
+            sparkles: Vec::new(),
+            pins: Vec::new(),
+            media: MediaCache::new(device.as_ref()),
+            sketches: Sketches::default(),
+            decoding: HashSet::new(),
+            paused: HashSet::new(),
+            playing: Vec::new(),
+            editor: None,
+            open_comment: None,
+            zoom_to: None,
+            sketch_into: None,
+            gestures: 0,
+            person: Author::person("You"),
+            chrome,
+            default_model: None,
+            host: crate::chrome::gpui_view(window),
+            comment_field,
+            composing: None,
+            tokens,
+            text_system: window.text_system().clone(),
+            epoch: Instant::now(),
+            _board: subscription,
+        }
+    }
+
+    pub fn board(&self) -> &Entity<Board> {
+        &self.board
+    }
+
+    /// The person's name on their comments.
+    pub fn set_person(&mut self, name: &str) {
+        if !name.trim().is_empty() {
+            self.person = Author::person(name.trim());
+        }
+    }
+
+    /// The AI the bar names when the board has chosen none (the one a
+    /// project made from it would get).
+    pub fn set_default_model(&mut self, label: Option<String>, cx: &mut Context<Self>) {
+        self.default_model = label;
+        cx.notify();
+    }
+
+    pub fn set_tokens(&mut self, tokens: pm_design::Tokens) {
+        self.tokens = tokens;
+    }
+
+    pub fn selection(&self) -> &[Id] {
+        &self.selected
+    }
+
+    pub fn tool(&self) -> Tool {
+        self.tool
+    }
+
+    /// The element whose text is being edited, and the text so far.
+    pub fn editing(&self) -> Option<(Id, &str)> {
+        self.editor.as_ref().map(|e| (e.id, e.value.as_str()))
+    }
+
+    /// The comment being written or replied to, if any.
+    pub fn composing(&self) -> bool {
+        self.composing.is_some()
+    }
+
+    pub fn camera(&self) -> Camera {
+        self.camera
+    }
+
+    /// Puts the view at `camera` at once (a bench, a test, a restored view).
+    pub fn set_camera(&mut self, camera: Camera, cx: &mut Context<Self>) {
+        self.zoom_to = None;
+        self.placed = true;
+        self.camera = Camera { zoom: camera.zoom.clamp(MIN_ZOOM, MAX_ZOOM), ..camera };
+        cx.notify();
+    }
+
+    pub(crate) fn now(&self) -> f64 {
+        self.epoch.elapsed().as_secs_f64()
+    }
+
+    /// Applies the person's `ops` as one undo step (or part of the step
+    /// `coalesce` names); a refusal is reported, never thrown.
+    pub(crate) fn apply(&mut self, ops: Vec<Op>, coalesce: Option<&str>, cx: &mut Context<Self>) -> Option<pm_storyboard::Change> {
+        let result = self.board.update(cx, |b, cx| b.apply(&ops, By::Person, coalesce, cx));
+        match result {
+            Ok(change) => Some(change),
+            Err(e) => {
+                cx.emit(CanvasEvent::Notice(e.to_string()));
+                None
+            }
+        }
+    }
+
+    pub(crate) fn seal(&mut self, cx: &mut Context<Self>) {
+        self.board.update(cx, |b, _| b.seal());
+    }
+
+    /// The canvas point under a window position.
+    pub(crate) fn canvas_point(&self, at: Point<Pixels>) -> P {
+        let x = f64::from(f32::from(at.x - self.bounds.origin.x));
+        let y = f64::from(f32::from(at.y - self.bounds.origin.y));
+        self.camera.to_canvas(x, y)
+    }
+
+    /// A window position for a canvas point.
+    pub(crate) fn window_point(&self, p: P) -> Point<Pixels> {
+        let (x, y) = self.camera.to_screen(p.0, p.1);
+        point(self.bounds.origin.x + px(x as f32), self.bounds.origin.y + px(y as f32))
+    }
+
+    pub(crate) fn view_size(&self) -> (f64, f64) {
+        (
+            f64::from(f32::from(self.bounds.size.width)),
+            f64::from(f32::from(self.bounds.size.height)),
+        )
+    }
+
+    /// Picks a tool; leaving the draw tool ends its sketch.
+    pub fn set_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
+        if self.tool == tool {
+            return;
+        }
+        if tool != Tool::Sketch {
+            self.sketch_into = None;
+        }
+        self.tool = tool;
+        self.magnets = None;
+        if tool != Tool::Select {
+            self.hover = None;
+        }
+        self.sync_chrome(cx);
+        cx.notify();
+    }
+
+    /// Keeps the board's saved view where the camera stands (not an undo step).
+    pub(crate) fn remember_view(&mut self, cx: &mut Context<Self>) {
+        let (w, h) = self.view_size();
+        if w <= 0. {
+            return;
+        }
+        let view = View {
+            x: self.camera.x + w / 2. / self.camera.zoom,
+            y: self.camera.y + h / 2. / self.camera.zoom,
+            zoom: self.camera.zoom,
+            ..Default::default()
+        };
+        self.board.update(cx, |b, cx| b.set_view(view, cx));
+    }
+
+    /// Zooms by `factor` about a point in the view, at once (a pinch or a
+    /// wheel step follows the fingers without easing).
+    pub(crate) fn zoom_about(&mut self, at: (f64, f64), factor: f64, cx: &mut Context<Self>) {
+        self.zoom_to = None;
+        let target = (self.camera.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.camera.zoom_about(at.0, at.1, target / self.camera.zoom);
+        self.sync_chrome(cx);
+        cx.notify();
+    }
+
+    /// Moves the camera to `to` over 180 ms (keys and buttons).
+    pub(crate) fn glide(&mut self, to: Camera, cx: &mut Context<Self>) {
+        self.zoom_to = Some(ZoomTo { from: self.camera, to, start: self.now() });
+        cx.notify();
+    }
+
+    /// Zooms in or out a step about the view's centre.
+    pub fn zoom_step(&mut self, out: bool, cx: &mut Context<Self>) {
+        let (w, h) = self.view_size();
+        let base = self.zoom_to.as_ref().map_or(self.camera, |z| z.to);
+        let mut to = base;
+        let factor = if out { 1. / ZOOM_STEP } else { ZOOM_STEP };
+        let target = (base.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        to.zoom_about(w / 2., h / 2., target / base.zoom);
+        self.glide(to, cx);
+    }
+
+    /// 100 %, about the view's centre.
+    pub fn zoom_actual(&mut self, cx: &mut Context<Self>) {
+        let (w, h) = self.view_size();
+        let mut to = self.camera;
+        to.zoom_about(w / 2., h / 2., 1. / self.camera.zoom);
+        self.glide(to, cx);
+    }
+
+    /// Everything on the board in view (or 100 % at the origin when it is empty).
+    pub fn zoom_fit(&mut self, cx: &mut Context<Self>) {
+        let content = geometry::content(self.board.read(cx).doc());
+        self.fit(content, cx);
+    }
+
+    /// The selection in view.
+    pub fn zoom_selection(&mut self, cx: &mut Context<Self>) {
+        let doc = self.board.read(cx).doc();
+        let content = geometry::union(doc, &self.selected).or_else(|| geometry::content(doc));
+        self.fit(content, cx);
+    }
+
+    fn fit(&mut self, content: Option<Rect>, cx: &mut Context<Self>) {
+        let (w, h) = self.view_size();
+        let to = match content {
+            Some(r) => Camera::fit(&r, w, h, theme::FIT_MARGIN, 1.),
+            None => Camera { x: -w / 2., y: -h / 2., zoom: 1. },
+        };
+        self.glide(to, cx);
+    }
+
+    /// Places the camera for the board the first time it is drawn: where it
+    /// was left, or round everything on it.
+    fn place(&mut self, cx: &App) {
+        if self.placed {
+            return;
+        }
+        let (w, h) = self.view_size();
+        if w <= 0. || h <= 0. {
+            return;
+        }
+        self.placed = true;
+        let doc = self.board.read(cx).doc();
+        let view = &doc.view;
+        let fresh = view.x == 0. && view.y == 0. && (view.zoom - 1.).abs() < 1e-9;
+        self.camera = match geometry::content(doc) {
+            Some(content) if fresh => Camera::fit(&content, w, h, theme::FIT_MARGIN, 1.),
+            _ => {
+                let zoom = view.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+                Camera { x: view.x - w / 2. / zoom, y: view.y - h / 2. / zoom, zoom }
+            }
+        };
+    }
+
+    fn step_animation(&mut self, window: &mut Window) {
+        let Some(z) = &self.zoom_to else { return };
+        let t = ((self.now() - z.start) / ZOOM_SECONDS).clamp(0., 1.);
+        let e = ease(t);
+        let lerp = |a: f64, b: f64| a + (b - a) * e;
+        let zoom = (z.from.zoom.ln() + (z.to.zoom.ln() - z.from.zoom.ln()) * e).exp();
+        let (w, h) = self.view_size();
+        let cx_ = lerp(z.from.x + w / 2. / z.from.zoom, z.to.x + w / 2. / z.to.zoom);
+        let cy_ = lerp(z.from.y + h / 2. / z.from.zoom, z.to.y + h / 2. / z.to.zoom);
+        self.camera = Camera { x: cx_ - w / 2. / zoom, y: cy_ - h / 2. / zoom, zoom };
+        if t >= 1. {
+            self.camera = z.to;
+            self.zoom_to = None;
+        } else {
+            window.request_animation_frame();
+        }
+    }
+
+    /// The hover outline's strength now (it leaves over 120 ms).
+    fn hover_strength(&self, window: &mut Window) -> Option<(Id, f32)> {
+        let h = self.hover.as_ref()?;
+        match h.left {
+            None => Some((h.id, 1.)),
+            Some(left) => {
+                let t = (self.now() - left) / HOVER_OUT;
+                if t >= 1. {
+                    return None;
+                }
+                window.request_animation_frame();
+                Some((h.id, (1. - t) as f32))
+            }
+        }
+    }
+
+    /// After a paint: decodes the pictures it asked for and plays the clips
+    /// it found on screen.
+    fn painted(&mut self, painted: Painted, window: &mut Window, cx: &mut Context<Self>) {
+        self.sparkles = painted.sparkles;
+        self.pins = painted.pins;
+        for (path, bucket) in painted.decode {
+            if !self.decoding.insert((path.clone(), bucket)) {
+                continue;
+            }
+            cx.spawn(async move |this, cx| {
+                let decoded = cx
+                    .background_spawn({
+                        let path = path.clone();
+                        async move { crate::media::decode(&path, bucket) }
+                    })
+                    .await;
+                let _ = this.update(cx, |c, cx| {
+                    c.decoding.remove(&(path.clone(), bucket));
+                    c.media.finish(path, bucket, decoded);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        let mut footage = painted.footage;
+        footage.retain(|(id, _, _, size)| size.0 >= theme::BADGE_FROM as u32 && !self.paused.contains(id));
+        footage.sort_by(|a, b| b.2.total_cmp(&a.2));
+        footage.truncate(MAX_PLAYING);
+        let wanted: Vec<Id> = footage.iter().map(|f| f.0).collect();
+        for id in self.playing.clone() {
+            if !wanted.contains(&id) {
+                self.media.pause(id);
+            }
+        }
+        for (id, path, _, size) in &footage {
+            self.media.play(*id, path, *size);
+        }
+        self.playing = wanted;
+        if !self.playing.is_empty() {
+            window.request_animation_frame();
+        }
+        for image in self.media.take_retired() {
+            let _ = window.drop_image(image);
+        }
+    }
+
+    /// Plays or pauses clip `id`; the person's choice holds until they
+    /// change it.
+    pub(crate) fn toggle_play(&mut self, id: Id, cx: &mut Context<Self>) {
+        if !self.paused.remove(&id) {
+            self.paused.insert(id);
+            self.media.pause(id);
+        }
+        cx.notify();
+    }
+
+    /// The pointer over the canvas now.
+    fn cursor(&self) -> CursorStyle {
+        if self.space || matches!(self.gesture, Some(Gesture::Pan { .. })) {
+            return if matches!(self.gesture, Some(Gesture::Pan { .. })) { CursorStyle::ClosedHand } else { CursorStyle::OpenHand };
+        }
+        if let Some(g) = &self.gesture {
+            if let Some(c) = g.cursor() {
+                return c;
+            }
+        }
+        if self.tool == Tool::Select {
+            if self.sparkle_hover.is_some() {
+                return CursorStyle::PointingHand;
+            }
+            if let Some(c) = self.hover_cursor {
+                return c;
+            }
+        }
+        self.tool.cursor(false)
+    }
+
+    fn paint_canvas(this: &Entity<Self>, bounds: Bounds<Pixels>, hitbox: &Hitbox, window: &mut Window, cx: &mut App) {
+        this.update(cx, |c, cx| {
+            c.bounds = bounds;
+            c.place(cx);
+            let doc = c.board.read(cx).shared();
+            let hover = c.hover_strength(window);
+            let editing = c.editor.as_ref().map(|e| e.id);
+            let mut painted = Painted::default();
+            let scene = Scene { doc: &doc, camera: c.camera, origin: bounds.origin, size: bounds.size };
+            window.with_content_mask(Some(paint::mask(bounds)), |window| {
+                window.paint_quad(PaintQuad::new(bounds).background(theme::hex(theme::CANVAS, 1.)));
+                let look = Look {
+                    selected: &c.selected,
+                    editing,
+                    drop_frame: c.drop_frame,
+                    hover,
+                    sparkle_hover: c.sparkle_hover,
+                    marquee: c.marquee,
+                    guides: &c.guides,
+                    draft: c.draft.as_ref(),
+                    magnets: c.magnets,
+                    bind: c.bind,
+                    comments: true,
+                    open_comment: c.open_comment,
+                    playing: &c.playing,
+                    hint: doc.elements().is_empty() && c.tool == Tool::Select && c.gesture.is_none(),
+                };
+                paint::board(&scene, &look, &mut c.media, &mut c.sketches, &mut painted, window, cx);
+                if let Some(editor) = c.editor.as_mut() {
+                    editor.paint(&scene, window, cx);
+                }
+                paint::overlay(&scene, &look, &mut painted, window, cx);
+            });
+            c.sketches.retain(&doc);
+            window.set_cursor_style(c.cursor(), hitbox);
+            c.painted(painted, window, cx);
+            c.fit_edited(cx);
+        });
+        let entity = this.clone();
+        let hb = hitbox.clone();
+        window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && hb.is_hovered(window) {
+                entity.update(cx, |c, cx| c.mouse_down(e, window, cx));
+            }
+        });
+        let entity = this.clone();
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble {
+                entity.update(cx, |c, cx| c.mouse_move(e, window, cx));
+            }
+        });
+        let entity = this.clone();
+        window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble {
+                entity.update(cx, |c, cx| c.mouse_up(e, window, cx));
+            }
+        });
+        let entity = this.clone();
+        let hb = hitbox.clone();
+        window.on_mouse_event(move |e: &ScrollWheelEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && hb.is_hovered(window) {
+                entity.update(cx, |c, cx| c.scroll(e, window, cx));
+            }
+        });
+        let entity = this.clone();
+        let hb = hitbox.clone();
+        window.on_mouse_event(move |e: &PinchEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && hb.is_hovered(window) {
+                entity.update(cx, |c, cx| c.pinch(e, window, cx));
+            }
+        });
+    }
+}
+
+impl Render for Canvas {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.step_animation(window);
+        self.sync_chrome(cx);
+        let entity = cx.entity();
+        let chrome = self.chrome_elements(window, cx);
+        let comment = self.comment_element(window, cx);
+        div()
+            .id("storyboard-canvas")
+            .key_context("Storyboard")
+            .track_focus(&self.focus)
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .on_key_down(cx.listener(Self::key_down))
+            .on_key_up(cx.listener(Self::key_up))
+            .on_modifiers_changed(cx.listener(Self::modifiers_changed))
+            .on_drop(cx.listener(|c, paths: &ExternalPaths, window, cx| c.drop_paths(paths.paths(), window, cx)))
+            .child(
+                gpui::canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                    move |bounds, hitbox, window, cx| Self::paint_canvas(&entity, bounds, &hitbox, window, cx),
+                )
+                .absolute()
+                .size_full(),
+            )
+            .children(comment)
+            .children(chrome)
+    }
+}
+
+/// cubic-bezier(0.2, 0, 0, 1): quick away, long settle.
+pub fn ease(t: f64) -> f64 {
+    let (x1, y1, x2, y2) = (0.2, 0., 0., 1.);
+    let bez = |t: f64, a: f64, b: f64| 3. * (1. - t).powi(2) * t * a + 3. * (1. - t) * t * t * b + t.powi(3);
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..32 {
+        let mid = (lo + hi) / 2.;
+        if bez(mid, x1, x2) < t { lo = mid } else { hi = mid }
+    }
+    bez((lo + hi) / 2., y1, y2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ease;
+
+    #[test]
+    fn the_zoom_curve_leaves_quickly_and_settles_at_its_end() {
+        assert!(ease(0.).abs() < 1e-6);
+        assert!((ease(1.) - 1.).abs() < 1e-6);
+        assert!(ease(0.25) > 0.5);
+    }
+}

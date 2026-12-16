@@ -1,0 +1,571 @@
+//! The real storyboard canvas in a window of its own: a storyboard file, or
+//! a board generated under load (hundreds of stills, clips playing inline,
+//! frames, notes, arrows and strokes). With a motion it drives the view on
+//! its own every frame for P-FEEL to time (`PM_FEEL_TRACE=<file>`).
+//!
+//!   storyboard-canvas [--open <file>] [--generate <file>] [--images <dir>]
+//!                     [--clips <dir>] [--stills 300] [--footage 12]
+//!                     [--motion none|tour|pan|zoom|still] [--seconds 12]
+//!                     [--warmup 3] [--control <fifo>] [--background]
+//!
+//! With `--control` a test drives it as a person would (see `control`);
+//! `--background` leaves the app the person is using in front. The folders
+//! a generated board takes its stills and clips from default to
+//! `PM_STORYBOARD_IMAGES` and `PM_STORYBOARD_CLIPS`.
+use gpui::{prelude::*, *};
+use pm_storyboard::{
+    Arrow, ArrowStyle, Color, Document, Element, End, Footage, Frame, Image, Kind, Media, Note, NoteColor, Op,
+    Sketch, Stroke, Text,
+};
+use pm_storyboard_view::{
+    Board, Canvas, CanvasEvent,
+    camera::{Camera, Rect},
+    video,
+};
+use std::path::{Path, PathBuf};
+
+struct Args {
+    open: Option<PathBuf>,
+    generate: Option<PathBuf>,
+    images: PathBuf,
+    clips: PathBuf,
+    stills: usize,
+    footage: usize,
+    motion: String,
+    seconds: f64,
+    warmup: f64,
+    control: Option<PathBuf>,
+    background: bool,
+}
+
+fn args() -> Args {
+    let dir = |name: &str| std::env::var_os(name).map(PathBuf::from).unwrap_or_default();
+    let mut a = Args {
+        open: None,
+        generate: None,
+        images: dir("PM_STORYBOARD_IMAGES"),
+        clips: dir("PM_STORYBOARD_CLIPS"),
+        stills: 300,
+        footage: 12,
+        motion: "none".into(),
+        seconds: 12.,
+        warmup: 3.,
+        control: None,
+        background: false,
+    };
+    let mut v: Vec<String> = std::env::args().collect();
+    if let Some(at) = v.iter().position(|a| a == "--background") {
+        a.background = true;
+        v.remove(at);
+    }
+    let mut i = 1;
+    while i + 1 < v.len() {
+        let value = v[i + 1].clone();
+        match v[i].as_str() {
+            "--open" => a.open = Some(value.into()),
+            "--generate" => a.generate = Some(value.into()),
+            "--images" => a.images = value.into(),
+            "--clips" => a.clips = value.into(),
+            "--stills" => a.stills = value.parse().unwrap_or(a.stills),
+            "--footage" => a.footage = value.parse().unwrap_or(a.footage),
+            "--motion" => a.motion = value,
+            "--seconds" => a.seconds = value.parse().unwrap_or(a.seconds),
+            "--warmup" => a.warmup = value.parse().unwrap_or(a.warmup),
+            "--control" => a.control = Some(value.into()),
+            _ => {}
+        }
+        i += 2;
+    }
+    a
+}
+
+fn files(dir: &Path, exts: &[&str]) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|d| {
+            d.filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| exts.contains(&e.to_ascii_lowercase().as_str())))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// A board like Jude's reference: masonry columns of stills with clips
+/// among them, frames round a few groups, notes, text, arrows and strokes.
+fn generate(images: &[PathBuf], clips: &[PathBuf], stills: usize, footage: usize) -> Document {
+    const COLUMNS: usize = 14;
+    const W: f64 = 240.;
+    const GAP: f64 = 16.;
+    let mut doc = Document::new("Load test");
+    let mut tops = [0f64; COLUMNS];
+    let mut ops = Vec::new();
+    let mut ids = Vec::new();
+    let sizes: Vec<Option<(u32, u32)>> = clips.iter().map(|c| video::natural_size(c)).collect();
+    let mut clip = 0;
+    for n in 0..stills + footage {
+        let column = (0..COLUMNS).min_by(|a, b| tops[*a].total_cmp(&tops[*b])).unwrap_or(0);
+        let x = column as f64 * (W + GAP);
+        let id = doc.fresh_id();
+        let (kind, h) = if clip < footage && !clips.is_empty() && n % ((stills + footage) / footage.max(1)).max(1) == 3 {
+            let c = clip % clips.len();
+            clip += 1;
+            let size = sizes[c];
+            let mut media = Media::new(clips[c].to_string_lossy());
+            media.width = size.map(|s| s.0);
+            media.height = size.map(|s| s.1);
+            let h = size.map_or(W * 9. / 16., |(w, h)| W * f64::from(h) / f64::from(w));
+            (Kind::Footage(Footage { media, ..Default::default() }), h)
+        } else if n % 29 == 11 {
+            let k = Note { text: "Open on the skyline, hold two beats, then cut on the downbeat.".into(), color: [NoteColor::Yellow, NoteColor::Gray, NoteColor::Blue][n % 3] };
+            (Kind::Note(k), W * 0.8)
+        } else if images.is_empty() {
+            continue;
+        } else {
+            let path = &images[n % images.len()];
+            let size = image::image_dimensions(path).ok();
+            let mut media = Media::new(path.to_string_lossy());
+            media.width = size.map(|s| s.0);
+            media.height = size.map(|s| s.1);
+            let aspect = [0.5625, 1.25, 1.0, 1.333, 0.8, 1.5, 0.5625, 1.777][n % 8];
+            (Kind::Image(Image { media, generated: None }), W / aspect)
+        };
+        ops.push(Op::Add { element: Element::new(id, x, tops[column], W, h, kind), index: None });
+        ids.push((id, x, tops[column], h));
+        tops[column] += h + GAP;
+    }
+    doc.apply(&ops).expect("tiles");
+    let mut more = Vec::new();
+    for (i, f) in [(0usize, "Opening"), (5, "The ride"), (10, "Ending")] {
+        let x = i as f64 * (W + GAP) - 24.;
+        let id = doc.fresh_id();
+        let frame = Element::new(id, x, -24., 3. * (W + GAP) + 32., 900., Kind::Frame(Frame { title: f.into(), ..Default::default() }));
+        more.push(Op::Add { element: frame, index: Some(0) });
+    }
+    for w in ids.windows(2).step_by(37).take(8) {
+        let id = doc.fresh_id();
+        let k = Kind::Arrow(Arrow { from: End::element(w[0].0), to: End::element(w[1].0), style: ArrowStyle::Curved, label: None, color: None });
+        more.push(Op::Add { element: Element::new(id, 0., 0., 0., 0., k), index: None });
+    }
+    let bottom = tops.iter().copied().fold(0., f64::max);
+    for s in 0..6 {
+        let id = doc.fresh_id();
+        let points: Vec<[f64; 3]> = (0..60).map(|k| {
+            let t = k as f64 / 59.;
+            [t * 400., 60. + (t * 9. + s as f64).sin() * 50., 0.5]
+        }).collect();
+        let stroke = Stroke { points, color: Color(0xFFFFFF), width: 2., extra: Default::default() };
+        let k = Kind::Sketch(Sketch { strokes: vec![stroke], ..Default::default() });
+        more.push(Op::Add { element: Element::new(id, s as f64 * 560., bottom + 80., 400., 120., k), index: None });
+    }
+    let id = doc.fresh_id();
+    let title = Text { text: "Powermove Storyboard: Ent".into(), size: 40., ..Default::default() };
+    more.push(Op::Add { element: Element::new(id, 0., -140., 900., 52., Kind::Text(title)), index: None });
+    doc.apply(&more).expect("frames, arrows and strokes");
+    doc
+}
+
+struct Driver {
+    canvas: Entity<Canvas>,
+    content: Rect,
+    motion: String,
+    seconds: f64,
+    warmup: f64,
+    began: Option<f64>,
+    frames: u64,
+}
+
+impl Driver {
+    fn camera_at(&self, t: f64, width: f64, height: f64) -> Camera {
+        let fit = Camera::fit(&self.content, width, height, 48., 1.);
+        let cx = self.content.x + self.content.w / 2.;
+        let cy = self.content.y + self.content.h / 2.;
+        let (zoom, x, y) = match self.motion.as_str() {
+            "still" => (fit.zoom * 2.5, cx, cy),
+            "pan" => (fit.zoom * 3., cx + (t * 0.7).sin() * self.content.w * 0.35, cy + (t * 0.53).cos() * self.content.h * 0.35),
+            "zoom" => (fit.zoom * (1. + 7. * (0.5 - 0.5 * (t * 0.9).cos())), cx, cy),
+            _ => (
+                fit.zoom * (1. + 5. * (0.5 - 0.5 * (t * 0.45).cos())),
+                cx + (t * 0.31).sin() * self.content.w * 0.3,
+                cy + (t * 0.23).cos() * self.content.h * 0.3,
+            ),
+        };
+        Camera { x: x - width / 2. / zoom, y: y - height / 2. / zoom, zoom }
+    }
+}
+
+impl Render for Driver {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.motion != "none" {
+            let at = video::now();
+            let began = *self.began.get_or_insert(at);
+            let t = at - began;
+            let size = window.viewport_size();
+            let camera = self.camera_at(t, f64::from(f32::from(size.width)), f64::from(f32::from(size.height)));
+            self.canvas.update(cx, |c, cx| c.set_camera(camera, cx));
+            gpui_apple::feel::note_now("bench");
+            self.frames += 1;
+            if t > self.seconds + self.warmup {
+                println!("STORYBOARD_CANVAS frames {} seconds {:.2} motion {}", self.frames, t, self.motion);
+                cx.quit();
+            }
+            window.request_animation_frame();
+        }
+        div().size_full().child(self.canvas.clone())
+    }
+}
+
+/// A test's input, a line at a time from a FIFO, sent through AppKit to the
+/// window as the system sends a person's. Points are the window's, top-down
+/// as GPUI's; `mods` are `shift`, `alt`, `cmd` and `ctrl` joined by `+`.
+///
+///   click x y [mods]    double x y [mods]    drag x1 y1 x2 y2 [mods] [steps]
+///   down x y [mods]     move x y             up x y
+///   key cmd+shift+z     keydown space        keyup space      type some text
+///   wait ms             shot file.png        state            sync token     quit
+///
+/// Each line is answered on stdout as `CONTROL <line> -> <result>`.
+mod control {
+    use gpui::*;
+    use objc2::rc::Retained;
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow};
+    use objc2_foundation::{NSPoint, NSProcessInfo, NSString};
+    use pm_storyboard_view::Canvas;
+    use std::io::BufRead;
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// The window GPUI draws into.
+    pub fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return None };
+        let view: Retained<NSView> = unsafe { Retained::retain(handle.ns_view.as_ptr().cast())? };
+        view.window()
+    }
+
+    /// Lines written to the FIFO at `path`, from every writer in turn.
+    pub fn listen(path: &Path) -> async_channel::Receiver<String> {
+        let _ = std::fs::remove_file(path);
+        if !std::process::Command::new("/usr/bin/mkfifo").arg(path).status().is_ok_and(|s| s.success()) {
+            eprintln!("couldn't make the FIFO {}", path.display());
+        }
+        let (tx, rx) = async_channel::unbounded();
+        let path = path.to_owned();
+        std::thread::spawn(move || {
+            while let Ok(file) = std::fs::File::open(&path) {
+                for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+                    if tx.send_blocking(line).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        rx
+    }
+
+    fn flags(words: &[&str]) -> NSEventModifierFlags {
+        let mut f = NSEventModifierFlags::empty();
+        for w in words.iter().flat_map(|w| w.split('+')) {
+            match w {
+                "shift" => f |= NSEventModifierFlags::Shift,
+                "cmd" => f |= NSEventModifierFlags::Command,
+                "alt" => f |= NSEventModifierFlags::Option,
+                "ctrl" => f |= NSEventModifierFlags::Control,
+                _ => {}
+            }
+        }
+        f
+    }
+
+    fn now() -> f64 {
+        NSProcessInfo::processInfo().systemUptime()
+    }
+
+    /// A mouse event at window point (`x`, `y`), posted to the app's queue
+    /// as the system posts a person's.
+    fn mouse(window: &NSWindow, kind: NSEventType, x: f64, y: f64, flags: NSEventModifierFlags, clicks: isize) {
+        let Some(height) = window.contentView().map(|v| v.frame().size.height) else { return };
+        let pressure = if matches!(kind, NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged) { 1. } else { 0. };
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind,
+            NSPoint::new(x, height - y),
+            flags,
+            now(),
+            window.windowNumber(),
+            None,
+            0,
+            clicks,
+            pressure,
+        );
+        if let Some(event) = event {
+            window.postEvent_atStart(&event, false);
+        }
+    }
+
+    /// A key's code on an ANSI keyboard and what it types.
+    fn code(name: &str) -> Option<(u16, String)> {
+        const KEYS: [(&str, u16); 47] = [
+            ("a", 0), ("s", 1), ("d", 2), ("f", 3), ("h", 4), ("g", 5), ("z", 6), ("x", 7), ("c", 8), ("v", 9),
+            ("b", 11), ("q", 12), ("w", 13), ("e", 14), ("r", 15), ("y", 16), ("t", 17), ("1", 18), ("2", 19),
+            ("3", 20), ("4", 21), ("6", 22), ("5", 23), ("=", 24), ("9", 25), ("7", 26), ("-", 27), ("8", 28),
+            ("0", 29), ("]", 30), ("o", 31), ("u", 32), ("[", 33), ("i", 34), ("p", 35), ("l", 37), ("j", 38),
+            ("'", 39), ("k", 40), (";", 41), ("\\", 42), (",", 43), ("/", 44), ("n", 45), ("m", 46), (".", 47),
+            ("`", 50),
+        ];
+        let named = |c: u32| char::from_u32(c).map(String::from);
+        if let Some((k, c)) = KEYS.iter().find(|(k, _)| *k == name) {
+            return Some((*c, (*k).to_owned()));
+        }
+        match name {
+            "enter" | "return" => Some((36, "\r".into())),
+            "tab" => Some((48, "\t".into())),
+            "space" => Some((49, " ".into())),
+            "backspace" => Some((51, named(0x7f)?)),
+            "escape" => Some((53, named(0x1b)?)),
+            "delete" => Some((117, named(0xF728)?)),
+            "left" => Some((123, named(0xF702)?)),
+            "right" => Some((124, named(0xF703)?)),
+            "down" => Some((125, named(0xF701)?)),
+            "up" => Some((126, named(0xF700)?)),
+            _ => None,
+        }
+    }
+
+    fn shifted(c: &str) -> String {
+        const PAIRS: [(&str, &str); 21] = [
+            ("1", "!"), ("2", "@"), ("3", "#"), ("4", "$"), ("5", "%"), ("6", "^"), ("7", "&"), ("8", "*"),
+            ("9", "("), ("0", ")"), ("-", "_"), ("=", "+"), ("[", "{"), ("]", "}"), (";", ":"), ("'", "\""),
+            (",", "<"), (".", ">"), ("/", "?"), ("`", "~"), ("\\", "|"),
+        ];
+        PAIRS.iter().find(|(k, _)| *k == c).map_or_else(|| c.to_uppercase(), |(_, s)| (*s).to_owned())
+    }
+
+    /// Presses or releases `chord` in `window` as AppKit hands the person's:
+    /// a Command chord is offered as a key equivalent first.
+    fn key(window: &NSWindow, chord: &str, kinds: &[NSEventType]) -> Result<bool, String> {
+        let chord = chord.to_ascii_lowercase();
+        let parts: Vec<&str> = chord.split('+').collect();
+        let (name, mods) = parts.split_last().ok_or("no key")?;
+        let mut flags = flags(mods);
+        let (code, plain) = code(name).ok_or_else(|| format!("unknown key {name}"))?;
+        let typed = if flags.contains(NSEventModifierFlags::Shift) { shifted(&plain) } else { plain };
+        if typed.chars().next().is_some_and(|c| ('\u{F700}'..='\u{F8FF}').contains(&c)) {
+            flags |= NSEventModifierFlags::Function;
+            if (123..=126).contains(&code) {
+                flags |= NSEventModifierFlags::NumericPad;
+            }
+        }
+        let chars = NSString::from_str(&typed);
+        let mut taken = false;
+        for &kind in kinds {
+            let Some(event) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                kind, NSPoint::ZERO, flags, now(), window.windowNumber(), None, &chars, &chars, false, code,
+            ) else {
+                continue;
+            };
+            if kind == NSEventType::KeyDown && flags.contains(NSEventModifierFlags::Command) && window.performKeyEquivalent(&event) {
+                taken = true;
+                continue;
+            }
+            if !(taken && kind == NSEventType::KeyUp) {
+                window.sendEvent(&event);
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Types `text` a character at a time into what holds the keyboard.
+    fn type_text(window: &NSWindow, text: &str) {
+        for ch in text.chars() {
+            let s = ch.to_string();
+            let lower = s.to_lowercase();
+            let code = code(&lower).map_or(0, |c| c.0);
+            let flags = if ch.is_uppercase() { NSEventModifierFlags::Shift } else { NSEventModifierFlags::empty() };
+            let chars = NSString::from_str(&s);
+            for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
+                if let Some(event) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                    kind, NSPoint::ZERO, flags, now(), window.windowNumber(), None, &chars, &chars, false, code,
+                ) {
+                    window.sendEvent(&event);
+                }
+            }
+        }
+    }
+
+    fn state(canvas: &Entity<Canvas>, cx: &App) -> serde_json::Value {
+        let c = canvas.read(cx);
+        let board = c.board().read(cx);
+        let doc = board.doc();
+        let cam = c.camera();
+        let selected: Vec<serde_json::Value> = c
+            .selection()
+            .iter()
+            .filter_map(|id| doc.element(*id))
+            .map(|e| serde_json::json!({ "id": e.id.to_string(), "kind": e.kind.name(), "x": e.x, "y": e.y, "w": e.w, "h": e.h, "frame": e.frame.map(|f| f.to_string()) }))
+            .collect();
+        serde_json::json!({
+            "tool": format!("{:?}", c.tool()),
+            "elements": doc.elements().len(),
+            "selected": selected,
+            "camera": [cam.x, cam.y, cam.zoom],
+            "editing": c.editing().map(|(id, text)| serde_json::json!({ "id": id.to_string(), "text": text })),
+            "composing": c.composing(),
+            "undo": board.can_undo(),
+            "redo": board.can_redo(),
+            "saved": board.save_error().is_none(),
+        })
+    }
+
+    async fn pause(cx: &mut AsyncApp, ms: u64) {
+        cx.background_executor().timer(Duration::from_millis(ms)).await;
+    }
+
+    pub async fn run(rx: async_channel::Receiver<String>, window: Retained<NSWindow>, canvas: Entity<Canvas>, cx: &mut AsyncApp) {
+        while let Ok(line) = rx.recv().await {
+            let w: Vec<&str> = line.split_whitespace().collect();
+            let n = |i: usize| w.get(i).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.);
+            let rest = |i: usize| w.get(i..).unwrap_or(&[]).to_vec();
+            let out: Result<String, String> = match w.first().copied().unwrap_or("") {
+                "click" | "double" => {
+                    let f = flags(&rest(3));
+                    for clicks in 1..=if w[0] == "double" { 2 } else { 1 } {
+                        mouse(&window, NSEventType::LeftMouseDown, n(1), n(2), f, clicks);
+                        mouse(&window, NSEventType::LeftMouseUp, n(1), n(2), f, clicks);
+                        pause(cx, 40).await;
+                    }
+                    pause(cx, 60).await;
+                    Ok("ok".into())
+                }
+                "down" => {
+                    mouse(&window, NSEventType::LeftMouseDown, n(1), n(2), flags(&rest(3)), 1);
+                    pause(cx, 30).await;
+                    Ok("ok".into())
+                }
+                "move" => {
+                    mouse(&window, NSEventType::LeftMouseDragged, n(1), n(2), flags(&rest(3)), 1);
+                    pause(cx, 16).await;
+                    Ok("ok".into())
+                }
+                "hover" => {
+                    mouse(&window, NSEventType::MouseMoved, n(1), n(2), flags(&rest(3)), 0);
+                    pause(cx, 30).await;
+                    Ok("ok".into())
+                }
+                "up" => {
+                    mouse(&window, NSEventType::LeftMouseUp, n(1), n(2), flags(&rest(3)), 1);
+                    pause(cx, 60).await;
+                    Ok("ok".into())
+                }
+                "drag" => {
+                    let f = flags(&rest(5));
+                    let steps = w.iter().skip(5).find_map(|s| s.parse::<usize>().ok()).unwrap_or(16).max(1);
+                    let (x1, y1, x2, y2) = (n(1), n(2), n(3), n(4));
+                    mouse(&window, NSEventType::LeftMouseDown, x1, y1, f, 1);
+                    pause(cx, 30).await;
+                    for i in 1..=steps {
+                        let t = i as f64 / steps as f64;
+                        mouse(&window, NSEventType::LeftMouseDragged, x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, f, 1);
+                        pause(cx, 12).await;
+                    }
+                    mouse(&window, NSEventType::LeftMouseUp, x2, y2, f, 1);
+                    pause(cx, 80).await;
+                    Ok("ok".into())
+                }
+                "key" => {
+                    let r = key(&window, w.get(1).copied().unwrap_or(""), &[NSEventType::KeyDown, NSEventType::KeyUp]);
+                    pause(cx, 50).await;
+                    r.map(|taken| if taken { "equivalent".into() } else { "ok".into() })
+                }
+                "keydown" => key(&window, w.get(1).copied().unwrap_or(""), &[NSEventType::KeyDown]).map(|_| "ok".into()),
+                "keyup" => key(&window, w.get(1).copied().unwrap_or(""), &[NSEventType::KeyUp]).map(|_| "ok".into()),
+                "type" => {
+                    type_text(&window, line.trim_start().strip_prefix("type").unwrap_or("").strip_prefix(' ').unwrap_or(""));
+                    pause(cx, 50).await;
+                    Ok("ok".into())
+                }
+                "wait" => {
+                    pause(cx, n(1) as u64).await;
+                    Ok("ok".into())
+                }
+                "shot" => {
+                    let number = window.windowNumber();
+                    let path = w.get(1).map(|s| (*s).to_owned()).unwrap_or_default();
+                    cx.background_executor()
+                        .spawn(async move {
+                            std::process::Command::new("/usr/sbin/screencapture")
+                                .args(["-x", "-o", &format!("-l{number}"), &path])
+                                .status()
+                                .map_err(|e| e.to_string())
+                                .map(|s| format!("{s}"))
+                        })
+                        .await
+                }
+                "state" => Ok(cx.update(|cx| state(&canvas, cx)).to_string()),
+                "sync" => Ok(w.get(1).copied().unwrap_or("").to_owned()),
+                "quit" => {
+                    cx.update(|cx| cx.quit());
+                    Ok("bye".into())
+                }
+                other => Err(format!("unknown command {other}")),
+            };
+            match out {
+                Ok(s) => println!("CONTROL {line} -> {s}"),
+                Err(e) => println!("CONTROL {line} -> error: {e}"),
+            }
+        }
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let args = args();
+    let path = match (&args.open, &args.generate) {
+        (Some(open), _) => open.clone(),
+        (None, out) => {
+            let images = files(&args.images, &["jpg", "jpeg", "png"]);
+            let clips = files(&args.clips, &["mov", "mp4", "m4v"]);
+            let mut doc = generate(&images, &clips, args.stills, args.footage);
+            let path = out.clone().unwrap_or_else(|| std::env::temp_dir().join("storyboard-load.pmstoryboard"));
+            doc.save(&path)?;
+            eprintln!("generated {} elements in {}", doc.elements().len(), path.display());
+            path
+        }
+    };
+    let device = metal::Device::system_default().ok_or_else(|| anyhow::anyhow!("no Metal device"))?;
+    let platform = std::rc::Rc::new(gpui_macos::MacPlatform::new_with_metal_device(false, device));
+    Application::with_platform(platform).run(move |cx| {
+        let board = match Board::open(&path) {
+            Ok(board) => cx.new(|_| board),
+            Err(e) => {
+                eprintln!("couldn't open {}: {e}", path.display());
+                cx.quit();
+                return;
+            }
+        };
+        let content = pm_storyboard_view::geometry::content(board.read(cx).doc()).unwrap_or(Rect::new(0., 0., 1000., 1000.));
+        let motion = args.motion.clone();
+        let (seconds, warmup) = (args.seconds, args.warmup);
+        let control = args.control.clone();
+        cx.open_window(
+            WindowOptions::new().window_bounds(Some(WindowBounds::Windowed(Bounds::new(point(px(60.), px(60.)), size(px(1440.), px(900.)))))),
+            move |window, cx| {
+                window.set_window_title("Powermove Storyboard");
+                let tokens = pm_shell::tokens();
+                let canvas = cx.new(|cx| Canvas::new(board.clone(), tokens, window, cx));
+                cx.subscribe(&canvas, |_, event: &CanvasEvent, _| eprintln!("canvas: {event:?}")).detach();
+                window.focus(&canvas.focus_handle(cx), cx);
+                if let (Some(path), Some(ns)) = (control.as_deref(), control::ns_window(window)) {
+                    let rx = control::listen(path);
+                    let canvas = canvas.clone();
+                    cx.spawn(async move |cx| control::run(rx, ns, canvas, cx).await).detach();
+                }
+                cx.new(|_| Driver { canvas, content, motion, seconds, warmup, began: None, frames: 0 })
+            },
+        )
+        .unwrap();
+        if !args.background {
+            cx.activate(true);
+        }
+    });
+    Ok(())
+}

@@ -1,0 +1,1150 @@
+//! The board in GPUI's scene. Frames are painted first and every other
+//! element after them, back to front, each culled to the view and drawn
+//! straight into the scene with no layout. The overlay the tools need goes
+//! on top at sizes that stay the same on screen at any zoom: selection,
+//! handles, hover, the marquee, guides, frame titles, arrow ends and
+//! magnets, comment pins and whatever is being drawn.
+use crate::{
+    camera::{Camera, Rect},
+    geometry,
+    media::{MediaCache, Picture},
+    theme,
+};
+use gpui::*;
+use pm_storyboard::{
+    Color, Comment, Document, Element, Fill, Id, Kind, NoteColor, ShapeKind, Side, Weight,
+    freehand,
+    geometry::{self as model, ArrowPath, Axis, Guide},
+    kurbo::{self, PathSeg},
+};
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    path::PathBuf,
+    sync::Arc,
+};
+
+/// One paint of the board: the document, the camera, and where the canvas
+/// stands in the window.
+pub struct Scene<'a> {
+    pub doc: &'a Document,
+    pub camera: Camera,
+    pub origin: Point<Pixels>,
+    pub size: Size<Pixels>,
+}
+
+impl Scene<'_> {
+    pub fn zoom(&self) -> f64 {
+        self.camera.zoom
+    }
+    pub fn width(&self) -> f64 {
+        f64::from(f32::from(self.size.width))
+    }
+    pub fn height(&self) -> f64 {
+        f64::from(f32::from(self.size.height))
+    }
+    /// The canvas the view shows, with `margin` screen points all round.
+    pub fn view(&self, margin: f64) -> Rect {
+        let v = self.camera.visible(self.width(), self.height());
+        let m = margin / self.zoom();
+        Rect::new(v.x - m, v.y - m, v.w + 2. * m, v.h + 2. * m)
+    }
+    /// A canvas point in the window.
+    pub fn point(&self, x: f64, y: f64) -> Point<Pixels> {
+        let (sx, sy) = self.camera.to_screen(x, y);
+        point(self.origin.x + px(sx as f32), self.origin.y + px(sy as f32))
+    }
+    fn kpoint(&self, p: kurbo::Point) -> Point<Pixels> {
+        self.point(p.x, p.y)
+    }
+    /// A canvas rectangle in the window.
+    pub fn bounds(&self, r: &Rect) -> Bounds<Pixels> {
+        let s = self.camera.rect_to_screen(r);
+        Bounds::new(
+            point(self.origin.x + px(s.x as f32), self.origin.y + px(s.y as f32)),
+            size(px(s.w as f32), px(s.h as f32)),
+        )
+    }
+    /// A length in canvas units, on screen.
+    pub fn len(&self, canvas: f64) -> f32 {
+        (canvas * self.zoom()) as f32
+    }
+    pub fn whole(&self) -> Bounds<Pixels> {
+        Bounds::new(self.origin, self.size)
+    }
+}
+
+/// Something being drawn that is not on the board yet.
+#[derive(Clone, Debug)]
+pub enum Draft {
+    /// A frame, shape or note being dragged out.
+    Box(DraftBox, Rect),
+    /// An arrow on its way to its second end.
+    Arrow(ArrowPath),
+    /// A stroke under the pen: its outline (canvas units) and colour.
+    Stroke(Vec<kurbo::Point>, Color),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DraftBox {
+    Frame,
+    Shape(ShapeKind),
+    Note,
+}
+
+/// What the tools want drawn over the board this frame.
+#[derive(Default)]
+pub struct Look<'a> {
+    pub selected: &'a [Id],
+    /// An element whose text a native editor shows (its own is not drawn).
+    pub editing: Option<Id>,
+    /// The frame the dragged elements would land in.
+    pub drop_frame: Option<Id>,
+    /// The element under the pointer and its outline's strength (0–1, fading).
+    pub hover: Option<(Id, f32)>,
+    /// A frame whose AI button is under the pointer.
+    pub sparkle_hover: Option<Id>,
+    pub marquee: Option<Rect>,
+    pub guides: &'a [Guide],
+    pub draft: Option<&'a Draft>,
+    /// The element showing its side magnets (the arrow tool over it), and
+    /// the side the pointer is nearest.
+    pub magnets: Option<(Id, Option<Side>)>,
+    /// The element an arrow end being dragged would attach to.
+    pub bind: Option<Id>,
+    /// Comment threads to pin, and the one open.
+    pub comments: bool,
+    pub open_comment: Option<Id>,
+    /// Footage playing now.
+    pub playing: &'a [Id],
+    /// Whether the empty board's hint shows.
+    pub hint: bool,
+}
+
+/// Outlines of sketch strokes (canvas units, element-local), kept until the
+/// strokes change.
+#[derive(Default)]
+pub struct Sketches {
+    outlines: HashMap<Id, (u64, Arc<Vec<Vec<kurbo::Point>>>)>,
+}
+
+impl Sketches {
+    fn outlines(&mut self, e: &Element, strokes: &[pm_storyboard::Stroke]) -> Arc<Vec<Vec<kurbo::Point>>> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        e.w.to_bits().hash(&mut h);
+        e.h.to_bits().hash(&mut h);
+        for s in strokes {
+            s.width.to_bits().hash(&mut h);
+            s.points.len().hash(&mut h);
+            if let (Some(a), Some(b)) = (s.points.first(), s.points.last()) {
+                for v in a.iter().chain(b.iter()) {
+                    v.to_bits().hash(&mut h);
+                }
+            }
+        }
+        let key = h.finish();
+        if let Some((k, outlines)) = self.outlines.get(&e.id)
+            && *k == key
+        {
+            return outlines.clone();
+        }
+        let outlines = Arc::new(
+            strokes
+                .iter()
+                .map(|s| freehand::outline(&s.points, &freehand::Options::stored(s.width)))
+                .collect::<Vec<_>>(),
+        );
+        self.outlines.insert(e.id, (key, outlines.clone()));
+        outlines
+    }
+
+    /// Forgets sketches no longer on the board.
+    pub fn retain(&mut self, doc: &Document) {
+        self.outlines.retain(|id, _| doc.element(*id).is_some());
+    }
+}
+
+/// What the paint found out, for the canvas to act on after it.
+#[derive(Default)]
+pub struct Painted {
+    /// Images to decode: the file and the long edge to decode it at.
+    pub decode: Vec<(PathBuf, u32)>,
+    /// Footage on screen: its id, file, on-screen area and pixel size.
+    pub footage: Vec<(Id, PathBuf, f64, (u32, u32))>,
+    /// Where each selected or hovered frame's AI button stands.
+    pub sparkles: Vec<(Id, Bounds<Pixels>)>,
+    /// Where each comment pin stands.
+    pub pins: Vec<(Id, Bounds<Pixels>)>,
+}
+
+/// Paints the board's elements.
+pub fn board(
+    scene: &Scene<'_>,
+    look: &Look<'_>,
+    media: &mut MediaCache,
+    sketches: &mut Sketches,
+    painted: &mut Painted,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let view = scene.view(16.);
+    let doc = scene.doc;
+    for e in doc.elements().iter().filter(|e| e.is_frame()) {
+        if geometry::bounds(e).intersects(&view) {
+            frame(scene, look, e, window);
+        }
+    }
+    let scale = window.scale_factor() as f64;
+    for e in doc.elements().iter().filter(|e| !e.is_frame()) {
+        if !geometry::bounds(e).intersects(&view) {
+            continue;
+        }
+        let b = scene.bounds(&geometry::element_rect(e));
+        let device = (f64::from(f32::from(b.size.width)) * scale, f64::from(f32::from(b.size.height)) * scale);
+        match &e.kind {
+            Kind::Footage(k) => {
+                let path = PathBuf::from(&k.media.path);
+                let source = k.media.width.zip(k.media.height);
+                let shown = media.frame(e.id, crate::video::now()).map(Picture::Texture).or_else(|| {
+                    poster(media, &path, device, painted)
+                });
+                tile(scene, b, shown.as_ref(), window);
+                painted.footage.push((
+                    e.id,
+                    path,
+                    f64::from(f32::from(b.size.width)) * f64::from(f32::from(b.size.height)),
+                    pixel_size(device, source),
+                ));
+                play_badge(b, look.playing.contains(&e.id), look.hover.is_some_and(|(id, _)| id == e.id), window, cx);
+            }
+            Kind::Image(k) => {
+                let path = PathBuf::from(&k.media.path);
+                let shown = still(media, &path, device, painted);
+                tile(scene, b, shown.as_ref(), window);
+            }
+            Kind::Youtube(k) => {
+                let shown = k
+                    .thumbnail
+                    .as_deref()
+                    .and_then(|p| still(media, &PathBuf::from(p), device, painted));
+                tile(scene, b, shown.as_ref(), window);
+                caption(b, k.title.as_deref().unwrap_or(&k.url), window, cx);
+                play_badge(b, false, false, window, cx);
+            }
+            Kind::Html(k) => {
+                let shown = k
+                    .snapshot
+                    .as_deref()
+                    .and_then(|p| still(media, &PathBuf::from(p), device, painted));
+                if shown.is_some() {
+                    tile(scene, b, shown.as_ref(), window);
+                } else {
+                    card(scene, b, "globe", k.media.file_name(), "Web page", window, cx);
+                }
+            }
+            Kind::File(k) => {
+                let kind = k.media.kind.as_deref().unwrap_or("File");
+                card(scene, b, "doc", k.media.file_name(), kind, window, cx);
+            }
+            Kind::Text(k) => words(scene, e, &k.text, window, cx),
+            Kind::Note(k) => note(scene, e, b, &k.text, k.color, window, cx),
+            Kind::Shape(k) => shape(scene, e, b, k, window, cx),
+            Kind::Sketch(k) => {
+                let outlines = sketches.outlines(e, &k.strokes);
+                for (stroke, outline) in k.strokes.iter().zip(outlines.iter()) {
+                    let color = theme::hex(stroke.color.0, theme::SKETCH_ALPHA);
+                    polygon(scene, outline, (e.x, e.y), color, window);
+                }
+            }
+            Kind::Arrow(k) => {
+                if let Some(path) = model::arrow_path(doc, e) {
+                    let selected = look.selected.contains(&e.id);
+                    let color = if selected {
+                        theme::accent(1.)
+                    } else {
+                        k.color.map_or(theme::white(theme::ARROW_ALPHA), |c| theme::hex(c.0, 1.))
+                    };
+                    arrow(scene, &path, color, window);
+                    if let Some(label) = k.label.as_deref().filter(|l| !l.is_empty()) {
+                        arrow_label(scene, path.label, label, window, cx);
+                    }
+                }
+            }
+            Kind::Frame(_) => {}
+        }
+    }
+}
+
+/// A frame's ground: a whisper of fill and edge.
+fn frame(scene: &Scene<'_>, look: &Look<'_>, e: &Element, window: &mut Window) {
+    let Kind::Frame(k) = &e.kind else { return };
+    let b = scene.bounds(&geometry::element_rect(e));
+    let fill = match k.fill {
+        Fill::Default => theme::white(theme::FRAME_FILL),
+        Fill::None => theme::white(0.),
+        Fill::Color(c) => theme::hex(c.0, 1.),
+    };
+    let edge = if look.drop_frame == Some(e.id) {
+        theme::accent(0.6)
+    } else {
+        theme::white(theme::FRAME_EDGE)
+    };
+    window.paint_quad(
+        PaintQuad::new(b)
+            .corner_radii(px(scene.len(theme::FRAME_RADIUS)))
+            .background(fill)
+            .border_widths(px(1.))
+            .border_color(edge),
+    );
+}
+
+/// The long edge, in device pixels, a picture is drawn at.
+fn wanted(device: (f64, f64)) -> f64 {
+    device.0.max(device.1)
+}
+
+fn still(media: &mut MediaCache, path: &PathBuf, device: (f64, f64), painted: &mut Painted) -> Option<Picture> {
+    let (shown, start) = media.image(path, wanted(device));
+    if let Some(bucket) = start {
+        painted.decode.push((path.clone(), bucket));
+    }
+    shown.map(|(image, _)| Picture::Image(image))
+}
+
+fn poster(media: &mut MediaCache, path: &PathBuf, device: (f64, f64), painted: &mut Painted) -> Option<Picture> {
+    let _ = (media, path, device, painted);
+    None
+}
+
+/// The pixel size a clip plays at on screen: its own aspect, as wide as
+/// it is drawn (even numbers, at least 2).
+fn pixel_size(device: (f64, f64), source: Option<(u32, u32)>) -> (u32, u32) {
+    let w = device.0.max(2.);
+    let h = match source {
+        Some((sw, sh)) if sw > 0 => w * f64::from(sh) / f64::from(sw),
+        _ => device.1.max(2.),
+    };
+    let even = |v: f64| ((v / 2.).round() as u32 * 2).max(2);
+    (even(w), even(h))
+}
+
+/// A picture filling its tile, cut at its long side; a quiet well while it
+/// loads.
+fn tile(scene: &Scene<'_>, b: Bounds<Pixels>, picture: Option<&Picture>, window: &mut Window) {
+    let _ = scene;
+    match picture {
+        Some(Picture::Image(image)) => {
+            let s = image.size(0);
+            let aspect = s.width.0 as f32 / (s.height.0.max(1)) as f32;
+            let _ = window.paint_image(b, cover(b, aspect), Corners::default(), 0., image.clone(), 0, false);
+        }
+        Some(Picture::Texture(texture)) => {
+            let (w, h) = (texture.texture.width() as f32, texture.texture.height().max(1) as f32);
+            let into = cover(b, w / h);
+            window.with_content_mask(Some(mask(b)), |window| window.paint_texture(into, texture.clone()));
+        }
+        None => window.paint_quad(PaintQuad::new(b).background(theme::white(0.04))),
+    }
+}
+
+/// The bounds a picture of `aspect` takes to cover `b`, centred.
+pub fn cover(b: Bounds<Pixels>, aspect: f32) -> Bounds<Pixels> {
+    let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+    let (iw, ih) = if w / h.max(0.001) > aspect { (w, w / aspect.max(0.001)) } else { (h * aspect, h) };
+    Bounds::new(
+        point(b.origin.x + px((w - iw) / 2.), b.origin.y + px((h - ih) / 2.)),
+        size(px(iw), px(ih)),
+    )
+}
+
+pub fn mask(b: Bounds<Pixels>) -> ContentMask<Pixels> {
+    ContentMask {
+        bounds: b,
+        shape: b,
+        ..Default::default()
+    }
+}
+
+/// The round play (or pause) mark in a clip's top-right corner, shown on
+/// tiles wide enough to carry it; a playing clip shows its pause mark only
+/// under the pointer.
+fn play_badge(b: Bounds<Pixels>, playing: bool, hovered: bool, window: &mut Window, cx: &mut App) {
+    let _ = cx;
+    if f32::from(b.size.width) < theme::BADGE_FROM || (playing && !hovered) {
+        return;
+    }
+    let d = theme::BADGE;
+    let inset = theme::BADGE_INSET;
+    let c = point(b.origin.x + b.size.width - px(inset + d / 2.), b.origin.y + px(inset + d / 2.));
+    window.paint_quad(
+        PaintQuad::new(Bounds::new(point(c.x - px(d / 2.), c.y - px(d / 2.)), size(px(d), px(d))))
+            .corner_radii(px(d / 2.))
+            .background(hsla(0., 0., 0., 0.45)),
+    );
+    let mut path = PathBuilder::fill();
+    if playing {
+        let (w, h, gap) = (2.5, 9., 3.);
+        for x in [-(gap / 2. + w), gap / 2.] {
+            let o = point(c.x + px(x), c.y - px(h / 2.));
+            path.move_to(o);
+            path.line_to(point(o.x + px(w), o.y));
+            path.line_to(point(o.x + px(w), o.y + px(h)));
+            path.line_to(point(o.x, o.y + px(h)));
+            path.close();
+        }
+    } else {
+        let s = 9.;
+        path.move_to(point(c.x - px(s * 0.38), c.y - px(s / 2.)));
+        path.line_to(point(c.x + px(s * 0.62), c.y));
+        path.line_to(point(c.x - px(s * 0.38), c.y + px(s / 2.)));
+        path.close();
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, theme::white(0.95));
+    }
+}
+
+/// A title across the foot of a tile (a YouTube video's).
+fn caption(b: Bounds<Pixels>, title: &str, window: &mut Window, cx: &mut App) {
+    if f32::from(b.size.width) < 160. || title.is_empty() {
+        return;
+    }
+    let size_ = theme::CAPTION_SIZE;
+    let line = size_ * 1.3;
+    let pad = 10.;
+    let band = Bounds::new(
+        point(b.origin.x, b.origin.y + b.size.height - px(line + 2. * pad)),
+        size(b.size.width, px(line + 2. * pad)),
+    );
+    window.paint_quad(PaintQuad::new(band).background(hsla(0., 0., 0., 0.55)));
+    let room = Bounds::new(
+        point(band.origin.x + px(pad), band.origin.y + px(pad)),
+        size(band.size.width - px(2. * pad), px(line)),
+    );
+    single_line(title, room, size_, FontWeight::MEDIUM, theme::white(0.92), window, cx);
+}
+
+/// A card for something shown by its symbol and name: a file, or a page
+/// with no snapshot yet.
+fn card(
+    scene: &Scene<'_>,
+    b: Bounds<Pixels>,
+    symbol: &str,
+    name: &str,
+    kind: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let r = px(scene.len(theme::CARD_RADIUS));
+    window.paint_quad(
+        PaintQuad::new(b)
+            .corner_radii(r)
+            .background(theme::white(0.05))
+            .border_widths(px(1.))
+            .border_color(theme::white(0.06)),
+    );
+    let zoom = scene.zoom() as f32;
+    let glyph = 40. * zoom;
+    if glyph >= 6. {
+        let scale = window.scale_factor();
+        if let Some(image) = pm_shell::symbol::rasterize(symbol, glyph, pm_shell::symbol::Weight::Regular, 0xffffff, scale) {
+            let s = px(glyph);
+            let at = point(b.center().x - s / 2., b.origin.y + b.size.height * 0.38 - s / 2.);
+            let _ = window.paint_image(Bounds::new(at, size(s, s)), Bounds::new(at, size(s, s)), Corners::default(), 0., image, 0, false);
+        }
+    }
+    let name_size = 14. * zoom;
+    if name_size >= theme::GREEK_BELOW {
+        let pad = px(16. * zoom);
+        let line = name_size * 1.3;
+        let top = b.origin.y + b.size.height * 0.62;
+        let room = Bounds::new(point(b.origin.x + pad, top), size(b.size.width - pad * 2., px(line)));
+        single_line(name, room, name_size, FontWeight::MEDIUM, theme::white(0.9), window, cx);
+        let kind_size = 12. * zoom;
+        let room = Bounds::new(point(room.origin.x, top + px(line + 2. * zoom)), size(room.size.width, px(kind_size * 1.3)));
+        single_line(kind, room, kind_size, FontWeight::NORMAL, theme::white(0.54), window, cx);
+    }
+}
+
+pub fn run(len: usize, color: Hsla, weight: FontWeight) -> TextRun {
+    TextRun {
+        len,
+        font: Font {
+            weight,
+            ..font(pm_design::TEXT_FONT)
+        },
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+        letter_spacing: None,
+    }
+}
+
+pub fn weight(w: Weight) -> FontWeight {
+    match w {
+        Weight::Regular => FontWeight::NORMAL,
+        Weight::Medium => FontWeight::MEDIUM,
+        Weight::Semibold => FontWeight::SEMIBOLD,
+        Weight::Bold => FontWeight::BOLD,
+    }
+}
+
+fn align(a: pm_storyboard::Align) -> TextAlign {
+    match a {
+        pm_storyboard::Align::Left => TextAlign::Left,
+        pm_storyboard::Align::Center => TextAlign::Center,
+        pm_storyboard::Align::Right => TextAlign::Right,
+    }
+}
+
+/// One line in `room`, its end fading out when it is longer than the room.
+pub fn single_line(
+    text: &str,
+    room: Bounds<Pixels>,
+    font_size: f32,
+    weight: FontWeight,
+    color: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if text.is_empty() || font_size < 1. {
+        return;
+    }
+    let text: SharedString = text.lines().next().unwrap_or_default().to_string().into();
+    let line = window
+        .text_system()
+        .shape_line(text.clone(), px(font_size), &[run(text.len(), color, weight)]);
+    let over = line.width > room.size.width;
+    let clip = ContentMask {
+        bounds: room,
+        shape: room,
+        fade_out: Edges {
+            right: if over { px(20f32.min(f32::from(room.size.width) / 3.)) } else { px(0.) },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    window.with_content_mask(Some(clip), |window| {
+        let _ = line.paint(room.origin, room.size.height, TextAlign::Left, None, window, cx);
+    });
+}
+
+/// An element's words laid out where they are drawn.
+pub struct Laid {
+    pub shaped: Option<ShapedText>,
+    pub origin: Point<Pixels>,
+    pub line_height: Pixels,
+    /// The element's box on screen: where its words may be pressed.
+    pub clip: Bounds<Pixels>,
+    pub width: Pixels,
+    pub align: TextAlign,
+    pub font_size: f32,
+    pub color: Hsla,
+}
+
+fn inset(b: Bounds<Pixels>, by: Pixels) -> Bounds<Pixels> {
+    Bounds::new(
+        point(b.origin.x + by, b.origin.y + by),
+        size((b.size.width - by * 2.).max(px(1.)), (b.size.height - by * 2.).max(px(0.))),
+    )
+}
+
+/// The words of a note (inside its inset), a text (in its box, at its exact
+/// size on screen) or a shape (centred), laid out for painting and editing.
+/// No glyphs are shaped below the size text is legible at.
+pub fn layout_text(scene: &Scene<'_>, e: &Element, body: &str, window: &mut Window) -> Option<Laid> {
+    let b = scene.bounds(&geometry::element_rect(e));
+    let (inner, font_size, w, alignment, color, centred) = match &e.kind {
+        Kind::Note(k) => (
+            inset(b, px(scene.len(theme::NOTE_PAD))),
+            scene.len(theme::NOTE_TEXT),
+            FontWeight::MEDIUM,
+            TextAlign::Left,
+            gpui::rgb_to_hsla(theme::note_colors(k.color).1),
+            false,
+        ),
+        Kind::Text(k) => (b, scene.len(k.size), weight(k.weight), align(k.align), theme::hex(k.color.0, 1.), false),
+        Kind::Shape(_) => (
+            inset(b, px(scene.len(12.))),
+            scene.len(theme::SHAPE_TEXT),
+            FontWeight::MEDIUM,
+            TextAlign::Center,
+            theme::white(0.92),
+            true,
+        ),
+        _ => return None,
+    };
+    if font_size < 1. {
+        return None;
+    }
+    let wrap = (!matches!(&e.kind, Kind::Text(k) if k.hug)).then_some(inner.size.width);
+    let line_height = px(font_size * theme::TEXT_LEADING);
+    let shaped = if body.is_empty() || font_size < theme::GREEK_BELOW {
+        None
+    } else {
+        window.text_system().shape_text(body.to_string(), px(font_size), &[run(body.len(), color, w)], wrap, None).ok()
+    };
+    let height = shaped.as_ref().map_or(line_height, |s| s.size(line_height).height.max(line_height));
+    let origin = if centred { point(inner.origin.x, inner.center().y - height / 2.) } else { inner.origin };
+    Some(Laid { shaped, origin, line_height, clip: b, width: inner.size.width, align: alignment, font_size, color })
+}
+
+/// Paints an element's words; grey bars when they are too small to read.
+fn words(scene: &Scene<'_>, e: &Element, body: &str, window: &mut Window, cx: &mut App) {
+    if body.is_empty() {
+        return;
+    }
+    let Some(laid) = layout_text(scene, e, body, window) else { return };
+    if laid.font_size < theme::GREEK_BELOW {
+        let bottom = laid.clip.origin.y + laid.clip.size.height;
+        let room = Bounds::new(laid.origin, size(laid.width, (bottom - laid.origin.y).max(laid.line_height)));
+        greek(room, body, laid.font_size, laid.line_height, laid.color, window);
+        return;
+    }
+    let Some(shaped) = &laid.shaped else { return };
+    let along = Some(Bounds::new(laid.origin, size(laid.width, laid.line_height)));
+    let clip = match e.kind {
+        Kind::Text(_) => None,
+        _ => Some(mask(laid.clip)),
+    };
+    window.with_content_mask(clip, |window| {
+        let _ = shaped.paint(laid.origin, laid.line_height, laid.align, along, window, cx);
+    });
+}
+
+/// Text too small to read, as a bar per line.
+fn greek(b: Bounds<Pixels>, body: &str, font_size: f32, line_height: Pixels, color: Hsla, window: &mut Window) {
+    let per_char = font_size * 0.5;
+    let room = f32::from(b.size.width);
+    let mut y = b.origin.y;
+    let bottom = b.origin.y + b.size.height;
+    for line in body.lines() {
+        let mut left = line.chars().count() as f32 * per_char;
+        loop {
+            if y + line_height > bottom {
+                return;
+            }
+            let w = left.min(room);
+            if w > 0.5 {
+                window.paint_quad(
+                    PaintQuad::new(Bounds::new(
+                        point(b.origin.x, y + line_height * 0.3),
+                        size(px(w), line_height * 0.4),
+                    ))
+                    .background({
+                        let mut c = color;
+                        c.alpha *= 0.35;
+                        c
+                    }),
+                );
+            }
+            y += line_height;
+            left -= room;
+            if left <= 0. {
+                break;
+            }
+        }
+    }
+}
+
+/// A sticky note: its paper, a radius of 4 % of its short side (16 at
+/// most), and its text inset 16.
+fn note(scene: &Scene<'_>, e: &Element, b: Bounds<Pixels>, body: &str, color: NoteColor, window: &mut Window, cx: &mut App) {
+    let (paper, _) = theme::note_colors(color);
+    let radius = (e.w.min(e.h) * 0.04).min(16.);
+    window.paint_quad(
+        PaintQuad::new(b)
+            .corner_radii(px(scene.len(radius)))
+            .background(theme::hex(paper, 1.)),
+    );
+    words(scene, e, body, window, cx);
+}
+
+/// A rectangle, ellipse or diamond, filled and edged, with its text centred.
+fn shape(scene: &Scene<'_>, e: &Element, b: Bounds<Pixels>, k: &pm_storyboard::Shape, window: &mut Window, cx: &mut App) {
+    let fill = match k.fill {
+        Fill::Default => Some(theme::white(theme::SHAPE_FILL)),
+        Fill::None => None,
+        Fill::Color(c) => Some(theme::hex(c.0, 1.)),
+    };
+    let stroke = k.stroke.map_or(theme::white(theme::SHAPE_EDGE), |c| theme::hex(c.0, 1.));
+    let width = scene.len(k.stroke_width.unwrap_or(theme::SHAPE_STROKE)).max(1.);
+    outline_shape(k.shape, b, fill, Some((stroke, width)), window);
+    if let Some(body) = k.text.as_deref() {
+        words(scene, e, body, window, cx);
+    }
+}
+
+/// A shape's outline in `b`, filled and stroked.
+pub fn outline_shape(
+    kind: ShapeKind,
+    b: Bounds<Pixels>,
+    fill: Option<Hsla>,
+    stroke: Option<(Hsla, f32)>,
+    window: &mut Window,
+) {
+    if kind == ShapeKind::Rectangle {
+        let r = px((f32::from(b.size.width).min(f32::from(b.size.height)) * 0.06).min(12.));
+        let mut q = PaintQuad::new(b).corner_radii(r);
+        if let Some(fill) = fill {
+            q = q.background(fill);
+        }
+        if let Some((color, width)) = stroke {
+            q = q.border_widths(px(width)).border_color(color);
+        }
+        window.paint_quad(q);
+        return;
+    }
+    let build = |builder: &mut PathBuilder| match kind {
+        ShapeKind::Ellipse => ellipse(builder, b),
+        _ => {
+            let c = b.center();
+            builder.move_to(point(c.x, b.origin.y));
+            builder.line_to(point(b.origin.x + b.size.width, c.y));
+            builder.line_to(point(c.x, b.origin.y + b.size.height));
+            builder.line_to(point(b.origin.x, c.y));
+            builder.close();
+        }
+    };
+    if let Some(fill) = fill {
+        let mut p = PathBuilder::fill();
+        build(&mut p);
+        if let Ok(p) = p.build() {
+            window.paint_path(p, fill);
+        }
+    }
+    if let Some((color, width)) = stroke {
+        let mut p = PathBuilder::stroke(px(width));
+        build(&mut p);
+        if let Ok(p) = p.build() {
+            window.paint_path(p, color);
+        }
+    }
+}
+
+fn ellipse(b: &mut PathBuilder, r: Bounds<Pixels>) {
+    let k = 0.552_284_8_f32;
+    let c = r.center();
+    let (rx, ry) = (r.size.width / 2., r.size.height / 2.);
+    b.move_to(point(c.x + rx, c.y));
+    b.cubic_bezier_to(point(c.x, c.y + ry), point(c.x + rx, c.y + ry * k), point(c.x + rx * k, c.y + ry));
+    b.cubic_bezier_to(point(c.x - rx, c.y), point(c.x - rx * k, c.y + ry), point(c.x - rx, c.y + ry * k));
+    b.cubic_bezier_to(point(c.x, c.y - ry), point(c.x - rx, c.y - ry * k), point(c.x - rx * k, c.y - ry));
+    b.cubic_bezier_to(point(c.x + rx, c.y), point(c.x + rx * k, c.y - ry), point(c.x + rx, c.y - ry * k));
+    b.close();
+}
+
+/// A filled outline (a sketch stroke's) at `offset` canvas units.
+fn polygon(scene: &Scene<'_>, outline: &[kurbo::Point], offset: (f64, f64), color: Hsla, window: &mut Window) {
+    let [first, rest @ ..] = outline else { return };
+    let mut p = PathBuilder::fill();
+    p.move_to(scene.point(first.x + offset.0, first.y + offset.1));
+    for q in rest {
+        p.line_to(scene.point(q.x + offset.0, q.y + offset.1));
+    }
+    p.close();
+    if let Ok(p) = p.build() {
+        window.paint_path(p, color);
+    }
+}
+
+fn segment(builder: &mut PathBuilder, scene: &Scene<'_>, seg: &PathSeg) {
+    match seg {
+        PathSeg::Line(l) => {
+            builder.move_to(scene.kpoint(l.p0));
+            builder.line_to(scene.kpoint(l.p1));
+        }
+        PathSeg::Quad(q) => {
+            builder.move_to(scene.kpoint(q.p0));
+            builder.curve_to(scene.kpoint(q.p2), scene.kpoint(q.p1));
+        }
+        PathSeg::Cubic(c) => {
+            builder.move_to(scene.kpoint(c.p0));
+            builder.cubic_bezier_to(scene.kpoint(c.p3), scene.kpoint(c.p1), scene.kpoint(c.p2));
+        }
+    }
+}
+
+/// An arrow: its shaft and its filled head.
+pub fn arrow(scene: &Scene<'_>, path: &ArrowPath, color: Hsla, window: &mut Window) {
+    let width = scene.len(model::ARROW_WIDTH).max(1.);
+    let mut shaft = PathBuilder::stroke(px(width));
+    segment(&mut shaft, scene, &path.shaft);
+    if let Ok(p) = shaft.build() {
+        window.paint_path(p, color);
+    }
+    let mut head = PathBuilder::fill();
+    head.move_to(scene.kpoint(path.head[0]));
+    head.line_to(scene.kpoint(path.head[1]));
+    head.line_to(scene.kpoint(path.head[2]));
+    head.close();
+    if let Ok(p) = head.build() {
+        window.paint_path(p, color);
+    }
+}
+
+/// An arrow's label on a canvas-coloured patch.
+fn arrow_label(scene: &Scene<'_>, at: kurbo::Point, label: &str, window: &mut Window, cx: &mut App) {
+    let font_size = scene.len(12.);
+    if font_size < theme::GREEK_BELOW {
+        return;
+    }
+    let text: SharedString = label.lines().next().unwrap_or_default().to_string().into();
+    let line = window
+        .text_system()
+        .shape_line(text.clone(), px(font_size), &[run(text.len(), theme::white(0.8), FontWeight::MEDIUM)]);
+    let pad = px(scene.len(4.));
+    let h = px(font_size * 1.3);
+    let c = scene.kpoint(at);
+    let patch = Bounds::new(
+        point(c.x - line.width / 2. - pad, c.y - h / 2.),
+        size(line.width + pad * 2., h),
+    );
+    window.paint_quad(
+        PaintQuad::new(patch)
+            .corner_radii(px(scene.len(4.)))
+            .background(theme::hex(theme::CANVAS, 1.)),
+    );
+    let _ = line.paint(point(patch.origin.x + pad, patch.origin.y), h, TextAlign::Left, None, window, cx);
+}
+
+/// How far outside an element its outline stands: text, notes and shapes
+/// get room; pictures, frames and embeds are outlined flush.
+fn pad(e: &Element) -> f32 {
+    match e.kind {
+        Kind::Text(_) | Kind::Note(_) | Kind::Shape(_) | Kind::Sketch(_) => theme::SELECTION_PAD,
+        _ => 0.,
+    }
+}
+
+fn padded(b: Bounds<Pixels>, by: f32) -> Bounds<Pixels> {
+    Bounds::new(
+        point(b.origin.x - px(by), b.origin.y - px(by)),
+        size(b.size.width + px(2. * by), b.size.height + px(2. * by)),
+    )
+}
+
+fn ring(b: Bounds<Pixels>, color: Hsla, width: f32, window: &mut Window) {
+    window.paint_quad(PaintQuad::new(b).border_widths(px(width)).border_color(color));
+}
+
+/// The box an element's outline and handles stand on, in the window.
+pub fn outline_bounds(scene: &Scene<'_>, e: &Element) -> Bounds<Pixels> {
+    padded(scene.bounds(&geometry::bounds(e)), pad(e))
+}
+
+/// Paints what the tools draw over the board.
+pub fn overlay(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, window: &mut Window, cx: &mut App) {
+    let doc = scene.doc;
+    let view = scene.view(16.);
+    frame_titles(scene, look, painted, window, cx);
+    if let Some((id, strength)) = look.hover
+        && !look.selected.contains(&id)
+        && let Some(e) = doc.element(id)
+        && !e.is_arrow()
+        && strength > 0.
+    {
+        ring(outline_bounds(scene, e), theme::accent(theme::HOVER_ALPHA * strength), theme::SELECTION_WIDTH, window);
+    }
+    if let Some(id) = look.bind
+        && let Some(e) = doc.element(id)
+    {
+        ring(outline_bounds(scene, e), theme::accent(0.6), 1.5, window);
+    }
+    let selected: Vec<&Element> = look.selected.iter().filter_map(|id| doc.element(*id)).collect();
+    let many = selected.len() > 1;
+    for e in &selected {
+        if !geometry::bounds(e).intersects(&view) {
+            continue;
+        }
+        if let Kind::Arrow(_) = e.kind {
+            if let Some(path) = model::arrow_path(doc, e) {
+                for end in [path.from.point, path.to.point] {
+                    end_handle(scene.kpoint(end), window);
+                }
+            }
+            continue;
+        }
+        let alpha = if many { 0.5 } else { 1. };
+        ring(outline_bounds(scene, e), theme::accent(alpha), theme::SELECTION_WIDTH, window);
+    }
+    let boxed: Vec<&&Element> = selected.iter().filter(|e| !e.is_arrow()).collect();
+    if let Some(b) = selection_box(scene, &selected) {
+        if many {
+            ring(b, theme::accent(1.), theme::SELECTION_WIDTH, window);
+        }
+        let locked = boxed.iter().all(|e| e.locked);
+        if !boxed.is_empty() && !locked && look.editing.is_none() {
+            for corner in model::Corner::ALL {
+                handle(corner_point(b, corner), window);
+            }
+        }
+    }
+    if let Some((id, near)) = look.magnets
+        && let Some(e) = doc.element(id)
+    {
+        let r = geometry::krect(&geometry::element_rect(e));
+        for side in [Side::Top, Side::Right, Side::Bottom, Side::Left] {
+            let p = scene.kpoint(model::side_point(r, side));
+            let d = if near == Some(side) { theme::MAGNET * 1.5 } else { theme::MAGNET };
+            dot(p, d, theme::accent(if near == Some(side) { 1. } else { 0.8 }), window);
+        }
+    }
+    if let Some(m) = look.marquee {
+        let b = scene.bounds(&m);
+        window.paint_quad(
+            PaintQuad::new(b)
+                .background(theme::accent(theme::MARQUEE_FILL))
+                .border_widths(px(1.))
+                .border_color(theme::accent(1.)),
+        );
+    }
+    for g in look.guides {
+        guide(scene, g, window);
+    }
+    if let Some(d) = look.draft {
+        draft(scene, d, window);
+    }
+    if look.comments {
+        pins(scene, look, painted, window, cx);
+    }
+    if look.hint {
+        hint(scene, window, cx);
+    }
+}
+
+/// The box round a selection, in the window.
+pub fn selection_box(scene: &Scene<'_>, selected: &[&Element]) -> Option<Bounds<Pixels>> {
+    let boxes: Vec<Bounds<Pixels>> = selected
+        .iter()
+        .filter(|e| !e.is_arrow())
+        .map(|e| outline_bounds(scene, e))
+        .collect();
+    let first = *boxes.first()?;
+    Some(boxes.iter().skip(1).fold(first, |a, b| a.union(b)))
+}
+
+pub fn corner_point(b: Bounds<Pixels>, corner: model::Corner) -> Point<Pixels> {
+    match corner {
+        model::Corner::TopLeft => b.origin,
+        model::Corner::TopRight => point(b.origin.x + b.size.width, b.origin.y),
+        model::Corner::BottomRight => point(b.origin.x + b.size.width, b.origin.y + b.size.height),
+        model::Corner::BottomLeft => point(b.origin.x, b.origin.y + b.size.height),
+    }
+}
+
+fn handle(c: Point<Pixels>, window: &mut Window) {
+    let s = theme::HANDLE;
+    window.paint_quad(
+        PaintQuad::new(Bounds::new(point(c.x - px(s / 2.), c.y - px(s / 2.)), size(px(s), px(s))))
+            .corner_radii(px(theme::HANDLE_RADIUS))
+            .background(theme::white(1.))
+            .border_widths(px(1.))
+            .border_color(theme::accent(1.)),
+    );
+}
+
+fn end_handle(c: Point<Pixels>, window: &mut Window) {
+    let d = theme::END_HANDLE;
+    window.paint_quad(
+        PaintQuad::new(Bounds::new(point(c.x - px(d / 2.), c.y - px(d / 2.)), size(px(d), px(d))))
+            .corner_radii(px(d / 2.))
+            .background(theme::white(1.))
+            .border_widths(px(1.))
+            .border_color(theme::accent(1.)),
+    );
+}
+
+fn dot(c: Point<Pixels>, d: f32, color: Hsla, window: &mut Window) {
+    window.paint_quad(
+        PaintQuad::new(Bounds::new(point(c.x - px(d / 2.), c.y - px(d / 2.)), size(px(d), px(d))))
+            .corner_radii(px(d / 2.))
+            .background(color),
+    );
+}
+
+/// A snapping guide and the crosses at its ends.
+fn guide(scene: &Scene<'_>, g: &Guide, window: &mut Window) {
+    let color = theme::hex(theme::GUIDE, 1.);
+    let (a, b) = match g.axis {
+        Axis::X => (scene.point(g.at, g.from), scene.point(g.at, g.to)),
+        Axis::Y => (scene.point(g.from, g.at), scene.point(g.to, g.at)),
+    };
+    let line = Bounds::new(
+        point(a.x.min(b.x), a.y.min(b.y)),
+        size((b.x - a.x).abs().max(px(1.)), (b.y - a.y).abs().max(px(1.))),
+    );
+    window.paint_quad(PaintQuad::new(line).background(color));
+    for c in [a, b] {
+        let arm = px(2.);
+        let mut p = PathBuilder::stroke(px(1.));
+        p.move_to(point(c.x - arm, c.y - arm));
+        p.line_to(point(c.x + arm, c.y + arm));
+        p.move_to(point(c.x + arm, c.y - arm));
+        p.line_to(point(c.x - arm, c.y + arm));
+        if let Ok(p) = p.build() {
+            window.paint_path(p, color);
+        }
+    }
+}
+
+fn draft(scene: &Scene<'_>, d: &Draft, window: &mut Window) {
+    match d {
+        Draft::Box(kind, r) => {
+            let b = scene.bounds(r);
+            match kind {
+                DraftBox::Frame => window.paint_quad(
+                    PaintQuad::new(b)
+                        .corner_radii(px(scene.len(theme::FRAME_RADIUS)))
+                        .background(theme::white(theme::FRAME_FILL))
+                        .border_widths(px(1.))
+                        .border_color(theme::accent(1.)),
+                ),
+                DraftBox::Shape(kind) => outline_shape(
+                    *kind,
+                    b,
+                    Some(theme::white(theme::SHAPE_FILL)),
+                    Some((theme::white(theme::SHAPE_EDGE), scene.len(theme::SHAPE_STROKE).max(1.))),
+                    window,
+                ),
+                DraftBox::Note => window.paint_quad(
+                    PaintQuad::new(b)
+                        .corner_radii(px(scene.len((r.w.min(r.h) * 0.04).min(16.))))
+                        .background(theme::hex(theme::note_colors(NoteColor::default()).0, 1.)),
+                ),
+            }
+        }
+        Draft::Arrow(path) => arrow(scene, path, theme::white(theme::ARROW_ALPHA), window),
+        Draft::Stroke(outline, color) => polygon(scene, outline, (0., 0.), theme::hex(color.0, theme::SKETCH_ALPHA), window),
+    }
+}
+
+/// Each frame's title above its top-left corner, the same size at any
+/// zoom; the AI button after it on the frame under the pointer or selected.
+fn frame_titles(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, window: &mut Window, cx: &mut App) {
+    let view = scene.view(64.);
+    for e in scene.doc.elements().iter().filter(|e| e.is_frame()) {
+        let Kind::Frame(k) = &e.kind else { continue };
+        if !geometry::bounds(e).intersects(&view) {
+            continue;
+        }
+        let b = scene.bounds(&geometry::element_rect(e));
+        if f32::from(b.size.width) < theme::FRAME_TITLE_FROM {
+            continue;
+        }
+        let selected = look.selected.contains(&e.id);
+        let hovered = look.hover.is_some_and(|(id, _)| id == e.id);
+        let size_ = theme::FRAME_TITLE_SIZE;
+        let line = size_ * 1.25;
+        let title = if k.title.trim().is_empty() { "Frame" } else { k.title.as_str() };
+        let color = if selected { theme::accent(1.) } else { theme::white(theme::FRAME_TITLE_ALPHA) };
+        let top = b.origin.y - px(theme::FRAME_TITLE_GAP + line);
+        let shown = selected || hovered;
+        let sparkle_room = if shown { theme::SPARKLE + theme::SPARKLE_GAP } else { 0. };
+        let text: SharedString = title.to_string().into();
+        let shaped = window
+            .text_system()
+            .shape_line(text.clone(), px(size_), &[run(text.len(), color, FontWeight::MEDIUM)]);
+        let room = (f32::from(b.size.width) - sparkle_room).max(0.);
+        let width = f32::from(shaped.width).min(room);
+        single_line(title, Bounds::new(point(b.origin.x, top), size(px(room), px(line))), size_, FontWeight::MEDIUM, color, window, cx);
+        if shown {
+            let s = theme::SPARKLE;
+            let at = point(b.origin.x + px(width + theme::SPARKLE_GAP), top + px((line - s) / 2.));
+            let bounds = Bounds::new(at, size(px(s), px(s)));
+            let lit = look.sparkle_hover == Some(e.id);
+            let ink = if lit { theme::ACCENT } else { 0xffffff };
+            let alpha = if lit { 1. } else { 0.4 };
+            if let Some(image) = pm_shell::symbol::rasterize("sparkles", s, pm_shell::symbol::Weight::Medium, ink, window.scale_factor()) {
+                window.paint_layer(bounds, |window| {
+                    let _ = window.paint_image(bounds, bounds, Corners::default(), 0., image, 0, false);
+                });
+            }
+            let _ = alpha;
+            painted.sparkles.push((e.id, bounds.dilate(px(4.))));
+        }
+    }
+}
+
+/// Where a thread is pinned, on the canvas.
+pub fn pin_point(doc: &Document, c: &Comment) -> Option<(f64, f64)> {
+    match &c.on {
+        pm_storyboard::Anchor::Canvas { x, y, .. } => Some((*x, *y)),
+        pm_storyboard::Anchor::Element { element, x, y, .. } => {
+            let e = doc.element(*element)?;
+            Some((e.x + e.w * x, e.y + e.h * y))
+        }
+    }
+}
+
+/// Comment threads' pins: a disc with the first author's initial.
+fn pins(scene: &Scene<'_>, look: &Look<'_>, painted: &mut Painted, window: &mut Window, cx: &mut App) {
+    let view = scene.view(32.);
+    for c in scene.doc.comments() {
+        if c.resolved && look.open_comment != Some(c.id) {
+            continue;
+        }
+        let Some((x, y)) = pin_point(scene.doc, c) else { continue };
+        if !view.contains(x, y) {
+            continue;
+        }
+        let at = scene.point(x, y);
+        let d = theme::PIN;
+        let b = Bounds::new(point(at.x, at.y - px(d)), size(px(d), px(d)));
+        let open = look.open_comment == Some(c.id);
+        let corners = Corners {
+            top_left: px(d / 2.),
+            top_right: px(d / 2.),
+            bottom_right: px(d / 2.),
+            bottom_left: px(2.),
+        };
+        window.paint_quad(
+            PaintQuad::new(b)
+                .corner_radii(corners)
+                .background(if open { theme::accent(1.) } else { theme::hex(0x1c1c1e, 1.) })
+                .border_widths(px(1.))
+                .border_color(theme::white(if open { 0. } else { 0.16 })),
+        );
+        let author = c.messages.first().map(|m| m.author.clone());
+        let initial: String = author
+            .as_ref()
+            .and_then(|a| a.name.chars().next())
+            .map(|ch| ch.to_uppercase().collect())
+            .unwrap_or_else(|| "·".into());
+        let agent = author.is_some_and(|a| a.kind == pm_storyboard::AuthorKind::Agent);
+        let ink = theme::white(0.95);
+        if agent {
+            if let Some(image) = pm_shell::symbol::rasterize("sparkles", 12., pm_shell::symbol::Weight::Medium, 0xffffff, window.scale_factor()) {
+                let s = px(12.);
+                let g = Bounds::new(point(b.center().x - s / 2., b.center().y - s / 2.), size(s, s));
+                let _ = window.paint_image(g, g, Corners::default(), 0., image, 0, false);
+            }
+        } else {
+            let text: SharedString = initial.into();
+            let line = window
+                .text_system()
+                .shape_line(text.clone(), px(11.), &[run(text.len(), ink, FontWeight::SEMIBOLD)]);
+            let _ = line.paint(
+                point(b.center().x - line.width / 2., b.origin.y + px((d - 13.) / 2.)),
+                px(13.),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+        painted.pins.push((c.id, b));
+    }
+}
+
+/// The empty board's one line.
+fn hint(scene: &Scene<'_>, window: &mut Window, cx: &mut App) {
+    let body = "Drop footage, images or links. N for a note.";
+    let text: SharedString = body.into();
+    let line = window
+        .text_system()
+        .shape_line(text.clone(), px(13.), &[run(text.len(), theme::white(0.4), FontWeight::NORMAL)]);
+    let c = scene.whole().center();
+    let _ = line.paint(point(c.x - line.width / 2., c.y - px(8.)), px(16.), TextAlign::Left, None, window, cx);
+}
