@@ -134,6 +134,10 @@ export interface NativeFacts {
   connection: "checking" | "waiting" | "connected" | "unavailable";
   /** Unavailable because nobody is signed in: offer to connect. */
   signedOut?: boolean;
+  /** A sign-in waits on the browser and its page can be opened again. */
+  signInPage?: boolean;
+  /** Why the last sign-in (or its runtime's download) stopped. */
+  signInFailure?: string | null;
   /** The provider is currently discovering its models. */
   findingModels?: boolean;
   /** The discovered choices for each provider, including its default. */
@@ -211,8 +215,12 @@ export type Action =
         | "applyPlan"
         | "keepResult"
         | "undoResult"
-        | "connect";
+        | "connect"
+        | "openSignInPage"
+        | "cancelSignIn";
     }
+  /** Sign In Again: the provider's sign-in even while it reports the old one. */
+  | { type: "connect"; again: true }
   /** Settings › Providers (default), Account, or Transcription (from a step that needs a speech model). */
   | { type: "openSettings"; section?: "providers" | "account" | "transcription" }
   /** Try Again: the request before this failed turn (or the last one). */

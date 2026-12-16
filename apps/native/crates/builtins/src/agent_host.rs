@@ -275,7 +275,7 @@ impl AgentLink {
         let signed_out = || format!("Sign in to {name} in Settings.");
         match status.state {
             State::Checking => ("checking", String::new()),
-            State::Connecting => ("waiting", String::new()),
+            State::Connecting => ("waiting", status.detail.unwrap_or_default()),
             State::Connected => ("connected", String::new()),
             State::Disconnected => ("unavailable", status.detail.unwrap_or_else(signed_out)),
             State::Unavailable => ("unavailable", status.detail.unwrap_or_else(signed_out)),

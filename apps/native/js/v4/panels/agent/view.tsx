@@ -1552,6 +1552,7 @@ function Gate({
   const body = checking
     ? `Checking your ${name} connection.`
     : (!n.signedOut && n.reason) ||
+      n.signInFailure ||
       (local
         ? "Run a model on this Mac with Ollama or LM Studio, or use an API key from OpenRouter, OpenAI, Anthropic, Google and others."
         : `Use your ${name} subscription to power the Powermove agent.`);
@@ -1611,6 +1612,22 @@ function Gate({
                 send(local ? { type: "openSettings" } : { type: "connect" })
               }
             />
+            {waiting && n.signInPage && (
+              <UI.PushButton
+                id="agent-connect-open-page"
+                style={cardControl}
+                label="Open Sign-In Page"
+                onClick={() => send({ type: "openSignInPage" })}
+              />
+            )}
+            {waiting && (
+              <UI.PushButton
+                id="agent-connect-cancel"
+                style={cardControl}
+                label="Cancel"
+                onClick={() => send({ type: "cancelSignIn" })}
+              />
+            )}
           </div>
         </div>
       )}
@@ -1947,7 +1964,7 @@ function AssistantMessageView({
             send(
               s.settings.provider === "compatible"
                 ? { type: "openSettings" }
-                : { type: "connect" },
+                : { type: "connect", again: true },
             )
           }
         />

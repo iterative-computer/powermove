@@ -8609,7 +8609,8 @@ exports[`spec §4 sign-in: op-tree snapshot and Rust wire/accessibility validato
     9,
     11,
     16,
-    27,
+    26,
+    29,
   ],
   "nodes": {
     "0": {
@@ -8761,7 +8762,7 @@ exports[`spec §4 sign-in: op-tree snapshot and Rust wire/accessibility validato
       "children": [
         14,
         18,
-        26,
+        28,
       ],
       "id": 13,
       "input": null,
@@ -9076,6 +9077,7 @@ exports[`spec §4 sign-in: op-tree snapshot and Rust wire/accessibility validato
     "23": {
       "children": [
         24,
+        26,
       ],
       "id": 23,
       "input": null,
@@ -9156,6 +9158,64 @@ exports[`spec §4 sign-in: op-tree snapshot and Rust wire/accessibility validato
       ],
       "id": 26,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 23,
+      "props": {
+        "data-pm-component": "push-button",
+        "id": "agent-connect-cancel",
+        "label": "Cancel",
+        "metadata": {
+          "pmKit": {
+            "buttonRole": "normal",
+          },
+        },
+        "style": {
+          "borderRadius": {
+            "token": "radius.xs",
+          },
+          "color": {
+            "token": "colors.text",
+          },
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "height": {
+            "token": "metrics.control",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+        },
+      },
+      "text": "",
+      "type": "button",
+    },
+    "27": {
+      "children": [],
+      "id": 27,
+      "input": null,
+      "listeners": {},
+      "parent": 26,
+      "props": {},
+      "text": "Cancel",
+      "type": "text",
+    },
+    "28": {
+      "children": [
+        29,
+      ],
+      "id": 28,
+      "input": null,
       "listeners": {},
       "parent": 13,
       "props": {
@@ -9169,12 +9229,12 @@ exports[`spec §4 sign-in: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "27": {
+    "29": {
       "children": [
-        28,
         30,
+        32,
       ],
-      "id": 27,
+      "id": 29,
       "input": null,
       "listeners": {
         "click": {
@@ -9184,7 +9244,7 @@ exports[`spec §4 sign-in: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": false,
         },
       },
-      "parent": 26,
+      "parent": 28,
       "props": {
         "label": "Connection settings",
         "role": "button",
@@ -9209,40 +9269,6 @@ exports[`spec §4 sign-in: op-tree snapshot and Rust wire/accessibility validato
       },
       "text": "",
       "type": "button",
-    },
-    "28": {
-      "children": [
-        29,
-      ],
-      "id": 28,
-      "input": null,
-      "listeners": {},
-      "parent": 27,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.muted",
-          },
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "lineHeight": {
-            "token": "typography.reading_leading",
-          },
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
-    "29": {
-      "children": [],
-      "id": 29,
-      "input": null,
-      "listeners": {},
-      "parent": 28,
-      "props": {},
-      "text": "Connection settings",
-      "type": "text",
     },
     "3": {
       "children": [
@@ -9302,11 +9328,45 @@ exports[`spec §4 sign-in: op-tree snapshot and Rust wire/accessibility validato
       "type": "button",
     },
     "30": {
-      "children": [],
+      "children": [
+        31,
+      ],
       "id": 30,
       "input": null,
       "listeners": {},
-      "parent": 27,
+      "parent": 29,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "31": {
+      "children": [],
+      "id": 31,
+      "input": null,
+      "listeners": {},
+      "parent": 30,
+      "props": {},
+      "text": "Connection settings",
+      "type": "text",
+    },
+    "32": {
+      "children": [],
+      "id": 32,
+      "input": null,
+      "listeners": {},
+      "parent": 29,
       "props": {
         "metadata": {
           "symbol": "chevron.right",
@@ -9599,6 +9659,17 @@ exports[`spec §4 sign-in: op-tree snapshot and Rust wire/accessibility validato
     "setProps",
     "create",
     "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
     "setProps",
     "setProps",
     "setProps",

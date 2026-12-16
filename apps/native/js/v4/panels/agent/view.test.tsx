@@ -926,7 +926,8 @@ test("a failed sign-in offers Sign In Again, which starts the provider's sign-in
     "Sign-in needs attention.",
   );
   await root.drive(byId(root, "error-history:e-sign-in").id, "click");
-  expect(actions).toEqual([{ type: "connect" }]);
+  // Sign In Again asks the provider even while it still reports the old sign-in.
+  expect(actions).toEqual([{ type: "connect", again: true }]);
   assertWire(commits);
   root.dispose();
 });
