@@ -224,6 +224,8 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // `gpui::*` brings GPUI's own `test` attribute; these are plain tests.
+    use core::prelude::v1::test;
     use serde_json::json;
 
     fn request(board: serde_json::Value) -> FromStoryboard {
