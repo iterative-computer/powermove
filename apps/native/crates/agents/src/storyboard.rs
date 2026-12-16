@@ -88,10 +88,10 @@ pub fn label(name: &str) -> String {
 pub fn kickoff(name: &str, path: &Path, summary: &str) -> String {
     let summary = summary.trim();
     format!(
-        "POWERMOVE STORYBOARD
+        "Powermove Storyboard
 This project was made from the storyboard “{name}” ({path}). The storyboard is the brief: the footage, references, frames, arrows and comments the person laid out for this edit. Build the edit it describes.
 
-Read the whole board before deciding anything. pm.storyboard.describe() gives the outline, pm.storyboard.flow() the order its arrows give, pm.storyboard.footage() every clip and downloaded YouTube video with its file and facts, and pm.storyboard.view() shows it as the person sees it (the board, {{ frame }}, {{ element }} or {{ region }}; pm.show the result). run_script types [\"storyboard\"] documents the calls.
+Read the whole board before deciding anything: pm.storyboard.get() is the whole document, every element, arrow and comment as its file holds it. pm.storyboard.describe() gives the outline below, pm.storyboard.flow() the order its arrows give, pm.storyboard.footage() every clip and downloaded YouTube video with its file and facts, and pm.storyboard.view() shows it as the person sees it (the board, {{ frame }}, {{ element }} or {{ region }}; pm.show the result). run_script types [\"storyboard\"] documents the calls.
 
 Decide from the board, without asking, unless it contradicts itself:
 - Format and aspect ratio: what the edit is for. Frames drawn as a phone, a note naming a platform, or the footage itself tell you. Set it with pm.project.settings.set before you cut.
@@ -101,7 +101,7 @@ Decide from the board, without asking, unless it contradicts itself:
 
 Watch and listen to the footage before you choose a take, a moment or a cut: pm.media.understand (its words, sound and shots) and pm.look.source frames. Never decide from thumbnails or the board's posters. A YouTube element still downloading has no file yet: use what is ready and say what was missing.
 
-Leave the storyboard as the person made it. Change it only when they ask; for a question or a choice they should see there, leave a comment on the element it concerns (pm.storyboard.comment). Making this project changed nothing on the board.
+Leave the storyboard as the person made it. Change it, or comment on it (pm.storyboard.comment), only when they ask; put a question or a choice for them in this conversation. Making this project changed nothing on the board.
 
 When the edit is built, report the format, frame rate and footage you chose and why, the order you cut, and anything on the board you could not follow.
 
@@ -311,7 +311,7 @@ mod tests {
     fn the_kickoff_hands_over_the_board_and_how_to_build_from_it() {
         let path = Path::new("/Movies/Powermove/ENT.pmstoryboard");
         let text = kickoff("ENT", path, &outline(&board()));
-        assert!(text.starts_with("POWERMOVE STORYBOARD\nThis project was made from the storyboard “ENT” (/Movies/Powermove/ENT.pmstoryboard)."), "{text}");
+        assert!(text.starts_with("Powermove Storyboard\nThis project was made from the storyboard “ENT” (/Movies/Powermove/ENT.pmstoryboard)."), "{text}");
         for decision in [
             "Format and aspect ratio",
             "Frame rate",
@@ -322,6 +322,7 @@ mod tests {
             assert!(text.contains(decision), "{decision}\n{text}");
         }
         for call in [
+            "pm.storyboard.get()",
             "pm.storyboard.describe()",
             "pm.storyboard.flow()",
             "pm.storyboard.footage()",
@@ -335,10 +336,12 @@ mod tests {
         assert!(text.contains("Never decide from thumbnails"), "{text}");
         assert!(
             text.contains(
-                "Leave the storyboard as the person made it. Change it only when they ask"
+                "Leave the storyboard as the person made it. Change it, or comment on it (pm.storyboard.comment), only when they ask; put a question or a choice for them in this conversation."
             ),
             "{text}"
         );
+        // Making the project never writes the board, a comment included.
+        assert!(!text.contains("leave a comment"), "{text}");
         assert!(
             !text.contains("PowerMove")
                 && !text.contains("StoryBoard")
