@@ -302,7 +302,7 @@ fn repair_request(
         .filter(|_| original.access != pm_agents::Access::Editor)
         .map(|session| Resume {
             session: session.to_owned(),
-            prompt: brief,
+            prompt: pm_agents::context::with_memory(&brief, memory),
         });
     Ok((request, resume))
 }
@@ -790,10 +790,10 @@ mod tests {
         // Memory turned off: nothing of it.
         let (repair, _) = repair_request(&original, None, &mut failed(), 1, "", &[]).unwrap();
         assert!(!repair.prompt.contains("PROJECT MEMORY"));
-        // A session that continues was sent it with the run.
+        // A note added during verification wasn't sent with the run.
         let (_, resume) =
             repair_request(&original, Some("019b"), &mut failed(), 1, memory, &[]).unwrap();
-        assert!(!resume.unwrap().prompt.contains("PROJECT MEMORY"));
+        assert!(resume.unwrap().prompt.contains(memory));
     }
     /// Subagent 3: a repair continued the run's session even after a note
     /// it was sent was removed, or after the provider was signed into

@@ -114,7 +114,7 @@ description.
 
 - Every process an agent run starts gets a PROJECT MEMORY block, read when it
   starts, whether it runs on Aero, Codex or Claude Code: a new send, a continued
-  session, a direction that restarts the turn, a repair in a new session, a
+  session, a direction that restarts the turn, a verification repair, a
   subagent and a continuation after its tasks. A live steer doesn't.
   `builtins::agent_context::memory_sent` reads the notes, and their marks
   from the same snapshot, and `pm_agents::context::memory` writes the block.
@@ -296,8 +296,8 @@ latest run. It no longer starts from zero on every message.
 - After an editing turn, Powermove runs its checks: media, extensions, window
   health and the interface gate. Captured frames alone never start another pass.
 - When checks fail on changed work, the run's own session continues, for at most
-  three passes. Each pass gets a POWERMOVE CHECKS brief that names only what
-  failed. Interface work also gets the real window. A run with no session to
+  three passes. Each pass gets a POWERMOVE CHECKS brief naming what failed
+  and the current project memory. Interface work also gets the real window. A run with no session to
   continue starts a new one with the original request, and so does one whose
   session was sent a note since removed, changed or turned off, or whose
   provider won't resume it after all (Codex's `thread/resume`, Claude Code's
