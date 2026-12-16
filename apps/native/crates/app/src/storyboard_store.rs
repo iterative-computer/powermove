@@ -15,6 +15,7 @@ use pm_storyboard_view::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
     time::Duration,
@@ -509,10 +510,12 @@ impl StoryboardHost for Agents {
             let change = board
                 .update(cx, |b, cx| b.apply(&ops, Author::Agent, None, cx))
                 .map_err(|e| api::rejected(e.to_string()))?;
+            let mut seen = HashSet::new();
             let touched: Vec<String> = change
                 .touched
                 .iter()
                 .chain(&change.created)
+                .filter(|id| seen.insert(**id))
                 .map(|id| id.as_str().to_owned())
                 .collect();
             Ok(json!({"applied": ops.len(), "touched": touched, "undo": undo}))
