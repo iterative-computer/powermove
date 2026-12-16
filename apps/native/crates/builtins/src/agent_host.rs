@@ -1266,18 +1266,23 @@ pub fn run_effect(
         }
         // A held turn being checked restarts with the direction; one the
         // host has settled (its checks passed, its session kept) does not,
-        // so the direction waits to be the next turn.
+        // whoever sent it, so the direction waits to be the next turn.
         EffectKind::Send {
             text,
             attachments,
             steer: true,
             ..
-        } if effect.live_or_queue()
-            && effect
-                .target
-                .run
-                .as_deref()
-                .is_none_or(|run| !state.runs.held(run) || state.runs.releasing(run)) =>
+        } if effect
+            .target
+            .run
+            .as_deref()
+            .is_some_and(|run| state.runs.releasing(run))
+            || effect.live_or_queue()
+                && effect
+                    .target
+                    .run
+                    .as_deref()
+                    .is_none_or(|run| !state.runs.held(run)) =>
         {
             (|| {
                 let environment = link

@@ -271,12 +271,13 @@ impl ProviderRuns {
             running.release = true;
         }
     }
-    /// A held turn the host has settled (`complete`): it ends at the next
-    /// poll, its checks done and its session kept, so nothing restarts it.
+    /// A held turn the host has settled (`complete`), until its completion
+    /// is delivered and saved: its checks are done and its session kept, so
+    /// nothing restarts it.
     pub fn releasing(&self, run: &str) -> bool {
         self.runs
             .iter()
-            .any(|r| r.target.run.as_deref() == Some(run) && r.held.is_some() && r.release)
+            .any(|r| r.target.run.as_deref() == Some(run) && r.release)
     }
     /// The run's next turn (a continuation) runs in a new process. What it
     /// says starts a message of its own: the held completion, which would
@@ -505,11 +506,14 @@ impl ProviderRuns {
         panel.defer_save(now);
         Ok(())
     }
+    /// Whether a word for this run reaches its process now: never once the
+    /// host has settled the turn (`releasing`), its process shut down.
     pub fn live_steerable(&self, run: &str) -> bool {
         self.runs.iter().any(|running| {
             running.target.run.as_deref() == Some(run)
                 && !running.finished
                 && running.held.is_none()
+                && !running.release
                 && running.actions.is_empty()
                 && running.handle.supports_live_steering()
         })
@@ -733,15 +737,14 @@ impl ProviderRuns {
                 }
                 continue;
             }
-            let mut releasing = false;
             if running.pending.is_none() {
                 if let Some(event) = running.injected.pop_front() {
                     running.pending = Some(event);
                 } else if running.held.is_some() {
+                    // Released stays set until the completion is delivered,
+                    // a failed save included (`releasing`).
                     if running.release {
-                        running.release = false;
                         running.pending = running.held.take();
-                        releasing = true;
                     } else {
                         self.cursor += 1;
                         empty += 1;
@@ -763,7 +766,7 @@ impl ProviderRuns {
             }
             if let Some(Event::Completed { result, .. }) = &running.pending
                 && running.orchestrated
-                && !releasing
+                && !running.release
                 && running.held.is_none()
             {
                 // The host decides: deliver, wait for subagents, or continue.
@@ -784,9 +787,11 @@ impl ProviderRuns {
                     pm_agents::stats::tool_call(&run, &value["itemId"].to_string());
                 }
                 let thread = running.target.thread.clone();
+                // Told once the event is saved: a failed save delivers it again.
+                let (mut notice, mut settled, mut session) = (None, None, None);
                 match event {
                     Event::Completed { result, .. } if !running.finished => {
-                        self.notices.push(Notice::Finished {
+                        notice = Some(Notice::Finished {
                             thread,
                             run: run.clone(),
                             stopped: matches!(
@@ -797,13 +802,12 @@ impl ProviderRuns {
                                 }
                             ),
                         });
-                        self.settled.push((run, result.clone()));
+                        settled = Some((run, result.clone()));
                     }
                     Event::Stopped(reason) if !running.finished => {
-                        self.settled
-                            .push((run, RunResult::failure(reason.clone(), false)));
+                        settled = Some((run, RunResult::failure(reason.clone(), false)));
                     }
-                    Event::Session { id, .. } => self.sessions.push((run.clone(), id.clone())),
+                    Event::Session { id, .. } => session = Some((run.clone(), id.clone())),
                     Event::Trace { value, .. } if value["kind"] == "question" => {
                         let text = value["questions"]
                             .as_array()
@@ -811,7 +815,7 @@ impl ProviderRuns {
                             .and_then(|q| q["question"].as_str())
                             .unwrap_or_default();
                         if let Some(item) = value["itemId"].as_str() {
-                            self.notices.push(Notice::Question {
+                            notice = Some(Notice::Question {
                                 thread,
                                 run,
                                 item: item.into(),
@@ -851,6 +855,9 @@ impl ProviderRuns {
                 } else {
                     panel.provider_event(store, &running.target.thread, &receipt, now)?;
                 }
+                self.notices.extend(notice);
+                self.settled.extend(settled);
+                self.sessions.extend(session);
                 if matches!(
                     event,
                     Event::Trace { .. }
@@ -867,6 +874,7 @@ impl ProviderRuns {
                 if completed {
                     // App Server stays up after a turn; this run owns the process.
                     running.finished = true;
+                    running.release = false;
                     let _ = running.handle.send(Action::Shutdown);
                 }
                 if stopped {

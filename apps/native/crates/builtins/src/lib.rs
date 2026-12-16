@@ -852,19 +852,32 @@ impl Builtins {
             save(&mut state)?;
             effect
         };
+        run_effect(&effect)?;
+        // A direction the running turn can't take now (it is settling, or
+        // can't read one mid-turn) waits to be the thread's next turn: no
+        // run carries it yet.
+        let queued = steer.is_some()
+            && effect.message_id().is_some_and(|message| {
+                agent.shared().panel.session(&thread).is_ok_and(|session| {
+                    session
+                        .conversation
+                        .get(message)
+                        .is_some_and(|row| row.value["delivery"] == "queued")
+                })
+            });
         let delivery = match (&effect.kind, steer.is_some()) {
             (pm_panel_agentpanel::model::EffectKind::Answer { .. }, _) => "answered",
+            (_, true) if queued => "queued",
             (_, true) => "live",
             _ => "started",
         };
-        run_effect(&effect)?;
         link.touch();
         let result = describe(
             &thread,
-            if tool == "thread_send" {
-                json!({"delivery":delivery})
-            } else {
-                json!({})
+            match tool {
+                "thread_send" if queued => json!({"delivery":delivery,"runId":null}),
+                "thread_send" => json!({"delivery":delivery}),
+                _ => json!({}),
             },
         )?;
         if let Some(key) = request_key {

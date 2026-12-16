@@ -1324,6 +1324,61 @@ fn a_direction_after_the_turn_settled_waits_to_be_the_next_turn() {
     );
 }
 
+/// Subagent 3, round four: once the host settled a held turn, a failed
+/// save of its completion let it leave the fence, so a direction sent
+/// before the retry could restart its shut-down process with no check, and
+/// the retry held the completion again. It stays settling until the
+/// completion is saved.
+#[test]
+fn a_settled_turn_stays_settling_until_its_completion_is_saved() {
+    let temp = Temp::new();
+    let (mut store, mut panel, effect) = setup();
+    let mut runs = ProviderRuns::default();
+    runs.start(&mut panel, &mut store, &effect, 10, || {
+        Ok(peer(&temp, "idle"))
+    })
+    .unwrap();
+    assert!(runs.orchestrate("run"));
+    runs.inject(
+        "run",
+        Event::Completed {
+            run: "run".into(),
+            result: RunResult::success("Done.".into(), Access::Editor),
+        },
+    );
+    runs.poll(&mut panel, &mut store, 11, 16).unwrap();
+    assert_eq!(runs.take_ended().len(), 1);
+    runs.complete("run");
+    store.fail = true;
+    assert!(runs.poll(&mut panel, &mut store, 12, 16).is_err());
+    assert!(!runs.held("run"));
+    assert!(runs.releasing("run"));
+    assert!(!runs.live_steerable("run"));
+    panel
+        .draft_mut("t")
+        .unwrap()
+        .insert_text("Make it blue", 13, false);
+    let steer = panel.submit("t", "run", "direction", 14).unwrap();
+    runs.steer_live(&mut panel, &steer, 14, "Make it blue".into(), vec![])
+        .unwrap();
+    store.fail = false;
+    runs.poll(&mut panel, &mut store, 15, 16).unwrap();
+    assert!(
+        runs.take_ended().is_empty(),
+        "its completion was held again"
+    );
+    assert_eq!(runs.take_settled().len(), 1);
+    assert!(!runs.releasing("run"));
+    let session = panel.session("t").unwrap();
+    assert!(session.run.is_none());
+    assert!(
+        session
+            .conversation
+            .values()
+            .any(|m| m["text"] == "Make it blue" && m["delivery"] == "queued")
+    );
+}
+
 /// Subagent 3: the run before the latest was found from the rows runs
 /// left, so a turn that left none (a reply only, or a stop before its
 /// first step) was passed over: the next run went cold, or continued an
