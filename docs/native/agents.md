@@ -355,7 +355,8 @@ span and packs it. The app's `EngineHook::sound` (`span_sound` in
   images a request, history included, and Aero opens 8 at once (a tool result
   carrying more opens none of them, so `aero/images.rs` attaches at most 8
   and says how to open the rest). Frames are rendered or decoded 16 at a
-  time.
+  time, a composition's several frames in one warm engine child (its
+  effect shaders compiled and its media opened once, not once a frame).
 - **Sound.** The span's sound comes as one 16 kHz mono 16-bit WAV (an MCP
   `audio` block after the frames), at most 120 s a watch. It is the
   composition's mix through the app's offline mixer, one clip's own voices

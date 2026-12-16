@@ -1861,16 +1861,14 @@ fn frames_side_by_side(
     budget: Option<Duration>,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> AnyResult<Vec<Vec<u8>>> {
-    // For multi-frame 3D renders, reuse a single warm child process so MetalFX,
-    // Studio shaders, BLAS acceleration structures, and photon maps are built
-    // once across all requested frames instead of once per timestamp.
-    if times.len() > 1
-        && budget.is_none()
-        && pm_engine_service::draws_studio(
-            &published.snapshot.document,
-            &published.snapshot.render_comp(),
-        )
-    {
+    // Several frames reuse a single warm child process, so effect shaders
+    // (a grade's compiled from source), opened and seeked media, and for 3D
+    // MetalFX, Studio shaders, BLAS acceleration structures and photon maps
+    // are built once across all requested frames instead of once per
+    // timestamp (a child a frame took minutes for an agent's 48 frames of a
+    // graded 4K cut). A budget past one round keeps rounds of children, so
+    // those finished by then can be returned.
+    if times.len() > 1 && (budget.is_none() || times.len() <= FRAMES_AT_ONCE) {
         return frames_studio_batch(jobs, published, fps, times, size, capture, resources.clone(), stop);
     }
     let started = Instant::now();
@@ -6034,6 +6032,66 @@ mod relink_tests {
         let request = SheetRequest { request: media, source: Some(source), cells: vec![cell(0.), cell(0.5)], plan, stop: stopped };
         let error = jobs.sheet(&request).unwrap_err();
         assert!(error.message.contains(CAPTURE_STOPPED), "{error:?}");
+        actor.shutdown();
+    }
+
+    /// Measures an agent's frames of a graded 2D composition: a child a
+    /// frame (rounds of four, as before) against one warm child for them
+    /// all, and that both draw the same pictures. Needs an engine child
+    /// executable: `PM_ENGINE_CHILD=…/pm-engine-service cargo test … --ignored`.
+    #[test]
+    #[ignore]
+    fn measure_composition_frames_in_one_warm_child() {
+        let child = PathBuf::from(std::env::var_os("PM_ENGINE_CHILD").expect("PM_ENGINE_CHILD"));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("shot.mov");
+        let status = std::process::Command::new(ffmpeg_path())
+            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+            .args(["-i", "testsrc2=size=1920x1080:rate=25:duration=8", "-c:v", "mpeg4", "-q:v", "4"])
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        let layer = |id: &str, kind: &str, d: Value, fx: Value| {
+            json!({"id":id,"type":kind,"name":id,"from":0,"dur":8,"on":true,"solo":false,"group":null,"parent":null,
+                "p":{},"fx":fx,"masks":[],"d":d})
+        };
+        let project = json!({"id":"p","compId":"c","w":1920,"h":1080,"fps":25,"dur":8,"bg":"#000000","comps":{},
+            "assets":{"a":{"id":"a","name":"shot.mov","kind":"video","w":1920,"h":1080,"fps":25,"dur":8,"sourcePath":path}},
+            "layers":[
+                layer("grade", "adjustment", json!({}), json!([
+                    {"id":"wheels","type":"colorWheels","on":true,"p":{}},
+                    {"id":"vignette","type":"vignette","on":true,"p":{}}])),
+                layer("shot", "video", json!({"asset":"a","trim":0,"speed":1}), json!([]))]});
+        kernel
+            .open("p", pm_kernel::OpenSource::Untitled(pm_model::json::parse(&project.to_string()).unwrap()))
+            .wait()
+            .unwrap()
+            .unwrap();
+        let jobs = EngineJobs::new(kernel.clone(), child, Default::default(), root, OverrideWindows::default());
+        std::fs::create_dir_all(&jobs.cache).unwrap();
+        let (published, _) = root_of(&kernel);
+        let resources: Resources = Arc::new(pm_engine_service::resources::ResourceSnapshot::default());
+        let times: Vec<f64> = (0..16).map(|k| k as f64 * 0.48).collect();
+        let size = Size::new(768, 432);
+        let draw = |budget| {
+            let began = Instant::now();
+            let frames = frames_side_by_side(&jobs, &published, 25., &times, size, Capture::AgentStill, &resources, budget, &never).unwrap();
+            (began.elapsed(), frames)
+        };
+        let (apart, before) = draw(Some(Duration::from_secs(3600)));
+        let (warm, after) = draw(None);
+        eprintln!("16 frames 768x432 of a graded 1080p composition: a child a frame {apart:?}, one warm child {warm:?}");
+        assert_eq!(before.len(), after.len());
+        for (a, b) in before.iter().zip(&after) {
+            let (a, b) = (decode_png(a).unwrap(), decode_png(b).unwrap());
+            let diff = a.0.iter().zip(&b.0).map(|(x, y)| u64::from(x.abs_diff(*y))).sum::<u64>() as f64 / a.0.len() as f64;
+            assert!(diff < 1., "the same picture either way: {diff}");
+        }
         actor.shutdown();
     }
 }
