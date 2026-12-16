@@ -47050,9 +47050,9 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
     24,
     28,
     36,
-    44,
-    61,
-    63,
+    45,
+    62,
+    64,
   ],
   "nodes": {
     "0": {
@@ -47799,8 +47799,8 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
     "32": {
       "children": [
         33,
-        44,
         45,
+        46,
       ],
       "id": 32,
       "input": null,
@@ -47959,6 +47959,7 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "children": [
         37,
         39,
+        44,
       ],
       "id": 36,
       "input": null,
@@ -48010,8 +48011,14 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
           "background": {
             "token": "colors.fill",
           },
+          "borderColor": {
+            "token": "colors.hairline",
+          },
           "borderRadius": {
             "token": "metrics.inner_radius",
+          },
+          "borderWidth": {
+            "token": "metrics.border",
           },
           "color": {
             "token": "colors.secondary",
@@ -48021,9 +48028,7 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
           "gap": {
             "token": "metrics.gap",
           },
-          "height": {
-            "token": "metrics.agent_attachment",
-          },
+          "height": null,
           "minHeight": {
             "token": "metrics.hit",
           },
@@ -48032,15 +48037,16 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
           },
           "overflow": "hidden",
           "padding": {
+            "token": "metrics.pill_inset",
+          },
+          "paddingRight": {
             "token": "metrics.gap",
           },
           "position": "relative",
           "symbolSize": {
             "token": "metrics.symbol_toolbar",
           },
-          "width": {
-            "token": "metrics.thumbnail_min",
-          },
+          "width": null,
         },
         "tabIndex": 0,
         "title": "ENT",
@@ -48060,7 +48066,7 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
         "style": {
           "alignItems": "center",
           "borderRadius": {
-            "token": "metrics.inner_radius",
+            "token": "metrics.media_small_radius",
           },
           "color": {
             "token": "colors.secondary",
@@ -48069,7 +48075,7 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
           "flexDirection": "row",
           "flexShrink": 0,
           "height": {
-            "token": "metrics.hit",
+            "token": "metrics.agent_attachment_sent",
           },
           "justifyContent": "center",
           "overflow": "hidden",
@@ -48078,7 +48084,7 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
             "token": "metrics.symbol_panel",
           },
           "width": {
-            "token": "metrics.hit",
+            "token": "metrics.agent_attachment_sent",
           },
         },
       },
@@ -48101,7 +48107,7 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
         "resource": "agent-thumb/0123456789abcdef0123456789abcdef",
         "style": {
           "borderRadius": {
-            "token": "metrics.inner_radius",
+            "token": "metrics.media_small_radius",
           },
           "inset": "fill",
           "position": "absolute",
@@ -48124,6 +48130,7 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
+          "maxWidth": null,
           "overflow": "hidden",
         },
       },
@@ -48179,7 +48186,7 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
             "token": "typography.reading_leading",
           },
           "overflow": "hidden",
-          "textOverflow": "middle",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -48209,12 +48216,16 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
           "color": {
             "token": "colors.muted",
           },
+          "flexShrink": 1,
           "fontSize": {
-            "token": "typography.body",
+            "token": "typography.minimum",
           },
           "lineHeight": {
             "token": "typography.reading_leading",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
         },
       },
       "text": "",
@@ -48233,6 +48244,23 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
     "44": {
       "children": [],
       "id": 44,
+      "input": null,
+      "listeners": {},
+      "parent": 36,
+      "props": {
+        "style": {
+          "flexShrink": 0,
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "45": {
+      "children": [],
+      "id": 45,
       "input": {
         "composing": false,
         "composition": null,
@@ -48310,16 +48338,16 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "textarea",
     },
-    "45": {
+    "46": {
       "children": [
-        46,
         47,
-        57,
-        61,
+        48,
+        58,
         62,
         63,
+        64,
       ],
-      "id": 45,
+      "id": 46,
       "input": null,
       "listeners": {},
       "parent": 32,
@@ -48352,9 +48380,9 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "div",
     },
-    "46": {
+    "47": {
       "children": [],
-      "id": 46,
+      "id": 47,
       "input": null,
       "listeners": {
         "click": {
@@ -48373,7 +48401,7 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
           "preventDefault": true,
         },
       },
-      "parent": 45,
+      "parent": 46,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -48426,15 +48454,15 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "button",
     },
-    "47": {
+    "48": {
       "children": [
-        48,
-        53,
+        49,
+        54,
       ],
-      "id": 47,
+      "id": 48,
       "input": null,
       "listeners": {},
-      "parent": 45,
+      "parent": 46,
       "props": {
         "id": "agent-chooser",
         "metadata": {
@@ -48451,13 +48479,13 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "div",
     },
-    "48": {
+    "49": {
       "children": [
-        49,
         50,
-        52,
+        51,
+        53,
       ],
-      "id": 48,
+      "id": 49,
       "input": null,
       "listeners": {
         "click": {
@@ -48476,7 +48504,7 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
           "preventDefault": true,
         },
       },
-      "parent": 47,
+      "parent": 48,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -48525,12 +48553,22 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "button",
     },
-    "49": {
+    "5": {
       "children": [],
-      "id": 49,
+      "id": 5,
       "input": null,
       "listeners": {},
-      "parent": 48,
+      "parent": 4,
+      "props": {},
+      "text": "New thread",
+      "type": "text",
+    },
+    "50": {
+      "children": [],
+      "id": 50,
+      "input": null,
+      "listeners": {},
+      "parent": 49,
       "props": {
         "metadata": {
           "symbol": "provider.chatgpt",
@@ -48557,24 +48595,14 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "div",
     },
-    "5": {
-      "children": [],
-      "id": 5,
-      "input": null,
-      "listeners": {},
-      "parent": 4,
-      "props": {},
-      "text": "New thread",
-      "type": "text",
-    },
-    "50": {
+    "51": {
       "children": [
-        51,
+        52,
       ],
-      "id": 50,
+      "id": 51,
       "input": null,
       "listeners": {},
-      "parent": 48,
+      "parent": 49,
       "props": {
         "style": {
           "color": {
@@ -48592,22 +48620,22 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "text",
     },
-    "51": {
-      "children": [],
-      "id": 51,
-      "input": null,
-      "listeners": {},
-      "parent": 50,
-      "props": {},
-      "text": "GPT-6.1",
-      "type": "text",
-    },
     "52": {
       "children": [],
       "id": 52,
       "input": null,
       "listeners": {},
-      "parent": 48,
+      "parent": 51,
+      "props": {},
+      "text": "GPT-6.1",
+      "type": "text",
+    },
+    "53": {
+      "children": [],
+      "id": 53,
+      "input": null,
+      "listeners": {},
+      "parent": 49,
       "props": {
         "metadata": {
           "pill": "reveal",
@@ -48636,12 +48664,12 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "div",
     },
-    "53": {
+    "54": {
       "children": [
-        54,
-        56,
+        55,
+        57,
       ],
-      "id": 53,
+      "id": 54,
       "input": null,
       "listeners": {
         "click": {
@@ -48660,7 +48688,7 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
           "preventDefault": true,
         },
       },
-      "parent": 47,
+      "parent": 48,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -48708,14 +48736,14 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "button",
     },
-    "54": {
+    "55": {
       "children": [
-        55,
+        56,
       ],
-      "id": 54,
+      "id": 55,
       "input": null,
       "listeners": {},
-      "parent": 53,
+      "parent": 54,
       "props": {
         "style": {
           "color": {
@@ -48731,22 +48759,22 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "text",
     },
-    "55": {
-      "children": [],
-      "id": 55,
-      "input": null,
-      "listeners": {},
-      "parent": 54,
-      "props": {},
-      "text": "High",
-      "type": "text",
-    },
     "56": {
       "children": [],
       "id": 56,
       "input": null,
       "listeners": {},
-      "parent": 53,
+      "parent": 55,
+      "props": {},
+      "text": "High",
+      "type": "text",
+    },
+    "57": {
+      "children": [],
+      "id": 57,
+      "input": null,
+      "listeners": {},
+      "parent": 54,
       "props": {
         "metadata": {
           "symbol": "composer.chevron",
@@ -48774,12 +48802,12 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "div",
     },
-    "57": {
+    "58": {
       "children": [
-        58,
-        60,
+        59,
+        61,
       ],
-      "id": 57,
+      "id": 58,
       "input": null,
       "listeners": {
         "click": {
@@ -48798,7 +48826,7 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
           "preventDefault": true,
         },
       },
-      "parent": 45,
+      "parent": 46,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -48847,14 +48875,14 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "button",
     },
-    "58": {
+    "59": {
       "children": [
-        59,
+        60,
       ],
-      "id": 58,
+      "id": 59,
       "input": null,
       "listeners": {},
-      "parent": 57,
+      "parent": 58,
       "props": {
         "style": {
           "color": {
@@ -48870,16 +48898,6 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
         },
       },
       "text": "",
-      "type": "text",
-    },
-    "59": {
-      "children": [],
-      "id": 59,
-      "input": null,
-      "listeners": {},
-      "parent": 58,
-      "props": {},
-      "text": "Composition only",
       "type": "text",
     },
     "6": {
@@ -48910,7 +48928,17 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "id": 60,
       "input": null,
       "listeners": {},
-      "parent": 57,
+      "parent": 59,
+      "props": {},
+      "text": "Composition only",
+      "type": "text",
+    },
+    "61": {
+      "children": [],
+      "id": 61,
+      "input": null,
+      "listeners": {},
+      "parent": 58,
       "props": {
         "metadata": {
           "symbol": "composer.chevron",
@@ -48938,9 +48966,9 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "div",
     },
-    "61": {
+    "62": {
       "children": [],
-      "id": 61,
+      "id": 62,
       "input": null,
       "listeners": {
         "click": {
@@ -48959,7 +48987,7 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
           "preventDefault": true,
         },
       },
-      "parent": 45,
+      "parent": 46,
       "props": {
         "disabled": false,
         "id": "agent-capture",
@@ -49009,12 +49037,12 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "button",
     },
-    "62": {
+    "63": {
       "children": [],
-      "id": 62,
+      "id": 63,
       "input": null,
       "listeners": {},
-      "parent": 45,
+      "parent": 46,
       "props": {
         "style": {
           "flexGrow": 1,
@@ -49026,11 +49054,11 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "div",
     },
-    "63": {
+    "64": {
       "children": [
-        64,
+        65,
       ],
-      "id": 63,
+      "id": 64,
       "input": null,
       "listeners": {
         "click": {
@@ -49040,7 +49068,7 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
           "preventDefault": false,
         },
       },
-      "parent": 45,
+      "parent": 46,
       "props": {
         "disabled": false,
         "id": "agent-send",
@@ -49074,12 +49102,12 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "button",
     },
-    "64": {
+    "65": {
       "children": [],
-      "id": 64,
+      "id": 65,
       "input": null,
       "listeners": {},
-      "parent": 63,
+      "parent": 64,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -49416,6 +49444,9 @@ exports[`spec §4 storyboard-waiting: op-tree snapshot and Rust wire/accessibili
     "setText",
     "insertBefore",
     "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
     "insertBefore",
     "insertBefore",
     "insertBefore",

@@ -177,13 +177,18 @@ export function AttachmentTile({
   };
   const kind = attachmentKind(a);
   const visual = ["image", "video", "pick"].includes(kind);
-  const pill = kind === "pick" && !small;
+  // A storyboard waiting to be sent is a pill like a picked region: its
+  // picture, its whole name and its counts.
+  const board = kind === "storyboard";
+  const pill = (kind === "pick" || board) && !small;
   const side = t(
     small || pill ? "metrics.agent_attachment_sent" : "metrics.agent_attachment",
   );
-  const [title, ...details] = pill
-    ? String(a.caption || a.name).split(" · ")
-    : [];
+  const [title, ...details] = !pill
+    ? []
+    : board
+      ? [String(a.name), String(a.caption || "Storyboard")]
+      : String(a.caption || a.name).split(" · ");
   const thumbnailRadius = t(
     pill ? "metrics.media_small_radius" : "metrics.inner_radius",
   );
@@ -259,8 +264,8 @@ export function AttachmentTile({
           style={{
             ...row,
             justifyContent: "center",
-            width: visual ? side : t("metrics.hit"),
-            height: visual ? side : t("metrics.hit"),
+            width: visual || pill ? side : t("metrics.hit"),
+            height: visual || pill ? side : t("metrics.hit"),
             flexShrink: 0,
             color: t("colors.secondary"),
             symbolSize: t("metrics.symbol_panel"),
@@ -312,7 +317,11 @@ export function AttachmentTile({
         {pill && (
           <>
             <div
-              style={{ ...column, ...shrink, maxWidth: t("metrics.thumbnail_min") }}
+              style={{
+                ...column,
+                ...shrink,
+                maxWidth: board ? null : t("metrics.thumbnail_min"),
+              }}
             >
               <text
                 style={{
@@ -341,7 +350,7 @@ export function AttachmentTile({
             <div style={{ width: t("metrics.hit"), flexShrink: 0 }} />
           </>
         )}
-        {!visual && (
+        {!visual && !pill && (
           <div style={{ ...column, ...shrink }}>
             <text
               style={{
