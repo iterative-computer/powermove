@@ -7,9 +7,13 @@
 //!                     [--clips <dir>] [--stills 300] [--footage 12]
 //!                     [--motion none|tour|pan|zoom|still] [--seconds 12]
 //!                     [--warmup 3] [--control <fifo>] [--background]
+//!                     [--working]
 //!
 //! With `--control` a test drives it as a person would (see `control`);
-//! `--background` leaves the app the person is using in front. The folders
+//! `--background` leaves the app the person is using in front. The AI here
+//! is pretend: a redraw or Generate Image… shows its progress until it is
+//! stopped, and `--working` starts every frame's redraw and one image at
+//! the board's centre (to time the progress at the display's rate). The folders
 //! a generated board takes its stills and clips from default to
 //! `PM_STORYBOARD_IMAGES` and `PM_STORYBOARD_CLIPS`.
 use gpui::{prelude::*, *};
@@ -18,7 +22,7 @@ use pm_storyboard::{
     Sketch, Stroke, Text,
 };
 use pm_storyboard_view::{
-    Board, Canvas, CanvasEvent,
+    Board, Canvas, CanvasEvent, ai,
     camera::{Camera, Rect},
     video,
 };
@@ -36,6 +40,7 @@ struct Args {
     warmup: f64,
     control: Option<PathBuf>,
     background: bool,
+    working: bool,
 }
 
 fn args() -> Args {
@@ -52,10 +57,15 @@ fn args() -> Args {
         warmup: 3.,
         control: None,
         background: false,
+        working: false,
     };
     let mut v: Vec<String> = std::env::args().collect();
     if let Some(at) = v.iter().position(|a| a == "--background") {
         a.background = true;
+        v.remove(at);
+    }
+    if let Some(at) = v.iter().position(|a| a == "--working") {
+        a.working = true;
         v.remove(at);
     }
     let mut i = 1;
@@ -546,13 +556,36 @@ fn main() -> anyhow::Result<()> {
         let motion = args.motion.clone();
         let (seconds, warmup) = (args.seconds, args.warmup);
         let control = args.control.clone();
+        let working = args.working;
         cx.open_window(
             WindowOptions::new().window_bounds(Some(WindowBounds::Windowed(Bounds::new(point(px(60.), px(60.)), size(px(1440.), px(900.)))))),
             move |window, cx| {
                 window.set_window_title("Powermove Storyboard");
                 let tokens = pm_shell::tokens();
                 let canvas = cx.new(|cx| Canvas::new(board.clone(), tokens, window, cx));
-                cx.subscribe(&canvas, |_, event: &CanvasEvent, _| eprintln!("canvas: {event:?}")).detach();
+                cx.subscribe(&canvas, |canvas, event: &CanvasEvent, cx| {
+                    eprintln!("canvas: {event:?}");
+                    canvas.update(cx, |c, cx| match event {
+                        CanvasEvent::Redraw(id) => c.start_working(*id, None, "", cx),
+                        CanvasEvent::Generate { at, prompt } => {
+                            let id = c.board().read(cx).doc().fresh_id();
+                            c.start_working(id, Some(ai::landing(*at, (16., 9.))), prompt, cx);
+                        }
+                        CanvasEvent::Stop(id) => c.stop_working(*id, None, cx),
+                        _ => {}
+                    });
+                })
+                .detach();
+                if working {
+                    canvas.update(cx, |c, cx| {
+                        let doc = c.board().read(cx).shared();
+                        for frame in doc.elements().iter().filter(|e| e.is_frame()) {
+                            c.start_working(frame.id, None, "", cx);
+                        }
+                        let at = (content.x + content.w / 2., content.y + content.h / 2.);
+                        c.start_working(doc.fresh_id(), Some(ai::landing(at, (16., 9.))), "A rider crossing the bridge at dusk", cx);
+                    });
+                }
                 window.focus(&canvas.focus_handle(cx), cx);
                 if let (Some(path), Some(ns)) = (control.as_deref(), control::ns_window(window)) {
                     let rx = control::listen(path);

@@ -5,7 +5,7 @@
 use crate::{
     board::{self, Author as By, Board},
     camera::{Camera, Rect},
-    comments::{CommentField, Composing},
+    comments::{Composing, GlassField},
     edit::TextEditor,
     geometry::{self, P},
     input::Gesture,
@@ -23,8 +23,11 @@ use std::{collections::HashSet, path::PathBuf, time::Instant};
 pub enum CanvasEvent {
     /// Redraw frame `id` with image generation.
     Redraw(Id),
-    /// Make an image from a prompt and put it at a canvas point.
-    Generate { at: (f64, f64) },
+    /// Generate Image…: make an image from `prompt` and put it at `at` (a
+    /// canvas point, the view's centre when it was asked for).
+    Generate { at: (f64, f64), prompt: String },
+    /// Stop the redraw of frame `id`, or the image `id` being made.
+    Stop(Id),
     /// The Library button.
     Library,
     /// The AI button in the bottom bar was pressed: its host opens its
@@ -102,7 +105,9 @@ pub struct Canvas {
     pub(crate) default_model: Option<String>,
     /// The window's AppKit view, which native text views join.
     pub(crate) host: Option<objc2::rc::Retained<objc2_app_kit::NSView>>,
-    pub(crate) comment_field: Option<CommentField>,
+    pub(crate) comment_field: Option<GlassField>,
+    /// What the storyboard's AI is making, and Generate Image…'s field.
+    pub(crate) ai: crate::ai::Ai,
     /// The comment being written, or the thread being replied to.
     pub(crate) composing: Option<Composing>,
     pub(crate) tokens: pm_design::Tokens,
@@ -125,7 +130,8 @@ impl Canvas {
         let subscription = cx.subscribe(&board, |canvas, _, event: &board::Event, cx| {
             if let board::Event::Changed { removed, created, author, .. } = event {
                 canvas.selected.retain(|id| !removed.contains(id));
-                if *author == By::Person && !created.is_empty() && canvas.gesture.is_none() {
+                let landed = canvas.ai.landing.take().is_some_and(|id| created.contains(&id));
+                if *author == By::Person && !created.is_empty() && canvas.gesture.is_none() && !landed {
                     canvas.selected = created.clone();
                 }
                 if canvas.hover.as_ref().is_some_and(|h| removed.contains(&h.id)) {
@@ -136,7 +142,8 @@ impl Canvas {
         });
         let device = metal::Device::system_default();
         let chrome = crate::chrome::Chrome::new(window, cx);
-        let comment_field = CommentField::new(window, cx);
+        let comment_field = GlassField::new(window, "Comment", Canvas::comment_field_event, cx);
+        let ai = crate::ai::Ai::new(window, cx);
         Self {
             board,
             focus: cx.focus_handle(),
@@ -174,6 +181,7 @@ impl Canvas {
             default_model: None,
             host: crate::chrome::gpui_view(window),
             comment_field,
+            ai,
             composing: None,
             tokens,
             text_system: window.text_system().clone(),
@@ -530,6 +538,7 @@ impl Canvas {
                     editor.paint(&scene, window, cx);
                 }
                 paint::overlay(&scene, &look, &mut painted, window, cx);
+                c.paint_working(&scene, &painted, window, cx);
             });
             c.sketches.retain(&doc);
             window.set_cursor_style(c.cursor(), hitbox);
@@ -579,6 +588,8 @@ impl Render for Canvas {
         let entity = cx.entity();
         let chrome = self.chrome_elements(window, cx);
         let comment = self.comment_element(window, cx);
+        let prompt = self.prompt_element(window, cx);
+        let notice = self.notice_element(window, cx);
         div()
             .id("storyboard-canvas")
             .key_context("Storyboard")
@@ -599,6 +610,8 @@ impl Render for Canvas {
                 .size_full(),
             )
             .children(comment)
+            .children(prompt)
+            .children(notice)
             .children(chrome)
     }
 }

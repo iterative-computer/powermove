@@ -3,7 +3,8 @@
 //! a pin opens its thread. The thread's messages stand in an inset card
 //! under the element and the field under them, in the bar's Liquid Glass:
 //! 36 tall, radius 18, as wide as the element (240 to 420). Return sends,
-//! Escape closes. AppKit owns the field (typing, input methods, dictation).
+//! Escape closes. AppKit owns the field (typing, input methods, dictation);
+//! Generate Image… asks for its prompt in the same field.
 use crate::{
     canvas::Canvas,
     chrome::{self, MARGIN},
@@ -23,7 +24,7 @@ use pm_storyboard::{Anchor, AuthorKind, Comment, Id, Op};
 use std::{cell::Cell, rc::Rc};
 
 /// The field's capsule (the design brief).
-const FIELD: f64 = 36.;
+pub(crate) const FIELD: f64 = 36.;
 const FIELD_MIN: f64 = 240.;
 const FIELD_MAX: f64 = 420.;
 /// A thread pinned to the canvas gets a field this wide.
@@ -50,8 +51,9 @@ pub(crate) enum Composing {
     Reply(Id),
 }
 
-const SUBMIT: isize = 1;
-const CANCEL: isize = 2;
+/// What the field tells its canvas: Return, or Escape.
+pub(crate) const SUBMIT: isize = 1;
+pub(crate) const CANCEL: isize = 2;
 
 struct FieldState {
     sender: async_channel::Sender<isize>,
@@ -91,8 +93,9 @@ define_class!(
     }
 );
 
-/// The comment field: a glass capsule with a text field and a send button.
-pub(crate) struct CommentField {
+/// A glass capsule with a text field and a send button: the comment field,
+/// and Generate Image…'s prompt.
+pub(crate) struct GlassField {
     slot: Rc<NativeControlSlot>,
     root: Retained<NSView>,
     glass: Retained<NSView>,
@@ -106,8 +109,15 @@ pub(crate) struct CommentField {
     _target: Retained<FieldTarget>,
 }
 
-impl CommentField {
-    pub(crate) fn new(window: &Window, cx: &mut Context<Canvas>) -> Option<Self> {
+impl GlassField {
+    /// A field VoiceOver reads as `label`, whose Return and Escape go to
+    /// `heard` ([`SUBMIT`], [`CANCEL`]).
+    pub(crate) fn new(
+        window: &Window,
+        label: &str,
+        heard: fn(&mut Canvas, isize, &mut Context<Canvas>),
+        cx: &mut Context<Canvas>,
+    ) -> Option<Self> {
         let gpui = chrome::gpui_view(window)?;
         let mtm = MainThreadMarker::new()?;
         let (tx, rx) = async_channel::bounded::<isize>(8);
@@ -115,7 +125,7 @@ impl CommentField {
             unsafe { msg_send![super(FieldTarget::alloc(mtm).set_ivars(FieldState { sender: tx })), init] };
         cx.spawn(async move |this, cx| {
             while let Ok(code) = rx.recv().await {
-                if this.update(cx, |c, cx| c.comment_field_event(code, cx)).is_err() {
+                if this.update(cx, |c, cx| heard(c, code, cx)).is_err() {
                     break;
                 }
             }
@@ -137,7 +147,7 @@ impl CommentField {
         }
         // SAFETY: the target outlives the field: the comment field owns both.
         unsafe { field.setDelegate(Some(ProtocolObject::from_ref(&*target))) };
-        field.setAccessibilityLabel(Some(&NSString::from_str("Comment")));
+        field.setAccessibilityLabel(Some(&NSString::from_str(label)));
         body.addSubview(&field);
         let send = match chrome::symbol("arrow.up.circle.fill", "Send", 22.) {
             Some(image) => unsafe { NSButton::buttonWithImage_target_action(&image, Some(&target), Some(sel!(send:)), mtm) },
@@ -149,7 +159,7 @@ impl CommentField {
         body.addSubview(&send);
         let root = chrome::slot_root(&glass, mtm);
         let slot = Rc::new(NativeControlSlot::new(&gpui, root.clone()));
-        let mut field = CommentField {
+        let mut field = GlassField {
             slot,
             root,
             glass,
@@ -165,7 +175,7 @@ impl CommentField {
         Some(field)
     }
 
-    fn layout(&mut self, width: f64) {
+    pub(crate) fn layout(&mut self, width: f64) {
         if (self.width - width).abs() < 0.5 {
             return;
         }
@@ -182,23 +192,66 @@ impl CommentField {
 
     /// Empties the field for `placeholder`'s kind of message and asks for
     /// the keyboard.
-    fn begin(&self, placeholder: &str) {
+    pub(crate) fn begin(&self, placeholder: &str) {
         self.field.setStringValue(&NSString::from_str(""));
         self.field.setPlaceholderString(Some(&NSString::from_str(placeholder)));
         self.focus.set(true);
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         self.field.stringValue().to_string()
     }
 
     /// Hides the field and gives the keyboard back to the canvas.
-    fn end(&self) {
+    pub(crate) fn end(&self) {
         self.slot.hide();
         self.focus.set(false);
         if let Some(window) = self.field.window() {
             window.makeFirstResponder(Some(&self.gpui));
         }
+    }
+
+    pub(crate) fn hide(&self) {
+        self.slot.hide();
+    }
+
+    /// The field's place in the layout, as wide as it was laid out: GPUI
+    /// stages its slot where it is painted (at `alpha`), and the field takes
+    /// the keyboard once it is on screen.
+    pub(crate) fn element(&self, id: &'static str, alpha: f32) -> Stateful<Div> {
+        let slot = self.slot.clone();
+        let focus = self.focus.clone();
+        let text_field = self.field.clone();
+        div()
+            .id(id)
+            .w(px((self.width + 2. * MARGIN) as f32))
+            .h(px((FIELD + 2. * MARGIN) as f32))
+            .ml(px(-(MARGIN as f32)))
+            .mt(px(-(MARGIN as f32)))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        slot.stage_alpha(f64::from(alpha));
+                        match pm_shell::slot_stage::place(bounds, window.content_mask(), window) {
+                            pm_shell::slot_stage::Place::Window { bounds, clip, fade } => slot.stage_with_scroll_fade(bounds, clip, fade),
+                            pm_shell::slot_stage::Place::Region { id, bounds, clip } => slot.stage_in_region(id, bounds, clip),
+                        }
+                        if focus.get() {
+                            match text_field.window() {
+                                Some(w) => {
+                                    if w.makeFirstResponder(Some(&text_field)) {
+                                        focus.set(false);
+                                    }
+                                }
+                                None => window.request_animation_frame(),
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
     }
 }
 
@@ -352,15 +405,13 @@ impl Canvas {
     pub(crate) fn comment_element(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Some((anchor, width)) = self.composing.as_ref().and_then(|_| self.comment_place(cx)) else {
             if let Some(field) = &self.comment_field {
-                field.slot.hide();
+                field.hide();
             }
             return None;
         };
         let field = self.comment_field.as_mut()?;
         field.layout(width);
-        let slot = field.slot.clone();
-        let focus = field.focus.clone();
-        let text_field = field.field.clone();
+        let field_slot = field.element("storyboard-comment-field", 1.);
         let w = px(width as f32);
         let view = self.bounds.size;
         let left = anchor.origin.x.clamp(px(8.), (view.width - w - px(8.)).max(px(8.)));
@@ -373,36 +424,6 @@ impl Canvas {
         // Near the bottom the thread and field rise to stay clear of the bar.
         let fits = top + px(stack_height(thread.as_ref(), width as f32)) <= view.height - px(BOTTOM_ROOM);
         let card = thread.map(|c| self.thread_card(&c, w, cx));
-        let field_slot = div()
-            .id("storyboard-comment-field")
-            .w(w + px((2. * MARGIN) as f32))
-            .h(px((FIELD + 2. * MARGIN) as f32))
-            .ml(px(-(MARGIN as f32)))
-            .mt(px(-(MARGIN as f32)))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        slot.stage_alpha(1.);
-                        match pm_shell::slot_stage::place(bounds, window.content_mask(), window) {
-                            pm_shell::slot_stage::Place::Window { bounds, clip, fade } => slot.stage_with_scroll_fade(bounds, clip, fade),
-                            pm_shell::slot_stage::Place::Region { id, bounds, clip } => slot.stage_in_region(id, bounds, clip),
-                        }
-                        if focus.get() {
-                            match text_field.window() {
-                                Some(w) => {
-                                    if w.makeFirstResponder(Some(&text_field)) {
-                                        focus.set(false);
-                                    }
-                                }
-                                None => window.request_animation_frame(),
-                            }
-                        }
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            );
         let column = div().absolute().left(left).w(w).flex().flex_col().gap(px(BELOW)).children(card).child(field_slot);
         Some(if fits { column.top(top) } else { column.bottom(px(BOTTOM_ROOM)) }.into_any_element())
     }
