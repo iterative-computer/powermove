@@ -81,6 +81,15 @@ pub(crate) fn bring_forward(board: &Entity<Board>, cx: &mut App) {
     store.boards.insert(0, board.downgrade());
 }
 
+/// `board` let go of its file (it went to the Trash): agents no longer find
+/// it, and whatever names the file next reads it afresh.
+pub(crate) fn forget(board: &Entity<Board>, cx: &mut App) {
+    let store = cx.default_global::<Store>();
+    store
+        .boards
+        .retain(|b| b.upgrade().is_some_and(|b| b.entity_id() != board.entity_id()));
+}
+
 /// Writes every open board's waiting changes now (quitting): what couldn't be
 /// written, one sentence each.
 pub(crate) fn flush_all(cx: &mut App) -> Vec<String> {
