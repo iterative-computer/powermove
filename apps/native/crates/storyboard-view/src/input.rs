@@ -157,6 +157,13 @@ impl Canvas {
             && self.editor.is_none()
             && let Some(b) = self.selection_box(doc)
         {
+            let near = |h: &Point<Pixels>| {
+                let reach = px(HANDLE_REACH as f32);
+                (h.x - at.x).abs() <= reach && (h.y - at.y).abs() <= reach
+            };
+            if let Some((corner, _)) = self.handles.iter().find(|(_, h)| near(h)) {
+                return Target::Handle(Handle::corner(*corner));
+            }
             let single = self.selected.len() == 1;
             let reach = HANDLE_REACH / zoom;
             let edge = if single { EDGE_REACH / zoom } else { 0. };
