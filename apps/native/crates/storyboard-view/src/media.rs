@@ -37,7 +37,7 @@ const KEEP: Duration = Duration::from_secs(20);
 const KEEP_PLAYER: Duration = Duration::from_secs(8);
 /// Skimming strips kept: the clip under the pointer and the last few.
 const STRIPS: usize = 4;
-/// How long `decode` waits for a picture to arrive before it lets a board
+/// How long `arrival` waits for a picture to arrive before it lets a board
 /// picture look again.
 const ARRIVAL_WAIT: Duration = Duration::from_millis(100);
 
@@ -291,7 +291,7 @@ pub fn briefly(error: &Error) -> String {
     }
 }
 
-/// Bumped whenever a picture arrives for any board, so `decode` can wait
+/// Bumped whenever a picture arrives for any board, so `arrival` can wait
 /// for one.
 static ARRIVED: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 
@@ -302,18 +302,14 @@ fn arrived() {
     ARRIVED.1.notify_all();
 }
 
-/// A picture arrived, or a moment passed.
-pub struct Arrival;
-
 /// Waits (off the main thread) until a picture arrives for any board, at
-/// most a tenth of a second: for board pictures that paint until every
-/// picture they show is in (`Painted::decode`).
-pub fn decode(_path: &Path, _bucket: u32) -> Arrival {
+/// most a tenth of a second: for board pictures, which paint again until
+/// every picture they show is in (`Painted::decode`).
+pub fn arrival() {
     if let Ok(n) = ARRIVED.0.lock() {
         let start = *n;
         let _ = ARRIVED.1.wait_timeout_while(n, ARRIVAL_WAIT, |n| *n == start);
     }
-    Arrival
 }
 
 /// The pictures one view draws: each element's picture at rest, the clips
@@ -592,14 +588,4 @@ impl MediaCache {
         self.slots.remove(&id);
         self.players.remove(&id);
     }
-
-    /// Nothing: pictures are textures the media own, not images in the
-    /// window's atlas. For board pictures that freed atlas images.
-    pub fn take_retired(&mut self) -> Vec<Arc<gpui::RenderImage>> {
-        Vec::new()
-    }
-
-    /// Nothing more to do once `decode` returns: the next paint takes what
-    /// arrived.
-    pub fn finish(&mut self, _path: PathBuf, _bucket: u32, _arrival: Arrival) {}
 }
