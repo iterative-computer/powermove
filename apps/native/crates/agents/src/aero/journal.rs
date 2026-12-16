@@ -46,17 +46,28 @@ impl Journal {
     /// An interrupted turn asked again, from its request or its last steer,
     /// by the person's words: what the host adds after them (the project's
     /// state and memory) is the current one, never the interrupted turn's.
+    /// Asked again from its last steer, the request keeps the files it was
+    /// sent with, and the steer's travel with the steer.
     pub fn retry(&self, prompt: &str) -> Result<Retry, String> {
         let words = |text: &str| text[..host_sections_at(text)].trim().to_owned();
         let asked = words(prompt);
         let now = &prompt[host_sections_at(prompt)..];
         Ok(read::<Retry>(&self.dir, "retry.json")?
-            .filter(|r| {
-                words(&r.prompt) == asked || r.steers.last().is_some_and(|s| words(s) == asked)
-            })
-            .map(|r| Retry {
-                prompt: format!("{}{now}", &r.prompt[..host_sections_at(&r.prompt)]),
-                steers: r.steers,
+            .and_then(|r| {
+                let own = words(&r.prompt) == asked;
+                (own || r.steers.last().is_some_and(|s| words(s) == asked)).then(|| {
+                    let at = host_sections_at(&r.prompt);
+                    let added = if own {
+                        now.to_owned()
+                    } else {
+                        let (files, _) = split_section(&r.prompt[at..], ATTACHED);
+                        format!("{files}{}", split_section(now, ATTACHED).1)
+                    };
+                    Retry {
+                        prompt: format!("{}{added}", &r.prompt[..at]),
+                        steers: r.steers,
+                    }
+                })
             })
             .unwrap_or_else(|| Retry {
                 prompt: prompt.into(),
@@ -137,6 +148,22 @@ impl Journal {
             |header| format!("{header}\n\n{prompt}"),
         ))
     }
+}
+
+/// The host's section of the files a message was sent with.
+const ATTACHED: &str = "\n\nATTACHED FILES";
+/// The host's `marker` section of `added` (what the host adds after the
+/// person's words), and the rest of `added` without it.
+fn split_section<'a>(added: &'a str, marker: &str) -> (&'a str, String) {
+    let Some(start) = added.find(marker) else {
+        return ("", added.to_owned());
+    };
+    let body = start + marker.len();
+    let end = body + host_sections_at(&added[body..]);
+    (
+        &added[start..end],
+        format!("{}{}", &added[..start], &added[end..]),
+    )
 }
 
 fn read<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> Result<Option<T>, String> {
@@ -229,6 +256,46 @@ mod tests {
             crate::continuation_guard::user_brief(&text),
             text[..text.find("\n\nPROJECT MEMORY").unwrap()].trim()
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Subagent 3: Try Again on a plain last steer replaced the request's
+    /// files with the steer's, so the request lost the file it was about.
+    #[test]
+    fn a_retry_from_a_steer_keeps_the_requests_files() {
+        let dir = std::env::temp_dir().join(format!("aero-retry-files-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let journal = Journal::new(&dir);
+        let memory = "\n\nPROJECT MEMORY (kept for this project)\nRules:\n- Keep the bed [m1]";
+        let mut retry = journal
+            .retry(&format!(
+                "Grade it like this{ATTACHED}\n[\"/w/ref.png\"]{memory}"
+            ))
+            .unwrap();
+        retry
+            .steers
+            .push(format!("Warmer{ATTACHED}\n[\"/w/warm.png\"]"));
+        journal.save_retry(&retry).unwrap();
+        // Try Again on the steer: the new run's own files are the steer's.
+        let text = journal
+            .retry(&format!("Warmer{ATTACHED}\n[\"/w/warm.png\"]{memory}"))
+            .unwrap()
+            .text();
+        assert!(text.starts_with("Grade it like this\n\nAdditional instructions"));
+        assert_eq!(text.matches("ref.png").count(), 1, "{text}");
+        assert_eq!(text.matches("warm.png").count(), 1, "{text}");
+        assert!(
+            text.ends_with(&format!("{ATTACHED}\n[\"/w/ref.png\"]{memory}")),
+            "{text}"
+        );
+        // Try Again on the request: its files as they are sent now.
+        let text = journal
+            .retry(&format!(
+                "Grade it like this{ATTACHED}\n[\"/w/ref.png\"]{memory}"
+            ))
+            .unwrap()
+            .text();
+        assert_eq!(text.matches("ref.png").count(), 1, "{text}");
         fs::remove_dir_all(dir).unwrap();
     }
 }
