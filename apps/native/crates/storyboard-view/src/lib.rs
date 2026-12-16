@@ -29,6 +29,8 @@ pub mod media;
 #[cfg(target_os = "macos")]
 pub mod paint;
 #[cfg(target_os = "macos")]
+pub mod snapshot;
+#[cfg(target_os = "macos")]
 pub mod theme;
 #[cfg(target_os = "macos")]
 pub mod tool;
