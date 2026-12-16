@@ -311,18 +311,6 @@ pub fn pin_in(profile: Option<&Path>, prompt: &str) -> Option<String> {
 pub fn pin(prompt: &str) -> Option<String> {
     pin_in(profile().as_deref(), prompt)
 }
-/// A run's whole request whose person's words (its last USER REQUEST, up to
-/// what the host adds) start with `/<skill>`: the guide goes right after
-/// those words, before the thread so far, memory and the composition.
-pub fn pin_request(profile: Option<&Path>, prompt: &str) -> Option<String> {
-    const USER_REQUEST: &str = "\n\nUSER REQUEST\n";
-    let start = prompt
-        .rfind(USER_REQUEST)
-        .map_or(0, |at| at + USER_REQUEST.len());
-    let end = start + crate::continuation_guard::host_sections_at(&prompt[start..]);
-    let pinned = pin_in(profile, &prompt[start..end])?;
-    Some(format!("{}{pinned}{}", &prompt[..start], &prompt[end..]))
-}
 
 #[cfg(test)]
 mod tests {
@@ -483,38 +471,15 @@ mod tests {
         assert!(pin_in(None, "use dialogue-pass").is_none());
         assert!(pin_in(None, "/").is_none());
     }
-
-    /// Subagent 3, round four: the guide went after everything the host
-    /// adds (the thread so far, memory), where Aero's Try Again dropped it
-    /// with them; and after a thread's history it wasn't pinned at all.
+    /// The turn guard reads the person's words alone: a pinned guide is a
+    /// section the host adds after them.
     #[test]
-    fn a_guide_goes_right_after_the_persons_words() {
-        let memory = "\n\nPROJECT MEMORY (kept for this project)\nRules:\n- Keep the bed [m1]";
-        let earlier = "\n\nEARLIER IN THIS THREAD\n[\"Cut it to 30 s\"]";
+    fn a_pinned_guide_is_a_section_after_the_persons_words() {
         let guide = pin_in(None, "/dialogue-pass tighten the opening").unwrap();
-        // Aero's: the words first, then what the host adds.
-        assert_eq!(
-            pin_request(
-                None,
-                &format!("/dialogue-pass tighten the opening{earlier}{memory}")
-            ),
-            Some(format!("{guide}{earlier}{memory}"))
-        );
-        // Codex's and Claude Code's: the thread so far, then the words.
-        let history = "THREAD CONTEXT\n[\"Cut it to 30 s\"]";
-        assert_eq!(
-            pin_request(
-                None,
-                &format!("{history}{memory}\n\nUSER REQUEST\n/dialogue-pass tighten the opening")
-            ),
-            Some(format!("{history}{memory}\n\nUSER REQUEST\n{guide}"))
-        );
-        // The turn guard still reads the words alone.
+        let earlier = "\n\nEARLIER IN THIS THREAD\n[\"Cut it to 30 s\"]";
         assert_eq!(
             crate::continuation_guard::user_brief(&format!("{guide}{earlier}")),
             "tighten the opening"
         );
-        assert!(pin_request(None, &format!("Tighten the opening{memory}")).is_none());
-        assert!(pin_request(None, &format!("{history}\n\nUSER REQUEST\nwarmer")).is_none());
     }
 }

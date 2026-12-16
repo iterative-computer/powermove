@@ -482,10 +482,11 @@ fn start(
     resume: Option<Resume>,
     automated: bool,
 ) -> Result<Handle, String> {
+    // A skill chosen from the composer's menu is pinned where the host builds
+    // the request from the person's words, never here, where a prompt may
+    // carry what a task or a check returned.
     let prepare = |prompt: &str| {
-        // "/dialogue-pass …" from the composer's menu: the run gets that skill.
-        let mut prompt = crate::skills::pin_request(Some(&environment.profile), prompt)
-            .unwrap_or_else(|| prompt.to_owned());
+        let mut prompt = prompt.to_owned();
         if !request.files.is_empty() {
             prompt = format!(
                 "{prompt}\n\nATTACHED FILES\n{}",

@@ -999,6 +999,22 @@ fn expand_attached_request<'a>(text: &'a str, attached: &[Value]) -> std::borrow
         text.into()
     }
 }
+/// The words a run is asked: built-in workflow labels expanded, and a skill
+/// chosen from the composer's menu ("/dialogue-pass …") pinned right after
+/// them, its guide a section of its own (`skills::PINNED`). A guide joins a
+/// request only here, where the words are the request's own: nothing a run
+/// is sent later (a task's result, a continuation, a check) picks one.
+fn asked<'a>(
+    environment: &Environment,
+    text: &'a str,
+    attached: &[Value],
+) -> std::borrow::Cow<'a, str> {
+    let text = expand_attached_request(text, attached);
+    match pm_agents::skills::pin_in(Some(&environment.profile), &text) {
+        Some(pinned) => pinned.into(),
+        None => text,
+    }
+}
 fn attachments_of(effect: &Effect) -> &[Value] {
     match &effect.kind {
         EffectKind::Send { attachments, .. } => attachments,
@@ -1223,6 +1239,7 @@ pub(crate) fn dispatch_effect(
                 })
                 .and_then(|launched| aero_checked(link, launched))
                 .and_then(|(environment, mut request)| {
+                    let words = asked(&environment, text, attachments_of(effect));
                     request.prompt = if request.provider == Provider::Aero {
                         // A new conversation carries the thread so far, after
                         // the person's words like every host section.
@@ -1241,7 +1258,11 @@ pub(crate) fn dispatch_effect(
                             _ => asked,
                         }
                     } else {
-                        pm_agents::context::with_observation(&request.prompt, &observation.0, text)
+                        pm_agents::context::with_observation(
+                            &request.prompt,
+                            &observation.0,
+                            &words,
+                        )
                     };
                     request.images.extend(observation.1.clone());
                     state.panel.host_admitted_request(
@@ -1263,7 +1284,7 @@ pub(crate) fn dispatch_effect(
                         text, attachments, ..
                     } = &mut original.kind
                     {
-                        *text = expand_attached_request(text, attachments).into_owned();
+                        *text = asked(&environment, text, attachments).into_owned();
                     }
                     let recovery = state
                         .panel
@@ -1311,11 +1332,7 @@ pub(crate) fn dispatch_effect(
                     let resume = continued.as_ref().map(|saved| launch::Resume {
                         session: saved.session.clone(),
                         prompt: pm_agents::context::with_memory(
-                            &pm_agents::context::with_observation(
-                                &expand_attached_request(text, attachments_of(effect)),
-                                &observation.0,
-                                text,
-                            ),
+                            &pm_agents::context::with_observation(&words, &observation.0, &words),
                             &memory,
                         ),
                     });
@@ -1790,17 +1807,13 @@ fn launch_request(
         EffectKind::Send { attachments, .. } => attachments.as_slice(),
         _ => &[],
     };
+    let words = asked(&environment, text, attached);
     let request = Request {
         run: effect.target.run.clone().ok_or(Error::Stale)?,
         prompt: if settings.provider == Provider::Aero {
-            expand_attached_request(text, attached).into_owned()
+            words.into_owned()
         } else {
-            prompt(
-                &state.panel,
-                thread,
-                &expand_attached_request(text, attached),
-                effect.message_id(),
-            )?
+            prompt(&state.panel, thread, &words, effect.message_id())?
         },
         provider: settings.provider,
         // Codex and Claude Code run their own default when none is chosen;
@@ -2520,6 +2533,80 @@ mod tests {
         std::fs::remove_file(&blue).unwrap();
         let error = launched(&panel).unwrap_err();
         assert!(format!("{error:?}").contains("original attachment is unavailable"));
+    }
+    /// Subagent 3, round five: a chosen skill's guide was pinned from the
+    /// whole request at launch, so a task's result that said "USER REQUEST
+    /// /dialogue-pass …" in a continuation picked one nobody chose. It is
+    /// pinned where the host builds the request from the person's words:
+    /// right after them, before anything the host adds, for every harness.
+    #[test]
+    fn a_chosen_skills_guide_goes_right_after_the_persons_words() {
+        let profile = tempfile::tempdir().unwrap();
+        let environment = Environment {
+            profile: profile.path().into(),
+            ..Default::default()
+        };
+        let mut store = Records::default();
+        let mut panel = Panel::load(&mut store, "project", "thread", 0).unwrap();
+        panel
+            .draft_mut("thread")
+            .unwrap()
+            .insert_text("Cut it to 30 s", 1, false);
+        panel.submit("thread", "first", "first-request", 1).unwrap();
+        panel
+            .provider_event(
+                &mut store,
+                "thread",
+                &pm_agents::history::Receipt {
+                    source: "first".into(),
+                    sequence: 0,
+                    event: pm_agents::Event::Completed {
+                        run: "first".into(),
+                        result: pm_agents::RunResult::success(
+                            "Thirty seconds now.".into(),
+                            pm_agents::Access::Project,
+                        ),
+                    },
+                },
+                2,
+            )
+            .unwrap();
+        let words = "/dialogue-pass tighten the opening";
+        panel
+            .draft_mut("thread")
+            .unwrap()
+            .insert_text(words, 3, false);
+        let effect = panel
+            .submit("thread", "second", "second-request", 3)
+            .unwrap();
+        let guide = pm_agents::skills::pin_in(Some(profile.path()), words).unwrap();
+        let mut settings = panel.session("thread").unwrap().settings.clone();
+        let state = AgentState::new(panel);
+        let mut launched = |provider| {
+            settings.provider = provider;
+            launch_request(
+                &state,
+                Some(environment.clone()),
+                &effect,
+                words,
+                &settings,
+                None,
+            )
+            .unwrap()
+            .1
+            .prompt
+        };
+        // Codex's and Claude Code's: the thread so far, then the words.
+        let cli = launched(Provider::Claude);
+        assert!(cli.starts_with("THREAD CONTEXT\n"), "{cli}");
+        assert!(
+            cli.ends_with(&format!("\n\nUSER REQUEST\n{guide}")),
+            "{cli}"
+        );
+        // Aero's: the words first; the host adds the thread after them.
+        assert_eq!(launched(Provider::Aero), guide);
+        // Words that name no skill are left as they are.
+        assert_eq!(asked(&environment, "/model sol", &[]), "/model sol");
     }
     #[test]
     fn interrupted_resume_requires_connection_but_dismiss_is_available_offline() {
