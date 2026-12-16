@@ -156,6 +156,9 @@ struct Slot {
     /// What runs when the current worker finishes. A sign-out outranks a sign-in.
     next: Option<Job>,
     cancel: Arc<AtomicBool>,
+    /// The worker is fetching this build's runtime after an older one
+    /// answered: anything the person asks for comes first.
+    upgrading: bool,
 }
 pub type Opener = dyn Fn(&str) -> Result<(), String> + Send + Sync;
 /// The browser hop, a parameter because it is the one step a test must not take.
@@ -231,6 +234,7 @@ impl Accounts {
             running: None,
             next: None,
             cancel: Arc::default(),
+            upgrading: false,
         };
         Arc::new(Self {
             environment,
@@ -434,6 +438,10 @@ impl Accounts {
                 return;
             }
             if slot.worker {
+                // A background upgrade gives way to what the person asked for.
+                if slot.upgrading && job != Job::Refresh {
+                    slot.cancel.store(true, Ordering::Release);
+                }
                 // A sign-in already under way is the one asked for again.
                 let signing_in = |job| matches!(job, Some(Job::Connect | Job::Reauth));
                 if signing_in(Some(job)) && signing_in(slot.running) {
@@ -486,7 +494,7 @@ impl Accounts {
             Provider::Compatible | Provider::Aero => Ok(Status::of(State::Disconnected, None)),
         };
         let status = result.unwrap_or_else(|detail| Status::of(State::Unavailable, Some(detail)));
-        if job == Job::Refresh && status.state == State::Connected {
+        if matches!(job, Job::Refresh | Job::Reauth) && status.state == State::Connected {
             self.upgrade(provider, &status, cancel);
         }
         status
@@ -521,10 +529,11 @@ impl Accounts {
         // This build's runtime isn't here: an update removed the bundled
         // one or moved the pin, or it was never downloaded in this profile.
         // The runtime, never its absence, says who is signed in. An older
-        // pin's runtime answers at once (this build's comes after, `run`).
+        // pin's runtime answers at once, and signs in again or out on the
+        // sign-in it holds (this build's comes after, `run`).
         let older = self.environment.older_binary(runtime);
         match (job, &older) {
-            (Job::Refresh | Job::Disconnect, Some(older)) => return Ok(older.clone()),
+            (Job::Refresh | Job::Reauth | Job::Disconnect, Some(older)) => return Ok(older.clone()),
             (Job::Disconnect, None) => {
                 self.set_models(provider, vec![]);
                 // A download the person cancelled says so until they try again.
@@ -697,7 +706,14 @@ impl Accounts {
             return;
         }
         self.publish(provider, status.clone());
+        let upgrading = |on| {
+            if let Some(slot) = self.slots.lock().unwrap().get_mut(provider.name()) {
+                slot.upgrading = on;
+            }
+        };
+        upgrading(true);
         let _ = self.install(runtime, cancel, &mut |_| !cancel.load(Ordering::Acquire));
+        upgrading(false);
     }
     fn chatgpt(&self, job: Job, cancel: &AtomicBool) -> Result<Status, String> {
         let binary = match self.ensure_runtime(Provider::Chatgpt, Runtime::Codex, job, cancel) {
@@ -2328,6 +2344,38 @@ for line in sys.stdin:
         std::fs::remove_file(profile.path().join("claude-runtime/.claude.json")).unwrap();
         let status = accounts.claude(Job::Refresh, &AtomicBool::default(), Duration::from_secs(5)).unwrap();
         assert_eq!(status.state, State::Connected, "{status:?}");
+    }
+    /// Sign In Again after a pin moved runs on the runtime signed in with,
+    /// and never waits behind this build's runtime downloading in the
+    /// background (here npm never answers).
+    #[test]
+    fn sign_in_again_never_waits_on_a_background_upgrade() {
+        let npm = Npm::stalled();
+        let profile = Profile::new("account-upgrade");
+        profile.signed_in_before();
+        older_runtime(&profile.path(), Runtime::Claude, LOGIN_CLAUDE);
+        let home = profile.path().join("claude-runtime");
+        std::fs::write(home.join(".credentials.json"), "{}").unwrap();
+        let accounts = Accounts::new(
+            profile.environment(&npm, &[]),
+            Arc::new(|_: &str| Err("No browser here.".into())),
+            Arc::new(|| {}),
+        );
+        accounts.refresh(Provider::Claude);
+        until(&accounts, Provider::Claude, "signed in on the older runtime", |s| s.state == State::Connected);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(accounts.slots.lock().unwrap()[Provider::Claude.name()].upgrading);
+        let asked = Instant::now();
+        accounts.sign_in_again(Provider::Claude);
+        until(&accounts, Provider::Claude, "waiting on the browser", |s| s.sign_in_url.is_some());
+        assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+        std::fs::write(home.join("browser-returned"), "").unwrap();
+        until(&accounts, Provider::Claude, "signed in again", |s| {
+            s.state == State::Connected && s.sign_in_url.is_none()
+        });
+        let calls = std::fs::read_to_string(home.join("calls")).unwrap();
+        assert_eq!(calls.matches("auth login --claudeai").count(), 1, "{calls}");
+        accounts.close();
     }
     /// Cancel reaches a download npm never answers (the Dec 15 DNS stall
     /// showed Checking… with no way out), and cancelling signs nobody out.
