@@ -1595,6 +1595,18 @@ pub mod workspace {
     pub const DEFAULT_AGENT: f32 = 280.;
 }
 
+/// Liquid Glass that floats over pictures (a storyboard's tool bar, its
+/// tabs, the zoom pill and the Library button).
+pub mod glass {
+    /// The floating surface colour carried as the tint of the system's clear
+    /// glass, at this alpha. The regular style lightens a dark tint over
+    /// bright footage, and untinted glass takes the backdrop's lightness, so
+    /// white titles and symbols wash out; clear glass tinted this deep keeps
+    /// them past 6:1 over white and near 12:1 over pale stills, while over
+    /// the dark stage it stays a quiet dark lens.
+    pub const FLOATING_TINT: f64 = 0.78;
+}
+
 /// One tab, wherever a strip of them shows: the window's project tabs
 /// (AppKit, in the toolbar) and a panel stack's tabs (GPUI, in its header)
 /// are the same tab. A quiet title; the showing tab a soft neutral pill;

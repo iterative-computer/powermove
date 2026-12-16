@@ -19,6 +19,15 @@ const KIND: &str = "powermove.storyboard/elements";
 /// How far ⌘D puts copies from what they copy (canvas units).
 const DUPLICATE_OFFSET: f64 = 24.;
 
+/// The video a pasted YouTube `link` makes, in the place `free` finds
+/// for it near `at`.
+fn pasted_video(link: &str, id: Id, at: P, free: impl FnOnce(crate::camera::Rect) -> crate::camera::Rect) -> Option<Element> {
+    let mut video = crate::youtube::element_for(link, id, at)?;
+    let spot = free(geometry::element_rect(&video));
+    (video.x, video.y) = (spot.x, spot.y);
+    Some(video)
+}
+
 /// The elements `ids` stand for, back to front; a frame brings its own.
 fn gather(doc: &Document, ids: &[Id]) -> Vec<Element> {
     doc.elements()
@@ -209,15 +218,17 @@ impl Canvas {
         self.add_and_select(ops, cx);
     }
 
-    /// Words from another app: a YouTube link becomes the video, anything
-    /// else a text element.
+    /// Words from another app: a YouTube link becomes the video, in the
+    /// free place nearest the paste as Insert ▸ YouTube Video puts it (a
+    /// new video never lands on the work there), anything else a text
+    /// element.
     fn paste_text(&mut self, text: &str, at: P, window: &mut Window, cx: &mut Context<Self>) {
         let text = text.trim();
         if text.is_empty() {
             return;
         }
         let id = self.board.read(cx).doc().fresh_id();
-        let element = if let Some(video) = crate::youtube::element_for(text, id, at) {
+        let element = if let Some(video) = pasted_video(text, id, at, |want| self.free_place(want, cx)) {
             video
         } else {
             let k = pm_storyboard::Text { text: text.to_owned(), ..Default::default() };
@@ -281,6 +292,31 @@ mod tests {
         let k = Kind::Arrow(Arrow { from: End::element(a), to: End::element(b), style: ArrowStyle::Curved, label: None, color: None });
         doc.apply(&[Op::Add { element: Element::new(arrow, 0., 0., 0., 0., k), index: None }]).unwrap();
         (doc, frame, a, b, arrow)
+    }
+
+    #[test]
+    fn a_pasted_youtube_link_lands_clear_of_the_work_under_the_paste() {
+        let mut doc = Document::new("Media Kinds");
+        let frame = doc.fresh_id();
+        doc.apply(&[Op::Add { element: Element::new(frame, -40., -80., 1640., 1000., Kind::Frame(Default::default())), index: None }]).unwrap();
+        for (x, y) in [(0., 0.), (520., 0.), (1040., 0.), (521., 330.), (781., 330.)] {
+            let mut card = Element::new(doc.fresh_id(), x, y, 240., 240., Kind::Note(Note::default()));
+            card.frame = Some(frame);
+            doc.apply(&[Op::Add { element: card, index: None }]).unwrap();
+        }
+        let id = doc.fresh_id();
+        let link = "https://www.youtube.com/watch?v=SkVqJ1SGeL0";
+        // Pasted with the pointer off the board: the view's middle, over the
+        // two cards in the frame's middle row.
+        let free = |want: crate::camera::Rect| geometry::rect(pm_storyboard::geometry::free_place(&doc, geometry::krect(&want), &[]));
+        let video = pasted_video(link, id, (780., 420.), free).expect("a YouTube link makes a video");
+        assert!(matches!(video.kind, Kind::Youtube(_)));
+        assert_eq!((video.w, video.h), (480., 270.));
+        let placed = geometry::element_rect(&video);
+        for e in doc.elements().iter().filter(|e| !e.is_frame()) {
+            assert!(!placed.intersects(&geometry::element_rect(e)), "the video covers {}", e.id);
+        }
+        assert!(pasted_video("not a link", id, (0., 0.), |r| r).is_none());
     }
 
     #[test]

@@ -208,6 +208,11 @@ pub struct Painted {
     pub fixes: Vec<(Id, Fix, Bounds<Pixels>)>,
     /// Where the HTML page in use stands, while it is on screen.
     pub live: Option<Bounds<Pixels>>,
+    /// HTML pages drawn as a card (no picture of them yet): their corners
+    /// are the card's.
+    pub cards: Vec<Id>,
+    /// Where the selection's corner handles stand.
+    pub handles: Vec<(model::Corner, Point<Pixels>)>,
 }
 
 /// A clip on screen.
@@ -321,6 +326,7 @@ pub fn board(
                     match shown {
                         Some(shown) => tile(b, Some(&shown), window),
                         None => {
+                            painted.cards.push(e.id);
                             card(scene, b, "globe", k.media.file_name(), "Web page", None, window, cx);
                             if let Some(sentence) = media.failure(e.id) {
                                 trouble(b, &sentence, window, cx);
@@ -984,23 +990,26 @@ fn inset(b: Bounds<Pixels>, by: Pixels) -> Bounds<Pixels> {
 /// No glyphs are shaped below the size text is legible at.
 pub fn layout_text(scene: &Scene<'_>, e: &Element, body: &str, window: &mut Window) -> Option<Laid> {
     let b = scene.bounds(&geometry::element_rect(e));
-    let (inner, font_size, w, alignment, color, centred) = match &e.kind {
+    let ui = theme::ui();
+    let (inner, font_size, w, alignment, color, centred, leading) = match &e.kind {
         Kind::Note(k) => (
             inset(b, px(scene.len(theme::NOTE_PAD))),
             scene.len(theme::NOTE_TEXT),
-            FontWeight::MEDIUM,
+            ui.regular,
             TextAlign::Left,
-            gpui::rgb_to_hsla(theme::note_colors(k.color).1),
+            gpui::rgb_to_hsla(theme::note_colors(k.color).ink),
             false,
+            ui.reading_leading,
         ),
-        Kind::Text(k) => (b, scene.len(k.size), weight(k.weight), align(k.align), theme::hex(k.color.0, 1.), false),
+        Kind::Text(k) => (b, scene.len(k.size), weight(k.weight), align(k.align), theme::hex(k.color.0, 1.), false, theme::text_leading(k.size)),
         Kind::Shape(_) => (
             inset(b, px(scene.len(12.))),
             scene.len(theme::SHAPE_TEXT),
-            FontWeight::MEDIUM,
+            ui.medium,
             TextAlign::Center,
             theme::white(0.92),
             true,
+            ui.dense_leading,
         ),
         _ => return None,
     };
@@ -1008,7 +1017,7 @@ pub fn layout_text(scene: &Scene<'_>, e: &Element, body: &str, window: &mut Wind
         return None;
     }
     let wrap = (!matches!(&e.kind, Kind::Text(k) if k.hug)).then_some(inner.size.width);
-    let line_height = px(font_size * theme::TEXT_LEADING);
+    let line_height = px(font_size * leading);
     let shaped = if body.is_empty() || font_size < theme::GREEK_BELOW {
         None
     } else {
@@ -1077,15 +1086,16 @@ fn greek(b: Bounds<Pixels>, body: &str, font_size: f32, line_height: Pixels, col
     }
 }
 
-/// A sticky note: its paper, a radius of 4 % of its short side (16 at
-/// most), and its text inset 16.
+/// A sticky note: its paper with a hairline edge, in the card's corner
+/// ([`theme::note_radius`]), and its words inset.
 fn note(scene: &Scene<'_>, e: &Element, b: Bounds<Pixels>, body: &str, color: NoteColor, window: &mut Window, cx: &mut App) {
-    let (paper, _) = theme::note_colors(color);
-    let radius = (e.w.min(e.h) * 0.04).min(16.);
+    let paper = theme::note_colors(color);
     window.paint_quad(
         PaintQuad::new(b)
-            .corner_radii(px(scene.len(radius)))
-            .background(theme::hex(paper, 1.)),
+            .corner_radii(px(scene.len(theme::note_radius(e.w, e.h))))
+            .background(theme::hex(paper.paper, 1.))
+            .border_widths(px(1.))
+            .border_color(theme::white(theme::NOTE_EDGE)),
     );
     words(scene, e, body, window, cx);
 }
@@ -1114,8 +1124,7 @@ pub fn outline_shape(
     window: &mut Window,
 ) {
     if kind == ShapeKind::Rectangle {
-        let r = px((f32::from(b.size.width).min(f32::from(b.size.height)) * 0.06).min(12.));
-        let mut q = PaintQuad::new(b).corner_radii(r);
+        let mut q = PaintQuad::new(b).corner_radii(px(rectangle_radius(b)));
         if let Some(fill) = fill {
             q = q.background(fill);
         }
@@ -1150,6 +1159,11 @@ pub fn outline_shape(
             window.paint_path(p, color);
         }
     }
+}
+
+/// A rectangle shape's corner on screen: 6 % of its short side, 12 at most.
+fn rectangle_radius(b: Bounds<Pixels>) -> f32 {
+    (f32::from(b.size.width).min(f32::from(b.size.height)) * 0.06).min(12.)
 }
 
 fn ellipse(b: &mut PathBuilder, r: Bounds<Pixels>) {
@@ -1208,25 +1222,40 @@ fn head_on_screen(zoom: f64, length: f64) -> f64 {
 }
 
 /// An arrow: its shaft and its filled head, never shorter on screen than
-/// [`ARROW_HEAD_MIN`].
+/// [`ARROW_HEAD_MIN`], both over a dark stroke a screen point outside
+/// them so the cut's direction holds over pale footage.
 pub fn arrow(scene: &Scene<'_>, path: &ArrowPath, color: Hsla, window: &mut Window) {
     let width = scene.len(model::ARROW_WIDTH).max(1.);
     let zoom = scene.zoom();
     let legible = (zoom * model::head_length(model::ARROW_WIDTH) < ARROW_HEAD_MIN)
         .then(|| model::shaft_and_head(&path.curve, head_on_screen(zoom, path.curve.arclen(1e-3))));
     let (shaft_seg, tip) = legible.as_ref().map_or((&path.shaft, &path.head), |(s, h)| (s, h));
-    let mut shaft = PathBuilder::stroke(px(width));
-    segment(&mut shaft, scene, shaft_seg);
-    if let Ok(p) = shaft.build() {
-        window.paint_path(p, color);
-    }
-    let mut head = PathBuilder::fill();
-    head.move_to(scene.kpoint(tip[0]));
-    head.line_to(scene.kpoint(tip[1]));
-    head.line_to(scene.kpoint(tip[2]));
-    head.close();
-    if let Ok(p) = head.build() {
-        window.paint_path(p, color);
+    let under = hsla(0., 0., 0., theme::HALO_ALPHA);
+    let head = |builder: &mut PathBuilder| {
+        builder.move_to(scene.kpoint(tip[0]));
+        builder.line_to(scene.kpoint(tip[1]));
+        builder.line_to(scene.kpoint(tip[2]));
+        builder.close();
+    };
+    let shaft = |w: f32| {
+        let mut b = PathBuilder::stroke(px(w));
+        segment(&mut b, scene, shaft_seg);
+        b.build().ok()
+    };
+    let mut rim = PathBuilder::stroke(px(2. * theme::HALO_WIDTH));
+    head(&mut rim);
+    let mut fill = PathBuilder::fill();
+    head(&mut fill);
+    let layers = [
+        (shaft(width + 2. * theme::HALO_WIDTH), under),
+        (rim.build().ok(), under),
+        (shaft(width), color),
+        (fill.build().ok(), color),
+    ];
+    for (path, paint) in layers {
+        if let Some(p) = path {
+            window.paint_path(p, paint);
+        }
     }
 }
 
@@ -1271,8 +1300,98 @@ fn padded(b: Bounds<Pixels>, by: f32) -> Bounds<Pixels> {
     )
 }
 
-fn ring(b: Bounds<Pixels>, color: Hsla, width: f32, window: &mut Window) {
-    window.paint_quad(PaintQuad::new(b).border_widths(px(width)).border_color(color));
+/// An outline on screen: the box it stands on and its corners.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Outline {
+    pub bounds: Bounds<Pixels>,
+    pub radii: Corners<Pixels>,
+}
+
+impl Outline {
+    fn new(bounds: Bounds<Pixels>, radius: f32) -> Outline {
+        Outline { bounds, radii: Corners::all(px(radius)) }
+    }
+
+    /// The same outline `by` further out, every corner concentric with
+    /// its own (`Radii::around`).
+    pub fn around(self, by: f32) -> Outline {
+        let radius = theme::ui().radius;
+        let r = |c: Pixels| px(radius.around(f32::from(c), by));
+        let c = self.radii;
+        Outline {
+            bounds: padded(self.bounds, by),
+            radii: Corners {
+                top_left: r(c.top_left),
+                top_right: r(c.top_right),
+                bottom_right: r(c.bottom_right),
+                bottom_left: r(c.bottom_left),
+            },
+        }
+    }
+
+    fn corner(&self, corner: model::Corner) -> Pixels {
+        match corner {
+            model::Corner::TopLeft => self.radii.top_left,
+            model::Corner::TopRight => self.radii.top_right,
+            model::Corner::BottomRight => self.radii.bottom_right,
+            model::Corner::BottomLeft => self.radii.bottom_left,
+        }
+    }
+
+    /// Where a corner's handle stands: on the outline's arc, halfway round
+    /// it, so a rounded outline's handles sit on it and a square one's on
+    /// its corners.
+    pub fn handle(&self, corner: model::Corner) -> Point<Pixels> {
+        let short = f32::from(self.bounds.size.width).min(f32::from(self.bounds.size.height));
+        let r = f32::from(self.corner(corner)).min(short / 2.).max(0.);
+        let d = px(r * (1. - std::f32::consts::FRAC_1_SQRT_2));
+        let c = corner_point(self.bounds, corner);
+        match corner {
+            model::Corner::TopLeft => point(c.x + d, c.y + d),
+            model::Corner::TopRight => point(c.x - d, c.y + d),
+            model::Corner::BottomRight => point(c.x - d, c.y - d),
+            model::Corner::BottomLeft => point(c.x + d, c.y - d),
+        }
+    }
+}
+
+fn ring(o: Outline, color: Hsla, width: f32, window: &mut Window) {
+    window.paint_quad(PaintQuad::new(o.bounds).corner_radii(o.radii).border_widths(px(width)).border_color(color));
+}
+
+/// An outline over a dark stroke just outside it, so it holds over pale
+/// pictures as well as the dark stage.
+fn haloed(o: Outline, color: Hsla, window: &mut Window) {
+    ring(o.around(theme::HALO_WIDTH), hsla(0., 0., 0., theme::HALO_ALPHA * color.alpha), theme::HALO_WIDTH, window);
+    ring(o, color, theme::SELECTION_WIDTH, window);
+}
+
+/// The corner an element's own surface is drawn with, on screen: a
+/// frame's, a card's or a note's (scene radii, so they zoom), a rectangle
+/// shape's, an ellipse's round end; square for pictures, clips, text and
+/// sketches. `cards` are the HTML pages drawn as cards this frame.
+pub fn surface_radius(scene: &Scene<'_>, e: &Element, cards: &[Id]) -> f32 {
+    match &e.kind {
+        Kind::Frame(_) => scene.len(theme::FRAME_RADIUS),
+        Kind::File(_) => scene.len(theme::CARD_RADIUS),
+        Kind::Html(_) if cards.contains(&e.id) => scene.len(theme::CARD_RADIUS),
+        Kind::Note(_) => scene.len(theme::note_radius(e.w, e.h)),
+        Kind::Shape(k) => {
+            let b = scene.bounds(&geometry::element_rect(e));
+            match k.shape {
+                ShapeKind::Rectangle => rectangle_radius(b),
+                ShapeKind::Ellipse => f32::from(b.size.width).min(f32::from(b.size.height)) / 2.,
+                _ => 0.,
+            }
+        }
+        _ => 0.,
+    }
+}
+
+/// An element's outline in the window: [`pad`] outside its surface, its
+/// corners concentric with the surface's.
+pub fn outline(scene: &Scene<'_>, e: &Element, cards: &[Id]) -> Outline {
+    Outline::new(scene.bounds(&geometry::bounds(e)), surface_radius(scene, e, cards)).around(pad(e))
 }
 
 /// The box an element's outline and handles stand on, in the window.
@@ -1291,12 +1410,12 @@ pub fn overlay(scene: &Scene<'_>, look: &Look<'_>, titles: &mut Titles, painted:
         && !e.is_arrow()
         && strength > 0.
     {
-        ring(outline_bounds(scene, e), theme::accent(theme::HOVER_ALPHA * strength), theme::SELECTION_WIDTH, window);
+        ring(outline(scene, e, &painted.cards), theme::accent(theme::HOVER_ALPHA * strength), theme::SELECTION_WIDTH, window);
     }
     if let Some(id) = look.bind
         && let Some(e) = doc.element(id)
     {
-        ring(outline_bounds(scene, e), theme::accent(0.6), 1.5, window);
+        ring(outline(scene, e, &painted.cards), theme::accent(0.6), 1.5, window);
     }
     let selected: Vec<&Element> = look.selected.iter().filter_map(|id| doc.element(*id)).collect();
     let many = selected.len() > 1;
@@ -1305,33 +1424,32 @@ pub fn overlay(scene: &Scene<'_>, look: &Look<'_>, titles: &mut Titles, painted:
             continue;
         }
         if let Kind::Arrow(_) = e.kind {
-            if let Some(path) = model::arrow_path(doc, e) {
+            if !many && let Some(path) = model::arrow_path(doc, e) {
                 for end in [path.from.point, path.to.point] {
                     end_handle(scene.kpoint(end), window);
                 }
             }
             continue;
         }
-        let alpha = if many { 0.5 } else { 1. };
+        let alpha = if many { theme::MEMBER_ALPHA } else { 1. };
         // A page in use covers its element: its outline stands outside it,
         // as a note's does, and it has no handles until it closes.
-        let outline = if look.live == Some(e.id) {
-            padded(outline_bounds(scene, e), theme::SELECTION_PAD)
-        } else {
-            outline_bounds(scene, e)
-        };
-        ring(outline, theme::accent(alpha), theme::SELECTION_WIDTH, window);
+        let own = outline(scene, e, &painted.cards);
+        let own = if look.live == Some(e.id) { own.around(theme::SELECTION_PAD) } else { own };
+        haloed(own, theme::accent(alpha), window);
     }
     let boxed: Vec<&&Element> = selected.iter().filter(|e| !e.is_arrow()).collect();
-    if let Some(b) = selection_box(scene, &selected) {
+    if let Some(o) = selection_box(scene, &selected, &painted.cards) {
         if many {
-            ring(b, theme::accent(1.), theme::SELECTION_WIDTH, window);
+            haloed(o, theme::accent(theme::GROUP_ALPHA), window);
         }
         let locked = boxed.iter().all(|e| e.locked);
         let live = boxed.iter().any(|e| look.live == Some(e.id));
         if !boxed.is_empty() && !locked && !live && look.editing.is_none() {
             for corner in model::Corner::ALL {
-                handle(corner_point(b, corner), window);
+                let at = o.handle(corner);
+                handle(at, window);
+                painted.handles.push((corner, at));
             }
         }
     }
@@ -1368,15 +1486,35 @@ pub fn overlay(scene: &Scene<'_>, look: &Look<'_>, titles: &mut Titles, painted:
     }
 }
 
-/// The box round a selection, in the window.
-pub fn selection_box(scene: &Scene<'_>, selected: &[&Element]) -> Option<Bounds<Pixels>> {
-    let boxes: Vec<Bounds<Pixels>> = selected
+/// The outline round a selection, in the window: one element's own, or
+/// the box round several, each corner taking the corner of the outline it
+/// shares (else the selection's least), so it stays concentric with what
+/// it meets there.
+pub fn selection_box(scene: &Scene<'_>, selected: &[&Element], cards: &[Id]) -> Option<Outline> {
+    let outlines: Vec<Outline> = selected.iter().filter(|e| !e.is_arrow()).map(|e| outline(scene, e, cards)).collect();
+    let first = *outlines.first()?;
+    if outlines.len() == 1 {
+        return Some(first);
+    }
+    let bounds = outlines.iter().skip(1).fold(first.bounds, |a, o| a.union(&o.bounds));
+    let least = outlines
         .iter()
-        .filter(|e| !e.is_arrow())
-        .map(|e| outline_bounds(scene, e))
-        .collect();
-    let first = *boxes.first()?;
-    Some(boxes.iter().skip(1).fold(first, |a, b| a.union(b)))
+        .flat_map(|o| model::Corner::ALL.map(|c| o.corner(c)))
+        .fold(px(f32::MAX), |a, b| a.min(b));
+    let meets = |a: Point<Pixels>, b: Point<Pixels>| (a.x - b.x).abs() <= px(0.5) && (a.y - b.y).abs() <= px(0.5);
+    let at = |corner: model::Corner| {
+        let c = corner_point(bounds, corner);
+        outlines.iter().find(|o| meets(corner_point(o.bounds, corner), c)).map_or(least, |o| o.corner(corner))
+    };
+    Some(Outline {
+        bounds,
+        radii: Corners {
+            top_left: at(model::Corner::TopLeft),
+            top_right: at(model::Corner::TopRight),
+            bottom_right: at(model::Corner::BottomRight),
+            bottom_left: at(model::Corner::BottomLeft),
+        },
+    })
 }
 
 pub fn corner_point(b: Bounds<Pixels>, corner: model::Corner) -> Point<Pixels> {
@@ -1464,8 +1602,10 @@ fn draft(scene: &Scene<'_>, d: &Draft, window: &mut Window) {
                 ),
                 DraftBox::Note => window.paint_quad(
                     PaintQuad::new(b)
-                        .corner_radii(px(scene.len((r.w.min(r.h) * 0.04).min(16.))))
-                        .background(theme::hex(theme::note_colors(NoteColor::default()).0, 1.)),
+                        .corner_radii(px(scene.len(theme::note_radius(r.w, r.h))))
+                        .background(theme::hex(theme::note_colors(NoteColor::default()).paper, 1.))
+                        .border_widths(px(1.))
+                        .border_color(theme::white(theme::NOTE_EDGE)),
                 ),
             }
         }
@@ -1702,7 +1842,7 @@ fn frame_titles(scene: &Scene<'_>, look: &Look<'_>, titles: &mut Titles, painted
                     let _ = window.paint_image(bounds, bounds, Corners::default(), 0., image, 0, false);
                 });
             }
-            painted.sparkles.push((e.id, bounds.dilate(px(4.))));
+            painted.sparkles.push((e.id, bounds.dilate(px((theme::SPARKLE_HIT - s) / 2.))));
         }
     }
 }
@@ -1821,7 +1961,7 @@ fn hint(scene: &Scene<'_>, window: &mut Window, cx: &mut App) {
     let text: SharedString = HINT.into();
     let line = window
         .text_system()
-        .shape_line(text.clone(), px(ui.reading), &[run(text.len(), theme::white(0.4), ui.regular)]);
+        .shape_line(text.clone(), px(ui.reading), &[run(text.len(), theme::hex(ui.muted, 1.), ui.regular)]);
     let h = px(ui.reading * ui.reading_leading);
     let c = scene.whole().center();
     let _ = line.paint(point(c.x - line.width / 2., c.y - h / 2.), h, TextAlign::Left, None, window, cx);
@@ -1970,6 +2110,84 @@ mod tests {
         // Never more than half a short arrow, nor shorter than the model's own.
         assert_eq!(head_on_screen(zoom, 100.), 50.);
         assert_eq!(head_on_screen(zoom, 10.), own);
+    }
+
+    fn scene_at(doc: &Document, zoom: f64) -> Scene<'_> {
+        Scene { doc, camera: Camera { x: 0., y: 0., zoom }, origin: Point::default(), size: size(px(1440.), px(900.)) }
+    }
+
+    fn image(id: &str, x: f64, y: f64, w: f64, h: f64) -> Element {
+        let media = pm_storyboard::Media { path: "/tmp/still.png".into(), ..Default::default() };
+        Element::new(Id::parse(id).unwrap(), x, y, w, h, Kind::Image(pm_storyboard::Image { media, ..Default::default() }))
+    }
+
+    #[test]
+    fn outlines_are_concentric_with_what_they_surround() {
+        let note = Element::new(Id::parse("Note0001").unwrap(), 0., 0., 240., 240., Kind::Note(Note::default()));
+        let doc = board(vec![frame("Frame001", -40., -40., 800., 600.), note, image("Image001", 300., 0., 160., 90.)]);
+        let scene = scene_at(&doc, 2.);
+        let ui = theme::ui();
+        let el = |id: &str| doc.element(Id::parse(id).unwrap()).unwrap();
+        // A note's outline stands the pad outside it; its corner is the
+        // note's on-screen corner plus that pad.
+        let o = outline(&scene, el("Note0001"), &[]);
+        let card = scene.len(theme::note_radius(240., 240.));
+        assert_eq!(card, 2. * ui.radius.lg);
+        assert_eq!(o.bounds, padded(scene.bounds(&Rect::new(0., 0., 240., 240.)), theme::SELECTION_PAD));
+        assert_eq!(o.radii, Corners::all(px(ui.radius.around(card, theme::SELECTION_PAD))));
+        assert_eq!(ui.radius.nested(f32::from(o.radii.top_left), theme::SELECTION_PAD), card);
+        // A frame is outlined flush, on its own corner, which zooms.
+        let f = outline(&scene, el("Frame001"), &[]);
+        assert_eq!(f.bounds, scene.bounds(&Rect::new(-40., -40., 800., 600.)));
+        assert_eq!(f.radii, Corners::all(px(scene.len(theme::FRAME_RADIUS))));
+        // A picture is square, and so is its outline.
+        assert_eq!(outline(&scene, el("Image001"), &[]).radii, Corners::all(px(0.)));
+    }
+
+    #[test]
+    fn a_selection_box_takes_each_corner_from_the_outline_it_meets() {
+        let a = Element::new(Id::parse("NoteAaaa").unwrap(), 0., 0., 100., 100., Kind::Note(Note::default()));
+        let b = Element::new(Id::parse("NoteBbbb").unwrap(), 200., 0., 100., 100., Kind::Note(Note::default()));
+        let doc = board(vec![a, b, image("Image001", 0., 300., 100., 50.)]);
+        let scene = scene_at(&doc, 1.);
+        let selected: Vec<&Element> = doc.elements().iter().collect();
+        let o = selection_box(&scene, &selected, &[]).expect("a box round three");
+        let ring = px(theme::ui().radius.around(12., theme::SELECTION_PAD));
+        assert_eq!((o.radii.top_left, o.radii.top_right), (ring, ring));
+        // The bottom corners meet no outline (the picture stands inside
+        // the notes' pad): they take the least corner, the picture's.
+        assert_eq!((o.radii.bottom_left, o.radii.bottom_right), (px(0.), px(0.)));
+        // Handles sit on the arc halfway round a rounded corner, and on a
+        // square corner itself.
+        let tl = o.handle(model::Corner::TopLeft);
+        let inset = f32::from(ring) * (1. - std::f32::consts::FRAC_1_SQRT_2);
+        assert!((f32::from(tl.x - o.bounds.origin.x) - inset).abs() < 1e-3);
+        assert!((f32::from(tl.y - o.bounds.origin.y) - inset).abs() < 1e-3);
+        assert_eq!(o.handle(model::Corner::BottomLeft), corner_point(o.bounds, model::Corner::BottomLeft));
+    }
+
+    #[test]
+    fn notes_read_quietly_on_their_papers() {
+        fn luminance(c: Rgba) -> f32 {
+            let l = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * l(c.red) + 0.7152 * l(c.green) + 0.0722 * l(c.blue)
+        }
+        for color in crate::style::COLORS {
+            let p = theme::note_colors(color);
+            let (ink, paper) = (luminance(p.ink), luminance(rgb(p.paper)));
+            let contrast = (ink + 0.05) / (paper + 0.05);
+            assert!(contrast >= 11., "{color:?}: {contrast:.1}:1");
+        }
+    }
+
+    #[test]
+    fn large_type_sets_tighter_than_body_type() {
+        let dense = theme::ui().dense_leading;
+        assert_eq!(theme::text_leading(12.), dense);
+        assert_eq!(theme::text_leading(16.), dense);
+        assert!(theme::text_leading(24.) < dense && theme::text_leading(24.) > theme::text_leading(40.));
+        assert!((theme::text_leading(40.) - 1.15).abs() < 1e-6);
+        assert_eq!(theme::text_leading(96.), theme::text_leading(40.));
     }
 
     #[test]

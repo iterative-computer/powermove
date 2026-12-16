@@ -4,7 +4,7 @@
 //! the accent and the type steps, come from the app's design tokens
 //! ([`Ui`]); what people author keeps its own colours. Sizes marked
 //! screen stay the same at any zoom; scene sizes zoom.
-use gpui::{FontWeight, Hsla, Rgba, rgb, rgba};
+use gpui::{FontWeight, Hsla, Rgba, rgb};
 use std::cell::Cell;
 
 /// The canvas under everything (the editor's ground, a shade deeper).
@@ -16,6 +16,13 @@ pub const CANVAS: u32 = 0x0b0b0c;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ui {
     pub accent: u32,
+    /// The floating surface colour: the floating glass's tint.
+    pub glass_tint: u32,
+    /// Quiet ink that still reads (4.5:1): comment times, the empty board's
+    /// hint.
+    pub muted: u32,
+    /// The send button while there is nothing to send.
+    pub send_idle: u32,
     /// Frame titles, comment authors and times, the Resolve button.
     pub label: f32,
     /// A pin's initial.
@@ -24,6 +31,8 @@ pub struct Ui {
     pub reading: f32,
     /// Running text's line height, as a multiple of its size.
     pub reading_leading: f32,
+    /// Captions' and labels' line height, as a multiple of their size.
+    pub dense_leading: f32,
     pub regular: FontWeight,
     /// The emphasis weight: titles, authors, buttons.
     pub medium: FontWeight,
@@ -36,10 +45,14 @@ impl Ui {
         let t = &tokens.typography;
         Ui {
             accent: tokens.colors.accent,
+            glass_tint: tokens.colors.floating,
+            muted: tokens.colors.muted,
+            send_idle: tokens.colors.composer_send_idle,
             label: t.label,
             minimum: t.minimum,
             reading: t.reading,
             reading_leading: t.reading_leading,
+            dense_leading: t.dense_leading,
             regular: FontWeight(t.regular_weight),
             medium: FontWeight(t.medium_weight),
             radius: tokens.radius,
@@ -70,6 +83,14 @@ pub fn ui() -> Ui {
 
 /// Selection outline, screen points.
 pub const SELECTION_WIDTH: f32 = 1.;
+/// A dark stroke this wide (screen) under an outline's outside edge, at
+/// this black alpha, parts the outline from bright pictures under it.
+pub const HALO_WIDTH: f32 = 1.;
+pub const HALO_ALPHA: f32 = 0.45;
+/// With several selected, each member's own outline at this alpha, and the
+/// box round them all, which only carries the handles, quieter.
+pub const MEMBER_ALPHA: f32 = 0.88;
+pub const GROUP_ALPHA: f32 = 0.5;
 /// How far outside a text, note or shape its outline stands (screen).
 pub const SELECTION_PAD: f32 = 4.;
 /// Corner handles, screen points.
@@ -120,12 +141,35 @@ pub const TEXT_WIDTH: f64 = 320.;
 pub const TEXT_SIZES: [f64; 4] = [12., 16., 24., 40.];
 /// Below this many screen points text shows as grey bars.
 pub const GREEK_BELOW: f32 = 4.;
-/// Line height, as a multiple of the type size.
+/// Captions' line height, as a multiple of the type size (the tokens'
+/// dense leading).
 pub const TEXT_LEADING: f32 = 1.3;
+/// Large type sets tighter: text up to [`BODY_TO`] takes the tokens'
+/// dense leading, and from there it closes in to [`DISPLAY_LEADING`] at
+/// [`DISPLAY_FROM`] and above.
+const BODY_TO: f64 = 16.;
+const DISPLAY_FROM: f64 = 40.;
+const DISPLAY_LEADING: f32 = 1.15;
 
-/// A note's text (scene) and its inset from the paper's edge.
-pub const NOTE_TEXT: f64 = 18.;
+/// A text element's line height at `size` (scene points), as a multiple
+/// of it.
+pub fn text_leading(size: f64) -> f32 {
+    let dense = ui().dense_leading;
+    let t = ((size - BODY_TO) / (DISPLAY_FROM - BODY_TO)).clamp(0., 1.) as f32;
+    dense + (DISPLAY_LEADING - dense) * t
+}
+
+/// A note's text (scene), its inset from the paper's edge (the tokens'
+/// `space.xl`) and its paper's hairline edge (white at this alpha).
+pub const NOTE_TEXT: f64 = 16.;
 pub const NOTE_PAD: f64 = 16.;
+pub const NOTE_EDGE: f32 = 0.06;
+
+/// A note's corner (scene): a card's ([`pm_design::Radii::lg`]), and a
+/// quarter of its short side on a small note.
+pub fn note_radius(w: f64, h: f64) -> f64 {
+    f64::from(ui().radius.lg).min(w.min(h) / 4.).max(0.)
+}
 
 /// Shapes: a quiet fill and edge, the stroke (scene) and the text inside.
 pub const SHAPE_FILL: f32 = 0.06;
@@ -157,6 +201,8 @@ pub const END_HANDLE: f32 = 10.;
 /// its ink at rest (white at 40 % over the canvas).
 pub const SPARKLE: f32 = 12.;
 pub const SPARKLE_GAP: f32 = 6.;
+/// The sparkle answers presses this big (`metrics.hit`), round its middle.
+pub const SPARKLE_HIT: f32 = 24.;
 pub const SPARKLE_INK: u32 = 0x6d6d6e;
 
 /// The room round content that zoom to fit leaves (screen).
@@ -165,18 +211,34 @@ pub const FIT_MARGIN: f64 = 64.;
 /// A comment pin's disc (screen).
 pub const PIN: f32 = 24.;
 
-/// A note's paper and ink, by the colour the file names.
-pub fn note_colors(color: pm_storyboard::NoteColor) -> (u32, Rgba) {
+/// A note's colours: its paper, the ink on it, and the swatch the palette
+/// shows for it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NotePaper {
+    pub paper: u32,
+    pub ink: Rgba,
+    pub swatch: u32,
+}
+
+/// A note's colours, by the colour the file names. The papers are one
+/// step of the app's dark grounds (OKLCH lightness 0.285) carrying a quiet
+/// tint of their hue (chroma 0.042; the gray one the grounds' own warm
+/// stone), so a board of notes stays calmer than the pictures beside it.
+/// The ink is near white with a breath of the same hue (lightness 0.93),
+/// about 11.7:1 on every paper. The swatch is the hue at full voice
+/// (lightness 0.75, chroma 0.13), for the palette only.
+pub fn note_colors(color: pm_storyboard::NoteColor) -> NotePaper {
     use pm_storyboard::NoteColor::*;
-    match color {
-        Gray => (0x262626, rgba(0xffffffd9)),
-        Pink => (0x4d0218, rgb(0xff637e)),
-        Orange => (0x441306, rgb(0xff8a4c)),
-        Yellow => (0x432004, rgb(0xf0b100)),
-        Green => (0x192e03, rgb(0x7ccf00)),
-        Blue => (0x053345, rgb(0x00d3f2)),
-        Violet => (0x3c0366, rgb(0xc27aff)),
-    }
+    let (paper, ink, swatch) = match color {
+        Gray => (0x2d2927, 0xeae7e5, 0x98989d),
+        Pink => (0x3b2129, 0xfae0e7, 0xf089aa),
+        Orange => (0x3b2417, 0xfae2d7, 0xf09362),
+        Yellow => (0x332910, 0xf0e7d2, 0xd0a83e),
+        Green => (0x1a301f, 0xdbeede, 0x6cc581),
+        Blue => (0x132d3c, 0xd6ecf9, 0x4abaf4),
+        Violet => (0x2d253c, 0xebe4fa, 0xbb9af4),
+    };
+    NotePaper { paper, ink: rgb(ink), swatch }
 }
 
 /// White at `alpha`.

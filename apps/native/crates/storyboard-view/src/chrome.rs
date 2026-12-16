@@ -9,12 +9,13 @@ use crate::{
     canvas::{Canvas, CanvasEvent},
     import::Insert,
     paint::Fix,
+    theme,
     tool::{Tool, arrow_look},
 };
 use gpui::{prelude::*, *};
 use gpui_macos::native_control::NativeControlSlot;
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
     runtime::{AnyClass, AnyObject},
     sel,
@@ -160,6 +161,85 @@ define_class!(
     }
 );
 
+struct ChevronState {
+    hover: Cell<bool>,
+    pinned: Cell<bool>,
+}
+
+define_class!(
+    /// A tool button's small native disclosure chevron at its trailing foot:
+    /// the button has a menu. It shows while the pointer is on the button
+    /// or the tool is in use (or always, for +), as the editor's do.
+    #[unsafe(super(NSImageView, NSControl, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PMStoryboardToolChevron"]
+    #[ivars = ChevronState]
+    struct Chevron;
+
+    unsafe impl NSObjectProtocol for Chevron {}
+
+    impl Chevron {
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            self.ivars().hover.set(true);
+            self.sync();
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.ivars().hover.set(false);
+            self.sync();
+        }
+
+        /// Presses go through to the button under it.
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            std::ptr::null_mut()
+        }
+    }
+);
+
+/// The chevron's box, at the button's trailing foot.
+const CHEVRON: f64 = 7.;
+
+impl Chevron {
+    /// A chevron on `button`, pinned on (shown) from the start or not.
+    fn on(button: &NSButton, pinned: bool, mtm: MainThreadMarker) -> Retained<Chevron> {
+        let this = Chevron::alloc(mtm).set_ivars(ChevronState { hover: Cell::new(false), pinned: Cell::new(pinned) });
+        let c: Retained<Chevron> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        if let Some(image) = symbol("chevron.down", "Menu", 6.) {
+            c.setImage(Some(&image));
+        }
+        c.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        c.setAccessibilityElement(false);
+        let (w, h) = (BUTTON, BUTTON);
+        let y = if button.isFlipped() { h - CHEVRON - 2. } else { 2. };
+        c.setFrame(NSRect::new(NSPoint::new(w - CHEVRON - 2., y), NSSize::new(CHEVRON, CHEVRON)));
+        button.addSubview(&c);
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways | NSTrackingAreaOptions::InVisibleRect,
+                Some(&c),
+                None,
+            )
+        };
+        button.addTrackingArea(&area);
+        c.sync();
+        c
+    }
+
+    fn pin(&self, pinned: bool) {
+        self.ivars().pinned.set(pinned);
+        self.sync();
+    }
+
+    fn sync(&self) {
+        self.setHidden(!(self.ivars().hover.get() || self.ivars().pinned.get()));
+    }
+}
+
 /// Opens `menu` above the button that asked for it.
 fn pop_above(menu: &NSMenu, sender: &NSButton) {
     let b = sender.bounds();
@@ -184,11 +264,13 @@ fn styled(tag: isize) -> Option<ArrowStyle> {
 }
 
 /// The arrow tool's menu: the styles new arrows can take, the one they take
-/// checked (see [`Chrome::show_arrow_style`]). The tool's button opens it
-/// when pressed again, and on a secondary click.
+/// checked (see [`Chrome::show_arrow_style`]), under a header saying so:
+/// arrows already drawn keep theirs. The tool's button opens it when
+/// pressed again, and on a secondary click.
 fn arrow_menu(target: &Target, mtm: MainThreadMarker) -> Retained<NSMenu> {
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Arrow"));
     menu.setAutoenablesItems(false);
+    menu.addItem(&NSMenuItem::sectionHeaderWithTitle(&NSString::from_str("New Arrows"), mtm));
     for (i, style) in ArrowStyle::ALL.iter().enumerate() {
         let (_, title, glyph) = arrow_look(*style);
         let item = unsafe {
@@ -271,13 +353,19 @@ pub fn ns_rect(b: Bounds<Pixels>) -> NSRect {
 }
 
 /// A Liquid Glass capsule (the system's material, or the HUD material
-/// before macOS 26) and the view its controls go in.
+/// before macOS 26) and the view its controls go in. The glass is the
+/// system's clear style tinted with the floating surface colour
+/// ([`pm_design::glass::FLOATING_TINT`]): untinted, or the regular style
+/// tinted dark, it takes a bright backdrop's lightness and its white symbols
+/// and titles wash out.
 pub(crate) fn glass(radius: f64, mtm: MainThreadMarker) -> (Retained<NSView>, Retained<NSView>) {
     let body = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
     let glass: Retained<NSView> = if AnyClass::get(c"NSGlassEffectView").is_some() {
         let v = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
         v.setContentView(Some(&body));
         v.setCornerRadius(radius);
+        v.setStyle(NSGlassEffectViewStyle::Clear);
+        v.setTintColor(Some(&ns_color(theme::ui().glass_tint).colorWithAlphaComponent(pm_design::glass::FLOATING_TINT)));
         Retained::into_super(v)
     } else {
         let v = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::ZERO);
@@ -334,6 +422,7 @@ fn title_button(title: &str, target: &Target, action: objc2::runtime::Sel, mtm: 
     let b = unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(title), Some(target), Some(action), mtm) };
     b.setBordered(false);
     b.setFont(Some(&NSFont::systemFontOfSize_weight(TITLE, unsafe { NSFontWeightMedium })));
+    b.setContentTintColor(Some(&NSColor::labelColor()));
     b
 }
 
@@ -345,6 +434,8 @@ pub(crate) struct Chrome {
     bar_glass: Retained<NSView>,
     bar_body: Retained<NSView>,
     tools: Vec<(Tool, Retained<NSButton>)>,
+    /// The disclosure chevrons of the tools with a menu.
+    chevrons: Vec<(Tool, Retained<Chevron>)>,
     separators: Vec<(usize, Retained<NSBox>)>,
     active: Retained<NSBox>,
     /// The + button, between the tools and the AI, a separator either side.
@@ -411,6 +502,7 @@ impl Chrome {
         active.setHidden(true);
         bar_body.addSubview(&active);
         let mut tools = Vec::new();
+        let mut chevrons = Vec::new();
         let mut separators = Vec::new();
         for (g, group) in Tool::GROUPS.iter().enumerate() {
             if g > 0 {
@@ -432,7 +524,9 @@ impl Chrome {
                 }
                 b.setBezelStyle(NSBezelStyle::Toolbar);
                 b.setShowsBorderOnlyWhileMouseInside(true);
+                b.setContentTintColor(Some(&NSColor::labelColor()));
                 b.setTag(index);
+                let label = if tool == Tool::Comment { format!("{label}\nAgain: Show Resolved Comments") } else { label };
                 b.setToolTip(Some(&NSString::from_str(&label)));
                 b.setAccessibilityLabel(Some(&NSString::from_str(tool.name())));
                 if tool == Tool::Comment {
@@ -442,6 +536,9 @@ impl Chrome {
                         b.setMenu(Some(&menu));
                     }
                     target.ivars().comment_menu.replace(Some(menu));
+                }
+                if matches!(tool, Tool::Arrow | Tool::Comment) {
+                    chevrons.push((tool, Chevron::on(&b, false, mtm)));
                 }
                 bar_body.addSubview(&b);
                 tools.push((tool, b));
@@ -457,8 +554,10 @@ impl Chrome {
         };
         add.setBezelStyle(NSBezelStyle::Toolbar);
         add.setShowsBorderOnlyWhileMouseInside(true);
+        add.setContentTintColor(Some(&NSColor::labelColor()));
         add.setToolTip(Some(&NSString::from_str("Add")));
         add.setAccessibilityLabel(Some(&NSString::from_str("Add")));
+        let _ = Chevron::on(&add, true, mtm);
         bar_body.addSubview(&add);
         target.ivars().add_menu.replace(Some(add_menu(&target, mtm)));
         let after_add = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(1., SEPARATOR)));
@@ -469,6 +568,7 @@ impl Chrome {
         };
         model.setBezelStyle(NSBezelStyle::Toolbar);
         model.setShowsBorderOnlyWhileMouseInside(true);
+        model.setContentTintColor(Some(&NSColor::labelColor()));
         model.setFont(Some(&NSFont::systemFontOfSize_weight(TITLE, unsafe { NSFontWeightMedium })));
         if let Some(chevron) = symbol("chevron.up.chevron.down", "Choose", 10.) {
             model.setImage(Some(&chevron));
@@ -547,6 +647,7 @@ impl Chrome {
             bar_glass,
             bar_body,
             tools,
+            chevrons,
             separators,
             active,
             add,
@@ -663,6 +764,9 @@ impl Chrome {
                 self.active.setHidden(false);
             }
         }
+        for (t, c) in &self.chevrons {
+            c.pin(*t == tool);
+        }
     }
 
     /// Whether the comment tool's menu checks Show Resolved Comments.
@@ -685,7 +789,12 @@ impl Chrome {
             if let Some(image) = symbol(glyph, name, SYMBOL) {
                 b.setImage(Some(&image));
             }
-            b.setToolTip(Some(&NSString::from_str(&format!("{name} ({})", Tool::Arrow.key().to_uppercase()))));
+            let other = match style {
+                ArrowStyle::Curved => "straight",
+                ArrowStyle::Straight => "curved",
+            };
+            let key = Tool::Arrow.key().to_uppercase();
+            b.setToolTip(Some(&NSString::from_str(&format!("{name} ({key})\n{key} again: {other}"))));
             b.setAccessibilityLabel(Some(&NSString::from_str(name)));
         }
         if let Some(menu) = self.target.ivars().arrow_menu.borrow().as_ref() {
@@ -839,14 +948,8 @@ impl Canvas {
                 } else if let Some(fix) = fixed(index) {
                     self.element_menu_chosen(fix, window, cx);
                 } else if let Some(style) = styled(index) {
-                    // A style picked for the selected arrows leaves the tool
-                    // as it is; with none selected, it is for the next arrow.
-                    let doc = self.board.read(cx).doc();
-                    let arrows = self.selected.iter().any(|id| doc.element(*id).is_some_and(|e| e.is_arrow()));
                     self.set_arrow_style(style, cx);
-                    if !arrows {
-                        self.set_tool(Tool::Arrow, cx);
-                    }
+                    self.set_tool(Tool::Arrow, cx);
                 } else if let Some(tool) = usize::try_from(index).ok().and_then(|i| Tool::all().nth(i)) {
                     self.set_tool(tool, cx);
                 }

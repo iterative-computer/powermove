@@ -3,7 +3,9 @@
 //! at the pointer, never a standing inspector. The colours are the notes'
 //! own (the board's palette, [`theme::note_colors`]); each choice is one
 //! edit and one undo step for every selected element it applies to, a
-//! text's box following its new type.
+//! text's box following its new type. Selected arrows convert between
+//! curved and straight here, and only here: the arrow tool's style is for
+//! the arrows drawn next.
 use crate::{canvas::Canvas, chrome, edit, theme};
 use gpui::*;
 use objc2::{
@@ -14,7 +16,7 @@ use objc2::{
 };
 use objc2_app_kit::*;
 use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSPoint, NSString};
-use pm_storyboard::{Document, Element, Id, Kind, NoteColor, Op, Text, Weight};
+use pm_storyboard::{ArrowStyle, Document, Element, Id, Kind, NoteColor, Op, Text, Weight};
 use std::cell::RefCell;
 
 /// A style the menu gives the selection.
@@ -25,6 +27,8 @@ pub enum Style {
     /// A text's size, in points at 100 %.
     Size(f64),
     Weight(Weight),
+    /// A selected arrow's path.
+    Arrow(ArrowStyle),
 }
 
 /// The notes' colours, in the palette's order.
@@ -45,6 +49,7 @@ pub const WEIGHTS: [Weight; 4] = [Weight::Regular, Weight::Medium, Weight::Semib
 const COLOR: isize = 100;
 const SIZE: isize = 200;
 const WEIGHT: isize = 300;
+const ARROW: isize = 400;
 
 impl Style {
     fn tag(self) -> isize {
@@ -53,6 +58,7 @@ impl Style {
             Style::Color(c) => COLOR + at(COLORS.iter().position(|x| *x == c)),
             Style::Size(s) => SIZE + at(theme::TEXT_SIZES.iter().position(|x| (x - s).abs() < 0.01)),
             Style::Weight(w) => WEIGHT + at(WEIGHTS.iter().position(|x| *x == w)),
+            Style::Arrow(a) => ARROW + at(ArrowStyle::ALL.iter().position(|x| *x == a)),
         }
     }
 
@@ -60,6 +66,7 @@ impl Style {
     fn of(tag: isize) -> Option<Style> {
         let at = |from: isize| usize::try_from(tag - from).ok();
         match tag {
+            t if t >= ARROW => at(ARROW).and_then(|i| ArrowStyle::ALL.get(i)).map(|a| Style::Arrow(*a)),
             t if t >= WEIGHT => at(WEIGHT).and_then(|i| WEIGHTS.get(i)).map(|w| Style::Weight(*w)),
             t if t >= SIZE => at(SIZE).and_then(|i| theme::TEXT_SIZES.get(i)).map(|s| Style::Size(*s)),
             t if t >= COLOR => at(COLOR).and_then(|i| COLORS.get(i)).map(|c| Style::Color(*c)),
@@ -73,6 +80,8 @@ impl Style {
             Style::Color(c) => capitalized(c.name()),
             Style::Size(s) => format!("{s} pt"),
             Style::Weight(w) => capitalized(w.name()),
+            Style::Arrow(ArrowStyle::Curved) => "Convert to Curved".into(),
+            Style::Arrow(ArrowStyle::Straight) => "Convert to Straight".into(),
         }
     }
 }
@@ -85,12 +94,7 @@ fn capitalized(name: &str) -> String {
 /// A colour's swatch in the palette: its ink, the colour the note reads
 /// as (the gray note's, a gray that reads as one).
 fn swatch(color: NoteColor) -> u32 {
-    if color == NoteColor::Gray {
-        return 0x98989d;
-    }
-    let ink = theme::note_colors(color).1;
-    let c = |v: f32| ((v.clamp(0., 1.) * 255.).round() as u32) & 0xff;
-    (c(ink.red) << 16) | (c(ink.green) << 8) | c(ink.blue)
+    theme::note_colors(color).swatch
 }
 
 /// What a selection's notes and texts have now: how many of each, and the
@@ -102,6 +106,8 @@ pub struct Styled {
     pub color: Option<NoteColor>,
     pub size: Option<f64>,
     pub weight: Option<Weight>,
+    pub arrows: usize,
+    pub arrow: Option<ArrowStyle>,
 }
 
 pub fn styled(doc: &Document, ids: &[Id]) -> Styled {
@@ -109,7 +115,7 @@ pub fn styled(doc: &Document, ids: &[Id]) -> Styled {
         let first = *all.first()?;
         all.iter().all(|x| *x == first).then_some(first)
     }
-    let (mut colors, mut sizes, mut weights) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut colors, mut sizes, mut weights, mut arrows) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for e in ids.iter().filter_map(|id| doc.element(*id)) {
         match &e.kind {
             Kind::Note(n) => colors.push(n.color),
@@ -117,6 +123,7 @@ pub fn styled(doc: &Document, ids: &[Id]) -> Styled {
                 sizes.push(t.size);
                 weights.push(t.weight);
             }
+            Kind::Arrow(a) => arrows.push(a.style),
             _ => {}
         }
     }
@@ -126,6 +133,8 @@ pub fn styled(doc: &Document, ids: &[Id]) -> Styled {
         color: shared(&colors),
         size: shared(&sizes),
         weight: shared(&weights),
+        arrows: arrows.len(),
+        arrow: shared(&arrows),
     }
 }
 
@@ -143,12 +152,13 @@ pub fn ops(doc: &Document, ids: &[Id], style: Style, mut fit: impl FnMut(&Elemen
         };
         match (&e.kind, style) {
             (Kind::Note(n), Style::Color(c)) if n.color != c => ops.push(set("color", c.name().into())),
+            (Kind::Arrow(a), Style::Arrow(s)) if a.style != s => ops.push(set("style", serde_json::to_value(s).unwrap_or_default())),
             (Kind::Text(t), Style::Size(_) | Style::Weight(_)) => {
                 let mut new = t.clone();
                 match style {
                     Style::Size(s) => new.size = s,
                     Style::Weight(w) => new.weight = w,
-                    Style::Color(_) => {}
+                    Style::Color(_) | Style::Arrow(_) => {}
                 }
                 if new == *t {
                     continue;
@@ -309,6 +319,16 @@ impl StyleMenu {
             let weights = WEIGHTS.iter().map(|w| Style::Weight(*w));
             menu.addItem(&self.choices("Weight", weights, |s| matches!(s, Style::Weight(w) if Some(w) == weight), mtm));
         }
+        if styled.arrows > 0 {
+            if styled.notes > 0 || styled.texts > 0 {
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+            }
+            for s in ArrowStyle::ALL.iter().copied() {
+                let item = self.item(&Style::Arrow(s).title(), Style::Arrow(s).tag(), false, mtm);
+                item.setEnabled(styled.arrow != Some(s));
+                menu.addItem(&item);
+            }
+        }
         menu
     }
 
@@ -347,14 +367,14 @@ impl StyleMenu {
 impl Canvas {
     /// A secondary click at window point `at` on element `on`: it becomes
     /// the selection unless it is in it already, and the selection's style
-    /// menu opens when it holds a note or a text.
+    /// menu opens when it holds a note, a text or an arrow.
     pub(crate) fn style_menu(&mut self, at: Point<Pixels>, on: Id, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected.contains(&on) {
             self.selected = vec![on];
         }
         cx.notify();
         let styled = styled(&self.board.read(cx).shared(), &self.selected);
-        if styled.notes == 0 && styled.texts == 0 {
+        if styled.notes == 0 && styled.texts == 0 && styled.arrows == 0 {
             return;
         }
         if self.style_menu.is_none() {
@@ -411,21 +431,24 @@ mod tests {
 
     #[test]
     fn tags_name_their_styles_and_nothing_else() {
-        for s in COLORS.map(Style::Color).into_iter().chain(theme::TEXT_SIZES.map(Style::Size)).chain(WEIGHTS.map(Style::Weight)) {
+        let all = COLORS.map(Style::Color).into_iter().chain(theme::TEXT_SIZES.map(Style::Size)).chain(WEIGHTS.map(Style::Weight));
+        for s in all.chain(ArrowStyle::ALL.iter().copied().map(Style::Arrow)) {
             assert_eq!(Style::of(s.tag()), Some(s), "{s:?}");
         }
-        for tag in [0, 1, 99, COLOR + COLORS.len() as isize, SIZE + 4, WEIGHT + 4] {
+        for tag in [0, 1, 99, COLOR + COLORS.len() as isize, SIZE + 4, WEIGHT + 4, ARROW + ArrowStyle::ALL.len() as isize] {
             assert_eq!(Style::of(tag), None, "{tag}");
         }
         assert_eq!(Style::Weight(Weight::Semibold).title(), "Semibold");
         assert_eq!(Style::Color(NoteColor::Violet).title(), "Violet");
         assert_eq!(Style::Size(40.).title(), "40 pt");
+        assert_eq!(Style::Arrow(ArrowStyle::Straight).title(), "Convert to Straight");
     }
 
     #[test]
     fn the_palette_is_the_notes_own_colours() {
-        assert_eq!(swatch(NoteColor::Pink), 0xff637e);
-        assert_eq!(swatch(NoteColor::Yellow), 0xf0b100);
+        assert_eq!(swatch(NoteColor::Pink), 0xf089aa);
+        assert_eq!(swatch(NoteColor::Yellow), 0xd0a83e);
+        assert!(COLORS.iter().all(|c| swatch(*c) == theme::note_colors(*c).swatch));
         assert_eq!(COLORS.len(), NoteColor::ALL.len());
         assert!(NoteColor::ALL.iter().all(|c| COLORS.contains(c)));
     }
@@ -472,5 +495,29 @@ mod tests {
         doc.apply(&bold).unwrap();
         assert_eq!(styled(&doc, &ids).weight, Some(Weight::Bold));
         assert!(super::ops(&doc, &ids, Style::Weight(Weight::Bold), |_, _| unreachable!()).is_empty(), "nothing to change");
+    }
+
+    #[test]
+    fn a_selected_arrow_converts_only_by_its_own_command_in_one_undo_step() {
+        let (mut doc, ids) = board();
+        let arrow = Id::parse("Arrow001").unwrap();
+        let k = pm_storyboard::Arrow {
+            from: pm_storyboard::End::element(ids[0]),
+            to: pm_storyboard::End::element(ids[1]),
+            style: ArrowStyle::Curved,
+            label: None,
+            color: None,
+        };
+        doc.apply(&[Op::Add { element: Element::new(arrow, 0., 0., 1., 1., Kind::Arrow(k)), index: None }]).unwrap();
+        let s = styled(&doc, &[arrow, ids[0]]);
+        assert_eq!((s.arrows, s.arrow), (1, Some(ArrowStyle::Curved)));
+        assert!(ops(&doc, &[arrow], Style::Arrow(ArrowStyle::Curved), |_, _| unreachable!()).is_empty(), "already curved");
+        let straighten = ops(&doc, &[arrow, ids[0]], Style::Arrow(ArrowStyle::Straight), |_, _| unreachable!());
+        assert_eq!(straighten.len(), 1, "the note is not an arrow: {straighten:?}");
+        let mut history = History::default();
+        history.record(&doc.apply(&straighten).unwrap(), None);
+        assert_eq!(styled(&doc, &[arrow]).arrow, Some(ArrowStyle::Straight));
+        assert!(history.undo(&mut doc).unwrap().is_some());
+        assert_eq!(styled(&doc, &[arrow]).arrow, Some(ArrowStyle::Curved), "one undo curves it again");
     }
 }

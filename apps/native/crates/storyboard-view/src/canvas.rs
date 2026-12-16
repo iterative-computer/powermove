@@ -90,6 +90,8 @@ pub struct Canvas {
     pub(crate) magnets: Option<(Id, Option<pm_storyboard::Side>)>,
     pub(crate) bind: Option<Id>,
     pub(crate) sparkles: Vec<(Id, Bounds<Pixels>)>,
+    /// Where the last paint put the selection's corner handles.
+    pub(crate) handles: Vec<(pm_storyboard::geometry::Corner, Point<Pixels>)>,
     pub(crate) pins: Vec<(Id, Bounds<Pixels>)>,
     /// Where the last paint put each tile's Locate… and Try Again.
     pub(crate) fixes: Vec<(Id, Fix, Bounds<Pixels>)>,
@@ -230,6 +232,7 @@ impl Canvas {
             magnets: None,
             bind: None,
             sparkles: Vec::new(),
+            handles: Vec::new(),
             pins: Vec::new(),
             fixes: Vec::new(),
             menu_for: None,
@@ -612,6 +615,7 @@ impl Canvas {
     /// rest show their posters.
     fn painted(&mut self, painted: Painted, window: &mut Window, cx: &mut Context<Self>) {
         self.sparkles = painted.sparkles;
+        self.handles = painted.handles;
         self.pins = painted.pins;
         self.fixes = painted.fixes;
         self.place_live(painted.live, window);

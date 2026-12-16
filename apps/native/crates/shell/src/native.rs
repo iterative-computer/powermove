@@ -2360,6 +2360,16 @@ struct Tab {
     /// The project's file, when it has one (the window's represented URL).
     file: Option<String>,
 }
+/// Whether `window`'s tab strip floats over a storyboard (its toolbar's
+/// title item is bordered: the system's glass group).
+fn floats(window: Option<&NSWindow>) -> bool {
+    window.and_then(|w| w.toolbar()).is_some_and(|toolbar| {
+        toolbar
+            .items()
+            .iter()
+            .any(|item| item.itemIdentifier().to_string() == "title" && item.isBordered())
+    })
+}
 struct TabIvars {
     /// A project tab's close button, at the trailing end under the pointer.
     /// Home and the strip's own buttons have none.
@@ -2533,6 +2543,11 @@ impl TabView {
                     NSColor::secondaryLabelColor()
                 }
             })
+        } else if floats(self.window().as_deref()) {
+            // Floating over a board's pictures every title keeps label ink
+            // (the showing tab is marked by its pill): secondary and the
+            // background window's tertiary ink sink into bright footage.
+            NSColor::labelColor()
         } else {
             match (selected.get(), active) {
                 (true, true) => NSColor::labelColor(),

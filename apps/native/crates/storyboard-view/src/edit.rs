@@ -51,6 +51,9 @@ pub struct TextEditor {
     /// A text element's height its text needs (canvas units), for the
     /// canvas to apply after the paint that measured it.
     pub fit: Option<f64>,
+    /// The height the element had when editing began: a note grows past
+    /// it to show everything typed, and settles back to it as words go.
+    user_h: f64,
     _wake: Option<Task<()>>,
 }
 
@@ -116,10 +119,31 @@ fn set_op(id: Id, field: Field, value: &str) -> Op {
     Op::Update { id, set }
 }
 
+/// The height (canvas units) a note's words take inside its inset at
+/// width `w`, measured at document size whatever the zoom.
+pub fn note_text_height(ts: &WindowTextSystem, body: &str, w: f64) -> f64 {
+    let ui = theme::ui();
+    let line = theme::NOTE_TEXT * f64::from(ui.reading_leading);
+    if body.is_empty() {
+        return line;
+    }
+    let wrap = (w - 2. * theme::NOTE_PAD).max(1.);
+    let runs = [paint::run(body.len(), hsla(0., 0., 1., 1.), ui.regular)];
+    match ts.shape_text(body.to_string(), px(theme::NOTE_TEXT as f32), &runs, Some(px(wrap as f32)), None) {
+        Ok(s) => f64::from(f32::from(s.size(px(line as f32)).height)).max(line),
+        Err(_) => line,
+    }
+}
+
+/// A note's height: the user's own, or taller when its words need more.
+pub fn note_fit(user_h: f64, text_h: f64) -> f64 {
+    user_h.max((text_h + 2. * theme::NOTE_PAD).ceil())
+}
+
 /// The height (canvas units) a text element's words need at its width.
 pub fn text_height(body: &str, size: f64, w: Weight, width: f64, window: &mut Window, cx: &mut App) -> f64 {
     let _ = cx;
-    let line = size * f64::from(theme::TEXT_LEADING);
+    let line = size * f64::from(theme::text_leading(size));
     if body.is_empty() {
         return line;
     }
@@ -358,8 +382,13 @@ impl Canvas {
             placed: None,
             pending: at,
             fit: None,
+            user_h: e.h,
             _wake: wake,
         });
+        if let Some(op) = self.note_growth(id, None, cx) {
+            let key = format!("text-{}", self.gestures);
+            self.apply(vec![op], Some(&key), cx);
+        }
         cx.notify();
     }
 
@@ -403,12 +432,23 @@ impl Canvas {
                 };
                 ops.push(Op::Resize { id, x, y: e.y, w, h: e.h });
             }
+            ops.extend(self.note_growth(id, Some(&text), cx));
             self.apply(ops, Some(&key), cx);
         }
         if finish {
             self.finish_editing(cx);
         }
         cx.notify();
+    }
+
+    /// The resize a note being edited needs to show all of `body` (its
+    /// current text when `None`): never shorter than the user made it.
+    fn note_growth(&self, id: Id, body: Option<&str>, cx: &Context<Self>) -> Option<Op> {
+        let user_h = self.editor.as_ref().filter(|e| e.id == id)?.user_h;
+        let e = self.board.read(cx).doc().element(id)?;
+        let Kind::Note(k) = &e.kind else { return None };
+        let h = note_fit(user_h, note_text_height(&self.text_system, body.unwrap_or(&k.text), e.w));
+        ((h - e.h).abs() > 0.5).then_some(Op::Resize { id, x: e.x, y: e.y, w: e.w, h })
     }
 
     /// Applies a text element's measured height (from the paint).
@@ -457,6 +497,17 @@ mod tests {
         assert_eq!(byte_of(s, 3), 5);
         assert_eq!(utf16_of(s, 5), 3);
         assert_eq!(utf16_of(s, 99), 4);
+    }
+
+    #[test]
+    fn a_note_grows_to_its_words_and_settles_back_to_the_users_height() {
+        let line = theme::NOTE_TEXT * f64::from(theme::ui().reading_leading);
+        let pad = 2. * theme::NOTE_PAD;
+        assert_eq!(note_fit(66., line), 66., "one line sits in the height the user drew");
+        assert_eq!(note_fit(66., line * 2.), (line * 2. + pad).ceil(), "a second line typed past the bottom grows the note");
+        assert_eq!(note_fit(66., line * 12.), (line * 12. + pad).ceil(), "a pasted paragraph shows in full");
+        assert_eq!(note_fit(240., line * 2.), 240., "a tall note keeps the height it was given");
+        assert!(note_fit(66., line * 2.) > note_fit(66., line), "deleting words lets a grown note settle back");
     }
 
     #[test]

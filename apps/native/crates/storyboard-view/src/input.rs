@@ -157,6 +157,13 @@ impl Canvas {
             && self.editor.is_none()
             && let Some(b) = self.selection_box(doc)
         {
+            let near = |h: &Point<Pixels>| {
+                let reach = px(HANDLE_REACH as f32);
+                (h.x - at.x).abs() <= reach && (h.y - at.y).abs() <= reach
+            };
+            if let Some((corner, _)) = self.handles.iter().find(|(_, h)| near(h)) {
+                return Target::Handle(Handle::corner(*corner));
+            }
             let single = self.selected.len() == 1;
             let reach = HANDLE_REACH / zoom;
             let edge = if single { EDGE_REACH / zoom } else { 0. };
@@ -838,7 +845,7 @@ impl Canvas {
         let doc = self.board.read(cx).doc();
         let id = doc.fresh_id();
         let text = pm_storyboard::Text { hug: true, ..Default::default() };
-        let h = text.size * f64::from(theme::TEXT_LEADING);
+        let h = text.size * f64::from(theme::text_leading(text.size));
         let w = crate::edit::hug_width(&self.text_system, &text, "");
         let element = Element::new(id, p.0, p.1 - h / 2., w, h, Kind::Text(text));
         let mut ops = vec![Op::Add { element, index: None }];
