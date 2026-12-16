@@ -968,6 +968,80 @@ fn load(id: u64, path: &Path, to_control: Sender<Cmd>) {
     unsafe { asset.loadValuesAsynchronouslyForKeys_completionHandler(&keys, Some(&block)) };
 }
 
+/// What the clip at `path` is, read on the calling thread: it waits for
+/// AVFoundation's loaders (milliseconds for a local file, at most
+/// `LOAD_WAIT`). For sizing an element as its file lands; a player reads
+/// the same facts without waiting (`Player::info`).
+pub fn info(path: &Path) -> Result<VideoInfo> {
+    Error::check_file(path)?;
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    // SAFETY: a file URL, no options.
+    let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&url, None) };
+    let (done, loaded) = mpsc::channel();
+    let block = RcBlock::new(move || {
+        let _ = done.send(());
+    });
+    // SAFETY: AVAsset keys; AVFoundation calls the block once.
+    unsafe {
+        asset.loadValuesAsynchronouslyForKeys_completionHandler(
+            &strings(&["playable", "duration", "tracks"]),
+            Some(&block),
+        )
+    };
+    if loaded.recv_timeout(LOAD_WAIT).is_err() {
+        // SAFETY: a live asset.
+        unsafe { asset.cancelLoading() };
+        return Err(Error::Unreadable {
+            path: path.to_path_buf(),
+            detail: "reading it took too long.".into(),
+        });
+    }
+    for key in ["duration", "tracks"] {
+        let (status, error) = key_status(&asset, key);
+        if status != AVKeyValueStatus::Loaded {
+            return Err(asset_error(path, error.as_deref()));
+        }
+    }
+    // SAFETY: "tracks" is loaded, so reading them does not block.
+    #[allow(deprecated)]
+    let (videos, audios) = unsafe {
+        (
+            asset.tracksWithMediaType(objc2_av_foundation::AVMediaTypeVideo.expect("AVMediaTypeVideo")),
+            asset.tracksWithMediaType(objc2_av_foundation::AVMediaTypeAudio.expect("AVMediaTypeAudio")),
+        )
+    };
+    let track = videos
+        .firstObject()
+        .ok_or_else(|| Error::NoVideo(path.to_path_buf()))?;
+    let (done, loaded) = mpsc::channel();
+    let block = RcBlock::new(move || {
+        let _ = done.send(());
+    });
+    // SAFETY: AVAssetTrack keys; AVFoundation calls the block once.
+    unsafe {
+        track.loadValuesAsynchronouslyForKeys_completionHandler(
+            &strings(&[
+                "playable",
+                "naturalSize",
+                "preferredTransform",
+                "nominalFrameRate",
+                "formatDescriptions",
+            ]),
+            Some(&block),
+        )
+    };
+    if loaded.recv_timeout(LOAD_WAIT).is_err() {
+        return Err(Error::Unreadable {
+            path: path.to_path_buf(),
+            detail: "reading it took too long.".into(),
+        });
+    }
+    describe(path, &asset, &track, audios.count() > 0).map(|(info, _)| info)
+}
+
+/// The longest `info` waits for AVFoundation to read a clip.
+const LOAD_WAIT: Duration = Duration::from_secs(10);
+
 pub(crate) fn strings(keys: &[&str]) -> Retained<NSArray<NSString>> {
     let keys: Vec<_> = keys.iter().map(|k| NSString::from_str(k)).collect();
     NSArray::from_retained_slice(&keys)
