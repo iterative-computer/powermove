@@ -155,6 +155,27 @@ fn saves_are_atomic_and_load_back() {
 }
 
 #[test]
+fn a_new_storyboard_is_written_whole_and_never_over_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ENT.pmstoryboard");
+    let mut document = Document::from_json(FIXTURE).unwrap();
+    document.save_new(&path).unwrap();
+    assert_eq!(Document::load(&path).unwrap(), document);
+    assert_ne!(document.modified, "2026-12-16T09:12:44Z");
+    // Where a file stands already, it stays as it was.
+    match Document::new("Other").save_new(&path) {
+        Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists),
+        other => panic!("a new storyboard replaced a file: {other:?}"),
+    }
+    assert_eq!(Document::load(&path).unwrap(), document);
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["ENT.pmstoryboard"]);
+}
+
+#[test]
 fn a_shared_storyboard_is_written_stamped_without_changing_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ENT.pmstoryboard");

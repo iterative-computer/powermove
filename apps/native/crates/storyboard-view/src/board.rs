@@ -90,13 +90,12 @@ impl Board {
     }
 
     /// Writes a new, empty storyboard into `folder` named `name` (or
-    /// "`name` 2", "`name` 3" … when a file of that name stands there)
-    /// and opens it.
+    /// "`name` 2", "`name` 3" … when a file of that name stands there,
+    /// even one made at the same moment) and opens it.
     pub fn create(folder: &Path, name: &str) -> Result<Self, Error> {
         std::fs::create_dir_all(folder)?;
-        let (path, name) = free_name(folder, name);
         let mut doc = Document::new(name);
-        doc.save(&path)?;
+        let path = publish(folder, name, &mut doc)?;
         Ok(Self::with(path, doc))
     }
 
@@ -429,17 +428,37 @@ fn write(doc: Arc<Document>, path: &Path, version: u64, writes: &Mutex<Disk>) ->
 /// `name` in `folder` as a storyboard file, numbered past any file of
 /// that name already there: the path and the name it ends up with.
 pub fn free_name(folder: &Path, name: &str) -> (PathBuf, String) {
+    names(name)
+        .map(|name| (file_named(folder, &name), name))
+        .find(|(path, _)| !path.exists())
+        .expect("a free name")
+}
+
+/// The names a storyboard named `name` takes, in turn: `name` itself
+/// (without the extension; "Untitled Storyboard" when it is empty), then
+/// "`name` 2", "`name` 3" ….
+fn names(name: &str) -> impl Iterator<Item = String> {
     let ext = pm_storyboard::EXTENSION;
     let base = name.trim().trim_end_matches(&format!(".{ext}")).to_string();
     let base = if base.is_empty() { "Untitled Storyboard".to_string() } else { base };
-    if !file_named(folder, &base).exists() {
-        return (file_named(folder, &base), base);
+    std::iter::once(base.clone()).chain((2..).map(move |n| format!("{base} {n}")))
+}
+
+/// Writes `doc` into `folder` as a new storyboard file under the first of
+/// `name`'s free names ([`free_name`]'s), named for it and stamped. The
+/// file is made only where none stands, so storyboards made at once (New
+/// in two windows, one board duplicated twice) never share one: the one
+/// that finds its name taken takes the next. Where it went.
+fn publish(folder: &Path, name: &str, doc: &mut Document) -> Result<PathBuf, Error> {
+    for name in names(name).filter(|name| !file_named(folder, name).exists()) {
+        let path = file_named(folder, &name);
+        doc.name = name;
+        match doc.save_new(&path) {
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            saved => return saved.map(|()| path),
+        }
     }
-    (2..)
-        .map(|n| format!("{base} {n}"))
-        .find(|name| !file_named(folder, name).exists())
-        .map(|name| (file_named(folder, &name), name))
-        .expect("a free name")
+    unreachable!("a storyboard's names never run out")
 }
 
 /// The storyboard file named `name` in `folder`. A "/" in the name is a
@@ -478,13 +497,12 @@ fn same_file(a: &Path, b: &Path) -> bool {
 pub fn duplicate(doc: &Document, path: &Path) -> Result<(PathBuf, Document), Error> {
     let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = path.file_stem().map(|s| s.to_string_lossy().replace(':', "/"));
-    let (path, name) = free_name(&folder, &format!("{} copy", stem.unwrap_or_else(|| doc.name.clone())));
-    let fresh = Document::new(name);
+    let name = format!("{} copy", stem.unwrap_or_else(|| doc.name.clone()));
+    let fresh = Document::new(name.as_str());
     let mut copy = doc.clone();
     copy.id = fresh.id;
-    copy.name = fresh.name;
     copy.created = fresh.created;
-    copy.save(&path)?;
+    let path = publish(&folder, &name, &mut copy)?;
     Ok((path, copy))
 }
 
@@ -613,6 +631,39 @@ mod tests {
         // Its turn comes: it writes nothing, and the later edit stays.
         assert_eq!(write(doc, &path, version, &writes).unwrap(), None);
         assert_eq!(Document::load(&path).unwrap().name, "Edited again");
+    }
+
+    #[test]
+    fn storyboards_made_at_once_never_share_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = Board::create(dir.path(), "Opening").unwrap();
+        let (doc, path) = (original.shared(), original.path().to_owned());
+        // New in some windows and Duplicate in others, all at the same moment.
+        let start = std::sync::Barrier::new(16);
+        let made: Vec<(PathBuf, Id)> = std::thread::scope(|s| {
+            let making: Vec<_> = (0..16)
+                .map(|n| {
+                    let (start, dir, doc, path) = (&start, dir.path(), doc.clone(), path.clone());
+                    s.spawn(move || {
+                        start.wait();
+                        if n % 2 == 0 {
+                            let board = Board::create(dir, "Untitled Storyboard").unwrap();
+                            (board.path().to_owned(), board.doc().id)
+                        } else {
+                            let (path, copy) = duplicate(&doc, &path).unwrap();
+                            (path, copy.id)
+                        }
+                    })
+                })
+                .collect();
+            making.into_iter().map(|m| m.join().unwrap()).collect()
+        });
+        // Each has a file of its own, and the file holds it.
+        let paths: std::collections::HashSet<_> = made.iter().map(|(path, _)| path).collect();
+        assert_eq!(paths.len(), made.len());
+        for (path, id) in &made {
+            assert_eq!(Document::load(path).unwrap().id, *id);
+        }
     }
 
     #[test]

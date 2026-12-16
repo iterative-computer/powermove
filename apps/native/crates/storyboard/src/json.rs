@@ -191,6 +191,16 @@ impl Document {
         self.write(path)
     }
 
+    /// Stamps `modified` and writes the storyboard to `path` as a new file:
+    /// whole the moment it appears, and never in place of a file already
+    /// there (that is an `AlreadyExists` [`Error::Io`], and the file stays
+    /// as it was).
+    pub fn save_new(&mut self, path: &Path) -> Result<(), Error> {
+        self.modified = crate::time::now();
+        atomic_write(path, self.to_json().as_bytes(), false)?;
+        Ok(())
+    }
+
     /// The file's text stamped as modified now, without changing the
     /// document (one others share is written as it stands): the stamp, and
     /// the text for [`write_text`](Document::write_text).
@@ -215,7 +225,7 @@ impl Document {
         if let Some(version) = newer_on_disk(path)? {
             return Err(Error::Newer(version));
         }
-        atomic_write(path, text.as_bytes())?;
+        atomic_write(path, text.as_bytes(), true)?;
         Ok(())
     }
 }
@@ -241,7 +251,10 @@ fn newer_on_disk(path: &Path) -> Result<Option<u64>, Error> {
     })
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Writes `bytes` to `path` atomically: a sibling temporary file, flushed,
+/// then renamed over the file at `path` (`replace`), or put there as a new
+/// file only where none stands ([`link_new`]).
+fn atomic_write(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the path names no file"))?;
@@ -254,7 +267,13 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, path)?;
+        if replace {
+            fs::rename(&temp, path)?;
+        } else {
+            let linked = link_new(&temp, path, bytes);
+            let _ = fs::remove_file(&temp);
+            linked?;
+        }
         let dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -265,6 +284,24 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// Puts the flushed file at `temp` at `path` as well, only where no file
+/// stands (`AlreadyExists` otherwise): as a hard link, so it is whole the
+/// moment it appears, or, on a volume without hard links (exFAT, some
+/// network shares), written out again under the name claimed exclusively.
+fn link_new(temp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    match fs::hard_link(temp, path) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+            let written = file.write_all(bytes).and_then(|()| file.sync_all());
+            if written.is_err() {
+                let _ = fs::remove_file(path);
+            }
+            written
+        }
+        linked => linked,
+    }
 }
 
 /// JSON with a 2-space indent and a newline at the end; arrays of numbers,
@@ -327,5 +364,26 @@ impl Comment {
     /// The thread as its JSON value.
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_volume_without_hard_links_still_gets_new_files_and_never_over_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ENT.pmstoryboard");
+        // Linking fails for a reason other than a file standing there (as
+        // it does on exFAT; here the file to link is missing): the file is
+        // written out under the name, claimed exclusively.
+        let missing = dir.path().join(".ENT.pmstoryboard.tmp");
+        link_new(&missing, &path, b"first").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        // Where a file stands, it stays as it was.
+        let refused = link_new(&missing, &path, b"second").unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"first");
     }
 }
