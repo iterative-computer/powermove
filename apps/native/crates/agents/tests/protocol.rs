@@ -20,6 +20,7 @@ fn run(id: &str) -> codex::Run {
         resume_thread: None,
         fresh_prompt: None,
         project: None,
+        automated: false,
     }
 }
 fn started() -> codex::Client {

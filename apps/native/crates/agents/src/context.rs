@@ -366,13 +366,16 @@ pub fn memory(project: &Value) -> Option<String> {
         return None;
     }
     let notes = project["memory"].as_array()?;
-    let text = |note: &Value| {
-        note["text"]
+    // One line a note: its words can never open a section of the request.
+    let one_line = |value: &Value| {
+        value
             .as_str()
-            .map(str::trim)
             .unwrap_or_default()
-            .to_owned()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
     };
+    let text = |note: &Value| one_line(&note["text"]);
     let valid = |note: &&Value| {
         note["id"].as_str().is_some_and(|id| !id.is_empty())
             && !text(note).is_empty()
@@ -396,20 +399,17 @@ pub fn memory(project: &Value) -> Option<String> {
         picked
     };
     let line = |note: &Value, label: bool| {
-        let why = note["why"]
-            .as_str()
-            .map(str::trim)
-            .filter(|why| !why.is_empty());
+        let why = Some(one_line(&note["why"])).filter(|why| !why.is_empty());
         format!(
             "{}{}{} [{}]",
             if label {
-                format!("{}: ", note["kind"].as_str().unwrap_or_default())
+                format!("{}: ", one_line(&note["kind"]))
             } else {
                 String::new()
             },
             text(note),
             why.map(|why| format!(" (why: {why})")).unwrap_or_default(),
-            note["id"].as_str().unwrap_or_default(),
+            one_line(&note["id"]),
         )
     };
     let sections: [(&str, Vec<&Value>, bool); 5] = [

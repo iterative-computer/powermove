@@ -25,6 +25,9 @@ pub struct Options {
     pub external_mcp_servers: Value,
     /// True only when the host can display and settle fallback approval cards.
     pub ask_outside_sandbox: bool,
+    /// A turn the host sent on its own (a repair after failed checks).
+    #[serde(default)]
+    pub automated: bool,
 }
 const PROJECT_TOOLS: &str = "Read,Glob,Grep,Bash,WebSearch,WebFetch,Skill,Agent,Task";
 const EDITOR_TOOLS: &str = "Skill,Agent,Task";
@@ -184,7 +187,9 @@ impl Options {
         let guard = authority.access != Access::Editor;
         let mut client = claude::Client::new(run, authority, 0);
         if guard {
-            client = client.with_guard_prompt(self.prompt.clone());
+            client = client
+                .with_guard_prompt(self.prompt.clone())
+                .automated(self.automated);
         }
         Ok(transport::spawn(
             process,

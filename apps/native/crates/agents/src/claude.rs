@@ -53,6 +53,7 @@ pub struct Client {
     steered: bool,
     last_result: Option<RunResult>,
     guard_prompt: Option<String>,
+    automated: bool,
     auto_continuations: u8,
     total_auto_continuations: u8,
     wrote_in_turn: bool,
@@ -107,6 +108,7 @@ impl Client {
             steered: false,
             last_result: None,
             guard_prompt: None,
+            automated: false,
             auto_continuations: 0,
             total_auto_continuations: 0,
             wrote_in_turn: false,
@@ -119,6 +121,11 @@ impl Client {
     }
     pub fn with_guard_prompt(mut self, prompt: String) -> Self {
         self.guard_prompt = Some(prompt);
+        self
+    }
+    /// A turn the host sent on its own (a repair after failed checks).
+    pub fn automated(mut self, automated: bool) -> Self {
+        self.automated = automated;
         self
     }
     pub fn receive(&mut self, v: Value) -> Effects {
@@ -254,6 +261,7 @@ impl Client {
                         auto_continuations: self.auto_continuations,
                         total_auto_continuations: self.total_auto_continuations,
                         brief,
+                        automated: self.automated,
                         reply: &output,
                         wrote_in_turn: self.wrote_in_turn,
                         wrote_any_turn: self.wrote_any_turn,

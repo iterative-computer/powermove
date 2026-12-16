@@ -35,6 +35,9 @@ pub struct Run {
     /// `None` is the read-only Composition editor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
+    /// A turn the host sent on its own (a repair after failed checks).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automated: bool,
 }
 /// How an autonomous (Project or Full access) run is sandboxed and approved.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -949,6 +952,7 @@ impl Client {
                     auto_continuations: t.auto_continuations,
                     total_auto_continuations: t.total_auto_continuations,
                     brief,
+                    automated: t.run.automated,
                     reply: &t.final_text,
                     wrote_in_turn: t.wrote_in_turn,
                     wrote_any_turn: t.wrote_any_turn,
@@ -1290,6 +1294,7 @@ fn distinct_agent_messages_emit_answer_end_boundary() {
             resume_thread: None,
             fresh_prompt: None,
             project: None,
+            automated: false,
         },
         0,
     );
@@ -1348,6 +1353,7 @@ mod continuation_guard_tests {
                 resume_thread: None,
                 fresh_prompt: None,
                 project,
+                automated: false,
             },
             0,
         );
@@ -1688,6 +1694,7 @@ fn a_kept_thread_resumes_and_a_lost_one_starts_fresh_with_the_whole_request() {
         fresh_prompt: Some(
             "INSTRUCTIONS\n\nTHREAD CONTEXT\nEarlier turns\n\nUSER REQUEST\nwarmer".into(),
         ),
+        automated: false,
         project: Some(Project {
             access: Access::Project,
             supervised: false,

@@ -462,8 +462,25 @@ pub fn launch(environment: &Environment, request: Request) -> Result<Handle, Str
 /// keeps one (Codex, Claude Code).
 pub fn launch_resuming(
     environment: &Environment,
+    request: Request,
+    resume: Option<Resume>,
+) -> Result<Handle, String> {
+    start(environment, request, resume, false)
+}
+/// A turn the host sends on its own, after its checks failed: the run's
+/// turn guard never takes it for the person's request.
+pub fn launch_repair(
+    environment: &Environment,
+    request: Request,
+    resume: Option<Resume>,
+) -> Result<Handle, String> {
+    start(environment, request, resume, true)
+}
+fn start(
+    environment: &Environment,
     mut request: Request,
     resume: Option<Resume>,
+    automated: bool,
 ) -> Result<Handle, String> {
     let prepare = |prompt: &str| {
         // "/dialogue-pass …" from the composer's menu: the run gets that skill.
@@ -546,13 +563,27 @@ pub fn launch_resuming(
         .collect::<Vec<_>>();
     let (request_run, provider) = (request.run.clone(), request.provider);
     let handle = match request.provider {
-        Provider::Claude => claude(environment, request, authority, &token, &loaded, resume),
+        Provider::Claude => claude(
+            environment,
+            request,
+            authority,
+            &token,
+            &loaded,
+            resume,
+            automated,
+        ),
         Provider::Chatgpt if request.access == Access::Editor => {
-            codex_app(environment, request, &token, &loaded, resume)
+            codex_app(environment, request, &token, &loaded, resume, automated)
         }
-        Provider::Chatgpt => {
-            codex_project(environment, request, authority, &token, &loaded, resume)
-        }
+        Provider::Chatgpt => codex_project(
+            environment,
+            request,
+            authority,
+            &token,
+            &loaded,
+            resume,
+            automated,
+        ),
         Provider::Compatible => compatible(environment, request, &token),
         Provider::Aero => unreachable!("handled without a process"),
     }?;
@@ -627,6 +658,7 @@ fn claude(
     token: &str,
     user_mcp: &crate::user_mcp::Loaded,
     resume: Option<Resume>,
+    automated: bool,
 ) -> Result<Handle, String> {
     let executable = env
         .binary(Runtime::Claude)
@@ -655,7 +687,8 @@ fn claude(
         vars.get("CLAUDE_CONFIG_DIR")
             .is_some_and(|home| claude_session_saved(Path::new(home), &workspace, &r.session))
     });
-    let options = claude_options(env, request, token, user_mcp, resume);
+    let mut options = claude_options(env, request, token, user_mcp, resume);
+    options.automated = automated;
     let spec = ProcessSpec {
         executable,
         args: vec![],
@@ -721,6 +754,7 @@ fn claude_options(
         inspection_tool_names: prefix(&env.composition_tools),
         external_mcp_servers: Value::Object(user_mcp.servers.clone()),
         ask_outside_sandbox: true,
+        automated: false,
     }
 }
 /// Every agent's instructions, then this run's orchestration and role: what
@@ -768,6 +802,7 @@ fn codex_app(
     token: &str,
     user_mcp: &crate::user_mcp::Loaded,
     resume: Option<Resume>,
+    automated: bool,
 ) -> Result<Handle, String> {
     let executable = env
         .binary(Runtime::Codex)
@@ -802,6 +837,7 @@ fn codex_app(
         resume_thread,
         fresh_prompt,
         project: None,
+        automated,
     };
     let handle = transport::spawn(spec, Machine::Codex(codex::Client::default()), vec![]);
     handle
@@ -818,6 +854,7 @@ fn codex_project(
     token: &str,
     user_mcp: &crate::user_mcp::Loaded,
     resume: Option<Resume>,
+    automated: bool,
 ) -> Result<Handle, String> {
     let executable = env
         .binary(Runtime::Codex)
@@ -860,6 +897,7 @@ fn codex_project(
             access: authority.access,
             supervised: authority.approval == ApprovalMode::Supervised,
         }),
+        automated,
     };
     let mut mcp_config = powermove
         .as_object()

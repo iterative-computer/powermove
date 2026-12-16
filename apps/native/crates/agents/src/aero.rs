@@ -1712,6 +1712,7 @@ fn drive(
                                 auto_continuations,
                                 total_auto_continuations,
                                 brief,
+                                automated: false,
                                 reply: &text,
                                 wrote_in_turn,
                                 wrote_any_turn,
