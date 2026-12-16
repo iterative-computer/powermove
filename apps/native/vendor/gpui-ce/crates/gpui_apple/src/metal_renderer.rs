@@ -319,6 +319,8 @@ pub struct MetalRenderer {
     /// one that completes after a later frame's transaction would show its
     /// older picture under hosted views already moved for the later one.
     async_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    /// Current screen refresh rate (Hz) used to pace `afterMinimumDuration:`.
+    refresh_hz: f64,
 }
 
 /// A link holds at most this many drawables of a previous size after a
@@ -689,21 +691,20 @@ impl MetalRenderer {
         let layer = new_window_layer(transparent);
         layer.set_device(&device);
         layer.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
-        // Powermove P-120 (PM-310): the shortest queue the system allows, and
-        // each drawable goes to the compositor when it is ready rather than
-        // queued for a vsync. With display sync, a window presenting every
-        // refresh queues about four (34 ms from draw to glass at 120 Hz on a
-        // bare layer, 17 ms without); measured in Powermove, scrolling went
-        // from 35-42 to 27-29 ms input to screen, as evenly paced, and
-        // playback holds its 24 fps without tearing. Frames stay driven by the
-        // display link alone: drawing on input as well paced unevenly.
-        // `PM_GPUI_DISPLAY_SYNC=1` keeps the vsync queue; `PM_GPUI_DRAWABLES=3`
-        // the third drawable.
+        // Powermove P-120: triple-buffered swapchain with display sync off and
+        // `presentDrawable:afterMinimumDuration:` (0.9 / refresh_hz) pacing.
+        // Three drawables eliminate drawable-pool stalls; pacing via
+        // `afterMinimumDuration:` keeps frames vsync-aligned with zero sub-5 ms
+        // double-presents while avoiding `displaySyncEnabled`'s FIFO queue
+        // drifting from 2 to 3 refreshes (+8.3 ms input-to-glass).
+        // `PM_GPUI_DISPLAY_SYNC=1` turns display sync on; `PM_GPUI_DRAWABLES=2`
+        // drops the third drawable; `PM_GPUI_PRESENT_PACED=0` uses raw
+        // `presentDrawable:` (measurements).
         let drawables = std::env::var("PM_GPUI_DRAWABLES")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|v| (2..=3).contains(v))
-            .unwrap_or(2);
+            .unwrap_or(3);
         layer.set_maximum_drawable_count(drawables);
         let sync = std::env::var_os("PM_GPUI_DISPLAY_SYNC").is_some_and(|v| v == "1");
         layer.set_display_sync_enabled(sync);
@@ -836,6 +837,7 @@ impl MetalRenderer {
             last_draw: None,
             acquire_seconds: 0.,
             async_in_flight: Default::default(),
+            refresh_hz: 60.0,
             presented_once: false,
         }
     }
@@ -853,6 +855,12 @@ impl MetalRenderer {
 
     pub fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
         &self.sprite_atlas
+    }
+
+    pub fn set_refresh_hz(&mut self, hz: f64) {
+        if hz.is_finite() && hz >= 1.0 {
+            self.refresh_hz = hz;
+        }
     }
 
     pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
@@ -1261,8 +1269,21 @@ impl MetalRenderer {
                 drawable.present();
             }
             PresentMode::Queued => {
+                static PACED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let paced = *PACED.get_or_init(|| {
+                    std::env::var_os("PM_GPUI_PRESENT_PACED").is_none_or(|v| v != "0")
+                });
                 self.track_async(&command_buffer);
-                command_buffer.present_drawable(&drawable);
+                if paced {
+                    let min_duration = 0.9 / self.refresh_hz.max(1.0);
+                    let cb = unsafe { &*(command_buffer.as_ptr() as *const objc2::runtime::AnyObject) };
+                    let dr = unsafe { &*(drawable.as_ptr() as *const objc2::runtime::AnyObject) };
+                    unsafe {
+                        let _: () = objc2::msg_send![cb, presentDrawable: dr, afterMinimumDuration: min_duration];
+                    }
+                } else {
+                    command_buffer.present_drawable(&drawable);
+                }
                 command_buffer.commit();
             }
         }
