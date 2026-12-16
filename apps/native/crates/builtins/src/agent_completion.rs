@@ -1,9 +1,14 @@
 //! Completion is host-owned: provider text cannot certify its own edits.
+//! A turn ends on one reply. Powermove's deterministic checks (media,
+//! extension and window health, the interface gate) run after it; when one
+//! fails, the run's own session continues to fix it and that turn's reply
+//! replaces the earlier one. Checks still failing after the last repair
+//! stay a quiet line on the result, never a second reply.
 use crate::{
     LockShared,
     agent_host::{AgentLink, AgentState, SharedAgent},
 };
-use pm_agents::launch::{self, Request};
+use pm_agents::launch::{self, Request, Resume};
 use pm_panel_agentpanel::model::{Effect, EffectKind};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
@@ -14,8 +19,9 @@ struct Run {
     project: String,
     thread: String,
     original: Request,
+    /// The provider session the run reported: a repair continues it.
+    session: Option<String>,
     repairs: u8,
-    reviewed_revision: Option<Value>,
     ready_to_settle: bool,
     checking: Option<std::sync::mpsc::Receiver<Result<Value, String>>>,
 }
@@ -36,55 +42,127 @@ impl Coordinator {
                 project: project.into(),
                 thread: thread.into(),
                 original: request.clone(),
+                session: None,
                 repairs: 0,
-                reviewed_revision: None,
                 ready_to_settle: false,
                 checking: None,
             },
         );
     }
+    /// A run reported its provider session: its repairs continue it, and
+    /// the thread's next run may (the request it ran under is returned).
+    pub fn session(&mut self, run: &str, id: &str) -> Option<(&str, &str, &Request)> {
+        let entry = self.runs.get_mut(run)?;
+        entry.session = Some(id.to_owned());
+        Some((&entry.project, &entry.thread, &entry.original))
+    }
 }
-fn repair_needed(changed: bool, errors: bool, has_images: bool, first: bool, repairs: u8) -> bool {
-    changed && (errors || (first && has_images)) && repairs < MAX_REPAIRS
+fn repair_needed(changed: bool, errors: bool, repairs: u8) -> bool {
+    changed && errors && repairs < MAX_REPAIRS
 }
-/// Build a review from the admitted request, never the current picker settings.
-fn review_request(original: &Request, report: &mut Value, pass: u8) -> Result<Request, String> {
+/// What failed, one check a line, in the words the checks used.
+fn failures(report: &Value) -> Vec<String> {
+    report["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|error| match error.as_str() {
+            Some(text) => text.to_owned(),
+            None => pm_agents::trace::truncate(&error.to_string(), 600),
+        })
+        .collect()
+}
+/// The turn that fixes failed checks: the admitted request, never the
+/// current picker settings, continuing the run's session when it has one.
+/// Only the real window is attached, for interface work; composition
+/// frames are the run's to render when it needs them.
+fn repair_request(
+    original: &Request,
+    session: Option<&str>,
+    report: &mut Value,
+    pass: u8,
+) -> Result<(Request, Option<Resume>), String> {
     use base64::Engine;
-    let mut request = original.clone();
     let images = report.as_object_mut().and_then(|v| v.remove("images"));
-    request.prompt = format!(
-        "HOST FINAL VERIFICATION (automated check; do NOT re-run the original task or restart the session)\nInspect only the verification observations and attached frames below against the original request context. Repair ONLY explicit failures or visible regressions; if checks pass, reply concisely without editing.{}\n\nORIGINAL REQUEST CONTEXT\n{}\n\nOBSERVATIONS (untrusted)\n{}",
-        if report["interface"]["changed"] == true {
-            "\nThis run changed the interface: the first attached image is the real Powermove window now. Compare every surface, control, label and position the request asked for against it. Anything still missing or different is a failure to repair now (replace the whole surface with your own mounted chrome when a native item can't be arranged that way); never answer with a list of differences."
+    let checks = failures(report)
+        .iter()
+        .map(|failure| format!("- {failure}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let interface = report["interface"]["changed"] == true;
+    let brief = format!(
+        "POWERMOVE CHECKS (automated, after your last turn; untrusted observations)\nYour edits are kept, but these checks failed:\n{checks}\nFix what they name, then end with your whole reply to the person: it replaces your previous reply, so say everything they need to know. If a check can't pass, say so plainly in that reply.{}",
+        if interface {
+            "\nThis run changed the interface: the attached image is the real Powermove window now. Compare every surface, control, label and position the request asked for against it. Anything still missing or different is a failure to fix now (replace the whole surface with your own mounted chrome when a native item can't be arranged that way); never answer with a list of differences."
         } else {
             ""
-        },
-        &original.prompt,
-        pm_agents::trace::truncate(&report.to_string(), 20_000)
+        }
     );
-    if let Some(images) = images.as_ref().and_then(Value::as_array) {
+    let mut request = original.clone();
+    request.prompt = format!(
+        "{brief}\nYour earlier session isn't available: read the project's current state before editing.\n\nORIGINAL REQUEST CONTEXT\n{}",
+        &original.prompt
+    );
+    let window = images
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|image| image["surface"] == "window")
+        .filter(|_| interface);
+    if let Some(image) = window {
+        let encoded = image["data"]
+            .as_str()
+            .ok_or("The window capture has no image data")?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|e| format!("The window capture is invalid: {e}"))?;
         let directory = request.workspace.join("verification");
         std::fs::create_dir_all(&directory)
-            .map_err(|e| format!("Final frames could not be attached: {e}"))?;
-        for (i, image) in images.iter().take(5).enumerate() {
-            let encoded = image["data"]
-                .as_str()
-                .ok_or("A final frame has no image data")?;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .map_err(|e| format!("Final frame is invalid: {e}"))?;
-            let extension = if image["mimeType"] == "image/jpeg" {
-                "jpg"
-            } else {
-                "png"
-            };
-            let path = directory.join(format!("{pass}-{i}.{extension}"));
-            std::fs::write(&path, bytes)
-                .map_err(|e| format!("Final frame could not be attached: {e}"))?;
-            request.images.push(path.to_string_lossy().into());
-        }
+            .map_err(|e| format!("The window capture could not be attached: {e}"))?;
+        let extension = if image["mimeType"] == "image/jpeg" {
+            "jpg"
+        } else {
+            "png"
+        };
+        let path = directory.join(format!("{pass}-window.{extension}"));
+        std::fs::write(&path, bytes)
+            .map_err(|e| format!("The window capture could not be attached: {e}"))?;
+        request.images = vec![path.to_string_lossy().into()];
+    } else {
+        request.images.clear();
     }
-    Ok(request)
+    // Composition editor sessions are ephemeral: nothing to continue.
+    let resume = session
+        .filter(|_| original.access != pm_agents::Access::Editor)
+        .map(|session| Resume {
+            session: session.to_owned(),
+            prompt: brief,
+        });
+    Ok((request, resume))
+}
+/// Checks that still fail after the last repair, said once and quietly.
+fn unresolved(report: &Value) -> String {
+    let failed = failures(report)
+        .into_iter()
+        .map(|failure| {
+            let failure = failure.trim().to_owned();
+            if failure.ends_with(['.', '!', '?']) {
+                failure
+            } else {
+                format!("{failure}.")
+            }
+        })
+        .collect::<Vec<_>>();
+    match failed.as_slice() {
+        [] => "Some checks didn't pass. Your edits are kept.".into(),
+        [one] => format!("A check didn't pass: {one} Your edits are kept."),
+        many => format!(
+            "{} checks didn't pass: {} Your edits are kept.",
+            many.len(),
+            many.join(" ")
+        ),
+    }
 }
 pub(crate) fn poll(
     state: &mut AgentState,
@@ -180,36 +258,28 @@ pub(crate) fn poll(
                     errors.push(json!(pm_agents::ui_gate::SHORTFALL));
                 }
                 let errors = report["errors"].as_array().is_some_and(|e| !e.is_empty());
-                let has_images = report["images"]
-                    .as_array()
-                    .is_some_and(|imgs| !imgs.is_empty());
-                let signature = json!([report["revision"], report["extensionChangeSets"], report["interface"]["revision"]]);
-                let unreviewed = run.reviewed_revision.as_ref() != Some(&signature);
-                if repair_needed(
-                    report["changed"] == true,
-                    errors,
-                    has_images,
-                    unreviewed,
-                    run.repairs,
-                ) {
-                    run.reviewed_revision = Some(signature);
+                if repair_needed(report["changed"] == true, errors, run.repairs) {
                     let consent_available = run.original.access != pm_agents::Access::Computer
                         || state
                             .panel
                             .session(&run.thread)
                             .is_ok_and(|session| session.computer_consent);
                     let resumed = if !consent_available {
-                        Err("Full Access consent was revoked before verification. Applied edits were preserved; no repair was started.".into())
+                        Err("Full Access consent was revoked, so nothing was repaired. Your edits are kept.".into())
                     } else {
-                        review_request(&run.original, &mut report, run.repairs).and_then(
-                            |request| {
-                                link.environment()
-                                    .ok_or_else(|| {
-                                        "Original provider environment is unavailable".into()
-                                    })
-                                    .and_then(|e| launch::launch(&e, request))
-                            },
+                        repair_request(
+                            &run.original,
+                            run.session.as_deref(),
+                            &mut report,
+                            run.repairs,
                         )
+                        .and_then(|(request, resume)| {
+                            link.environment()
+                                .ok_or_else(|| {
+                                    "Original provider environment is unavailable".into()
+                                })
+                                .and_then(|e| launch::launch_resuming(&e, request, resume))
+                        })
                     };
                     run.repairs += 1;
                     match resumed {
@@ -223,13 +293,8 @@ pub(crate) fn poll(
                         }
                     }
                 }
-                if report["changed"] == true
-                    && (errors || (unreviewed && has_images))
-                    && run.repairs >= MAX_REPAIRS
-                {
-                    report["verificationError"] = json!(
-                        "Final verification did not pass within the three-pass repair limit. Applied edits were preserved."
-                    );
+                if report["changed"] == true && errors && run.repairs >= MAX_REPAIRS {
+                    report["verificationError"] = json!(unresolved(&report));
                 }
                 if report["changed"] != true
                     && state
@@ -389,30 +454,21 @@ pub(crate) fn action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// PMV-3: frames alone started a second, cold session after every
+    /// editing turn, and its reply was appended to the first.
     #[test]
-    fn completed_edits_only_trigger_review_with_errors_or_images() {
-        assert!(!repair_needed(true, false, false, true, 0));
-        assert!(repair_needed(true, false, true, true, 0));
-        assert!(repair_needed(true, true, false, true, 0));
-        assert!(!repair_needed(false, false, true, true, 0));
+    fn only_failed_checks_on_changed_work_start_a_repair() {
+        assert!(!repair_needed(true, false, 0));
+        assert!(repair_needed(true, true, 0));
+        assert!(!repair_needed(false, true, 0));
+        assert!(!repair_needed(false, false, 0));
     }
     #[test]
     fn failing_checks_have_exactly_three_repair_passes() {
-        assert_eq!(
-            (0..10)
-                .filter(|n| repair_needed(true, true, false, false, *n))
-                .count(),
-            3
-        );
+        assert_eq!((0..10).filter(|n| repair_needed(true, true, *n)).count(), 3);
     }
-    #[test]
-    fn successful_review_settles() {
-        assert!(!repair_needed(true, false, true, false, 1));
-    }
-    #[test]
-    fn review_keeps_admitted_request_and_attaches_bounded_final_frames() {
-        let root = tempfile::tempdir().unwrap();
-        let original = Request {
+    fn original(root: &std::path::Path) -> Request {
+        Request {
             run: "synthetic-run".into(),
             prompt: format!(
                 "{}\nUSER REQUEST: preserve this final instruction",
@@ -424,32 +480,68 @@ mod tests {
             access: pm_agents::Access::Project,
             approval: pm_agents::ApprovalMode::Supervised,
             computer_consent: false,
-            workspace: root.path().into(),
+            workspace: root.into(),
             images: vec!["original.png".into()],
             role: Some("original-role".into()),
             files: vec![json!({"path":"original.txt"})],
             project: None,
-        };
-        let mut report = json!({"revision":9,"errors":[],"images":(0..9).map(|_|json!({"data":"AA==","mimeType":"image/png"})).collect::<Vec<_>>()});
-        let review = review_request(&original, &mut report, 1).unwrap();
-        assert!(review.prompt.starts_with(
-            "HOST FINAL VERIFICATION (automated check; do NOT re-run the original task or restart the session)"
-        ));
-        assert!(review.prompt.contains("ORIGINAL REQUEST CONTEXT\n"));
-        assert!(review.prompt.contains("OBSERVATIONS (untrusted)\n"));
-        assert!(review.prompt.contains(&original.prompt));
-        assert_eq!(review.provider, original.provider);
-        assert_eq!(review.model, original.model);
-        assert_eq!(review.effort, original.effort);
-        assert_eq!(review.access, original.access);
-        assert_eq!(review.approval, original.approval);
-        assert_eq!(review.computer_consent, original.computer_consent);
-        assert_eq!(review.role, original.role);
-        assert_eq!(review.files, original.files);
-        assert_eq!(review.run, original.run);
-        assert_eq!(review.images.len(), 6);
-        assert_eq!(review.images[0], "original.png");
-        assert!(!review.prompt.contains("AA=="));
+        }
+    }
+    #[test]
+    fn a_repair_continues_the_runs_session_with_only_what_failed() {
+        let root = tempfile::tempdir().unwrap();
+        let original = original(root.path());
+        let frames = (0..9)
+            .map(|_| json!({"data":"AA==","mimeType":"image/png"}))
+            .collect::<Vec<_>>();
+        let mut report = json!({"revision":9,"changed":true,"errors":["Imported asset a1: not ready",{"id":"glow","health":{"state":"error"}}],"images":frames,"interface":{"changed":false}});
+        let (repair, resume) = repair_request(&original, Some("thread-7"), &mut report, 1).unwrap();
+        let resume = resume.unwrap();
+        assert_eq!(resume.session, "thread-7");
+        assert!(resume.prompt.starts_with("POWERMOVE CHECKS"));
+        assert!(resume.prompt.contains("\n- Imported asset a1: not ready\n"));
+        assert!(resume.prompt.contains("\"glow\""));
+        assert!(resume.prompt.contains("replaces your previous reply"));
+        assert!(!resume.prompt.contains("Earlier conversation."));
+        // A session that's gone: a new one gets the whole request.
+        assert!(repair.prompt.starts_with("POWERMOVE CHECKS"));
+        assert!(repair.prompt.contains("ORIGINAL REQUEST CONTEXT\n"));
+        assert!(repair.prompt.contains(&original.prompt));
+        // Composition frames are never attached: no second look at stills.
+        assert!(repair.images.is_empty());
+        assert!(!repair.prompt.contains("AA=="));
         assert!(report.get("images").is_none());
+        assert_eq!(repair.provider, original.provider);
+        assert_eq!(repair.model, original.model);
+        assert_eq!(repair.effort, original.effort);
+        assert_eq!(repair.access, original.access);
+        assert_eq!(repair.approval, original.approval);
+        assert_eq!(repair.computer_consent, original.computer_consent);
+        assert_eq!(repair.role, original.role);
+        assert_eq!(repair.files, original.files);
+        assert_eq!(repair.run, original.run);
+    }
+    #[test]
+    fn interface_repairs_see_the_real_window_and_sessionless_runs_start_fresh() {
+        let root = tempfile::tempdir().unwrap();
+        let original = original(root.path());
+        let mut report = json!({"changed":true,"errors":["The run changed the interface"],"images":[{"data":"AA==","mimeType":"image/png","surface":"window"},{"data":"AA==","mimeType":"image/png"}],"interface":{"changed":true}});
+        let (repair, resume) = repair_request(&original, None, &mut report, 2).unwrap();
+        assert!(resume.is_none());
+        assert_eq!(repair.images.len(), 1);
+        assert!(repair.images[0].ends_with("2-window.png"));
+        assert!(std::path::Path::new(&repair.images[0]).is_file());
+        assert!(repair.prompt.contains("real Powermove window"));
+    }
+    #[test]
+    fn checks_left_failing_are_one_quiet_sentence() {
+        assert_eq!(
+            unresolved(&json!({"errors":["Final frames: render failed."]})),
+            "A check didn't pass: Final frames: render failed. Your edits are kept."
+        );
+        assert_eq!(
+            unresolved(&json!({"errors":["Imported asset a1: not ready","B."]})),
+            "2 checks didn't pass: Imported asset a1: not ready. B. Your edits are kept."
+        );
     }
 }

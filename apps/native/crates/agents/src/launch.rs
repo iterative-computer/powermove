@@ -434,23 +434,53 @@ impl Request {
         }
     }
 }
-pub fn launch(environment: &Environment, mut request: Request) -> Result<Handle, String> {
-    // "/dialogue-pass …" from the composer's menu: the run gets that skill.
-    if let Some(pinned) = crate::skills::pin_in(Some(&environment.profile), &request.prompt) {
-        request.prompt = pinned;
-    }
-    if !request.files.is_empty() {
-        request.prompt = format!(
-            "{}\n\nATTACHED FILES\n{}",
-            request.prompt,
-            Value::Array(request.files.clone())
-        );
-    }
-    // Aero carries its own instructions (aero/instructions.md): this brief
-    // names the MCP tools of the CLI providers, and would ride every call.
-    if request.provider != Provider::Aero {
-        request.prompt = crate::context::assemble(&request.prompt);
-    }
+/// The provider session (a Codex thread, a Claude Code session) a thread's
+/// next run continues. The session already holds the thread's history, so
+/// it is sent `prompt`: this request without that history. A session that
+/// can't be continued runs the whole `Request::prompt` in a new one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resume {
+    pub session: String,
+    pub prompt: String,
+}
+pub fn launch(environment: &Environment, request: Request) -> Result<Handle, String> {
+    launch_resuming(environment, request, None)
+}
+/// `launch`, continuing the thread's provider session where the provider
+/// keeps one (Codex, Claude Code).
+pub fn launch_resuming(
+    environment: &Environment,
+    mut request: Request,
+    resume: Option<Resume>,
+) -> Result<Handle, String> {
+    let prepare = |prompt: &str| {
+        // "/dialogue-pass …" from the composer's menu: the run gets that skill.
+        let mut prompt = crate::skills::pin_in(Some(&environment.profile), prompt)
+            .unwrap_or_else(|| prompt.to_owned());
+        if !request.files.is_empty() {
+            prompt = format!(
+                "{prompt}\n\nATTACHED FILES\n{}",
+                Value::Array(request.files.clone())
+            );
+        }
+        // Aero carries its own instructions (aero/instructions.md): this brief
+        // names the MCP tools of the CLI providers, and would ride every call.
+        if request.provider != Provider::Aero {
+            prompt = crate::context::assemble(&prompt);
+        }
+        prompt
+    };
+    let resume = resume
+        .filter(|r| {
+            matches!(request.provider, Provider::Claude | Provider::Chatgpt)
+                && crate::valid_id(&r.session, 200)
+        })
+        .map(|r| Resume {
+            prompt: prepare(&r.prompt),
+            session: r.session,
+        });
+    let prompt = prepare(&request.prompt);
+    request.prompt = prompt;
     let authority = Authority::new(request.access, request.approval, request.computer_consent)?;
     let grant = grants::issue_for_workspace(
         &request.run,
@@ -503,11 +533,13 @@ pub fn launch(environment: &Environment, mut request: Request) -> Result<Handle,
         .collect::<Vec<_>>();
     let (request_run, provider) = (request.run.clone(), request.provider);
     let handle = match request.provider {
-        Provider::Claude => claude(environment, request, authority, &token, &loaded),
+        Provider::Claude => claude(environment, request, authority, &token, &loaded, resume),
         Provider::Chatgpt if request.access == Access::Editor => {
-            codex_app(environment, request, &token, &loaded)
+            codex_app(environment, request, &token, &loaded, resume)
         }
-        Provider::Chatgpt => codex_project(environment, request, authority, &token, &loaded),
+        Provider::Chatgpt => {
+            codex_project(environment, request, authority, &token, &loaded, resume)
+        }
         Provider::Compatible => compatible(environment, request, &token),
         Provider::Aero => unreachable!("handled without a process"),
     }?;
@@ -581,6 +613,7 @@ fn claude(
     authority: Authority,
     token: &str,
     user_mcp: &crate::user_mcp::Loaded,
+    resume: Option<Resume>,
 ) -> Result<Handle, String> {
     let executable = env
         .binary(Runtime::Claude)
@@ -603,7 +636,13 @@ fn claude(
     }
     let workspace = request.workspace.clone();
     let run = request.run.clone();
-    let options = claude_options(env, request, token, user_mcp);
+    // `--resume` of a session Claude Code no longer has fails the run:
+    // without its transcript the run starts a new session.
+    let resume = resume.filter(|r| {
+        vars.get("CLAUDE_CONFIG_DIR")
+            .is_some_and(|home| claude_session_saved(Path::new(home), &workspace, &r.session))
+    });
+    let options = claude_options(env, request, token, user_mcp, resume);
     let spec = ProcessSpec {
         executable,
         args: vec![],
@@ -612,12 +651,34 @@ fn claude(
     };
     options.launch(spec, run, authority)
 }
+/// Claude Code keeps a session's transcript in its config home, in a folder
+/// named for the working directory (every character but an ASCII letter or
+/// digit made `-`); `--resume` finds the session only there.
+fn claude_session_saved(home: &Path, workspace: &Path, session: &str) -> bool {
+    let folder = |cwd: &Path| -> String {
+        cwd.to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect()
+    };
+    crate::valid_id(session, 200)
+        && [Some(workspace.to_path_buf()), workspace.canonicalize().ok()]
+            .into_iter()
+            .flatten()
+            .any(|cwd| {
+                home.join("projects")
+                    .join(folder(&cwd))
+                    .join(format!("{session}.jsonl"))
+                    .is_file()
+            })
+}
 /// What Claude Code is launched with: every agent's instructions first.
 fn claude_options(
     env: &Environment,
     request: Request,
     token: &str,
     user_mcp: &crate::user_mcp::Loaded,
+    resume: Option<Resume>,
 ) -> claude_launch::Options {
     let (command, args) = env.mcp(token);
     let additional = request.additional();
@@ -627,13 +688,17 @@ fn claude_options(
             .map(|tool| format!("mcp__powermove__{tool}"))
             .collect::<Vec<_>>()
     };
+    let (prompt, session_id) = match resume {
+        Some(resume) => (resume.prompt, Some(resume.session)),
+        None => (request.prompt, None),
+    };
     claude_launch::Options {
         schema: reply_schema(),
-        prompt: request.prompt,
+        prompt,
         image_paths: request.images.clone(),
         model: request.model,
         effort: request.effort,
-        session_id: None,
+        session_id,
         extensions_dir: None,
         instructions: INSTRUCTIONS.into(),
         additional_instructions: Some(additional),
@@ -658,8 +723,8 @@ pub fn system_prompts(
     request: &Request,
 ) -> Result<Vec<(&'static str, String)>, String> {
     let authority = Authority::new(request.access, request.approval, request.computer_consent)?;
-    let argv =
-        claude_options(env, request.clone(), "synthetic", &Default::default()).argv(&authority)?;
+    let argv = claude_options(env, request.clone(), "synthetic", &Default::default(), None)
+        .argv(&authority)?;
     let claude = argv
         .iter()
         .position(|a| a == "--system-prompt")
@@ -689,6 +754,7 @@ fn codex_app(
     request: Request,
     token: &str,
     user_mcp: &crate::user_mcp::Loaded,
+    resume: Option<Resume>,
 ) -> Result<Handle, String> {
     let executable = env
         .binary(Runtime::Codex)
@@ -710,6 +776,7 @@ fn codex_app(
         run_instructions(&request),
         request.prompt
     );
+    let (prompt, resume_thread, fresh_prompt) = continued(prompt, resume);
     let run = codex::Run {
         id: request.run,
         cwd: request.workspace.to_string_lossy().into_owned(),
@@ -719,7 +786,8 @@ fn codex_app(
         schema: None,
         image_paths: request.images.clone(),
         config,
-        resume_thread: None,
+        resume_thread,
+        fresh_prompt,
         project: None,
     };
     let handle = transport::spawn(spec, Machine::Codex(codex::Client::default()), vec![]);
@@ -736,6 +804,7 @@ fn codex_project(
     authority: Authority,
     token: &str,
     user_mcp: &crate::user_mcp::Loaded,
+    resume: Option<Resume>,
 ) -> Result<Handle, String> {
     let executable = env
         .binary(Runtime::Codex)
@@ -759,16 +828,21 @@ fn codex_project(
         cwd: request.workspace.clone(),
         env: env.codex_vars()?,
     };
+    let (prompt, resume_thread, fresh_prompt) = continued(
+        format!("{instructions}\n\nUSER REQUEST\n{}", request.prompt),
+        resume,
+    );
     let run = codex::Run {
         id: request.run.clone(),
         cwd: request.workspace.to_string_lossy().into_owned(),
-        prompt: format!("{instructions}\n\nUSER REQUEST\n{}", request.prompt),
+        prompt,
         model: request.model.clone(),
         reasoning_effort: request.effort.clone(),
         schema: Some(reply_schema()),
         image_paths: request.images.clone(),
         config: json!({"mcp_servers":Value::Object(servers),"tool_output_token_limit":MCP_OUTPUT_TOKENS}),
-        resume_thread: None,
+        resume_thread,
+        fresh_prompt,
         project: Some(codex::Project {
             access: authority.access,
             supervised: authority.approval == ApprovalMode::Supervised,
@@ -821,6 +895,14 @@ fn codex_project(
     })
 }
 
+/// A Codex turn continuing the thread's session: its prompt, the thread it
+/// resumes, and the whole prompt a new thread runs when that one is gone.
+fn continued(prompt: String, resume: Option<Resume>) -> (String, Option<String>, Option<String>) {
+    match resume {
+        Some(resume) => (resume.prompt, Some(resume.session), Some(prompt)),
+        None => (prompt, None, None),
+    }
+}
 fn fallback_input(
     request: &Request,
     resuming: bool,

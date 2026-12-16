@@ -2892,11 +2892,9 @@ fn completion_verifies_before_settling_and_bounds_failed_repairs() {
     let shared = panel.agent();
     let state = shared.lock().unwrap();
     let session = state.panel.session(state.panel.active_id()).unwrap();
-    assert!(
-        session.result.as_ref().unwrap()["verificationError"]
-            .as_str()
-            .unwrap()
-            .contains("three-pass")
+    assert_eq!(
+        session.result.as_ref().unwrap()["verificationError"],
+        "A check didn't pass: Synthetic capture failure. Your edits are kept."
     );
     drop(state);
     panel.panels.close();
@@ -2937,8 +2935,10 @@ fn completion_clean_changes_without_errors_or_images_settles_immediately() {
     panel.panels.close();
 }
 
+/// PMV-3: captured frames started a second, cold "HOST FINAL VERIFICATION"
+/// session after every editing turn; its reply was appended to the first.
 #[test]
-fn completion_images_trigger_single_review_pass_then_settle() {
+fn completion_frames_alone_never_start_a_second_pass() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
@@ -2962,8 +2962,8 @@ fn completion_images_trigger_single_review_pass_then_settle() {
     assert_eq!(calls.first().map(String::as_str), Some("begin"));
     assert_eq!(
         calls.iter().filter(|op| *op == "verify").count(),
-        2,
-        "visual edits with captured frames trigger one review pass then settle"
+        1,
+        "frames that pass the checks settle the turn on its own reply"
     );
     let shared = panel.agent();
     let state = shared.lock().unwrap();

@@ -707,6 +707,73 @@ fn workspace(profile: &std::path::Path, project: &str, thread: &str) -> std::io:
     std::fs::create_dir_all(&path)?;
     Ok(path)
 }
+/// The provider session that saw a thread's latest run (Codex's thread,
+/// Claude Code's session) is kept beside the thread's workspace in the
+/// shipped `session-v2[-provider]-<authority>.txt`: the thread's next run
+/// with the same provider and access continues it instead of starting from
+/// zero. Aero keeps its own journal; Composition editor runs keep none.
+fn session_of(
+    profile: &std::path::Path,
+    project: &str,
+    thread: &str,
+    provider: Provider,
+    access: pm_agents::Access,
+) -> Option<PathBuf> {
+    matches!(provider, Provider::Claude | Provider::Chatgpt)
+        .then(|| {
+            pm_agents::workspace::session_path(profile, project, provider, access, Some(thread))
+                .ok()
+        })
+        .flatten()
+}
+/// The session a run continues. Only the one that saw the thread's latest
+/// run can: a run with another provider or access leaves the others behind.
+pub(crate) fn thread_session(
+    profile: &std::path::Path,
+    project: &str,
+    thread: &str,
+    provider: Provider,
+    access: pm_agents::Access,
+) -> Option<String> {
+    let current = session_of(profile, project, thread, provider, access);
+    let any = pm_agents::workspace::session_path(
+        profile,
+        project,
+        Provider::Chatgpt,
+        pm_agents::Access::Project,
+        Some(thread),
+    );
+    if let Ok(any) = any
+        && let Some(folder) = any.parent()
+        && let Ok(files) = std::fs::read_dir(folder)
+    {
+        for file in files.flatten() {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("session-v2")
+                && name.ends_with(".txt")
+                && current.as_deref() != Some(file.path().as_path())
+            {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+    }
+    current.and_then(|file| pm_agents::workspace::read_session(&file).ok().flatten())
+}
+pub(crate) fn keep_thread_session(
+    profile: &std::path::Path,
+    project: &str,
+    thread: &str,
+    request: &Request,
+    session: &str,
+) {
+    if let Some(file) = session_of(profile, project, thread, request.provider, request.access)
+        && let Some(folder) = file.parent()
+        && std::fs::create_dir_all(folder).is_ok()
+    {
+        let _ = pm_agents::workspace::write_session(&file, session);
+    }
+}
 /// Settings › General › Bring My Workspace…: what the person sees in the
 /// composer and the conversation for the After Effects import.
 pub const WORKSPACE_IMPORT_LABEL: &str = "Bring my After Effects workspace into Powermove.";
@@ -734,7 +801,14 @@ fn expand_attached_request<'a>(text: &'a str, attached: &[Value]) -> std::borrow
         text.into()
     }
 }
-/// A run carries bounded thread history, so it needs no provider session.
+fn attachments_of(effect: &Effect) -> &[Value] {
+    match &effect.kind {
+        EffectKind::Send { attachments, .. } => attachments,
+        _ => &[],
+    }
+}
+/// A run carries bounded thread history: a new provider session starts from
+/// it, and a run that can't continue the thread's session falls back on it.
 fn prompt(panel: &Panel, thread: &str, text: &str, message: Option<&str>) -> Result<String, Error> {
     let text = &*expand_request(text);
     let conversation = &panel.session(thread)?.conversation;
@@ -943,7 +1017,30 @@ pub fn run_effect(
                         .panel
                         .recovery_launch(&effect.target.thread, &request.run)?
                         .is_some();
-                    let start = || launch::launch(&environment, request).map_err(Error::Host);
+                    // The thread's provider session already holds its history:
+                    // the run continues it with this request alone.
+                    let resume = (!recovery)
+                        .then(|| {
+                            thread_session(
+                                &environment.profile,
+                                &effect.target.project,
+                                &effect.target.thread,
+                                request.provider,
+                                request.access,
+                            )
+                        })
+                        .flatten()
+                        .map(|session| launch::Resume {
+                            session,
+                            prompt: pm_agents::context::with_observation(
+                                &expand_attached_request(text, attachments_of(effect)),
+                                &observation.0,
+                                text,
+                            ),
+                        });
+                    let start = || {
+                        launch::launch_resuming(&environment, request, resume).map_err(Error::Host)
+                    };
                     if recovery {
                         state
                             .runs
@@ -1534,6 +1631,15 @@ fn deliver(shared: SharedAgent, link: Arc<AgentLink>, kernel: KernelHandle, appl
             if send.is_none() {
                 let polled = state.runs.poll(&mut state.panel, &mut store, now(), 64);
                 link.tell(state.runs.take_notices());
+                let profile = link.environment().map(|environment| environment.profile);
+                for (run, session) in state.runs.take_sessions() {
+                    if let Some((project, thread, request)) =
+                        state.completion.session(&run, &session)
+                        && let Some(profile) = &profile
+                    {
+                        keep_thread_session(profile, project, thread, request, &session);
+                    }
+                }
                 let tasks = crate::agent_tasks::Tasks::poll(state, &link, now());
                 crate::agent_completion::poll(state, &link, &mut store, now());
                 failed = polled.is_err();
@@ -1990,5 +2096,94 @@ mod tests {
         assert!(admit(&json!({"type":"setAccess","access":"root"}), true, false).is_err());
         // Signed out mid-run: the run still takes its answers.
         assert!(admit(&json!({"type":"answer"}), false, true).is_ok());
+    }
+    /// PMV-3: every Codex message started a new, ephemeral session.
+    #[test]
+    fn a_thread_continues_only_the_session_that_saw_its_latest_run() {
+        use pm_agents::Access;
+        let profile = tempfile::tempdir().unwrap();
+        let profile = profile.path();
+        let request = |provider, access| Request {
+            run: "run1".into(),
+            prompt: String::new(),
+            provider,
+            model: None,
+            effort: None,
+            access,
+            approval: pm_agents::ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: profile.into(),
+            images: vec![],
+            role: None,
+            files: vec![],
+            project: None,
+        };
+        let session = |provider, access| thread_session(profile, "p", "thread1", provider, access);
+        assert_eq!(session(Provider::Chatgpt, Access::Project), None);
+        keep_thread_session(
+            profile,
+            "p",
+            "thread1",
+            &request(Provider::Chatgpt, Access::Project),
+            "019b-codex",
+        );
+        assert_eq!(
+            session(Provider::Chatgpt, Access::Project).as_deref(),
+            Some("019b-codex")
+        );
+        assert_eq!(
+            session(Provider::Chatgpt, Access::Project).as_deref(),
+            Some("019b-codex")
+        );
+        // Another thread starts from its own history.
+        assert_eq!(
+            thread_session(profile, "p", "thread2", Provider::Chatgpt, Access::Project),
+            None
+        );
+        // Claude takes a turn: Codex's session never saw it, so it's done.
+        assert_eq!(session(Provider::Claude, Access::Project), None);
+        keep_thread_session(
+            profile,
+            "p",
+            "thread1",
+            &request(Provider::Claude, Access::Project),
+            "claude-1",
+        );
+        assert_eq!(session(Provider::Chatgpt, Access::Project), None);
+        assert_eq!(session(Provider::Claude, Access::Project), None);
+        // Aero, the Composition editor and other access keep and continue none.
+        keep_thread_session(
+            profile,
+            "p",
+            "thread1",
+            &request(Provider::Claude, Access::Project),
+            "claude-2",
+        );
+        assert_eq!(session(Provider::Claude, Access::Computer), None);
+        keep_thread_session(
+            profile,
+            "p",
+            "thread1",
+            &request(Provider::Claude, Access::Project),
+            "claude-3",
+        );
+        assert_eq!(session(Provider::Aero, Access::Project), None);
+        assert_eq!(session(Provider::Claude, Access::Project), None);
+        keep_thread_session(
+            profile,
+            "p",
+            "thread1",
+            &request(Provider::Chatgpt, Access::Editor),
+            "codex-editor",
+        );
+        keep_thread_session(
+            profile,
+            "p",
+            "thread1",
+            &request(Provider::Aero, Access::Project),
+            "aero",
+        );
+        assert_eq!(session(Provider::Chatgpt, Access::Editor), None);
+        assert_eq!(session(Provider::Aero, Access::Project), None);
     }
 }

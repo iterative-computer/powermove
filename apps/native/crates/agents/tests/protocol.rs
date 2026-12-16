@@ -18,6 +18,7 @@ fn run(id: &str) -> codex::Run {
         image_paths: vec![],
         config: json!({"mcp_servers":{}}),
         resume_thread: None,
+        fresh_prompt: None,
         project: None,
     }
 }

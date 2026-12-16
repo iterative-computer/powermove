@@ -27,6 +27,10 @@ pub struct Run {
     pub config: Value,
     /// Explicit resume is for a caller which has NOT already supplied history.
     pub resume_thread: Option<String>,
+    /// What a new thread runs when `resume_thread` can't be resumed: the
+    /// whole request, with the history the resumed thread would have held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_prompt: Option<String>,
     /// Project / Full access: the autonomous sandbox and approval policy.
     /// `None` is the read-only Composition editor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -281,7 +285,9 @@ impl Client {
     }
     fn start_thread(&mut self, id: &str, now: u64, e: &mut Effects) {
         let run = &self.turns[id].run;
-        let mut p = json!({"cwd":run.cwd,"approvalPolicy":"never","sandbox":"read-only","ephemeral":true,"config":run.config,"serviceName":"powermove"});
+        // A Project or Full access thread is kept for the panel thread's next
+        // run to resume; Composition editor sessions stay ephemeral.
+        let mut p = json!({"cwd":run.cwd,"approvalPolicy":"never","sandbox":"read-only","ephemeral":run.project.is_none(),"config":run.config,"serviceName":"powermove"});
         if let Some(project) = &run.project {
             p["approvalPolicy"] = json!(project.approval_policy());
             p["approvalsReviewer"] = json!(project.reviewer());
@@ -537,6 +543,19 @@ impl Client {
             };
             if msg["error"].is_object() {
                 let err = app_error(&msg, "Codex App Server request failed.");
+                // A thread that can't be resumed (its rollout is gone): the
+                // run starts a new one with the whole request.
+                if let Purpose::Thread(r) = &p.purpose
+                    && let Some(t) = self.turns.get_mut(r)
+                    && t.run.resume_thread.is_some()
+                    && let Some(fresh) = t.run.fresh_prompt.take()
+                {
+                    t.run.resume_thread = None;
+                    t.run.prompt = fresh;
+                    let r = r.clone();
+                    self.start_thread(&r, now, &mut e);
+                    return e;
+                }
                 match p.purpose {
                     Purpose::Initialize => e.append(self.stopped(&err)),
                     Purpose::Thread(r) | Purpose::Turn(r) => {
@@ -1269,6 +1288,7 @@ fn distinct_agent_messages_emit_answer_end_boundary() {
             image_paths: vec![],
             config: empty_config(),
             resume_thread: None,
+            fresh_prompt: None,
             project: None,
         },
         0,
@@ -1326,6 +1346,7 @@ mod continuation_guard_tests {
                 image_paths: vec![],
                 config: empty_config(),
                 resume_thread: None,
+                fresh_prompt: None,
                 project,
             },
             0,
@@ -1647,4 +1668,82 @@ mod continuation_guard_tests {
         let ef = complete_turn(&mut failed, "u1", "Could not apply the theme patch.", 5);
         assert!(has_completed(&ef));
     }
+}
+
+/// PMV-7: a panel thread's next run continues its Codex thread; a thread
+/// Codex no longer has starts a new one with the whole request.
+#[cfg(test)]
+#[test]
+fn a_kept_thread_resumes_and_a_lost_one_starts_fresh_with_the_whole_request() {
+    let run = |resume: Option<&str>| Run {
+        id: "r1".into(),
+        cwd: "/tmp".into(),
+        prompt: "LIVE COMPOSITION\n{}\n\nUSER REQUEST\nwarmer".into(),
+        model: None,
+        reasoning_effort: None,
+        schema: None,
+        image_paths: vec![],
+        config: empty_config(),
+        resume_thread: resume.map(Into::into),
+        fresh_prompt: Some(
+            "INSTRUCTIONS\n\nTHREAD CONTEXT\nEarlier turns\n\nUSER REQUEST\nwarmer".into(),
+        ),
+        project: Some(Project {
+            access: Access::Project,
+            supervised: false,
+        }),
+    };
+    let text = |e: &Effects, method: &str| -> Option<Value> {
+        e.outgoing.iter().find(|m| m["method"] == method).cloned()
+    };
+    // Kept: the same thread, with this request alone.
+    let mut c = Client::default();
+    let _ = c.run(run(Some("t-kept")), 0);
+    let ready = c.receive(json!({"id": 1, "result": {}}), 1);
+    let resume = text(&ready, "thread/resume").unwrap();
+    assert_eq!(resume["params"]["threadId"], "t-kept");
+    assert_eq!(resume["params"]["ephemeral"], false);
+    let resumed = c.receive(
+        json!({"id": resume["id"], "result": {"thread": {"id": "t-kept"}}}),
+        2,
+    );
+    assert!(
+        resumed
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Session { id, .. } if id == "t-kept"))
+    );
+    let turn = text(&resumed, "turn/start").unwrap();
+    assert_eq!(
+        turn["params"]["input"][0]["text"],
+        "LIVE COMPOSITION\n{}\n\nUSER REQUEST\nwarmer"
+    );
+    // Lost: a new thread runs the whole request, history included.
+    let mut c = Client::default();
+    let _ = c.run(run(Some("t-lost")), 0);
+    let ready = c.receive(json!({"id": 1, "result": {}}), 1);
+    let resume = text(&ready, "thread/resume").unwrap();
+    let retried = c.receive(
+        json!({"id": resume["id"], "error": {"code": -32600, "message": "no rollout found for thread id t-lost"}}),
+        2,
+    );
+    assert!(
+        retried
+            .events
+            .iter()
+            .all(|e| !matches!(e, Event::Completed { .. }))
+    );
+    let start = text(&retried, "thread/start").unwrap();
+    assert!(start["params"].get("threadId").is_none());
+    let begun = c.receive(
+        json!({"id": start["id"], "result": {"thread": {"id": "t-new"}}}),
+        3,
+    );
+    let turn = text(&begun, "turn/start").unwrap();
+    assert!(
+        turn["params"]["input"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("THREAD CONTEXT\nEarlier turns")
+    );
 }

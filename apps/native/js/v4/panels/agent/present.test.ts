@@ -376,6 +376,28 @@ test("model ids read as names, never with a pm/ or provider prefix", () => {
   const error = presentError("model pm/anthropic/claude-opus-5-5 is not available on your plan");
   expect(error.message.includes("pm/")).toBe(false);
 });
+test("a turn shows one reply: its last message; one a repair replaced folds into the work (PMV-3)", () => {
+  const trace = { id: "t", durationMs: 64_000, steering: false };
+  const rows = [
+    step("history:u", { role: "user", text: "Trim the tail" }),
+    step("history:t/step-0:a", { id: "a", kind: "tool", toolName: "run_script", label: "Run script", status: "done" }, trace),
+    step("history:t/step-1:b", { id: "b", kind: "text", text: "**Total runtime is now 25.8 seconds.** Verified the cut." }, trace),
+    step("history:t/step-2:c", { id: "c", kind: "text", text: "**New runtime: 23.67 seconds.**\n\nTrimmed 2.13 seconds." }, trace),
+  ];
+  const list = entries(withRows(rows).snapshot);
+  expect(list.map((e) => e.kind)).toEqual(["message", "work", "message"]);
+  const work = list[1]!;
+  if (work.kind !== "work") throw new Error("work");
+  expect(work.items.flatMap((m) => m.steps.map((s) => s.value.text ?? s.value.label))).toEqual([
+    "Run script",
+    "**Total runtime is now 25.8 seconds.** Verified the cut.",
+  ]);
+  const reply = list[2]!;
+  if (reply.kind !== "message") throw new Error("reply");
+  expect(reply.message.steps.map((s) => s.value.text)).toEqual([
+    "**New runtime: 23.67 seconds.**\n\nTrimmed 2.13 seconds.",
+  ]);
+});
 test("a stopped turn folds whole behind “Stopped after”", () => {
   const trace = { id: "t", durationMs: 8_000, steering: false, stopped: true };
   const rows = [

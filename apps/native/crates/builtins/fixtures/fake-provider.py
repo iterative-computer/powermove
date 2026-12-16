@@ -218,6 +218,12 @@ def codex():
                  'supportedReasoningEfforts': []}]}})
         elif method == 'thread/start':
             emit({'id': request['id'], 'result': {'thread': {'id': 'thread'}}})
+        elif method == 'thread/resume':
+            # A thread this server kept: the same id answers.
+            if os.environ.get('PM_FAKE_REQUESTS'):
+                with open(os.environ['PM_FAKE_REQUESTS'], 'a') as record:
+                    record.write(json.dumps({'cwd': os.getcwd(), 'request': request}) + '\n')
+            emit({'id': request['id'], 'result': {'thread': {'id': request['params']['threadId']}}})
         elif method == 'turn/start':
             emit({'id': request['id'], 'result': {'turn': {'id': 'turn', 'status': 'inProgress'}}})
             emit({'method': 'turn/started', 'params': {'threadId': 'thread', 'turn': {'id': 'turn'}}})

@@ -85,6 +85,9 @@ pub struct ProviderRuns {
     notices: Vec<Notice>,
     finalizing: Vec<String>,
     completion_gate: bool,
+    /// Provider sessions the runs reported (run, session id), for the host
+    /// to continue in the thread's next run.
+    sessions: Vec<(String, String)>,
 }
 impl ProviderRuns {
     pub fn len(&self) -> usize {
@@ -189,6 +192,10 @@ impl ProviderRuns {
     /// Notices since the last call, oldest first.
     pub fn take_notices(&mut self) -> Vec<Notice> {
         std::mem::take(&mut self.notices)
+    }
+    /// Provider sessions reported since the last call: (run, session id).
+    pub fn take_sessions(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.sessions)
     }
     fn live_mut(&mut self, run: &str) -> Option<&mut Running> {
         self.runs
@@ -775,6 +782,7 @@ impl ProviderRuns {
                         self.settled
                             .push((run, RunResult::failure(reason.clone(), false)));
                     }
+                    Event::Session { id, .. } => self.sessions.push((run.clone(), id.clone())),
                     Event::Trace { value, .. } if value["kind"] == "question" => {
                         let text = value["questions"]
                             .as_array()

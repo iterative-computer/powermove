@@ -1007,9 +1007,11 @@ export function messages(s: Snapshot): Message[] {
   return out;
 }
 const isPrompt = (m: Message) => m.role === "user" && !m.steering;
+/** A turn has one reply: its last message, what the agent said after its
+ * last step. Any message before it (a note between steps, an answer a
+ * repair replaced) is part of the work. */
 function trailing(steps: Row[]) {
-  let cut = steps.length;
-  while (cut > 0 && steps[cut - 1]!.value.kind === "text") cut--;
+  const cut = steps.at(-1)?.value.kind === "text" ? steps.length - 1 : steps.length;
   return { work: steps.slice(0, cut), reply: steps.slice(cut) };
 }
 function fold(
