@@ -298,6 +298,12 @@ define_class!(
                 let _ = self.ivars().actions.try_send(action);
             }
         }
+        /// The viewer's rows act on the project: they dim while a
+        /// storyboard is in front of it.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate(&self, _item: &NSMenuItem) -> bool {
+            !pm_shell::storyboard_in_front()
+        }
     }
 );
 
@@ -372,7 +378,7 @@ pub fn install(entity: &gpui::Entity<Controller>, cx: &mut App) {
         cx.spawn(async move |cx| {
             while let Ok(action) = rx.recv().await {
                 cx.update(|cx| {
-                    if let Some(c) = focused(cx) {
+                    if let Some(c) = focused(cx).filter(|c| !c.read(cx).storyboard_in_front()) {
                         c.update(cx, |v, cx| v.viewer_action(action, cx));
                     }
                 });

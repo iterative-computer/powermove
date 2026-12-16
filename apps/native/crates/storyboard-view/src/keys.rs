@@ -2,10 +2,11 @@
 //! letter picks it (A again bends or straightens arrows), Space holds the
 //! hand (and a tap of it shows the selection's files in Quick Look, as
 //! Finder does), Escape steps back, the arrows nudge (Shift by 10) and the
-//! edit keys act on the selection. The app's menus reach the same methods.
+//! edit keys act on the selection, the brackets restacking it as the app's
+//! Arrange keys do. The app's menus reach the same methods.
 use crate::{canvas::Canvas, tool::Tool};
 use gpui::*;
-use pm_storyboard::{ArrowStyle, Id, Kind, Op};
+use pm_storyboard::{ArrowStyle, Id, Kind, Op, Order};
 
 /// A nudge, and a nudge with Shift (canvas units).
 const NUDGE: f64 = 1.;
@@ -91,6 +92,22 @@ impl Canvas {
                 }
                 ("0", false) => {
                     self.zoom_actual(cx);
+                    true
+                }
+                ("]", false) => {
+                    self.restack(Order::Forward, cx);
+                    true
+                }
+                ("[", false) => {
+                    self.restack(Order::Backward, cx);
+                    true
+                }
+                ("]", true) | ("}", _) => {
+                    self.restack(Order::Front, cx);
+                    true
+                }
+                ("[", true) | ("{", _) => {
+                    self.restack(Order::Back, cx);
                     true
                 }
                 _ => false,
@@ -284,6 +301,21 @@ impl Canvas {
         cx.notify();
     }
 
+    /// Restacks the selection (Bring Forward, Send Backward, Bring to
+    /// Front, Send to Back) as one undo step, the selected elements keeping
+    /// their order among themselves: each goes in turn from the one nearest
+    /// where they are going (a frame takes its elements along).
+    pub fn restack(&mut self, to: Order, cx: &mut Context<Self>) {
+        let ops = restack_ops(self.board.read(cx).doc(), &self.selected, to);
+        if ops.is_empty() {
+            return;
+        }
+        self.seal(cx);
+        self.apply(ops, None, cx);
+        self.seal(cx);
+        cx.notify();
+    }
+
     pub fn undo(&mut self, cx: &mut Context<Self>) {
         self.finish_editing(cx);
         self.seal(cx);
@@ -299,5 +331,63 @@ impl Canvas {
             cx.emit(crate::canvas::CanvasEvent::Notice(e.to_string()));
         }
         cx.notify();
+    }
+}
+
+/// The ops that restack `selected` to `to`, keeping its order: one for
+/// each selected element not carried by a selected frame, the one nearest
+/// where they are going first.
+fn restack_ops(doc: &pm_storyboard::Document, selected: &[Id], to: Order) -> Vec<Op> {
+    let mut ids: Vec<(usize, Id)> = selected
+        .iter()
+        .filter(|id| !doc.element(**id).is_some_and(|e| e.frame.is_some_and(|f| selected.contains(&f))))
+        .filter_map(|id| doc.elements().iter().position(|e| e.id == *id).map(|at| (at, *id)))
+        .collect();
+    ids.sort_unstable();
+    if matches!(to, Order::Back | Order::Forward) {
+        ids.reverse();
+    }
+    ids.into_iter().map(|(_, id)| Op::Order { id, to }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui::*` brings GPUI's own `test` attribute; these are plain tests.
+    use core::prelude::v1::test;
+    use pm_storyboard::{Document, Element, Note};
+
+    /// Four notes, A at the back to D at the front.
+    fn notes() -> (Document, [Id; 4]) {
+        let mut doc = Document::new("t");
+        let ids = [(); 4].map(|_| {
+            let id = doc.fresh_id();
+            let note = Element::new(id, 0., 0., 100., 100., Kind::Note(Note::default()));
+            doc.apply(&[Op::Add { element: note, index: None }]).unwrap();
+            id
+        });
+        (doc, ids)
+    }
+
+    fn restacked(selected: &[usize], to: Order) -> Vec<usize> {
+        let (mut doc, ids) = notes();
+        let selected: Vec<Id> = selected.iter().map(|i| ids[*i]).collect();
+        doc.apply(&restack_ops(&doc, &selected, to)).unwrap();
+        doc.elements().iter().map(|e| ids.iter().position(|id| *id == e.id).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_restacked_selection_keeps_its_own_order() {
+        assert_eq!(restacked(&[2, 0], Order::Front), [1, 3, 0, 2]);
+        assert_eq!(restacked(&[3, 1], Order::Back), [1, 3, 0, 2]);
+        assert_eq!(restacked(&[0, 1], Order::Forward), [2, 0, 1, 3]);
+        assert_eq!(restacked(&[2, 3], Order::Backward), [0, 2, 3, 1]);
+    }
+
+    #[test]
+    fn restacking_what_is_already_there_changes_nothing() {
+        assert_eq!(restacked(&[3], Order::Front), [0, 1, 2, 3]);
+        assert_eq!(restacked(&[0], Order::Back), [0, 1, 2, 3]);
+        assert!(restack_ops(&Document::new("t"), &[], Order::Front).is_empty());
     }
 }

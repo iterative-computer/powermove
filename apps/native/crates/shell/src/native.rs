@@ -546,6 +546,11 @@ fn active_state() -> MenuState {
         .and_then(|n| MENU_STATES.with(|m| m.borrow().get(&n).cloned()))
         .unwrap_or_default()
 }
+/// A storyboard is in front of the window the menu bar acts on: rows the
+/// app adds for the project (the viewer's) dim, as the menu bar's own do.
+pub fn storyboard_in_front() -> bool {
+    active_state().storyboard
+}
 /// Settings › General › Interface › Reduce Interface Motion: this Mac's
 /// choice, off until turned on. Views read it through [`settings`], as they
 /// do the system's Reduce Motion.
@@ -1515,6 +1520,11 @@ define_class!(
                         NSControlStateValueOn } else { NSControlStateValueOff }),
                     n => item.setState(if state.checked.contains(n) {
                         NSControlStateValueOn } else { NSControlStateValueOff }),
+                }
+                if let Some(title) = menu::storyboard_title(name, state.storyboard)
+                    && item.title().to_string() != title
+                {
+                    item.setTitle(&NSString::from_str(&title));
                 }
                 // A sheet holds every command that acts on the window under it
                 // (HIG); the app's own and its fields' Edit commands stay.

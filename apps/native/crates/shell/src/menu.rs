@@ -121,12 +121,12 @@ pub fn closes_in_front(editor: bool, attached: bool, closable: bool) -> bool {
     !editor && !attached && closable
 }
 /// What the menu bar sends for a row a storyboard in front answers itself,
-/// with the row's command: the board undoes, copies, selects and zooms,
-/// and the project behind it hears none of it.
+/// with the row's command: the board undoes, copies, selects, restacks and
+/// zooms, and the project behind it hears none of it.
 pub const STORYBOARD_EDIT: &str = "storyboard.edit";
 /// The Edit and View rows a storyboard in front answers itself: its
-/// board's undo, clipboard, selection and zoom.
-pub const STORYBOARD_ROWS: [&str; 13] = [
+/// board's undo, clipboard, selection, stacking and zoom.
+pub const STORYBOARD_ROWS: [&str; 17] = [
     "contextUndo",
     "contextRedo",
     "contextCut",
@@ -136,11 +136,25 @@ pub const STORYBOARD_ROWS: [&str; 13] = [
     "contextSelectAll",
     "deselect",
     "duplicate",
+    "bringForward",
+    "sendBackward",
+    "bringToFront",
+    "sendToBack",
     "zoomIn",
     "zoomOut",
     "actualSize",
     "fitComposition",
 ];
+/// A row's title where a storyboard in front changes what it acts on (the
+/// board duplicates its elements, not a project's layers): the board's
+/// word while one is in front, the row's own otherwise.
+pub fn storyboard_title(command: &str, storyboard: bool) -> Option<String> {
+    match command {
+        "duplicate" if storyboard => Some("Duplicate".into()),
+        "duplicate" => equivalents_ref().iter().find(|e| e.command == command).map(|e| e.label.clone()),
+        _ => None,
+    }
+}
 /// The app's rows, which run as ever with a storyboard in front: Settings,
 /// a new document or window, opening one, the window's tabs, the palette,
 /// Help. Every other row acts on the project behind the board, so it dims.
@@ -1273,7 +1287,6 @@ mod storyboard_tests {
             "play",
             "split",
             "rippleDelete",
-            "bringForward",
             "toggleSidebar",
             "agent",
             "panels",
@@ -1312,6 +1325,16 @@ mod storyboard_tests {
             assert!(rows.contains(*row), "{row}");
         }
     }
+    /// Duplicate names what it copies: the board's elements while a
+    /// storyboard is in front, the project's layers otherwise; other rows
+    /// keep their titles.
+    #[test]
+    fn duplicate_says_what_it_copies() {
+        assert_eq!(storyboard_title("duplicate", true).as_deref(), Some("Duplicate"));
+        assert_eq!(storyboard_title("duplicate", false).as_deref(), Some("Duplicate Layers"));
+        assert_eq!(storyboard_title("bringForward", true), None);
+        assert_eq!(storyboard_title("contextCopy", true), None);
+    }
     /// A storyboard keeps the app's keys (Settings, a new document, Quit,
     /// Escape out of a field); the project's keys go on to its canvas.
     #[test]
@@ -1344,6 +1367,8 @@ mod storyboard_tests {
             "nudgeSelection",
             "save",
             "zoomIn",
+            "bringForward",
+            "sendToBack",
             "timeline.revealProperty:t",
         ] {
             assert!(!storyboard_keeps_key(key), "{key}");
