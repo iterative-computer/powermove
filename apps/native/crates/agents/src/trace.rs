@@ -195,18 +195,32 @@ const SCRIPT_STEPS: usize = 24;
 /// or removed, in order, by note id. A script that failed still counts the
 /// notes it committed first, since a rollback leaves memory alone. A
 /// project_memory call's: the note it changed; a removal's reply names no
-/// note, so its id comes from the call. None for any other call.
+/// note, so its id comes from the call. None for any other call: only
+/// Powermove's own script and memory tools say what they did, and any
+/// other output (a command that prints JSON) is no more than words.
 pub fn effects(tool: &str, input: &Value, output: &Value) -> Option<Value> {
-    let text = output_text(output);
-    let text = text.trim();
-    let reply = serde_json::from_str::<Value>(text)
-        .ok()
-        .or_else(|| serde_json::from_str::<Value>(&text[text.find('{')?..]).ok())?;
-    if let Some(calls) = reply["trace"].as_array() {
+    let lower = tool.trim().to_lowercase();
+    // Claude Code and compatible clients name Powermove's tools
+    // mcp__powermove__…, Codex by the tool's own name; Aero's are its own.
+    let short = match lower.strip_prefix("mcp__") {
+        Some(named) => named.strip_prefix("powermove__")?,
+        None => lower.as_str(),
+    };
+    // Aero asks for project memory as `project` with op `memory`.
+    let memory_args = match short {
+        "run_script" | "script" => None,
+        "project_memory" => Some(input),
+        "project" if input["op"] == "memory" => Some(&input["args"]),
+        _ => return None,
+    };
+    let reply = reply_of(output)?;
+    if memory_args.is_none()
+        && let Some(calls) = reply["trace"].as_array()
+    {
         let memory: Vec<Value> = calls
             .iter()
             .filter(|call| call["ok"] != false)
-            .filter_map(|call| call.get("memory").filter(|m| m.is_object()).cloned())
+            .filter_map(|call| memory_change(call.get("memory")?))
             .collect();
         let words = |v: &Value, limit: usize| v.as_str().map(|s| json!(truncate(s, limit)));
         let steps: Vec<Value> = calls
@@ -246,26 +260,59 @@ pub fn effects(tool: &str, input: &Value, output: &Value) -> Option<Value> {
         }
         return Some(done);
     }
-    let lower = tool.trim().to_lowercase();
-    // Aero asks for project memory as `project` with op `memory`.
-    let args = match lower.rsplit("__").next().unwrap_or(&lower) {
-        "project_memory" => input,
-        "project" if input["op"] == "memory" => &input["args"],
-        _ => return None,
-    };
+    let args = memory_args?;
     if reply["ok"] != true {
         return None;
     }
-    let change = match args["operation"].as_str()? {
-        "remove" => json!({"operation": "remove", "id": args["id"].as_str()?}),
-        operation @ ("add" | "update") => json!({
+    let change = memory_change(&match args["operation"].as_str()? {
+        "remove" => json!({"operation": "remove", "id": args["id"]}),
+        operation => json!({
             "operation": operation,
-            "id": reply["entry"]["id"].as_str()?,
-            "text": reply["entry"]["text"].as_str()?,
+            "id": reply["entry"]["id"],
+            "text": reply["entry"]["text"],
         }),
-        _ => return None,
-    };
+    })?;
     Some(json!({"memory": [change]}))
+}
+/// A tool's reply as an object. A script that watched answers in several
+/// blocks (its reply, then what it saw: a line per frame, the frames, the
+/// sound), so the reply is the first block that is one; else the whole
+/// output, or what follows its first `{` ("Error: {…}").
+fn reply_of(output: &Value) -> Option<Value> {
+    let parse = |text: &str| {
+        let text = text.trim();
+        serde_json::from_str::<Value>(text)
+            .ok()
+            .or_else(|| serde_json::from_str::<Value>(&text[text.find('{')?..]).ok())
+            .filter(Value::is_object)
+    };
+    let blocks = match output {
+        Value::Array(blocks) => Some(blocks),
+        Value::Object(reply) => reply.get("content").and_then(Value::as_array),
+        _ => None,
+    };
+    blocks
+        .into_iter()
+        .flatten()
+        .find_map(|block| parse(&output_text(block)))
+        .or_else(|| parse(&output_text(output)))
+}
+/// A memory change as the Remembered row reads it, and nothing else: an
+/// add or update with its note's id and text, or a removal's id, each
+/// within what project memory keeps.
+fn memory_change(change: &Value) -> Option<Value> {
+    let id = change["id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 120)?;
+    match change["operation"].as_str()? {
+        "remove" => Some(json!({"operation": "remove", "id": id})),
+        operation @ ("add" | "update") => Some(json!({
+            "operation": operation,
+            "id": id,
+            "text": truncate(change["text"].as_str()?, 600),
+        })),
+        _ => None,
+    }
 }
 pub fn excerpt(v: &Value) -> String {
     let raw = output_text(v)
@@ -483,5 +530,84 @@ mod effects_tests {
             ),
             None
         );
+    }
+
+    /// Found live: a script that watched answers in several blocks (its
+    /// reply, a line per frame, the frames, the sound), and the reply read
+    /// as all of them joined, which isn't JSON, so the row said "Edited
+    /// the composition" for a watch.
+    #[test]
+    fn a_watchs_reply_is_its_own_block_among_what_it_saw() {
+        let reply = json!({"calls": "script.watch", "changed": false, "ok": true, "trace": [
+            {"index": 1, "op": "script.watch", "tool": "script.watch", "ok": true,
+             "label": "Watched Main 0:00–0:03 · 9 frames · with sound"}]});
+        let blocks = json!([
+            {"type": "text", "text": reply.to_string()},
+            {"type": "text", "text": "Watched Main 0:00–0:03 · 9 frames · with sound\nSound: speech none · music 0:00.80–0:03.00 {loud}"},
+            {"type": "text", "text": "Frame at 0 s"},
+            {"type": "image", "data": "AAAA", "mimeType": "image/jpeg"},
+            {"type": "audio", "data": "AAAA", "mimeType": "audio/wav"}
+        ]);
+        // Codex hands the MCP result whole, Claude Code its content.
+        for output in [json!({"content": blocks.clone(), "isError": false}), blocks] {
+            let done = effects("run_script", &json!({}), &output).unwrap();
+            assert_eq!(
+                done["trace"][0]["label"],
+                "Watched Main 0:00–0:03 · 9 frames · with sound"
+            );
+            assert_eq!(
+                (&done["ok"], &done["changed"]),
+                (&json!(true), &json!(false))
+            );
+        }
+    }
+
+    /// Subagent 3: a command that printed a script's reply showed a note
+    /// as remembered when no memory call ran. Only Powermove's own script
+    /// and memory tools say what they did, and only in memory's shape.
+    #[test]
+    fn only_powermoves_own_tools_say_what_they_did() {
+        let printed = json!({"ok": true, "trace": [{"ok": true,
+            "memory": {"operation": "add", "id": "n1", "text": "Fake"}}]})
+        .to_string();
+        for tool in [
+            "bash",
+            "Bash",
+            "shell",
+            "mcp__other__run_script",
+            "mcp__elsewhere__script",
+        ] {
+            assert_eq!(effects(tool, &json!({}), &json!(printed)), None, "{tool}");
+        }
+        let kept = json!(json!({"ok": true, "entry": {"id": "n2", "text": "Bed"}}).to_string());
+        assert_eq!(
+            effects(
+                "mcp__other__project_memory",
+                &json!({"operation": "add"}),
+                &kept
+            ),
+            None
+        );
+        // Codex names a tool by itself, Aero's script tool is its own.
+        for tool in ["run_script", "script", "mcp__powermove__run_script"] {
+            assert_eq!(
+                effects(tool, &json!({}), &json!(printed)).unwrap()["memory"],
+                json!([{"operation": "add", "id": "n1", "text": "Fake"}]),
+                "{tool}"
+            );
+        }
+        // A change in any other shape says nothing; a long note is cut.
+        let odd = json!({"ok": true, "trace": [
+            {"ok": true, "memory": {"operation": "add", "id": "x".repeat(121), "text": "Long id"}},
+            {"ok": true, "memory": {"operation": "add", "id": "n3", "text": 7}},
+            {"ok": true, "memory": {"operation": "list", "id": "n4"}},
+            {"ok": true, "memory": {"operation": "update", "id": "n5", "text": "y".repeat(900), "extra": true}}
+        ]});
+        let memory =
+            effects("run_script", &json!({}), &json!(odd.to_string())).unwrap()["memory"].clone();
+        assert_eq!(memory.as_array().unwrap().len(), 1);
+        assert_eq!(memory[0]["id"], "n5");
+        assert!(memory[0].get("extra").is_none());
+        assert!(memory[0]["text"].as_str().unwrap().chars().count() <= 600);
     }
 }
