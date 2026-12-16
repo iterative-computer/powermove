@@ -354,6 +354,54 @@ fn idle(state: &agent_host::AgentState) -> bool {
     state.runs.is_empty()
 }
 #[test]
+fn remembered_notes_open_project_memory_with_the_clicked_rows_note_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    let backend = panel
+        .panels
+        .broker
+        .entry("agent")
+        .unwrap()
+        .lock()
+        .unwrap()
+        .backend
+        .clone();
+    let mut backend = backend.lock().unwrap();
+    let snapshot = backend.agent_snapshot().unwrap();
+    backend.native_command("panel.agent.dispatch", &json!({
+        "sequence":snapshot["sequence"],
+        "target":{
+            "project":snapshot["snapshot"]["projectId"],
+            "thread":snapshot["snapshot"]["threadId"],
+            "run":snapshot["snapshot"]["runId"]
+        },
+        "action":{"type":"openSettings","section":"memory","keptNotes":["note-2","note-1","note-2",null,""]}
+    })).unwrap();
+    let (_, input) = backend
+        .native
+        .platform
+        .iter()
+        .find(|(op, _)| op == "agent.settings")
+        .unwrap();
+    assert_eq!(
+        input,
+        &json!({"section":"memory","keptNotes":["note-2","note-1"]})
+    );
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings-kept-notes".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut settings = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    settings.native.facts = std::sync::Arc::new(json!({"settingsKeptNotes":input["keptNotes"]}));
+    assert_eq!(
+        settings.settings_snapshot().unwrap()["memory"]["keptNotes"],
+        input["keptNotes"]
+    );
+}
+
+#[test]
 fn a_transient_note_is_not_safe_to_resume_even_when_the_memory_is_empty_again() {
     use pm_kernel::{Caller, MemoryCall, Request};
     use pm_model::memory::Operation;

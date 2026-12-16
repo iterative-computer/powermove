@@ -453,6 +453,7 @@ pub struct Host {
     pub(crate) steer_dismissed: Option<std::time::Instant>,
     /// The Settings page the next show asks for (Keyboard Shortcuts…).
     pub settings_page: Option<String>,
+    settings_kept_notes: Vec<String>,
     /// The Settings window's AppKit chrome while this editor hosts it, and
     /// where its back and forward go (PM-375).
     pub settings_chrome: Option<std::rc::Rc<pm_shell::settings_window::SettingsChrome>>,
@@ -1161,6 +1162,7 @@ impl Controller {
             "channels":crate::viewer2::CHANNELS.iter().find(|(m, _, _)| *m == self.channels).map_or("viewer.showRGB", |(_, _, c)| c),"effectiveQuality":effective,"layerFailures":failures,"studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
             "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"reduceInterfaceMotion":pm_shell::reduce_interface_motion(),"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"updates":crate::updates::available(cx),"cloud":crate::cloud::fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),"interfaceMods":interface_mods,
             "tool": json!({ "tool": crate::session::canonical_tool_name(&self.tool), "toolShape": self.shape_variant }),
+            "settingsKeptNotes":self.builtins.settings_kept_notes,
             // The Agent panel is a popover while its own window is open, a docked panel otherwise.
             "agentPopover":self.builtins.opening_windows.contains("agent")
                 || self.builtins.windows.get("agent").is_some_and(|w| cx.windows().contains(w))});
@@ -3652,6 +3654,16 @@ impl Controller {
         }
     }
     pub fn show_builtin(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_builtin_with_notes(id, Vec::new(), window, cx);
+    }
+
+    fn show_builtin_with_notes(
+        &mut self,
+        id: &str,
+        kept_notes: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The Export sheet stands over a project in front: never over Home,
         // whatever asked for it (PM-472).
         if id == "export" && (self.session.is_none() || self.home_visible) {
@@ -3659,6 +3671,8 @@ impl Controller {
         }
         self.start_builtins(cx);
         if id == "settings" {
+            let notes_changed = self.builtins.settings_kept_notes != kept_notes;
+            self.builtins.settings_kept_notes = kept_notes;
             // Settings › Media shows the protected folders as they are now,
             // and Settings › Storage what both folders take now.
             self.refresh_waiting_folders(cx);
@@ -3676,8 +3690,13 @@ impl Controller {
                 if let Some(page) = self.builtins.settings_page.take()
                     && let Some(runtime) = self.builtins.runtime.clone()
                 {
+                    let facts = notes_changed.then(|| self.facts_deferred(cx));
                     cx.background_executor()
                         .spawn(async move {
+                            if let Some((mut facts, io)) = facts {
+                                io.resolve(&mut facts);
+                                runtime.update_facts(facts);
+                            }
                             if let Ok(ticket) = runtime.show_section("settings", &page) {
                                 let _ = ticket.await;
                             }
@@ -4565,7 +4584,14 @@ impl Controller {
                         _ => "providers",
                     };
                     self.builtins.settings_page = Some(page.into());
-                    self.show_builtin("settings", window, cx);
+                    let kept_notes = request.input["keptNotes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    self.show_builtin_with_notes("settings", kept_notes, window, cx);
                     Ok(Value::Null)
                 }
                 // Select part of the screen (v1's): the popover gives way to a
