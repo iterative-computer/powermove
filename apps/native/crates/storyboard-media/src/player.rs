@@ -1798,6 +1798,8 @@ struct Pumped {
     /// The time of the last frame published.
     last_time: f64,
     generation: u64,
+    /// The control thread was asked to loop and no seek has begun since:
+    /// each pass over the out point asks once, however short the range.
     loop_sent: bool,
     waiting_since: Option<Instant>,
     /// The clock last published runs. The pump reads it again until it
@@ -1904,6 +1906,7 @@ fn pump(
     if generation != p.generation {
         p.generation = generation;
         p.last_time = f64::NEG_INFINITY;
+        p.loop_sent = false;
         if let Ok(mut published) = shared.published.lock() {
             published.frames.clear();
         }
@@ -2030,15 +2033,9 @@ fn pump(
             p.waiting_since = None;
         }
     }
-    if loop_out.is_finite() && rate > 0. {
-        if item_now >= loop_out - 1. / 120. {
-            if !p.loop_sent {
-                p.loop_sent = true;
-                let _ = to_control.send(Cmd::Loop(id));
-            }
-        } else if item_now < loop_out - 0.25 {
-            p.loop_sent = false;
-        }
+    if loop_out.is_finite() && rate > 0. && item_now >= loop_out - 1. / 120. && !p.loop_sent {
+        p.loop_sent = true;
+        let _ = to_control.send(Cmd::Loop(id));
     }
 }
 

@@ -92,8 +92,9 @@ and HDR) or to `Failed(Error)`, whose `Display` is a sentence for the person
 - Sound: with `exclusive_audio`, a player that starts playing or is unmuted
   silences the one that had the sound, so one is heard at a time. Without it,
   the player mixes with the others.
-- Looping clips seek back to the in point when the pump sees the out point.
-  Clips that don't loop stop there, and `is_playing()` turns false.
+- Looping clips seek back to the in point each time the pump sees the out
+  point, however short the range. Clips that don't loop stop there, and
+  `is_playing()` turns false.
 
 ## Posters, frames and strips: `stills::Stills`
 

@@ -37,6 +37,10 @@ pub fn tests() -> Vec<(&'static str, Test)> {
             Test::Worker(looping_returns_to_the_in_point),
         ),
         (
+            "player::ranges_of_any_length_keep_looping",
+            Test::Worker(ranges_of_any_length_keep_looping),
+        ),
+        (
             "player::a_clip_that_does_not_loop_stops_at_its_end",
             Test::Worker(a_clip_that_does_not_loop_stops_at_its_end),
         ),
@@ -330,6 +334,46 @@ fn looping_returns_to_the_in_point() {
     let holds: Vec<f64> = wraps.iter().map(|i| times[*i].0 - times[i - 1].0).collect();
     println!("    loop holds {holds:?} s");
     assert!(holds.iter().all(|h| *h < 0.2), "{holds:?}");
+}
+
+fn ranges_of_any_length_keep_looping() {
+    let media = media();
+    // A range shorter than a quarter second loops as an ordinary one does.
+    for (range, loops) in [((0.5, 0.6), 4), ((0.4, 1.), 2)] {
+        let player = Player::open(
+            &media,
+            &fixture("hevc.mov"),
+            PlayerOptions {
+                range: Some(range),
+                autoplay: true,
+                muted: true,
+                ..Default::default()
+            },
+        );
+        ready(&player);
+        let start = Instant::now();
+        let mut times = vec![];
+        while start.elapsed() < Duration::from_millis(2600) {
+            if let Some(frame) = player.poll(host_time() + 1. / 60.) {
+                times.push((start.elapsed().as_secs_f64(), frame.time));
+            }
+            std::thread::sleep(Duration::from_micros(8_333));
+        }
+        let clip: Vec<f64> = times.iter().map(|(_, t)| *t).collect();
+        assert!(
+            clip.iter().all(|t| (range.0 - 0.04..range.1).contains(t)),
+            "inside {range:?}: {clip:?}"
+        );
+        let wraps = (1..clip.len()).filter(|i| clip[*i] < clip[i - 1]).count();
+        println!("    {range:?} looped {wraps} times");
+        assert!(wraps >= loops, "{range:?} looped {wraps} times: {clip:?}");
+        let last = times.last().map_or(0., |(at, _)| *at);
+        assert!(
+            last > 2.2,
+            "{range:?}: frames stopped at {last} s: {clip:?}"
+        );
+        assert!(player.is_playing());
+    }
 }
 
 fn a_clip_that_does_not_loop_stops_at_its_end() {
