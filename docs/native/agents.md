@@ -131,6 +131,12 @@ description.
   and later turns never holds it, so a note removed or memory turned off since
   never comes back. The turn guard reads the person's words alone, never the
   block (`continuation_guard::host_sections_at`).
+- A request that starts with `/<skill>` carries the skill's guide right after
+  the person's words, before anything the host adds: the thread so far, memory,
+  the composition (`skills::pin_request`, from `launch::start`). The guide is a
+  section of its own (`skills::PINNED`), so the turn guard still reads the
+  words alone, and Aero's Try Again from a steer keeps it with the request's
+  files.
 - Agents keep notes with `pm.project.remember({ kind, text, why })` in a script,
   which Aero routes as project › memory. They fix or drop a note with
   `{ operation: "update" | "remove", id }`. `agent/instructions.md` says what's
@@ -141,11 +147,15 @@ description.
   updated, and a note removed again isn't listed.
 - A row reads what its call did from the whole reply, never from the excerpt
   it shows, which is cut at 600 characters (1,000 for Aero). Each harness
-  attaches `trace::effects` to the call's tool-end event. For a script, that
-  is whether it succeeded and changed the project, its first 24 calls as its
-  trace words them, its call count, its Undo, its error and failing call, and
-  the notes it added, updated or removed. For a `project_memory` call, it is
-  the note it changed. So a `pm.watch` script reads as "Watched IMG_6475.MOV
+  attaches `trace::effects` to the call's tool-end event, for Powermove's own
+  tools only: Codex names another MCP server's tool `mcp__<server>__<tool>`,
+  only `mcp__powermove__…` exactly is Powermove's (a user server can't take
+  that name in any case, `user_mcp::load`), and a row saved before calls said
+  what they did is read only for Powermove's. For a script, that is whether
+  it succeeded and changed the project, its first 24 calls as its trace words
+  them, its call count, its Undo, its error and failing call, and the notes
+  it added, updated or removed. For a `project_memory` call, it is the note
+  it changed. So a `pm.watch` script reads as "Watched IMG_6475.MOV
   0:00–0:10 · 31 frames · with sound", not "Edited the composition". A script
   that changed nothing is summarised as "Kept a note", "Watched footage" or
   "Inspected the project".
@@ -162,7 +172,9 @@ latest run. It no longer starts from zero on every message.
   (`context::memory_marks`), the sign-in it ran under
   (`workspace::sign_in_mark`) and the file it was kept in, so a record moved
   into another provider's or access's place never continues. The notes include
-  those its continuations after its tasks were sent (`Tasks::take_exposure`).
+  those its continuations after its tasks were sent (`Tasks::take_exposure`)
+  and every note the project held when its turn ended, which it may have read
+  or kept (`agent_completion::poll`).
 - The next run continues it only when that run is the thread's latest
   (`Session::previous_run`: the run admitted before, saved as `previousRunId`
   even when it left no row), every note it was sent is still the project's
@@ -178,14 +190,29 @@ latest run. It no longer starts from zero on every message.
   process is checked, repaired and kept as itself
   (`ProviderRuns::steer` returns whether it restarted;
   `Coordinator::directed`). Once the host has settled the turn (its checks
-  passed, its session kept, `ProviderRuns::releasing`), a direction never
-  restarts it: it waits to be the next turn. Composition editor runs keep no
-  session and continue none.
+  passed, its session kept, `ProviderRuns::releasing`), until its completion
+  is saved, a failed save and its retry included, a direction never restarts
+  it or reaches its process, from the composer or another thread: it waits to
+  be the next turn, and `thread_send` answers `delivery: "queued"` with no
+  `runId`. The completion is told to the host (settled, notices, sessions)
+  only once it is saved, so a retry never tells it twice. Composition editor
+  runs keep no session and continue none.
 - Aero keeps a thread in its own journal. The host records marks of the notes
-  each of its processes was sent (`agent_host::aero_memory_sent`, in
-  `aero/memory/<session>.json` in the profile). A turn whose journal holds a
-  note since removed, changed or turned off drops the journal and starts a new
-  one, as a thread's first Aero turn does, with the thread's history.
+  each of its processes was sent, the record open from a turn's launch
+  (`agent_host::aero_memory_sent`; a launch that can't save it doesn't start),
+  and, when the turn settles, those the project held then and those its
+  continuations were sent, the record closed (`aero_memory_ended`, from
+  `Tasks::poll`), in `aero/memory/<session>.json` in the profile, written
+  whole and synced (`runtime::atomic_write`); no notes is an empty set. Before
+  a turn whose journal holds a note since removed, changed or turned off, or
+  whose record is missing, unreadable or still open (its turn never ended
+  here: the app quit, or its end couldn't be saved), the journal's
+  conversation is forgotten under its writer lock
+  (`aero::forget_history`: the core's events, checkpoint and images, the host's
+  journal files, and review and sub-agent sessions). The tools' drafts and
+  stage stay. The turn then starts a new conversation, as a thread's first
+  Aero turn does, with the thread so far after the person's words (EARLIER IN
+  THIS THREAD, a host section).
 - A continued run (`launch::Resume`) gets this request with its observation,
   without the thread history. Codex Project and Full access threads are no longer
   ephemeral, so the next run resumes them with `thread/resume`. If Codex no
@@ -205,11 +232,15 @@ latest run. It no longer starts from zero on every message.
   three passes. Each pass gets a POWERMOVE CHECKS brief that names only what
   failed. Interface work also gets the real window. A run with no session to
   continue starts a new one with the original request, and so does one whose
-  session was sent a note since removed, changed or turned off. When the
-  provider was signed out or into another account while the checks ran,
-  nothing is repaired. The repair's reply replaces the earlier one: the reply is
-  only the rows that say the turn's answer whole (`activity.rs` `reply_rows`,
-  `present.ts` `trailing`).
+  session was sent a note since removed, changed or turned off, or whose
+  provider won't resume it after all (Codex's `thread/resume`, Claude Code's
+  transcript check). That request also carries, as NEW DIRECTION, what the
+  person said as the turn ran, with its images
+  (`ProviderRuns::live_directions`), which only the session had heard.
+  Nothing is repaired when the provider was signed out or into another
+  account while the checks ran. The repair's reply replaces the earlier one:
+  the reply is only the rows that say the turn's answer whole (`activity.rs`
+  `reply_rows`, `present.ts` `trailing`).
 - Checks that still fail after the last pass become one quiet line on the
   result: "A check didn't pass: Final frames: render failed. Your edits are
   kept."
