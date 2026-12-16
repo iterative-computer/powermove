@@ -301,7 +301,7 @@ impl Canvas {
                         continue;
                     }
                     shimmer(b, px(scene.len(theme::FRAME_RADIUS)), t, window);
-                    if let Some(at) = sparkle_at(scene, e, painted, window) {
+                    if let Some(at) = button_at(scene, e, painted, window) {
                         buttons.push((w.id, button(at, t, lit, window)));
                     }
                 }
@@ -350,11 +350,14 @@ impl Canvas {
     }
 }
 
-/// Where frame `e`'s AI button stands: where it was painted, else where
-/// it would be (after the title, as the frame's title row places it).
-fn sparkle_at(scene: &Scene<'_>, e: &Element, painted: &Painted, window: &mut Window) -> Option<Point<Pixels>> {
+/// Where frame `e`'s working button stands: its disc begins where the AI
+/// button does, the same gap after the title (where the AI button was
+/// painted, else where the frame's title row would place it).
+fn button_at(scene: &Scene<'_>, e: &Element, painted: &Painted, window: &mut Window) -> Option<Point<Pixels>> {
+    let wider = px((DISC - theme::SPARKLE) / 2.);
     if let Some((_, b)) = painted.sparkles.iter().find(|(id, _)| *id == e.id) {
-        return Some(b.center());
+        let c = b.center();
+        return Some(point(c.x + wider, c.y));
     }
     let Kind::Frame(k) = &e.kind else { return None };
     let b = scene.bounds(&geometry::element_rect(e));
@@ -373,7 +376,7 @@ fn sparkle_at(scene: &Scene<'_>, e: &Element, painted: &Painted, window: &mut Wi
     let room = (f32::from(b.size.width) - theme::SPARKLE - theme::SPARKLE_GAP).max(0.);
     let width = f32::from(shaped.width).min(room);
     Some(point(
-        b.origin.x + px(width + theme::SPARKLE_GAP + theme::SPARKLE / 2.),
+        b.origin.x + px(width + theme::SPARKLE_GAP + theme::SPARKLE / 2.) + wider,
         top + px(line / 2.),
     ))
 }
