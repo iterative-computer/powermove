@@ -75,6 +75,11 @@ impl Board {
         Ok(Self::with(path, doc))
     }
 
+    /// A storyboard read off the main thread (`Document::load`), opened.
+    pub fn loaded(path: PathBuf, doc: Document) -> Self {
+        Self::with(path, doc)
+    }
+
     fn with(path: PathBuf, doc: Document) -> Self {
         Self {
             path,
@@ -251,6 +256,16 @@ impl Board {
                 }
             });
         }));
+    }
+}
+
+/// A board that closes with a change still waiting to be written (its
+/// page or window closed within the autosave's moment) writes it first.
+impl Drop for Board {
+    fn drop(&mut self) {
+        if let Err(e) = self.flush() {
+            eprintln!("A storyboard couldn’t be written as it closed: {e}");
+        }
     }
 }
 
