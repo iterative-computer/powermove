@@ -28,6 +28,8 @@ const CLAUDE: (&str, &str) = ("claude-code", "2.1.0");
 /// sound). It draws every frame asked and hears every span asked, a tone
 /// with speech 0.5–1.9 s in (none in a span shorter than the voice check's
 /// 1.6 s window), and says what plays: the clip 2–11.03 s, or the media.
+/// The mix is silent where nothing plays, unless an unnamed one's sounds
+/// where it names nothing.
 /// A slow one hears nothing until its watch is stopped, a stalled one draws
 /// nothing until then; a broken one fails unexpectedly (panics) when asked
 /// for sound.
@@ -43,6 +45,7 @@ struct Footage {
     stalled: AtomicBool,
     /// How long each stalled draw took to be stopped.
     stalls: Mutex<Vec<Duration>>,
+    unnamed: AtomicBool,
     broken: AtomicBool,
     /// Called as it draws a media file's frames or sheet.
     drawing: Mutex<Option<Box<dyn Fn() + Send>>>,
@@ -150,14 +153,19 @@ impl EngineHook for Footage {
             let clip = Voice { clip: Some("clip".into()), name: "IMG_6476.MOV".into(), asset: "a".into(), runs: vec![vec![[a, a - 2.], [b, b - 2.]]] };
             (b > a).then_some(clip).into_iter().collect()
         };
+        let (voices, sounds) = if self.unnamed.load(Ordering::Relaxed) && !media {
+            (vec![], true)
+        } else {
+            (voices.clone(), !voices.is_empty())
+        };
         Ok(Sound {
-            samples: (0..n).map(|i| (i as f32 * 0.07).sin() * 0.25).collect(),
+            samples: (0..n).map(|i| if sounds { (i as f32 * 0.07).sin() * 0.25 } else { 0. }).collect(),
             rate: r.rate,
-            speech: if r.end - r.start < 1.6 { vec![] } else { vec![[r.start + 0.5, r.start + 1.9]] },
+            speech: if r.end - r.start < 1.6 || !sounds { vec![] } else { vec![[r.start + 0.5, r.start + 1.9]] },
             music: vec![],
-            silence: vec![],
-            integrated_lufs: Some(-18.24),
-            peak_db: Some(-12.04),
+            silence: if sounds { vec![] } else { vec![[r.start, r.end]] },
+            integrated_lufs: sounds.then_some(-18.24),
+            peak_db: sounds.then_some(-12.04),
             notes: vec![],
             voices,
         })
@@ -520,6 +528,34 @@ fn the_composition_is_watched_as_it_plays() {
     assert_eq!(of_type(&content, "image").len(), 6, "24 frames at 2 fps, four to a sheet");
     assert!(f.engine.sheets.lock().unwrap().iter().all(|(_, composition)| *composition));
     assert!(w["sound"].is_null() && of_type(&content, "audio").is_empty());
+}
+
+/// Whether a watch hands back sound is its mix's to say: a mix that sounds
+/// where the mixer names none of its clips is heard, and that what was
+/// said there isn't known is said apart (a clip's own mix reads its media
+/// where it plays); where the mix is silent and no clip plays, nothing is.
+#[test]
+fn a_mix_that_sounds_is_heard_though_the_mixer_names_no_clip() {
+    let f = Fixture::new(None);
+    f.engine.unnamed.store(true, Ordering::Relaxed);
+    let (content, reply) = f.run(CODEX, "return await pm.watch(\"composition\", { start: 12, end: 16 });");
+    let w = &reply["value"];
+    assert_eq!(w["heard"], "sound", "{w}");
+    assert_eq!(w["transcriptNote"], "what was said isn't known: which clips sound here couldn't be told", "{w}");
+    assert_eq!(w["sound"]["loudness"]["peakDb"], -12., "{w}");
+    assert_eq!(of_type(&content, "audio").len(), 1);
+    let (content, reply) = f.run(CODEX, "return await pm.watch(\"clip\" as LayerId, { start: 2, end: 6 });");
+    let w = &reply["value"];
+    assert_eq!(w["heard"], "sound", "{w}");
+    assert_eq!(w["transcript"][0], json!({"start":2.5,"end":3.4,"text":"Can I borrow it?"}), "{w}");
+    assert_eq!(of_type(&content, "audio").len(), 1);
+
+    f.engine.unnamed.store(false, Ordering::Relaxed);
+    let (content, reply) = f.run(CODEX, "return await pm.watch(\"composition\", { start: 12, end: 16 });");
+    let w = &reply["value"];
+    assert_eq!(w["heard"], "nothing", "{w}");
+    assert_eq!(w["why"], "nothing in the composition plays sound here", "{w}");
+    assert!(w["sound"].is_null() && of_type(&content, "audio").is_empty(), "{w}");
 }
 
 /// Arguments say what they take, in their units.

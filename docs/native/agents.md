@@ -364,9 +364,13 @@ span and packs it. The app's `EngineHook::sound` (`span_sound` in
   come the voices the mixer plays in the span (`Sound::voices`): for each,
   the media second it plays at each second of the span, from the mixer's
   own evaluation, so switched-off, unsoloed and grouped-off clips, clips in
-  precompositions, speeds, remaps and conformed rates read as they sound. Every watch also measures where speech is (the transcriber's voice
-  check), where music is (its music detector), where silence is (under −50 dBFS
-  for half a second) and the BS.1770 loudness.
+  precompositions, speeds, remaps and conformed rates read as they sound.
+  Whether sound is handed back is the mix's to say: a mix that sounds where
+  the mixer names none of its clips is still heard, and `transcriptNote`
+  says which clips sound there couldn't be told. Every watch also measures
+  where speech is (the transcriber's voice check), where music is (its
+  music detector), where silence is (under −50 dBFS for half a second) and
+  the BS.1770 loudness.
 - **Who hears.** `pm_agents::hearing` decides from the run's provider and
   model; the launch grant now carries the model. Codex 0.169 turns MCP audio
   into `input_audio` and leaves it out for a model without audio input, so a

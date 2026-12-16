@@ -689,6 +689,13 @@ pub fn to_jpeg(image: &Image) -> Result<(Image, (u32, u32))> {
     ))
 }
 
+/// Whether a span's sound sounds anywhere: a sample at or over the level
+/// its silence is measured under (−50 dBFS).
+fn sounds(sound: &Sound) -> bool {
+    let quiet = 10f32.powf(-50. / 20.);
+    sound.samples.iter().any(|v| v.abs() >= quiet)
+}
+
 /// The span's sound at [`SOUND_RATE`], with its facts and the clips heard.
 pub fn listen(engine: &dyn EngineHook, target: &Target, plan: &Plan, stop: &Stop) -> Result<Sound> {
     let sound = engine.sound(&SoundRequest {
@@ -1099,7 +1106,9 @@ pub fn watch(
         let listened = listen(engine, &target, &plan, stop);
         stopped(stop)?;
         match listened {
-            Ok(s) if s.voices.is_empty() && target.kind != Kind::Media => {
+            // Whether there is sound is the mix's to say: one that sounds
+            // where the mixer names none of its clips is still heard.
+            Ok(s) if s.voices.is_empty() && target.kind != Kind::Media && !sounds(&s) => {
                 no_sound = Some(
                     if target.kind == Kind::Composition {
                         "nothing in the composition plays sound here"
@@ -1191,6 +1200,9 @@ pub fn watch(
         }
     } else if unread {
         transcript_note = Some("what was said isn't known: its sound couldn't be read".into());
+    } else if sound.is_some() {
+        // A mix that sounds where the mixer names none of its clips.
+        transcript_note = Some("what was said isn't known: which clips sound here couldn't be told".into());
     }
     if let Some(cut) = cut {
         left.push(format!(
