@@ -151,7 +151,12 @@ export interface Publication {
   multiWindow: boolean;
   /** This app updates itself: General shows Download Updates Automatically. */
   updates?: boolean;
-  memory?: { enabled: boolean; entries: readonly MemoryNote[] };
+  memory?: {
+    enabled: boolean;
+    entries: readonly MemoryNote[];
+    /** The host forgets a note: `{type:"row", id:"memory.forget", action:<note id>}`. */
+    forget?: boolean;
+  };
   rows?: Row[];
   extensions: readonly Extension[];
   extensionsState: "ready" | "loading" | "error" | "unavailable";
@@ -253,6 +258,10 @@ export class SettingsModel {
   private alive = true;
   private filtered: readonly Extension[] = [];
   private extensionGroups = new Map<ExtensionCategory, Extension[]>();
+  /** A page asked for before the project that shows it was published (a
+   * cold open from the Agent's Remembered row): shown when it arrives,
+   * unless the person goes elsewhere first. */
+  private awaited?: { target: Section; at?: "memory" };
   private readonly viewports = new Map<
     ExtensionCategory,
     { count: number; anchorId?: string }
@@ -434,6 +443,8 @@ export class SettingsModel {
       target && this.availableSections.includes(target)
         ? target
         : "general";
+    this.awaited =
+      target && target !== this.active ? { target, ...(at ? { at } : {}) } : undefined;
     this.window.present(this.active);
     this.window.scrollTo(at && this.active === "project" ? at : this.active, { reduceMotion: true });
     this.changed();
@@ -441,6 +452,7 @@ export class SettingsModel {
   close() {
     if (!this.alive || !this.open) return;
     this.open = false;
+    this.awaited = undefined;
     this.window.closeAndRestoreFocus();
     this.changed();
   }
@@ -453,6 +465,7 @@ export class SettingsModel {
       this.reindex();
     }
     if (!this.visibleSections.includes(section)) return;
+    this.awaited = undefined;
     this.active = section;
     this.window.title(section);
     this.window.scrollTo(section, { reduceMotion: this.reduceMotion });
@@ -701,6 +714,15 @@ export class SettingsModel {
     }
     this.publication = publication;
     if (!this.availableSections.includes(this.active)) this.active = "general";
+    const awaited = this.awaited;
+    if (this.open && awaited && this.availableSections.includes(awaited.target)) {
+      this.awaited = undefined;
+      this.active = awaited.target;
+      this.window.scrollTo(
+        awaited.at && awaited.target === "project" ? awaited.at : awaited.target,
+        { reduceMotion: true },
+      );
+    }
     if (!this.publication.extensions.some((e) => e.id === this.detailId))
       this.detailId = undefined;
     this.reindex();

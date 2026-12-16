@@ -215,6 +215,29 @@ test("a turn's Remembered row opens Project at its memory notes", () => {
   expect(effects.at(-1)).toEqual(["scroll", { section: "general", reduceMotion: true }]);
   model.dispose();
 });
+test("opened cold from a Remembered row, Settings lands on Project's notes once the project arrives", () => {
+  // The window opens before its project is published (PMV-7 design review B2).
+  const { model, effects } = fixture();
+  model.show("project", "memory");
+  expect(model.active).toBe("general");
+  model.publish(publication({ revision: 2, project: { id: "p", name: "Fixture" } }));
+  expect(model.active).toBe("project");
+  expect(effects.at(-2)).toEqual(["scroll", { section: "memory", reduceMotion: true }]);
+  expect(effects.at(-1)).toEqual(["title", "project"]);
+  // Once shown, a later publication leaves the page where the person is.
+  model.select("general");
+  model.publish(publication({ revision: 3, project: { id: "p", name: "Fixture" } }));
+  expect(model.active).toBe("general");
+  model.dispose();
+});
+test("a page asked for before its project is dropped once the person picks another", () => {
+  const { model } = fixture();
+  model.show("project", "memory");
+  model.select("agents");
+  model.publish(publication({ revision: 2, project: { id: "p", name: "Fixture" } }));
+  expect(model.active).toBe("agents");
+  model.dispose();
+});
 test("Escape clears search, then closes detail, then window and restores editor focus", async () => {
   const { model, effects } = fixture({ extensions: [extension()] });
   model.show();
