@@ -1433,6 +1433,16 @@ fn the_reply_is_only_rows_that_say_it_whole() {
         settle(&["Done.", "Checking.", "Done."], "Done."),
         (vec![json!("Done.")], None)
     );
+    // Round three: a row's own spacing holds, so other wording is no reply.
+    assert_eq!(
+        settle(&["Title: “NOW HERE”"], "Title: “NOWHERE”"),
+        (vec![], Some(json!("Title: “NOWHERE”")))
+    );
+    // Between rows a space may be or not.
+    assert_eq!(
+        settle(&["First.", "Second."], "First. Second."),
+        (vec![json!("First."), json!("Second.")], None)
+    );
 }
 
 #[test]

@@ -398,14 +398,16 @@ impl Trace {
         }
         Ok(())
     }
-    /// The text rows holding a finished run's reply, whatever whitespace
-    /// separates them: the last row that is the reply whole, or else the
-    /// last run of rows streamed one after another that together are. None
-    /// when no row says it whole, even one that holds its words among
-    /// others ("Not ready." holds "ready."): the reply is then its own.
+    /// The text rows holding a finished run's reply: the last row that is
+    /// the reply whole, or else the last run of rows streamed one after
+    /// another that together are. Words count as words, however much
+    /// whitespace runs between them; where one row ends and the next
+    /// begins, a space may be or not. None when no row says it whole, even
+    /// one that holds its words among others ("Not ready." holds "ready.",
+    /// "NOW HERE" isn't "NOWHERE"): the reply is then its own.
     pub(crate) fn reply_rows(&self, reply: &str) -> Vec<String> {
-        let bare = |text: &str| text.split_whitespace().collect::<String>();
-        let reply = bare(reply);
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let reply = words(reply);
         if reply.is_empty() {
             return vec![];
         }
@@ -416,22 +418,35 @@ impl Trace {
             .iter()
             .map(|r| {
                 let text = (r.value["kind"] == "text")
-                    .then(|| answers.next().map(|text| bare(&text)))
+                    .then(|| answers.next().map(|text| words(&text)))
                     .flatten();
                 (r.id.clone(), text)
             })
             .collect();
+        let says = |run: &[(String, Option<String>)]| {
+            let mut rest = reply.as_str();
+            for (at, (_, text)) in run.iter().enumerate() {
+                if at > 0 {
+                    rest = rest.strip_prefix(' ').unwrap_or(rest);
+                }
+                match text.as_deref().and_then(|text| rest.strip_prefix(text)) {
+                    Some(after) => rest = after,
+                    None => return false,
+                }
+            }
+            rest.is_empty()
+        };
         for end in (0..rows.len()).rev() {
-            let mut joined = String::new();
+            let mut length = 0;
             for start in (0..=end).rev() {
                 let Some(text) = &rows[start].1 else {
                     break;
                 };
-                joined.insert_str(0, text);
-                if joined.len() > reply.len() {
+                length += text.len();
+                if length > reply.len() {
                     break;
                 }
-                if joined == reply {
+                if says(&rows[start..=end]) {
                     return rows[start..=end].iter().map(|(id, _)| id.clone()).collect();
                 }
             }
