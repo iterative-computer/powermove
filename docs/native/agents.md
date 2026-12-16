@@ -432,7 +432,10 @@ span and packs it. The app's `EngineHook::sound` (`span_sound` in
   run's grant, Pause), and its engine work stops when the script is stopped
   or runs out of time: a frame's render or decode and the wait for a
   window's extensions, not only the gaps between batches, and the sound
-  between blocks. With
+  between blocks. Cut off by the script's time, a watch hands back the
+  frames drawn by then, marked `partial` (`left` says how many weren't),
+  and no sound; cut off by its run ending (Stop, the grant taken back) it
+  fails, as before, since nothing reaches a run that ended. With
   Composition-only access no media read takes a file by path ("No shell,
   files or web").
 - **Trace.** The call's row reads "Watched IMG_6476.MOV 0:00–0:09 · 27 frames ·

@@ -510,11 +510,14 @@ pub fn sheet_columns(aspect: f64) -> usize {
 pub struct Seen {
     pub images: Vec<(Vec<f64>, Image)>,
     pub size: (u32, u32),
+    /// Stopped before every frame planned was drawn.
+    pub stopped: bool,
 }
 
 /// Renders (the composition) or decodes (a clip, media) the planned frames,
 /// one image a frame or four to a sheet, at most `images` of them; it stops
-/// when `stop` says so, the engine's drawing too.
+/// when `stop` says so, the engine's drawing too, with the frames drawn by
+/// then.
 pub fn frames(
     engine: &dyn EngineHook,
     target: &Target,
@@ -542,45 +545,67 @@ pub fn frames(
             let (w, h) = frame_size(picture, width);
             let count = plan.times.len().min(images);
             for batch in (0..count).collect::<Vec<_>>().chunks(FRAME_BATCH) {
-                stopped(stop)?;
+                if stop.now() {
+                    seen.stopped = true;
+                    break;
+                }
                 let times: Vec<f64> = batch.iter().map(|i| plan.times[*i]).collect();
-                let pngs: Vec<Image> = if target.kind == Kind::Composition {
-                    let out = engine.capture_snapshot_until(
-                        &CaptureRequest {
-                            project_id: snapshot.project_id.clone(),
-                            revision: snapshot.revision,
-                            times: times.clone(),
-                            width: w,
-                        },
-                        snapshot,
-                        stop,
-                    )?;
-                    out["images"]
-                        .as_array()
-                        .filter(|a| a.len() == times.len())
-                        .ok_or_else(|| Error::invalid("The composition did not render every frame watched."))?
-                        .iter()
-                        .map(|url| data_url(url.as_str().unwrap_or_default()))
-                        .collect::<Result<_>>()?
+                // Stopped, an engine hands back the frames it finished (in
+                // order), or fails.
+                let drawn: Result<Vec<Image>> = if target.kind == Kind::Composition {
+                    engine
+                        .capture_snapshot_until(
+                            &CaptureRequest {
+                                project_id: snapshot.project_id.clone(),
+                                revision: snapshot.revision,
+                                times: times.clone(),
+                                width: w,
+                            },
+                            snapshot,
+                            stop,
+                        )
+                        .and_then(|out| {
+                            out["images"]
+                                .as_array()
+                                .filter(|a| a.len() == times.len() || (stop.now() && a.len() < times.len()))
+                                .ok_or_else(|| Error::invalid("The composition did not render every frame watched."))?
+                                .iter()
+                                .map(|url| data_url(url.as_str().unwrap_or_default()))
+                                .collect()
+                        })
                 } else {
                     let source = target.source.clone().ok_or_else(|| Error::invalid("pm.watch: no media to read."))?;
-                    let images = engine.sample(&FrameRequest {
-                        request: target.request.clone(),
-                        source,
-                        frames: batch.iter().map(|i| cell(*i)).collect(),
-                        width: w,
-                        height: h,
-                        stop: stop.clone(),
-                    })?;
-                    if images.len() != times.len() {
-                        return Err(Error::invalid("The media did not decode every frame watched."));
-                    }
-                    images
+                    engine
+                        .sample(&FrameRequest {
+                            request: target.request.clone(),
+                            source,
+                            frames: batch.iter().map(|i| cell(*i)).collect(),
+                            width: w,
+                            height: h,
+                            stop: stop.clone(),
+                        })
+                        .and_then(|images| {
+                            if images.len() == times.len() || (stop.now() && images.len() < times.len()) {
+                                Ok(images)
+                            } else {
+                                Err(Error::invalid("The media did not decode every frame watched."))
+                            }
+                        })
+                };
+                let cut = stop.now();
+                let pngs = match drawn {
+                    Ok(pngs) => pngs,
+                    Err(_) if cut => vec![],
+                    Err(e) => return Err(e),
                 };
                 for (t, png) in times.iter().zip(pngs) {
                     let (jpeg, size) = to_jpeg(&png)?;
                     seen.size = size;
                     seen.images.push((vec![*t], jpeg));
+                }
+                if cut {
+                    seen.stopped = true;
+                    break;
                 }
             }
         }
@@ -594,7 +619,10 @@ pub fn frames(
                     if seen.images.len() >= images {
                         break 'sheets;
                     }
-                    stopped(stop)?;
+                    if stop.now() {
+                        seen.stopped = true;
+                        break 'sheets;
+                    }
                     let left = &chunk[from..];
                     let mut sheet = media_tools::plan_sheet(left.len(), aspect, Some(sheet_columns(aspect).min(left.len())));
                     if let Some(w) = width.filter(|w| *w < sheet.cell_width) {
@@ -610,15 +638,27 @@ pub fn frames(
                         plan: sheet,
                         stop: stop.clone(),
                     };
-                    let (png, done) = if target.kind == Kind::Composition {
-                        let out = engine.composition_sheet(&request)?;
-                        (out.image, out.completed.clamp(1, left.len()))
+                    let drawn = if target.kind == Kind::Composition {
+                        engine.composition_sheet(&request).map(|out| (out.image, out.completed.clamp(1, left.len())))
                     } else {
-                        (engine.sheet(&request)?, left.len())
+                        engine.sheet(&request).map(|image| (image, left.len()))
+                    };
+                    let cut = stop.now();
+                    let (png, done) = match drawn {
+                        Ok(drawn) => drawn,
+                        Err(_) if cut => {
+                            seen.stopped = true;
+                            break 'sheets;
+                        }
+                        Err(e) => return Err(e),
                     };
                     let (jpeg, _) = to_jpeg(&png)?;
                     seen.images.push((left[..done].to_vec(), jpeg));
                     from += done;
+                    if cut {
+                        seen.stopped = true;
+                        break 'sheets;
+                    }
                 }
             }
         }
@@ -648,6 +688,9 @@ fn clip_sources(target: &Target, times: &[f64]) -> Result<Vec<f64>> {
         .collect()
 }
 
+/// Why a watch stopped mid-way hands back no sound.
+const STOPPED_SOUND: &str = "the watch was stopped (the script's Stop or its time) before it finished, so it hands back no sound";
+
 /// An error when the script was stopped or ran out of time.
 fn stopped(stop: &Stop) -> Result<()> {
     if stop.now() {
@@ -655,6 +698,7 @@ fn stopped(stop: &Stop) -> Result<()> {
     }
     Ok(())
 }
+
 
 /// The image in a `data:image/…;base64,` URL.
 fn data_url(url: &str) -> Result<Image> {
@@ -1072,9 +1116,14 @@ pub fn watch(
     } else {
         frames(engine, &target, &plan, viewer.layout, ask.width, images, stop)?
     };
+    // Stopped (the script's Stop, its time running out) after it began: it
+    // hands back what it took by then, marked partial.
+    let mut cut_off = seen.stopped;
     let drawn: usize = seen.images.iter().map(|(t, _)| t.len()).sum();
     if drawn < plan.times.len() {
-        let whose = if room.images < viewer.layout.images_cap() {
+        let whose = if seen.stopped {
+            "the script was stopped or ran out of time while it watched".into()
+        } else if room.images < viewer.layout.images_cap() {
             format!(
                 "this script's result holds no more images (at most {SCRIPT_SHEETS_MAX} sheets from its watches and 16 images in all, pm.show's included); watch the rest in the next script"
             )
@@ -1106,11 +1155,16 @@ pub fn watch(
         no_sound = Some("sound: false was asked".into());
     } else if let Some(why) = &target.silent {
         no_sound = Some(why.clone());
+    } else if cut_off || stop.now() {
+        cut_off = true;
+        no_sound = Some(STOPPED_SOUND.into());
     } else {
-        stopped(stop)?;
         let listened = listen(engine, &target, &plan, stop);
-        stopped(stop)?;
+        if stop.now() {
+            cut_off = true;
+        }
         match listened {
+            _ if cut_off => no_sound = Some(STOPPED_SOUND.into()),
             // Whether there is sound is the mix's to say: one that sounds
             // where the mixer names none of its clips is still heard.
             Ok(s) if s.voices.is_empty() && target.kind != Kind::Media && !sounds(&s) => {
@@ -1203,11 +1257,13 @@ pub fn watch(
         None if unread && target.kind != Kind::Composition => fallback_voices(&target, &plan),
         None => vec![],
     };
-    if !voices.is_empty() {
+    if cut_off {
+        transcript_note = Some("what was said wasn't read: the watch was stopped".into());
+    } else if !voices.is_empty() {
         let speechless = sound.as_ref().is_some_and(|s| s.speech.is_empty()) && span >= VOICE_WINDOW;
         let wait = (viewer.reads || !heard_whole) && !speechless;
         let heard = said(&target, &plan, &voices, ears, wait);
-        stopped(stop)?;
+        cut_off |= stop.now();
         match heard {
             Ok((words, note)) => {
                 transcript = lines(&words, plan.start, plan.end);
@@ -1231,6 +1287,9 @@ pub fn watch(
         ));
     }
 
+    if cut_off && audio.take().is_some() {
+        no_sound = Some(STOPPED_SOUND.into());
+    }
     let heard = if audio.is_some() {
         "sound"
     } else if !transcript.is_empty() {
@@ -1265,6 +1324,9 @@ pub fn watch(
     });
     if let Some(note) = &transcript_note {
         summary["transcriptNote"] = json!(note);
+    }
+    if cut_off {
+        summary["partial"] = json!(true);
     }
     if let Some((_, seconds)) = &audio {
         summary["audio"] = json!({"seconds": (seconds * 1000.).round() / 1000., "rate": SOUND_RATE, "format": "wav"});
@@ -1978,8 +2040,9 @@ mod tests {
             Stop::new(move || halt.load(std::sync::atomic::Ordering::Acquire))
         };
         let mut ears = Asked::default();
-        let watched = watch(&Talk(halt), &frozen, &json!({"assetId": "talk", "end": 10}), &viewer, Room::script(Layout::Sheets), &mut ears, &stop);
-        assert!(watched.is_err(), "{:?}", watched.map(|w| w.summary));
+        let watched = watch(&Talk(halt), &frozen, &json!({"assetId": "talk", "end": 10}), &viewer, Room::script(Layout::Sheets), &mut ears, &stop).unwrap();
+        assert_eq!(watched.summary["partial"], true, "{}", watched.summary);
+        assert_eq!(watched.summary["heard"], "nothing", "{}", watched.summary);
         assert_eq!(ears.0, 0, "no transcription started or read after Stop");
     }
 

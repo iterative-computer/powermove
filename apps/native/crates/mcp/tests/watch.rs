@@ -43,6 +43,8 @@ struct Footage {
     /// How long a slow sound took to be stopped.
     stopped_after: Mutex<Option<Duration>>,
     stalled: AtomicBool,
+    /// Draws a stalled one finishes before it stalls.
+    stall_after: std::sync::atomic::AtomicUsize,
     /// How long each stalled draw took to be stopped.
     stalls: Mutex<Vec<Duration>>,
     unnamed: AtomicBool,
@@ -59,9 +61,10 @@ fn png(width: u32, height: u32) -> String {
 impl Footage {
     /// Whether a draw stalled: it waited for its stop (12 s at most).
     fn stall(&self, stop: &Stop) -> bool {
-        if !self.stalled.load(Ordering::Relaxed) {
+        if !self.stalled.load(Ordering::Relaxed) || self.stall_after.fetch_sub(1, Ordering::Relaxed) > 0 {
             return false;
         }
+        self.stall_after.store(0, Ordering::Relaxed);
         let began = Instant::now();
         while !stop.now() && began.elapsed() < Duration::from_secs(12) {
             std::thread::sleep(Duration::from_millis(10));
@@ -83,12 +86,13 @@ impl EngineHook for Footage {
         let data = png(r.width, r.width * 9 / 16);
         Ok(json!({"images": r.times.iter().map(|_| format!("data:image/png;base64,{data}")).collect::<Vec<_>>()}))
     }
-    /// Stalled, it draws nothing until it is stopped.
+    /// Stalled, the frames of the first half of its times are finished.
     fn capture_snapshot_until(&self, r: &CaptureRequest, p: &FrozenProject, stop: &Stop) -> Result<Value> {
+        let mut r = r.clone();
         if self.stall(stop) {
-            return Err(Error::invalid("The frames were stopped."));
+            r.times.truncate(r.times.len() / 2);
         }
-        self.capture_snapshot(r, p)
+        self.capture_snapshot(&r, p)
     }
     fn resolve_media(&self, r: &MediaRequest) -> Result<MediaSource> {
         let asset = r.asset.clone().unwrap();
@@ -817,6 +821,26 @@ fn a_watch_stops_with_its_script_while_it_draws() {
         assert!(stalls[0] < Duration::from_secs(6), "{of} ({}): the draw was stopped after {:?}", client.0, stalls[0]);
         assert!(began.elapsed() < Duration::from_secs(10), "{of} ({}): {:?}", client.0, began.elapsed());
     }
+}
+
+/// A watch cut off by its script's time hands back what it drew by then,
+/// marked partial: the frames of the batches it finished and those the
+/// engine finished of the one it was drawing, and no sound.
+#[test]
+fn a_watch_cut_off_hands_back_what_it_drew() {
+    let f = Fixture::new(None);
+    f.engine.stalled.store(true, Ordering::Relaxed);
+    f.engine.stall_after.store(1, Ordering::Relaxed);
+    let mut s = f.session(Some(CODEX));
+    let began = Instant::now();
+    let out = s.call("run_script", json!({"script": "return await pm.watch(\"composition\", { start: 0, end: 12 });", "timeoutSeconds": 2}));
+    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+    let content = out["content"].as_array().unwrap();
+    assert_eq!(of_type(content, "image").len(), 16 + 8, "the first batch, and half the second");
+    assert!(of_type(content, "audio").is_empty());
+    let digest = content.iter().filter_map(|c| c["text"].as_str()).find(|t| t.starts_with("Watched Main")).expect("the watch's digest");
+    assert!(digest.contains("12 of 36 frames: the script was stopped or ran out of time while it watched"), "{digest}");
+    assert!(digest.contains("before it finished, so it hands back no sound"), "{digest}");
 }
 
 /// A short span is never called speechless (no 1.6 s window of the voice

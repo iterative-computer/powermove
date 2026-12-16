@@ -790,6 +790,13 @@ impl McpSession {
             }
         };
         let watched = match watched {
+            // Cut off by its run ending (Stop, the grant taken back, the
+            // connection gone): nothing is handed to a run that ended. Cut
+            // off by the script's time, it hands back what it took.
+            Ok(Ok(watched)) if watched.summary["partial"] == true && self.run_stop().now() => {
+                give_back(taken.get());
+                return Err(Error::invalid("pm.watch stopped: the script was stopped or ran out of time."));
+            }
             Ok(Ok(watched)) => watched,
             Ok(Err(error)) => {
                 give_back(taken.get());
