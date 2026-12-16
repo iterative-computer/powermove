@@ -44,6 +44,7 @@ PREVIEW_FILLS = (
     ["extended-srgb:0.23529,0.20784,0.60784,1.00000", "extended-srgb:0.11765,0.09804,0.36078,1.00000"],
 )
 UTI = "com.zellzoi.powermove.project"
+STORYBOARD_UTI = "com.zellzoi.powermove.storyboard"
 MACHO = {bytes.fromhex(m) for m in (
     "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca"
 )}
@@ -130,12 +131,22 @@ def info(channel, version, build, sparkle_feed=None, sparkle_key=None, bundle_id
             "CFBundleTypeExtensions": ["pmv"], "LSItemContentTypes": [UTI],
             "CFBundleTypeMIMETypes": ["application/vnd.powermove.project"],
             "CFBundleTypeIconFile": "document.icns", "LSTypeIsPackage": False,
+        }, {
+            "CFBundleTypeName": "Powermove Storyboard", "CFBundleTypeRole": "Editor",
+            "CFBundleTypeExtensions": ["pmstoryboard"], "LSItemContentTypes": [STORYBOARD_UTI],
+            "CFBundleTypeMIMETypes": ["application/vnd.powermove.storyboard+json"],
+            "CFBundleTypeIconFile": "document.icns", "LSTypeIsPackage": False,
         }]
         value["UTExportedTypeDeclarations"] = [{
             "UTTypeIdentifier": UTI, "UTTypeConformsTo": ["public.data"],
             "UTTypeDescription": "Powermove Project", "UTTypeIconFile": "document.icns",
             "UTTypeTagSpecification": {"public.filename-extension": ["pmv"],
                                        "public.mime-type": "application/vnd.powermove.project"},
+        }, {
+            "UTTypeIdentifier": STORYBOARD_UTI, "UTTypeConformsTo": ["public.json"],
+            "UTTypeDescription": "Powermove Storyboard", "UTTypeIconFile": "document.icns",
+            "UTTypeTagSpecification": {"public.filename-extension": ["pmstoryboard"],
+                                       "public.mime-type": "application/vnd.powermove.storyboard+json"},
         }]
     if sparkle_feed:
         # Sparkle checks once a day without asking first and, unless the person
