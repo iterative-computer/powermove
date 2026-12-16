@@ -182,6 +182,29 @@ fn cancelling_a_chatgpt_image_interrupts_its_turn() {
 }
 
 #[test]
+fn signing_out_of_chatgpt_ends_its_image_turn() {
+    let profile = Temp::new();
+    let env = Environment {
+        secrets: Some(Arc::new(pm_agents::edge::MemorySecrets::default())),
+        ..chatgpt(&profile, "slow")
+    };
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(500));
+        pm_agents::codex_auth::identity_changed();
+    });
+    let started = Instant::now();
+    let failure = imagegen::generate(&env, &kite(), &AtomicBool::new(false)).unwrap_err();
+    assert_eq!(failure.code, Code::SignedOut);
+    assert!(failure.reason.contains("sign-in changed"), "{}", failure.reason);
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert!(
+        read(&profile)
+            .iter()
+            .any(|m| m["method"] == "turn/interrupt")
+    );
+}
+
+#[test]
 fn without_codex_chatgpt_asks_to_sign_in() {
     let profile = Temp::new();
     let env = Environment {
