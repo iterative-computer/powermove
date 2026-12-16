@@ -154,8 +154,9 @@ pub trait StoryboardHost: Send + Sync {
     /// audio, in?, out?, frame?, url?, download?}]`. A YouTube element not
     /// downloaded yet has no path and says why in `download`.
     fn footage(&self, board: &Board) -> Result<Value>;
-    /// The board in arrow order: `[{element, type, name?, frame?, next: [ids]}]`,
-    /// frames as units and ties in reading order.
+    /// The order a reader follows, as the document's flow gives it:
+    /// `{order: [ids], steps: [{id, contents: [ids], next: [{to, arrow,
+    /// label?}], connected}]}`, frames as steps and ties in reading order.
     fn flow(&self, board: &Board) -> Result<Value>;
     /// A concise outline for an agent: frames, footage, text and open
     /// comments in flow order.
@@ -229,6 +230,18 @@ pub fn tools() -> Vec<Value> {
     ]
 }
 
+/// A comment or reply op as the agent wrote it: its author is always the
+/// agent, whoever the op names.
+fn signed(op: &Value, author: &Author) -> Value {
+    let mut op = op.clone();
+    if matches!(op["op"].as_str(), Some("comment" | "reply"))
+        && let Some(fields) = op.as_object_mut()
+    {
+        fields.insert("author".into(), author.to_value());
+    }
+    op
+}
+
 /// Answers one storyboard tool for a session: `linked` is the board its
 /// project was made from, `author` the agent's name. `storyboard_view`
 /// answers MCP content parts (its facts, then the PNG); the others JSON.
@@ -273,8 +286,13 @@ pub fn call(
             ]))
         }
         "storyboard_edit" => {
-            let ops = args["ops"].as_array().map_or(&[][..], Vec::as_slice);
-            host.edit(&board, ops, author)
+            let ops: Vec<Value> = args["ops"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .map(|op| signed(op, author))
+                .collect();
+            host.edit(&board, &ops, author)
         }
         "storyboard_comment" => {
             let text = args["text"].as_str();
@@ -561,6 +579,31 @@ mod tests {
         )
         .unwrap_err();
         assert!(empty.message.contains("above 0"), "{}", empty.message);
+    }
+
+    #[test]
+    fn comment_and_reply_ops_in_an_edit_are_always_signed_by_the_agent() {
+        let host = Fake::default();
+        call(
+            &host,
+            "storyboard_edit",
+            &json!({"ops": [
+                {"op": "comment", "on": {"x": 10, "y": 20}, "text": "Open on this?"},
+                {"op": "reply", "comment": "C0mm3nt1", "text": "Yes.", "author": {"kind": "person", "name": "Jude"}},
+                {"op": "rename", "name": "ENT"}
+            ]}),
+            None,
+            &codex(),
+        )
+        .unwrap();
+        assert_eq!(
+            host.last()["ops"],
+            json!([
+                {"op": "comment", "on": {"x": 10, "y": 20}, "text": "Open on this?", "author": {"kind": "agent", "name": "Codex"}},
+                {"op": "reply", "comment": "C0mm3nt1", "text": "Yes.", "author": {"kind": "agent", "name": "Codex"}},
+                {"op": "rename", "name": "ENT"}
+            ])
+        );
     }
 
     #[test]

@@ -866,7 +866,7 @@ declare namespace pm {
     /** A concise outline for deciding the edit: frames, footage, text and open comments in flow order. */
     function describe(options?: StoryboardOptions): Promise<string>;
     /** Elements in arrow order (a frame and its contents as one unit, ties in reading order). */
-    function flow(options?: StoryboardOptions): Promise<StoryboardFlowItem[]>;
+    function flow(options?: StoryboardOptions): Promise<StoryboardFlow>;
     /** Every footage element and YouTube download in flow order, with its absolute file and media facts: import these (pm.media.add) and watch and listen to them (pm.media.understand) before you cut. A download not ready has a null path. */
     function footage(options?: StoryboardOptions): Promise<StoryboardFootage[]>;
     /** See the board as the person does: the whole board, one frame, one element or a region [x, y, w, h] in canvas units, at most `width` pixels wide (default 1600). pm.show the frame to look at it. */
@@ -1926,7 +1926,7 @@ interface StoryboardDocument {
   created: string;
   modified: string;
   /** The storyboard's AI, which a project made from it runs on. */
-  model: { provider: "aero" | "chatgpt" | "claude"; model: string; label?: string; effort?: string; image?: string };
+  model?: { provider: StoryboardProvider; model: string; label?: string; effort?: string; image?: string };
   view: { x: number; y: number; zoom: number };
   elements: StoryboardElement[];
   comments: StoryboardComment[];
@@ -1937,11 +1937,12 @@ interface StoryboardBox { x: number; y: number; w: number; h: number }
 interface StoryboardCommon { id: string; frame?: string; name?: string; locked?: boolean }
 /** An arrow's end: on an element's side ("auto" picks the nearest), or a free point. */
 type StoryboardEnd = { element: string; side?: "top" | "right" | "bottom" | "left" | "auto" } | { x: number; y: number };
+type StoryboardProvider = "aero" | "chatgpt" | "claude";
 type StoryboardNoteColor = "yellow" | "orange" | "pink" | "violet" | "blue" | "green" | "gray";
 type StoryboardElement = StoryboardCommon & (
   /** A clip: in/out/poster in source seconds. */
   | (StoryboardBox & { type: "footage"; media: StoryboardMedia; in?: Seconds; out?: Seconds; poster?: Seconds; muted?: boolean })
-  | (StoryboardBox & { type: "image"; media: StoryboardMedia; generated?: { prompt: string; model: string; provider: string; from?: string; at: string } })
+  | (StoryboardBox & { type: "image"; media: StoryboardMedia; generated?: { prompt: string; model: string; provider: StoryboardProvider; from?: string; at: string } })
   /** A YouTube video; `media` once downloaded (download "ready"). */
   | (StoryboardBox & { type: "youtube"; url: string; video: string; title?: string; channel?: string; duration?: Seconds; thumbnail?: string; media?: StoryboardMedia; download: "none" | "downloading" | "ready" | "failed" })
   | (StoryboardBox & { type: "html"; media: { path: string }; viewport: { w: number; h: number }; snapshot?: string })
@@ -1973,8 +1974,11 @@ type StoryboardOp =
   | { op: "frame"; ids: readonly string[]; frame: string | null }
   | { op: "comment"; on: StoryboardCommentAnchor; text: string }
   | { op: "reply"; comment: string; text: string }
-  | { op: "resolve"; comment: string; resolved: boolean }
+  | { op: "resolve"; comment: string; resolved?: boolean }
+  /** Moves a thread's pin. */
+  | { op: "anchor"; comment: string; on: StoryboardCommentAnchor }
   | { op: "rename"; name: string };
 interface StoryboardEdited { applied: number; touched: string[]; undo: string }
-interface StoryboardFlowItem { element: string; type: StoryboardElement["type"]; name?: string; frame?: string; next: string[] }
+/** The order a reader follows: along the arrows, then top to bottom and left to right. `order` is every element but arrows; `steps` are the frames and the elements in no frame, each with its contents and the arrows leading on. */
+interface StoryboardFlow { order: string[]; steps: { id: string; contents: string[]; next: { to: string; arrow: string; label?: string }[]; connected: boolean }[] }
 interface StoryboardFootage { element: string; type: "footage" | "youtube"; path: string | null; duration?: Seconds; width?: number; height?: number; fps?: number; audio?: boolean; in?: Seconds; out?: Seconds; frame?: string; url?: string; download?: "none" | "downloading" | "ready" | "failed" }
