@@ -6,7 +6,7 @@
    once, ever. Then the hold becomes the spend:
    - the provider reported its usage: its exact cost, never more than the hold (a report past it is charged at the
      hold, logged and reported: the bounds on reference images and thinking are assumptions, not the provider's);
-   - a definitive refusal (a 4xx before any work, per the provider's API) without usage: nothing;
+   - a definitive refusal (a 4xx before any work, per the provider's API) or a content block, without usage: nothing;
    - anything else (a 5xx, a cut connection, the deadline, an object that died mid-call): the whole hold, marked
      estimated. A hold that never settles is swept into that spend after HOLD_TTL_MS (billing/ledger.ts). */
 import { and, eq, inArray, sql } from 'drizzle-orm';

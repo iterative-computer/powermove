@@ -175,8 +175,8 @@ export function providerRequest(job: ImageJob, endpoint: Endpoint, safetyId: str
 export interface GeneratedImage { data: string; mime: ImageType; width: number; height: number }
 /** What a provider call came to, by how it is billed:
     - `image`: the image, billed at its reported usage (at the hold without a report);
-    - `answered`: a definitive answer without an image (a refusal before any work, a content block, no image):
-      billed at its reported usage, or nothing without one;
+    - `answered`: a definitive answer without an image (a refusal before any work, a content block, no image with
+      its usage reported): billed at its reported usage, or nothing without one;
     - `failed`: an outcome that says nothing of the provider's work (a 5xx, a cut connection, the deadline):
       billed at the hold. */
 export type CallResult =
@@ -284,9 +284,10 @@ export async function readAnswer(provider: ImageProvider, response: Response): P
   const blocked = identifier(body?.promptFeedback?.blockReason);
   const finish = identifier(candidate?.finishReason);
   const why = blocked ?? finish;
-  const error = why && GOOGLE_POLICY.has(why) ? providerErrors.policy(blocked ? 'input' : why.startsWith('IMAGE_') ? 'output' : null, { ...detail, providerCode: why })
+  const policy = why !== null && GOOGLE_POLICY.has(why);
+  const error = policy ? providerErrors.policy(blocked ? 'input' : why.startsWith('IMAGE_') ? 'output' : null, { ...detail, providerCode: why })
     : providerErrors.noImage({ ...detail, ...(why && { providerCode: why }) });
-  return usage ? { kind: 'answered', error, usage } : { kind: 'failed', error };
+  return usage || blocked || policy ? { kind: 'answered', error, usage } : { kind: 'failed', error };
 }
 
 /** An image error's answer: `{"error": {"code", "reason", "retryAfter"?, "detail"?}}`, the retry time in the body as

@@ -32,11 +32,13 @@ export interface SimulatorRequest { provider: 'openai' | 'anthropic'; body: Reco
 export interface Script { start?: Record<string, unknown>; delta?: Record<string, unknown>; usage?: Record<string, unknown>; fail?: 'http' | 'http500' | 'http429' | 'error' | 'cut' | 'failed' | 'cut-after-delta' | 'stall' }
 /** One scripted image answer. `fail`: 'http400' refuses the request (a malformed one), 'moderation' refuses it by
     content policy (OpenAI's moderation_blocked; Gemini's prompt block), 'http401' and 'http429' (Retry-After: 7)
-    refuse the Worker's key or quota, 'http500' fails, 'no-image' answers without an image, 'garbage' answers non-JSON.
+    refuse the Worker's key or quota, 'http500' fails, 'no-image' answers without an image, 'blocked' answers a
+    candidate Gemini stopped, without content, 'garbage' answers non-JSON. `reason` is Gemini's: the prompt's block
+    reason for 'moderation' (PROHIBITED_CONTENT if none), the candidate's finish reason for 'blocked' (SAFETY if none).
     `delayMs` holds the answer back (until the client hangs up). `usage` replaces the reported usage (null reports
     none). `jpeg` answers a JPEG header (dimensions only, for tests); `noise` a PNG as large as a real one.
     `revisedPrompt` is OpenAI's rewrite. */
-export interface ImageScript { fail?: 'http400' | 'http401' | 'http429' | 'http500' | 'moderation' | 'no-image' | 'garbage'; delayMs?: number; usage?: Record<string, unknown> | null; jpeg?: boolean; noise?: boolean; revisedPrompt?: string }
+export interface ImageScript { fail?: 'http400' | 'http401' | 'http429' | 'http500' | 'moderation' | 'no-image' | 'blocked' | 'garbage'; reason?: string; delayMs?: number; usage?: Record<string, unknown> | null; jpeg?: boolean; noise?: boolean; revisedPrompt?: string }
 export interface ImageCall { provider: 'openai' | 'google'; path: string; body: Record<string, any>; headers: Record<string, string> }
 export interface Simulator {
   url: string;
@@ -181,9 +183,10 @@ export function startAiSimulator(options: { port?: number } = {}): Simulator {
     const size = body.generationConfig?.imageConfig?.imageSize ?? '1K';
     const imageTokens = model?.imageTokens?.[size as '1K'] ?? 1120;
     const prompt = { promptTokenCount: text + 1_088 * images, promptTokensDetails: [{ modality: 'TEXT', tokenCount: text }, ...(images ? [{ modality: 'IMAGE', tokenCount: 1_088 * images }] : [])] };
-    if (script.fail === 'moderation') return Response.json({ promptFeedback: { blockReason: 'PROHIBITED_CONTENT' }, usageMetadata: script.usage ?? { ...prompt, totalTokenCount: prompt.promptTokenCount } });
+    if (script.fail === 'moderation') return Response.json({ promptFeedback: { blockReason: script.reason ?? 'PROHIBITED_CONTENT' }, ...(script.usage !== null && { usageMetadata: script.usage ?? { ...prompt, totalTokenCount: prompt.promptTokenCount } }) });
     const usage = script.usage === null ? undefined : script.usage ?? { ...prompt, candidatesTokenCount: imageTokens + 12, candidatesTokensDetails: [{ modality: 'IMAGE', tokenCount: imageTokens }, { modality: 'TEXT', tokenCount: 12 }], thoughtsTokenCount: 320, totalTokenCount: prompt.promptTokenCount + imageTokens + 12 + 320 };
     if (script.fail === 'no-image') return Response.json({ candidates: [{ content: { role: 'model', parts: [{ text: 'I can’t draw that one.' }] }, finishReason: 'NO_IMAGE', index: 0 }], ...(usage && { usageMetadata: usage }) });
+    if (script.fail === 'blocked') return Response.json({ candidates: [{ finishReason: script.reason ?? 'SAFETY', index: 0 }], ...(usage && { usageMetadata: usage }) });
     const [width, height] = googlePixels(body.generationConfig?.imageConfig?.aspectRatio ?? '1:1', size);
     const final = script.jpeg ? { mimeType: 'image/jpeg', data: base64(jpegHeader(width, height)) } : { mimeType: 'image/png', data: base64(script.noise ? noisyPng(width, height) : stripedPng(width, height)) };
     return Response.json({

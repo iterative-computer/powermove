@@ -222,9 +222,11 @@ second image or a second charge.
 Before the provider is called, the most the image can cost is held. That
 covers the prompt, the references, the size and quality, and Nano Banana's
 thinking. The image then costs what the provider reports, never more than the
-hold. A refusal that did no work costs nothing. A failure whose outcome is
-unknown costs the whole hold: a provider 5xx, the deadline, or an interrupted
-call. An account runs at most 4 images at once; chat has its own limit.
+hold. A refusal that did no work costs nothing. A content-policy block costs
+what the provider reports for it, or nothing without a report. A failure whose
+outcome is unknown costs the whole hold: a provider 5xx, the deadline, or an
+interrupted call. An account runs at most 4 images at once; chat has its own
+limit.
 
 ### Image errors
 

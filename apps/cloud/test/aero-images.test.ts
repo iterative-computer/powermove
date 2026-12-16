@@ -478,6 +478,56 @@ test('what a call costs when it fails: nothing for a refusal, its usage when rep
     } finally { await s.stop(); }
   }));
 
+test('a provider’s block costs the usage it reports, or nothing without a report, never the hold; a failure still costs the hold', async () =>
+  withData(async (data) => {
+    const s = await stack(data);
+    try {
+      await subscribe(s);
+      const prompt = 'A castle on a hill';
+      const policy = {
+        prompt: 'The image model refused this prompt or its reference images (content policy). Change them and try again.',
+        image: 'The image model blocked the image it made (content policy). Change the prompt and try again.',
+        request: 'The image model refused this request (content policy). Change the prompt or the reference images and try again.',
+      };
+      const attempt = async (script: ImageScript) => {
+        s.ai.imageQueue.push(script);
+        const id = newId();
+        const r = await post(s, { model: 'nano-banana-3', prompt, quality: 'low' }, id);
+        return { status: r.status, error: (await r.json() as any).error, row: (await rowOf(data, s, id))! };
+      };
+      // Gemini's prompt block without usage: 422 content_policy, billed nothing.
+      let a = await attempt({ fail: 'moderation', usage: null });
+      expect(a.status).toBe(422);
+      expect(a.error).toEqual({ code: 'content_policy', reason: policy.prompt, detail: { cause: 'content_policy', provider: 'google', status: 200, providerCode: 'PROHIBITED_CONTENT' } });
+      expect(a.row).toMatchObject({ kind: 'spend', costNanoUsd: 0, usageSource: 'none', estimated: false });
+      // A prompt blocked for another reason (Gemini's OTHER): no image, billed nothing.
+      a = await attempt({ fail: 'moderation', reason: 'OTHER', usage: null });
+      expect(a.status).toBe(502);
+      expect(a.error).toEqual({ code: 'provider_error', reason: 'The image model didn’t return an image. Try a different prompt or another model.', detail: { cause: 'no_image', provider: 'google', status: 200, providerCode: 'OTHER' } });
+      expect(a.row).toMatchObject({ kind: 'spend', costNanoUsd: 0, usageSource: 'none', estimated: false });
+      // A candidate stopped by the content policy, without an image or usage: 422 content_policy, billed nothing.
+      for (const [reason, says] of [['SAFETY', 'request'], ['PROHIBITED_CONTENT', 'request'], ['BLOCKLIST', 'request'], ['RECITATION', 'request'], ['SPII', 'request'], ['IMAGE_SAFETY', 'image'], ['IMAGE_PROHIBITED_CONTENT', 'image'], ['IMAGE_RECITATION', 'image']] as const) {
+        a = await attempt({ fail: 'blocked', reason, usage: null });
+        expect(a.status).toBe(422);
+        expect(a.error).toEqual({ code: 'content_policy', reason: policy[says], detail: { cause: 'content_policy', provider: 'google', status: 200, providerCode: reason } });
+        expect(a.row).toMatchObject({ kind: 'spend', costNanoUsd: 0, usageSource: 'none', estimated: false });
+      }
+      // With its usage reported, a blocked candidate is billed that usage.
+      a = await attempt({ fail: 'blocked', reason: 'IMAGE_SAFETY' });
+      expect(a.status).toBe(422);
+      expect(a.row).toMatchObject({ kind: 'spend', costNanoUsd: tokens(prompt) * 1_500 + (320 + 12) * 7_500 + 1_120 * 30_000, usageSource: 'reported', estimated: false });
+      // A 5xx and an answer that isn't JSON: the whole hold, marked estimated.
+      for (const [script, cause] of [[{ fail: 'http500' }, 'provider_failed'], [{ fail: 'garbage' }, 'no_image']] as const) {
+        a = await attempt(script);
+        expect(a.status).toBe(502);
+        expect(a.error.detail.cause).toBe(cause);
+        expect(a.row).toMatchObject({ kind: 'spend', usageSource: 'hold', estimated: true });
+        expect(a.row.costNanoUsd).toBe(a.row.holdNanoUsd!);
+      }
+      expect(s.ai.imageCalls).toHaveLength(13);
+    } finally { await s.stop(); }
+  }));
+
 test('an image object that dies mid-call: a repeat bills the whole hold once and answers interrupted; one that never sent bills nothing', async () =>
   withData(async (data) => {
     const s = await stack(data);
