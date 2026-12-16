@@ -56,12 +56,20 @@ const ACCOUNT_MENU: [Option<(&str, &str)>; 4] = [
     None,
     Some(("Sign Out", "cloudSignOut")),
 ];
+/// The header's Create menu: label and command. Each row shows the key
+/// its command has in the menu bar.
+const CREATE_MENU: [(&str, &str); 2] = [
+    ("New Project", "newProject"),
+    ("New Storyboard", "newStoryboard"),
+];
 /// A menu opened from one of Home's buttons: always the system's (NSMenu),
 /// hanging from its button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Menu {
     Sort,
     Account,
+    /// The header's Create button: a new project or a new storyboard.
+    Create,
     /// A card's "more" button: the actions of `menu_row`, as its
     /// right-click menu lists them.
     Row,
@@ -174,10 +182,10 @@ pub struct ProjectLibrary {
     /// Every shown card's title (`fit_title` tells apart those a cut makes alike).
     titles: Vec<String>,
     search: Option<Entity<NativeControl>>,
-    /// Open File and New Project, the system's plain push buttons (no
-    /// glass). The rest of the header is drawn.
+    /// Open File and Create, the system's plain push buttons (no glass).
+    /// The rest of the header is drawn.
     open_file: Option<Entity<NativeControl>>,
-    new_project: Option<Entity<NativeControl>>,
+    create: Option<Entity<NativeControl>>,
     /// The project this window shows (its card reads Active).
     pub active: Option<String>,
     /// The open last announced to the window (`Outbound::Opening`).
@@ -288,7 +296,7 @@ impl ProjectLibrary {
             titles: Vec::new(),
             search: None,
             open_file: None,
-            new_project: None,
+            create: None,
             active: None,
             announced_open: None,
             columns: 1,
@@ -1037,7 +1045,7 @@ impl ProjectLibrary {
         };
         let place = match menu {
             Menu::Account => crate::v4_native::Place::Above(control),
-            Menu::Sort | Menu::Row => crate::v4_native::Place::Below(control),
+            Menu::Sort | Menu::Row | Menu::Create => crate::v4_native::Place::Below(control),
         };
         let options: Vec<Value> = match menu {
             Menu::Sort => [Sort::Recent, Sort::Name]
@@ -1050,6 +1058,10 @@ impl ProjectLibrary {
                     Some((label, command)) => json!({"label": label, "id": command}),
                     None => json!({"separator": true}),
                 })
+                .collect(),
+            Menu::Create => CREATE_MENU
+                .iter()
+                .map(|(label, command)| json!({"label": label, "id": command}))
                 .collect(),
             Menu::Row => self
                 .row_actions()
@@ -1111,6 +1123,11 @@ impl ProjectLibrary {
             }
             Menu::Account => {
                 if let Some(Some((_, command))) = ACCOUNT_MENU.get(index) {
+                    (self.sink)(Outbound::Command(command), cx);
+                }
+            }
+            Menu::Create => {
+                if let Some((_, command)) = CREATE_MENU.get(index) {
                     (self.sink)(Outbound::Command(command), cx);
                 }
             }
@@ -2079,7 +2096,7 @@ impl Render for ProjectLibrary {
             .or_else(|| self.notice.clone());
         // Newer work in the original app: one quiet line, never in the way.
         let recent = opening.is_none() && crate::recent_work::newer();
-        if self.new_project.is_none() && pm_shell::text::available(window) {
+        if self.create.is_none() && pm_shell::text::available(window) {
             let mut push = |identifier: &'static str, label: &'static str, symbol: &'static str, cx: &mut Context<Self>| {
                 let tokens = t.clone();
                 cx.new(|cx| {
@@ -2113,12 +2130,12 @@ impl Render for ProjectLibrary {
             })
             .detach();
             self.open_file = Some(open_file);
-            let new_project = push("home.header", "New Project", "plus", cx);
-            cx.subscribe(&new_project, |v: &mut Self, _, _: &Value, cx| {
-                (v.sink)(Outbound::Command("newProject"), cx)
+            let create = push("home.header", "Create", "plus", cx);
+            cx.subscribe_in(&create, window, |v: &mut Self, _, _: &Value, window, cx| {
+                v.open_menu(Menu::Create, window, cx)
             })
             .detach();
-            self.new_project = Some(new_project);
+            self.create = Some(create);
         }
         let sheet = (f32::from(window.viewport_size().width) - m.sidebar - m.dock_gap).max(0.);
         let search_width = SEARCH_MAX.min(sheet - SEARCH_ROOM).max(CARD_LEAST);
@@ -2161,9 +2178,10 @@ impl Render for ProjectLibrary {
                     side()
                         .justify_end()
                         .gap(px(t.space.sm))
-                        // Open File and New Project are the system's plain
-                        // push buttons. A window that cannot host them (a
-                        // test) keeps the quiet icons.
+                        // Open File and Create are the system's plain push
+                        // buttons; Create opens the system's menu of what it
+                        // makes. A window that cannot host them (a test)
+                        // keeps the quiet icons.
                         .child(match &self.open_file {
                             Some(button) => button.clone().into_any_element(),
                             None => Self::header_action(
@@ -2178,20 +2196,26 @@ impl Render for ProjectLibrary {
                             }))
                             .into_any_element(),
                         })
-                        .child(match &self.new_project {
-                            Some(button) => button.clone().into_any_element(),
-                            None => Self::header_action(
-                                &kit,
-                                "home-new",
-                                "plus",
-                                "New Project",
-                                "New Project ⌥⌘N",
-                            )
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                (v.sink)(Outbound::Command("newProject"), cx)
-                            }))
-                            .into_any_element(),
-                        }),
+                        .child(
+                            div()
+                                .relative()
+                                .flex_none()
+                                .child(match &self.create {
+                                    Some(button) => button.clone().into_any_element(),
+                                    None => Self::header_action(
+                                        &kit,
+                                        "home-new",
+                                        "plus",
+                                        "Create",
+                                        "Create",
+                                    )
+                                    .on_click(cx.listener(|v, _, window, cx| {
+                                        v.open_menu(Menu::Create, window, cx)
+                                    }))
+                                    .into_any_element(),
+                                })
+                                .child(anchor(Menu::Create)),
+                        ),
                 );
         if self.view_switch.is_none() && pm_shell::text::available(window) {
             let tokens = t.clone();

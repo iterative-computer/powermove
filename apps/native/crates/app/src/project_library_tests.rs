@@ -143,7 +143,6 @@ fn header_buttons_run_the_window_commands_and_sort_reorders() {
     let (view, cx, log) = open(&mut cx, &fixture);
     for (id, command) in [
         ("home-open", "command open"),
-        ("home-new", "command newProject"),
         ("home-store", "command store"),
         ("home-account", "command cloudSignIn"),
     ] {
@@ -202,6 +201,28 @@ fn home_menus_are_system_menus_whose_items_run_their_commands() {
         *log.borrow(),
         ["command store", "command settings", "command cloudSignOut"]
     );
+}
+/// Create is one button with the system's menu of what it makes: a project
+/// or a storyboard, each running its command.
+#[::core::prelude::v1::test]
+fn create_opens_a_system_menu_of_a_project_and_a_storyboard() {
+    let fixture = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open(&mut cx, &fixture);
+    let create = cx.debug_bounds("home-new").expect("Create on screen").center();
+    cx.simulate_click(create, Modifiers::none());
+    cx.run_until_parked();
+    // No AppKit window here: the system menu closed unchosen.
+    assert!(view.read_with(cx, |v, _| v.menu.is_none()));
+    assert!(log.borrow().is_empty());
+    assert_eq!(
+        crate::v4_native::last_menu(),
+        [("New Project".to_owned(), false), ("New Storyboard".to_owned(), false)]
+    );
+    for index in 0..3 {
+        view.update(cx, |v, cx| v.choose(super::Menu::Create, index, cx));
+    }
+    assert_eq!(*log.borrow(), ["command newProject", "command newStoryboard"]);
 }
 #[::core::prelude::v1::test]
 fn newer_work_in_the_original_app_is_one_line_that_offers_to_bring_it_in() {

@@ -42,6 +42,12 @@
     "label": "New Project"
   },
   {
+    "id": "M036",
+    "accelerator": "CommandOrControl+Alt+Shift+N",
+    "command": "newStoryboard",
+    "label": "New Storyboard"
+  },
+  {
     "id": "M008",
     "accelerator": "CommandOrControl+O",
     "command": "open",

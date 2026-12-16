@@ -380,6 +380,7 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
             "File",
             vec![
                 m("newProject"),
+                m("newStoryboard"),
                 m("newWindow"),
                 Item::command("New", "newFile", ""),
                 m("open"),
