@@ -675,7 +675,7 @@ impl Canvas {
                     skim: c.skim,
                     live: c.live.as_ref().map(|l| l.id),
                     downloads: Some(&c.downloads),
-                    hint: doc.elements().is_empty() && c.tool == Tool::Select && c.gesture.is_none(),
+                    hint: paint::shows_hint(&doc, c.show_resolved) && c.tool == Tool::Select && c.gesture.is_none(),
                 };
                 paint::board(&scene, &look, &mut c.media, &mut c.sketches, &mut painted, window, cx);
                 if let Some(editor) = c.editor.as_mut() {

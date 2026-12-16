@@ -1518,13 +1518,23 @@ fn pin(b: Bounds<Pixels>, open: bool, mark: Mark, window: &mut Window, cx: &mut 
 
 /// The empty board's one line.
 fn hint(scene: &Scene<'_>, window: &mut Window, cx: &mut App) {
-    let body = "Drop footage, images or links. N for a note.";
-    let text: SharedString = body.into();
+    let ui = theme::ui();
+    let text: SharedString = HINT.into();
     let line = window
         .text_system()
-        .shape_line(text.clone(), px(13.), &[run(text.len(), theme::white(0.4), FontWeight::NORMAL)]);
+        .shape_line(text.clone(), px(ui.reading), &[run(text.len(), theme::white(0.4), ui.regular)]);
+    let h = px(ui.reading * ui.reading_leading);
     let c = scene.whole().center();
-    let _ = line.paint(point(c.x - line.width / 2., c.y - px(8.)), px(16.), TextAlign::Left, None, window, cx);
+    let _ = line.paint(point(c.x - line.width / 2., c.y - h / 2.), h, TextAlign::Left, None, window, cx);
+}
+
+/// What the empty board says: what it takes, and the note's key.
+pub const HINT: &str = "Drop files or paste a YouTube link. Press N to add a note.";
+
+/// Whether the empty board's hint shows: nothing on the board, not even a
+/// thread's pin (a resolved one counts while resolved pins show).
+pub fn shows_hint(doc: &Document, show_resolved: bool) -> bool {
+    doc.elements().is_empty() && !doc.comments().iter().any(|c| !c.resolved || show_resolved)
 }
 
 #[cfg(test)]
@@ -1532,7 +1542,7 @@ mod tests {
     use super::*;
     // `gpui::*` brings GPUI's own `test` attribute; these are plain tests.
     use core::prelude::v1::test;
-    use pm_storyboard::{Frame, Op, Text};
+    use pm_storyboard::{Author, Frame, Note, Op, Text};
 
     fn p(x: f64, y: f64) -> kurbo::Point {
         kurbo::Point::new(x, y)
@@ -1600,5 +1610,21 @@ mod tests {
         // One through the band.
         let through = board(vec![frame("Frame001", 0., 0., 800., 400.), arrow("Arrow001", (-100., -10.), (300., -10.))]);
         assert!(bands(&through, 1., &[])[0].crowded);
+    }
+
+    #[test]
+    fn the_hint_leaves_a_board_with_a_loose_comment() {
+        let mut doc = Document::new("Empty");
+        assert!(shows_hint(&doc, false));
+        let id = doc.fresh_id();
+        doc.apply(&[Op::Comment { on: Anchor::canvas(10., 10.), text: "Open here".into(), author: Author::person("Jude"), id: Some(id), message: None, at: None }]).unwrap();
+        assert!(!shows_hint(&doc, false));
+        doc.apply(&[Op::Resolve { comment: id, resolved: true }]).unwrap();
+        assert!(shows_hint(&doc, false));
+        assert!(!shows_hint(&doc, true));
+        let note = Element::new(doc.fresh_id(), 0., 0., 100., 100., Kind::Note(Note::default()));
+        doc.apply(&[Op::Add { element: note, index: None }]).unwrap();
+        assert!(!shows_hint(&doc, false));
+        assert_eq!(HINT, "Drop files or paste a YouTube link. Press N to add a note.");
     }
 }
