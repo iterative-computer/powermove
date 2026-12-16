@@ -10695,7 +10695,13 @@ impl Host {
     /// The window shows no project (Home alone): titled Home, and never a
     /// project tab. A project's own metadata (`set_document_metadata`) ends it.
     pub fn set_home_title(&self) {
-        self.set_document_metadata("Home", "", false, None);
+        self.set_aside_title("Home");
+    }
+    /// A window with no project, titled by what it shows: Home, or the page
+    /// in front (a storyboard opened in a window of its own). Never a
+    /// project tab.
+    pub fn set_aside_title(&self, title: &str) {
+        self.set_document_metadata(title, "", false, None);
         HOME_WINDOWS.with(|h| h.borrow_mut().insert(self.window.windowNumber()));
         self.sync_tabs();
     }

@@ -154,7 +154,18 @@ impl Controller {
     }
     pub(crate) fn sync_pages(&self) {
         let (cells, shown) = self.pages.strip();
+        // A window with no project is titled by what shows in it: the page
+        // in front, or Home once the page goes (Home's own render titles it
+        // only as it first appears).
+        let aside = self.session.is_none().then(|| {
+            shown
+                .and_then(|i| cells.get(i))
+                .map_or_else(|| "Home".to_owned(), |(_, title)| title.clone())
+        });
         self.host.borrow().set_pages(cells, shown);
+        if let Some(title) = aside {
+            self.host.borrow().set_aside_title(&title);
+        }
     }
     /// The page showing, for the shell to draw in place of the docks.
     pub(crate) fn page_element(
