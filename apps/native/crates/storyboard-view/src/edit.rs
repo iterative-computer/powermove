@@ -10,8 +10,8 @@ use crate::{
     theme,
 };
 use gpui::*;
-use pm_storyboard::{Element, Id, Kind, Op, Weight};
-use std::rc::Rc;
+use pm_storyboard::{Document, Element, Id, Kind, Op, Weight};
+use std::{rc::Rc, sync::Arc};
 
 /// Which words of the element are being edited.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +54,10 @@ pub struct TextEditor {
     /// The height the element had when editing began: a note grows past
     /// it to show everything typed, and settles back to it as words go.
     user_h: f64,
+    /// The board as editing began, and what a growing note has pushed
+    /// down (or a frame grown) since: each goes back as the note settles.
+    before: Arc<Document>,
+    pushed: Vec<Id>,
     _wake: Option<Task<()>>,
 }
 
@@ -138,6 +142,58 @@ pub fn note_text_height(ts: &WindowTextSystem, body: &str, w: f64) -> f64 {
 /// A note's height: the user's own, or taller when its words need more.
 pub fn note_fit(user_h: f64, text_h: f64) -> f64 {
     user_h.max((text_h + 2. * theme::NOTE_PAD).ceil())
+}
+
+/// The least gap a neighbour pushed down keeps under what pushes it (less
+/// when it stood closer to start with).
+const KEEP: f64 = 40.;
+
+/// What makes room for a note growing to height `h`: how far each element
+/// under it in its frame moves down (`moves`), and the frames that grow to
+/// keep it and those inside them (`grows`), in turn pushing down what
+/// stands under them. Measured from the board `doc` as editing began.
+#[derive(Debug, Default, PartialEq)]
+pub struct Room {
+    pub moves: Vec<(Id, f64)>,
+    pub grows: Vec<(Id, f64)>,
+}
+
+pub fn room_for(doc: &Document, id: Id, h: f64) -> Room {
+    let mut room = Room::default();
+    make_room(doc, id, h, &mut room);
+    room
+}
+
+fn make_room(doc: &Document, id: Id, h: f64, room: &mut Room) {
+    let Some(e) = doc.element(id) else { return };
+    if h <= e.h + 0.5 {
+        return;
+    }
+    let across = |a: &Element, b: &Element| a.x < b.x + b.w - 0.5 && b.x < a.x + a.w - 0.5;
+    let mut moving = vec![(e, e.y + h)];
+    let mut under: Vec<&Element> =
+        doc.elements().iter().filter(|o| o.frame == e.frame && o.id != id && !o.is_arrow() && o.y >= e.y + e.h - 0.5).collect();
+    under.sort_by(|a, b| a.y.total_cmp(&b.y));
+    for o in under {
+        let dy = moving
+            .iter()
+            .filter(|(m, _)| across(m, o) && o.y >= m.y + m.h - 0.5)
+            .map(|(m, bottom)| bottom + (o.y - (m.y + m.h)).clamp(0., KEEP) - o.y)
+            .fold(0., f64::max);
+        if dy > 0.5 {
+            room.moves.push((o.id, dy));
+            moving.push((o, o.y + o.h + dy));
+        }
+    }
+    let Some(frame) = e.frame.and_then(|f| doc.element(f)) else { return };
+    let was = doc.children(frame.id).filter(|c| !c.is_arrow()).map(|c| c.y + c.h).fold(f64::MIN, f64::max);
+    let now = moving.iter().map(|(_, bottom)| *bottom).fold(was, f64::max);
+    let margin = (frame.y + frame.h - was).max(0.);
+    let fh = now + margin - frame.y;
+    if fh > frame.h + 0.5 {
+        room.grows.push((frame.id, fh));
+        make_room(doc, frame.id, fh, room);
+    }
 }
 
 /// The height (canvas units) a text element's words need at its width.
@@ -383,11 +439,14 @@ impl Canvas {
             pending: at,
             fit: None,
             user_h: e.h,
+            before: doc.clone(),
+            pushed: Vec::new(),
             _wake: wake,
         });
-        if let Some(op) = self.note_growth(id, None, cx) {
+        let ops = self.note_growth(id, None, cx);
+        if !ops.is_empty() {
             let key = format!("text-{}", self.gestures);
-            self.apply(vec![op], Some(&key), cx);
+            self.apply(ops, Some(&key), cx);
         }
         cx.notify();
     }
@@ -442,13 +501,38 @@ impl Canvas {
     }
 
     /// The resize a note being edited needs to show all of `body` (its
-    /// current text when `None`): never shorter than the user made it.
-    fn note_growth(&self, id: Id, body: Option<&str>, cx: &Context<Self>) -> Option<Op> {
-        let user_h = self.editor.as_ref().filter(|e| e.id == id)?.user_h;
-        let e = self.board.read(cx).doc().element(id)?;
-        let Kind::Note(k) = &e.kind else { return None };
-        let h = note_fit(user_h, note_text_height(&self.text_system, body.unwrap_or(&k.text), e.w));
-        ((h - e.h).abs() > 0.5).then_some(Op::Resize { id, x: e.x, y: e.y, w: e.w, h })
+    /// current text when `None`), never shorter than the user made it, and
+    /// the moves that make room for it under it: nothing it grows over is
+    /// left under it, and what it pushed goes back as it settles.
+    fn note_growth(&mut self, id: Id, body: Option<&str>, cx: &Context<Self>) -> Vec<Op> {
+        let Some(editor) = self.editor.as_mut().filter(|e| e.id == id) else { return Vec::new() };
+        let doc = self.board.read(cx).shared();
+        let Some(e) = doc.element(id) else { return Vec::new() };
+        let Kind::Note(k) = &e.kind else { return Vec::new() };
+        let h = note_fit(editor.user_h, note_text_height(&self.text_system, body.unwrap_or(&k.text), e.w));
+        let mut ops = Vec::new();
+        if (h - e.h).abs() > 0.5 {
+            ops.push(Op::Resize { id, x: e.x, y: e.y, w: e.w, h });
+        }
+        let room = room_for(&editor.before, id, h);
+        for (o, _) in room.moves.iter().chain(&room.grows) {
+            if !editor.pushed.contains(o) {
+                editor.pushed.push(*o);
+            }
+        }
+        for o in &editor.pushed {
+            let (Some(was), Some(now)) = (editor.before.element(*o), doc.element(*o)) else { continue };
+            let dy = room.moves.iter().find(|(m, _)| m == o).map_or(0., |(_, dy)| *dy);
+            let fh = room.grows.iter().find(|(g, _)| g == o).map_or(was.h, |(_, h)| *h);
+            let to = was.y + dy - now.y;
+            if to.abs() > 0.01 {
+                ops.push(Op::Move { ids: vec![*o], dx: 0., dy: to });
+            }
+            if (fh - now.h).abs() > 0.01 {
+                ops.push(Op::Resize { id: *o, x: now.x, y: now.y + to, w: now.w, h: fh });
+            }
+        }
+        ops
     }
 
     /// Applies a text element's measured height (from the paint).
@@ -508,6 +592,51 @@ mod tests {
         assert_eq!(note_fit(66., line * 12.), (line * 12. + pad).ceil(), "a pasted paragraph shows in full");
         assert_eq!(note_fit(240., line * 2.), 240., "a tall note keeps the height it was given");
         assert!(note_fit(66., line * 2.) > note_fit(66., line), "deleting words lets a grown note settle back");
+    }
+
+    /// A frame (0,0 600×600) holding notes A (40,40 200×200) and B under
+    /// it (40,280), C beside A (280,40) and D far under (40,520 200×40),
+    /// and a note E under the frame (0,700).
+    fn stacked() -> (Document, [Id; 6]) {
+        use pm_storyboard::Note;
+        let ids = ["FrameAAA", "NoteAAAA", "NoteBBBB", "NoteCCCC", "NoteDDDD", "NoteEEEE"].map(|s| Id::parse(s).unwrap());
+        let [f, a, b, c, d, e] = ids;
+        let note = |id, x, y, h| {
+            let mut n = Element::new(id, x, y, 200., h, Kind::Note(Note::default()));
+            n.frame = Some(f);
+            n
+        };
+        let mut below = Element::new(e, 0., 700., 200., 200., Kind::Note(Note::default()));
+        below.frame = None;
+        let elements = [
+            Element::new(f, 0., 0., 600., 600., Kind::Frame(Default::default())),
+            note(a, 40., 40., 200.),
+            note(b, 40., 280., 200.),
+            note(c, 280., 40., 200.),
+            note(d, 40., 520., 40.),
+            below,
+        ];
+        let mut doc = Document::new("Stacked");
+        doc.apply(&elements.map(|element| Op::Add { element, index: None })).unwrap();
+        (doc, ids)
+    }
+
+    #[test]
+    fn a_growing_note_pushes_what_stands_under_it_down_and_never_rests_on_it() {
+        let (doc, [f, a, b, c, d, e]) = stacked();
+        assert_eq!(room_for(&doc, a, 200.), Room::default(), "a note at its own height moves nothing");
+        // 30 taller: B keeps its 40 gap; D, 40 under B, keeps it too; C
+        // beside A stays.
+        let room = room_for(&doc, a, 230.);
+        assert_eq!(room.moves, vec![(b, 30.), (d, 30.)]);
+        assert!(!room.moves.iter().any(|(id, _)| *id == c));
+        // The frame grows to keep its 40 margin under D, and pushes E,
+        // 100 under it, once the 40 it keeps is used up.
+        assert_eq!(room.grows, vec![(f, 630.)]);
+        assert!(room.moves.iter().all(|(id, _)| *id != e));
+        let room = room_for(&doc, a, 330.);
+        assert_eq!(room.grows, vec![(f, 730.)]);
+        assert!(room.moves.contains(&(e, 70.)), "{room:?}");
     }
 
     #[test]
