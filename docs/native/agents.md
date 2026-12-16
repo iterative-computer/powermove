@@ -163,6 +163,73 @@ latest run. It no longer starts from zero on every message.
   provider separates never run together, and the answer's end closes the live
   text row (`panel-agentpanel/src/activity.rs`).
 
+## Perception: pm.watch (2026-12-16)
+
+`pm.watch(of, { start, end, fps, width, sound })` watches a span the way a
+person does. `of` is a clip (composition time: its own picture and sound where
+it plays), a media file (source time) or `"composition"` (its rendered frames
+and its mix). The frames and the sound come back with the script's result, and
+the script gets a summary (`Watch` in api.d.ts). `mcp/src/watch.rs` plans the
+span and packs it. The app's `EngineHook::sound` (`span_sound` in
+`app/src/mcp_services.rs`) renders the sound.
+
+- **Frames.** Without `fps`, a watch takes the fastest of 3, 2, 1.5, 1, 0.75,
+  0.5, ⅓, ¼, ⅕ and 0.1 fps whose frames fit: a 9 s clip is 27 frames at 3 fps,
+  a minute is 45 at 0.75. Frames are 768 px on the long side (OpenAI's video
+  reads hand GPT-6.3 Astra 768×432 frames) and JPEG at quality 82. GPT through
+  Codex gets each frame as one image after a line with its time, at most 48 a
+  watch. Claude and Aero get four frames to a contact sheet, each cell stamped
+  with its time, at most 32 a watch: Claude takes 100 images a request, history
+  included, and Aero opens 8 at once.
+- **Sound.** The span's sound comes as one 16 kHz mono 16-bit WAV (an MCP
+  `audio` block after the frames), at most 120 s a watch. It is the
+  composition's mix through the app's offline mixer, one clip's own voices
+  (its gain, fades and effects, with the master off), or a file's heard
+  streams. Every watch also measures where speech is (the transcriber's voice
+  check), where music is (its music detector), where silence is (under −50 dBFS
+  for half a second) and the BS.1770 loudness.
+- **Who hears.** `pm_agents::hearing` decides from the run's provider and
+  model; the launch grant now carries the model. Codex 0.169 turns MCP audio
+  into `input_audio` and leaves it out for a model without audio input, so a
+  Codex run always gets the sound. GPT-6.3 Astra and later Astra models hear.
+  Claude models and the API-connected link take no sound, and Aero passes none
+  until the cloud's Astra route ships (`AERO_SOUND`). A client Powermove
+  didn't launch is known by `initialize`'s `clientInfo`, which the stdio
+  bridge forwards to the running app.
+- **What was said.** A model that doesn't hear, or may not (Codex on its own
+  default model), also gets the span's transcript. Transcripts are kept per
+  file fingerprint (`KEPT_READS`) and read by the app's speech service (this
+  Mac's model, else the cloud), waited on at most 20 s; one still being read
+  keeps going for the next watch. Transcription never fails a watch: `heard`
+  (`"sound"`, `"transcript"` or `"nothing"`) and `why` say what reached the
+  model.
+- **Caps.** One script's watches hand back at most 96 frames (48 on sheets),
+  240 s of sound and 40 MB of pictures and sound; one watch reads at most
+  10 minutes. What is left out is said in `left`. Twelve sheets (at most
+  about 1,500 tokens each to Claude) fit Claude Code's default 25,000-token
+  tool output with room for text; Powermove's own runs raise it to 64,000
+  (`MCP_OUTPUT_TOKENS`). Codex charges a tool result's text and audio, in
+  order, against the same 64,000 tokens (`tool_output_token_limit`; 10,000
+  on a model's default) and lets images through; audio costs 10 tokens a
+  second, so 240 s is 2,400, and past the budget Codex drops the sound and
+  says so.
+- **A conversation's sound.** OpenAI refuses a request carrying more than
+  64 MiB of decoded sound, earlier turns included, and Codex 0.169 doesn't
+  recover from that. A conversation's watches hand back at most 12 minutes
+  of sound; later ones give what was said, and `why` says so. A run's
+  thread keeps the count in its workspace (`artifacts/heard.json`), so
+  its later runs share it.
+- **Trace.** The call's row reads "Watched IMG_6476.MOV 0:00–0:09 · 27 frames ·
+  with sound" (`settled_label` in `runtime-v8/src/script.rs`).
+
+**pm.review and transcription.** Transcription that fails no longer fails the
+review. The checks on words are left out and said in the verdict and in
+`unchecked`. When Powermove Cloud's speech provider refuses (its 401, 403 and
+429 come back as 503 `transcription_unavailable`), the message now reads
+"Powermove Cloud answered but couldn’t transcribe right now (…)" instead of
+"couldn’t be reached" (`Refusal::Unavailable` in `transcribe/src/cloud.rs`).
+This Mac's model stands in as before.
+
 The sections below are older dated notes.
 
 `apps/native/crates/agents` is `pm-agents`, a Linux-testable Rust service library.
