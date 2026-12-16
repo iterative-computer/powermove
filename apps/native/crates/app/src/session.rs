@@ -3611,6 +3611,11 @@ impl Controller {
         // Only a window without a project opens one (`open_named`,
         // `adopt_reply`): nothing is closed or saved to make room.
         debug_assert!(self.session.is_none());
+        // The project shows: a page over it steps aside (a restore keeps the
+        // page that showed at the last quit).
+        if !self.restoring {
+            self.leave_page(cx);
+        }
         let kernel = self.kernel.clone();
         let mcp = self.mcp.clone();
         let window_key = self.window_key;
@@ -3825,6 +3830,7 @@ impl Controller {
                 if cancelled {
                     v.busy = None;
                     v.settling = None;
+                    v.restoring = false;
                     v.open_timer.mark("cancelled", serde_json::json!({}));
                     v.mcp.awaiting_recovery(None);
                     v.mcp.clear_window_recovering(window_key);
