@@ -945,6 +945,15 @@ fn aero_memory_record(
     marks: &std::collections::BTreeSet<String>,
     open: bool,
 ) -> Result<(), String> {
+    aero_memory_record_at(profile, request, marks, open, None)
+}
+fn aero_memory_record_at(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+    open: bool,
+    epoch: crate::agent_context::MemoryEpoch,
+) -> Result<(), String> {
     let Some(file) = aero_memory_file(profile, request) else {
         return Ok(());
     };
@@ -955,17 +964,41 @@ fn aero_memory_record(
         None => Default::default(),
     };
     notes.extend(marks.iter().cloned());
-    let bytes = serde_json::json!({"notes": notes, "open": open}).to_string();
+    let bytes = serde_json::json!({"notes": notes, "open": open, "epoch": epoch}).to_string();
     pm_agents::runtime::atomic_write(&file, bytes.as_bytes())
         .map_err(|error| format!("Aero's memory record couldn't be saved: {error}"))
 }
-pub(crate) fn aero_relaunch(
+#[cfg(test)]
+fn aero_relaunch(
     profile: &std::path::Path,
     request: &Request,
     marks: &std::collections::BTreeSet<String>,
 ) -> Result<(), String> {
-    aero_reset_if_needed(profile, request, marks, true).map_err(|e| e.to_string())?;
-    aero_memory_sent(profile, request, marks)
+    aero_relaunch_at(profile, request, marks, None)
+}
+fn aero_relaunch_at(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+    epoch: crate::agent_context::MemoryEpoch,
+) -> Result<(), String> {
+    aero_reset_if_needed(profile, request, marks, Some(epoch)).map_err(|e| e.to_string())?;
+    aero_memory_sent_at(profile, request, marks, epoch)
+}
+pub(crate) fn prepare_aero_relaunch(
+    environment: &Environment,
+    kernel: &KernelHandle,
+    project: &str,
+) -> pm_agents::aero::BeforeOpen {
+    let profile = environment.profile.clone();
+    let kernel = kernel.clone();
+    let project = project.to_owned();
+    Box::new(move |request| {
+        let ((memory, marks), epoch) = crate::agent_context::memory_snapshot(&kernel, &project);
+        aero_relaunch_at(&profile, request, &marks, epoch)?;
+        request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
+        Ok(())
+    })
 }
 fn relaunch_directed(
     environment: &Environment,
@@ -973,11 +1006,15 @@ fn relaunch_directed(
     kernel: &KernelHandle,
     project: &str,
 ) -> Result<pm_agents::transport::Handle, Error> {
-    let ((memory, marks), epoch) = crate::agent_context::memory_snapshot(kernel, project);
-    request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
     if request.provider == Provider::Aero {
-        aero_relaunch(&environment.profile, &request, &marks).map_err(Error::Host)?;
+        let context = launch::LaunchContext {
+            before_aero_open: Some(prepare_aero_relaunch(environment, kernel, project)),
+            ..Default::default()
+        };
+        return launch::launch_prepared(environment, request, None, context).map_err(Error::Host);
     }
+    let ((memory, _), epoch) = crate::agent_context::memory_snapshot(kernel, project);
+    request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
     let context = launch::LaunchContext {
         fallback_memory: Some(crate::agent_context::fallback_memory(
             kernel, project, memory, epoch,
@@ -986,10 +1023,29 @@ fn relaunch_directed(
     };
     launch::launch_prepared(environment, request, None, context).map_err(Error::Host)
 }
+pub(crate) fn aero_memory_known(
+    profile: &std::path::Path,
+    request: &Request,
+    now: crate::agent_context::MemoryEpoch,
+) -> bool {
+    aero_memory_file(profile, request)
+        .and_then(|file| std::fs::read(file).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|record| record["epoch"] == serde_json::json!(now))
+}
+pub(crate) fn aero_memory_sent_at(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+    epoch: crate::agent_context::MemoryEpoch,
+) -> Result<(), String> {
+    aero_memory_record_at(profile, request, marks, true, epoch)
+}
 /// A process of the thread's Aero session is sent these notes: its journal
 /// holds them from now on, and its turn may read or keep more until it ends
 /// (`aero_memory_ended`). A process that can't record them doesn't start.
-pub(crate) fn aero_memory_sent(
+#[cfg(test)]
+fn aero_memory_sent(
     profile: &std::path::Path,
     request: &Request,
     marks: &std::collections::BTreeSet<String>,
@@ -1019,13 +1075,13 @@ fn aero_turn_starts_anew(
     request: &Request,
     marks: &std::collections::BTreeSet<String>,
 ) -> Result<bool, Error> {
-    aero_reset_if_needed(profile, request, marks, false)
+    aero_reset_if_needed(profile, request, marks, None)
 }
 fn aero_reset_if_needed(
     profile: &std::path::Path,
     request: &Request,
     marks: &std::collections::BTreeSet<String>,
-    relaunching: bool,
+    relaunch: Option<crate::agent_context::MemoryEpoch>,
 ) -> Result<bool, Error> {
     let (Some(project), Some(file)) = (
         request.project.as_deref(),
@@ -1036,8 +1092,9 @@ fn aero_reset_if_needed(
     let (_, scope) = pm_agents::launch::aero_session(profile, project, &request.workspace);
     if pm_agents::aero::has_history(&scope).map_err(Error::Host)? {
         if let Ok(Some((seen, open))) = aero_memory_read(&file)
-            && (!open || relaunching)
+            && (!open || relaunch.is_some())
             && seen.is_subset(marks)
+            && relaunch.is_none_or(|epoch| aero_memory_known(profile, request, epoch))
         {
             return Ok(false);
         }
@@ -1355,7 +1412,7 @@ pub(crate) fn dispatch_effect(
                     let kept = request.clone();
                     request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
                     if request.provider == Provider::Aero {
-                        aero_memory_sent(&environment.profile, &request, &marks)
+                        aero_memory_sent_at(&environment.profile, &request, &marks, memory_epoch)
                             .map_err(Error::Host)?;
                     }
                     // Built-in workflow labels expand before launch. Retain
@@ -1424,6 +1481,7 @@ pub(crate) fn dispatch_effect(
                             recovery,
                             sign_in,
                         );
+                        state.completion.observe_memory(&kept.run, memory_epoch);
                     }
                     let retry_of = effect.message_id().and_then(|message| {
                         state
@@ -3366,6 +3424,22 @@ mod tests {
         std::fs::write(journal.join("events"), "1 1 []\n").unwrap();
         std::fs::write(journal.join("context.json"), "{}").unwrap();
         std::fs::write(journal.join("run1-prompt.input"), "\"asked\"").unwrap();
+    }
+    #[test]
+    fn a_note_kept_then_removed_during_the_turn_fences_its_journal() {
+        let profile = tempfile::tempdir().unwrap();
+        let profile = profile.path();
+        let request = aero_request(profile);
+        let (_, journal) = launch::aero_session(profile, "p", &request.workspace);
+        let empty = marks(&[]);
+        aero_memory_sent_at(profile, &request, &empty, Some((1, 0))).unwrap();
+        talk(&journal);
+        // The same notes at both boundaries, but two metadata changes in between.
+        aero_relaunch_at(profile, &request, &empty, Some((1, 2))).unwrap();
+        assert!(!pm_agents::aero::has_history(&journal).unwrap());
+        talk(&journal);
+        aero_relaunch_at(profile, &request, &empty, Some((1, 2))).unwrap();
+        assert!(pm_agents::aero::has_history(&journal).unwrap());
     }
     #[test]
     fn an_aero_relaunch_rechecks_the_open_turns_memory_before_sending() {

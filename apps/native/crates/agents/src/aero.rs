@@ -360,6 +360,8 @@ fn tools(access: Access) -> Vec<Tool<'static>> {
     all
 }
 
+pub type BeforeOpen = Box<dyn FnOnce(&mut Request) -> Result<(), String> + Send>;
+
 pub struct Options {
     pub model: Model,
     pub wall: Duration,
@@ -370,6 +372,7 @@ pub struct Options {
     pub skip_review: bool,
     pub report: Option<Report>,
     pub retry_of: Option<String>,
+    pub before_open: Option<BeforeOpen>,
     /// The newest images the session keeps besides the running turn's.
     pub image_window: pm_aero_core::ImageWindow,
 }
@@ -386,6 +389,7 @@ impl Options {
             skip_review: false,
             report: None,
             retry_of: None,
+            before_open: None,
             image_window: images::WINDOW,
         }
     }
@@ -893,16 +897,19 @@ fn wait_ready(runtime: &Runtime) {
 
 #[allow(clippy::too_many_arguments)]
 fn drive(
-    request: Request,
+    mut request: Request,
     id: &str,
     scope: &Path,
-    options: Options,
+    mut options: Options,
     actions: &Receiver<transport::Queued>,
     events: &SyncSender<Event>,
     open: impl FnOnce(&Path) -> Result<Box<dyn Session>, String>,
 ) -> Result<End, String> {
     use pm_aero_core::Event as Core;
     let err = |e: pm_aero_core::Error| e.to_string();
+    if let Some(prepare) = options.before_open.take() {
+        prepare(&mut request)?;
+    }
     let run = request.run;
     let deadline = Instant::now() + options.wall;
     let journal = journal::Journal::new(scope);

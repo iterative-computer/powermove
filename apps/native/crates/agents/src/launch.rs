@@ -492,6 +492,7 @@ pub struct LaunchContext {
     pub retry_of: Option<String>,
     pub automated: bool,
     pub fallback_memory: Option<FallbackMemory>,
+    pub before_aero_open: Option<crate::aero::BeforeOpen>,
 }
 pub struct FallbackMemory {
     pub sent: String,
@@ -507,6 +508,7 @@ pub fn launch_prepared(
         automated,
         retry_of,
         fallback_memory,
+        before_aero_open,
     } = context;
     // A skill chosen from the composer's menu is pinned where the host builds
     // the request from the person's words, never here, where a prompt may
@@ -573,6 +575,7 @@ pub fn launch_prepared(
             None => return Err(crate::inference::CHOOSE.into()),
         };
         options.retry_of = retry_of;
+        options.before_open = before_aero_open;
         let handle = crate::aero::start(request, id, scope, options, move |path| {
             open(&authority, path, &token)
         });

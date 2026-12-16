@@ -116,7 +116,8 @@ description.
   starts, whether it runs on Aero, Codex or Claude Code: a new send, a continued
   session, a direction that restarts the turn, a verification repair, a
   subagent and a continuation after its tasks. A live steer doesn't.
-  `builtins::agent_context::memory_sent` reads the notes, and their marks
+  `builtins::agent_context::memory_snapshot` reads the notes, their marks
+  and their publication generation
   from the same snapshot, and `pm_agents::context::memory` writes the block.
   Its order is the newest goal, then rules, open work, facts, and decisions,
   feedback and turned-down ideas.
@@ -178,7 +179,10 @@ latest run. It no longer starts from zero on every message.
   into another provider's or access's place never continues. The notes include
   those its continuations after its tasks were sent (`Tasks::take_exposure`)
   and every note the project held when its turn ended, which it may have read
-  or kept (`agent_completion::poll`).
+  or kept (`agent_completion::poll`). If project metadata changed while the
+  provider could read it, the host cannot account for every version it may
+  have seen through the tools. It discards the session, even when the
+  launch and finish snapshots contain the same notes.
 - The next run continues it only when that run is the thread's latest
   (`Session::previous_run`: the run admitted before, saved as `previousRunId`
   even when it left no row), every note it was sent is still the project's
@@ -280,8 +284,10 @@ latest run. It no longer starts from zero on every message.
   THIS THREAD, a host section).
 - A direction restart, a continuation after tasks, and a task's next Aero
   process also check those marks before reopening the journal. They can use an
-  open record from the same turn, but if its notes no longer match, they
+  open record from the same turn, but if its notes no longer match or its
+  document's metadata generation moved since launch, they
   discard the conversation and use the supplied request and directions.
+  A turn that could have seen an unaccounted-for note leaves its record open.
   Codex and Claude task continuations and direction restarts start fresh.
   Codex's legacy CLI fallback also drops its session when project memory
   changes, and sends the current notes with the request and directions.

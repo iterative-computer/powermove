@@ -548,14 +548,19 @@ impl Tasks {
         if let Some(kernel) = &self.kernel
             && let Some(state) = self.roots.get(root)
         {
+            if request.provider == Provider::Aero
+                && let Some(environment) = &self.environment
+            {
+                context.before_aero_open = Some(crate::agent_host::prepare_aero_relaunch(
+                    environment,
+                    kernel,
+                    &state.project,
+                ));
+                return Ok((request, context));
+            }
             let ((memory, marks), epoch) =
                 crate::agent_context::memory_snapshot(kernel, &state.project);
             request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
-            if request.provider == pm_agents::Provider::Aero
-                && let Some(environment) = &self.environment
-            {
-                crate::agent_host::aero_relaunch(&environment.profile, &request, &marks)?;
-            }
             if request.run == root {
                 self.exposed
                     .entry(request.run.clone())
@@ -952,9 +957,12 @@ impl Tasks {
                 .get(&run)
                 .filter(|request| request.provider == pm_agents::Provider::Aero)
             {
-                let mut marks = tasks.exposed.remove(&run).unwrap_or_default();
-                marks.extend(crate::agent_context::memory_sent(kernel, panel.project()).1);
-                let _ = crate::agent_host::aero_memory_ended(&profile, request, &marks);
+                let ((_, marks), epoch) =
+                    crate::agent_context::memory_snapshot(kernel, panel.project());
+                tasks.exposed.remove(&run);
+                if crate::agent_host::aero_memory_known(&profile, request, epoch) {
+                    let _ = crate::agent_host::aero_memory_ended(&profile, request, &marks);
+                }
             }
             let result = match &result {
                 RunResult::Success { access, .. } => {

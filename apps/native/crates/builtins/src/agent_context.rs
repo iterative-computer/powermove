@@ -94,12 +94,6 @@ pub fn append(
 /// (`pm_agents::context::memory`), and the marks of the notes in it
 /// (`context::memory_marks`), read from one snapshot: what a process is sent
 /// is exactly what it is marked with.
-pub fn memory_sent(
-    kernel: &KernelHandle,
-    project: &str,
-) -> (String, std::collections::BTreeSet<String>) {
-    memory_snapshot(kernel, project).0
-}
 pub(crate) type MemoryEpoch = Option<(u64, u64)>;
 pub(crate) fn memory_snapshot(
     kernel: &KernelHandle,

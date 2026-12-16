@@ -24,7 +24,10 @@ fn finish(ticket: Ticket<Evaluation>) {
     wait(ticket).expect("v4 worker execution");
 }
 fn actor() -> KernelActor {
-    let actor = KernelActor::spawn(KernelConfig::default());
+    actor_with_config(KernelConfig::default())
+}
+fn actor_with_config(config: KernelConfig) -> KernelActor {
+    let actor = KernelActor::spawn(config);
     let project = pm_model::json::parse(
         r##"{"id":"synthetic","name":"Synthetic","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[]}"##,
     )
@@ -350,6 +353,88 @@ fn thread_id(agent: &agent_host::SharedAgent) -> String {
 fn idle(state: &agent_host::AgentState) -> bool {
     state.runs.is_empty()
 }
+#[test]
+fn a_transient_note_is_not_safe_to_resume_even_when_the_memory_is_empty_again() {
+    use pm_kernel::{Caller, MemoryCall, Request};
+    use pm_model::memory::Operation;
+
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path();
+    let actor = actor_with_config(KernelConfig {
+        journal_root: Some(root.join("journals")),
+        ..Default::default()
+    });
+    let requests = root.join("requests.jsonl");
+    let release = root.join("release");
+    let mut environment = slow_environment(root, "0");
+    environment.vars.extend([
+        (
+            "PM_FAKE_REQUESTS".into(),
+            requests.to_string_lossy().into_owned(),
+        ),
+        (
+            "PM_FAKE_CHILD_RELEASE".into(),
+            release.to_string_lossy().into_owned(),
+        ),
+    ]);
+    let mut panel = Agent::mount(&actor, environment);
+    panel.connected(Provider::Chatgpt);
+    panel.choose("agent-access", "auto");
+    let thread = thread_id(&panel.agent());
+    panel.send("Child brief");
+    panel
+        .wait(|_| std::fs::read_to_string(&requests).is_ok_and(|text| text.contains("turn/start")));
+    let kernel = actor.handle();
+    let change = |operation| {
+        let p = kernel.published("synthetic").unwrap();
+        let expected = p
+            .snapshot
+            .root()
+            .unwrap()
+            .get("memory")
+            .map(pm_model::Node::to_value);
+        kernel
+            .call_blocking(
+                "synthetic",
+                Request::new(
+                    Caller::native(),
+                    MemoryCall::Mutate {
+                        expected,
+                        operation,
+                        now: 1000.,
+                        id: "transient".into(),
+                    },
+                )
+                .with_document(p.snapshot.doc_id),
+            )
+            .unwrap()
+    };
+    let added = change(Operation::Add {
+        kind: "fact".into(),
+        text: "A short-lived note".into(),
+        why: None,
+        resolved: false,
+    });
+    assert!(matches!(added.reply, pm_kernel::Reply::Memory { .. }));
+    let removed = change(Operation::Remove {
+        id: "transient".into(),
+    });
+    assert!(matches!(removed.reply, pm_kernel::Reply::Memory { .. }));
+    std::fs::write(release, "").unwrap();
+    panel.wait(idle);
+    assert!(
+        agent_host::thread_session(
+            root,
+            "synthetic",
+            &thread,
+            Provider::Chatgpt,
+            pm_agents::Access::Project
+        )
+        .is_none()
+    );
+    panel.panels.close();
+}
+
 #[test]
 fn a_sign_in_between_selection_and_launch_starts_fresh_with_history() {
     let root = tempfile::tempdir().unwrap();

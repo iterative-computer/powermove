@@ -60,10 +60,11 @@ impl Run {
 #[derive(Default)]
 pub(crate) struct Coordinator {
     runs: BTreeMap<String, Run>,
+    memory_epochs: BTreeMap<String, crate::agent_context::MemoryEpoch>,
 }
 impl Coordinator {
     #[cfg(test)]
-    fn begin(
+    pub(crate) fn begin(
         &mut self,
         link: &AgentLink,
         project: &str,
@@ -95,6 +96,8 @@ impl Coordinator {
         }
         self.runs
             .retain(|_, run| run.project != project || run.thread != thread);
+        self.memory_epochs
+            .retain(|id, _| self.runs.contains_key(id));
         self.runs.insert(
             request.run.clone(),
             Run {
@@ -110,6 +113,9 @@ impl Coordinator {
                 checking: None,
             },
         );
+    }
+    pub fn observe_memory(&mut self, run: &str, epoch: crate::agent_context::MemoryEpoch) {
+        self.memory_epochs.insert(run.to_owned(), epoch);
     }
     /// A run reported its provider session: its repairs continue it.
     pub fn session(&mut self, run: &str, id: &str) {
@@ -376,8 +382,17 @@ pub(crate) fn poll(
         // The turn may have read or kept any note the project holds as it
         // ends: its session counts them as sent.
         if run.checking.is_none() {
-            run.notes
-                .extend(crate::agent_context::memory_sent(kernel, &run.project).1);
+            let ((_, marks), epoch) = crate::agent_context::memory_snapshot(kernel, &run.project);
+            if state
+                .completion
+                .memory_epochs
+                .get(&id)
+                .is_some_and(|started| *started != epoch)
+                && !run.ready_to_settle
+            {
+                run.session = None;
+            }
+            run.notes.extend(marks);
         }
         if run.ready_to_settle {
             if state.panel.save(store, now).is_err() {
@@ -518,6 +533,7 @@ pub(crate) fn poll(
                     match resumed {
                         Ok(handle) => {
                             if state.runs.resume(&id, handle).is_ok() {
+                                state.completion.observe_memory(&id, epoch);
                                 continue;
                             }
                         }
