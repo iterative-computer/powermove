@@ -351,6 +351,52 @@ fn idle(state: &agent_host::AgentState) -> bool {
     state.runs.is_empty()
 }
 #[test]
+fn a_sign_in_between_selection_and_launch_starts_fresh_with_history() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let profile = root.path().to_path_buf();
+    let requests = profile.join("requests.jsonl");
+    let mut environment = environment(&profile, "reply");
+    environment.vars.insert(
+        "PM_FAKE_REQUESTS".into(),
+        requests.to_string_lossy().into_owned(),
+    );
+    let mut panel = Agent::mount(&actor, environment);
+    panel.connected(Provider::Chatgpt);
+    panel.choose("agent-access", "auto");
+    let thread = thread_id(&panel.agent());
+    let saved = || {
+        agent_host::thread_session(
+            &profile,
+            "synthetic",
+            &thread,
+            Provider::Chatgpt,
+            pm_agents::Access::Project,
+        )
+    };
+    panel.send("Original request");
+    panel.wait(idle);
+    assert!(saved().is_some());
+    let at_begin = profile.clone();
+    panel
+        .panels
+        .set_agent_completion(std::sync::Arc::new(move |operation, _, _, _| {
+            if operation == "begin" {
+                pm_agents::workspace::sign_in_changed(&at_begin, Provider::Chatgpt);
+            }
+            Ok(json!({"changed":false,"errors":[]}))
+        }));
+    panel.send("Follow up");
+    panel.wait(idle);
+    let records = std::fs::read_to_string(requests).unwrap();
+    assert!(!records.contains("thread/resume"));
+    let last = records.lines().last().unwrap();
+    assert!(last.contains("Original request") && last.contains("Follow up"));
+    assert!(saved().is_none());
+    panel.panels.close();
+}
+
+#[test]
 fn typed_message_runs_a_bundled_provider_and_its_reply_survives_reopen() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();

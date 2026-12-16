@@ -330,6 +330,15 @@ impl Client {
         };
         self.request(method, p, Purpose::Thread(id.into()), now, e);
     }
+    pub(crate) fn discard_resumes(&mut self) {
+        for turn in self.turns.values_mut() {
+            if turn.run.resume_thread.take().is_some()
+                && let Some(fresh) = turn.run.fresh_prompt.take()
+            {
+                turn.run.prompt = fresh;
+            }
+        }
+    }
     fn input(prompt: &str, images: &[String]) -> Value {
         let mut input = vec![json!({"type":"text","text":prompt})];
         input.extend(images.iter().map(|p| json!({"type":"localImage","path":p})));

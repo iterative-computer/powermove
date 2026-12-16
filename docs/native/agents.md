@@ -188,7 +188,10 @@ latest run. It no longer starts from zero on every message.
   thread's other session files, because they never saw this run.
 - Sign Out, and a sign-in as someone new, forget every session the profile's
   threads kept for that provider and move its sign-in mark
-  (`workspace::sign_in_changed`, called from `account.rs`).
+  (`workspace::sign_in_changed`, called from `account.rs`). The selected
+  session carries the mark it was validated against. If it moves before
+  the worker spawns the provider, the process starts with the whole request
+  instead; a run cannot keep a session after its mark moves.
 - A recovery launch forgets the thread's sessions and keeps none. It asks the
   saved request again with what the turn was told on the way: each direction
   it was given, live or by restarting it, is saved with that request in its

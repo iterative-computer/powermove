@@ -62,7 +62,8 @@ pub(crate) struct Coordinator {
     runs: BTreeMap<String, Run>,
 }
 impl Coordinator {
-    pub fn begin(
+    #[cfg(test)]
+    fn begin(
         &mut self,
         link: &AgentLink,
         project: &str,
@@ -70,6 +71,24 @@ impl Coordinator {
         request: &Request,
         notes: BTreeSet<String>,
         recovery: bool,
+    ) {
+        let sign_in = link
+            .environment()
+            .map(|environment| {
+                pm_agents::workspace::sign_in_mark(&environment.profile, request.provider)
+            })
+            .unwrap_or_default();
+        self.begin_with_mark(link, project, thread, request, notes, recovery, sign_in);
+    }
+    pub fn begin_with_mark(
+        &mut self,
+        link: &AgentLink,
+        project: &str,
+        thread: &str,
+        request: &Request,
+        notes: BTreeSet<String>,
+        recovery: bool,
+        sign_in: String,
     ) {
         if let Some(service) = link.completion.shared().clone() {
             let _ = service("begin", project, &request.run, &json!({"threadId":thread}));
@@ -85,12 +104,7 @@ impl Coordinator {
                 session: None,
                 notes,
                 recovery,
-                sign_in: link
-                    .environment()
-                    .map(|environment| {
-                        pm_agents::workspace::sign_in_mark(&environment.profile, request.provider)
-                    })
-                    .unwrap_or_default(),
+                sign_in,
                 repairs: 0,
                 ready_to_settle: false,
                 checking: None,
@@ -156,6 +170,8 @@ fn keep_session(link: &AgentLink, id: &str, run: &Run) {
     if let Some(session) = &run.session
         && !run.recovery
         && let Some(environment) = link.environment()
+        && run.sign_in
+            == pm_agents::workspace::sign_in_mark(&environment.profile, run.original.provider)
     {
         crate::agent_host::keep_thread_session(
             &environment.profile,
@@ -303,6 +319,7 @@ fn repair_request(
         .map(|session| Resume {
             session: session.to_owned(),
             prompt: pm_agents::context::with_memory(&brief, memory),
+            sign_in: String::new(),
         });
     Ok((request, resume))
 }
@@ -467,13 +484,16 @@ pub(crate) fn poll(
                                     &state.runs.live_directions(&id),
                                 )
                             })
-                        .and_then(|(request, resume)| {
-                            link.environment()
-                                .ok_or_else(|| {
-                                    "Original provider environment is unavailable".into()
-                                })
-                                .and_then(|e| launch::launch_repair(&e, request, resume))
-                        })
+                            .and_then(|(request, mut resume)| {
+                                if let Some(resume) = &mut resume {
+                                    resume.sign_in.clone_from(&run.sign_in);
+                                }
+                                link.environment()
+                                    .ok_or_else(|| {
+                                        "Original provider environment is unavailable".into()
+                                    })
+                                    .and_then(|e| launch::launch_repair(&e, request, resume))
+                            })
                     };
                     run.repairs += 1;
                     match resumed {

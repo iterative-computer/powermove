@@ -1353,6 +1353,8 @@ pub(crate) fn dispatch_effect(
                         .session(&effect.target.thread)?
                         .previous_run(&request.run)
                         .map(str::to_owned);
+                    let sign_in =
+                        pm_agents::workspace::sign_in_mark(&environment.profile, request.provider);
                     let continued = (!recovery)
                         .then(|| {
                             thread_session(
@@ -1364,18 +1366,10 @@ pub(crate) fn dispatch_effect(
                             )
                         })
                         .flatten()
-                        .filter(|saved| {
-                            saved.continues(
-                                previous.as_deref(),
-                                &marks,
-                                &pm_agents::workspace::sign_in_mark(
-                                    &environment.profile,
-                                    request.provider,
-                                ),
-                            )
-                        });
+                        .filter(|saved| saved.continues(previous.as_deref(), &marks, &sign_in));
                     let resume = continued.as_ref().map(|saved| launch::Resume {
                         session: saved.session.clone(),
+                        sign_in: sign_in.clone(),
                         prompt: pm_agents::context::with_memory(
                             &pm_agents::context::with_observation(&words, &observation.0, &words),
                             &memory,
@@ -1385,13 +1379,14 @@ pub(crate) fn dispatch_effect(
                     if kept.provider != Provider::Aero {
                         let mut notes = continued.map(|saved| saved.notes).unwrap_or_default();
                         notes.extend(marks.iter().cloned());
-                        state.completion.begin(
+                        state.completion.begin_with_mark(
                             link,
                             &effect.target.project,
                             &effect.target.thread,
                             &kept,
                             notes,
                             recovery,
+                            sign_in,
                         );
                     }
                     let start = || {

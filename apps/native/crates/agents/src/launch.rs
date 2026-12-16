@@ -454,6 +454,26 @@ impl Request {
 pub struct Resume {
     pub session: String,
     pub prompt: String,
+    pub sign_in: String,
+}
+impl Resume {
+    fn fence(&self, environment: &Environment, provider: Provider) -> SignInFence {
+        SignInFence {
+            profile: environment.profile.clone(),
+            provider,
+            mark: self.sign_in.clone(),
+        }
+    }
+}
+pub(crate) struct SignInFence {
+    profile: PathBuf,
+    provider: Provider,
+    mark: String,
+}
+impl SignInFence {
+    pub(crate) fn changed(&self) -> bool {
+        self.mark != crate::workspace::sign_in_mark(&self.profile, self.provider)
+    }
 }
 pub fn launch(environment: &Environment, request: Request) -> Result<Handle, String> {
     launch_resuming(environment, request, None)
@@ -503,11 +523,12 @@ fn start(
     let resume = resume
         .filter(|r| {
             matches!(request.provider, Provider::Claude | Provider::Chatgpt)
+                && request.access != Access::Editor
                 && crate::valid_id(&r.session, 200)
         })
         .map(|r| Resume {
             prompt: prepare(&r.prompt),
-            session: r.session,
+            ..r
         });
     let prompt = prepare(&request.prompt);
     request.prompt = prompt;
@@ -683,6 +704,11 @@ fn claude(
         vars.get("CLAUDE_CONFIG_DIR")
             .is_some_and(|home| claude_session_saved(Path::new(home), &workspace, &r.session))
     });
+    let fallback = resume.as_ref().map(|resume| {
+        let mut fresh = claude_options(env, request.clone(), token, user_mcp, None);
+        fresh.automated = automated;
+        (fresh, resume.fence(env, Provider::Claude))
+    });
     let mut options = claude_options(env, request, token, user_mcp, resume);
     options.automated = automated;
     let spec = ProcessSpec {
@@ -691,7 +717,7 @@ fn claude(
         cwd: workspace,
         env: vars,
     };
-    options.launch(spec, run, authority)
+    options.launch_fenced(spec, run, authority, fallback)
 }
 /// A thread's Aero session: its id and the folder its journal lives in, one
 /// per project and thread workspace.
@@ -919,6 +945,18 @@ fn codex_project(
         cwd: request.workspace.clone(),
         env: env.codex_vars()?,
     };
+    let before_spawn = resume.as_ref().map(|resume| {
+        let fence = resume.fence(env, Provider::Chatgpt);
+        Box::new(
+            move |_: &mut ProcessSpec, machine: &mut Machine, _: &mut crate::Effects| {
+                if fence.changed()
+                    && let Machine::Codex(client) = machine
+                {
+                    client.discard_resumes();
+                }
+            },
+        ) as transport::BeforeSpawn
+    });
     let (prompt, resume_thread, fresh_prompt) = continued(
         format!("{instructions}\n\nUSER REQUEST\n{}", request.prompt),
         resume,
@@ -953,7 +991,7 @@ fn codex_project(
         .collect::<Vec<_>>();
     mcp_config.extend(user_mcp.codex_argv());
     let exec_spec = spec.clone();
-    transport::spawn_project(spec, run, move |session, directions| {
+    transport::spawn_project(spec, run, before_spawn, move |session, directions| {
         let mut spec = exec_spec.clone();
         let reply = reply_files(&spec.cwd).map_err(|e| e.to_string())?;
         let schema = reply.0.join("reply-schema.json");

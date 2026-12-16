@@ -179,22 +179,49 @@ impl Options {
     /// come from runtime discovery; startup/IO/reaping never block the caller.
     pub fn launch(
         &self,
-        mut process: transport::ProcessSpec,
+        process: transport::ProcessSpec,
         run: String,
         authority: Authority,
     ) -> Result<transport::Handle, String> {
+        self.launch_fenced(process, run, authority, None)
+    }
+    pub(crate) fn launch_fenced(
+        &self,
+        mut process: transport::ProcessSpec,
+        run: String,
+        authority: Authority,
+        fallback: Option<(Self, crate::launch::SignInFence)>,
+    ) -> Result<transport::Handle, String> {
         process.args = self.argv(&authority)?;
-        let guard = authority.access != Access::Editor;
-        let mut client = claude::Client::new(run, authority, 0);
-        if guard {
-            client = client
-                .with_guard_prompt(self.prompt.clone())
-                .automated(self.automated);
-        }
-        Ok(transport::spawn(
+        let client = |options: &Self| {
+            let client = claude::Client::new(run.clone(), authority.clone(), 0);
+            if authority.access != Access::Editor {
+                client
+                    .with_guard_prompt(options.prompt.clone())
+                    .automated(options.automated)
+            } else {
+                client
+            }
+        };
+        let before_spawn = fallback
+            .map(|(fresh, fence)| -> Result<transport::BeforeSpawn, String> {
+                let args = fresh.argv(&authority)?;
+                let fresh_client = client(&fresh);
+                let message = claude::user_message(&fresh.prompt, &fresh.image_paths);
+                Ok(Box::new(move |spec, machine, initial| {
+                    if fence.changed() {
+                        spec.args = args;
+                        *machine = transport::Machine::Claude(fresh_client);
+                        initial.outgoing = vec![message];
+                    }
+                }))
+            })
+            .transpose()?;
+        Ok(transport::spawn_prepared(
             process,
-            transport::Machine::Claude(client),
+            transport::Machine::Claude(client(self)),
             vec![claude::user_message(&self.prompt, &self.image_paths)],
+            before_spawn,
         ))
     }
 }

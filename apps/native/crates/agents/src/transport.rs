@@ -282,6 +282,17 @@ enum Input {
 }
 /// Process startup, signing checks, all IO and shutdown occur off the caller.
 pub fn spawn(spec: ProcessSpec, machine: Machine, initial: Vec<Value>) -> Handle {
+    spawn_prepared(spec, machine, initial, None)
+}
+
+pub(crate) type BeforeSpawn = Box<dyn FnOnce(&mut ProcessSpec, &mut Machine, &mut Effects) + Send>;
+
+pub(crate) fn spawn_prepared(
+    spec: ProcessSpec,
+    machine: Machine,
+    initial: Vec<Value>,
+    before_spawn: Option<BeforeSpawn>,
+) -> Handle {
     spawn_process(
         spec,
         machine,
@@ -290,19 +301,24 @@ pub fn spawn(spec: ProcessSpec, machine: Machine, initial: Vec<Value>) -> Handle
             ..Effects::default()
         },
         None,
+        before_spawn,
     )
 }
 
 fn spawn_process(
-    spec: ProcessSpec,
+    mut spec: ProcessSpec,
     mut machine: Machine,
     mut initial: Effects,
     mut fallback: Option<StartupFallback>,
+    before_spawn: Option<BeforeSpawn>,
 ) -> Handle {
     let surface = machine.surface();
     let (tx, rx) = mpsc::sync_channel::<QueuedAction>(128);
     let (etx, events) = mpsc::sync_channel(EVENT_CAPACITY);
     thread::spawn(move || {
+        if let Some(prepare) = before_spawn {
+            prepare(&mut spec, &mut machine, &mut initial);
+        }
         let mut child = match spec.spawn() {
             Ok(c) => c,
             Err(err) => {
