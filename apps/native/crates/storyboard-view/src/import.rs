@@ -1,6 +1,8 @@
-//! Files onto the board, dropped from Finder or pasted: each becomes its
-//! element (footage, an image, a web page or a file card), laid out in a row
-//! centred where they land, at a size that reads at a glance.
+//! Files onto the board, dropped from Finder, pasted or chosen from the +
+//! menu: each becomes its element (footage, an image, a web page, a YouTube
+//! video from a link saved as a file, or a file card), laid out in a row
+//! centred where they land, at a size that reads at a glance. The + menu
+//! also takes a YouTube link.
 use crate::{
     canvas::Canvas,
     geometry::{self, P},
@@ -31,9 +33,34 @@ pub(crate) fn media_folder(file: &Path, name: &str) -> PathBuf {
     file.parent().unwrap_or(Path::new(".")).join(format!("{name} Media"))
 }
 
-/// A picture's pixel size, read from its header.
+/// A picture's pixel size as it shows (its orientation applied), read from
+/// its header.
 pub(crate) fn picture_size(path: &Path) -> Option<(u32, u32)> {
-    image::image_dimensions(path).ok().filter(|(w, h)| *w > 0 && *h > 0)
+    pm_storyboard_media::images::info(path)
+        .ok()
+        .map(|i| (i.width, i.height))
+        .filter(|(w, h)| *w > 0 && *h > 0)
+}
+
+/// The link an internet shortcut holds: a `.webloc` (Safari's, Finder's)
+/// or a `.url`.
+pub(crate) fn shortcut_link(path: &Path) -> Option<String> {
+    use objc2_foundation::{NSDictionary, NSString, NSURL};
+    match extension(path).as_str() {
+        "url" => std::fs::read_to_string(path)
+            .ok()?
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("URL=").map(|u| u.trim().to_string())),
+        "webloc" => {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+            // SAFETY: a property list file's top dictionary, read as objects.
+            let plist =
+                unsafe { NSDictionary::<NSString, objc2::runtime::AnyObject>::dictionaryWithContentsOfURL_error(&url) }.ok()?;
+            let link = plist.objectForKey(&NSString::from_str("URL"))?;
+            link.downcast::<NSString>().ok().map(|s| s.to_string())
+        }
+        _ => None,
+    }
 }
 
 /// The box a picture of `size` lands at: its long side [`LONG`].
@@ -53,12 +80,46 @@ fn media(path: &Path, size: Option<(u32, u32)>) -> Media {
     m
 }
 
+/// What the board's + menu brings in from outside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Insert {
+    /// Files chosen in an Open panel: footage, pictures, pages, any file.
+    Files,
+    /// A YouTube video, from its link.
+    YouTube,
+}
+
+impl Insert {
+    /// The + menu's import items, in their order.
+    pub fn items() -> [Insert; 2] {
+        [Insert::Files, Insert::YouTube]
+    }
+
+    /// The item's title in the menu.
+    pub fn title(self) -> &'static str {
+        match self {
+            Insert::Files => "Choose Files…",
+            Insert::YouTube => "YouTube Video…",
+        }
+    }
+}
+
 /// The element a file becomes, at the origin.
 pub(crate) fn element_for(path: &Path, id: Id) -> Element {
     let ext = extension(path);
+    if let Some(e) = shortcut_link(path).and_then(|link| crate::youtube::element_for(&link, id, (0., 0.))) {
+        return e;
+    }
     let (kind, (w, h)) = if VIDEO.contains(&ext.as_str()) {
-        let size = crate::video::natural_size(path);
-        (Kind::Footage(pm_storyboard::Footage { media: media(path, size), ..Default::default() }), fit(size))
+        let info = pm_storyboard_media::player::info(path).ok();
+        let size = info.as_ref().map(|i| (i.width, i.height));
+        let mut m = media(path, size);
+        if let Some(i) = &info {
+            m.duration = Some(i.duration);
+            m.fps = (i.fps > 0.).then_some(i.fps);
+            m.audio = Some(i.audio);
+        }
+        (Kind::Footage(pm_storyboard::Footage { media: m, ..Default::default() }), fit(size))
     } else if PICTURE.contains(&ext.as_str()) {
         let size = picture_size(path);
         (Kind::Image(pm_storyboard::Image { media: media(path, size), generated: None }), fit(size))
@@ -77,6 +138,35 @@ pub(crate) fn element_for(path: &Path, id: Id) -> Element {
 }
 
 impl Canvas {
+    /// Runs one of the + menu's import items: what it brings lands in the
+    /// middle of the view, selected, as one undo step.
+    pub fn insert(&mut self, item: Insert, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        match item {
+            Insert::Files => self.choose_files(cx),
+            Insert::YouTube => self.ask_for_video(window, cx),
+        }
+    }
+
+    /// The Open panel, for files of any kind.
+    fn choose_files(&mut self, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Insert".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = chosen.await {
+                let _ = this.update(cx, |c, cx| {
+                    let at = c.view_middle();
+                    c.import_paths(&paths, at, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn drop_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
         let at = self.canvas_point(window.mouse_position());
         window.focus(&self.focus, cx);

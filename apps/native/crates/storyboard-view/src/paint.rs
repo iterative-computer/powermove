@@ -7,8 +7,9 @@
 use crate::{
     camera::{Camera, Rect},
     geometry,
-    media::{MediaCache, Picture},
+    media::{MediaCache, Shown, Source},
     theme,
+    youtube::{Downloads, Fetch},
 };
 use gpui::*;
 use pm_storyboard::{
@@ -20,7 +21,7 @@ use pm_storyboard::{
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -117,6 +118,14 @@ pub struct Look<'a> {
     pub open_comment: Option<Id>,
     /// Footage playing now.
     pub playing: &'a [Id],
+    /// The clip the person listens to.
+    pub heard: Option<Id>,
+    /// The clip being skimmed, and how far across it the pointer is (0–1).
+    pub skim: Option<(Id, f64)>,
+    /// The HTML page in use, under its live web view.
+    pub live: Option<Id>,
+    /// YouTube videos being downloaded, or whose download failed.
+    pub downloads: Option<&'a Downloads>,
     /// Whether the empty board's hint shows.
     pub hint: bool,
 }
@@ -167,14 +176,31 @@ impl Sketches {
 /// What the paint found out, for the canvas to act on after it.
 #[derive(Default)]
 pub struct Painted {
-    /// Images to decode: the file and the long edge to decode it at.
+    /// Pictures still on their way: the file and the long edge asked for.
     pub decode: Vec<(PathBuf, u32)>,
-    /// Footage on screen: its id, file, on-screen area and pixel size.
-    pub footage: Vec<(Id, PathBuf, f64, (u32, u32))>,
+    /// Footage on screen, for the canvas to play.
+    pub footage: Vec<Clip>,
     /// Where each selected or hovered frame's AI button stands.
     pub sparkles: Vec<(Id, Bounds<Pixels>)>,
     /// Where each comment pin stands.
     pub pins: Vec<(Id, Bounds<Pixels>)>,
+    /// Where the HTML page in use stands, while it is on screen.
+    pub live: Option<Bounds<Pixels>>,
+}
+
+/// A clip on screen.
+#[derive(Clone, Debug)]
+pub struct Clip {
+    pub id: Id,
+    pub path: PathBuf,
+    /// Its area on screen, square points.
+    pub area: f64,
+    /// Its long edge on screen, device pixels.
+    pub drawn: f64,
+    /// The in and out points, seconds.
+    pub range: Option<(f64, f64)>,
+    /// Wide enough on screen to play (and to carry its badge).
+    pub wide: bool,
 }
 
 /// Paints the board's elements.
@@ -195,56 +221,72 @@ pub fn board(
         }
     }
     let scale = window.scale_factor() as f64;
+    // Frames are due when this paint reaches the screen, a refresh from now.
+    let at = pm_storyboard_media::host_time() + 1. / 120.;
     for e in doc.elements().iter().filter(|e| !e.is_frame()) {
         if !geometry::bounds(e).intersects(&view) {
             continue;
         }
         let b = scene.bounds(&geometry::element_rect(e));
         let device = (f64::from(f32::from(b.size.width)) * scale, f64::from(f32::from(b.size.height)) * scale);
+        let drawn = device.0.max(device.1);
         match &e.kind {
             Kind::Footage(k) => {
-                let path = PathBuf::from(&k.media.path);
-                let source = k.media.width.zip(k.media.height);
-                let shown = media.frame(e.id, crate::video::now()).map(Picture::Texture).or_else(|| {
-                    poster(media, &path, device, painted)
-                });
-                tile(scene, b, shown.as_ref(), window);
-                painted.footage.push((
-                    e.id,
-                    path,
-                    f64::from(f32::from(b.size.width)) * f64::from(f32::from(b.size.height)),
-                    pixel_size(device, source),
-                ));
-                play_badge(b, look.playing.contains(&e.id), look.hover.is_some_and(|(id, _)| id == e.id), window, cx);
+                let range = k.out_point.map(|out| (k.in_point.unwrap_or(0.), out));
+                let poster = k.poster.or(k.in_point).unwrap_or(0.);
+                let path = Path::new(&k.media.path);
+                clip(look, media, at, e.id, path, poster, range, b, drawn, painted, window, cx);
             }
             Kind::Image(k) => {
-                let path = PathBuf::from(&k.media.path);
-                let shown = still(media, &path, device, painted);
-                tile(scene, b, shown.as_ref(), window);
+                let shown = media.still(e.id, &Source::Image(PathBuf::from(&k.media.path)), drawn);
+                tile(b, shown.as_ref(), window);
+                if shown.is_none() && let Some(sentence) = media.failure(e.id) {
+                    trouble(b, &sentence, window, cx);
+                }
             }
-            Kind::Youtube(k) => {
-                let shown = k
-                    .thumbnail
-                    .as_deref()
-                    .and_then(|p| still(media, &PathBuf::from(p), device, painted));
-                tile(scene, b, shown.as_ref(), window);
-                caption(b, k.title.as_deref().unwrap_or(&k.url), window, cx);
-                play_badge(b, false, false, window, cx);
-            }
+            Kind::Youtube(k) => match k.media.as_ref().filter(|_| k.download == pm_storyboard::Download::Ready) {
+                Some(m) => {
+                    let path = Path::new(&m.path);
+                    clip(look, media, at, e.id, path, 0., None, b, drawn, painted, window, cx);
+                    let resting = !look.playing.contains(&e.id) && look.skim.is_none_or(|(id, _)| id != e.id);
+                    if resting {
+                        caption(b, k.title.as_deref().unwrap_or(&k.url), None, window, cx);
+                    }
+                }
+                None => {
+                    let shown = k
+                        .thumbnail
+                        .as_deref()
+                        .and_then(|p| media.still(e.id, &Source::Image(PathBuf::from(p)), drawn));
+                    tile(b, shown.as_ref(), window);
+                    let fetch = look.downloads.zip(crate::youtube::video_of(k)).and_then(|(d, v)| d.get(&v));
+                    youtube_status(b, k, fetch, window, cx);
+                }
+            },
             Kind::Html(k) => {
-                let shown = k
-                    .snapshot
-                    .as_deref()
-                    .and_then(|p| still(media, &PathBuf::from(p), device, painted));
-                if shown.is_some() {
-                    tile(scene, b, shown.as_ref(), window);
+                if look.live == Some(e.id) {
+                    painted.live = Some(b);
+                    window.paint_quad(PaintQuad::new(b).background(theme::white(1.)));
                 } else {
-                    card(scene, b, "globe", k.media.file_name(), "Web page", window, cx);
+                    let viewport = (k.viewport.w.round().max(1.) as u32, k.viewport.h.round().max(1.) as u32);
+                    let source = Source::Page(PathBuf::from(&k.media.path), viewport);
+                    match media.still(e.id, &source, drawn) {
+                        Some(shown) => tile(b, Some(&shown), window),
+                        None => {
+                            card(scene, b, "globe", k.media.file_name(), "Web page", None, window, cx);
+                            if let Some(sentence) = media.failure(e.id) {
+                                trouble(b, &sentence, window, cx);
+                            }
+                        }
+                    }
                 }
             }
             Kind::File(k) => {
                 let kind = k.media.kind.as_deref().unwrap_or("File");
-                card(scene, b, "doc", k.media.file_name(), kind, window, cx);
+                let well = picture_well(scene, b);
+                let long = f64::from(f32::from(well.size.width).max(f32::from(well.size.height))) * scale;
+                let shown = media.still(e.id, &Source::File(PathBuf::from(&k.media.path)), long);
+                card(scene, b, "doc", k.media.file_name(), kind, shown.as_ref(), window, cx);
             }
             Kind::Text(k) => words(scene, e, &k.text, window, cx),
             Kind::Note(k) => note(scene, e, b, &k.text, k.color, window, cx),
@@ -273,6 +315,7 @@ pub fn board(
             Kind::Frame(_) => {}
         }
     }
+    painted.decode.extend(media.take_waiting());
 }
 
 /// A frame's ground: a whisper of fill and edge.
@@ -298,52 +341,133 @@ fn frame(scene: &Scene<'_>, look: &Look<'_>, e: &Element, window: &mut Window) {
     );
 }
 
-/// The long edge, in device pixels, a picture is drawn at.
-fn wanted(device: (f64, f64)) -> f64 {
-    device.0.max(device.1)
-}
-
-fn still(media: &mut MediaCache, path: &PathBuf, device: (f64, f64), painted: &mut Painted) -> Option<Picture> {
-    let (shown, start) = media.image(path, wanted(device));
-    if let Some(bucket) = start {
-        painted.decode.push((path.clone(), bucket));
+/// A clip: the strip frame under the pointer while it is skimmed, its
+/// frames while it has a player, its poster otherwise; then the line a skim
+/// draws and the clip's badges (none on a clip that can't play).
+#[allow(clippy::too_many_arguments)]
+fn clip(
+    look: &Look<'_>,
+    media: &mut MediaCache,
+    at: f64,
+    id: Id,
+    path: &Path,
+    poster: f64,
+    range: Option<(f64, f64)>,
+    b: Bounds<Pixels>,
+    drawn: f64,
+    painted: &mut Painted,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let skim = look.skim.filter(|(s, _)| *s == id).map(|(_, f)| f);
+    let shown = skim
+        .and_then(|f| media.skim(path, f, drawn))
+        .or_else(|| media.frame(id, at))
+        .or_else(|| media.still(id, &Source::Poster(path.to_path_buf(), poster), drawn));
+    tile(b, shown.as_ref(), window);
+    let failure = shown.is_none().then(|| media.failure(id)).flatten();
+    if let Some(sentence) = &failure {
+        trouble(b, sentence, window, cx);
     }
-    shown.map(|(image, _)| Picture::Image(image))
-}
-
-fn poster(media: &mut MediaCache, path: &PathBuf, device: (f64, f64), painted: &mut Painted) -> Option<Picture> {
-    let _ = (media, path, device, painted);
-    None
-}
-
-/// The pixel size a clip plays at on screen: its own aspect, as wide as
-/// it is drawn (even numbers, at least 2).
-fn pixel_size(device: (f64, f64), source: Option<(u32, u32)>) -> (u32, u32) {
-    let w = device.0.max(2.);
-    let h = match source {
-        Some((sw, sh)) if sw > 0 => w * f64::from(sh) / f64::from(sw),
-        _ => device.1.max(2.),
-    };
-    let even = |v: f64| ((v / 2.).round() as u32 * 2).max(2);
-    (even(w), even(h))
+    let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+    painted.footage.push(Clip {
+        id,
+        path: path.to_path_buf(),
+        area: f64::from(w) * f64::from(h),
+        drawn,
+        range,
+        wide: w >= theme::BADGE_FROM,
+    });
+    if failure.is_some() || media.cannot_play(id) {
+        return;
+    }
+    if let Some(f) = skim {
+        skim_line(b, f, window);
+    }
+    let hovered = look.hover.is_some_and(|(h, _)| h == id);
+    let heard = look.heard == Some(id) && media.is_audible(id);
+    badges(b, look.playing.contains(&id), hovered, heard, media.has_sound(id), window);
 }
 
 /// A picture filling its tile, cut at its long side; a quiet well while it
-/// loads.
-fn tile(scene: &Scene<'_>, b: Bounds<Pixels>, picture: Option<&Picture>, window: &mut Window) {
-    let _ = scene;
+/// loads, which hides what lies under it as the picture will.
+fn tile(b: Bounds<Pixels>, picture: Option<&Shown>, window: &mut Window) {
     match picture {
-        Some(Picture::Image(image)) => {
-            let s = image.size(0);
-            let aspect = s.width.0 as f32 / (s.height.0.max(1)) as f32;
-            let _ = window.paint_image(b, cover(b, aspect), Corners::default(), 0., image.clone(), 0, false);
+        Some(shown) => {
+            let into = cover(b, shown.aspect());
+            window.with_content_mask(Some(mask(b)), |window| window.paint_texture(into, shown.texture.clone()));
         }
-        Some(Picture::Texture(texture)) => {
-            let (w, h) = (texture.texture.width() as f32, texture.texture.height().max(1) as f32);
-            let into = cover(b, w / h);
-            window.with_content_mask(Some(mask(b)), |window| window.paint_texture(into, texture.clone()));
+        None => {
+            window.paint_quad(PaintQuad::new(b).background(theme::hex(theme::CANVAS, 1.)));
+            window.paint_quad(PaintQuad::new(b).background(theme::white(0.04)));
         }
-        None => window.paint_quad(PaintQuad::new(b).background(theme::white(0.04))),
+    }
+}
+
+/// How far a skim is across a clip: a thin line along its foot.
+fn skim_line(b: Bounds<Pixels>, fraction: f64, window: &mut Window) {
+    let h = px(theme::SKIM_LINE);
+    let foot = Bounds::new(point(b.origin.x, b.origin.y + b.size.height - h), size(b.size.width, h));
+    window.paint_quad(PaintQuad::new(foot).background(theme::white(0.18)));
+    let done = Bounds::new(foot.origin, size(foot.size.width * fraction.clamp(0., 1.) as f32, h));
+    window.paint_quad(PaintQuad::new(done).background(theme::white(0.92)));
+}
+
+/// Why a picture couldn't be made, in a calm sentence across its tile (on
+/// tiles wide enough to read it).
+fn trouble(b: Bounds<Pixels>, sentence: &str, window: &mut Window, cx: &mut App) {
+    let w = f32::from(b.size.width);
+    if w < theme::BADGE_FROM || sentence.is_empty() {
+        return;
+    }
+    let font_size = theme::CAPTION_SIZE;
+    let line = px(font_size * theme::TEXT_LEADING);
+    let pad = 12.;
+    let wrap = px(w - 2. * pad);
+    let color = theme::white(0.54);
+    let text: SharedString = sentence.to_string().into();
+    let Ok(shaped) = window.text_system().shape_text(
+        text,
+        px(font_size),
+        &[run(sentence.len(), color, FontWeight::NORMAL)],
+        Some(wrap),
+        Some(3),
+    ) else {
+        return;
+    };
+    let height = shaped.size(line).height;
+    let origin = point(b.origin.x + px(pad), b.center().y - height / 2.);
+    let along = Some(Bounds::new(origin, size(wrap, line)));
+    window.with_content_mask(Some(mask(b)), |window| {
+        let _ = shaped.paint(origin, line, TextAlign::Center, along, window, cx);
+    });
+}
+
+/// A YouTube video on its way: its thumbnail (once read) under its title,
+/// how far the download has come, or why it failed.
+fn youtube_status(b: Bounds<Pixels>, k: &pm_storyboard::Youtube, fetch: Option<&Fetch>, window: &mut Window, cx: &mut App) {
+    let title = k.title.as_deref().unwrap_or(&k.url);
+    let failed = fetch.and_then(Fetch::failure);
+    let status = match (failed, fetch, k.download) {
+        (Some(_), _, _) => None,
+        (None, Some(fetch), _) => Some(fetch.label()),
+        (None, None, pm_storyboard::Download::Failed) => Some("Couldn’t download · Double-click to try again".to_string()),
+        (None, None, _) => Some("Waiting to download".to_string()),
+    };
+    match failed {
+        Some(sentence) => {
+            window.paint_quad(PaintQuad::new(b).background(hsla(0., 0., 0., 0.45)));
+            trouble(b, &format!("{sentence} Double-click to try again."), window, cx);
+            caption(b, title, None, window, cx);
+        }
+        None => caption(b, title, status.as_deref(), window, cx),
+    }
+    if let Some(fraction) = fetch.and_then(Fetch::fraction) {
+        let h = px(theme::SKIM_LINE);
+        let foot = Bounds::new(point(b.origin.x, b.origin.y + b.size.height - h), size(b.size.width, h));
+        window.paint_quad(PaintQuad::new(foot).background(theme::white(0.18)));
+        let done = Bounds::new(foot.origin, size(foot.size.width * fraction.clamp(0., 1.) as f32, h));
+        window.paint_quad(PaintQuad::new(done).background(theme::accent(1.)));
     }
 }
 
@@ -351,6 +475,16 @@ fn tile(scene: &Scene<'_>, b: Bounds<Pixels>, picture: Option<&Picture>, window:
 pub fn cover(b: Bounds<Pixels>, aspect: f32) -> Bounds<Pixels> {
     let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
     let (iw, ih) = if w / h.max(0.001) > aspect { (w, w / aspect.max(0.001)) } else { (h * aspect, h) };
+    Bounds::new(
+        point(b.origin.x + px((w - iw) / 2.), b.origin.y + px((h - ih) / 2.)),
+        size(px(iw), px(ih)),
+    )
+}
+
+/// The bounds a picture of `aspect` takes inside `b`, whole and centred.
+pub fn contain(b: Bounds<Pixels>, aspect: f32) -> Bounds<Pixels> {
+    let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+    let (iw, ih) = if w / h.max(0.001) > aspect { (h * aspect, h) } else { (w, w / aspect.max(0.001)) };
     Bounds::new(
         point(b.origin.x + px((w - iw) / 2.), b.origin.y + px((h - ih) / 2.)),
         size(px(iw), px(ih)),
@@ -365,22 +499,45 @@ pub fn mask(b: Bounds<Pixels>) -> ContentMask<Pixels> {
     }
 }
 
-/// The round play (or pause) mark in a clip's top-right corner, shown on
-/// tiles wide enough to carry it; a playing clip shows its pause mark only
-/// under the pointer.
-fn play_badge(b: Bounds<Pixels>, playing: bool, hovered: bool, window: &mut Window, cx: &mut App) {
-    let _ = cx;
-    if f32::from(b.size.width) < theme::BADGE_FROM || (playing && !hovered) {
-        return;
-    }
+/// Where a clip's badges stand in its tile `b`: play (or pause) in the
+/// top-right corner, and the speaker to its left.
+pub fn badge_bounds(b: Bounds<Pixels>) -> (Bounds<Pixels>, Bounds<Pixels>) {
     let d = theme::BADGE;
     let inset = theme::BADGE_INSET;
-    let c = point(b.origin.x + b.size.width - px(inset + d / 2.), b.origin.y + px(inset + d / 2.));
-    window.paint_quad(
-        PaintQuad::new(Bounds::new(point(c.x - px(d / 2.), c.y - px(d / 2.)), size(px(d), px(d))))
-            .corner_radii(px(d / 2.))
-            .background(hsla(0., 0., 0., 0.45)),
+    let play = Bounds::new(
+        point(b.origin.x + b.size.width - px(inset + d), b.origin.y + px(inset)),
+        size(px(d), px(d)),
     );
+    let sound = Bounds::new(point(play.origin.x - px(d + theme::BADGE_GAP), play.origin.y), play.size);
+    (play, sound)
+}
+
+/// A clip's round marks, on tiles wide enough to carry them: play (or
+/// pause) and, for a clip with sound, the speaker that lets it be heard. A
+/// playing clip shows them only under the pointer; the clip that is heard
+/// always shows its speaker.
+fn badges(b: Bounds<Pixels>, playing: bool, hovered: bool, heard: bool, sound: bool, window: &mut Window) {
+    if f32::from(b.size.width) < theme::BADGE_FROM {
+        return;
+    }
+    let (play, speaker) = badge_bounds(b);
+    if sound && playing && (hovered || heard) {
+        disc(speaker, window);
+        let name = if heard { "speaker.wave.2.fill" } else { "speaker.slash.fill" };
+        let glyph = 11.;
+        let scale = window.scale_factor();
+        if let Some(image) = pm_shell::symbol::rasterize(name, glyph, pm_shell::symbol::Weight::Semibold, 0xffffff, scale) {
+            let s = image.size(0);
+            let (w, h) = (s.width.0 as f32 / scale, s.height.0 as f32 / scale);
+            let at = Bounds::new(point(speaker.center().x - px(w / 2.), speaker.center().y - px(h / 2.)), size(px(w), px(h)));
+            let _ = window.paint_image(at, at, Corners::default(), 0., image, 0, false);
+        }
+    }
+    if playing && !hovered {
+        return;
+    }
+    disc(play, window);
+    let c = play.center();
     let mut path = PathBuilder::fill();
     if playing {
         let (w, h, gap) = (2.5, 9., 3.);
@@ -404,8 +561,14 @@ fn play_badge(b: Bounds<Pixels>, playing: bool, hovered: bool, window: &mut Wind
     }
 }
 
-/// A title across the foot of a tile (a YouTube video's).
-fn caption(b: Bounds<Pixels>, title: &str, window: &mut Window, cx: &mut App) {
+/// A badge's round ground.
+fn disc(b: Bounds<Pixels>, window: &mut Window) {
+    window.paint_quad(PaintQuad::new(b).corner_radii(b.size.width / 2.).background(hsla(0., 0., 0., 0.45)));
+}
+
+/// A title across the foot of a tile (a YouTube video's), with what is
+/// happening to it at its end.
+fn caption(b: Bounds<Pixels>, title: &str, status: Option<&str>, window: &mut Window, cx: &mut App) {
     if f32::from(b.size.width) < 160. || title.is_empty() {
         return;
     }
@@ -417,21 +580,48 @@ fn caption(b: Bounds<Pixels>, title: &str, window: &mut Window, cx: &mut App) {
         size(b.size.width, px(line + 2. * pad)),
     );
     window.paint_quad(PaintQuad::new(band).background(hsla(0., 0., 0., 0.55)));
-    let room = Bounds::new(
+    let mut room = Bounds::new(
         point(band.origin.x + px(pad), band.origin.y + px(pad)),
         size(band.size.width - px(2. * pad), px(line)),
     );
+    if let Some(status) = status.filter(|s| !s.is_empty()) {
+        let text: SharedString = status.to_string().into();
+        let color = theme::white(0.54);
+        let shaped = window
+            .text_system()
+            .shape_line(text.clone(), px(size_), &[run(text.len(), color, FontWeight::NORMAL)]);
+        let w = shaped.width.min(room.size.width * 0.6);
+        let at = Bounds::new(point(room.origin.x + room.size.width - w, room.origin.y), size(w, px(line)));
+        single_line(status, at, size_, FontWeight::NORMAL, color, window, cx);
+        room.size.width = (room.size.width - w - px(12.)).max(px(0.));
+    }
     single_line(title, room, size_, FontWeight::MEDIUM, theme::white(0.92), window, cx);
 }
 
-/// A card for something shown by its symbol and name: a file, or a page
-/// with no snapshot yet.
+/// Where a file card shows its picture: above its name, inside its padding.
+fn picture_well(scene: &Scene<'_>, b: Bounds<Pixels>) -> Bounds<Pixels> {
+    let pad = px(scene.len(theme::CARD_PAD));
+    let bottom = b.origin.y + b.size.height * 0.62 - pad / 2.;
+    Bounds::new(
+        point(b.origin.x + pad, b.origin.y + pad),
+        size((b.size.width - pad * 2.).max(px(0.)), (bottom - b.origin.y - pad).max(px(0.))),
+    )
+}
+
+/// The sizes symbols are drawn at (points), so a zoom draws each once and
+/// scales it between them.
+const SYMBOL_SIZES: [f32; 10] = [8., 12., 16., 24., 32., 48., 64., 96., 128., 192.];
+
+/// A card for something shown by its name: a file, with Quick Look's
+/// picture of it (or its icon), or a page with no picture yet.
+#[allow(clippy::too_many_arguments)]
 fn card(
     scene: &Scene<'_>,
     b: Bounds<Pixels>,
     symbol: &str,
     name: &str,
     kind: &str,
+    picture: Option<&Shown>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -444,13 +634,34 @@ fn card(
             .border_color(theme::white(0.06)),
     );
     let zoom = scene.zoom() as f32;
-    let glyph = 40. * zoom;
-    if glyph >= 6. {
-        let scale = window.scale_factor();
-        if let Some(image) = pm_shell::symbol::rasterize(symbol, glyph, pm_shell::symbol::Weight::Regular, 0xffffff, scale) {
-            let s = px(glyph);
-            let at = point(b.center().x - s / 2., b.origin.y + b.size.height * 0.38 - s / 2.);
-            let _ = window.paint_image(Bounds::new(at, size(s, s)), Bounds::new(at, size(s, s)), Corners::default(), 0., image, 0, false);
+    match picture {
+        Some(shown) => {
+            let well = picture_well(scene, b);
+            let fit = if shown.icon {
+                let side = f32::from(well.size.width).min(f32::from(well.size.height)) * 0.8;
+                let side = side.min(96. * zoom);
+                Bounds::new(point(well.center().x - px(side / 2.), well.center().y - px(side / 2.)), size(px(side), px(side)))
+            } else {
+                contain(well, shown.aspect())
+            };
+            if f32::from(fit.size.width) >= 1. {
+                window.paint_texture(fit, shown.texture.clone());
+            }
+        }
+        None => {
+            let glyph = 40. * zoom;
+            if glyph >= 6. {
+                let scale = window.scale_factor();
+                let drawn = SYMBOL_SIZES.iter().copied().find(|s| *s >= glyph).unwrap_or(SYMBOL_SIZES[SYMBOL_SIZES.len() - 1]);
+                if let Some(image) = pm_shell::symbol::rasterize(symbol, drawn, pm_shell::symbol::Weight::Regular, 0xffffff, scale) {
+                    let s = image.size(0);
+                    let k = glyph / drawn;
+                    let (w, h) = (s.width.0 as f32 / scale * k, s.height.0 as f32 / scale * k);
+                    let c = point(b.center().x, b.origin.y + b.size.height * 0.38);
+                    let at = Bounds::new(point(c.x - px(w / 2.), c.y - px(h / 2.)), size(px(w), px(h)));
+                    let _ = window.paint_image(at, at, Corners::default(), 0., image, 0, false);
+                }
+            }
         }
     }
     let name_size = 14. * zoom;

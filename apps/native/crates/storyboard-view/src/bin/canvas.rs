@@ -7,11 +7,13 @@
 //!                     [--clips <dir>] [--stills 300] [--footage 12]
 //!                     [--motion none|tour|pan|zoom|still] [--seconds 12]
 //!                     [--warmup 3] [--control <fifo>] [--background]
+//!                     [--profile <dir>]
 //!
 //! With `--control` a test drives it as a person would (see `control`);
-//! `--background` leaves the app the person is using in front. The folders
-//! a generated board takes its stills and clips from default to
-//! `PM_STORYBOARD_IMAGES` and `PM_STORYBOARD_CLIPS`.
+//! `--background` leaves the app the person is using in front; `--profile`
+//! is where the media keep posters, strips and yt-dlp, as the app's
+//! profile. The folders a generated board takes its stills and clips from
+//! default to `PM_STORYBOARD_IMAGES` and `PM_STORYBOARD_CLIPS`.
 use gpui::{prelude::*, *};
 use pm_storyboard::{
     Arrow, ArrowStyle, Color, Document, Element, End, Footage, Frame, Image, Kind, Media, Note, NoteColor, Op,
@@ -20,7 +22,6 @@ use pm_storyboard::{
 use pm_storyboard_view::{
     Board, Canvas, CanvasEvent,
     camera::{Camera, Rect},
-    video,
 };
 use std::path::{Path, PathBuf};
 
@@ -36,6 +37,7 @@ struct Args {
     warmup: f64,
     control: Option<PathBuf>,
     background: bool,
+    profile: Option<PathBuf>,
 }
 
 fn args() -> Args {
@@ -52,6 +54,7 @@ fn args() -> Args {
         warmup: 3.,
         control: None,
         background: false,
+        profile: None,
     };
     let mut v: Vec<String> = std::env::args().collect();
     if let Some(at) = v.iter().position(|a| a == "--background") {
@@ -72,6 +75,7 @@ fn args() -> Args {
             "--seconds" => a.seconds = value.parse().unwrap_or(a.seconds),
             "--warmup" => a.warmup = value.parse().unwrap_or(a.warmup),
             "--control" => a.control = Some(value.into()),
+            "--profile" => a.profile = Some(value.into()),
             _ => {}
         }
         i += 2;
@@ -101,7 +105,10 @@ fn generate(images: &[PathBuf], clips: &[PathBuf], stills: usize, footage: usize
     let mut tops = [0f64; COLUMNS];
     let mut ops = Vec::new();
     let mut ids = Vec::new();
-    let sizes: Vec<Option<(u32, u32)>> = clips.iter().map(|c| video::natural_size(c)).collect();
+    let sizes: Vec<Option<(u32, u32)>> = clips
+        .iter()
+        .map(|c| pm_storyboard_media::player::info(c).ok().map(|i| (i.width, i.height)))
+        .collect();
     let mut clip = 0;
     for n in 0..stills + footage {
         let column = (0..COLUMNS).min_by(|a, b| tops[*a].total_cmp(&tops[*b])).unwrap_or(0);
@@ -123,7 +130,7 @@ fn generate(images: &[PathBuf], clips: &[PathBuf], stills: usize, footage: usize
             continue;
         } else {
             let path = &images[n % images.len()];
-            let size = image::image_dimensions(path).ok();
+            let size = pm_storyboard_media::images::info(path).ok().map(|i| (i.width, i.height));
             let mut media = Media::new(path.to_string_lossy());
             media.width = size.map(|s| s.0);
             media.height = size.map(|s| s.1);
@@ -197,7 +204,7 @@ impl Driver {
 impl Render for Driver {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.motion != "none" {
-            let at = video::now();
+            let at = pm_storyboard_media::host_time();
             let began = *self.began.get_or_insert(at);
             let t = at - began;
             let size = window.viewport_size();
@@ -222,15 +229,20 @@ impl Render for Driver {
 ///   click x y [mods]    double x y [mods]    drag x1 y1 x2 y2 [mods] [steps]
 ///   down x y [mods]     move x y             up x y
 ///   key cmd+shift+z     keydown space        keyup space      type some text
-///   wait ms             shot file.png        state            sync token     quit
+///   wait ms             shot file.png [sheet|panel]           state          windows
+///   insert files|youtube                     press Insert     sync token     quit
+///
+/// `shot … sheet` takes the sheet on the window, `shot … panel` Quick
+/// Look's panel; `windows` lists the app's windows on screen; `press`
+/// clicks the sheet's button with that title.
 ///
 /// Each line is answered on stdout as `CONTROL <line> -> <result>`.
 mod control {
     use gpui::*;
-    use objc2::rc::Retained;
-    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow};
+    use objc2::{MainThreadMarker, rc::Retained};
+    use objc2_app_kit::{NSApplication, NSButton, NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow};
     use objc2_foundation::{NSPoint, NSProcessInfo, NSString};
-    use pm_storyboard_view::Canvas;
+    use pm_storyboard_view::{Canvas, import::Insert};
     use std::io::BufRead;
     use std::path::Path;
     use std::time::Duration;
@@ -342,7 +354,8 @@ mod control {
     }
 
     /// Presses or releases `chord` in `window` as AppKit hands the person's:
-    /// a Command chord is offered as a key equivalent first.
+    /// a Command chord is offered as a key equivalent first, and so is any
+    /// key in a sheet (Return presses its default button).
     fn key(window: &NSWindow, chord: &str, kinds: &[NSEventType]) -> Result<bool, String> {
         let chord = chord.to_ascii_lowercase();
         let parts: Vec<&str> = chord.split('+').collect();
@@ -364,7 +377,8 @@ mod control {
             ) else {
                 continue;
             };
-            if kind == NSEventType::KeyDown && flags.contains(NSEventModifierFlags::Command) && window.performKeyEquivalent(&event) {
+            let equivalent = flags.contains(NSEventModifierFlags::Command) || window.isSheet();
+            if kind == NSEventType::KeyDown && equivalent && window.performKeyEquivalent(&event) {
                 taken = true;
                 continue;
             }
@@ -414,18 +428,61 @@ mod control {
             "undo": board.can_undo(),
             "redo": board.can_redo(),
             "saved": board.save_error().is_none(),
+            "playing": c.playing().iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            "heard": c.heard().map(|id| id.to_string()),
+            "live": c.live_page().map(|id| id.to_string()),
+            "videos": doc
+                .elements()
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    pm_storyboard::Kind::Youtube(k) => Some(serde_json::json!({
+                        "id": e.id.to_string(),
+                        "download": k.download,
+                        "title": k.title,
+                        "thumbnail": k.thumbnail,
+                        "media": k.media.as_ref().map(|m| &m.path),
+                    })),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
         })
+    }
+
+    /// The app's windows on screen, each with its class and title.
+    fn on_screen() -> Vec<Retained<NSWindow>> {
+        let Some(mtm) = MainThreadMarker::new() else { return Vec::new() };
+        NSApplication::sharedApplication(mtm).windows().iter().filter(|w| w.isVisible()).collect()
+    }
+
+    /// The button titled `title` in `view` or a view inside it.
+    fn button_in(view: &NSView, title: &str) -> Option<Retained<NSButton>> {
+        view.subviews().iter().find_map(|v| match v.clone().downcast::<NSButton>() {
+            Ok(button) if button.title().to_string() == title => Some(button),
+            _ => button_in(&v, title),
+        })
+    }
+
+    fn class_name(window: &NSWindow) -> String {
+        window.class().name().to_string_lossy().into_owned()
     }
 
     async fn pause(cx: &mut AsyncApp, ms: u64) {
         cx.background_executor().timer(Duration::from_millis(ms)).await;
     }
 
-    pub async fn run(rx: async_channel::Receiver<String>, window: Retained<NSWindow>, canvas: Entity<Canvas>, cx: &mut AsyncApp) {
+    pub async fn run(
+        rx: async_channel::Receiver<String>,
+        window: Retained<NSWindow>,
+        handle: AnyWindowHandle,
+        canvas: Entity<Canvas>,
+        cx: &mut AsyncApp,
+    ) {
         while let Ok(line) = rx.recv().await {
             let w: Vec<&str> = line.split_whitespace().collect();
             let n = |i: usize| w.get(i).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.);
             let rest = |i: usize| w.get(i..).unwrap_or(&[]).to_vec();
+            // Keys go to a sheet while one is open on the window.
+            let keys = window.attachedSheet().unwrap_or_else(|| window.clone());
             let out: Result<String, String> = match w.first().copied().unwrap_or("") {
                 "click" | "double" => {
                     let f = flags(&rest(3));
@@ -473,14 +530,14 @@ mod control {
                     Ok("ok".into())
                 }
                 "key" => {
-                    let r = key(&window, w.get(1).copied().unwrap_or(""), &[NSEventType::KeyDown, NSEventType::KeyUp]);
+                    let r = key(&keys, w.get(1).copied().unwrap_or(""), &[NSEventType::KeyDown, NSEventType::KeyUp]);
                     pause(cx, 50).await;
                     r.map(|taken| if taken { "equivalent".into() } else { "ok".into() })
                 }
-                "keydown" => key(&window, w.get(1).copied().unwrap_or(""), &[NSEventType::KeyDown]).map(|_| "ok".into()),
-                "keyup" => key(&window, w.get(1).copied().unwrap_or(""), &[NSEventType::KeyUp]).map(|_| "ok".into()),
+                "keydown" => key(&keys, w.get(1).copied().unwrap_or(""), &[NSEventType::KeyDown]).map(|_| "ok".into()),
+                "keyup" => key(&keys, w.get(1).copied().unwrap_or(""), &[NSEventType::KeyUp]).map(|_| "ok".into()),
                 "type" => {
-                    type_text(&window, line.trim_start().strip_prefix("type").unwrap_or("").strip_prefix(' ').unwrap_or(""));
+                    type_text(&keys, line.trim_start().strip_prefix("type").unwrap_or("").strip_prefix(' ').unwrap_or(""));
                     pause(cx, 50).await;
                     Ok("ok".into())
                 }
@@ -489,17 +546,60 @@ mod control {
                     Ok("ok".into())
                 }
                 "shot" => {
-                    let number = window.windowNumber();
-                    let path = w.get(1).map(|s| (*s).to_owned()).unwrap_or_default();
-                    cx.background_executor()
-                        .spawn(async move {
-                            std::process::Command::new("/usr/sbin/screencapture")
-                                .args(["-x", "-o", &format!("-l{number}"), &path])
-                                .status()
-                                .map_err(|e| e.to_string())
-                                .map(|s| format!("{s}"))
-                        })
-                        .await
+                    let target = match w.get(2).copied() {
+                        Some("sheet") => window.attachedSheet(),
+                        Some("panel") => on_screen().into_iter().find(|w| class_name(w).contains("QLPreviewPanel")),
+                        _ => Some(window.clone()),
+                    };
+                    match target.map(|t| t.windowNumber()) {
+                        None => Err("no such window on screen".into()),
+                        Some(number) => {
+                            let path = w.get(1).map(|s| (*s).to_owned()).unwrap_or_default();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    std::process::Command::new("/usr/sbin/screencapture")
+                                        .args(["-x", "-o", &format!("-l{number}"), &path])
+                                        .status()
+                                        .map_err(|e| e.to_string())
+                                        .map(|s| format!("{s}"))
+                                })
+                                .await
+                        }
+                    }
+                }
+                "press" => {
+                    let title = rest(1).join(" ");
+                    let button = window.attachedSheet().and_then(|s| s.contentView()).and_then(|v| button_in(&v, &title));
+                    match button {
+                        Some(button) => {
+                            // SAFETY: a button in the sheet, on the main thread.
+                            unsafe { button.performClick(None) };
+                            pause(cx, 300).await;
+                            Ok("ok".into())
+                        }
+                        None => Err(format!("no button “{title}” in a sheet")),
+                    }
+                }
+                "windows" => Ok(on_screen()
+                    .iter()
+                    .map(|w| format!("{} \"{}\"", class_name(w), w.title()))
+                    .collect::<Vec<_>>()
+                    .join(", ")),
+                "insert" => {
+                    let item = match w.get(1).copied() {
+                        Some("files") => Some(Insert::Files),
+                        Some("youtube") => Some(Insert::YouTube),
+                        _ => None,
+                    };
+                    match item {
+                        None => Err("insert files or insert youtube".into()),
+                        Some(item) => {
+                            let canvas = canvas.clone();
+                            let done = cx.update_window(handle, |_, window, cx| canvas.update(cx, |c, cx| c.insert(item, window, cx)));
+                            pause(cx, 400).await;
+                            done.map(|()| "ok".into()).map_err(|e| e.to_string())
+                        }
+                    }
                 }
                 "state" => Ok(cx.update(|cx| state(&canvas, cx)).to_string()),
                 "sync" => Ok(w.get(1).copied().unwrap_or("").to_owned()),
@@ -531,6 +631,9 @@ fn main() -> anyhow::Result<()> {
             path
         }
     };
+    if let Some(profile) = &args.profile {
+        pm_storyboard_view::media::configure(profile);
+    }
     let device = metal::Device::system_default().ok_or_else(|| anyhow::anyhow!("no Metal device"))?;
     let platform = std::rc::Rc::new(gpui_macos::MacPlatform::new_with_metal_device(false, device));
     Application::with_platform(platform).run(move |cx| {
@@ -557,7 +660,8 @@ fn main() -> anyhow::Result<()> {
                 if let (Some(path), Some(ns)) = (control.as_deref(), control::ns_window(window)) {
                     let rx = control::listen(path);
                     let canvas = canvas.clone();
-                    cx.spawn(async move |cx| control::run(rx, ns, canvas, cx).await).detach();
+                    let handle = window.window_handle();
+                    cx.spawn(async move |cx| control::run(rx, ns, handle, canvas, cx).await).detach();
                 }
                 cx.new(|_| Driver { canvas, content, motion, seconds, warmup, began: None, frames: 0 })
             },

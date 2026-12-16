@@ -1,7 +1,8 @@
 //! The keyboard on the canvas, with FigJam's and Figma's keys: a tool's
 //! letter picks it (A again bends or straightens arrows), Space holds the
-//! hand, Escape steps back, the arrows nudge (Shift by 10) and the edit
-//! keys act on the selection. The app's menus reach the same methods.
+//! hand (and a tap of it shows the selection's files in Quick Look, as
+//! Finder does), Escape steps back, the arrows nudge (Shift by 10) and the
+//! edit keys act on the selection. The app's menus reach the same methods.
 use crate::{canvas::Canvas, tool::Tool};
 use gpui::*;
 use pm_storyboard::{ArrowStyle, Id, Kind, Op};
@@ -9,6 +10,8 @@ use pm_storyboard::{ArrowStyle, Id, Kind, Op};
 /// A nudge, and a nudge with Shift (canvas units).
 const NUDGE: f64 = 1.;
 const NUDGE_FAR: f64 = 10.;
+/// Space let go within this many seconds, with no drag, is a tap.
+const TAP: f64 = 0.3;
 
 impl Canvas {
     pub(crate) fn key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -24,6 +27,7 @@ impl Canvas {
             "space" if plain => {
                 if !self.space {
                     self.space = true;
+                    self.space_tap = (!e.is_held).then(|| self.now());
                     cx.notify();
                 }
                 true
@@ -120,8 +124,35 @@ impl Canvas {
     pub(crate) fn key_up(&mut self, e: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if e.keystroke.key == "space" && self.space {
             self.space = false;
+            let tapped = self.space_tap.take().is_some_and(|at| self.now() - at < TAP);
+            if tapped && self.gesture.is_none() {
+                self.quick_look(cx);
+            }
             cx.notify();
         }
+    }
+
+    /// Quick Look of the selection's files (closed again if it shows them).
+    pub fn quick_look(&mut self, cx: &mut Context<Self>) {
+        let doc = self.board.read(cx).shared();
+        let files: Vec<(std::path::PathBuf, String)> = self
+            .selected
+            .iter()
+            .filter_map(|id| doc.element(*id))
+            .filter_map(|e| {
+                let (media, title) = match &e.kind {
+                    Kind::Footage(k) => (&k.media, None),
+                    Kind::Image(k) => (&k.media, None),
+                    Kind::Html(k) => (&k.media, None),
+                    Kind::File(k) => (&k.media, None),
+                    Kind::Youtube(k) => (k.media.as_ref()?, k.title.clone()),
+                    _ => return None,
+                };
+                let name = e.name.clone().or(title).unwrap_or_else(|| media.file_name().to_string());
+                Some((std::path::PathBuf::from(&media.path), name))
+            })
+            .collect();
+        crate::quick_look::toggle(files, self.host.as_deref());
     }
 
     /// The pointer can change with a modifier (Option to copy as it drags).
@@ -129,9 +160,12 @@ impl Canvas {
         cx.notify();
     }
 
-    /// Escape steps back one thing: a drag, a comment, a tool, the selection.
+    /// Escape steps back one thing: a drag, a page in use, a comment, a
+    /// tool, the selection.
     fn escape(&mut self, cx: &mut Context<Self>) {
-        if self.gesture.take().is_some() {
+        if self.live.is_some() {
+            self.close_live(cx);
+        } else if self.gesture.take().is_some() {
             self.draft = None;
             self.marquee = None;
             self.guides.clear();
