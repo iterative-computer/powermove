@@ -974,28 +974,45 @@ fn aero_relaunch(
     request: &Request,
     marks: &std::collections::BTreeSet<String>,
 ) -> Result<(), String> {
-    aero_relaunch_at(profile, request, marks, None)
+    aero_relaunch_at(profile, request, marks, None).map(|_| ())
 }
 fn aero_relaunch_at(
     profile: &std::path::Path,
     request: &Request,
     marks: &std::collections::BTreeSet<String>,
     epoch: crate::agent_context::MemoryEpoch,
+) -> Result<bool, String> {
+    let anew =
+        aero_reset_if_needed(profile, request, marks, Some(epoch)).map_err(|e| e.to_string())?;
+    aero_memory_sent_at(profile, request, marks, epoch)?;
+    Ok(anew)
+}
+/// A relaunched Aero process whose journal begins anew holds none of what
+/// the person said live to the turn, so it is told again (`live`).
+fn aero_reopen(
+    profile: &std::path::Path,
+    request: &mut Request,
+    marks: &std::collections::BTreeSet<String>,
+    epoch: crate::agent_context::MemoryEpoch,
+    live: Vec<(String, Vec<String>)>,
 ) -> Result<(), String> {
-    aero_reset_if_needed(profile, request, marks, Some(epoch)).map_err(|e| e.to_string())?;
-    aero_memory_sent_at(profile, request, marks, epoch)
+    if aero_relaunch_at(profile, request, marks, epoch)? {
+        crate::agent_tasks::tell(request, live);
+    }
+    Ok(())
 }
 pub(crate) fn prepare_aero_relaunch(
     environment: &Environment,
     kernel: &KernelHandle,
     project: &str,
+    live: Vec<(String, Vec<String>)>,
 ) -> pm_agents::aero::BeforeOpen {
     let profile = environment.profile.clone();
     let kernel = kernel.clone();
     let project = project.to_owned();
     Box::new(move |request| {
         let ((memory, marks), epoch) = crate::agent_context::memory_snapshot(&kernel, &project);
-        aero_relaunch_at(&profile, request, &marks, epoch)?;
+        aero_reopen(&profile, request, &marks, epoch, live)?;
         request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
         Ok(())
     })
@@ -1008,7 +1025,12 @@ fn relaunch_directed(
 ) -> Result<pm_agents::transport::Handle, Error> {
     if request.provider == Provider::Aero {
         let context = launch::LaunchContext {
-            before_aero_open: Some(prepare_aero_relaunch(environment, kernel, project)),
+            before_aero_open: Some(prepare_aero_relaunch(
+                environment,
+                kernel,
+                project,
+                Vec::new(),
+            )),
             ..Default::default()
         };
         return launch::launch_prepared(environment, request, None, context).map_err(Error::Host);
@@ -3440,6 +3462,30 @@ mod tests {
         talk(&journal);
         aero_relaunch_at(profile, &request, &empty, Some((1, 2))).unwrap();
         assert!(pm_agents::aero::has_history(&journal).unwrap());
+    }
+    /// Subagent 10: a root's continuation on Aero is told what the person
+    /// said live only when its journal begins anew; a journal kept holds it.
+    #[test]
+    fn an_aero_journal_begun_anew_is_told_what_the_root_took_live() {
+        let profile = tempfile::tempdir().unwrap();
+        let profile = profile.path();
+        let mut request = aero_request(profile);
+        request.prompt = "Continue".into();
+        let (_, journal) = launch::aero_session(profile, "p", &request.workspace);
+        let empty = marks(&[]);
+        let live = || vec![("Make it blue".to_owned(), vec!["blue.png".to_owned()])];
+        aero_memory_sent_at(profile, &request, &empty, Some((1, 0))).unwrap();
+        talk(&journal);
+        let mut anew = request.clone();
+        aero_reopen(profile, &mut anew, &empty, Some((1, 2)), live()).unwrap();
+        assert_eq!(anew.prompt, "Continue\n\nNEW DIRECTION\nMake it blue");
+        assert_eq!(anew.images, ["blue.png"]);
+        talk(&journal);
+        let mut kept = request.clone();
+        aero_reopen(profile, &mut kept, &empty, Some((1, 2)), live()).unwrap();
+        assert!(pm_agents::aero::has_history(&journal).unwrap());
+        assert_eq!(kept.prompt, "Continue");
+        assert!(kept.images.is_empty());
     }
     #[test]
     fn an_aero_relaunch_rechecks_the_open_turns_memory_before_sending() {

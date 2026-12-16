@@ -290,9 +290,15 @@ fn task_event(root: &str, task: Value) -> Event {
 /// Main's continuation prompt, after a turn whose tasks or watches finished.
 /// What the person said as a root ran, which only its process heard
 /// (`ProviderRuns::live_directions`), said again to the new process its
-/// continuation starts. Aero's journal holds it already.
+/// continuation starts. Aero's journal holds it already, unless the journal
+/// begins anew (`agent_host::prepare_aero_relaunch`).
 pub(crate) fn told_again(next: &mut Request, live: Vec<(String, Vec<String>)>) {
-    if next.provider == Provider::Aero || live.is_empty() {
+    if next.provider != Provider::Aero {
+        tell(next, live);
+    }
+}
+pub(crate) fn tell(next: &mut Request, live: Vec<(String, Vec<String>)>) {
+    if live.is_empty() {
         return;
     }
     let words = live.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>();
@@ -529,7 +535,17 @@ impl Tasks {
         runs.inject(root, task_event(root, task));
     }
     fn launch(&mut self, root: &str, request: Request) -> Result<Handle, String> {
-        let (request, context) = self.remembering(root, request)?;
+        self.launch_telling(root, request, Vec::new())
+    }
+    /// `live`: what the person said to a root as it ran, for an Aero
+    /// process whose journal begins anew.
+    fn launch_telling(
+        &mut self,
+        root: &str,
+        request: Request,
+        live: Vec<(String, Vec<String>)>,
+    ) -> Result<Handle, String> {
+        let (request, context) = self.remembering(root, request, live)?;
         let environment = self
             .environment
             .as_ref()
@@ -543,6 +559,7 @@ impl Tasks {
         &mut self,
         root: &str,
         mut request: Request,
+        live: Vec<(String, Vec<String>)>,
     ) -> Result<(Request, launch::LaunchContext), String> {
         let mut context = launch::LaunchContext::default();
         if let Some(kernel) = &self.kernel
@@ -555,6 +572,7 @@ impl Tasks {
                     environment,
                     kernel,
                     &state.project,
+                    live,
                 ));
                 return Ok((request, context));
             }
@@ -847,10 +865,13 @@ impl Tasks {
                 let Some(mut next) = base else { return };
                 next.prompt =
                     continuation(prompt.unwrap_or(&next.prompt), previous, &tasks, &watched);
-                if is_root {
-                    told_again(&mut next, runs.live_directions(run));
-                }
-                let launched = self.launch(root, next);
+                let live = if is_root {
+                    runs.live_directions(run)
+                } else {
+                    Vec::new()
+                };
+                told_again(&mut next, live.clone());
+                let launched = self.launch_telling(root, next, live);
                 let state = self.roots.get_mut(root).expect("barrier scope");
                 state.waiting_note = None;
                 match launched {
