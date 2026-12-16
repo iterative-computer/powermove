@@ -18,14 +18,43 @@ use pm_storyboard::{Download, Element, Id, Kind, Op};
 use pm_storyboard_media::youtube::{Cancel, Progress, Stage};
 use serde_json::{Map, Value};
 use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
-    sync::Mutex,
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
-/// Videos being fetched in this process (by video id), so two boards or two
-/// elements showing the same video download it once.
-static RUNNING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Videos being fetched in this process, by video and the folder they land
+/// in: a board showing in two windows fetches each video once, and another
+/// board fetches its own copy beside itself at the same time. Each holds
+/// what tells the canvases it turned away when it ends.
+static RUNNING: Mutex<BTreeMap<(String, PathBuf), async_channel::Receiver<()>>> = Mutex::new(BTreeMap::new());
+
+/// A download under way, held by the thread fetching it and let go of as
+/// it ends, however it ends: the canvases it turned away hear it then.
+struct Claim {
+    key: (String, PathBuf),
+    /// Closes, as it goes, the channel the turned-away canvases wait on.
+    _ended: async_channel::Sender<()>,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        RUNNING.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.key);
+    }
+}
+
+/// Claims the download of `video` into `folder`, or, while another canvas
+/// is fetching it there, what tells when that one ends.
+fn claim(video: &str, folder: &Path) -> Result<Claim, async_channel::Receiver<()>> {
+    let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = (video.to_owned(), folder.to_owned());
+    if let Some(ended) = running.get(&key) {
+        return Err(ended.clone());
+    }
+    let (ended, waiting) = async_channel::bounded(1);
+    running.insert(key.clone(), waiting);
+    Ok(Claim { key, _ended: ended })
+}
 
 /// A download under way, or one that failed in this session.
 pub struct Fetch {
@@ -63,6 +92,9 @@ impl Fetch {
 #[derive(Default)]
 pub struct Downloads {
     fetches: HashMap<String, Fetch>,
+    /// Videos another canvas is fetching into this board's folder (the
+    /// board in another window), until that download ends.
+    elsewhere: HashSet<String>,
     /// The board version last looked through for videos to download.
     seen: Option<u64>,
 }
@@ -260,7 +292,10 @@ impl Canvas {
                 continue;
             }
             let Some(video) = video_of(k) else { continue };
-            if self.downloads.fetches.contains_key(&video) || waiting.iter().any(|w| w.0 == video) {
+            if self.downloads.fetches.contains_key(&video)
+                || self.downloads.elsewhere.contains(&video)
+                || waiting.iter().any(|w| w.0 == video)
+            {
                 continue;
             }
             waiting.push((video, k.url.clone(), k.title.is_some()));
@@ -281,15 +316,29 @@ impl Canvas {
         }
     }
 
-    /// Fetches `video` from `url` on a thread of its own.
+    /// Fetches `video` from `url` into `folder` on a thread of its own.
+    /// While another canvas is fetching it there (this board in another
+    /// window), what that one lands, or its failure, reaches this canvas
+    /// through the board; once it ends this canvas looks again, and fetches
+    /// the video itself if it ended with neither (its window closed).
     fn start_download(&mut self, video: String, url: String, folder: PathBuf, cx: &mut Context<Self>) {
         let Some(services) = media::services() else { return };
-        {
-            let Ok(mut running) = RUNNING.lock() else { return };
-            if !running.get_or_insert_with(HashSet::new).insert(video.clone()) {
+        let claim = match claim(&video, &folder) {
+            Ok(claim) => claim,
+            Err(ended) => {
+                self.downloads.elsewhere.insert(video.clone());
+                cx.spawn(async move |this, cx| {
+                    let _ = ended.recv().await;
+                    let _ = this.update(cx, |c, cx| {
+                        c.downloads.elsewhere.remove(&video);
+                        c.downloads.seen = None;
+                        cx.notify();
+                    });
+                })
+                .detach();
                 return;
             }
-        }
+        };
         let cancel = Cancel::new();
         self.downloads.fetches.insert(video.clone(), Fetch { progress: None, failed: None, cancel: cancel.clone() });
         let (tx, rx) = async_channel::unbounded::<Report>();
@@ -315,21 +364,12 @@ impl Canvas {
             if !cancel.is_cancelled() {
                 let _ = tx.try_send(report);
             }
-            if let Ok(mut running) = RUNNING.lock()
-                && let Some(running) = running.as_mut()
-            {
-                running.remove(&video);
-            }
+            drop(claim);
         });
-        if spawned.is_err() {
-            if let Ok(mut running) = RUNNING.lock()
-                && let Some(running) = running.as_mut()
-            {
-                running.remove(&video);
-            }
-            if let Some(fetch) = self.downloads.fetches.get_mut(&video) {
-                fetch.failed = Some("The download couldn’t start.".into());
-            }
+        if spawned.is_err()
+            && let Some(fetch) = self.downloads.fetches.get_mut(&video)
+        {
+            fetch.failed = Some("The download couldn’t start.".into());
         }
     }
 
@@ -492,5 +532,22 @@ mod tests {
         assert_eq!((e.x + e.w / 2., e.y + e.h / 2.), (100., 50.));
         let Kind::Youtube(k) = &e.kind else { panic!() };
         assert_eq!((k.video.as_str(), k.download), ("jNQXAC9IVRw", Download::Downloading));
+    }
+
+    #[test]
+    fn a_video_on_two_boards_comes_down_beside_each_and_once_for_one() {
+        let video = "aqz-KE-bpKQ";
+        let (opening, ending) = (Path::new("/Boards/Opening Media"), Path::new("/Boards/Ending Media"));
+        let first = claim(video, opening).ok().expect("the first board fetches the video");
+        // Another board fetches its own copy at once, beside itself.
+        let other = claim(video, ending).ok().expect("another board fetches it too");
+        // The first board in another window waits for the download under way,
+        let ended = claim(video, opening).err().expect("one board fetches a video once");
+        assert!(!ended.is_closed());
+        // hears when it ends, however it ends, and can fetch it itself then.
+        drop(first);
+        assert!(ended.is_closed());
+        assert!(claim(video, opening).is_ok());
+        drop(other);
     }
 }
