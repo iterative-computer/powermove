@@ -128,6 +128,10 @@ export interface Snapshot {
   /** Cuts in the open composition still waiting for review (time: where the
    * join sits now), and how many were kept. */
   cutReview?: { cuts: ReviewCut[]; kept: number } | null;
+  /** The thread's last run stopped with the app (it quit or crashed): what
+   * it saved, and whether its request can be asked again
+   * (`panel-agentpanel` `recovery::notice` and `interrupted_snapshot`). */
+  interruptedRun?: InterruptedRun | null;
 }
 /** These facts belong to the shell/provider/native input coordinator, not Panel. */
 export interface NativeFacts {
@@ -190,8 +194,25 @@ export interface NativeFacts {
   /** Host-issued binding handles, used only after native registration ack. */
   bindings: { access: string; model: string };
 }
+export interface InterruptedRun {
+  runId: string;
+  /** What the saved checkpoint says the run had already done. */
+  appliedSummary: string;
+  requestAvailable: boolean;
+  requiresComputerConsent: boolean;
+  /** Why it can't be resumed, when it can't. */
+  unavailableReason: string | null;
+  canResume?: boolean;
+  canDismiss?: boolean;
+  /** Directions the saved request left out (it keeps the newest that fit). */
+  directionsDropped?: number;
+}
 export type Action =
   | { type: "citations"; citations: Citation[] }
+  /** Ask the interrupted run's saved request again, in a new run. */
+  | { type: "resumeInterrupted"; runId: string }
+  /** Keep the interrupted run's work in the thread and close its notice. */
+  | { type: "dismissInterrupted"; runId: string }
   | { type: "openResultPanel"; extensionId: string; panelId: string }
   | { type: "attachInput"; paths: string[] }
   | {

@@ -220,6 +220,13 @@ function activeAction(toolName?: unknown): string {
 }
 const isScriptTool = (toolName: unknown) =>
   /^(run_script|script)$/.test(short(toolName));
+/** What a script still running is doing, as its settled row will say it:
+ * the host reads its source (`scriptIntent`), since the row never carries it. */
+function runningScript(intent: unknown): string {
+  if (intent === "watch") return "Watching footage";
+  if (intent === "note") return "Keeping a note";
+  return "Editing the composition";
+}
 /** Powermove's own tool, by its own name: Codex and Aero name it bare,
  * Claude Code and compatible clients `mcp__powermove__<name>`, exactly. A
  * server named `powermove__aux` names its tools `mcp__powermove__aux__…`:
@@ -375,14 +382,21 @@ const searchesWeb = (toolName: unknown) =>
  * commands · edited 2 files · searched the web · 1 failed". Powermove's own
  * tools keep their specific words ("inspected the project").
  */
-export function workSummary(steps: Obj[], failures = true): string {
+export function workSummary(
+  steps: Obj[],
+  failures = true,
+  /** A Remembered row under the reply lists the notes kept: the summary
+   * leaves them to it and says only what it doesn't (a note dropped). */
+  remembered = false,
+): string {
   const counts = new Map<string, number>();
   const files = new Set<string>();
   const layers = new Set<string>();
   const recovered = recoveredToolIndices(steps);
   let failed = 0;
-  const kept = new Set<string>();
-  const dropped = new Set<string>();
+  // Each note's net change over the turn: kept, then dropped again, is
+  // nothing; changed without being kept here is an update.
+  const notes = new Map<string, { added: boolean; updated: boolean; removed: boolean }>();
   for (let i = 0; i < steps.length; i++) {
     const v = steps[i]!;
     if (v.kind !== "tool") continue;
@@ -398,7 +412,14 @@ export function workSummary(steps: Obj[], failures = true): string {
       v.status !== "error" &&
       (isScriptTool(v.toolName) ? effects.changed === false : memory.length > 0);
     if (quiet)
-      for (const m of memory) (m.operation === "remove" ? dropped : kept).add(str(m.id));
+      for (const m of memory) {
+        const id = str(m.id);
+        const note = notes.get(id) ?? { added: false, updated: false, removed: false };
+        if (m.operation === "remove") note.removed = true;
+        else if (m.operation === "update") note.updated = true;
+        else note.added = true;
+        notes.set(id, note);
+      }
     const watched =
       Array.isArray(effects.trace) &&
       effects.trace.some((s) => obj(s).op === "script.watch" && obj(s).ok !== false);
@@ -445,13 +466,25 @@ export function workSummary(steps: Obj[], failures = true): string {
           : layers.size === 1
             ? "edited 1 layer"
             : `edited ${layers.size} layers`;
-      case "memory":
+      case "memory": {
+        const net = [...notes.values()];
+        const kept = net.filter((m) => m.added && !m.removed).length;
+        const updated = net.filter((m) => !m.added && m.updated && !m.removed).length;
+        const dropped = net.filter((m) => !m.added && m.removed).length;
+        const count = (k: number, one: string, verb: string) =>
+          k === 0 ? "" : k === 1 ? one : `${verb} ${k} notes`;
         return [
-          kept.size ? (kept.size === 1 ? "kept a note" : `kept ${kept.size} notes`) : "",
-          dropped.size ? (dropped.size === 1 ? "dropped a note" : `dropped ${dropped.size} notes`) : "",
+          ...(remembered
+            ? []
+            : [
+                count(kept, "kept a note", "kept"),
+                count(updated, "updated a note", "updated"),
+              ]),
+          count(dropped, "dropped a note", "dropped"),
         ]
           .filter(Boolean)
           .join(" · ");
+      }
       case "web":
         return many("searched the web", `searched the web ${n} times`);
       case "search":
@@ -461,7 +494,7 @@ export function workSummary(steps: Obj[], failures = true): string {
     }
   });
   if (failed && failures) parts.push(`${failed} didn’t finish`);
-  return capital(parts.join(" · "));
+  return capital(parts.filter(Boolean).join(" · "));
 }
 
 /** Powermove's edits of the composition, worded as layers, not files. */
@@ -767,7 +800,7 @@ function groupedToolRow(work: Step[]): ToolsRow {
         } else if (generic) {
           rowVerb =
             v.status === "running"
-              ? "Editing the composition"
+              ? runningScript(v.scriptIntent)
               : "Edited the composition";
           rowLabel = rowVerb;
         } else if (!looksLikeScript(rowVerb)) {
@@ -781,7 +814,7 @@ function groupedToolRow(work: Step[]): ToolsRow {
         ) {
           rowTarget =
             trace && (trace.count ?? trace.steps.length) > 1
-              ? `${trace.count ?? trace.steps.length} steps`
+              ? `${trace.count ?? trace.steps.length} calls`
               : trace &&
                   trace.steps.length === 1 &&
                   trace.steps[0]!.label !== rowVerb
@@ -828,6 +861,8 @@ function groupedToolRow(work: Step[]): ToolsRow {
         !looksLikeScript(runningDetail)
       ) {
         title = runningDetail;
+      } else if (isScriptTool(runningStep.v.toolName)) {
+        title = runningScript(runningStep.v.scriptIntent);
       } else {
         title = activeAction(runningStep.v.toolName);
       }
@@ -1231,6 +1266,8 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
       body.forEach(plain);
       continue;
     }
+    const work = grouped.work.flatMap((m) => m.steps.map((row) => row.value as Obj));
+    const notes = rememberedNotes(work);
     out.push({
       kind: "work",
       key: `work-${list[start]!.key}`,
@@ -1241,16 +1278,11 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
         : grouped.durationMs === undefined
           ? "Work"
           : `Worked for ${workDuration(grouped.durationMs)}`,
-      summary: workSummary(
-        grouped.work.flatMap((m) => m.steps.map((row) => row.value as Obj)),
-      ),
+      summary: workSummary(work, true, notes.length > 0),
       items: grouped.work,
       said: grouped.work.filter((m) => m.role === "user"),
     });
     grouped.reply.forEach(plain);
-    const notes = rememberedNotes(
-      grouped.work.flatMap((m) => m.steps.map((row) => row.value as Obj)),
-    );
     if (notes.length) out.push({ kind: "kept", key: `kept-${list[start]!.key}`, notes });
   }
   if (running) {

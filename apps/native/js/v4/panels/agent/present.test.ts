@@ -536,13 +536,24 @@ test("a turn's notes fold by id from what each call committed, past a cut output
   const list = entries(withRows(rows).snapshot);
   expect(list.map((e) => e.kind)).toEqual(["message", "work", "message", "kept"]);
   expect(list[3]).toMatchObject({ notes: ["The client is Acme Inc", "Keep the guitar bed"] });
-  // A script that only kept notes says so, not that it edited.
-  expect(list[1]).toMatchObject({ summary: "Kept 3 notes · dropped a note" });
+  // A script that only kept notes never says it edited. Under a Remembered
+  // row the summary leaves the notes to it (PMV-7 design review N1).
+  expect(list[1]).toMatchObject({ summary: "" });
+  // Counted alone, each note by its net change: m2 kept and dropped again is
+  // nothing, m1 kept then changed is one kept (N2).
+  const steps = rows.map((r) => r.value as Record<string, never>);
+  expect(workSummary(steps)).toBe("Kept 2 notes");
   // Kept, then dropped again: nothing to show.
   const undone = [rows[0]!, rows[1]!, tool("e", "project_memory", { memory: [{ operation: "remove", id: "m1" }] }, "{}"),
     tool("f", "project_memory", { memory: [{ operation: "remove", id: "m2" }] }, "{}"),
     tool("g", "project_memory", { memory: [{ operation: "remove", id: "m3" }] }, "{}"), rows[4]!];
   expect(entries(withRows(undone).snapshot).some((e) => e.kind === "kept")).toBe(false);
+  expect(entries(withRows(undone).snapshot)[1]).toMatchObject({ summary: "" });
+  // A note changed or dropped that this turn didn't keep says so.
+  const tidied = [rows[0]!, tool("h", "project_memory", { memory: [{ operation: "update", id: "m9", text: "Cut under 30 seconds" }] }, "{}"),
+    tool("i", "project_memory", { memory: [{ operation: "remove", id: "m8" }] }, "{}"), rows[4]!];
+  expect(workSummary(tidied.map((r) => r.value as Record<string, never>))).toBe("Updated a note · dropped a note");
+  expect(entries(withRows(tidied).snapshot)[1]).toMatchObject({ summary: "Dropped a note" });
   // A script that only looked inspected the project; one that changed it
   // edited it, whatever notes it kept.
   const looked = [rows[0]!, tool("h", "run_script", { changed: false, memory: [] }), rows[4]!];
@@ -572,7 +583,7 @@ test("a script whose output was cut reads as what it did: a watch, its steps, it
   ])[0]!;
   if (watched.kind !== "tools") throw new Error("tools");
   expect(watched.summary).toBe("Watched footage");
-  expect(watched.details[0]).toMatchObject({ verb: watch, target: "30 steps" });
+  expect(watched.details[0]).toMatchObject({ verb: watch, target: "30 calls" });
   expect(watched.details[0]!.trace).toEqual({
     changed: false,
     undo: "",
@@ -784,7 +795,7 @@ test("recovered tool retries stay out of failure counts and run_script hides raw
   expect(group.details[1]!.target).toBe("");
   expect(group.details[1]!.call).toBe("");
   expect(group.details[2]!.verb).toBe("Raise captions");
-  expect(group.details[2]!.target).toBe("2 steps");
+  expect(group.details[2]!.target).toBe("2 calls");
   expect(group.details[2]!.trace).toEqual({
     changed: true,
     undo: "Raise captions",
@@ -929,4 +940,18 @@ describe("markdown images", () => {
       },
     ]);
   });
+});
+test("a script still running reads as what it does: a watch watches, a note is kept (PMV-7 Astra)", () => {
+  const running = (scriptIntent?: string) =>
+    activity([step("s", { kind: "tool", toolName: "mcp__powermove__run_script", label: "Run script", status: "running", ...(scriptIntent ? { scriptIntent } : {}) })])[0]!;
+  const watching = running("watch");
+  if (watching.kind !== "tools") throw new Error("tools");
+  expect(watching.title).toBe("Watching footage");
+  expect(watching.details[0]!.verb).toBe("Watching footage");
+  const keeping = running("note");
+  if (keeping.kind !== "tools") throw new Error("tools");
+  expect(keeping.title).toBe("Keeping a note");
+  const editing = running();
+  if (editing.kind !== "tools") throw new Error("tools");
+  expect(editing.title).toBe("Editing the composition");
 });
