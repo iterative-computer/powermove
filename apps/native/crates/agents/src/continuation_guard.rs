@@ -829,6 +829,7 @@ const HOST_SECTIONS: &[&str] = &[
     "\n\nSELECTED REGION (",
     "\n\nREPRESENTATIVE FRAMES",
     "\n\nEARLIER IN THIS THREAD",
+    crate::skills::PINNED,
 ];
 /// Where the host's sections begin after the person's words (the end when
 /// there are none).

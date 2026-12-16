@@ -288,6 +288,9 @@ pub fn save_house(
     save_house_in(&profile, kind, project, style)
 }
 
+/// Where a pinned guide begins, right after the person's words: a section
+/// the host keeps with them (`continuation_guard::host_sections_at`).
+pub const PINNED: &str = "\n\nThe person chose the ";
 /// A request that starts with `/<skill>` carries that guide in full: the
 /// pinned guide is the run's direction, and the rest is the request.
 pub fn pin_in(profile: Option<&Path>, prompt: &str) -> Option<String> {
@@ -301,12 +304,24 @@ pub fn pin_in(profile: Option<&Path>, prompt: &str) -> Option<String> {
         request
     };
     Some(format!(
-        "{request}\n\nThe person chose the {name} skill for this request: their editable guide, below. Their request wins where the two differ.\n<skill name=\"{name}\">\n{}\n</skill>",
+        "{request}{PINNED}{name} skill for this request: their editable guide, below. Their request wins where the two differ.\n<skill name=\"{name}\">\n{}\n</skill>",
         skill.text.trim()
     ))
 }
 pub fn pin(prompt: &str) -> Option<String> {
     pin_in(profile().as_deref(), prompt)
+}
+/// A run's whole request whose person's words (its last USER REQUEST, up to
+/// what the host adds) start with `/<skill>`: the guide goes right after
+/// those words, before the thread so far, memory and the composition.
+pub fn pin_request(profile: Option<&Path>, prompt: &str) -> Option<String> {
+    const USER_REQUEST: &str = "\n\nUSER REQUEST\n";
+    let start = prompt
+        .rfind(USER_REQUEST)
+        .map_or(0, |at| at + USER_REQUEST.len());
+    let end = start + crate::continuation_guard::host_sections_at(&prompt[start..]);
+    let pinned = pin_in(profile, &prompt[start..end])?;
+    Some(format!("{}{pinned}{}", &prompt[..start], &prompt[end..]))
 }
 
 #[cfg(test)]
@@ -467,5 +482,39 @@ mod tests {
         assert!(pin_in(None, "/model sol").is_none());
         assert!(pin_in(None, "use dialogue-pass").is_none());
         assert!(pin_in(None, "/").is_none());
+    }
+
+    /// Subagent 3, round four: the guide went after everything the host
+    /// adds (the thread so far, memory), where Aero's Try Again dropped it
+    /// with them; and after a thread's history it wasn't pinned at all.
+    #[test]
+    fn a_guide_goes_right_after_the_persons_words() {
+        let memory = "\n\nPROJECT MEMORY (kept for this project)\nRules:\n- Keep the bed [m1]";
+        let earlier = "\n\nEARLIER IN THIS THREAD\n[\"Cut it to 30 s\"]";
+        let guide = pin_in(None, "/dialogue-pass tighten the opening").unwrap();
+        // Aero's: the words first, then what the host adds.
+        assert_eq!(
+            pin_request(
+                None,
+                &format!("/dialogue-pass tighten the opening{earlier}{memory}")
+            ),
+            Some(format!("{guide}{earlier}{memory}"))
+        );
+        // Codex's and Claude Code's: the thread so far, then the words.
+        let history = "THREAD CONTEXT\n[\"Cut it to 30 s\"]";
+        assert_eq!(
+            pin_request(
+                None,
+                &format!("{history}{memory}\n\nUSER REQUEST\n/dialogue-pass tighten the opening")
+            ),
+            Some(format!("{history}{memory}\n\nUSER REQUEST\n{guide}"))
+        );
+        // The turn guard still reads the words alone.
+        assert_eq!(
+            crate::continuation_guard::user_brief(&format!("{guide}{earlier}")),
+            "tighten the opening"
+        );
+        assert!(pin_request(None, &format!("Tighten the opening{memory}")).is_none());
+        assert!(pin_request(None, &format!("{history}\n\nUSER REQUEST\nwarmer")).is_none());
     }
 }

@@ -484,7 +484,7 @@ fn start(
 ) -> Result<Handle, String> {
     let prepare = |prompt: &str| {
         // "/dialogue-pass …" from the composer's menu: the run gets that skill.
-        let mut prompt = crate::skills::pin_in(Some(&environment.profile), prompt)
+        let mut prompt = crate::skills::pin_request(Some(&environment.profile), prompt)
             .unwrap_or_else(|| prompt.to_owned());
         if !request.files.is_empty() {
             prompt = format!(

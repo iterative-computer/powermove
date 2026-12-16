@@ -46,8 +46,8 @@ impl Journal {
     /// An interrupted turn asked again, from its request or its last steer,
     /// by the person's words: what the host adds after them (the project's
     /// state and memory) is the current one, never the interrupted turn's.
-    /// Asked again from its last steer, the request keeps the files it was
-    /// sent with, and the steer's travel with the steer.
+    /// Asked again from its last steer, the request keeps the skill guide
+    /// and the files it was sent with, and the steer's travel with the steer.
     pub fn retry(&self, prompt: &str) -> Result<Retry, String> {
         let words = |text: &str| text[..host_sections_at(text)].trim().to_owned();
         let asked = words(prompt);
@@ -60,8 +60,9 @@ impl Journal {
                     let added = if own {
                         now.to_owned()
                     } else {
+                        let (guide, _) = split_section(&r.prompt[at..], crate::skills::PINNED);
                         let (files, _) = split_section(&r.prompt[at..], ATTACHED);
-                        format!("{files}{}", split_section(now, ATTACHED).1)
+                        format!("{guide}{files}{}", split_section(now, ATTACHED).1)
                     };
                     Retry {
                         prompt: format!("{}{added}", &r.prompt[..at]),
@@ -312,6 +313,35 @@ mod tests {
             .unwrap()
             .text();
         assert_eq!(text.matches("ref.png").count(), 1, "{text}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Subagent 3, round four: a skill's guide came after the host's
+    /// sections, so Try Again on a plain steer dropped it with them.
+    #[test]
+    fn a_retry_from_a_steer_keeps_the_requests_skill_guide() {
+        let dir = std::env::temp_dir().join(format!("aero-retry-guide-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let journal = Journal::new(&dir);
+        let guide = crate::skills::pin_in(None, "/dialogue-pass tighten the opening").unwrap();
+        let earlier = "\n\nEARLIER IN THIS THREAD\n[\"Cut it to 30 s\"]";
+        let memory = "\n\nPROJECT MEMORY (kept for this project)\nRules:\n- Keep the bed [m1]";
+        let mut retry = journal.retry(&format!("{guide}{earlier}{memory}")).unwrap();
+        assert_eq!(
+            crate::continuation_guard::user_brief(&retry.prompt),
+            "tighten the opening"
+        );
+        retry.steers.push("Shorter".into());
+        journal.save_retry(&retry).unwrap();
+        let text = journal.retry(&format!("Shorter{memory}")).unwrap().text();
+        assert!(text.starts_with("tighten the opening\n\nAdditional instructions"));
+        assert_eq!(
+            text.matches("<skill name=\"dialogue-pass\">").count(),
+            1,
+            "{text}"
+        );
+        assert!(text.ends_with(memory), "{text}");
+        assert!(!text.contains("EARLIER IN THIS THREAD"), "{text}");
         fs::remove_dir_all(dir).unwrap();
     }
 }
