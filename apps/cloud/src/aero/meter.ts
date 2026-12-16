@@ -170,6 +170,9 @@ export class Meter {
   private saving: Promise<void> = Promise.resolve();
   broken: unknown = null;
   private readonly upstream: Fetch;
+  providerStatus?: number;
+  retryAfter?: number;
+  insufficientBalance = false;
 
   constructor(private readonly options: MeterOptions) {
     this.upstream = options.fetch ?? ((input, init) => fetch(input, init));
@@ -215,9 +218,17 @@ export class Meter {
       if (this.cancelled) { this.stage = 'cancelled'; await this.save({ call: this.call, stage: this.stage }); throw new V2Error(503, 'upstream_timeout'); }
       this.stage = 'dispatched';
       await this.save({ call: this.call, stage: this.stage });
+      if (this.cancelled) {
+        this.stage = 'cancelled';
+        await this.save({ stage: this.stage });
+        throw new V2Error(503, 'upstream_timeout');
+      }
     } catch (error) { this.admit.reject(error); throw error; } finally { done(); }
     this.admit.resolve();
     const response = await this.upstream(input, { ...init, body: sent });
+    this.providerStatus = response.status;
+    const delay = Number(response.headers.get('retry-after'));
+    if (Number.isFinite(delay) && delay > 0) this.retryAfter = Math.ceil(delay);
     this.stage = response.ok ? 'opened' : definitiveRefusal(response.status) ? 'refused' : 'dispatched';
     await this.save({ stage: this.stage });
     return response;
@@ -257,7 +268,10 @@ export class Meter {
       const pools = await available(tx, userId, now.period, this.options.pricing.creditNanoUsd);
       const { planNano, extraNano } = pools;
       const cap = Math.min(desired, Math.floor((planNano + extraNano - bound * rates.input) / rates.output));
-      if (cap < floor) throw new V2Error(402, exhausted(pools));
+      if (cap < floor) {
+        this.insufficientBalance = planNano + extraNano > 0 && exhausted(pools) === 'credits_exhausted';
+        throw new V2Error(402, exhausted(pools));
+      }
       const hold = bound * rates.input + cap * rates.output;
       // Plan credits first; extra usage covers only what they can't.
       const fromExtra = Math.max(0, hold - planNano);

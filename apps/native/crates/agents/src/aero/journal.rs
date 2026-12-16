@@ -14,13 +14,46 @@ pub(super) struct Journal {
     dir: PathBuf,
 }
 
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+pub(super) struct Retry {
+    pub prompt: String,
+    pub steers: Vec<String>,
+}
+
+impl Retry {
+    pub fn text(&self) -> String {
+        if self.steers.is_empty() {
+            return self.prompt.clone();
+        }
+        format!(
+            "{}\n\nAdditional instructions from the interrupted turn, in order:\n{}\n\nContinue from the current project state. Do not repeat completed edits.",
+            self.prompt,
+            self.steers.join("\n\n")
+        )
+    }
+}
+
 impl Journal {
     pub fn new(dir: &Path) -> Self {
         Self { dir: dir.into() }
     }
 
-    pub fn has_input(&self, id: &str) -> bool {
-        self.dir.join(format!("{id}.input")).is_file()
+    pub fn retry(&self, prompt: &str) -> Result<Retry, String> {
+        Ok(read::<Retry>(&self.dir, "retry.json")?
+            .filter(|r| r.prompt == prompt || r.steers.last().is_some_and(|s| s == prompt))
+            .unwrap_or_else(|| Retry {
+                prompt: prompt.into(),
+                steers: vec![],
+            }))
+    }
+
+    pub fn save_retry(&self, retry: &Retry) -> Result<(), String> {
+        store(&self.dir, "retry.json", retry)
+    }
+
+    pub fn completed(&self, context: &Value) -> Result<(), String> {
+        store(&self.dir, "context.json", context)?;
+        self.save_retry(&Retry::default())
     }
 
     /// The stored copy of an input, the durable one across a crash.
@@ -82,7 +115,6 @@ impl Journal {
         } else {
             Some(format!("Project at session start\n{}", json!(context)))
         };
-        store(&self.dir, "context.json", context)?;
         Ok(header.map_or_else(
             || prompt.to_owned(),
             |header| format!("{header}\n\n{prompt}"),
@@ -116,4 +148,37 @@ fn store(dir: &Path, name: &str, value: &impl serde::Serialize) -> Result<(), St
 
 fn show(error: impl std::fmt::Display) -> String {
     format!("Aero's session storage failed: {error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_turn_can_be_retried_from_the_original_or_its_last_steer() {
+        let dir = std::env::temp_dir().join(format!("aero-steers-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let journal = Journal::new(&dir);
+        let mut retry = journal.retry("Edit the opening").unwrap();
+        retry
+            .steers
+            .extend(["Use a fade".into(), "Make it shorter".into()]);
+        journal.save_retry(&retry).unwrap();
+        for from in ["Edit the opening", "Make it shorter"] {
+            let retry = Journal::new(&dir).retry(from).unwrap();
+            let text = retry.text();
+            assert!(text.starts_with("Edit the opening"));
+            assert!(text.contains("Use a fade\n\nMake it shorter"));
+        }
+        assert_eq!(
+            journal.retry("Something else").unwrap().text(),
+            "Something else"
+        );
+        journal.completed(&json!({})).unwrap();
+        assert_eq!(
+            journal.retry("Edit the opening").unwrap().text(),
+            "Edit the opening"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

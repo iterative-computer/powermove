@@ -69,6 +69,11 @@ pub trait PowermoveAccount: Send + Sync + std::fmt::Debug {
     /// Powermove refused this session (401): the app forgets it, as Sign
     /// Out does, and shows signed out everywhere.
     fn ended(&self) {}
+    fn ended_for(&self, rejected: &Session) {
+        if self.session().as_ref() == Some(rejected) {
+            self.ended();
+        }
+    }
 }
 
 /// A calendar day (UTC): year, month, day.
@@ -307,7 +312,7 @@ pub fn standing(env: &Environment) -> Standing {
     };
     let ended = || {
         if let Some(account) = env.powermove.as_ref() {
-            account.ended();
+            account.ended_for(&session);
         }
         Standing::SignedOut
     };
@@ -715,7 +720,7 @@ pub fn live_in(
             // The backend refused this bearer: there is no other to try,
             // and the app forgets it.
             if rejected.is_some_and(|r| r == bearer) {
-                account.ended();
+                account.ended_for(&session);
                 return Err(SIGN_IN_AGAIN.into());
             }
             let mut headers = vec![

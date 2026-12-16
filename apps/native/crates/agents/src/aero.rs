@@ -390,7 +390,7 @@ impl Options {
 
     /// A turn on a real model, as a person runs it: long edits with many tool
     /// calls are normal, so the limits are generous. A silent stream still stops
-    /// after five minutes (the edge's idle limit), and Stop always works.
+    /// at the edge's idle limit, and Stop always works.
     pub fn live(model: Model) -> Self {
         Self {
             model,
@@ -1157,8 +1157,14 @@ fn drive(
         run: run.clone(),
         id: id.into(),
     })?;
-    let prompt = journal.context_prompt(&context, &request.prompt)? + &attached_lines;
     let id_prompt = format!("{run}-prompt");
+    let mut retry = journal.retry(&request.prompt)?;
+    journal.save_retry(&retry)?;
+    let retried = journal.input(&id_prompt);
+    let prompt = match &retried {
+        Some(stored) => stored.clone(),
+        None => journal.context_prompt(&context, &retry.text())? + &attached_lines,
+    };
     // This run's prompt carries the person's images; any other input is text.
     let own_prompt = id_prompt.clone();
     let prompt_turn = |runtime: &mut Runtime, text: &str, message: &str| {
@@ -1178,7 +1184,6 @@ fn drive(
         .map_err(err)
     };
     // The same run launched again (a retry after a crash) is the open turn.
-    let retried = journal.has_input(&id_prompt);
     journal.store_input(&id_prompt, &prompt)?;
     // Inputs waiting to run, oldest first: what the core recovered, then what
     // this host kept (returned steers), then this run's prompt. Each runs
@@ -1198,7 +1203,7 @@ fn drive(
             run: run.clone(),
             text: "Resuming the interrupted turn…".into(),
         })?;
-        if !retried {
+        if retried.is_none() {
             pending.push_back((id_prompt, prompt));
         }
         current = opened.open_turn.unwrap_or_default();
@@ -1231,7 +1236,7 @@ fn drive(
     let mut exit_codes: BTreeMap<String, i64> = BTreeMap::new();
     let mut tool_calls: HashMap<String, (String, Value)> = HashMap::new();
     let mut tool_outputs: HashMap<String, Value> = HashMap::new();
-    let mut current_prompt = request.prompt;
+    let mut current_prompt = retry.text();
     let mut auto_continuations = 0u8;
     let mut total_auto_continuations = 0u8;
     let mut wrote_in_turn = false;
@@ -1485,9 +1490,24 @@ fn drive(
                     .map(|(k, v)| (k.to_owned(), v.to_owned()))
                     .collect();
                 let body = fetch.body.to_vec();
+                let progress = events.clone();
+                let run = run.clone();
                 fetch_workers.retain(|worker: &thread::JoinHandle<()>| !worker.is_finished());
                 fetch_workers.push(thread::spawn(move || {
-                    model::deliver(&model, remote, id, &url, &headers, &body)
+                    model::deliver_with_progress(
+                        &model,
+                        remote,
+                        id,
+                        &url,
+                        &headers,
+                        &body,
+                        &|text| {
+                            let _ = progress.try_send(Event::Progress {
+                                run: run.clone(),
+                                text,
+                            });
+                        },
+                    )
                 }));
             }
         }
@@ -1575,6 +1595,8 @@ fn drive(
                 }
                 Core::SteerJoined { message_id, .. } => {
                     if let Some(steered_prompt) = steers.remove(message_id) {
+                        retry.steers.push(steered_prompt.clone());
+                        journal.save_retry(&retry)?;
                         current_prompt = steered_prompt;
                         auto_continuations = 0;
                         unverified_ui_mod = false;
@@ -1639,6 +1661,9 @@ fn drive(
             && outcome
                 .as_ref()
                 .is_some_and(|(reason, _)| *reason == "completed");
+        if completed && current == own_prompt {
+            journal.completed(&context)?;
+        }
         // The next waiting input: a returned steer, a recovered follow-up,
         // or the person's prompt after a resumed turn.
         if completed && let Some((message, next)) = pending.pop_front() {
@@ -1751,6 +1776,9 @@ fn drive(
             break;
         }
         wait_ready(&runtime);
+    }
+    if stopped == Some("cancelled") {
+        journal.save_retry(&journal::Retry::default())?;
     }
     journal.save_pending(&pending)?;
     drop(tool_tx);

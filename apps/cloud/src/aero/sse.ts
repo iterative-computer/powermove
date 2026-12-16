@@ -116,7 +116,7 @@ export class ChunkEncoder {
   }
 
   /** A failure in the stream: a code only, never the provider's text. */
-  static error(code: string): string { return frame({ error: { code } }); }
+  static error(code: string, retryAfter?: number): string { return frame({ error: { code, ...(retryAfter && { retryAfter }) } }); }
 }
 
 const frame = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;

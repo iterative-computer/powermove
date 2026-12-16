@@ -74,6 +74,9 @@ model id, `reasoning_effort` (one of the model's `efforts`; omitted means
 - `X-Powermove-Thread` (or the body's `prompt_cache_key`): names the thread for
   prompt caching. Without it, the thread's opening (system prompt and first user
   turn) names it.
+- `X-Powermove-Stream: resume-v1` opts into resumable SSE, heartbeat comments,
+  and classified errors. The app displays its own request ID, not a value
+  copied out of a provider error.
 
 The answer is Chat Completions SSE: one choice at index 0; `role`, `content`,
 `reasoning_content`, `reasoning_details` and `tool_calls` deltas; a
@@ -95,14 +98,39 @@ assistant message so a tool loop keeps its reasoning.
 | `409 duplicate_request` | That request id was already used |
 | `429 rate_limited` (`Retry-After`) | Too many requests for this account |
 | `503 inference_unavailable` | Inference is not configured on this backend |
-| `data: {"error": {"code": "upstream_error"}}` in the stream | The provider failed mid-turn |
+| `503 session_unavailable` | Account service unavailable; keep the session |
+| `data: {"error": {"code": "upstream_error"}}` in a legacy stream | The provider failed mid-turn |
 
 Every error body is `{"error": {"code": "…"}}`; the backend's own text never
 reaches the client.
 
-Credits are metered when the stream ends, or when the client goes away (which
-stops the provider call). A stream cut off before the provider reported usage is
-estimated.
+The call object keeps draining and metering after the client goes away. A
+definitive provider refusal costs nothing. If the provider may have generated
+but didn't report final usage, the existing conservative hold estimate applies:
+never send another generation automatically for that failure.
+
+### Recovering a request
+
+Before a response starts, transport retries use the same POST and request ID.
+After a 2xx stream starts, or on `409 duplicate_request`, reconnect with
+`GET /v2/aero/chat/completions` using the same account and request ID and
+`X-Powermove-Frame: N`. N counts complete SSE events already received
+(including heartbeat comments), starting at zero. Discard any incomplete last
+event. The GET never generates or bills. The call object keeps up to 4 MiB in
+memory while running and serves the tail for up to 90 seconds after finishing.
+After eviction, overflow, expiry or an invalid cursor, `404`/`409` means stop;
+the user can decide whether to try again. A `503 admission_timeout` is
+different: the provider wasn't called, so retry with a new request ID.
+
+An error event terminates the stream. A `provider_rate_limit` refusal can
+carry `retryAfter` in seconds. Only before any model output, a definitive
+rate-limit, `provider_history`, `provider_context` or `provider_invalid_request`
+refusal permits one fresh request with a new ID: strip prior reasoning and
+shorten large historical tool results, keeping the user's instructions and
+tool/result associations. A rate-limit retry may resend an unchanged prompt
+after a delay. `provider_access` and `provider_model` require a configuration
+or model change. `provider_timeout`, `provider_unavailable` and
+`provider_interrupted` are ambiguous, not safe regeneration signals.
 
 ## Prompt caching
 

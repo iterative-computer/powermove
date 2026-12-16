@@ -21,7 +21,7 @@ export interface SimulatorRequest { provider: 'openai' | 'anthropic'; body: Reco
     streams the start and some text, then an error event; 'cut' streams the start and some text, then ends; 'failed'
     ends an OpenAI response with response.failed carrying partial usage; 'cut-after-delta' ends an Anthropic
     stream after its message_delta, before message_stop; 'stall' goes silent after its first text for 30 s. */
-export interface Script { start?: Record<string, unknown>; delta?: Record<string, unknown>; usage?: Record<string, unknown>; fail?: 'http' | 'http500' | 'error' | 'cut' | 'failed' | 'cut-after-delta' | 'stall' }
+export interface Script { start?: Record<string, unknown>; delta?: Record<string, unknown>; usage?: Record<string, unknown>; fail?: 'http' | 'http500' | 'http429' | 'error' | 'cut' | 'failed' | 'cut-after-delta' | 'stall' }
 export interface Simulator {
   url: string;
   requests: SimulatorRequest[];
@@ -124,6 +124,7 @@ export function startAiSimulator(options: { port?: number } = {}): Simulator {
         const provider = url.pathname.startsWith('/openai') ? 'openai' : 'anthropic';
         requests.push({ provider, body, headers });
         const script = queue.shift() ?? {};
+        if (script.fail === 'http429') return Response.json({ type: 'error', error: { type: 'rate_limit_error', message: 'scripted failure' } }, { status: 429, headers: { 'Retry-After': '2' } });
         if (script.fail === 'http500') return Response.json({ type: 'error', error: { type: 'api_error', message: 'scripted failure' } }, { status: 500 });
         if (script.fail === 'http') return Response.json({ type: 'error', error: { type: 'invalid_request_error', message: 'scripted failure' } }, { status: 400 });
         return provider === 'openai' ? openai(body, request.signal, script) : anthropic(body, request.signal, script);
@@ -216,7 +217,20 @@ export function startAiSimulator(options: { port?: number } = {}): Simulator {
     const messages: any[] = Array.isArray(body.messages) ? body.messages : [];
     const last = messages.at(-1);
     const lastIsToolResult = Array.isArray(last?.content) && last.content.some((part: any) => part.type === 'tool_result');
-    const { slow, toolName, pieces, reasoning } = plan(messages, body.tools, lastIsToolResult);
+    let { slow, toolName, pieces, reasoning } = plan(messages, body.tools, lastIsToolResult);
+    let smoke = messages.length - 1;
+    while (smoke >= 0 && !lastUserText([messages[smoke]]).includes('[aero-smoke]')) smoke--;
+    let args = JSON.stringify({ note: 'from the simulator' });
+    if (smoke !== -1 && body.tools?.some((tool: any) => tool.name === 'script')) {
+      const step = messages.slice(smoke + 1).filter(m => m.role === 'assistant').length;
+      const steps = lastUserText([messages[smoke]]).includes('[multi]') ? 8 : 1;
+      toolName = step < steps ? 'script' : undefined;
+      const script = step === steps - 1
+        ? `return await pm.text.add("Smoke", {name: "Smoke", start: 0, duration: 1});`
+        : 'return (await pm.project.state()).composition.duration;';
+      args = JSON.stringify({ op: 'run', args: { script, label: 'Aero smoke check' } });
+      if (!slow) pieces = [toolName ? 'Checking the composition.' : 'Done.'];
+    }
     const inputTokens = tokens([body.system, body.messages, body.tools]);
     const key = `anthropic:${JSON.stringify([body.system, body.tools]).length}:${tokens(body.system)}`;
     const seen = seenThreads.has(key);
@@ -250,7 +264,6 @@ export function startAiSimulator(options: { port?: number } = {}): Simulator {
       out('content_block_stop', { index });
       index++;
       if (toolName) {
-        const args = JSON.stringify({ note: 'from the simulator' });
         out('content_block_start', { index, content_block: { type: 'tool_use', id: `toolu_${crypto.randomUUID().slice(0, 8)}`, name: toolName, input: {} } });
         for (const partial_json of [args.slice(0, 10), args.slice(10)]) out('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json } });
         out('content_block_stop', { index });
