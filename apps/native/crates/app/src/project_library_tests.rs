@@ -15,11 +15,16 @@ struct Fixture {
     actor: KernelActor,
     _temp: tempfile::TempDir,
     profile: PathBuf,
+    /// The library's save folder, whose storyboards Home lists.
+    library: PathBuf,
 }
 /// Two library projects, written the way the kernel writes them.
 fn fixture() -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path().canonicalize().unwrap();
+    let library = profile.join("Library");
+    std::fs::create_dir_all(&library).unwrap();
+    crate::document_paths::remember(&profile, None, &library.join("Untitled.pmv"));
     {
         let writer =
             pm_kernel::persistence::LibraryWriter::open(&profile, DiskFormat::V1_2, None).unwrap();
@@ -53,6 +58,7 @@ fn fixture() -> Fixture {
         actor,
         _temp: temp,
         profile,
+        library,
     }
 }
 type Log = Rc<RefCell<Vec<String>>>;
@@ -71,6 +77,9 @@ fn open<'a>(
                 Outbound::Command(name) => format!("command {name}"),
                 Outbound::Opening { name, .. } => format!("ghost {name}"),
                 Outbound::OpenEnded => "ghost ended".into(),
+                Outbound::OpenStoryboard { path, new_window } => {
+                    format!("storyboard {} {new_window}", path.display())
+                }
             })
         })
     };
@@ -296,6 +305,43 @@ fn a_click_selects_and_return_opens_through_the_kernel() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(log.borrow().iter().any(|l| l == "focus first"));
+}
+/// A storyboard in the library's folder is a card beside the projects that
+/// says what it is. A click selects it and Return opens it as a page of the
+/// window, never through the kernel; ⌥Return, in a window of its own.
+#[::core::prelude::v1::test]
+fn a_storyboard_in_the_library_folder_shows_beside_the_projects_and_opens_as_a_page() {
+    let fixture = fixture();
+    let path = fixture.library.join("Opening.pmstoryboard");
+    pm_storyboard::Document::new("Opening").save(&path).unwrap();
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open(&mut cx, &fixture);
+    settle(&view, cx, |v| v.controller.rows.len() == 3);
+    let mut shown = names(&view, cx);
+    shown.sort();
+    assert_eq!(shown, ["First Film", "Opening", "Second Film"]);
+    let id = crate::storyboards::page_id(&path);
+    let facts = view.read_with(cx, |v, _| {
+        let row = v.controller.rows.iter().find(|r| r.id == id).unwrap();
+        row.facts(row.modified_ms.unwrap())
+    });
+    assert_eq!(facts, "Edited just now · Storyboard");
+    let card: &'static str = Box::leak(format!("project-{id}").into_boxed_str());
+    let bounds = cx.debug_bounds(card).expect("its card on screen");
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |v, _| v.controller.selected.clone()),
+        Some(id)
+    );
+    cx.simulate_keystrokes("enter");
+    cx.simulate_keystrokes("alt-enter");
+    view.update(cx, |v, cx| v.pump(cx));
+    let at = path.display();
+    assert_eq!(
+        *log.borrow(),
+        [format!("storyboard {at} false"), format!("storyboard {at} true")]
+    );
 }
 #[::core::prelude::v1::test]
 fn sections_switch_and_an_empty_trash_says_so() {

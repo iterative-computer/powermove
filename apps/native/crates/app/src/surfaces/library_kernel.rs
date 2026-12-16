@@ -1,5 +1,12 @@
 //! Worker adapter. The kernel remains the only writer; LibraryStore is read-only.
-use super::{controller::*, form::NewProject, model::*};
+//! Storyboards are files of their own, changed by the worker beside the
+//! kernel's projects (`library_storyboards.rs`).
+use super::{
+    controller::*,
+    form::NewProject,
+    model::*,
+    storyboards::{Library, Storyboards},
+};
 use pm_kernel::{
     KernelFailure, KernelHandle,
     library::{LibraryError, LibraryStore},
@@ -10,7 +17,11 @@ use pm_services::ServiceErrorCode;
 use std::{
     collections::BTreeSet,
     path::PathBuf,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
 };
 
@@ -20,6 +31,8 @@ pub const TRASH_RETENTION_MS: f64 = 14. * 24. * 60. * 60. * 1000.;
 pub struct KernelLibraryPort {
     tx: mpsc::SyncSender<Request>,
     rx: mpsc::Receiver<Completion>,
+    /// A storyboard in the library's folder changed on disk.
+    changed: Arc<AtomicBool>,
 }
 impl KernelLibraryPort {
     /// wake posts onto the UI executor; it must never call JS or wait for UI.
@@ -27,14 +40,26 @@ impl KernelLibraryPort {
     pub fn start(
         kernel: KernelHandle,
         profile: PathBuf,
+        mut storyboards: Storyboards,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> std::io::Result<Self> {
         let (tx, requests) = mpsc::sync_channel::<Request>(16);
         let (responses, rx) = mpsc::channel();
+        let changed = Arc::new(AtomicBool::new(false));
+        storyboards.watching({
+            let (changed, wake) = (changed.clone(), wake.clone());
+            Arc::new(move || {
+                changed.store(true, Ordering::Relaxed);
+                wake();
+            })
+        });
         thread::Builder::new()
             .name("pm-library".into())
             .spawn(move || {
-                let mut service = KernelLibrary { kernel, profile };
+                let mut service = Library {
+                    projects: KernelLibrary { kernel, profile },
+                    storyboards,
+                };
                 while let Ok(request) = requests.recv() {
                     let completion = Completion {
                         serial: request.serial,
@@ -46,7 +71,12 @@ impl KernelLibraryPort {
                     wake();
                 }
             })?;
-        Ok(Self { tx, rx })
+        Ok(Self { tx, rx, changed })
+    }
+    /// Whether a storyboard in the library's folder changed on disk since
+    /// this was last asked: Home's rows are then read again.
+    pub fn changed(&self) -> bool {
+        self.changed.swap(false, Ordering::Relaxed)
     }
 }
 impl LibraryPort for KernelLibraryPort {
@@ -295,6 +325,7 @@ impl KernelLibrary {
             .ok_or(Failure::Service(ServiceErrorCode::InvalidData))?
             .to_owned();
         let mut row = Row {
+            kind: Kind::Project,
             modified_ms: raw
                 .get("at")
                 .and_then(Value::as_f64)

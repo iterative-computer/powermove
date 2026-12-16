@@ -28,6 +28,8 @@ pub mod form;
 pub mod kernel;
 #[path = "library_model.rs"]
 pub mod model;
+#[path = "library_storyboards.rs"]
+pub mod storyboards;
 
 #[cfg(test)]
 #[path = "library_tests.rs"]

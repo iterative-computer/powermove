@@ -1,4 +1,4 @@
-use super::{controller::*, form::*, kernel, model::*};
+use super::{controller::*, form::*, kernel, model::*, storyboards};
 use crate::alert::{Alert, Key};
 use pm_services::ServiceErrorCode;
 use std::{
@@ -34,6 +34,7 @@ fn row(id: &str, name: &str, trashed: bool) -> Row {
         file: None,
         edited: false,
         open: trashed,
+        kind: Kind::Project,
         summary: Some(Summary {
             thumbnail: None,
             duration_seconds: Some(10.0),
@@ -794,9 +795,11 @@ fn service_boundary_validates_inputs_without_creating_slots() {
 fn worker_port_returns_before_io_and_wakes_with_id_correlated_completion() {
     let (_dir, actor, service) = service();
     let (tx, rx) = std::sync::mpsc::channel();
+    let folder = tempfile::tempdir().unwrap();
     let mut port = kernel::KernelLibraryPort::start(
         service.kernel,
-        service.profile,
+        service.profile.clone(),
+        storyboards::in_folder(folder.path(), &service.profile),
         std::sync::Arc::new(move || {
             let _ = tx.send(());
         }),
@@ -1335,5 +1338,193 @@ fn unsaved_new_blank_project_stays_out_of_recents_until_saved() {
     let recents = recents_query.apply(&after_save);
     assert_eq!(recents.len(), 1);
     assert_eq!(recents[0].id, saved_session.project);
+    actor.shutdown();
+}
+
+fn storyboard_row(name: &str, trashed: bool) -> Row {
+    let path = std::path::PathBuf::from(format!("/Users/x/Movies/Powermove/{name}.pmstoryboard"));
+    Row {
+        id: storyboards::row_id(&path),
+        name: name.into(),
+        modified_ms: Some(42),
+        deleted_ms: None,
+        trashed,
+        summary: None,
+        file: Some(path),
+        edited: false,
+        open: false,
+        kind: Kind::Storyboard {
+            board: format!("B{name}"),
+        },
+    }
+}
+/// Home showing All, with a storyboard beside the projects and another in
+/// the Trash.
+fn with_storyboards() -> LibraryController<Port> {
+    let mut c = LibraryController::new(Port::default());
+    c.query.section = Section::All;
+    c.refresh().unwrap();
+    let mut snapshot = sample();
+    snapshot.rows.push(storyboard_row("Opening", false));
+    snapshot.rows.push(storyboard_row("Old Boards", true));
+    load(&mut c, snapshot);
+    c
+}
+
+#[test]
+fn a_storyboard_opens_as_a_page_and_never_through_the_kernel() {
+    for (option, new_window) in [(false, false), (true, true)] {
+        let mut c = with_storyboards();
+        let sent = c.port.sent.len();
+        let id = c.rows.iter().find(|r| r.is_storyboard()).unwrap().id.clone();
+        c.double_click(&id, option).unwrap();
+        assert_eq!(c.port.sent.len(), sent);
+        let opened = effects(&mut c).into_iter().find_map(|e| match e {
+            HostEffect::OpenStoryboard { path, new_window } => Some((path, new_window)),
+            _ => None,
+        });
+        assert_eq!(opened, Some((storyboards::path_of(&id).unwrap(), new_window)));
+        assert_eq!(c.opening(), None);
+    }
+}
+
+#[test]
+fn storyboards_say_what_they_are_in_their_facts_and_alerts() {
+    const MIN: i64 = 60_000;
+    let now = 1_000 * MIN;
+    let mut r = storyboard_row("Opening", false);
+    r.modified_ms = Some(now - 3 * MIN);
+    assert_eq!(r.facts(now), "Edited 3 min ago · Storyboard");
+    let trash = trash_alert(&r);
+    assert_eq!(trash.message, "Move “Opening” to Trash?");
+    assert_eq!(trash.informative, "You can restore this storyboard from Trash.");
+    assert_eq!(trash.labels(), ["Move to Trash", "Cancel"]);
+    r.trashed = true;
+    r.deleted_ms = Some(now - 2 * 86_400_000);
+    assert_eq!(r.facts(now), "Deleted 2 d ago · Storyboard");
+    let delete = delete_alert(&r);
+    assert_eq!(delete.message, "Delete “Opening” forever?");
+    assert_eq!(
+        delete.informative,
+        "The storyboard is deleted immediately. You can’t undo this action."
+    );
+    assert_eq!(delete.labels(), ["Cancel", "Delete Forever"]);
+    assert!(delete.critical);
+    assert_eq!(
+        context_menu(&r),
+        [Some(MenuAction::PutBack), None, Some(MenuAction::DeleteImmediately)]
+    );
+}
+
+#[test]
+fn the_count_and_empty_trash_name_projects_and_storyboards() {
+    let rows = |projects: usize, storyboards: usize| {
+        (0..projects)
+            .map(|i| row(&i.to_string(), "Film", false))
+            .chain((0..storyboards).map(|i| storyboard_row(&i.to_string(), false)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(count(&rows(0, 0)), "0 projects");
+    assert_eq!(count(&rows(1, 0)), "1 project");
+    assert_eq!(count(&rows(12, 0)), "12 projects");
+    assert_eq!(count(&rows(0, 1)), "1 storyboard");
+    assert_eq!(count(&rows(3, 1)), "3 projects, 1 storyboard");
+    assert_eq!(count(&rows(1, 2)), "1 project, 2 storyboards");
+    let message = |projects, storyboards| empty_trash_alert(projects, storyboards).message;
+    assert_eq!(message(1, 0), "Delete the project in the Trash forever?");
+    assert_eq!(message(3, 0), "Delete all 3 projects in the Trash forever?");
+    assert_eq!(message(0, 1), "Delete the storyboard in the Trash forever?");
+    assert_eq!(message(0, 2), "Delete all 2 storyboards in the Trash forever?");
+    assert_eq!(message(2, 1), "Delete all 3 items in the Trash forever?");
+    assert!(empty_trash_alert(0, 2).informative.contains("deleted immediately"));
+    let mut c = with_storyboards();
+    c.empty_trash().unwrap();
+    let (_, prompt) = alert(&mut c);
+    assert_eq!(prompt.message, "Delete all 2 items in the Trash forever?");
+}
+
+#[test]
+fn search_and_sort_take_storyboards_with_projects() {
+    let mut board = storyboard_row("Opening Titles", false);
+    board.modified_ms = Some(100);
+    let snapshot = Snapshot {
+        recents: BTreeSet::from(["a".into(), "b".into(), board.id.clone()]),
+        rows: vec![row("a", "Launch Film", false), board, row("b", "trailer", false)],
+    };
+    let names = |text: &str, sort| {
+        Query {
+            section: Section::Recents,
+            text: text.into(),
+            sort,
+        }
+        .apply(&snapshot)
+        .into_iter()
+        .map(|r| r.name)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(names("", Sort::Recent), ["Opening Titles", "Launch Film", "trailer"]);
+    assert_eq!(names("", Sort::Name), ["Launch Film", "Opening Titles", "trailer"]);
+    assert_eq!(names("TITLES", Sort::Recent), ["Opening Titles"]);
+}
+
+#[test]
+fn a_renamed_storyboard_stays_selected_under_its_new_name() {
+    let mut c = with_storyboards();
+    let id = c.rows.iter().find(|r| r.name == "Opening").unwrap().id.clone();
+    c.select(&id).unwrap();
+    c.menu(&id, MenuAction::Rename).unwrap();
+    c.rename.as_mut().unwrap().text = "Titles".into();
+    c.commit_rename().unwrap();
+    let request = c.port.sent.last().unwrap().clone();
+    assert_eq!(
+        request.command,
+        Command::Rename {
+            id,
+            name: "Titles".into()
+        }
+    );
+    let to = storyboards::row_id(std::path::Path::new(
+        "/Users/x/Movies/Powermove/Titles.pmstoryboard",
+    ));
+    complete(&mut c, request.serial, Ok(Outcome::Moved(to.clone())));
+    assert_eq!(c.selected, Some(to));
+}
+
+#[test]
+fn home_lists_storyboards_beside_projects_and_each_changes_where_it_is_kept() {
+    let (_dir, actor, mut service) = service();
+    create_real(&mut service);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("Opening.pmstoryboard");
+    pm_storyboard::Document::new("Opening").save(&path).unwrap();
+    let profile = service.profile.clone();
+    let mut library = storyboards::Library {
+        projects: service,
+        storyboards: storyboards::in_folder(folder.path(), &profile),
+    };
+    let load = |library: &mut storyboards::Library, section| {
+        let query = Query {
+            section,
+            ..Default::default()
+        };
+        let Ok(Outcome::Loaded { rows, .. }) = library.execute(Command::Load(query)) else {
+            panic!("load");
+        };
+        rows.into_iter()
+            .map(|r| (r.name.clone(), r.is_storyboard(), r.id))
+            .collect::<Vec<_>>()
+    };
+    let rows = load(&mut library, Section::All);
+    let mut kinds: Vec<_> = rows.iter().map(|(name, board, _)| (name.as_str(), *board)).collect();
+    kinds.sort();
+    assert_eq!(kinds, [("Launch Film", false), ("Opening", true)]);
+    let board = rows.iter().find(|r| r.1).unwrap().2.clone();
+    assert!(matches!(library.execute(Command::Trash(board)), Ok(Outcome::Changed)));
+    let trash = load(&mut library, Section::Deleted);
+    assert_eq!(trash.iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>(), [("Opening", true)]);
+    assert_eq!(load(&mut library, Section::All).len(), 1);
+    assert!(matches!(library.execute(Command::EmptyTrash), Ok(Outcome::Changed)));
+    assert!(load(&mut library, Section::Deleted).is_empty());
+    assert!(!path.exists());
     actor.shutdown();
 }
