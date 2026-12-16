@@ -2059,6 +2059,12 @@ fn frames_studio_batch(
         JobState::Queued | JobState::Running | JobState::WaitingForMedia
     ) {
         if stop() {
+            // Nothing drawn yet: nothing to keep.
+            if handle.status().progress <= 0. {
+                handle.cancel();
+                let _ = handle.wait();
+                anyhow::bail!(CAPTURE_STOPPED);
+            }
             // It finishes the frame it is drawing and hands back those
             // drawn; one that can't by then is cancelled.
             handle.finish();
