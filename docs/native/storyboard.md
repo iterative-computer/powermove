@@ -70,8 +70,8 @@ its default: the first value listed, or the value in parentheses.
 | `youtube` | `url`, `video` (the 11-character id, taken from `url` when left out), `title`?, `channel`?, `duration`?, `thumbnail`?, `media`? (the download), `download`: `none`, `downloading`, `ready` or `failed` | 480 × 270 |
 | `html` | `media`, `viewport` (`w`, `h`; 1440 × 900 when left out), `snapshot`? | 480 wide at the viewport's aspect |
 | `file` | `media` (with `kind`?, Finder's kind, and `size`? in bytes) | 240 × 240 |
-| `text` | `text`, `size` (24), `weight`: `regular`, `medium`, `semibold` or `bold`, `color` (`#F2F2F2`), `align`: `left`, `center` or `right` | 320 × 40 |
-| `note` | `text`, `color`: `yellow`, `orange`, `pink`, `violet`, `blue`, `green` or `gray` | 240 × 240 |
+| `text` | `text`, `size` (24), `weight`: `regular`, `medium`, `semibold` or `bold`, `color` (`#F2F2F2`), `align`: `left`, `center` or `right`, `hug` (`true` keeps the words on their lines and the box to their width; otherwise they wrap at `w`) | 320 × 40 |
+| `note` | `text`, `color`: `gray` (the default), `yellow`, `orange`, `pink`, `violet`, `blue` or `green` | 240 × 240 |
 | `shape` | `shape`: `rectangle`, `ellipse` or `diamond`, `fill`? (a colour, or `null` for none; left out, the canvas's fill), `stroke`?, `strokeWidth`?, `text`? | 240 × 160 |
 | `frame` | `title`, `fill`? (as a shape's) | 960 × 540 |
 | `sketch` | `strokes`: `points` (`[x, y, pressure]` from the element's top left), `color`, `width` | Its strokes' extent |

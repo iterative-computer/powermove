@@ -408,7 +408,7 @@ impl Kind {
             ],
             "html" => &["media", "viewport", "snapshot"],
             "file" => &["media"],
-            "text" => &["text", "size", "weight", "color", "align"],
+            "text" => &["text", "size", "weight", "color", "align", "hug"],
             "note" => &["text", "color"],
             "shape" => &["shape", "fill", "stroke", "strokeWidth", "text"],
             "frame" => &["title", "fill"],
@@ -732,6 +732,10 @@ pub struct Text {
     pub color: Color,
     #[serde(default)]
     pub align: Align,
+    /// The box hugs the words (the text tool's click): no wrapping, and its
+    /// width follows them. Otherwise the words wrap at the element's width.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hug: bool,
 }
 
 impl Text {
@@ -752,6 +756,7 @@ impl Default for Text {
             weight: Weight::default(),
             color: Text::default_color(),
             align: Align::default(),
+            hug: false,
         }
     }
 }
@@ -1278,13 +1283,13 @@ names!(Align { #[default] Left = "left", Center = "center", Right = "right" });
 names!(
     /// A sticky note's paper.
     NoteColor {
-        #[default]
         Yellow = "yellow",
         Orange = "orange",
         Pink = "pink",
         Violet = "violet",
         Blue = "blue",
         Green = "green",
+        #[default]
         Gray = "gray",
     }
 );
