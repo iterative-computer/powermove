@@ -31,7 +31,7 @@ impl Builtins {
     /// otherwise both wait in the composer, where the panel shows how to
     /// connect, and Send delivers them. Answers whether it was sent. Call it
     /// off the main thread (it waits up to 12 s for a window that just
-    /// opened to read its sign-ins).
+    /// opened to finish reading its sign-ins).
     pub fn send_storyboard_kickoff(&self, kickoff: &StoryboardKickoff) -> Result<bool, String> {
         use pm_agents::Provider;
         let closed = || "Open the Agent panel to build the edit.".to_owned();
@@ -48,8 +48,13 @@ impl Builtins {
             let agent = backend.native.agent.clone().ok_or_else(closed)?;
             (agent, backend.native.agent_link.clone())
         };
+        // Only a sign-in still being read is waited for: a settled answer,
+        // signed in or not, goes on at once.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
-        while !link.available(provider) && std::time::Instant::now() < deadline {
+        while (link.accounts().is_none()
+            || matches!(link.connection(provider).0, "checking" | "waiting"))
+            && std::time::Instant::now() < deadline
+        {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
         let run_effect = |effect: &pm_panel_agentpanel::model::Effect| {
@@ -136,6 +141,9 @@ impl Builtins {
             run_effect(effect)?;
         }
         link.touch();
+        // A kickoff left waiting changed the composer outside an action: the
+        // panel shows it now, not at its next publication.
+        link.publish_now();
         Ok(effect.is_some())
     }
 }

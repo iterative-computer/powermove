@@ -16,7 +16,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use pm_storyboard::{ArrowStyle, Author, Id, Op, View, geometry::Guide};
-use std::{collections::HashSet, path::PathBuf, time::Instant};
+use std::{collections::HashSet, time::Instant};
 
 /// What the canvas asks of its host.
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +77,9 @@ pub struct Canvas {
     pub(crate) gesture: Option<Gesture>,
     /// Space held: the hand, for as long as it is down.
     pub(crate) space: bool,
+    /// When Space went down, while a tap of it could still preview the
+    /// selection (no drag since).
+    pub(crate) space_tap: Option<f64>,
     pub(crate) draft: Option<Draft>,
     pub(crate) guides: Vec<Guide>,
     pub(crate) marquee: Option<Rect>,
@@ -87,10 +90,20 @@ pub struct Canvas {
     pub(crate) pins: Vec<(Id, Bounds<Pixels>)>,
     pub(crate) media: MediaCache,
     sketches: Sketches,
-    decoding: HashSet<(PathBuf, u32)>,
     /// Clips the person paused: they stay paused until played again.
     pub(crate) paused: HashSet<Id>,
     pub(crate) playing: Vec<Id>,
+    /// The clip the person listens to: it plays with its sound, the others
+    /// silent.
+    pub(crate) heard: Option<Id>,
+    /// The clip under the pointer and how far across it (0–1): its frames
+    /// follow the pointer.
+    pub(crate) skim: Option<(Id, f64)>,
+    pub(crate) downloads: crate::youtube::Downloads,
+    /// The HTML page in use, live over its element.
+    pub(crate) live: Option<crate::live::Live>,
+    /// The sheet asking for a YouTube link, while it is open.
+    pub(crate) link_sheet: Option<crate::youtube::LinkSheet>,
     pub(crate) editor: Option<TextEditor>,
     pub(crate) open_comment: Option<Id>,
     pub(crate) zoom_to: Option<ZoomTo>,
@@ -130,6 +143,16 @@ impl Canvas {
         let subscription = cx.subscribe(&board, |canvas, _, event: &board::Event, cx| {
             if let board::Event::Changed { removed, created, author, .. } = event {
                 canvas.selected.retain(|id| !removed.contains(id));
+                for id in removed {
+                    canvas.media.forget(*id);
+                    canvas.paused.remove(id);
+                }
+                if canvas.heard.is_some_and(|h| removed.contains(&h)) {
+                    canvas.heard = None;
+                }
+                if canvas.live.as_ref().is_some_and(|l| removed.contains(&l.id)) {
+                    canvas.live = None;
+                }
                 let landed = canvas.ai.landing.take().is_some_and(|id| created.contains(&id));
                 if *author == By::Person && !created.is_empty() && canvas.gesture.is_none() && !landed {
                     canvas.selected = created.clone();
@@ -144,6 +167,19 @@ impl Canvas {
         let chrome = crate::chrome::Chrome::new(window, cx);
         let comment_field = GlassField::new(window, "Comment", Canvas::comment_field_event, cx);
         let ai = crate::ai::Ai::new(window, cx);
+        let mut media = MediaCache::new(device.as_ref());
+        let (wake, woken) = async_channel::bounded::<()>(1);
+        media.set_waker(move || {
+            let _ = wake.try_send(());
+        });
+        cx.spawn(async move |this, cx| {
+            while woken.recv().await.is_ok() {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self {
             board,
             focus: cx.focus_handle(),
@@ -158,6 +194,7 @@ impl Canvas {
             hover_cursor: None,
             gesture: None,
             space: false,
+            space_tap: None,
             draft: None,
             guides: Vec::new(),
             marquee: None,
@@ -166,11 +203,15 @@ impl Canvas {
             bind: None,
             sparkles: Vec::new(),
             pins: Vec::new(),
-            media: MediaCache::new(device.as_ref()),
+            media,
             sketches: Sketches::default(),
-            decoding: HashSet::new(),
             paused: HashSet::new(),
             playing: Vec::new(),
+            heard: None,
+            skim: None,
+            downloads: Default::default(),
+            live: None,
+            link_sheet: None,
             editor: None,
             open_comment: None,
             zoom_to: None,
@@ -218,6 +259,21 @@ impl Canvas {
 
     pub fn tool(&self) -> Tool {
         self.tool
+    }
+
+    /// The clips playing inline now.
+    pub fn playing(&self) -> &[Id] {
+        &self.playing
+    }
+
+    /// The clip the person listens to.
+    pub fn heard(&self) -> Option<Id> {
+        self.heard
+    }
+
+    /// The HTML page in use, live over its element.
+    pub fn live_page(&self) -> Option<Id> {
+        self.live.as_ref().map(|l| l.id)
     }
 
     /// The element whose text is being edited, and the text so far.
@@ -268,6 +324,11 @@ impl Canvas {
         let x = f64::from(f32::from(at.x - self.bounds.origin.x));
         let y = f64::from(f32::from(at.y - self.bounds.origin.y));
         self.camera.to_canvas(x, y)
+    }
+
+    /// The canvas point in the middle of the view.
+    pub(crate) fn view_middle(&self) -> P {
+        self.canvas_point(self.bounds.center())
     }
 
     /// A window position for a canvas point.
@@ -429,59 +490,74 @@ impl Canvas {
         }
     }
 
-    /// After a paint: decodes the pictures it asked for and plays the clips
-    /// it found on screen.
+    /// After a paint: plays the clips it found on screen, places the page in
+    /// use, starts the downloads the board waits on and lets go of pictures
+    /// no longer drawn. The clips that play are those wide enough on screen
+    /// and not paused by the person, the one listened to first, then the
+    /// largest, at most [`MAX_PLAYING`]; the rest show their posters.
     fn painted(&mut self, painted: Painted, window: &mut Window, cx: &mut Context<Self>) {
         self.sparkles = painted.sparkles;
         self.pins = painted.pins;
-        for (path, bucket) in painted.decode {
-            if !self.decoding.insert((path.clone(), bucket)) {
-                continue;
-            }
-            cx.spawn(async move |this, cx| {
-                let decoded = cx
-                    .background_spawn({
-                        let path = path.clone();
-                        async move { crate::media::decode(&path, bucket) }
-                    })
-                    .await;
-                let _ = this.update(cx, |c, cx| {
-                    c.decoding.remove(&(path.clone(), bucket));
-                    c.media.finish(path, bucket, decoded);
-                    cx.notify();
-                });
-            })
-            .detach();
+        self.place_live(painted.live, window);
+        let mut clips = painted.footage;
+        for c in &clips {
+            self.media.prefetch_strip(&c.path, c.drawn);
         }
-        let mut footage = painted.footage;
-        footage.retain(|(id, _, _, size)| size.0 >= theme::BADGE_FROM as u32 && !self.paused.contains(id));
-        footage.sort_by(|a, b| b.2.total_cmp(&a.2));
-        footage.truncate(MAX_PLAYING);
-        let wanted: Vec<Id> = footage.iter().map(|f| f.0).collect();
-        for id in self.playing.clone() {
-            if !wanted.contains(&id) {
-                self.media.pause(id);
+        clips.retain(|c| c.wide && !self.paused.contains(&c.id) && !self.media.cannot_play(c.id));
+        let heard = self.heard;
+        clips.sort_by(|a, b| (Some(b.id) == heard).cmp(&(Some(a.id) == heard)).then(b.area.total_cmp(&a.area)));
+        clips.truncate(MAX_PLAYING);
+        let wanted: Vec<Id> = clips.iter().map(|c| c.id).collect();
+        for id in &self.playing {
+            if !wanted.contains(id) {
+                self.media.pause(*id);
             }
         }
-        for (id, path, _, size) in &footage {
-            self.media.play(*id, path, *size);
+        if heard.is_some_and(|h| !wanted.contains(&h)) {
+            self.heard = None;
+        }
+        for c in &clips {
+            self.media.play(c.id, &c.path, c.range, c.drawn, self.heard == Some(c.id));
         }
         self.playing = wanted;
         if !self.playing.is_empty() {
             window.request_animation_frame();
         }
-        for image in self.media.take_retired() {
-            let _ = window.drop_image(image);
-        }
+        self.media.sweep();
+        self.sync_downloads(cx);
     }
 
-    /// Plays or pauses clip `id`; the person's choice holds until they
-    /// change it.
+    /// The play mark: pauses a playing clip, or plays a paused one with its
+    /// sound. The person's pause holds until they play it again.
     pub(crate) fn toggle_play(&mut self, id: Id, cx: &mut Context<Self>) {
-        if !self.paused.remove(&id) {
+        if self.playing.contains(&id) {
             self.paused.insert(id);
             self.media.pause(id);
+            if self.heard == Some(id) {
+                self.heard = None;
+            }
+        } else {
+            self.paused.remove(&id);
+            self.heard = Some(id);
         }
+        cx.notify();
+    }
+
+    /// Double-click on a clip: listens to it (it plays with its sound, the
+    /// others go silent); on the clip listened to, pauses it.
+    pub(crate) fn listen(&mut self, id: Id, cx: &mut Context<Self>) {
+        if self.heard == Some(id) && self.playing.contains(&id) {
+            self.toggle_play(id, cx);
+            return;
+        }
+        self.paused.remove(&id);
+        self.heard = Some(id);
+        cx.notify();
+    }
+
+    /// The speaker mark: hears a playing clip, or silences the one heard.
+    pub(crate) fn toggle_sound(&mut self, id: Id, cx: &mut Context<Self>) {
+        self.heard = if self.heard == Some(id) { None } else { Some(id) };
         cx.notify();
     }
 
@@ -531,6 +607,10 @@ impl Canvas {
                     comments: true,
                     open_comment: c.open_comment,
                     playing: &c.playing,
+                    heard: c.heard,
+                    skim: c.skim,
+                    live: c.live.as_ref().map(|l| l.id),
+                    downloads: Some(&c.downloads),
                     hint: doc.elements().is_empty() && c.tool == Tool::Select && c.gesture.is_none(),
                 };
                 paint::board(&scene, &look, &mut c.media, &mut c.sketches, &mut painted, window, cx);

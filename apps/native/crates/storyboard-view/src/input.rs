@@ -5,7 +5,7 @@ use crate::{
     camera::Rect,
     canvas::{Canvas, CanvasEvent, Hover},
     geometry::{self, Handle, P},
-    paint::{Draft, DraftBox},
+    paint::{self, Draft, DraftBox},
     theme,
     tool::Tool,
 };
@@ -53,6 +53,8 @@ pub(crate) enum Target {
     Pin(Id),
     /// A clip's play mark.
     Play(Id),
+    /// A playing clip's speaker mark.
+    Sound(Id),
 }
 
 pub(crate) enum Gesture {
@@ -91,6 +93,16 @@ impl Gesture {
 fn distance(a: Point<Pixels>, b: Point<Pixels>) -> f32 {
     let (dx, dy) = (f32::from(a.x - b.x), f32::from(a.y - b.y));
     (dx * dx + dy * dy).sqrt()
+}
+
+/// Footage, or a YouTube video that has landed: what plays inline and skims
+/// under the pointer.
+pub(crate) fn plays(e: &Element) -> bool {
+    match &e.kind {
+        Kind::Footage(_) => true,
+        Kind::Youtube(k) => k.download == pm_storyboard::Download::Ready && k.media.is_some(),
+        _ => false,
+    }
 }
 
 /// Media keep their aspect when resized; everything else when Shift is down.
@@ -153,10 +165,10 @@ impl Canvas {
             Some(model::Hit { id, part: Part::Title }) => Target::Title(id),
             Some(model::Hit { id, part: Part::Body }) => {
                 if let Some(e) = doc.element(id)
-                    && matches!(e.kind, Kind::Footage(_))
-                    && self.on_badge(e, at)
+                    && plays(e)
+                    && let Some(target) = self.on_badges(e, at)
                 {
-                    return Target::Play(id);
+                    return target;
                 }
                 Target::Body(id)
             }
@@ -164,21 +176,33 @@ impl Canvas {
         }
     }
 
-    fn on_badge(&self, e: &Element, at: Point<Pixels>) -> bool {
+    /// The clip mark under `at`, if the clip shows one there: play (or
+    /// pause), or the speaker of a playing clip with sound; none on a clip
+    /// that can't play.
+    fn on_badges(&self, e: &Element, at: Point<Pixels>) -> Option<Target> {
+        if self.media.cannot_play(e.id) || self.media.failure(e.id).is_some() {
+            return None;
+        }
         let tl = self.window_point((e.x, e.y));
         let br = self.window_point((e.x + e.w, e.y + e.h));
-        let w = f32::from(br.x - tl.x);
-        if w < theme::BADGE_FROM {
-            return false;
+        let tile = Bounds::new(tl, size(br.x - tl.x, br.y - tl.y));
+        if f32::from(tile.size.width) < theme::BADGE_FROM {
+            return None;
         }
-        let d = theme::BADGE + 8.;
-        let x = br.x - px(theme::BADGE_INSET + theme::BADGE + 4.);
-        let y = tl.y + px(theme::BADGE_INSET - 4.);
-        Bounds::new(point(x, y), size(px(d), px(d))).contains(&at)
+        let (play, sound) = paint::badge_bounds(tile);
+        let reach = |b: Bounds<Pixels>| b.dilate(px(4.)).contains(&at);
+        if reach(play) {
+            return Some(Target::Play(e.id));
+        }
+        let speaker = self.playing.contains(&e.id) && self.media.has_sound(e.id);
+        (speaker && reach(sound)).then_some(Target::Sound(e.id))
     }
 
     pub(crate) fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        self.close_live(cx);
+        self.skim = None;
+        self.space_tap = None;
         let p = self.canvas_point(e.position);
         if let Some(editor) = self.editor.as_mut() {
             if editor.contains(e.position) {
@@ -245,9 +269,16 @@ impl Canvas {
                                 self.edit_text(id, None, cx);
                                 return;
                             }
-                            Kind::Footage(_) => {
-                                self.toggle_play(id, cx);
+                            _ if plays(el) => {
+                                self.selected = vec![id];
+                                self.listen(id, cx);
                                 return;
+                            }
+                            Kind::Youtube(_) if self.retry_download(id, cx) => return,
+                            Kind::Html(_) => {
+                                if self.open_live(id, cx) {
+                                    return;
+                                }
                             }
                             _ => {}
                         }
@@ -306,7 +337,7 @@ impl Canvas {
                 }
                 self.gesture = Some(Gesture::Press { at: e.position, from: p, target, alt: false });
             }
-            Target::Sparkle(_) | Target::Pin(_) | Target::Play(_) => {
+            Target::Sparkle(_) | Target::Pin(_) | Target::Play(_) | Target::Sound(_) => {
                 self.gesture = Some(Gesture::Press { at: e.position, from: p, target, alt: false });
             }
         }
@@ -532,6 +563,7 @@ impl Canvas {
                 Target::Sparkle(id) => cx.emit(CanvasEvent::Redraw(id)),
                 Target::Pin(id) => self.open_thread(id, cx),
                 Target::Play(id) => self.toggle_play(id, cx),
+                Target::Sound(id) => self.toggle_sound(id, cx),
                 Target::Body(id) if doc.element(id).is_some_and(Element::is_frame) => {
                     if !e.modifiers.shift {
                         self.selected = vec![id];
@@ -583,16 +615,26 @@ impl Canvas {
         let mut cursor = None;
         let mut sparkle = None;
         let mut magnets = None;
+        let mut skim = None;
         match self.tool {
             Tool::Select => match self.target_at(at, p, &doc) {
                 Target::Handle(h) => cursor = Some(h.cursor()),
                 Target::End(..) => cursor = Some(CursorStyle::PointingHand),
-                Target::Body(id) | Target::Title(id) => hovered = Some(id),
+                Target::Body(id) | Target::Title(id) => {
+                    hovered = Some(id);
+                    if let Some(e) = doc.element(id).filter(|e| plays(e) && e.w > 0.) {
+                        skim = Some((id, ((p.0 - e.x) / e.w).clamp(0., 1.)));
+                    }
+                }
                 Target::Sparkle(id) => {
                     sparkle = Some(id);
                     hovered = Some(id);
                 }
-                Target::Pin(_) | Target::Play(_) => cursor = Some(CursorStyle::PointingHand),
+                Target::Play(id) | Target::Sound(id) => {
+                    cursor = Some(CursorStyle::PointingHand);
+                    hovered = Some(id);
+                }
+                Target::Pin(_) => cursor = Some(CursorStyle::PointingHand),
                 Target::Empty => {}
             },
             Tool::Arrow => {
@@ -621,9 +663,10 @@ impl Canvas {
             }
             (None, None) => {}
         }
-        if self.hover_cursor != cursor || self.sparkle_hover != sparkle || self.magnets != magnets {
+        if self.hover_cursor != cursor || self.sparkle_hover != sparkle || self.magnets != magnets || self.skim != skim {
             changed = true;
         }
+        self.skim = skim;
         self.hover_cursor = cursor;
         self.sparkle_hover = sparkle;
         self.magnets = magnets;

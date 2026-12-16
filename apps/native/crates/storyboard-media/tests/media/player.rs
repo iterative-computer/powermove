@@ -60,6 +60,10 @@ pub fn tests() -> Vec<(&'static str, Test)> {
             "player::a_rotated_clip_plays_upright",
             Test::Worker(a_rotated_clip_plays_upright),
         ),
+        (
+            "player::info_reads_a_clip_as_its_player_does",
+            Test::Worker(info_reads_a_clip_as_its_player_does),
+        ),
     ]
 }
 
@@ -98,6 +102,25 @@ fn a_clip_opens_with_its_facts() {
     assert!((info.fps - 30.).abs() < 0.1);
     assert!(info.audio && !info.hdr);
     assert_eq!(info.codec, "H.264");
+}
+
+fn info_reads_a_clip_as_its_player_does() {
+    let media = media();
+    let clip = fixture("h264-aac.mp4");
+    let info = pm_storyboard_media::player::info(&clip).unwrap();
+    let player = Player::open(&media, &clip, PlayerOptions::default());
+    ready(&player);
+    assert_eq!(Some(&info), player.info());
+    let missing = support::scratch().join("gone.mov");
+    assert_eq!(
+        pm_storyboard_media::player::info(&missing),
+        Err(Error::Missing(missing.clone()))
+    );
+    let audio = fixture("tone.m4a");
+    assert_eq!(
+        pm_storyboard_media::player::info(&audio),
+        Err(Error::NoVideo(audio.clone()))
+    );
 }
 
 fn frames_are_bgra_srgb_on_the_callers_device() {

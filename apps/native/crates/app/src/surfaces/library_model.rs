@@ -92,6 +92,17 @@ pub struct Summary {
     pub height: Option<u32>,
     pub fps: Option<f64>,
 }
+/// What a row of Home is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    /// A project the library keeps.
+    #[default]
+    Project,
+    /// A Powermove Storyboard: a file of its own (`Row::file`) in the
+    /// library's folder, or in the Trash. `board` is its document's id,
+    /// which names its picture.
+    Storyboard { board: String },
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub id: String,
@@ -104,8 +115,24 @@ pub struct Row {
     pub file: Option<PathBuf>,
     pub edited: bool,
     pub open: bool,
+    pub kind: Kind,
 }
 impl Row {
+    pub fn is_storyboard(&self) -> bool {
+        matches!(self.kind, Kind::Storyboard { .. })
+    }
+    /// A storyboard's document id, which names its picture; none for a
+    /// project.
+    pub fn board(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::Storyboard { board } => Some(board),
+            Kind::Project => None,
+        }
+    }
+    /// What the row is, in a sentence's words ("this storyboard").
+    pub fn noun(&self) -> &'static str {
+        if self.is_storyboard() { "storyboard" } else { "project" }
+    }
     /// v1's card line: `Edited 3 min ago · Launch Film.pmv · 1920×1080`, or
     /// `Deleted 2 d ago · 1920×1080` in the Trash. `now_ms` is the host clock.
     /// The name a card shows: the project's own, except that one still
@@ -132,6 +159,15 @@ impl Row {
         })
     }
     pub fn facts(&self, now_ms: i64) -> String {
+        // A storyboard says when, then what it is: its name is its file's.
+        if self.is_storyboard() {
+            let date = if self.trashed {
+                format!("Deleted {}", ago(self.deleted_ms.or(self.modified_ms), now_ms))
+            } else {
+                format!("Edited {}", ago(self.modified_ms, now_ms))
+            };
+            return format!("{date} · Storyboard");
+        }
         let dims = self.dimensions().map(|(w, h)| format!("{w}×{h}"));
         if self.trashed {
             let date = format!(
@@ -338,20 +374,26 @@ pub fn context_menu(row: &Row) -> Vec<Option<MenuAction>> {
 }
 
 /// Library alerts answer `true` for their action, `false` to cancel or acknowledge.
-pub fn trash_alert(name: &str) -> Alert<bool> {
+pub fn trash_alert(row: &Row) -> Alert<bool> {
     Alert::new(
-        format!("Move “{name}” to Trash?"),
-        "You can restore this project from Trash.",
+        format!("Move “{}” to Trash?", row.name),
+        format!("You can restore this {} from Trash.", row.noun()),
         vec![
             Button::new("Move to Trash", true).default(),
             Button::new("Cancel", false).cancel(),
         ],
     )
 }
-pub fn delete_alert(name: &str) -> Alert<bool> {
+/// A project is archived; a storyboard's file is deleted from the Trash, as
+/// Finder's Delete Immediately deletes it.
+pub fn delete_alert(row: &Row) -> Alert<bool> {
     Alert::new(
-        format!("Delete “{name}” forever?"),
-        "The project is archived in Powermove’s storage and can’t be opened from Home again.",
+        format!("Delete “{}” forever?", row.name),
+        if row.is_storyboard() {
+            "The storyboard is deleted immediately. You can’t undo this action."
+        } else {
+            "The project is archived in Powermove’s storage and can’t be opened from Home again."
+        },
         vec![
             Button::new("Cancel", false).default().cancel(),
             Button::new("Delete Forever", true).destructive(),
@@ -359,21 +401,41 @@ pub fn delete_alert(name: &str) -> Alert<bool> {
     )
     .critical()
 }
-pub fn empty_trash_alert(count: usize) -> Alert<bool> {
-    let what = if count == 1 {
-        "the project".to_owned()
-    } else {
-        format!("all {count} projects")
+/// Empty Trash… over `projects` projects and `storyboards` storyboards.
+pub fn empty_trash_alert(projects: usize, storyboards: usize) -> Alert<bool> {
+    let what = match (projects, storyboards) {
+        (1, 0) => "the project".to_owned(),
+        (n, 0) => format!("all {n} projects"),
+        (0, 1) => "the storyboard".to_owned(),
+        (0, n) => format!("all {n} storyboards"),
+        (p, s) => format!("all {} items", p + s),
+    };
+    let detail = match (projects, storyboards) {
+        (_, 0) => "They’re archived in Powermove’s storage and can’t be opened from Home again. Projects are also deleted automatically after two weeks in the Trash.",
+        (0, _) => "Storyboards are deleted immediately. You can’t undo this action.",
+        _ => "Projects are archived in Powermove’s storage and storyboards are deleted immediately; neither can be opened from Home again.",
     };
     Alert::new(
         format!("Delete {what} in the Trash forever?"),
-        "They’re archived in Powermove’s storage and can’t be opened from Home again. Projects are also deleted automatically after two weeks in the Trash.",
+        detail,
         vec![
             Button::new("Cancel", false).default().cancel(),
             Button::new("Empty Trash", true).destructive(),
         ],
     )
     .critical()
+}
+/// How many rows Home shows, in words: "12 projects", and the storyboards
+/// beside them when there are any ("3 projects, 1 storyboard").
+pub fn count(rows: &[Row]) -> String {
+    let storyboards = rows.iter().filter(|r| r.is_storyboard()).count();
+    let projects = rows.len() - storyboards;
+    let words = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    match (projects, storyboards) {
+        (_, 0) => words(projects, "project"),
+        (0, _) => words(storyboards, "storyboard"),
+        _ => format!("{}, {}", words(projects, "project"), words(storyboards, "storyboard")),
+    }
 }
 /// Why Home's Rename was refused, for a project it cannot rename closed.
 pub fn rename_refused_alert(failure: &Failure, name: &str) -> Option<Alert<bool>> {
@@ -412,6 +474,9 @@ pub enum Failure {
     Service(ServiceErrorCode),
     /// Preserve the kernel's diagnostic locally while retaining typed copy.
     Kernel { code: ServiceErrorCode, detail: String },
+    /// A storyboard's file could not be read, written or moved: its
+    /// diagnostic for the Error Log, with typed copy.
+    File { code: ServiceErrorCode, detail: String },
     /// Inspectable technical reason, never used as product copy.
     Unsupported(&'static str),
     Stale,

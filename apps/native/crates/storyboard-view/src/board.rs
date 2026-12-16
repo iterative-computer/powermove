@@ -184,6 +184,24 @@ impl Board {
         self.schedule_save(cx);
     }
 
+    /// Applies `ops` that finish something already on the board, such as a
+    /// YouTube download landing (its title, its file): saved and shown like
+    /// any edit, but no undo step. Undo takes back the edit that started it,
+    /// and redo brings the element back as it landed.
+    pub fn settle(&mut self, ops: &[Op], author: Author, cx: &mut Context<Self>) -> Result<Change, Error> {
+        if ops.is_empty() {
+            return Ok(Change::default());
+        }
+        let change = self.settle_ops(ops)?;
+        self.changed(&change, author, cx);
+        Ok(change)
+    }
+
+    /// The document's part of [`Board::settle`]: the ops, with no step.
+    fn settle_ops(&mut self, ops: &[Op]) -> Result<Change, Error> {
+        Arc::make_mut(&mut self.doc).apply(ops)
+    }
+
     /// Renames the storyboard and its file (in the same folder). Not an undo
     /// step: the file's name follows the board's. An empty name, or the one
     /// it has, changes nothing.
@@ -431,5 +449,45 @@ mod tests {
         assert_eq!(name, "Untitled Storyboard 2");
         assert_ne!(first, second);
         assert_eq!(free_name(dir.path(), "  ").1, "Untitled Storyboard 2");
+    }
+
+    #[test]
+    fn a_settled_download_is_no_undo_step_and_redo_brings_it_back_as_it_landed() {
+        use pm_storyboard::{Download, Element, Kind, Youtube};
+        let dir = tempfile::tempdir().unwrap();
+        let mut board = Board::loaded(dir.path().join("Board.pmstoryboard"), Document::new("Board"));
+        let id = board.doc.fresh_id();
+        let video = Youtube {
+            url: "https://youtu.be/aqz-KE-bpKQ".into(),
+            video: "aqz-KE-bpKQ".into(),
+            download: Download::Downloading,
+            ..Default::default()
+        };
+        let element = Element::new(id, 0., 0., 480., 270., Kind::Youtube(video));
+        let pasted = Arc::make_mut(&mut board.doc).apply(&[Op::Add { element, index: None }]).unwrap();
+        board.history.record(&pasted, None);
+        let mut set = serde_json::Map::new();
+        set.insert("title".into(), "Big Buck Bunny".into());
+        set.insert("thumbnail".into(), "/Board Media/aqz-KE-bpKQ.jpg".into());
+        set.insert("download".into(), "ready".into());
+        let landed = board.settle_ops(&[Op::Update { id, set }]).unwrap();
+        assert_eq!(landed.touched, vec![id]);
+        let landed_as = |board: &Board| match board.doc.element(id).map(|e| &e.kind) {
+            Some(Kind::Youtube(k)) => Some((k.download, k.title.clone(), k.thumbnail.clone())),
+            _ => None,
+        };
+        let expected = Some((
+            Download::Ready,
+            Some("Big Buck Bunny".to_string()),
+            Some("/Board Media/aqz-KE-bpKQ.jpg".to_string()),
+        ));
+        assert_eq!(landed_as(&board), expected);
+        // Undo takes back the paste: the landing was no step of its own.
+        board.history.undo(Arc::make_mut(&mut board.doc)).unwrap().unwrap();
+        assert!(board.doc.element(id).is_none());
+        assert!(!board.history.can_undo());
+        // Redo brings the element back as it landed, not waiting to download.
+        board.history.redo(Arc::make_mut(&mut board.doc)).unwrap().unwrap();
+        assert_eq!(landed_as(&board), expected);
     }
 }

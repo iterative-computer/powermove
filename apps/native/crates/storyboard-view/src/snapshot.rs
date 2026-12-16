@@ -12,7 +12,6 @@ use crate::{
 };
 use gpui::*;
 use pm_storyboard::{Document, Id};
-use std::{collections::HashSet, path::PathBuf};
 
 /// The most pixels a picture is on either side.
 pub const MAX_SIDE: u32 = 4096;
@@ -64,7 +63,8 @@ pub fn pixels(rect: &Rect, width: u32) -> (u32, u32) {
 pub struct Pictures {
     media: MediaCache,
     sketches: Sketches,
-    decoding: HashSet<(PathBuf, u32)>,
+    /// Whether a wait for the pictures the last paint lacked is under way.
+    waiting: bool,
 }
 
 impl Default for Pictures {
@@ -72,7 +72,7 @@ impl Default for Pictures {
         Self {
             media: MediaCache::new(metal::Device::system_default().as_ref()),
             sketches: Sketches::default(),
-            decoding: HashSet::new(),
+            waiting: false,
         }
     }
 }
@@ -80,8 +80,8 @@ impl Default for Pictures {
 impl Pictures {
     /// Paints `rect` of `doc`, `pixels` in size: the picture and the canvas
     /// it covers, once every image in it is decoded. `None` while some are
-    /// decoding: they have been asked for, and this entity notifies as each
-    /// arrives, to be painted again.
+    /// decoding: they have been asked for, and this entity notifies as they
+    /// arrive, to be painted again.
     pub fn paint(
         &mut self,
         doc: &Document,
@@ -91,9 +91,6 @@ impl Pictures {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<Option<(GpuSnapshot, Rect)>> {
         self.media.sweep();
-        for image in self.media.take_retired() {
-            let _ = window.drop_image(image);
-        }
         let scale = f64::from(window.scale_factor());
         let points = (f64::from(pixels.0) / scale, f64::from(pixels.1) / scale);
         let camera = Camera::fit(rect, points.0, points.1, MARGIN, Camera::MAX_ZOOM);
@@ -108,29 +105,21 @@ impl Pictures {
             paint::overlay(&scene, &look, &mut painted, window, cx);
         })?;
         self.sketches.retain(doc);
-        for (path, bucket) in painted.decode {
-            if !self.decoding.insert((path.clone(), bucket)) {
-                continue;
-            }
+        if painted.decode.is_empty() {
+            return Ok(Some((picture, camera.visible(points.0, points.1))));
+        }
+        if !self.waiting {
+            self.waiting = true;
             cx.spawn(async move |this, cx| {
-                let decoded = cx
-                    .background_spawn({
-                        let path = path.clone();
-                        async move { crate::media::decode(&path, bucket) }
-                    })
-                    .await;
+                cx.background_spawn(async { crate::media::arrival() }).await;
                 let _ = this.update(cx, |p, cx| {
-                    p.decoding.remove(&(path.clone(), bucket));
-                    p.media.finish(path, bucket, decoded);
+                    p.waiting = false;
                     cx.notify();
                 });
             })
             .detach();
         }
-        if !self.decoding.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some((picture, camera.visible(points.0, points.1))))
+        Ok(None)
     }
 }
 

@@ -12,6 +12,7 @@ mod images;
 mod player;
 mod stills;
 mod support;
+mod youtube;
 
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,7 @@ fn tests() -> Vec<(&'static str, Test)> {
     all.extend(images::tests());
     all.extend(files::tests());
     all.extend(html::tests());
+    all.extend(youtube::tests());
     all
 }
 

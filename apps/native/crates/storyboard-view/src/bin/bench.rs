@@ -9,9 +9,13 @@
 //!
 //! The folders default to `PM_STORYBOARD_IMAGES` and `PM_STORYBOARD_CLIPS`.
 use gpui::{prelude::*, *};
+use pm_storyboard_media::{
+    Media, host_time as now,
+    player::{Player, PlayerOptions},
+};
 use pm_storyboard_view::{
     camera::{Camera, Rect},
-    video::{Player, TextureCache, now},
+    media::texture,
 };
 use std::{path::PathBuf, rc::Rc, sync::Arc};
 
@@ -68,12 +72,10 @@ struct Item {
     kind: Kind,
 }
 
-fn load(path: &std::path::Path) -> Option<Arc<RenderImage>> {
-    let mut rgba = image::open(path).ok()?.into_rgba8();
-    for px in rgba.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])))
+/// A still at the size the board's tiles draw it, as the canvas has it.
+fn load(media: &Media, path: &std::path::Path) -> Option<Arc<NativeTexture>> {
+    let image = pm_storyboard_media::images::decode(media, path, 512).ok()?;
+    texture(&image.picture)
 }
 
 /// Masonry columns like the reference board: stills of varied aspect with
@@ -191,9 +193,9 @@ impl Stats {
 
 struct Board {
     items: Rc<Vec<Item>>,
-    images: Rc<Vec<Arc<RenderImage>>>,
+    images: Rc<Vec<Arc<NativeTexture>>>,
     players: Vec<Player>,
-    cache: TextureCache,
+    frames: Vec<Option<Arc<NativeTexture>>>,
     content: Rect,
     camera: Camera,
     began: Option<f64>,
@@ -241,9 +243,9 @@ impl Render for Board {
         self.camera = self.camera_at(t, w, h);
         gpui_apple::feel::note_now("bench");
         if t > self.seconds + self.warmup {
-            let delivered: Vec<u64> = self.players.iter().map(|p| p.frames).collect();
+            let delivered: Vec<u64> = self.players.iter().map(|p| p.stats().delivered).collect();
             for p in &self.players {
-                eprintln!("player frames {} playing {} at {:?}", p.frames, p.is_playing(), p.progress());
+                eprintln!("player frames {} playing {} at {:.2}", p.stats().delivered, p.is_playing(), p.time());
             }
             println!(
                 "STORYBOARD_BENCH {}",
@@ -262,8 +264,12 @@ impl Render for Board {
         if measuring {
             self.stats.starts.push(at);
         }
-        let textures: Vec<Option<Arc<NativeTexture>>> =
-            self.players.iter_mut().map(|p| p.poll(at, &self.cache)).collect();
+        for (player, frame) in self.players.iter().zip(self.frames.iter_mut()) {
+            if let Some(f) = player.poll(at + 1. / 120.).and_then(|f| texture(&f.picture)) {
+                *frame = Some(f);
+            }
+        }
+        let textures = self.frames.clone();
         window.request_animation_frame();
         let items = self.items.clone();
         let images = self.images.clone();
@@ -289,7 +295,7 @@ impl Render for Board {
 #[allow(clippy::too_many_arguments)]
 fn paint(
     items: &[Item],
-    images: &[Arc<RenderImage>],
+    images: &[Arc<NativeTexture>],
     textures: &[Option<Arc<NativeTexture>>],
     camera: Camera,
     bounds: Bounds<Pixels>,
@@ -318,8 +324,7 @@ fn paint(
             Kind::Still { image, crop } => {
                 let b = to_bounds(&item.rect);
                 let img = &images[*image];
-                let s = img.size(0);
-                let aspect = f64::from(s.width.0) / f64::from(s.height.0).max(1.);
+                let aspect = img.texture.width() as f64 / (img.texture.height() as f64).max(1.);
                 // Cover: the picture fills the tile, cut at its long side.
                 let (iw, ih) = if aspect > *crop {
                     (item.rect.h * aspect, item.rect.h)
@@ -332,7 +337,9 @@ fn paint(
                     iw,
                     ih,
                 );
-                let _ = window.paint_image(b, to_bounds(&ir), Corners::default(), 0., img.clone(), 0, false);
+                window.with_content_mask(Some(ContentMask { bounds: b, shape: b, ..Default::default() }), |window| {
+                    window.paint_texture(to_bounds(&ir), img.clone())
+                });
             }
             Kind::Clip(n) => {
                 if let Some(Some(texture)) = textures.get(*n) {
@@ -446,8 +453,9 @@ fn main() -> anyhow::Result<()> {
         .filter(|p| p.extension().is_some_and(|e| e == "jpg" || e == "png"))
         .collect();
     paths.sort();
+    let media = Media::new(&device);
     let decoded = std::time::Instant::now();
-    let images: Vec<Arc<RenderImage>> = paths.iter().filter_map(|p| load(p)).collect();
+    let images: Vec<Arc<NativeTexture>> = paths.iter().filter_map(|p| load(&media, p)).collect();
     eprintln!("decoded {} stills in {:?}", images.len(), decoded.elapsed());
     let mut clips: Vec<PathBuf> = std::fs::read_dir(&args.clips)?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -462,19 +470,19 @@ fn main() -> anyhow::Result<()> {
             )))),
             move |window, cx| {
                 window.set_window_title("Powermove Storyboard · bench");
-                let mtm = objc2::MainThreadMarker::new().expect("main thread");
+                let options = PlayerOptions { autoplay: true, muted: true, drawn: 960., ..Default::default() };
                 let players: Vec<Player> = (0..args.playing)
                     .filter_map(|n| {
                         let clip = clips.get(n % clips.len().max(1))?;
-                        Player::open(clip, 960, 540, mtm)
+                        Some(Player::open(&media, clip, options.clone()))
                     })
                     .collect();
                 let (items, content) = layout(args.stills, images.len(), players.len());
                 cx.new(|_| Board {
                     items: Rc::new(items),
                     images: Rc::new(images),
+                    frames: vec![None; players.len()],
                     players,
-                    cache: TextureCache::new(&device).expect("texture cache"),
                     content,
                     camera: Camera::default(),
                     began: None,

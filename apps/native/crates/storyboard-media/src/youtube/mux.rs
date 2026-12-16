@@ -21,8 +21,12 @@ use std::time::{Duration, Instant};
 const TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Writes `out` (an MP4) with the picture of `video` and the sound of
-/// `audio`, cut to the picture's length. Blocks the calling thread.
-pub fn mux(video: &Path, audio: &Path, out: &Path, cancel: &Cancel) -> Result<()> {
+/// `audio`, cut to the picture's length. `length` is the video's length
+/// as YouTube gives it (whole seconds): AVFoundation reads some of YouTube's
+/// picture streams as twice their length, and a picture read as more than
+/// a second longer is cut there instead (or where the sound ends, when that
+/// is within the second after). Blocks the calling thread.
+pub fn mux(video: &Path, audio: &Path, out: &Path, length: Option<f64>, cancel: &Cancel) -> Result<()> {
     // SAFETY: constant media types.
     let (picture, sound) = unsafe {
         (
@@ -30,8 +34,15 @@ pub fn mux(video: &Path, audio: &Path, out: &Path, cancel: &Cancel) -> Result<()
             objc2_av_foundation::AVMediaTypeAudio.expect("AVMediaTypeAudio"),
         )
     };
-    let (video_track, video_length) = track(video, picture)?;
-    let (audio_track, audio_length) = track(audio, sound)?;
+    // A track holds its file weakly: both stay open until the copy is made.
+    let (_video_file, video_track, video_length) = track(video, picture)?;
+    let (_audio_file, audio_track, audio_length) = track(audio, sound)?;
+    let video_length = match length.filter(|l| l.is_finite() && *l > 0.) {
+        Some(l) if video_length > l + 1. => {
+            if (l..l + 1.).contains(&audio_length) { audio_length } else { l }
+        }
+        _ => video_length,
+    };
     // SAFETY: a new composition, made and used on this thread.
     let composition = unsafe { AVMutableComposition::composition() };
     // SAFETY: value types.
@@ -124,9 +135,9 @@ fn unreadable(path: &Path) -> Error {
     }
 }
 
-/// The first track of `kind` in `path` and the file's length, waiting on
-/// this thread for AVFoundation's loaders.
-fn track(path: &Path, kind: &AVMediaType) -> Result<(Retained<AVAssetTrack>, f64)> {
+/// The file at `path`, its first track of `kind` and its length, waiting
+/// on this thread for AVFoundation's loaders.
+fn track(path: &Path, kind: &AVMediaType) -> Result<(Retained<AVURLAsset>, Retained<AVAssetTrack>, f64)> {
     Error::check_file(path)?;
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     // SAFETY: a file URL, no options.
@@ -159,5 +170,5 @@ fn track(path: &Path, kind: &AVMediaType) -> Result<(Retained<AVAssetTrack>, f64
     let length = seconds(length)
         .filter(|l| *l > 0.)
         .ok_or_else(|| unreadable(path))?;
-    Ok((track, length))
+    Ok((asset, track, length))
 }
