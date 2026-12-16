@@ -25,7 +25,7 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::*;
-use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use pm_storyboard::{Anchor, AuthorKind, Comment, Document, Id, Op, geometry as model};
 use std::{cell::Cell, rc::Rc};
 
@@ -44,11 +44,18 @@ const SEND: f64 = 28.;
 const SEND_INSET: f64 = 4.;
 /// The field's text lead.
 const LEAD: f64 = 14.;
-/// The thread's card: as wide as the field within a measure that reads,
-/// and how tall it stands before its messages scroll.
+/// The thread's card: as wide as the field it hangs from (its outside
+/// edges are the field's), never narrower than `CARD_MIN`; under a field
+/// wider than `CARD_WIDE` it stands that wide, centred, an inset history.
+/// Its messages keep a measure that reads, `MEASURE` at most. How tall it
+/// stands before its messages scroll.
 const CARD_MIN: f32 = 240.;
-const CARD_MAX: f32 = 400.;
+const CARD_WIDE: f32 = 640.;
+const MEASURE: f32 = 400.;
 const CARD_TALL: f32 = 320.;
+/// The Resolve and Reopen button's height: a target on the first author
+/// row that leaves the row's height alone.
+const RESOLVE: f32 = 24.;
 /// The least of a thread worth showing under the field: with less room
 /// there, the thread flips above its element.
 const CARD_FLOOR: f32 = 160.;
@@ -58,8 +65,9 @@ const CARD_LEAST: f32 = 64.;
 /// its other edges.
 const BOTTOM_ROOM: f32 = 80.;
 const EDGE_ROOM: f32 = 8.;
-/// The thread card's ground.
+/// The thread card's ground, and its messages' well a step lighter.
 const CARD_BG: u32 = 0x1c1c1e;
+const WELL_BG: u32 = 0x252527;
 
 /// What the field writes: a new thread where it was pinned, or a reply.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,6 +82,9 @@ pub(crate) const CANCEL: isize = 2;
 
 struct FieldState {
     sender: async_channel::Sender<isize>,
+    /// The field and its send button: the button is idle until the field
+    /// holds something to send.
+    parts: std::cell::RefCell<Option<(Retained<NSTextField>, Retained<NSButton>)>>,
 }
 
 define_class!(
@@ -98,6 +109,11 @@ define_class!(
             let _ = self.ivars().sender.try_send(code);
             Bool::YES
         }
+
+        #[unsafe(method(controlTextDidChange:))]
+        fn text_did_change(&self, _note: &NSNotification) {
+            self.sync_send();
+        }
     }
 
     unsafe impl NSTextFieldDelegate for FieldTarget {}
@@ -109,6 +125,18 @@ define_class!(
         }
     }
 );
+
+impl FieldTarget {
+    /// The send button in the accent once the field holds more than
+    /// whitespace, idle before.
+    fn sync_send(&self) {
+        let parts = self.ivars().parts.borrow();
+        let Some((field, send)) = parts.as_ref() else { return };
+        let ready = !field.stringValue().to_string().trim().is_empty();
+        let ui = theme::ui();
+        send.setContentTintColor(Some(&chrome::ns_color(if ready { ui.accent } else { ui.send_idle })));
+    }
+}
 
 /// A glass capsule with a text field and a send button: the comment field,
 /// and Generate Image…'s prompt.
@@ -139,7 +167,7 @@ impl GlassField {
         let mtm = MainThreadMarker::new()?;
         let (tx, rx) = async_channel::bounded::<isize>(8);
         let target: Retained<FieldTarget> =
-            unsafe { msg_send![super(FieldTarget::alloc(mtm).set_ivars(FieldState { sender: tx })), init] };
+            unsafe { msg_send![super(FieldTarget::alloc(mtm).set_ivars(FieldState { sender: tx, parts: Default::default() })), init] };
         cx.spawn(async move |this, cx| {
             while let Ok(code) = rx.recv().await {
                 if this.update(cx, |c, cx| heard(c, code, cx)).is_err() {
@@ -171,9 +199,10 @@ impl GlassField {
             None => unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str("Send"), Some(&target), Some(sel!(send:)), mtm) },
         };
         send.setBordered(false);
-        send.setContentTintColor(Some(&chrome::ns_color(theme::ui().accent)));
         send.setToolTip(Some(&NSString::from_str("Send (Return)")));
         body.addSubview(&send);
+        target.ivars().parts.replace(Some((field.clone(), send.clone())));
+        target.sync_send();
         let root = chrome::slot_root(&glass, mtm);
         let slot = Rc::new(NativeControlSlot::new(&gpui, root.clone()));
         let mut field = GlassField {
@@ -212,6 +241,7 @@ impl GlassField {
     pub(crate) fn begin(&self, placeholder: &str) {
         self.field.setStringValue(&NSString::from_str(""));
         self.field.setPlaceholderString(Some(&NSString::from_str(placeholder)));
+        self._target.sync_send();
         self.focus.set(true);
     }
 
@@ -411,50 +441,72 @@ pub(crate) fn place(subject: Subject, view: Size<Pixels>, top: f32, card: Option
         let (edge, room) = if over { (fy - GAP, above) } else { (fy + field + GAP, below) };
         let tallest = room.min(CARD_TALL);
         (tallest >= CARD_LEAST).then(|| {
-            let w = fw.clamp(CARD_MIN, CARD_MAX).min(max_x - min_x);
-            let x = if w <= fw { fx } else { fx + fw / 2. - w / 2. };
+            let w = if fw > CARD_WIDE { CARD_WIDE } else { fw.max(CARD_MIN) }.min(max_x - min_x);
+            let x = fx + (fw - w) / 2.;
             CardPlace { x: px(x.clamp(min_x, max_x - w)), w: px(w), edge: px(edge), tallest: px(tallest), over }
         })
     });
     Place { field: Bounds::new(point(px(fx), px(fy)), size(px(fw), px(field))), card, flipped }
 }
 
-/// The type of a thread's card, from the tokens.
+/// The type and geometry of a thread's card, from the tokens: one surface
+/// (`radius.xl`) holding its messages in a well `inset` inside it, the
+/// well's corner nested, its words `pad` inside the well.
 struct CardType {
+    radius: f32,
+    inset: f32,
     pad: f32,
     gap: f32,
     head: f32,
     line: f32,
-    button: f32,
 }
 
 fn card_type() -> CardType {
     let ui = theme::ui();
     CardType {
+        radius: ui.radius.xl,
+        inset: ui.space.md,
         pad: ui.space.lg,
         gap: ui.space.lg,
         head: (ui.label * 1.25).round(),
         line: (ui.reading * ui.reading_leading).round(),
-        button: (ui.label * 1.25).round() + 2. * ui.space.xs,
     }
+}
+
+/// The width a card `w` wide gives its messages' words (inside its
+/// one-point edge, its inset and the well's padding).
+fn measure(w: f32) -> f32 {
+    let t = card_type();
+    (w - 2. * (1. + t.inset + t.pad)).clamp(1., MEASURE)
 }
 
 /// Fades over a scrolling list's edges, `band` deep, where messages run on
 /// past them, so none ends cut through a line of type.
-fn edge_fades(scroll: ScrollHandle, band: Pixels) -> impl IntoElement {
+fn edge_fades(scroll: ScrollHandle, band: Pixels, ground: u32, radius: Pixels) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |b, _, window, _| {
             let (offset, max) = (scroll.offset().y, scroll.max_offset().y);
-            let (solid, clear) = (theme::hex(CARD_BG, 1.), theme::hex(CARD_BG, 0.));
+            let (solid, clear) = (theme::hex(ground, 1.), theme::hex(ground, 0.));
             let band = band.min(b.size.height / 2.);
+            let none = px(0.);
             if offset < px(-0.5) {
                 let top = Bounds::new(b.origin, size(b.size.width, band));
-                window.paint_quad(PaintQuad::new(top).background(linear_gradient(180., linear_color_stop(solid, 0.), linear_color_stop(clear, 1.))));
+                let corners = Corners { top_left: radius, top_right: radius, bottom_right: none, bottom_left: none };
+                window.paint_quad(
+                    PaintQuad::new(top)
+                        .corner_radii(corners)
+                        .background(linear_gradient(180., linear_color_stop(solid, 0.), linear_color_stop(clear, 1.))),
+                );
             }
             if offset > -max + px(0.5) {
                 let bottom = Bounds::new(point(b.origin.x, b.bottom() - band), size(b.size.width, band));
-                window.paint_quad(PaintQuad::new(bottom).background(linear_gradient(0., linear_color_stop(solid, 0.), linear_color_stop(clear, 1.))));
+                let corners = Corners { top_left: none, top_right: none, bottom_right: radius, bottom_left: radius };
+                window.paint_quad(
+                    PaintQuad::new(bottom)
+                        .corner_radii(corners)
+                        .background(linear_gradient(0., linear_color_stop(solid, 0.), linear_color_stop(clear, 1.))),
+                );
             }
         },
     )
@@ -466,7 +518,7 @@ fn edge_fades(scroll: ScrollHandle, band: Pixels) -> impl IntoElement {
 fn card_height(c: &Comment, w: f32, window: &Window) -> f32 {
     let ui = theme::ui();
     let t = card_type();
-    let text_w = (w - 2. * t.pad).max(1.);
+    let text_w = measure(w);
     let messages: f32 = c
         .messages
         .iter()
@@ -480,7 +532,7 @@ fn card_height(c: &Comment, w: f32, window: &Window) -> f32 {
         })
         .sum();
     let gaps = t.gap * c.messages.len().saturating_sub(1) as f32;
-    2. * t.pad + messages + gaps + ui.space.md + t.button
+    2. * (t.inset + t.pad) + messages + gaps
 }
 
 impl Canvas {
@@ -621,39 +673,67 @@ impl Canvas {
     }
 
     /// A thread's messages, oldest first and scrolling on their own past the
-    /// card's cap, and its Resolve (or Reopen) button.
+    /// card's cap, in one surface's well, its Resolve (or Reopen) button on
+    /// the first author's row.
     fn thread_card(&self, c: &Comment, at: CardPlace, view_h: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let ui = theme::ui();
         let t = card_type();
-        let radius = ui.radius.lg;
+        let well = ui.radius.nested(t.radius, t.inset);
         let now = unix_now();
         let id = c.id;
         let resolved = c.resolved;
-        let messages = c.messages.iter().map(|m| {
-            let name = if m.author.kind == AuthorKind::Agent { format!("{} (agent)", m.author.name) } else { m.author.name.clone() };
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(ui.space.hair))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(ui.space.sm))
-                        .text_size(px(ui.label))
-                        .line_height(px(t.head))
-                        .child(div().font_weight(ui.medium).text_color(theme::white(0.85)).child(name))
-                        .child(div().text_color(theme::white(0.4)).child(ago(&m.at, now))),
-                )
-                .child(
-                    div()
-                        .text_size(px(ui.reading))
-                        .line_height(px(t.line))
-                        .font_weight(ui.regular)
-                        .text_color(theme::white(0.85))
-                        .child(m.text.clone()),
-                )
-        });
         let label = if resolved { "Reopen" } else { "Resolve" };
+        let mut resolve = Some(
+            div()
+                .id("resolve")
+                .flex_none()
+                .flex()
+                .items_center()
+                .h(px(RESOLVE))
+                .my(px(-(RESOLVE - t.head) / 2.))
+                .px(px(ui.space.sm))
+                .rounded(px(ui.radius.nested(well, t.pad)))
+                .text_size(px(ui.label))
+                .font_weight(ui.medium)
+                .text_color(theme::hex(ui.muted, 1.))
+                .hover_style(|s| s.text_color(theme::white(0.85)).bg(theme::white(0.06)))
+                .cursor_pointer()
+                .child(label)
+                .on_click(cx.listener(move |c, _, _, cx| c.resolve_thread(id, !resolved, cx))),
+        );
+        let messages: Vec<_> = c
+            .messages
+            .iter()
+            .map(|m| {
+                let name = if m.author.kind == AuthorKind::Agent { format!("{} (agent)", m.author.name) } else { m.author.name.clone() };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(ui.space.hair))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(ui.space.sm))
+                            .h(px(t.head))
+                            .text_size(px(ui.label))
+                            .line_height(px(t.head))
+                            .child(div().font_weight(ui.medium).text_color(theme::white(0.85)).child(name))
+                            .child(div().font_weight(ui.regular).text_color(theme::hex(ui.muted, 1.)).child(ago(&m.at, now)))
+                            .child(div().flex_1())
+                            .children(resolve.take()),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(MEASURE))
+                            .text_size(px(ui.reading))
+                            .line_height(px(t.line))
+                            .font_weight(ui.regular)
+                            .text_color(theme::white(0.85))
+                            .child(m.text.clone()),
+                    )
+            })
+            .collect();
         let card = div()
             .id(SharedString::from(format!("thread-{id}")))
             .occlude()
@@ -661,14 +741,13 @@ impl Canvas {
             .left(at.x)
             .w(at.w)
             .max_h(at.tallest)
-            .p(px(t.pad))
-            .rounded(px(radius))
+            .p(px(t.inset))
+            .rounded(px(t.radius))
             .bg(theme::hex(CARD_BG, 1.))
             .border_1()
             .border_color(theme::white(0.08))
             .flex()
             .flex_col()
-            .gap(px(ui.space.md))
             .child(
                 div()
                     .relative()
@@ -676,6 +755,8 @@ impl Canvas {
                     .min_h(px(0.))
                     .flex()
                     .flex_col()
+                    .rounded(px(well))
+                    .bg(theme::hex(WELL_BG, 1.))
                     .child(
                         div()
                             .id("thread-messages")
@@ -683,29 +764,13 @@ impl Canvas {
                             .min_h(px(0.))
                             .overflow_y_scroll()
                             .track_scroll(&self.thread_scroll)
+                            .p(px(t.pad))
                             .flex()
                             .flex_col()
                             .gap(px(t.gap))
                             .children(messages),
                     )
-                    .child(edge_fades(self.thread_scroll.clone(), px(t.pad))),
-            )
-            .child(
-                div().flex_none().flex().justify_end().child(
-                    div()
-                        .id("resolve")
-                        .px(px(ui.space.md))
-                        .py(px(ui.space.xs))
-                        .rounded(px(ui.radius.nested(radius, t.pad)))
-                        .text_size(px(ui.label))
-                        .line_height(px(t.head))
-                        .font_weight(ui.medium)
-                        .text_color(theme::white(0.54))
-                        .hover_style(|s| s.text_color(theme::white(0.85)).bg(theme::white(0.06)))
-                        .cursor_pointer()
-                        .child(label)
-                        .on_click(cx.listener(move |c, _, _, cx| c.resolve_thread(id, !resolved, cx))),
-                ),
+                    .child(edge_fades(self.thread_scroll.clone(), px(t.pad), WELL_BG, px(well))),
             );
         let card = if at.over { card.bottom(view_h - at.edge) } else { card.top(at.edge) };
         card.into_any_element()
@@ -781,8 +846,23 @@ mod tests {
         let card = p.card.expect("a card");
         assert!(!card.over);
         assert_eq!(f32::from(card.edge), 328. + FIELD as f32 + GAP, "under the field");
-        assert_eq!((f32::from(card.x), f32::from(card.w)), (200., CARD_MAX), "a measure that reads, from the field's left");
+        assert_eq!((f32::from(card.x), f32::from(card.w)), (200., 480.), "the history shares the field's outside edges");
+        assert_eq!(measure(f32::from(card.w)), MEASURE, "its words keep a measure that reads");
         assert_eq!(f32::from(card.tallest), CARD_TALL);
+    }
+
+    #[test]
+    fn under_a_very_wide_element_the_history_is_an_inset_region_centred_under_the_field() {
+        let p = place(element(40., 60., 1200., 200.), view(), 0., Some(200.));
+        let (fx, _, fw) = field(&p);
+        let card = p.card.expect("a card");
+        assert_eq!(f32::from(card.w), CARD_WIDE);
+        assert_eq!(f32::from(card.x), fx + (fw - CARD_WIDE) / 2.);
+        let narrow = place(element(200., 60., 120., 200.), view(), 0., Some(200.));
+        let card = narrow.card.expect("a card");
+        assert_eq!(f32::from(card.w), CARD_MIN, "a narrow field's card keeps a usable width, centred");
+        let (nx, _, nw) = field(&narrow);
+        assert_eq!(f32::from(card.x) + CARD_MIN / 2., nx + nw / 2.);
     }
 
     #[test]

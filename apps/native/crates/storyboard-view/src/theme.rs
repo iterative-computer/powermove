@@ -18,6 +18,11 @@ pub struct Ui {
     pub accent: u32,
     /// The window's ground: the floating glass's tint.
     pub ground: u32,
+    /// Quiet ink that still reads (4.5:1): comment times, the empty board's
+    /// hint.
+    pub muted: u32,
+    /// The send button while there is nothing to send.
+    pub send_idle: u32,
     /// Frame titles, comment authors and times, the Resolve button.
     pub label: f32,
     /// A pin's initial.
@@ -41,6 +46,8 @@ impl Ui {
         Ui {
             accent: tokens.colors.accent,
             ground: tokens.colors.window,
+            muted: tokens.colors.muted,
+            send_idle: tokens.colors.composer_send_idle,
             label: t.label,
             minimum: t.minimum,
             reading: t.reading,
