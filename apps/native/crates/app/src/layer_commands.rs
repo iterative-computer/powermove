@@ -2669,9 +2669,8 @@ pub(crate) fn disabled_indexed(
     let track_move = shows_tracks(published) && selected.iter().any(|l| !l.effectively_locked);
     set("timeline.moveTrackUp", track_move);
     set("timeline.moveTrackDown", track_move);
-    if shows_tracks(published) && !chosen {
-        set("split", layers.iter().any(|l| !l.effectively_locked));
-    }
+    // Without a selection the timeline finds unlocked clips at the playhead.
+    set("split", chosen || layers.iter().any(|l| !l.effectively_locked));
     set("timeline.toggleHold", keys);
     for name in ["prevSelectedEvent", "nextSelectedEvent"] {
         set(name, chosen);
@@ -2720,7 +2719,6 @@ const SELECTION: &[&str] = &[
     "alignLayers",
     "frameLayers",
     "distributeLayers",
-    "split",
     "trimIn",
     "trimOut",
     "moveLayerIn",
@@ -2739,6 +2737,7 @@ const SELECTION: &[&str] = &[
 ];
 /// Rows that need a document, on top of the selection-based ones.
 const DOCUMENT: &[&str] = &[
+    "split",
     "timeline.tool:selection",
     "timeline.tool:split",
     "timeline.tool:ripple",
