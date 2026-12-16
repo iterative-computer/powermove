@@ -5,7 +5,7 @@
 //! A storyboard's card shows the board as the canvas paints it
 //! (`storyboard_store::thumbnail`) on the canvas's own dark ground. The
 //! picture is kept beside the projects' posters
-//! (`caches/thumbnails/storyboard-<board>.png`, its `.stamp` the time its
+//! (`caches/thumbnails/storyboard_<board>.png`, its `.stamp` the time its
 //! file was written and the build that drew it), so Home draws a board again
 //! only once it has changed. The cache is read, the board read and the
 //! picture waited for off the main thread, and boards are drawn one at a
