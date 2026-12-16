@@ -52,6 +52,7 @@ fn png(width: u32, height: u32) -> String {
 fn media(id: &str) -> (f64, u32, u32, f64) {
     match id {
         "a" => (9.03, 1080, 1920, 30.),
+        "slow" => (10., 1920, 1080, 60.),
         _ => (300., 1920, 1080, 25.),
     }
 }
@@ -912,4 +913,25 @@ fn a_watch_that_fails_unexpectedly_gives_back_its_sound() {
     let reply: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(reply["ok"], false, "{reply}");
     assert_eq!(heard_seconds(&f, &thread), 0.);
+}
+
+/// Media that Interpret Footage conforms from 60 fps to 30 plays twice as
+/// long as its file: 12–14.01 s of a 10 s file is watched in the seconds it
+/// plays, its last frame one of its frames (a thirtieth of a second) before
+/// the end.
+#[test]
+fn conformed_media_is_watched_in_the_seconds_it_plays() {
+    let f = Fixture::new(None);
+    {
+        let mut host = f.host.lock().unwrap();
+        let record = json!({"id":"slow","name":"slow.mov","kind":"video","dur":20,"w":1920,"h":1080,"persisted":true,
+            "sourcePath":"/synthetic/slow.mov","interpret":{"frameRate":30}});
+        let added = MediaCommand::AddAsset { asset_id: "slow".into(), asset: pm_model::json::parse(&record.to_string()).unwrap() };
+        let r = host.revision(&f.project).unwrap();
+        host.apply_commands(&f.project, vec![added.into()], "Conformed footage", Origin::Mcp, r, 1).unwrap();
+    }
+    let script = "const w = await pm.watch(\"slow\" as MediaId, { start: 12, end: 14.01, fps: 4, sound: false }); return [w.span, w.times.at(-1)];";
+    let (_, reply) = f.run(CLAUDE, script);
+    let value = &reply["value"];
+    assert_eq!((value[0]["start"].as_f64(), value[0]["end"].as_f64(), value[1].as_f64()), (Some(12.), Some(14.01), Some(13.976)), "{reply}");
 }

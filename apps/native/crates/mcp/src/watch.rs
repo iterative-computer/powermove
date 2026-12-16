@@ -314,10 +314,15 @@ pub fn target(engine: &dyn EngineHook, snapshot: &FrozenProject, args: &Value) -
         layer: layer.clone(),
     };
     let mut source = engine.resolve_media(&request)?;
-    source.layer = media_tools::evaluated_layer(&request, source.duration)?;
     let probe = engine.probe(&request, &source)?;
-    let duration = media_tools::duration(&source, &probe)?;
-    let frame = 1. / media_tools::rate(&probe);
+    // A file Interpret Footage conforms to another rate plays faster or
+    // slower: its seconds here are the ones it plays, as its frames and
+    // sound are.
+    let speed = conformed_speed(&source.asset, media_tools::rate(&probe));
+    let duration = media_tools::duration(&source, &probe)? / speed;
+    source.duration = source.duration.map(|d| d / speed);
+    source.layer = media_tools::evaluated_layer(&request, source.duration)?;
+    let frame = 1. / (media_tools::rate(&probe) * speed);
     let picture = media_tools::size(&probe).ok();
     let asset_name = source.asset["name"]
         .as_str()
@@ -358,6 +363,18 @@ pub fn target(engine: &dyn EngineHook, snapshot: &FrozenProject, args: &Value) -
             request,
         },
     })
+}
+
+/// How many times its own speed Interpret Footage plays a file: the rate it
+/// conforms the file to over the file's own (`native`), 1 without one.
+fn conformed_speed(asset: &Value, native: f64) -> f64 {
+    let interpret = &asset["interpret"];
+    let pair = |v: &Value| Some(v.get(0)?.as_f64()? / v.get(1)?.as_f64()?);
+    let conformed = pair(&interpret["frameRateRational"]).or(interpret["frameRate"].as_f64()).or_else(|| pair(&interpret["frameRate"]));
+    match conformed {
+        Some(c) if c.is_finite() && c > 0. && native > 0. && (c / native - 1.).abs() > 1e-6 => c / native,
+        _ => 1.,
+    }
 }
 
 /// Which of its audio tracks media plays: an asset listing them
