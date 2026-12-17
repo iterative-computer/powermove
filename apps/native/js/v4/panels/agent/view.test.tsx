@@ -881,7 +881,8 @@ test("a running turn shows its timer under the request and keeps its live work o
   p.snapshot.elapsedMs = 5_400;
   await root.render(<AgentView publication={p} send={() => {}} />);
   expect(has(root, "Working for 5s")).toBe(true);
-  expect(has(root, "Inspecting the project")).toBe(true);
+  // A running turn's steps stand flat: no group header repeats the step (PMV-11).
+  expect(has(root, "Inspecting the project")).toBe(false);
   // The call in flight keeps its harness's own words, with a spinner.
   expect(root.inspect().nodes.some((n) => n.text === "Get project state")).toBe(true);
   expect(has(root, "Get project state is running")).toBe(true);
@@ -3089,16 +3090,14 @@ test("Direction C quiet inline thread: hairline spine, absorbed retries, hidden 
   p.snapshot.runId = "run";
   try {
     await root.render(<AgentView publication={p} send={() => {}} />);
-    // Recovered retry stays out of the header failure count; intent promotes to title.
-    expect(has(root, "Raise captions, 2s")).toBe(true);
+    // A running turn's steps stand flat, with no header over them (PMV-11).
+    expect(has(root, "Raise captions, 2s")).toBe(false);
     const nodes = root.inspect().nodes;
     const serialized = JSON.stringify(nodes);
     expect(serialized).not.toContain("colors.danger");
     expect(serialized).not.toContain("const ls = await");
-    // Expanded tool list renders on Direction C's 1px hairline spine.
     const list = nodes.find((n) => n.props.label === "Tool activity details")!;
-    expect((list.props.style as any)?.borderLeftWidth).toEqual({ token: "metrics.border" });
-    expect((list.props.style as any)?.borderColor).toEqual({ token: "colors.hairline" });
+    expect((list.props.style as any)?.borderLeftWidth).toBeUndefined();
     // Recovered retry uses hollow circle.dashed shape and calm "Retried" copy.
     expect(nodes.some((n) => (n.props.metadata as any)?.symbol === "circle.dashed")).toBe(true);
     expect(nodes.some((n) => n.text === "Retried")).toBe(true);

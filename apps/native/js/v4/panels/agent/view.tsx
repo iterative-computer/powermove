@@ -3001,7 +3001,9 @@ function Tools({
     live ||
     r.details.some((d) => (d.task && d.status === "error") || d.needsModel);
   const open = local.open[r.key] ?? auto;
-  const headerless = r.toolCount === 0;
+  // While the turn runs its steps stand flat, one list in the order they
+  // happen (the running one says what's happening); it folds once done.
+  const headerless = r.toolCount === 0 || live;
   const running = r.status === "running";
   const details = (
     <div
