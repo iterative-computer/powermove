@@ -3063,6 +3063,49 @@ impl Window {
         self.platform_window.render_region_to_texture(&captured, region)
     }
 
+    /// Pictures what `paint` paints into a texture of `size` (from the
+    /// window's origin), which need not fit the window, without showing
+    /// it: the closure paints into a scene of its own, under a content
+    /// mask of exactly `size`, and this frame never draws it. For pictures
+    /// nobody watches being made (an agent's look at a board); the GPU work
+    /// is queued without waiting.
+    #[cfg(all(
+        target_os = "macos",
+        any(test, feature = "test-support", feature = "frame-capture")
+    ))]
+    pub fn paint_offscreen_gpu(
+        &mut self,
+        size: Size<Pixels>,
+        cx: &mut App,
+        paint: impl FnOnce(&mut Self, &mut App),
+    ) -> anyhow::Result<crate::GpuSnapshot> {
+        self.invalidator.debug_assert_paint();
+        anyhow::ensure!(
+            size.width > Pixels::ZERO && size.height > Pixels::ZERO,
+            "an offscreen picture must have positive dimensions"
+        );
+        let frame = std::mem::take(&mut self.next_frame.scene);
+        let offsets = std::mem::take(&mut self.element_offset_stack);
+        let masks = std::mem::replace(
+            &mut self.content_mask_stack,
+            vec![ContentMask {
+                bounds: Bounds::new(Point::default(), size),
+                ..Default::default()
+            }],
+        );
+        paint(self, cx);
+        self.content_mask_stack = masks;
+        self.element_offset_stack = offsets;
+        let mut captured = std::mem::replace(&mut self.next_frame.scene, frame);
+        captured.finish();
+        let scale = self.scale_factor();
+        let device = crate::size(
+            DevicePixels((f32::from(size.width) * scale).round().max(1.) as i32),
+            DevicePixels((f32::from(size.height) * scale).round().max(1.) as i32),
+        );
+        self.platform_window.render_scene_to_texture(&captured, device)
+    }
+
     /// Returns the current frame's quad and glyph sprite counts.
     #[cfg(any(test, feature = "headless-support"))]
     pub fn rendered_primitive_counts(&self) -> (usize, usize, usize, usize) {

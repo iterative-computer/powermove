@@ -1,0 +1,20 @@
+[package]
+name = "pm-storyboard"
+description = "Powermove Storyboard: the document, its JSON format, edits, history and geometry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Pure Rust with no platform code, so the canvas, the agent tools and the
+# app's store share one model and it builds and tests anywhere.
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# Keys keep their order: known keys in the documented order, unknown keys
+# where the file had them.
+serde_json = { version = "1", features = ["preserve_order"] }
+kurbo = "0.13.1"
+
+[dev-dependencies]
+tempfile = "3"

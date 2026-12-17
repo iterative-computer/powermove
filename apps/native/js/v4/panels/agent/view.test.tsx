@@ -11,7 +11,7 @@ import {
   type MenuOption,
   returnHint,
 } from "./view";
-import { FAILED_SCRIPT, fixture, state, states, withRows } from "./fixtures";
+import { FAILED_SCRIPT, STORYBOARD_CARD, fixture, state, states, withRows } from "./fixtures";
 import type { Action, AgentModel, Publication, Row } from "./contract";
 
 function mount() {
@@ -2777,11 +2777,11 @@ test("with Aero a rail harness keeps the chooser open and switches the harness",
   expect(actions).toEqual([{ type: "setProvider", provider: "claude" }]);
   root.dispose();
 });
-test("signed out: the pill reads Sign in to Powermove (Aero, with its mark) or Connect a provider, and opens the rail and one compact card; no line under the composer", async () => {
-  for (const [harness, line, pillText, mark, action] of [
-    ["aero", "Sign in to Powermove in Settings › Providers", "Sign in to Powermove", "provider.powermove", "Sign In to Powermove…"],
-    ["chatgpt", "Sign in to ChatGPT in Settings › Providers", "Connect a provider", null, "Connect a provider…"],
-    ["claude", "Sign in to Claude in Settings › Providers", "Connect a provider", null, "Connect a provider…"],
+test("signed out: the pill reads Sign In (Aero, with its mark) or Connect, named Sign in to Powermove or Connect a provider, and opens the rail and one compact card; no line under the composer", async () => {
+  for (const [harness, line, pillText, shown, mark, action] of [
+    ["aero", "Sign in to Powermove in Settings › Providers", "Sign in to Powermove", "Sign In", "provider.powermove", "Sign In to Powermove…"],
+    ["chatgpt", "Sign in to ChatGPT in Settings › Providers", "Connect a provider", "Connect", null, "Connect a provider…"],
+    ["claude", "Sign in to Claude in Settings › Providers", "Connect a provider", "Connect", null, "Connect a provider…"],
   ] as const) {
     const { root } = mount();
     const actions: Action[] = [];
@@ -2811,7 +2811,7 @@ test("signed out: the pill reads Sign in to Powermove (Aero, with its mark) or C
     expect(pill.props.disabled).toBeFalsy();
     const inside = root.inspect().nodes.filter((n) => pill.children.includes(n.id));
     expect(inside.map((n) => n.props.metadata?.symbol ?? textOf(root, n))).toEqual(
-      [mark, pillText, "composer.chevron"].filter((x) => x !== null),
+      [mark, shown, "composer.chevron"].filter((x) => x !== null),
     );
     expect(byId(root, "agent-composer-text").props.disabled).toBeFalsy();
     expect(byId(root, "agent-send").props.disabled).toBe(true);
@@ -3208,5 +3208,84 @@ test("reply files stay flat until a folder is returned, with separate Finder act
     reveal: true,
   });
   assertWire(commits);
+  root.dispose();
+});
+
+test("a storyboard's card shows its picture, name and counts, and opens the board", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
+  await root.render(
+    <AgentView publication={states["storyboard-kickoff"]!()} send={(a) => actions.push(a)} />,
+  );
+  const card = byLabel(root, "Open storyboard ENT");
+  expect(card.props.metadata).toMatchObject({ kind: "storyboard" });
+  const nodes = root.inspect().nodes;
+  const inside = (id: number): any[] => {
+    const n = nodes.find((x) => x.id === id)!;
+    return [n, ...(n.children ?? []).flatMap(inside)];
+  };
+  const parts = inside(card.id);
+  expect(parts.some((n) => n.text === "ENT")).toBe(true);
+  expect(parts.some((n) => n.text === "12 clips · 4 frames · 3 comments")).toBe(true);
+  expect(parts.some((n) => n.props.resource === STORYBOARD_CARD.thumbnail)).toBe(true);
+  // The request reads beside it; the card is not counted as a file.
+  expect(nodes.some((n) => n.text === "Build the edit from “ENT”.")).toBe(true);
+  expect(has(root, "ENT, attachment")).toBe(false);
+  await root.drive(card.id, "click");
+  expect(actions).toEqual([{ type: "openAttachment", id: "storyboard-1" }]);
+  assertWire(commits);
+  root.dispose();
+});
+
+test("a storyboard waiting in the composer is a tile with its counts", async () => {
+  const { root } = mount();
+  await root.render(<AgentView publication={states["storyboard-waiting"]!()} send={() => {}} />);
+  expect(has(root, "ENT, attachment")).toBe(true);
+  expect(root.inspect().nodes.some((n) => n.text === "12 clips · 4 frames · 3 comments")).toBe(true);
+  root.dispose();
+});
+test("a storyboard waiting in the composer stands alone: no welcome or suggestions over it", async () => {
+  const { root } = mount();
+  await root.render(<AgentView publication={states["storyboard-waiting"]!()} send={() => {}} />);
+  const ids = root.inspect().nodes.map((n) => n.props.id);
+  expect(ids).not.toContain("agent-welcome");
+  expect(ids).not.toContain("agent-suggestions");
+  const p = states["storyboard-waiting"]!();
+  p.snapshot.attachments = [];
+  p.snapshot.draft = { text: "", selection: [0, 0], armed: null };
+  await root.render(<AgentView publication={p} send={() => {}} />);
+  expect(root.inspect().nodes.map((n) => n.props.id)).toContain("agent-welcome");
+  root.dispose();
+});
+test("a storyboard whose model can't run waits with why and Choose Model…, which opens the model menu", async () => {
+  const { root } = mount();
+  const p = states["storyboard-waiting"]!();
+  p.snapshot.catalog = {
+    ...p.snapshot.catalog,
+    models: [["gpt-6.1-sol", "GPT-6.1 Sol"]],
+    providers: [["chatgpt", "ChatGPT"]],
+  };
+  p.snapshot.settings.provider = "chatgpt";
+  p.snapshot.settings.model = "gpt-6.3-astra";
+  const why = "The storyboard’s model isn’t one ChatGPT offers now. Choose a model to send it.";
+  p.snapshot.chooseModel = why;
+  const asked: Parameters<Menu>[0][] = [];
+  const menu: Menu = async (r) => {
+    asked.push(r);
+    return null;
+  };
+  await root.render(<AgentView publication={p} menu={menu} send={() => {}} />);
+  expect(byId(root, "agent-choose-model-note").props.label).toBe(why);
+  // The board's model stays shown, never another in its place.
+  expect(byId(root, "agent-model").props.label).toBe("Model, gpt-6.3-astra");
+  await root.drive(byId(root, "agent-choose-model").id, "click");
+  await Promise.resolve();
+  expect(asked.length).toBe(1);
+  expect(asked[0]!.options.some((o) => o.value === "model:gpt-6.1-sol")).toBe(true);
+  // Once a model is chosen, neither shows.
+  p.snapshot.chooseModel = null;
+  await root.render(<AgentView publication={p} menu={menu} send={() => {}} />);
+  const ids = root.inspect().nodes.map((n) => n.props.id);
+  expect(ids.includes("agent-choose-model") || ids.includes("agent-choose-model-note")).toBe(false);
   root.dispose();
 });

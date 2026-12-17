@@ -385,6 +385,13 @@ pub struct Controller {
     pub(crate) pages: crate::pages::Pages,
     /// The Store, while its page is open.
     pub(crate) store: Option<Entity<crate::store_window::StoreWindow>>,
+    /// The storyboards open in the strip, by page id (`storyboards.rs`).
+    pub(crate) storyboards: std::collections::HashMap<String, crate::storyboards::Page>,
+    /// The person chose to close this window (or quit) without the
+    /// storyboard edits that couldn't be written.
+    pub(crate) storyboards_let_go: bool,
+    /// Powermove Storyboard's AI: its model picker and the images it makes.
+    pub(crate) storyboard_ai: crate::storyboard_ai::Ai,
     /// A page was drawn last frame.
     pub(crate) page_drawn: bool,
     /// A restored window is checking whether its project reopens.
@@ -815,12 +822,21 @@ impl pm_shell::integration::Integration for Bridge {
             v.page_element(w, cx).or_else(|| v.home_element(w, cx))
         })
     }
+    fn home_under_toolbar(&self, cx: &App) -> bool {
+        self.0.read(cx).storyboard_in_front()
+    }
+    fn storyboard_in_front(&self, cx: &App) -> bool {
+        self.0.read(cx).storyboard_in_front()
+    }
     fn action_toast(&self, cx: &mut App) -> Option<AnyElement> {
         self.0
             .read(cx)
             .action_toast
             .clone()
             .map(|v| v.into_any_element())
+    }
+    fn offscreen(&self, cx: &mut App) -> Option<AnyElement> {
+        crate::storyboard_store::offscreen(cx)
     }
     fn paints_own_ground(&self, id: &str, cx: &App) -> bool {
         let c = self.0.read(cx);
@@ -1890,6 +1906,9 @@ impl Controller {
             home_visible: false,
             pages: Default::default(),
             store: None,
+            storyboards: Default::default(),
+            storyboards_let_go: false,
+            storyboard_ai: Default::default(),
             page_drawn: false,
             reopening: false,
             restoring: false,
@@ -2137,13 +2156,18 @@ impl Controller {
     /// on unless turned off).
     fn reopen_restored(&mut self, cx: &mut Context<Self>) {
         // The pages open in this window's strip at the last quit open again,
-        // behind the project.
+        // behind the project; a storyboard that showed over it shows again.
         let pages = std::mem::take(&mut self.host.borrow_mut().restored_pages);
+        let shown = self.host.borrow_mut().restored_shown_page.take();
         if !pages.is_empty() {
             for page in &pages {
                 self.pages.open(page);
             }
             self.pages.leave();
+            if let Some(id) = shown.filter(|id| pages.contains(id) && crate::storyboards::path_of(id).is_some()) {
+                self.pages.open(&id);
+                self.storyboard_shown(&id);
+            }
             self.sync_pages();
         }
         let Some((project, keep)) = self.host.borrow().restored_project.clone() else {
@@ -3322,6 +3346,10 @@ impl Controller {
         }))
     }
     pub fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if crate::storyboards::is_storyboard(&path) {
+            self.open_storyboard(path, cx);
+            return;
+        }
         self.open(SessionSource::File(path), cx);
     }
     fn open(&mut self, source: SessionSource, cx: &mut Context<Self>) {
@@ -3584,6 +3612,11 @@ impl Controller {
         // Only a window without a project opens one (`open_named`,
         // `adopt_reply`): nothing is closed or saved to make room.
         debug_assert!(self.session.is_none());
+        // The project shows: a page over it steps aside (a restore keeps the
+        // page that showed at the last quit).
+        if !self.restoring {
+            self.leave_page(cx);
+        }
         let kernel = self.kernel.clone();
         let mcp = self.mcp.clone();
         let window_key = self.window_key;
@@ -3798,6 +3831,7 @@ impl Controller {
                 if cancelled {
                     v.busy = None;
                     v.settling = None;
+                    v.restoring = false;
                     v.open_timer.mark("cancelled", serde_json::json!({}));
                     v.mcp.awaiting_recovery(None);
                     v.mcp.clear_window_recovering(window_key);
@@ -5243,8 +5277,14 @@ impl Controller {
             self.dismiss_font_picker(id);
             return true;
         }
+        if let Some(id) = cmd.name.strip_prefix("dismissStoryboardPicker:").and_then(|id| id.parse().ok()) {
+            self.dismiss_storyboard_picker(id);
+            return true;
+        }
         if let Some(index) = cmd.name.strip_prefix("agentPick:") {
-            self.agent_picked(index);
+            if !self.storyboard_picked(index, window, cx) {
+                self.agent_picked(index);
+            }
             return true;
         }
         if let Some(index) = cmd.name.strip_prefix("agentPickDelete:") {
@@ -5827,6 +5867,25 @@ impl Controller {
             }
             "agent" => self.toggle_agent(window, cx),
             "bringWorkspace" => self.bring_workspace(window, cx),
+            "storyboardKickoff" => self.start_storyboard_kickoff(window, cx),
+            // A storyboard's name in the bar, its menu, and Create Project
+            // in Export's place (`storyboards.rs`).
+            "renameStoryboard" => self.host.borrow().rename_title(),
+            "storyboard.rename" => {
+                let name = cmd.args.first().and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+                self.rename_storyboard(&name, cx);
+            }
+            "revealStoryboard" => self.reveal_storyboard(cx),
+            "duplicateStoryboard" => self.duplicate_storyboard(cx),
+            "trashStoryboard" => self.trash_storyboard(cx),
+            "storyboard.createProject" => self.create_project_from_shown_storyboard(cx),
+            // The Edit and View rows a storyboard in front answers itself.
+            pm_shell::menu::STORYBOARD_EDIT => {
+                let row = cmd.args.first().and_then(|v| v.as_str()).unwrap_or_default();
+                return self.storyboard_edit(row, window, cx);
+            }
+            // A storyboard card's Open, in the Agent panel.
+            "storyboard.open" => self.open_linked_storyboard(&cmd.args, cx),
             // A mounted page tab (a mash's page bar, Resolve's) switches to
             // its workspace, as the script's pm.workspace.activate does; a
             // mounted panel button (Resolve's interface toolbar: Media Pool,

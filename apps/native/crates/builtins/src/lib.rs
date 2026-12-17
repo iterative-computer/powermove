@@ -13,6 +13,7 @@ mod agent_tasks;
 mod chrome;
 mod cut_review;
 pub use agent_host::AgentCarry;
+pub use agent_host::AgentPicker;
 pub use models::APPLICATION_AGENT_STORE;
 pub use pm_panel_inspector::EffectClipboard;
 pub use properties::STARTING_EXPRESSION;
@@ -60,6 +61,7 @@ mod properties;
 mod publication;
 mod settings;
 pub mod speech;
+pub mod storyboard_kickoff;
 mod timeline_easing;
 
 /// The same handle pair the Easing panel shows for the current selection.
@@ -2159,6 +2161,14 @@ impl Builtins {
     /// Settings › Providers' accounts (the app's key sheet saves through them).
     pub fn agent_accounts(&self) -> Option<std::sync::Arc<pm_agents::account::Accounts>> {
         self.broker.agent.accounts()
+    }
+    /// What agent runs use: Powermove Storyboard's AI makes images with it.
+    pub fn agent_environment(&self) -> Option<pm_agents::launch::Environment> {
+        self.broker.agent.environment()
+    }
+    /// The Agent panel's model picker's view of `provider`.
+    pub fn agent_picker(&self, provider: pm_agents::Provider) -> AgentPicker {
+        self.broker.agent.picker(provider)
     }
     pub fn set_agent_media_preview(&self, preview: std::sync::Arc<agent_media::Preview>) {
         self.broker.agent.files.shared().preview = Some(preview);

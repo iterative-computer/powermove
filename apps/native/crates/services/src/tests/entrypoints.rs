@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 struct EntryDouble {
     states: Vec<String>,
     files: Vec<PathBuf>,
+    storyboards: Vec<PathBuf>,
     associations: Vec<String>,
     fail: bool,
 }
@@ -24,6 +25,13 @@ impl entrypoints::EntryHook for EntryDouble {
             bail!("kernel unavailable")
         }
         self.files.push(path.to_path_buf());
+        Ok(())
+    }
+    fn open_storyboard(&mut self, path: &Path) -> Result<()> {
+        if self.fail {
+            bail!("window unavailable")
+        }
+        self.storyboards.push(path.to_path_buf());
         Ok(())
     }
     fn register_associations(&mut self, extension: &str, scheme: &str) -> Result<()> {
@@ -98,6 +106,31 @@ fn failed_entry_delivery_keeps_pending_files_and_links_for_retry() {
     );
 }
 #[test]
+fn storyboards_open_through_their_own_hook_in_arrival_order() {
+    let mut queue = entrypoints::EntryQueue::default();
+    queue
+        .push_file("/synthetic/Board.pmstoryboard".into())
+        .unwrap();
+    queue.push_file("/synthetic/Film.pmv".into()).unwrap();
+    queue
+        .push_file("/synthetic/Other.PMSTORYBOARD".into())
+        .unwrap();
+    assert!(queue.push_file("relative.pmstoryboard".into()).is_err());
+    assert_eq!(queue.pending(), (0, 3));
+    let mut hook = EntryDouble::default();
+    queue.drain(&mut hook).unwrap();
+    assert_eq!(hook.files, [PathBuf::from("/synthetic/Film.pmv")]);
+    assert_eq!(
+        hook.storyboards,
+        [
+            PathBuf::from("/synthetic/Board.pmstoryboard"),
+            PathBuf::from("/synthetic/Other.PMSTORYBOARD")
+        ]
+    );
+    assert!(entrypoints::is_storyboard(Path::new("/a/B.pmstoryboard")));
+    assert!(!entrypoints::is_storyboard(Path::new("/a/B.pmv")));
+}
+#[test]
 fn dev_build_does_not_claim_file_associations() {
     let mut hook = EntryDouble::default();
     assert!(!entrypoints::EntryQueue::register(false, false, &mut hook).unwrap());
@@ -118,6 +151,9 @@ fn auth_failure_does_not_block_independent_project_opens() {
         fn open_project(&mut self, _: &Path) -> Result<()> {
             self.files += 1;
             Ok(())
+        }
+        fn open_storyboard(&mut self, path: &Path) -> Result<()> {
+            self.open_project(path)
         }
         fn register_associations(&mut self, _: &str, _: &str) -> Result<()> {
             Ok(())
@@ -179,6 +215,9 @@ fn file_failure_context_is_independent_of_auth_error_and_tracks_next_path() {
             } else {
                 Ok(())
             }
+        }
+        fn open_storyboard(&mut self, path: &Path) -> Result<()> {
+            self.open_project(path)
         }
         fn register_associations(&mut self, _: &str, _: &str) -> Result<()> {
             Ok(())

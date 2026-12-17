@@ -120,6 +120,187 @@ pub const CLOSES: [&str; 3] = ["closeTab", "closeWindow", "closeProject"];
 pub fn closes_in_front(editor: bool, attached: bool, closable: bool) -> bool {
     !editor && !attached && closable
 }
+/// What the menu bar sends for a row a storyboard in front answers itself,
+/// with the row's command: the board undoes, copies, selects, restacks and
+/// zooms, and the project behind it hears none of it.
+pub const STORYBOARD_EDIT: &str = "storyboard.edit";
+/// The Edit and View rows a storyboard in front answers itself: its
+/// board's undo, clipboard, selection, stacking and zoom.
+pub const STORYBOARD_ROWS: [&str; 17] = [
+    "contextUndo",
+    "contextRedo",
+    "contextCut",
+    "contextCopy",
+    "contextPaste",
+    "delete",
+    "contextSelectAll",
+    "deselect",
+    "duplicate",
+    "bringForward",
+    "sendBackward",
+    "bringToFront",
+    "sendToBack",
+    "zoomIn",
+    "zoomOut",
+    "actualSize",
+    "fitComposition",
+];
+const STORYBOARD_ZOOM: [(&str, &str, &str); 6] = [
+    ("Zoom In", "storyboard.zoomIn", "cmd+="),
+    ("Zoom Out", "storyboard.zoomOut", "cmd+-"),
+    ("", "storyboard.zoomDivider", ""),
+    ("Zoom to Fit", "storyboard.zoomFit", "shift+1"),
+    ("Zoom to Selection", "storyboard.zoomSelection", "shift+2"),
+    ("Zoom to 100%", "storyboard.zoomActual", "cmd+0"),
+];
+const STORYBOARD_COMMANDS: [(&str, &str); 11] = [
+    ("Choose Files…", "storyboard.insertFiles"),
+    ("YouTube Video…", "storyboard.insertYouTube"),
+    ("Generate Image…", "storyboard.generate"),
+    ("", ""),
+    ("Bring to Front", "bringToFront"),
+    ("Bring Forward", "bringForward"),
+    ("Send Backward", "sendBackward"),
+    ("Send to Back", "sendToBack"),
+    ("", ""),
+    ("Show Resolved Comments", "storyboard.showResolved"),
+    ("Create Project", "storyboard.createProject"),
+];
+
+pub(crate) fn native_menus() -> Vec<(&'static str, Vec<Item>)> {
+    let mut menus = menus();
+    if let Some(view) = menus.iter().position(|(title, _)| *title == "View") {
+        menus[view].1.splice(0..0, STORYBOARD_ZOOM.map(|(label, command, chord)| Item::command(label, command, chord)));
+        menus.insert(view, ("Storyboard", STORYBOARD_COMMANDS.map(|(label, command)| Item::command(label, command, "")).into()));
+    }
+    menus
+}
+
+pub(crate) fn menu_context(title: &str) -> Option<bool> {
+    match title {
+        "Storyboard" => Some(true),
+        "Composition" | "Layer" | "Timeline" | "Playback" => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn view_context(command: &str) -> Option<bool> {
+    if STORYBOARD_ZOOM.iter().any(|(_, name, _)| *name == command) {
+        Some(true)
+    } else if matches!(command, "zoomIn" | "zoomOut" | "actualSize" | "fitComposition" | "fitView" | "viewer.zoom200") {
+        Some(false)
+    } else {
+        None
+    }
+}
+/// A row's title where a storyboard in front changes what it acts on (the
+/// board duplicates its elements, not a project's layers): the board's
+/// word while one is in front, the row's own otherwise.
+pub fn storyboard_title(command: &str, storyboard: bool) -> Option<String> {
+    match command {
+        "duplicate" if storyboard => Some("Duplicate".into()),
+        "duplicate" => equivalents_ref().iter().find(|e| e.command == command).map(|e| e.label.clone()),
+        _ => None,
+    }
+}
+/// The app's rows, which run as ever with a storyboard in front: Settings,
+/// a new document or window, opening one, the window's tabs, the palette,
+/// Help. Every other row acts on the project behind the board, so it dims.
+const STORYBOARD_APP_ROWS: [&str; 29] = [
+    "settings",
+    "checkForUpdates",
+    "whatsNew",
+    "newProject",
+    "newStoryboard",
+    "newWindow",
+    "newFile",
+    "newExtension",
+    "open",
+    "openRecent",
+    "projects",
+    "closeTab",
+    "closeWindow",
+    "keyboardShortcuts",
+    "palette",
+    "fieldMenu",
+    "look.reset",
+    "newTab",
+    "nextTab",
+    "previousTab",
+    "moveTabToNewWindow",
+    "mergeAllWindows",
+    "store",
+    "backgroundTasks",
+    "errorLog",
+    "migrationReport",
+    "help",
+    "contactSupport",
+    "welcomeIntro",
+];
+/// What a row of the menu bar or the palette does with a storyboard in
+/// front of its window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WithStoryboard {
+    /// The board answers it (`STORYBOARD_EDIT`).
+    Board,
+    /// The app's: it runs as ever.
+    App,
+    /// The project's, behind the board: it dims and does nothing.
+    Project,
+}
+pub fn with_storyboard(command: &str) -> WithStoryboard {
+    if storyboard_row(command) {
+        WithStoryboard::Board
+    } else if storyboard_dims().contains(command) {
+        WithStoryboard::Project
+    } else {
+        WithStoryboard::App
+    }
+}
+
+pub(crate) fn storyboard_row(command: &str) -> bool {
+    !command.is_empty() && (STORYBOARD_ROWS.contains(&command)
+        || STORYBOARD_ZOOM.iter().any(|(title, name, _)| !title.is_empty() && *name == command)
+        || (command != "storyboard.createProject" && STORYBOARD_COMMANDS.iter().any(|(_, name)| *name == command)))
+}
+/// The rows that dim while a storyboard is in front: every row of the menu
+/// bar (its submenus' too) but the app's and those the board answers.
+pub fn storyboard_dims() -> &'static std::collections::BTreeSet<String> {
+    static DIMS: std::sync::OnceLock<std::collections::BTreeSet<String>> = std::sync::OnceLock::new();
+    DIMS.get_or_init(|| {
+        menus()
+            .into_iter()
+            .flat_map(|(_, items)| items)
+            .chain(new_file())
+            .chain(tools())
+            .chain(timeline_tools())
+            .chain(new_layers())
+            .chain(new3d())
+            .chain(view3d())
+            .filter(|i| i.role.is_none() && !i.command.is_empty())
+            .map(|i| i.command)
+            .filter(|c| !STORYBOARD_APP_ROWS.contains(&c.as_str()) && !STORYBOARD_ROWS.contains(&c.as_str()))
+            .collect()
+    })
+}
+/// The keys the app keeps while a storyboard is in front: every other key
+/// the keymap binds is the project's, so it declines and reaches the
+/// board's canvas, as typing reaches a field. (Escape still leaves a field.)
+pub fn storyboard_keeps_key(command: &str) -> bool {
+    matches!(
+        command,
+        "settings"
+            | "palette"
+            | "fieldMenu"
+            | "newProject"
+            | "newStoryboard"
+            | "newWindow"
+            | "open"
+            | "projects"
+            | "blurField"
+            | "quit"
+    )
+}
 /// Commands whose items get a dynamic submenu (rebuilt when opened).
 pub const SUBMENUS: [&str; 9] = [
     "openRecent",
@@ -380,6 +561,7 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
             "File",
             vec![
                 m("newProject"),
+                m("newStoryboard"),
                 m("newWindow"),
                 Item::command("New", "newFile", ""),
                 m("open"),
@@ -1120,5 +1302,164 @@ mod transition_tests {
             .unwrap();
         assert_eq!(item.label, "Add Default Transition");
         assert_eq!(item.chord, "cmd+alt+d");
+    }
+}
+
+#[cfg(test)]
+mod storyboard_tests {
+    use super::{WithStoryboard::*, *};
+    /// Every command the menu bar holds, its submenus' too.
+    fn every_row() -> std::collections::BTreeSet<String> {
+        menus()
+            .into_iter()
+            .flat_map(|(_, items)| items)
+            .chain(new_file())
+            .chain(tools())
+            .chain(timeline_tools())
+            .chain(new_layers())
+            .chain(new3d())
+            .chain(view3d())
+            .map(|i| i.command)
+            .collect()
+    }
+    /// With a storyboard in front, the board answers its Edit and View rows,
+    /// the app's rows run, and everything that acts on the project behind
+    /// the board dims and goes nowhere.
+    #[test]
+    fn a_storyboard_answers_its_edit_rows_and_the_projects_dim() {
+        for row in STORYBOARD_ROWS {
+            assert_eq!(with_storyboard(row), Board, "{row}");
+        }
+        for row in [
+            "save",
+            "saveAs",
+            "import",
+            "export",
+            "projectSettings",
+            "newComposition",
+            "newSolid",
+            "play",
+            "split",
+            "rippleDelete",
+            "toggleSidebar",
+            "agent",
+            "panels",
+            "workspaces",
+            "toolSelect",
+            "studio.view",
+            "timeline.addMarker",
+            "toggleLoop",
+        ] {
+            assert_eq!(with_storyboard(row), Project, "{row}");
+        }
+        // The app's rows, and commands no row sends (the storyboard's own).
+        for row in [
+            "settings",
+            "newProject",
+            "newStoryboard",
+            "newWindow",
+            "open",
+            "projects",
+            "closeTab",
+            "closeWindow",
+            "palette",
+            "nextTab",
+            "help",
+            "storyboard.createProject",
+        ] {
+            assert_eq!(with_storyboard(row), App, "{row}");
+        }
+    }
+    /// The rows the storyboard lets run, or answers, are rows of the menu
+    /// bar: a command renamed there would otherwise dim over a storyboard.
+    #[test]
+    fn the_rows_a_storyboard_keeps_are_in_the_menu_bar() {
+        let rows = every_row();
+        for row in STORYBOARD_APP_ROWS.iter().chain(STORYBOARD_ROWS.iter()) {
+            assert!(rows.contains(*row), "{row}");
+        }
+    }
+    /// Duplicate names what it copies: the board's elements while a
+    /// storyboard is in front, the project's layers otherwise; other rows
+    /// keep their titles.
+    #[test]
+    fn duplicate_says_what_it_copies() {
+        assert_eq!(storyboard_title("duplicate", true).as_deref(), Some("Duplicate"));
+        assert_eq!(storyboard_title("duplicate", false).as_deref(), Some("Duplicate Layers"));
+        assert_eq!(storyboard_title("bringForward", true), None);
+        assert_eq!(storyboard_title("contextCopy", true), None);
+    }
+    #[test]
+    fn the_native_view_menu_matches_the_board_zoom_pill_only_on_storyboards() {
+        let menus = native_menus();
+        let (_, view) = menus.iter().find(|(title, _)| *title == "View").unwrap();
+        let board_rows: Vec<_> = view.iter().filter(|row| {
+            !row.label.is_empty() && view_context(&row.command) == Some(true)
+        }).map(|row| (row.label.as_str(), glyphs(&row.chord))).collect();
+        assert_eq!(board_rows, [
+            ("Zoom In", "⌘=".into()),
+            ("Zoom Out", "⌘-".into()),
+            ("Zoom to Fit", "⇧1".into()),
+            ("Zoom to Selection", "⇧2".into()),
+            ("Zoom to 100%", "⌘0".into()),
+        ]);
+        assert_eq!(view_context("fitComposition"), Some(false));
+        assert_eq!(view_context("actualSize"), Some(false));
+        assert_eq!(view_context("look.reset"), None);
+        for title in ["Composition", "Layer", "Timeline", "Playback"] {
+            assert_eq!(menu_context(title), Some(false));
+        }
+        assert_eq!(menu_context("Storyboard"), Some(true));
+        let (_, board) = menus.iter().find(|(title, _)| *title == "Storyboard").unwrap();
+        for row in board.iter().filter(|row| !row.label.is_empty() && row.command != "storyboard.createProject") {
+            assert_eq!(with_storyboard(&row.command), Board);
+        }
+    }
+    /// A storyboard keeps the app's keys (Settings, a new document, Quit,
+    /// Escape out of a field); the project's keys go on to its canvas.
+    #[test]
+    fn a_storyboard_keeps_the_apps_keys_and_its_canvas_gets_the_rest() {
+        for key in [
+            "settings",
+            "palette",
+            "newProject",
+            "newStoryboard",
+            "open",
+            "projects",
+            "blurField",
+            "quit",
+        ] {
+            assert!(storyboard_keeps_key(key), "{key}");
+        }
+        for key in [
+            "undo",
+            "redo",
+            "copyLayers",
+            "cutLayers",
+            "contextPaste",
+            "selectAll",
+            "duplicate",
+            "delete",
+            "deselect",
+            "play",
+            "workOut",
+            "toolSelect",
+            "nudgeSelection",
+            "save",
+            "zoomIn",
+            "bringForward",
+            "sendToBack",
+            "timeline.revealProperty:t",
+        ] {
+            assert!(!storyboard_keeps_key(key), "{key}");
+        }
+        // Every key the app keeps is one the keymap can bind.
+        let bound: std::collections::BTreeSet<String> = crate::keyboard::shipped()
+            .into_iter()
+            .map(|b| b.command)
+            .collect();
+        for key in ["settings", "palette", "newProject", "newStoryboard", "open", "projects", "blurField"] {
+            assert!(bound.contains(key), "{key}");
+        }
     }
 }

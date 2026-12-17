@@ -208,5 +208,11 @@
     "accelerator": "Command+Q",
     "command": "quit",
     "label": "Quit"
+  },
+  {
+    "id": "M036",
+    "accelerator": "CommandOrControl+Alt+Shift+N",
+    "command": "newStoryboard",
+    "label": "New Storyboard"
   }
 ]

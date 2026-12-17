@@ -66,10 +66,21 @@ impl AuthLink {
         Ok(Self { state, token })
     }
 }
+/// A Powermove Storyboard's file extension (`pm_storyboard::EXTENSION`).
+pub const STORYBOARD_EXTENSION: &str = "pmstoryboard";
+
+/// Whether `path` names a Powermove Storyboard rather than a project.
+pub fn is_storyboard(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(STORYBOARD_EXTENSION))
+}
+
 pub trait EntryHook {
     /// Auth owner validates pending state, expiry and PKCE before exchange.
     fn auth(&mut self, link: &AuthLink) -> Result<()>;
     fn open_project(&mut self, path: &Path) -> Result<()>;
+    /// A storyboard opens beside whatever project a window shows.
+    fn open_storyboard(&mut self, path: &Path) -> Result<()>;
     fn register_associations(&mut self, extension: &str, scheme: &str) -> Result<()>;
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,10 +117,11 @@ impl EntryQueue {
     pub fn push_file(&mut self, path: PathBuf) -> Result<()> {
         ensure!(
             path.is_absolute()
-                && path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pmv")),
-            InvalidProject; "expected absolute .pmv file"
+                && (is_storyboard(&path)
+                    || path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pmv"))),
+            InvalidProject; "expected absolute .pmv or .pmstoryboard file"
         );
         if !self.files.contains(&path) {
             self.files.push_back(path);
@@ -135,7 +147,12 @@ impl EntryQueue {
     pub fn drain_files(&mut self, hook: &mut impl EntryHook) -> Result<()> {
         self.failed_file = None;
         while let Some(path) = self.files.front() {
-            if let Err(error) = hook.open_project(path) {
+            let opened = if is_storyboard(path) {
+                hook.open_storyboard(path)
+            } else {
+                hook.open_project(path)
+            };
+            if let Err(error) = opened {
                 self.failed_file = Some(FileOpenFailure {
                     path: path.clone(),
                     code: error.code,

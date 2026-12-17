@@ -27,6 +27,9 @@ const FINDER_LIST: &str = "NSFilenamesPboardType";
 const FINDER_LIST_UTI: &str = "dyn.ah62d4rv4gu8y6y4grf0gn5xbrzw1gydcr7u1e3cytf2gn";
 const FILE_URL: &str = "public.file-url";
 const IMAGES: [(&str, &str); 2] = [("public.png", "png"), ("public.tiff", "tiff")];
+// A link dragged from a browser (its address bar or a link on a page).
+const WEB_URL: &str = "public.url";
+const WEB_URL_NAME: &str = "public.url-name";
 const IMAGE_LIMIT: usize = 512 * 1024 * 1024;
 
 pub(crate) fn registered_types(receive_media: bool) -> Retained<NSArray<NSString>> {
@@ -37,6 +40,7 @@ pub(crate) fn registered_types(receive_media: bool) -> Retained<NSArray<NSString
     if receive_media {
         types.extend(NSFilePromiseReceiver::readableDraggedTypes().to_vec());
         types.extend(IMAGES.map(|(utype, _)| NSString::from_str(utype)));
+        types.push(NSString::from_str(WEB_URL));
     }
     NSArray::from_retained_slice(&types)
 }
@@ -49,6 +53,9 @@ pub(crate) enum Source {
         directory: Arc<Mutex<Option<ReceiveDirectory>>>,
     },
     Image(ImageKind),
+    /// A web link alone, received as the internet shortcut (`.webloc`)
+    /// Finder would make of it.
+    Link { url: String, name: Option<String> },
 }
 
 #[derive(Clone, Copy)]
@@ -113,11 +120,12 @@ impl Source {
         }
         if receive_media {
             let types = board.types()?;
-            return IMAGES.into_iter().find_map(|(utype, extension)| {
+            let image = IMAGES.into_iter().find_map(|(utype, extension)| {
                 types
                     .containsObject(&NSString::from_str(utype))
                     .then_some(Self::Image(ImageKind { utype, extension }))
             });
+            return image.or_else(|| web_link(board));
         }
         None
     }
@@ -128,7 +136,7 @@ impl Source {
         match self {
             Self::Paths(paths) => paths.clone(),
             Self::Promises { urls, .. } => urls.clone(),
-            Self::Image(_) => ExternalPaths::default(),
+            Self::Image(_) | Self::Link { .. } => ExternalPaths::default(),
         }
     }
 
@@ -242,8 +250,21 @@ impl Storage {
                     storage.read_image(&board_name, change, kind, IMAGE_LIMIT)
                 })))
             }
+            Source::Link { url, name } => {
+                let storage = self.clone();
+                Some(Pending::Image(self.background.spawn(async move {
+                    storage.write_link(&url, name.as_deref())
+                })))
+            }
             Source::Paths(_) => None,
         }
+    }
+
+    fn write_link(&self, url: &str, name: Option<&str>) -> Option<ReceivedDrop> {
+        let directory = ReceiveDirectory::new(self).ok()?;
+        let path = directory.path.join(format!("{}.webloc", shortcut_name(url, name)));
+        fs::write(&path, webloc(url)).ok()?;
+        directory.publish(smallvec::smallvec![path]).ok()
     }
 
     fn read_image(
@@ -283,6 +304,55 @@ impl Pending {
             Self::Image(task) => task.await,
         }
     }
+}
+
+/// The http(s) link a drag carries when it carries no file: its address
+/// and the page's title, when the browser gives one.
+fn web_link(board: &NSPasteboard) -> Option<Source> {
+    let item = board.pasteboardItems()?.to_vec().into_iter().next()?;
+    let url = item.stringForType(&NSString::from_str(WEB_URL))?.to_string();
+    let parsed = NSURL::URLWithString(&NSString::from_str(&url))?;
+    let scheme = parsed.scheme()?.to_string().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") || parsed.host().is_none_or(|h| h.is_empty()) {
+        return None;
+    }
+    let name = item
+        .stringForType(&NSString::from_str(WEB_URL_NAME))
+        .map(|name| name.to_string())
+        .filter(|name| !name.trim().is_empty());
+    Some(Source::Link { url, name })
+}
+
+/// A shortcut's file name: the page's title, else the link's host, with
+/// what a file name can't hold left out.
+fn shortcut_name(url: &str, name: Option<&str>) -> String {
+    let host = || {
+        NSURL::URLWithString(&NSString::from_str(url))
+            .and_then(|u| u.host())
+            .map(|h| h.to_string())
+            .unwrap_or_else(|| "Link".to_owned())
+    };
+    let raw = name.map(str::to_owned).unwrap_or_else(host);
+    let clean: String = raw
+        .chars()
+        .map(|c| if c == '/' || c == ':' || c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let clean: String = clean.trim_start_matches('.').chars().take(120).collect();
+    if clean.is_empty() { host() } else { clean }
+}
+
+/// A `.webloc` as Safari and Finder write one: a property list naming the link.
+fn webloc(url: &str) -> String {
+    let escaped = url
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>URL</key>\n\t<string>{escaped}</string>\n</dict>\n</plist>\n"
+    )
 }
 
 fn local_path(url: &NSURL) -> Option<PathBuf> {

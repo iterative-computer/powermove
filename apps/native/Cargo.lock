@@ -5774,6 +5774,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
+ "image",
  "libc",
  "pm-aero-core",
  "reqwest 0.12.28",
@@ -6224,6 +6225,7 @@ dependencies = [
  "pm-runtime-v8",
  "pm-scene3d",
  "pm-shell",
+ "pm-storyboard",
  "pm-text",
  "png",
  "regex",
@@ -6354,6 +6356,8 @@ dependencies = [
  "pm-services",
  "pm-shell",
  "pm-store-host",
+ "pm-storyboard",
+ "pm-storyboard-view",
  "pm-surface",
  "pm-telemetry",
  "pm-text",
@@ -6773,6 +6777,69 @@ dependencies = [
  "sha1",
  "sha2",
  "tar",
+ "tempfile",
+]
+
+[[package]]
+name = "pm-storyboard"
+version = "0.1.0"
+dependencies = [
+ "kurbo",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "pm-storyboard-media"
+version = "0.1.0"
+dependencies = [
+ "block2 0.6.2",
+ "dispatch2",
+ "foreign-types",
+ "libc",
+ "metal",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-av-foundation",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-image-io",
+ "objc2-metal 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "objc2-web-kit",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "pm-storyboard-view"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "block2 0.6.2",
+ "gpui-ce",
+ "gpui_ce_apple",
+ "gpui_ce_macos",
+ "metal",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "objc2-web-kit",
+ "pm-design",
+ "pm-shell",
+ "pm-storyboard",
+ "pm-storyboard-media",
+ "raw-window-handle",
+ "serde_json",
  "tempfile",
 ]
 

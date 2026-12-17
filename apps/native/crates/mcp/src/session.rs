@@ -478,6 +478,7 @@ impl McpSession {
                     "media_waveform",
                     "capture_panel",
                     "computer_use_panel",
+                    "storyboard_view",
                 ]
                 .contains(&name) =>
             {
@@ -1142,6 +1143,30 @@ impl McpSession {
         }
         if catalog::spec(name).is_none() {
             return Err(Error::invalid(format!("Unknown Powermove tool: {name}")));
+        }
+        // A storyboard is the app's, not the project's: an inspecting
+        // connection reads and sees it, and only project access edits it.
+        if crate::storyboard::TOOLS.contains(&name) {
+            if session.access == "editor" && crate::storyboard::writes(name) {
+                return Err(Error::invalid(
+                    "This connection can only read and view the storyboard.",
+                ));
+            }
+            let storyboards = host
+                .storyboards
+                .clone()
+                .ok_or_else(|| Error::unavailable(catalog::backing(name)))?;
+            let linked = session
+                .project
+                .as_deref()
+                .and_then(|id| host.view(id).ok())
+                .and_then(|view| pm_kernel::storyboard_link::read(view.snapshot.root()?))
+                .map(crate::storyboard::Board::linked);
+            let author = crate::storyboard::Author {
+                name: agent_name(self.agent_token.as_deref()).into(),
+            };
+            drop(host);
+            return crate::storyboard::call(storyboards.as_ref(), name, args, linked, &author);
         }
         if session.access == "editor" && !session.editor_permits(name) {
             return Err(Error::invalid(if session.internal {

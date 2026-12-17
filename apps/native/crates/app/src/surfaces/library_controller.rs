@@ -27,6 +27,8 @@ pub enum Outcome {
     Loaded { snapshot: Snapshot, rows: Vec<Row> },
     Changed,
     Duplicated(String),
+    /// A storyboard's file took a new name: its row's new id.
+    Moved(String),
     Opened(pm_kernel::session::ShellReply),
     Focus(String),
 }
@@ -71,6 +73,12 @@ pub enum HostEffect {
     },
     Reveal(std::path::PathBuf),
     FocusProject(String),
+    /// A storyboard opens as a page of the editor window (with `new_window`,
+    /// of a window of its own).
+    OpenStoryboard {
+        path: std::path::PathBuf,
+        new_window: bool,
+    },
     OpenEditor {
         reply: pm_kernel::session::ShellReply,
         /// For the alerts that open may need.
@@ -242,6 +250,12 @@ impl<P: LibraryPort> LibraryController<P> {
             return Err(Failure::Stale);
         }
         match action {
+            MenuAction::Open | MenuAction::OpenNewWindow if row.is_storyboard() => {
+                self.effects.push_back(HostEffect::OpenStoryboard {
+                    path: row.file.ok_or(Failure::Stale)?,
+                    new_window: action == MenuAction::OpenNewWindow,
+                });
+            }
             MenuAction::Open | MenuAction::OpenNewWindow => {
                 self.send(Command::Open(id.into()))?;
                 self.open_new_window = action == MenuAction::OpenNewWindow;
@@ -269,12 +283,10 @@ impl<P: LibraryPort> LibraryController<P> {
                     name: unique(&format!("{} copy", row.name), &names),
                 })?;
             }
-            MenuAction::Trash => {
-                self.prompt(trash_alert(&row.name), PromptAction::Trash(id.into()))
-            }
+            MenuAction::Trash => self.prompt(trash_alert(&row), PromptAction::Trash(id.into())),
             MenuAction::PutBack => self.send(Command::PutBack(id.into()))?,
             MenuAction::DeleteImmediately => {
-                self.prompt(delete_alert(&row.name), PromptAction::Archive(id.into()))
+                self.prompt(delete_alert(&row), PromptAction::Archive(id.into()))
             }
         }
         Ok(())
@@ -401,11 +413,11 @@ impl<P: LibraryPort> LibraryController<P> {
             _ => None,
         }
     }
-    /// How many projects are in the Trash now.
+    /// How many projects and storyboards are in the Trash now.
     pub fn trash_count(&self) -> usize {
         self.snapshot.rows.iter().filter(|r| r.trashed).count()
     }
-    /// Empty Trash…: asks first, then deletes every Trash project forever.
+    /// Empty Trash…: asks first, then deletes everything in the Trash forever.
     pub fn empty_trash(&mut self) -> Result<(), Failure> {
         if self.mutation.is_some() {
             return Err(Failure::Busy);
@@ -414,7 +426,16 @@ impl<P: LibraryPort> LibraryController<P> {
         if count == 0 {
             return Ok(());
         }
-        self.prompt(empty_trash_alert(count), PromptAction::EmptyTrash);
+        let storyboards = self
+            .snapshot
+            .rows
+            .iter()
+            .filter(|r| r.trashed && r.is_storyboard())
+            .count();
+        self.prompt(
+            empty_trash_alert(count - storyboards, storyboards),
+            PromptAction::EmptyTrash,
+        );
         Ok(())
     }
     pub fn restore_deleted(&mut self, id: String) -> Result<(), Failure> {
@@ -514,6 +535,14 @@ impl<P: LibraryPort> LibraryController<P> {
                     }
                     match outcome {
                         Outcome::Duplicated(id) => self.pending_duplicate = Some(id),
+                        // A renamed storyboard stays selected under its new name.
+                        Outcome::Moved(id) => {
+                            if let Command::Rename { id: from, .. } = &request.command
+                                && self.selected.as_ref() == Some(from)
+                            {
+                                self.selected = Some(id);
+                            }
+                        }
                         Outcome::Opened(reply) => {
                             let row = match &request.command {
                                 Command::Open(id) => self.rows.iter().find(|r| &r.id == id),
@@ -566,7 +595,7 @@ impl<P: LibraryPort> LibraryController<P> {
                     let refused = rename_refused_alert(&failure, &name);
                     let code = match failure {
                         Failure::Service(code) => code,
-                        Failure::Kernel { code, detail } => {
+                        Failure::Kernel { code, detail } | Failure::File { code, detail } => {
                             self.effects.push_back(HostEffect::Diagnostic(detail));
                             code
                         }

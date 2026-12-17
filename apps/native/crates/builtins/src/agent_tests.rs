@@ -3313,6 +3313,169 @@ fn clicking_sent_or_draft_attachment_opens_quick_look_with_sibling_items() {
 }
 
 #[test]
+fn a_storyboard_kickoff_left_waiting_for_a_sign_in_shows_in_the_composer_at_once() {
+    let profile = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(profile.path(), "ok"));
+    let board = json!({"format": "powermove.storyboard", "version": 1, "id": "Sb4k9QzX", "name": "ENT",
+        "elements": [{"id": "a1B2c3D4", "type": "footage", "x": 0, "y": 0, "w": 480, "h": 270,
+            "media": {"path": "/Footage/arrival.mov", "duration": 12.48}}],
+        "comments": []});
+    let path = Path::new("/Movies/Powermove/ENT.pmstoryboard");
+    let brief =
+        pm_agents::storyboard::kickoff("ENT", path, &pm_agents::storyboard::outline(&board));
+    let label = pm_agents::storyboard::label("ENT");
+    let kickoff = crate::storyboard_kickoff::StoryboardKickoff {
+        card: pm_agents::storyboard::card("storyboard-ent", &board, path, None, &brief),
+        label: label.clone(),
+        provider: "aero".into(),
+        model: String::new(),
+        effort: String::new(),
+    };
+    // Aero is switched off here: the answer is settled, so nothing waits,
+    // and nothing runs on another provider in its place.
+    let asked = Instant::now();
+    assert_eq!(
+        panel.panels.send_storyboard_kickoff(&kickoff),
+        Ok(crate::storyboard_kickoff::Kickoff::Held(
+            "Aero isn’t available in this Powermove. Choose a model to send it.".into()
+        ))
+    );
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "waited {:?}",
+        asked.elapsed()
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if panel.surface().surface.nodes().values().any(|n| {
+            n.props.get("id").and_then(Value::as_str) == Some("agent-composer-text")
+                && n.props.get("value").and_then(Value::as_str) == Some(label.as_str())
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the composer never showed the kickoff"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let agent = panel.agent();
+    let state = agent.lock().unwrap();
+    let active = state.panel.active_id().to_owned();
+    let session = state.panel.session(&active).unwrap();
+    assert_eq!(session.draft.text(), label);
+    assert!(session.run.is_none(), "a waiting kickoff must not send");
+    let thread = state.panel.raw_archive()["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == active.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(
+        thread["nativeDraftAttachmentIds"],
+        json!(["storyboard-ent"])
+    );
+    drop(state);
+    panel.panels.close();
+}
+
+#[test]
+fn a_storyboard_kickoff_runs_on_its_exact_model_or_waits_unsent_for_a_choice() {
+    use crate::storyboard_kickoff::{Kickoff, StoryboardKickoff};
+    let profile = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let requests = profile.path().join("requests.jsonl");
+    let mut environment = environment(profile.path(), "ok");
+    environment.vars.insert(
+        "PM_FAKE_REQUESTS".into(),
+        requests.to_string_lossy().into_owned(),
+    );
+    let mut panel = Agent::mount(&actor, environment);
+    panel.connected(Provider::Chatgpt);
+    let board = json!({"format": "powermove.storyboard", "version": 1, "id": "Sb4k9QzX", "name": "ENT",
+        "elements": [], "comments": []});
+    let path = Path::new("/Movies/Powermove/ENT.pmstoryboard");
+    let brief =
+        pm_agents::storyboard::kickoff("ENT", path, &pm_agents::storyboard::outline(&board));
+    let label = pm_agents::storyboard::label("ENT");
+    let kickoff = |model: &str, effort: &str| StoryboardKickoff {
+        card: pm_agents::storyboard::card("storyboard-ent", &board, path, None, &brief),
+        label: label.clone(),
+        provider: "chatgpt".into(),
+        model: model.into(),
+        effort: effort.into(),
+    };
+    let ran = || std::fs::read_to_string(&requests).unwrap_or_default();
+    let agent = panel.agent();
+    let active = || agent.lock().unwrap().panel.active_id().to_owned();
+    let held = |thread: &str| {
+        let state = agent.lock().unwrap();
+        let s = state.panel.session(thread).unwrap();
+        (
+            s.draft.text().to_owned(),
+            s.run.is_some(),
+            s.settings.model.clone(),
+            s.settings.effort.clone(),
+            s.choose_model.clone(),
+        )
+    };
+    // A model the provider doesn't offer waits unsent, as the board chose it.
+    let why = "The storyboard’s model isn’t one ChatGPT offers now. Choose a model to send it.";
+    assert_eq!(
+        panel.panels.send_storyboard_kickoff(&kickoff("fixture-9", "high")),
+        Ok(Kickoff::Held(why.into()))
+    );
+    let unlisted = active();
+    assert_eq!(
+        held(&unlisted),
+        (label.clone(), false, "fixture-9".into(), "high".into(), Some(why.into()))
+    );
+    // So does a level its model doesn't take.
+    let why = "Fixture 5 doesn’t offer Extra high reasoning now. Choose a level to send it.";
+    assert_eq!(
+        panel.panels.send_storyboard_kickoff(&kickoff("fixture-5", "xhigh")),
+        Ok(Kickoff::Held(why.into()))
+    );
+    let level = active();
+    assert_ne!(level, unlisted);
+    assert_eq!(
+        held(&level),
+        (label.clone(), false, "fixture-5".into(), "xhigh".into(), Some(why.into()))
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(ran(), "", "nothing ran on a model in the board's place");
+    // The composer's offer goes once the person chooses.
+    agent
+        .lock()
+        .unwrap()
+        .panel
+        .set_model(&level, "fixture-6".into(), String::new())
+        .unwrap();
+    assert_eq!(held(&level).4, None);
+    // The board's exact choice runs at once, on that model and level.
+    assert_eq!(
+        panel.panels.send_storyboard_kickoff(&kickoff("fixture-6", "xhigh")),
+        Ok(Kickoff::Sent)
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ran().contains("turn/start") {
+        assert!(Instant::now() < deadline, "the kickoff never ran");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let request: Value = serde_json::from_str(ran().lines().next().unwrap()).unwrap();
+    let params = &request["request"]["params"];
+    assert_eq!(
+        (params["model"].as_str(), params["effort"].as_str()),
+        (Some("fixture-6"), Some("xhigh"))
+    );
+    assert_eq!(ran().lines().count(), 1, "only the exact choice ran");
+    panel.wait(idle);
+    panel.panels.close();
+}
+
+#[test]
 fn draft_agent_prompt_prefills_composer_without_sending() {
     let profile = tempfile::tempdir().unwrap();
     let actor = actor();

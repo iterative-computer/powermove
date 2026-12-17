@@ -113,7 +113,22 @@ pub trait Integration {
     fn home(&self, _window: &mut Window, _cx: &mut App) -> Option<AnyElement> {
         None
     }
+    /// What shows in Home's place runs under the toolbar (a storyboard's
+    /// board), filling the window with the bar's controls floating over it.
+    fn home_under_toolbar(&self, _cx: &App) -> bool {
+        false
+    }
+    /// A storyboard is in front: it has the keyboard and the Edit menu, and
+    /// the project behind it takes neither (`menu::with_storyboard`).
+    fn storyboard_in_front(&self, _cx: &App) -> bool {
+        false
+    }
     fn action_toast(&self, _cx: &mut App) -> Option<AnyElement> { None }
+    /// Work this window paints offscreen in its frames (the pictures of a
+    /// storyboard agents asked for): it shows nowhere on screen.
+    fn offscreen(&self, _cx: &mut App) -> Option<AnyElement> {
+        None
+    }
     /// Commands that cannot run now, so menus never offer a silent no-op.
     fn disabled(&self, _cx: &App) -> std::collections::BTreeSet<String> {
         Default::default()

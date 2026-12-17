@@ -90,6 +90,10 @@ pub struct WindowState {
     /// The pages (Settings, the Store) open in its strip.
     #[serde(default)]
     pub pages: Vec<String>,
+    /// The page showing over its project, if any: a storyboard there shows
+    /// again after a relaunch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_page: Option<String>,
     #[serde(default)]
     pub fullscreen: bool,
     /// Its project's name as the window showed it: a relaunch shows the tab
@@ -487,6 +491,7 @@ mod writer_tests {
             tab_group: None,
             tab_index: 0,
             pages: Vec::new(),
+            shown_page: None,
             fullscreen: false,
             name: None,
         }
@@ -551,6 +556,7 @@ mod upgrade_tests {
             tab_group,
             tab_index: 0,
             pages: Vec::new(),
+            shown_page: None,
             fullscreen: false,
             name: None,
         }
@@ -661,6 +667,7 @@ mod order_tests {
             tab_group: group,
             tab_index: index,
             pages: Vec::new(),
+            shown_page: None,
             fullscreen: false,
             name: None,
         };
@@ -687,6 +694,7 @@ mod bound_tests {
             tab_group,
             tab_index: 0,
             pages: Vec::new(),
+            shown_page: None,
             fullscreen: false,
             name: None,
         }
@@ -740,6 +748,7 @@ mod quit_front_tests {
             tab_group: (id != 1).then_some(1),
             tab_index: id as usize - 1,
             pages: Vec::new(),
+            shown_page: None,
             fullscreen: false,
             name: None,
         };

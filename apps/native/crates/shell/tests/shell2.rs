@@ -233,6 +233,7 @@ fn win(id: u64, tab: Option<u64>) -> WindowState {
         tab_group: tab,
         tab_index: 0,
         pages: Vec::new(),
+        shown_page: None,
         fullscreen: false,
         name: None,
     }

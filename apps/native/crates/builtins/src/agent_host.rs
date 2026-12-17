@@ -500,6 +500,50 @@ impl AgentLink {
         *self.wake.shared() = Some(wake);
     }
 }
+/// How the Agent panel's model picker sees one provider, for another
+/// picker of the same models (Powermove Storyboard's AI).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentPicker {
+    /// `connected`, `checking`, `waiting` (a sign-in in the browser) or
+    /// `unavailable`.
+    pub connection: &'static str,
+    /// Why it isn't connected, a sentence for the person.
+    pub reason: String,
+    /// Nobody is signed in: the picker offers to connect.
+    pub signed_out: bool,
+    pub finding_models: bool,
+    /// A sign-in waits on the browser; its page can be opened again.
+    pub sign_in_page: bool,
+    /// Codex runs on an OpenAI API key rather than the ChatGPT sign-in.
+    pub api_key: bool,
+    /// Aero signed in on Free: it needs a plan.
+    pub needs_plan: bool,
+    pub models: Vec<pm_agents::account::Model>,
+    /// Aero's usage monitor (credits, plan, reset day).
+    pub usage: Vec<(String, String)>,
+}
+impl AgentLink {
+    pub fn picker(&self, provider: Provider) -> AgentPicker {
+        let (connection, reason) = self.connection(provider);
+        let accounts = self.accounts();
+        let status = accounts.as_ref().map(|a| a.status(provider));
+        AgentPicker {
+            connection,
+            reason,
+            signed_out: connection == "unavailable" && self.signed_out(provider),
+            finding_models: accounts.as_ref().is_some_and(|a| a.finding_models(provider)),
+            sign_in_page: status.as_ref().is_some_and(|s| s.sign_in_url.is_some()),
+            api_key: status.as_ref().is_some_and(|s| s.api_key),
+            needs_plan: provider == Provider::Aero && self.aero_needs_plan(),
+            models: self.model_choices(provider),
+            usage: if provider == Provider::Aero {
+                self.aero_usage().0
+            } else {
+                vec![]
+            },
+        }
+    }
+}
 /// The development switch's fake model is listed: a debug build only.
 fn fake_model(env: &Environment) -> bool {
     pm_agents::inference::fake_model_listed(&env.vars, cfg!(debug_assertions))
@@ -721,6 +765,11 @@ pub(crate) fn expand_request(text: &str) -> std::borrow::Cow<'_, str> {
     expand_attached_request(text, &[])
 }
 fn expand_attached_request<'a>(text: &'a str, attached: &[Value]) -> std::borrow::Cow<'a, str> {
+    // A storyboard card carries its project's brief: the agent receives the
+    // request, then the brief.
+    if let Some(brief) = pm_agents::storyboard::brief_of(attached) {
+        return format!("{text}\n\n{brief}").into();
+    }
     if attached.is_empty() && text != WORKSPACE_IMPORT_LABEL {
         return text.into();
     }
@@ -1403,6 +1452,10 @@ pub(crate) fn lay_out(
 ) -> std::io::Result<(Vec<String>, Vec<Value>)> {
     let (mut images, mut files) = (vec![], vec![]);
     for (index, record) in attached.iter().enumerate() {
+        // A storyboard card's brief is already the request's.
+        if pm_agents::storyboard::is_card(record) {
+            continue;
+        }
         let name = record["name"].as_str().unwrap_or("attachment");
         let mime = record["type"]
             .as_str()
@@ -1990,5 +2043,19 @@ mod tests {
         assert!(admit(&json!({"type":"setAccess","access":"root"}), true, false).is_err());
         // Signed out mid-run: the run still takes its answers.
         assert!(admit(&json!({"type":"answer"}), false, true).is_ok());
+    }
+    /// Another picker of the panel's models (Powermove Storyboard's AI)
+    /// sees each provider as the panel does.
+    #[test]
+    fn a_picker_sees_each_provider_as_the_panel_does() {
+        let link = AgentLink::default();
+        for provider in [Provider::Aero, Provider::Chatgpt, Provider::Claude] {
+            let picker = link.picker(provider);
+            assert_eq!((picker.connection, picker.reason.clone()), link.connection(provider));
+            assert_eq!(picker.models, link.model_choices(provider));
+            assert!(!picker.signed_out && !picker.needs_plan && !picker.sign_in_page && !picker.api_key);
+            assert!(picker.usage.is_empty(), "no usage before Aero's billing answers");
+        }
+        assert_eq!(link.picker(Provider::Aero).reason, "Aero's development switch is off.");
     }
 }

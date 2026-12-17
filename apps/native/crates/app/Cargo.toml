@@ -32,6 +32,8 @@ pm-ext-history = { path = "../ext-history" }
 pm-export = { path = "../../../../engine/crates/pm-export" }
 url = "2.5"
 pm-shell = { path = "../shell" }
+pm-storyboard = { path = "../storyboard" }
+pm-storyboard-view = { path = "../storyboard-view" }
 pm-telemetry = { path = "../telemetry" }
 anyhow = "1"
 pm-kernel = { path = "../kernel" }

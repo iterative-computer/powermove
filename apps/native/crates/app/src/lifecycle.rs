@@ -189,7 +189,7 @@ fn arm(cx: &mut App, name: &'static str, bound: std::time::Duration) {
     cx.global_mut::<QuitCoordinator>().stage = Some((name, bound));
     crate::quit_limit::stage(name, bound);
 }
-fn cancel_quit(cx: &mut App) {
+pub(crate) fn cancel_quit(cx: &mut App) {
     crate::quit_limit::cancel();
     pm_shell::session::set_quitting(false);
     crate::diag::line(serde_json::json!({"quit":"cancelled"}));
@@ -225,6 +225,7 @@ fn cancel_quit(cx: &mut App) {
                 if v.closing_note.take().is_some() {
                     cx.notify();
                 }
+                v.storyboards_let_go = false;
                 // Let go of its project for the quit that is now cancelled:
                 // no project, not closing (a later quit is not held by it).
                 if v.closed_for_quit {
@@ -838,6 +839,10 @@ fn quit_call(signal: bool) -> ShellCall {
 /// Compacts (or, after a quit signal, only flushes) and releases the
 /// library, then quits.
 fn finish_quit(cx: &mut App) {
+    for failure in crate::storyboard_store::flush_all(cx) {
+        eprintln!("A storyboard couldn’t be written before quitting: {failure}");
+        crate::error_log::shared(cx).borrow_mut().push("Storyboard", &failure);
+    }
     crate::diag::line(serde_json::json!({"quit":"prepare_library"}));
     arm(cx, "library", crate::quit_limit::LIBRARY);
     let host = cx.global::<QuitCoordinator>().host.clone();
@@ -1013,6 +1018,7 @@ pub fn install(entity: &Entity<Controller>, window: &mut Window, cx: &mut App) {
             // The key window is where MCP acts.
             if window.is_window_active() {
                 v.mcp.activate_window(v.window_key);
+                v.storyboard_forward(cx);
                 // Its history names Undo and Redo now.
                 crate::session::set_menu_editor(cx.entity_id());
                 if let Some(published) = v
@@ -1132,6 +1138,8 @@ impl Controller {
         self.close_pending = false;
         self.closing_note = None;
         self.close_operation.take();
+        // Storyboards let go for this close are asked about again next time.
+        self.storyboards_let_go = false;
         if self
             .session
             .as_ref()
@@ -1204,7 +1212,7 @@ impl Controller {
     }
     /// A quit stopped at a question in this window: the app comes forward
     /// (unhidden, active) with this window key and its tab chosen, and beeps.
-    fn bring_forward(&self) {
+    pub(crate) fn bring_forward(&self) {
         bring_forward(&self.host.borrow().window.clone());
     }
     /// A close or quit met an edit the kernel still holds open (`label`):
@@ -1314,6 +1322,11 @@ impl Controller {
             return;
         }
         if self.finish_edits_then(cx, move |v, cx| v.request_close(intent, cx)) {
+            return;
+        }
+        // A storyboard whose last edits can't be written asks before the
+        // window closes (`storyboards.rs`).
+        if self.hold_unsaved_storyboards(intent, cx) {
             return;
         }
         if intent == Intent::Quit && self.stop_hung_extensions_for_quit() {

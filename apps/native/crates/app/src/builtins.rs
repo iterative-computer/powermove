@@ -747,6 +747,7 @@ impl Controller {
         }));
         runtime.set_agent_notices(crate::notifications::sink(self.window_key));
         crate::media_thumbs::set_agent_cache(self.profile.join("caches").join("agent-thumbnails"));
+        pm_storyboard_view::media::configure(&self.profile);
         runtime.share_effect_clipboard(crate::extensions::effect_clipboard());
         let mut tickets = vec![];
         for panel in BUILTIN_PANELS.iter() {
@@ -897,6 +898,10 @@ impl Controller {
             }
             if shown && std::mem::take(&mut self.workspace_after_open) {
                 self.host.borrow().send_command("bringWorkspace", vec![]);
+            }
+            // A project made from a storyboard starts its kickoff.
+            if shown && crate::storyboard_project::waits(project) {
+                self.host.borrow().send_command("storyboardKickoff", vec![]);
             }
             if shown && let Some(mash) = self.mash_after_open.take() {
                 self.host
@@ -1751,6 +1756,10 @@ impl Controller {
         if self.builtins.font_pick.as_ref().is_some_and(|pending| pending.1 == id) {
             self.font_picked("");
         }
+    }
+    /// The Agent menu waits for its answer.
+    pub(crate) fn agent_menu_waiting(&self) -> bool {
+        self.builtins.agent_pick.is_some()
     }
     /// The Agent menu's answer: a row's value, or none when it closed unchosen.
     pub fn agent_picked(&mut self, index: &str) {

@@ -1754,6 +1754,7 @@ impl Editor {
             tab_group: host.tab_leader(),
             tab_index: host.tab_index(),
             pages: host.page_ids(),
+            shown_page: host.shown_page(),
             fullscreen: host.is_fullscreen(),
             name: (!self.project.is_empty()).then(|| host.shown_project_name()).flatten(),
         })
@@ -1841,6 +1842,21 @@ impl Editor {
     }
     fn menu_state(&self, cx: &App) -> MenuState {
         let panels = self.panels(cx);
+        let storyboard = self
+            .integration
+            .as_ref()
+            .is_some_and(|i| i.storyboard_in_front(cx));
+        let mut disabled = self
+            .integration
+            .as_ref()
+            .map(|i| i.disabled(cx))
+            .unwrap_or_default();
+        // A storyboard in front: the project's rows dim, and the rows the
+        // board answers stay lit, whatever the project behind it can do.
+        if storyboard {
+            disabled.extend(crate::menu::storyboard_dims().iter().cloned());
+            disabled.retain(|c| !crate::menu::STORYBOARD_ROWS.contains(&c.as_str()));
+        }
         MenuState {
             palette_effects: self
                 .integration
@@ -1867,11 +1883,7 @@ impl Editor {
             sidebar: self.dock_visible("left"),
             inspector: self.dock_visible("right"),
             tool: self.tool.clone(),
-            disabled: self
-                .integration
-                .as_ref()
-                .map(|i| i.disabled(cx))
-                .unwrap_or_default(),
+            disabled,
             workspace_history: [false; 2],
             interface_history: [false; 2],
             transition_refusal: self
@@ -1888,6 +1900,7 @@ impl Editor {
                 .as_ref()
                 .map(|i| i.recent(cx))
                 .unwrap_or_default(),
+            storyboard,
         }
     }
     fn menu_state_with_focus(&self, window: &Window, cx: &App) -> MenuState {
@@ -2419,6 +2432,21 @@ impl Editor {
         }
     }
     pub fn command(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
+        // A storyboard in front has the keyboard: a key the keymap gives the
+        // project behind it declines, so it goes on to the board's canvas.
+        if let Some(token) = cmd.token
+            && !cmd.name.starts_with("shell")
+            && !crate::menu::storyboard_keeps_key(&cmd.name)
+            && self
+                .integration
+                .as_ref()
+                .is_some_and(|i| i.storyboard_in_front(cx))
+        {
+            if let Some(host) = &self.host {
+                host.borrow_mut().resolve(token, false);
+            }
+            return;
+        }
         if let Some(id) = cmd.name.strip_prefix("dockContent:") {
             if self.layout.find(id).is_some()
                 && let Some(height) = cmd
@@ -4170,7 +4198,7 @@ impl Editor {
                 }
             })
     }
-    fn render_home(&mut self, home: AnyElement, top: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_home(&mut self, home: AnyElement, top: f32, under: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         if let Some(h) = &self.host {
             let h = h.borrow();
             h.viewer_rect.set(None);
@@ -4230,14 +4258,18 @@ impl Editor {
             .child(
                 div()
                     .absolute()
-                    .top(px(top))
+                    .top(px(if under { 0. } else { top }))
                     .left_0()
                     .right_0()
                     .bottom_0()
                     .child(home),
             )
+            // Under the bar the band stays the bar's: a press there moves the
+            // window, and only a scroll reaches what runs under it.
+            .when(under, |d| d.child(Self::titlebar_band(top).block_mouse_except_scroll()))
             // The window's notices (Update installed.) show on Home too.
             .children(self.integration.as_ref().and_then(|i| i.action_toast(cx)))
+            .children(self.integration.as_ref().and_then(|i| i.offscreen(cx)))
     }
 }
 /// Whether a control (a button, field or list) has the keyboard, so Return
@@ -4429,9 +4461,10 @@ impl Editor {
             if let Some(i) = &self.integration { i.publish_panel_header_regions(vec![], cx); }
             self.painted_header_tabs.borrow_mut().clear();
             let top = native_top + toolbar_strip_h;
+            let under = self.integration.as_ref().is_some_and(|i| i.home_under_toolbar(cx));
             let toolbar_strip = build_toolbar_strip(native_top, cx);
             return self
-                .render_home(home, top, cx)
+                .render_home(home, top, under, cx)
                 .children(toolbar_strip)
                 .into_any_element();
         }
@@ -7908,6 +7941,9 @@ impl Editor {
         if let Some(toast) = self.integration.as_ref().and_then(|i| i.action_toast(cx)) {
             root = root.child(toast);
         }
+        if let Some(offscreen) = self.integration.as_ref().and_then(|i| i.offscreen(cx)) {
+            root = root.child(offscreen);
+        }
         let status_left = status_zones.next().flatten();
         let status_center = status_zones.next().flatten();
         let status_right = status_zones.next().flatten();
@@ -9648,6 +9684,7 @@ mod tests {
                 tab_group: None,
                 tab_index: 0,
                 pages: vec![],
+                shown_page: None,
                 fullscreen: false,
                 name: None,
             });

@@ -134,9 +134,12 @@ const citationChip: Style = {
   textOverflow: "middle",
   ...shrink,
 };
+/** A Powermove Storyboard's card (Create Project's first turn). */
+export const STORYBOARD_TYPE = "application/vnd.powermove.storyboard";
 export function attachmentKind(a: Record<string, unknown>) {
   const name = String(a.name ?? "").toLowerCase();
   const type = String(a.type ?? "");
+  if (type === STORYBOARD_TYPE) return "storyboard";
   if (a.screenPick || /^Frame .*selection\.png$/i.test(name)) return "pick";
   if (type.startsWith("image/") || /\.(png|jpe?g|heic|webp|gif)$/.test(name))
     return "image";
@@ -174,20 +177,27 @@ export function AttachmentTile({
   };
   const kind = attachmentKind(a);
   const visual = ["image", "video", "pick"].includes(kind);
-  const pill = kind === "pick" && !small;
+  // A storyboard waiting to be sent is a pill like a picked region: its
+  // picture, its whole name and its counts.
+  const board = kind === "storyboard";
+  const pill = (kind === "pick" || board) && !small;
   const side = t(
     small || pill ? "metrics.agent_attachment_sent" : "metrics.agent_attachment",
   );
-  const [title, ...details] = pill
-    ? String(a.caption || a.name).split(" · ")
-    : [];
+  const [title, ...details] = !pill
+    ? []
+    : board
+      ? [String(a.name), String(a.caption || "Storyboard")]
+      : String(a.caption || a.name).split(" · ");
   const thumbnailRadius = t(
     pill ? "metrics.media_small_radius" : "metrics.inner_radius",
   );
   const symbol =
     kind === "pick"
       ? "rectangle.dashed"
-      : kind === "image"
+      : kind === "storyboard"
+        ? "rectangle.3.group"
+        : kind === "image"
         ? "photo"
         : kind === "video"
           ? "film"
@@ -254,8 +264,8 @@ export function AttachmentTile({
           style={{
             ...row,
             justifyContent: "center",
-            width: visual ? side : t("metrics.hit"),
-            height: visual ? side : t("metrics.hit"),
+            width: visual || pill ? side : t("metrics.hit"),
+            height: visual || pill ? side : t("metrics.hit"),
             flexShrink: 0,
             color: t("colors.secondary"),
             symbolSize: t("metrics.symbol_panel"),
@@ -307,7 +317,11 @@ export function AttachmentTile({
         {pill && (
           <>
             <div
-              style={{ ...column, ...shrink, maxWidth: t("metrics.thumbnail_min") }}
+              style={{
+                ...column,
+                ...shrink,
+                maxWidth: board ? null : t("metrics.thumbnail_min"),
+              }}
             >
               <text
                 style={{
@@ -336,7 +350,7 @@ export function AttachmentTile({
             <div style={{ width: t("metrics.hit"), flexShrink: 0 }} />
           </>
         )}
-        {!visual && (
+        {!visual && !pill && (
           <div style={{ ...column, ...shrink }}>
             <text
               style={{
@@ -351,9 +365,11 @@ export function AttachmentTile({
             </text>
             <text style={faint}>
               {a.duration ||
-                (kind === "audio"
-                  ? "Audio"
-                  : String(a.name).split(".").at(-1)?.toUpperCase() || "File")}
+                (kind === "storyboard"
+                  ? a.caption || "Storyboard"
+                  : kind === "audio"
+                    ? "Audio"
+                    : String(a.name).split(".").at(-1)?.toUpperCase() || "File")}
             </text>
           </div>
         )}
@@ -396,6 +412,91 @@ export function AttachmentTile({
         />
       )}
     </div>
+  );
+}
+/**
+ * A storyboard in a sent message: its picture, name and counts. Pressing it
+ * opens the board. The picture is inset by the card's padding, so its
+ * corners follow the card's (inner radius = card radius − padding).
+ */
+function StoryboardCard({ a, send }: { key?: string | number; a: Record<string, any>; send: Send }) {
+  const side = t("metrics.agent_attachment_sent");
+  const radius = t("metrics.inner_radius");
+  const open = () => send({ type: "openAttachment", id: a.id });
+  return (
+    <UI.ToolbarItem
+      role="button"
+      label={`Open storyboard ${a.name}`}
+      title={`Open ${a.name}`}
+      tabIndex={0}
+      metadata={{ focusOnClick: true, kind: "storyboard" }}
+      preventDefault={{ keydown: ["Enter", " "] }}
+      onClick={open}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") open();
+      }}
+      style={{
+        ...row,
+        ...target,
+        ...shrink,
+        gap: t("metrics.gap"),
+        padding: t("metrics.gap"),
+        paddingRight: t("metrics.inset"),
+        background: t("colors.fill"),
+        borderRadius: t("metrics.panel_radius"),
+      }}
+    >
+      <div
+        metadata={a.thumbnail ? undefined : { symbol: "rectangle.3.group" }}
+        style={{
+          ...row,
+          justifyContent: "center",
+          width: side,
+          height: side,
+          flexShrink: 0,
+          position: "relative",
+          overflow: "hidden",
+          borderRadius: radius,
+          background: t("colors.panel_secondary"),
+          color: t("colors.secondary"),
+          symbolSize: t("metrics.symbol_panel"),
+        }}
+      >
+        {a.thumbnail && (
+          <img
+            resource={a.thumbnail}
+            alt={a.name}
+            metadata={{ pmKit: { presence: true } }}
+            style={{ position: "absolute", inset: "fill", borderRadius: radius }}
+          />
+        )}
+      </div>
+      <div style={{ ...column, ...shrink }}>
+        <text
+          style={{
+            color: t("colors.text"),
+            fontSize: t("typography.reading"),
+            lineHeight: t("typography.reading_leading"),
+            whiteSpace: "nowrap",
+            textOverflow: "ellipsis",
+            ...shrink,
+          }}
+        >
+          {a.name}
+        </text>
+        <text
+          style={{
+            color: t("colors.secondary"),
+            fontSize: t("typography.minimum"),
+            whiteSpace: "nowrap",
+            textOverflow: "ellipsis",
+            ...shrink,
+          }}
+        >
+          {a.caption || "Storyboard"}
+        </text>
+      </div>
+    </UI.ToolbarItem>
   );
 }
 const cardControl: Style = { borderRadius: t("radius.xs") };
@@ -1108,10 +1209,14 @@ function ModelChooser({
   openModels,
   openEffort,
   signedOut = false,
+  shown,
 }: {
   /** The provider mark before the name; none while signed out. */
   mark: string | null;
   model: string;
+  /** What the pill reads when `model` (its spoken name) is too long for
+   * the composer's row. */
+  shown?: string;
   /** Null for a model with no effort levels. */
   effort: string | null;
   disabled: boolean;
@@ -1209,7 +1314,7 @@ function ModelChooser({
               textOverflow: "ellipsis",
             }}
           >
-            {modelBase(model)}
+            {shown ?? modelBase(model)}
           </text>
           {chevron(opened === "model", split)}
         </>,
@@ -1810,6 +1915,8 @@ function UserMessageView({
 }) {
   const text = str(m.value.text);
   const files = Array.isArray(m.value.attachments) ? m.value.attachments : [];
+  const boards = files.filter((f) => attachmentKind(obj(f)) === "storyboard");
+  const others = files.filter((f) => !boards.includes(f));
   const citations = Array.isArray(m.value.citations) ? m.value.citations : [];
   const delivery =
     m.value.delivery === "steering"
@@ -1837,7 +1944,10 @@ function UserMessageView({
       <div
         style={{ ...column, ...shrink, alignItems: "end", gap: t("metrics.gap") }}
       >
-        {files.length > 0 && (
+        {boards.map((f, i) => (
+          <StoryboardCard key={`storyboard-${i}`} a={obj(f)} send={send} />
+        ))}
+        {others.length > 0 && (
           <div
             style={{
               ...row,
@@ -1846,7 +1956,7 @@ function UserMessageView({
               gap: t("metrics.gap"),
             }}
           >
-            {files.map((f, i) => (
+            {others.map((f, i) => (
               <AttachmentTile key={i} a={obj(f)} small send={send} />
             ))}
           </div>
@@ -4600,6 +4710,9 @@ function Composer({
                   )
                 : modelName
           }
+          // Signed out, the pill says what it does in a word, so it and
+          // Approvals fit a narrow panel whole; its name says the rest.
+          shown={signedOut ? (s.settings.provider === "aero" ? "Sign In" : "Connect") : undefined}
           effort={!signedOut && efforts.length > 0 ? effortName : null}
           disabled={!menu || choicesLocked}
           opened={openPicker}
@@ -4626,10 +4739,11 @@ function Composer({
             if (!canApprove || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
             if (e.key === "Enter" || e.key === " ") openAccess(Number(e.currentTarget));
           }}
+          // Approvals reads whole: the model's name gives way first.
           style={{
             ...target,
             ...row,
-            ...shrink,
+            flexShrink: 0,
             height: t("metrics.hit"),
             paddingLeft: t("space.sm"),
             paddingRight: t("space.sm"),
@@ -4639,7 +4753,7 @@ function Composer({
         >
           <text
             style={{
-              ...shrink,
+              flexShrink: 0,
               fontSize: t("typography.body"),
               color: t(
                 !canApprove
@@ -4698,6 +4812,41 @@ function Composer({
             symbolSize: t("metrics.composer_symbol"),
           }}
         />
+        {s.chooseModel && !working && (
+          // The model this thread was given (a storyboard's) can't run:
+          // its draft waits for one the person chooses, never another.
+          <button
+            id="agent-choose-model"
+            role="button"
+            tabIndex={0}
+            label="Choose Model…"
+            title={s.chooseModel}
+            disabled={!menu || choicesLocked}
+            aria-haspopup="menu"
+            metadata={{ menuAnchor: true }}
+            preventDefault={{ keydown: ["Enter", " "] }}
+            onClick={(e) => {
+              if (menu && !choicesLocked) openModels(Number(e.currentTarget));
+            }}
+            onKeyDown={(e) => {
+              if (!menu || choicesLocked || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+              if (e.key === "Enter" || e.key === " ") openModels(Number(e.currentTarget));
+            }}
+            style={{
+              ...target,
+              ...row,
+              flexShrink: 0,
+              height: t("metrics.hit"),
+              paddingLeft: t("space.md"),
+              paddingRight: t("space.md"),
+              borderRadius: t("metrics.inner_radius"),
+              background: t("colors.accent_text"),
+              color: t("colors.floating"),
+            }}
+          >
+            <text style={{ ...strong, color: t("colors.floating") }}>Choose Model…</text>
+          </button>
+        )}
         {aeroNeedsPlan(s, n) && (
           // Aero on Free: Checkout straight from the composer, a compact
           // accent pill beside the model's (the plan the backend offers).
@@ -4992,7 +5141,10 @@ export function AgentView({
   // Nothing to keep yet: the connection is the whole panel.
   const setup = gate && !harness && empty && !s.draft.text && !s.attachments.length;
   const popover = n.presentation === "popover";
-  const welcome = empty && !setup;
+  // A storyboard waiting to be sent (Create Project's kickoff) is the
+  // panel's whole subject: no suggestions stand over it.
+  const kickoff = s.attachments.some((a) => attachmentKind(a) === "storyboard");
+  const welcome = empty && !setup && !kickoff;
   const content = (
     <div
       id="agent-panel"
@@ -5109,7 +5261,7 @@ export function AgentView({
               ) : null)}
             {!setup &&
               (empty ? (
-                <Welcome s={s} n={n} send={send} compact={compactWelcome} />
+                kickoff ? null : <Welcome s={s} n={n} send={send} compact={compactWelcome} />
               ) : (
                 <Conversation
                   s={s}
@@ -5230,6 +5382,27 @@ export function AgentView({
             </text>
           </div>
         )}
+      {!setup && s.chooseModel && !working && (
+        <div
+          id="agent-choose-model-note"
+          role="status"
+          label={s.chooseModel}
+          style={{
+            ...row,
+            flexShrink: 0,
+            gap: t("metrics.gap"),
+            paddingLeft: t("metrics.agent_gap"),
+            paddingRight: t("metrics.agent_gap"),
+            paddingBottom: t("space.xs"),
+          }}
+        >
+          <div
+            metadata={{ symbol: "exclamationmark.triangle.fill" }}
+            style={{ color: t("colors.warning"), symbolSize: t("metrics.symbol_inline"), flexShrink: 0 }}
+          />
+          <text style={{ ...quiet, ...shrink, color: t("colors.warning") }}>{s.chooseModel}</text>
+        </div>
+      )}
       {!setup && <Queue s={s} n={n} send={send} submit={submit} />}
       {!setup && (
         <Composer

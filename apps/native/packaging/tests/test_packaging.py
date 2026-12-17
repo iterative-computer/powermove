@@ -92,6 +92,14 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(document["CFBundleTypeRole"], "Editor")
         self.assertEqual(document["LSItemContentTypes"], ["com.zellzoi.powermove.project"])
         self.assertEqual(info["UTExportedTypeDeclarations"][0]["UTTypeConformsTo"], ["public.data"])
+        storyboard = info["CFBundleDocumentTypes"][1]
+        self.assertEqual(storyboard["CFBundleTypeName"], "Powermove Storyboard")
+        self.assertEqual(storyboard["CFBundleTypeExtensions"], ["pmstoryboard"])
+        self.assertEqual(storyboard["LSItemContentTypes"], ["com.zellzoi.powermove.storyboard"])
+        storyboard_type = info["UTExportedTypeDeclarations"][1]
+        self.assertEqual(storyboard_type["UTTypeIdentifier"], "com.zellzoi.powermove.storyboard")
+        self.assertEqual(storyboard_type["UTTypeConformsTo"], ["public.json"])
+        self.assertEqual(storyboard_type["UTTypeDescription"], "Powermove Storyboard")
         self.assertEqual(info["LSMinimumSystemVersion"], "26.0")
         self.assertEqual(info["NSAccentColorName"], "AccentColor")
         self.assertEqual((self.app / "Contents/MacOS/Powermove").read_bytes(), self.binary.read_bytes())

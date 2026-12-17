@@ -37,6 +37,7 @@ impl Controller {
         }
         match name {
             "newProject" => self.new_project(cx),
+            "newStoryboard" => self.new_storyboard(cx),
             "newExtension" => {
                 let (owner, tokens) = {
                     let host = self.host.borrow();
@@ -420,6 +421,13 @@ impl Controller {
                     }
                 }
                 Outbound::HideHome => v.hide_home(cx),
+                // A storyboard from Home: a page of this window, or (⌥) of a
+                // window of its own.
+                Outbound::OpenStoryboard {
+                    path,
+                    new_window: true,
+                } => crate::entry::open_in_new_window(crate::entry::Pending::File(path), cx),
+                Outbound::OpenStoryboard { path, .. } => v.open_storyboard(path, cx),
                 // Home's line about newer work in the original app.
                 Outbound::Command("bringInRecentWork") => {
                     let window = v.host.borrow().window.clone();

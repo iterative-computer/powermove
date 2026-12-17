@@ -325,6 +325,7 @@ pub fn native_tools() -> &'static Vec<Value> {
         }));
         tools.push(serde_json::from_str(include_str!("../fixtures/effect-lab-native-tool.json"))
             .expect("native effect lab tool"));
+        tools.extend(crate::storyboard::tools());
         tools
     })
 }
@@ -713,6 +714,7 @@ pub fn backing(name: &str) -> &'static str {
         "inspect_creative_workspace" | "inspect_creative_extension" => {
             "creative-app inventory service"
         }
+        n if n.starts_with("storyboard_") => "the app's Powermove Storyboard store",
         _ => "agent runtime, user MCP servers and scripting sandbox",
     }
 }

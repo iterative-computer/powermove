@@ -1,0 +1,40 @@
+[package]
+name = "pm-storyboard-view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "storyboard-bench"
+path = "src/bin/bench.rs"
+
+[[bin]]
+name = "storyboard-canvas"
+path = "src/bin/canvas.rs"
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+pm-design = { path = "../design" }
+pm-storyboard = { path = "../storyboard" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { package = "gpui-ce", path = "../../vendor/gpui-ce/crates/gpui", default-features = false, features = ["frame-capture"] }
+gpui_apple = { package = "gpui_ce_apple", path = "../../vendor/gpui-ce/crates/gpui_apple" }
+gpui_macos = { package = "gpui_ce_macos", path = "../../vendor/gpui-ce/crates/gpui_macos", features = ["frame-capture"] }
+pm-shell = { path = "../shell" }
+pm-storyboard-media = { path = "../storyboard-media" }
+metal = "0.33"
+async-channel = "2"
+raw-window-handle = "0.6"
+block2 = "0.6.2"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-quartz-core = "0.3"
+objc2-core-foundation = { version = "0.3.2", features = ["CFBase", "CFCGTypes", "CFDictionary", "CFNumber", "CFString"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-app-kit", "WKWebView"] }
+
+[dev-dependencies]
+tempfile = "3"

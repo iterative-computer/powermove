@@ -580,6 +580,16 @@
     "loose": false
   },
   {
+    "id": "native.newStoryboard",
+    "chord": "cmd+alt+shift+n",
+    "command": "newStoryboard",
+    "args": [],
+    "priority": 100,
+    "in_fields": false,
+    "repeat": false,
+    "loose": false
+  },
+  {
     "id": "K059",
     "chord": "cmd+alt+y",
     "command": "newAdjustment",

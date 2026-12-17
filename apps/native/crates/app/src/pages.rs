@@ -2,18 +2,20 @@
 //! not as a window of its own: a cell in the toolbar's strip after the
 //! projects, and while it shows it fills the window below the toolbar as
 //! Home does. A project's tab (or Home) leaves it; its cell's close button
-//! closes it. (Settings is a window of its own again, PM-375.)
+//! closes it. (Settings is a window of its own again, PM-375.) A storyboard
+//! opens as a page too, titled by its file (`storyboards.rs`).
 use crate::session::Controller;
 use gpui::{prelude::*, *};
 
 /// The pages a window can show (Settings is a window of its own).
 const TITLES: [(&str, &str); 1] = [("store", "Store")];
 
-fn title(id: &str) -> Option<&'static str> {
+fn title(id: &str) -> Option<String> {
     TITLES
         .iter()
         .find(|(page, _)| *page == id)
-        .map(|(_, title)| *title)
+        .map(|(_, title)| (*title).to_owned())
+        .or_else(|| crate::storyboards::title(id))
 }
 
 /// The pages open in one window's strip, in the order they opened, and the
@@ -66,6 +68,20 @@ impl Pages {
         self.previous = None;
         self.shown.take().is_some()
     }
+    /// A page's id changed (its storyboard's file was renamed): it keeps its
+    /// place in the strip, and shows if it showed.
+    pub fn rename(&mut self, from: &str, to: &str) {
+        for id in self
+            .open
+            .iter_mut()
+            .chain(self.shown.iter_mut())
+            .chain(self.previous.iter_mut())
+        {
+            if id == from {
+                *id = to.to_owned();
+            }
+        }
+    }
     /// The page at place `index` in the strip.
     pub fn at(&self, index: usize) -> Option<&str> {
         self.open.get(index).map(String::as_str)
@@ -79,7 +95,7 @@ impl Pages {
         let cells = self
             .open
             .iter()
-            .filter_map(|id| Some((id.clone(), title(id)?.to_owned())))
+            .filter_map(|id| Some((id.clone(), title(id)?)))
             .collect();
         (cells, shown)
     }
@@ -99,24 +115,50 @@ pub(crate) fn parse_command(name: &str) -> Option<(bool, Option<usize>)> {
 impl Controller {
     /// Opens page `id` (or brings it forward) over the project.
     pub(crate) fn open_tab_page(&mut self, id: &str, cx: &mut Context<Self>) {
+        let before = self.pages.shown.clone();
         self.pages.open(id);
+        self.page_went(before, cx);
+        self.storyboard_shown(id);
+        self.storyboard_forward(cx);
         self.sync_pages();
         cx.notify();
     }
-    /// Closes page `id`: what it showed over comes back.
+    /// Closes page `id`: what it showed over comes back. A storyboard whose
+    /// last edits can't be written stays open and asks first.
     pub(crate) fn close_tab_page(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.hold_unsaved_page(id, cx) {
+            return;
+        }
+        self.close_page_now(id, cx);
+    }
+    /// Closes page `id` as it stands.
+    pub(crate) fn close_page_now(&mut self, id: &str, cx: &mut Context<Self>) {
+        let before = self.pages.shown.clone();
         self.pages.close(id);
+        self.page_went(before, cx);
         if id == "store" {
             self.store = None;
         }
+        self.close_storyboard(id, cx);
         self.sync_pages();
         cx.notify();
     }
     /// The project (or Home) again; the page stays open in the strip.
     pub(crate) fn leave_page(&mut self, cx: &mut Context<Self>) {
+        let before = self.pages.shown.clone();
         if self.pages.leave() {
+            self.page_went(before, cx);
             self.sync_pages();
             cx.notify();
+        }
+    }
+    /// The page that showed `before` stopped showing, if it did: a
+    /// storyboard's canvas stops what it plays.
+    fn page_went(&mut self, before: Option<String>, cx: &mut Context<Self>) {
+        if let Some(before) = before
+            && self.pages.shown.as_ref() != Some(&before)
+        {
+            self.storyboard_hidden(&before, cx);
         }
     }
     /// The strip's page commands, by the page's place in the strip.
@@ -136,7 +178,18 @@ impl Controller {
     }
     pub(crate) fn sync_pages(&self) {
         let (cells, shown) = self.pages.strip();
+        // A window with no project is titled by what shows in it: the page
+        // in front, or Home once the page goes (Home's own render titles it
+        // only as it first appears).
+        let aside = self.session.is_none().then(|| {
+            shown
+                .and_then(|i| cells.get(i))
+                .map_or_else(|| "Home".to_owned(), |(_, title)| title.clone())
+        });
         self.host.borrow().set_pages(cells, shown);
+        if let Some(title) = aside {
+            self.host.borrow().set_aside_title(&title);
+        }
     }
     /// The page showing, for the shell to draw in place of the docks.
     pub(crate) fn page_element(
@@ -188,7 +241,7 @@ impl Controller {
                 store.update(cx, |store, cx| store.set_tokens(tokens, cx));
                 Some(store.into_any_element())
             }
-            _ => None,
+            id => self.storyboard_element(id, window, cx),
         }
     }
 }
@@ -221,6 +274,27 @@ mod tests {
         p.close("store");
         assert_eq!(p.shown, None);
         assert!(p.open.is_empty());
+    }
+
+    #[test]
+    fn a_storyboard_page_keeps_its_place_when_its_file_is_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("Untitled Storyboard.pmstoryboard");
+        std::fs::write(&first, "{}").unwrap();
+        let from = crate::storyboards::page_id(&first);
+        let mut p = Pages::default();
+        p.open("store");
+        p.open(&from);
+        let renamed = dir.path().join("Opening.pmstoryboard");
+        std::fs::rename(&first, &renamed).unwrap();
+        let to = crate::storyboards::page_id(&renamed);
+        p.rename(&from, &to);
+        assert_eq!(p.open, ["store".to_owned(), to.clone()]);
+        assert_eq!(p.shown.as_deref(), Some(to.as_str()));
+        assert_eq!(p.previous.as_deref(), Some("store"));
+        let (cells, shown) = p.strip();
+        assert_eq!(cells[1], (to, "Opening".to_owned()));
+        assert_eq!(shown, Some(1));
     }
 
     #[test]

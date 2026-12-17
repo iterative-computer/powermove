@@ -24,8 +24,12 @@ pub const CASES: &[(&str, fn())] = &[
         finder_reference_url_resolves_to_a_path,
     ),
     (
-        "web_link_alone_and_remote_file_urls_are_refused",
-        web_link_alone_and_remote_file_urls_are_refused,
+        "remote_file_urls_and_links_that_are_not_web_pages_are_refused",
+        remote_file_urls_and_links_that_are_not_web_pages_are_refused,
+    ),
+    (
+        "a_web_link_alone_arrives_as_an_internet_shortcut",
+        a_web_link_alone_arrives_as_an_internet_shortcut,
     ),
     (
         "only_incomplete_drops_are_swept_at_launch",
@@ -187,19 +191,66 @@ fn one_or_many_local_file_urls_are_decoded_in_order() {
     });
 }
 
-fn web_link_alone_and_remote_file_urls_are_refused() {
+fn remote_file_urls_and_links_that_are_not_web_pages_are_refused() {
     autoreleasepool(|_| {
         let board = Board::new();
-        board.write(&[ProtocolObject::from_retained(url_item(
-            "https://example.com/image.png",
-            "public.url",
-        ))]);
-        assert!(board.read().is_none());
         board.write(&[ProtocolObject::from_retained(url_item(
             "file://example.com/file.mov",
             FILE_URL,
         ))]);
         assert!(board.read().is_none());
+        for link in ["ftp://example.com/a.mov", "javascript:alert(1)", "https://", "mailto:a@b.c"] {
+            board.write(&[ProtocolObject::from_retained(url_item(link, WEB_URL))]);
+            assert!(board.read().is_none(), "{link}");
+        }
+        // A window that receives no media takes no link either.
+        board.write(&[ProtocolObject::from_retained(url_item(
+            "https://example.com/image.png",
+            WEB_URL,
+        ))]);
+        assert!(Source::read(&board.0, false).is_none());
+    });
+}
+
+/// A YouTube link dragged from a browser's address bar reaches a Powermove
+/// Storyboard as the `.webloc` Finder would make of it.
+fn a_web_link_alone_arrives_as_an_internet_shortcut() {
+    autoreleasepool(|_| {
+        let root = Scratch::new();
+        let storage = root.storage();
+        let board = Board::new();
+        let link = "https://www.youtube.com/watch?v=jNQXAC9IVRw&t=4";
+        let item = url_item(link, WEB_URL);
+        assert!(item.setString_forType(
+            &NSString::from_str("Me at the zoo: YouTube / 2005"),
+            &NSString::from_str(WEB_URL_NAME)
+        ));
+        board.write(&[ProtocolObject::from_retained(item)]);
+        let source = board.read().unwrap();
+        assert!(source.hover_paths().paths().is_empty(), "nothing is written while hovering");
+        let received = finish(storage.begin(source, &board.0).unwrap()).unwrap();
+        let [path] = received.paths().paths() else {
+            panic!("one shortcut")
+        };
+        assert_eq!(path.file_name().unwrap(), "Me at the zoo YouTube 2005.webloc");
+        let written = fs::read_to_string(path).unwrap();
+        assert!(written.contains("<string>https://www.youtube.com/watch?v=jNQXAC9IVRw&amp;t=4</string>"), "{written}");
+        let url = NSURL::fileURLWithPath(&NSString::from_str(path.to_str().unwrap()));
+        let plist = unsafe {
+            objc2_foundation::NSDictionary::<NSString, objc2::runtime::AnyObject>::dictionaryWithContentsOfURL_error(&url)
+        }
+        .unwrap();
+        let read = plist.objectForKey(&NSString::from_str("URL")).unwrap();
+        assert_eq!(read.downcast::<NSString>().unwrap().to_string(), link);
+        // Without a title the host names it.
+        board.write(&[ProtocolObject::from_retained(url_item("https://youtu.be/jNQXAC9IVRw", WEB_URL))]);
+        let received = finish(storage.begin(board.read().unwrap(), &board.0).unwrap()).unwrap();
+        assert_eq!(received.paths().paths()[0].file_name().unwrap(), "youtu.be.webloc");
+        // A picture dragged with its link stays the picture.
+        let item = url_item("https://example.com/a", WEB_URL);
+        set_image(&item, "public.png", b"png");
+        board.write(&[ProtocolObject::from_retained(item)]);
+        assert!(matches!(board.read(), Some(Source::Image(_))));
     });
 }
 
