@@ -1095,7 +1095,7 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -1105,7 +1105,6 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -1297,7 +1296,7 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -1307,6 +1306,7 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -1332,10 +1332,12 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -1434,7 +1436,7 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -3246,7 +3248,7 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -3256,7 +3258,6 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -3448,7 +3449,7 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -3458,6 +3459,7 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -3483,10 +3485,12 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -3585,7 +3589,7 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -5397,7 +5401,7 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -5407,7 +5411,6 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -5599,7 +5602,7 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -5609,6 +5612,7 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -5634,10 +5638,12 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -5736,7 +5742,7 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -7546,7 +7552,7 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -7556,7 +7562,6 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -7748,7 +7753,7 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -7758,6 +7763,7 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -7783,10 +7789,12 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -7885,7 +7893,7 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -11837,7 +11845,7 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -11847,7 +11855,6 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -12011,7 +12018,7 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -12021,6 +12028,7 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -12046,10 +12054,12 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -12176,7 +12186,7 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -12887,8 +12897,8 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
     9,
     11,
     19,
-    36,
-    38,
+    32,
+    34,
   ],
   "nodes": {
     "0": {
@@ -13337,9 +13347,8 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
         21,
         22,
         32,
-        36,
-        37,
-        38,
+        33,
+        34,
       ],
       "id": 20,
       "input": null,
@@ -13524,7 +13533,7 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -13534,7 +13543,6 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -13698,7 +13706,7 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -13708,6 +13716,7 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -13733,10 +13742,12 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -13844,149 +13855,8 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "type": "div",
     },
     "32": {
-      "children": [
-        33,
-        35,
-      ],
+      "children": [],
       "id": 32,
-      "input": null,
-      "listeners": {
-        "click": {
-          "bubble": true,
-          "capture": false,
-          "keys": [],
-          "preventDefault": false,
-        },
-        "keydown": {
-          "bubble": true,
-          "capture": false,
-          "keys": [
-            "Enter",
-            " ",
-          ],
-          "preventDefault": true,
-        },
-      },
-      "parent": 20,
-      "props": {
-        "aria-expanded": false,
-        "aria-haspopup": "menu",
-        "disabled": true,
-        "id": "agent-access",
-        "label": "Approvals, Composition only",
-        "metadata": {
-          "menuAnchor": true,
-        },
-        "open": false,
-        "preventDefault": {
-          "keydown": [
-            "Enter",
-            " ",
-          ],
-        },
-        "role": "button",
-        "style": {
-          "alignItems": "center",
-          "borderRadius": {
-            "token": "metrics.inner_radius",
-          },
-          "display": "flex",
-          "flexDirection": "row",
-          "flexShrink": 1,
-          "height": {
-            "token": "metrics.hit",
-          },
-          "minHeight": {
-            "token": "metrics.hit",
-          },
-          "minWidth": {
-            "token": "metrics.hit",
-          },
-          "overflow": "hidden",
-          "paddingLeft": {
-            "token": "space.sm",
-          },
-          "paddingRight": {
-            "token": "space.sm",
-          },
-        },
-        "tabIndex": 0,
-        "title": "Approvals",
-      },
-      "text": "",
-      "type": "button",
-    },
-    "33": {
-      "children": [
-        34,
-      ],
-      "id": 33,
-      "input": null,
-      "listeners": {},
-      "parent": 32,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.faint",
-          },
-          "flexShrink": 1,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "overflow": "hidden",
-          "textOverflow": "ellipsis",
-          "whiteSpace": "nowrap",
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
-    "34": {
-      "children": [],
-      "id": 34,
-      "input": null,
-      "listeners": {},
-      "parent": 33,
-      "props": {},
-      "text": "Composition only",
-      "type": "text",
-    },
-    "35": {
-      "children": [],
-      "id": 35,
-      "input": null,
-      "listeners": {},
-      "parent": 32,
-      "props": {
-        "metadata": {
-          "symbol": "composer.chevron",
-          "turn": false,
-        },
-        "style": {
-          "color": {
-            "token": "colors.faint",
-          },
-          "flexShrink": 0,
-          "height": {
-            "token": "metrics.composer_symbol",
-          },
-          "marginLeft": {
-            "token": "space.xs",
-          },
-          "symbolSize": {
-            "token": "metrics.composer_symbol",
-          },
-          "width": {
-            "token": "metrics.composer_symbol",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "36": {
-      "children": [],
-      "id": 36,
       "input": null,
       "listeners": {
         "click": {
@@ -14055,9 +13925,9 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "button",
     },
-    "37": {
+    "33": {
       "children": [],
-      "id": 37,
+      "id": 33,
       "input": null,
       "listeners": {},
       "parent": 20,
@@ -14072,11 +13942,11 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "38": {
+    "34": {
       "children": [
-        39,
+        35,
       ],
-      "id": 38,
+      "id": 34,
       "input": null,
       "listeners": {
         "click": {
@@ -14115,17 +13985,17 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
           },
         },
         "tabIndex": 0,
-        "title": "Stop current run",
+        "title": "Stop current run · ⌘.",
       },
       "text": "",
       "type": "button",
     },
-    "39": {
+    "35": {
       "children": [],
-      "id": 39,
+      "id": 35,
       "input": null,
       "listeners": {},
-      "parent": 38,
+      "parent": 34,
       "props": {
         "metadata": {
           "symbol": "composer.stop",
@@ -14523,33 +14393,6 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
     "setProps",
     "setProps",
     "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setListeners",
-    "setProps",
-    "create",
-    "setProps",
-    "create",
-    "setText",
-    "insertBefore",
-    "insertBefore",
-    "create",
-    "setProps",
-    "setProps",
-    "insertBefore",
-    "insertBefore",
-    "create",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
     "setListeners",
     "setListeners",
     "setListeners",
@@ -14587,7 +14430,7 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
     9,
     11,
     19,
-    36,
+    32,
   ],
   "nodes": {
     "0": {
@@ -15036,9 +14879,8 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
         21,
         22,
         32,
-        36,
-        37,
-        38,
+        33,
+        34,
       ],
       "id": 20,
       "input": null,
@@ -15223,7 +15065,7 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -15233,7 +15075,6 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -15397,7 +15238,7 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -15407,6 +15248,7 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -15432,10 +15274,12 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -15543,149 +15387,8 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "type": "div",
     },
     "32": {
-      "children": [
-        33,
-        35,
-      ],
+      "children": [],
       "id": 32,
-      "input": null,
-      "listeners": {
-        "click": {
-          "bubble": true,
-          "capture": false,
-          "keys": [],
-          "preventDefault": false,
-        },
-        "keydown": {
-          "bubble": true,
-          "capture": false,
-          "keys": [
-            "Enter",
-            " ",
-          ],
-          "preventDefault": true,
-        },
-      },
-      "parent": 20,
-      "props": {
-        "aria-expanded": false,
-        "aria-haspopup": "menu",
-        "disabled": true,
-        "id": "agent-access",
-        "label": "Approvals, Composition only",
-        "metadata": {
-          "menuAnchor": true,
-        },
-        "open": false,
-        "preventDefault": {
-          "keydown": [
-            "Enter",
-            " ",
-          ],
-        },
-        "role": "button",
-        "style": {
-          "alignItems": "center",
-          "borderRadius": {
-            "token": "metrics.inner_radius",
-          },
-          "display": "flex",
-          "flexDirection": "row",
-          "flexShrink": 1,
-          "height": {
-            "token": "metrics.hit",
-          },
-          "minHeight": {
-            "token": "metrics.hit",
-          },
-          "minWidth": {
-            "token": "metrics.hit",
-          },
-          "overflow": "hidden",
-          "paddingLeft": {
-            "token": "space.sm",
-          },
-          "paddingRight": {
-            "token": "space.sm",
-          },
-        },
-        "tabIndex": 0,
-        "title": "Approvals",
-      },
-      "text": "",
-      "type": "button",
-    },
-    "33": {
-      "children": [
-        34,
-      ],
-      "id": 33,
-      "input": null,
-      "listeners": {},
-      "parent": 32,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.faint",
-          },
-          "flexShrink": 1,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "overflow": "hidden",
-          "textOverflow": "ellipsis",
-          "whiteSpace": "nowrap",
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
-    "34": {
-      "children": [],
-      "id": 34,
-      "input": null,
-      "listeners": {},
-      "parent": 33,
-      "props": {},
-      "text": "Composition only",
-      "type": "text",
-    },
-    "35": {
-      "children": [],
-      "id": 35,
-      "input": null,
-      "listeners": {},
-      "parent": 32,
-      "props": {
-        "metadata": {
-          "symbol": "composer.chevron",
-          "turn": false,
-        },
-        "style": {
-          "color": {
-            "token": "colors.faint",
-          },
-          "flexShrink": 0,
-          "height": {
-            "token": "metrics.composer_symbol",
-          },
-          "marginLeft": {
-            "token": "space.xs",
-          },
-          "symbolSize": {
-            "token": "metrics.composer_symbol",
-          },
-          "width": {
-            "token": "metrics.composer_symbol",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "36": {
-      "children": [],
-      "id": 36,
       "input": null,
       "listeners": {
         "click": {
@@ -15754,9 +15457,9 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "button",
     },
-    "37": {
+    "33": {
       "children": [],
-      "id": 37,
+      "id": 33,
       "input": null,
       "listeners": {},
       "parent": 20,
@@ -15771,11 +15474,11 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "div",
     },
-    "38": {
+    "34": {
       "children": [
-        39,
+        35,
       ],
-      "id": 38,
+      "id": 34,
       "input": null,
       "listeners": {
         "click": {
@@ -15814,17 +15517,17 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
           },
         },
         "tabIndex": 0,
-        "title": "Stop current run",
+        "title": "Stop current run · ⌘.",
       },
       "text": "",
       "type": "button",
     },
-    "39": {
+    "35": {
       "children": [],
-      "id": 39,
+      "id": 35,
       "input": null,
       "listeners": {},
-      "parent": 38,
+      "parent": 34,
       "props": {
         "metadata": {
           "symbol": "composer.stop",
@@ -16212,33 +15915,6 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
     "setProps",
     "setProps",
     "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "create",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setListeners",
-    "setProps",
-    "create",
-    "setProps",
-    "create",
-    "setText",
-    "insertBefore",
-    "insertBefore",
-    "create",
-    "setProps",
-    "setProps",
     "insertBefore",
     "insertBefore",
     "create",
@@ -17578,7 +17254,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -17588,7 +17264,6 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -17752,7 +17427,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -17762,6 +17437,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -17797,10 +17473,12 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -17899,7 +17577,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -19386,7 +19064,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -19396,7 +19074,6 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -19617,7 +19294,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -19627,6 +19304,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -19652,10 +19330,12 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -19754,7 +19434,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -21376,7 +21056,7 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -21386,7 +21066,6 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -21550,7 +21229,7 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -21560,6 +21239,7 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -21585,10 +21265,12 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -21687,7 +21369,7 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -23327,7 +23009,7 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -23337,7 +23019,6 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -23501,7 +23182,7 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -23511,6 +23192,7 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -23536,10 +23218,12 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -23638,7 +23322,7 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -25452,7 +25136,7 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -25462,7 +25146,6 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -25654,7 +25337,7 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -25664,6 +25347,7 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -25689,10 +25373,12 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -25791,7 +25477,7 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -27628,7 +27314,7 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -27638,7 +27324,6 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -27802,7 +27487,7 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -27812,6 +27497,7 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -27837,10 +27523,12 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -27949,7 +27637,7 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -29851,7 +29539,7 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -29861,7 +29549,6 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -30025,7 +29712,7 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -30035,6 +29722,7 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -30060,10 +29748,12 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -30162,7 +29852,7 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -31806,7 +31496,7 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -31816,7 +31506,6 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -31980,7 +31669,7 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -31990,6 +31679,7 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -32015,10 +31705,12 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -32117,7 +31809,7 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -33757,7 +33449,7 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -33767,7 +33459,6 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -33931,7 +33622,7 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -33941,6 +33632,7 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -33966,10 +33658,12 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -34068,7 +33762,7 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -35565,7 +35259,7 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -35575,7 +35269,6 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -35795,7 +35488,7 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -35805,6 +35498,7 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -35830,10 +35524,12 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -35932,7 +35628,7 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -37437,7 +37133,7 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -37447,7 +37143,6 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -37667,7 +37362,7 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -37677,6 +37372,7 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -37702,10 +37398,12 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -37804,7 +37502,7 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -39629,7 +39327,7 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -39639,7 +39337,6 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -39831,7 +39528,7 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -39841,6 +39538,7 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -39866,10 +39564,12 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -39968,7 +39668,7 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -41780,7 +41480,7 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -41790,7 +41490,6 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -41982,7 +41681,7 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -41992,6 +41691,7 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -42017,10 +41717,12 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -42119,7 +41821,7 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
@@ -43931,7 +43633,7 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 0,
           "height": {
             "token": "metrics.hit",
           },
@@ -43941,7 +43643,6 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
           "minWidth": {
             "token": "metrics.hit",
           },
-          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -44133,7 +43834,7 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -44143,6 +43844,7 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
           "minWidth": {
             "token": "metrics.hit",
           },
+          "overflow": "hidden",
           "paddingLeft": {
             "token": "space.sm",
           },
@@ -44168,10 +43870,12 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
           "color": {
             "token": "colors.faint",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
           "whiteSpace": "nowrap",
         },
       },
@@ -44270,7 +43974,7 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },
