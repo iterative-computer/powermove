@@ -53,6 +53,7 @@ import {
   type ToolsRow,
   modelDisplayName,
 } from "./present";
+import { PillRoom, StatusPill, withoutTurnStatus } from "./pill";
 
 /** Pure view memoization using native Preact. Importing preact/compat installs
  * DOM event normalization globally, which changes native field event plans. */
@@ -2890,7 +2891,7 @@ function Trail({
 }) {
   const rows = activity(m.steps);
   const running = s.runId !== null && m.live;
-  if (!rows.length && running && s.activity)
+  if (!rows.length && running && s.activity && !s.stalled)
     return (
       <div
         role="status"
@@ -3715,7 +3716,7 @@ function Conversation({
    * composer only); absent while the composer holds a draft. */
   resume?: (text: string) => void;
 }) {
-  const list = entries(s);
+  const list = withoutTurnStatus(entries(s));
   // An error card after a failed send tells its failure (with Try Again),
   // so the bubble doesn't say it again; only the latest outcome retries.
   const said = messages(s).filter((m) => m.value.delivery !== "queued");
@@ -5638,37 +5639,23 @@ export function AgentView({
               </div>
             )}
             {!setup && <PlanPreview s={s} send={send} />}
+            {!setup && <PillRoom s={s} starting={waiting} />}
           </div>
         </div>
-        {!empty && !setup && away && (
-          <div
-            style={{
-              ...row,
-              justifyContent: "center",
-              position: "absolute",
-              left: t("metrics.gap"),
-              right: t("metrics.gap"),
-              bottom: t("metrics.gap"),
+        {!setup && (
+          <StatusPill
+            s={s}
+            n={n}
+            send={send}
+            starting={waiting}
+            away={!empty && away}
+            onLatest={() => {
+              if (s.rows.range[1] < s.rows.count)
+                send({ type: "loadRows", direction: "latest" });
+              setAway(false);
+              setJumps(jumps + 1);
             }}
-          >
-            <UI.ToolbarItem
-              id="agent-jump"
-              label="Scroll to latest"
-              title="Scroll to latest"
-              metadata={{ symbol: "chevron.down" }}
-              onClick={() => {
-                if (s.rows.range[1] < s.rows.count)
-                  send({ type: "loadRows", direction: "latest" });
-                setAway(false);
-                setJumps(jumps + 1);
-              }}
-              style={{
-                background: t("colors.fill"),
-                borderRadius: t("metrics.popover_radius"),
-                symbolSize: t("metrics.symbol_inline"),
-              }}
-            />
-          </div>
+          />
         )}
       </div>
       {!setup &&

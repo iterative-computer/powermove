@@ -859,7 +859,7 @@ test("a finished turn folds its work behind “Worked for”, and its tool group
   assertWire(commits);
   root.dispose();
 });
-test("a running turn shows its timer under the request and keeps its live work open", async () => {
+test("a running turn shows its clock in the status pill and keeps its live work open", async () => {
   const { root, commits } = mount();
   const rows: Row[] = [
     turn()[0]!,
@@ -881,7 +881,8 @@ test("a running turn shows its timer under the request and keeps its live work o
   p.snapshot.runId = "run";
   p.snapshot.elapsedMs = 5_400;
   await root.render(<AgentView publication={p} send={() => {}} />);
-  expect(has(root, "Working for 5s")).toBe(true);
+  expect(byId(root, "agent-status-pill").props.label).toBe("Working · 5s");
+  expect(has(root, "Working for 5s")).toBe(false);
   // A running turn's steps stand flat: no group header repeats the step (PMV-11).
   expect(has(root, "Inspecting the project")).toBe(false);
   // The call in flight keeps its harness's own words, with a spinner.
@@ -2081,7 +2082,9 @@ test(`${method} paints the user bubble and Stop in the first frame`, async () =>
   await pending;
   await render();
   expect(byLabel(root, "You said: First message").id).toBe(bubble);
-  expect(has(root, "Working for 0s")).toBe(true);
+  // The turn's pill waits out its first 400 ms; no row stands in for it.
+  expect(has(root, "Working for 0s")).toBe(false);
+  expect(root.inspect().nodes.some((n) => n.props.id === "agent-status-pill")).toBe(false);
   await root.dispose();
 });
 }
@@ -2109,7 +2112,7 @@ test("a host refusal keeps the first bubble, restores the draft and offers Retry
   await root.dispose();
 });
 
-test("a slow start keeps one timer row and can be stopped before host acceptance", async () => {
+test("a slow start keeps one status pill and can be stopped before host acceptance", async () => {
   const { root } = mount();
   const p = fixture();
   p.snapshot.draft.text = "Start slowly";
@@ -2123,13 +2126,13 @@ test("a slow start keeps one timer row and can be stopped before host acceptance
   }} />);
   await render();
   await root.drive(byId(root, "agent-send").id, "click");
-  expect(has(root, "Starting…")).toBe(false);
-  expect(has(root, "Working for 0s")).toBe(false);
+  const pill = () => root.inspect().nodes.find((n) => n.props.id === "agent-status-pill");
+  expect(pill()).toBeUndefined();
   await root.drive(byId(root, "agent-stop").id, "click");
   expect(actions).toHaveLength(1);
-  await new Promise((resolve) => setTimeout(resolve, 330));
+  await new Promise((resolve) => setTimeout(resolve, 430));
   await root.flush();
-  expect(has(root, "Starting…")).toBe(true);
+  expect(pill()?.props.label).toBe("Stopping…");
   p.snapshot.draft.text = "";
   p.snapshot.sendable = false;
   p.snapshot.runId = "run";
@@ -2143,10 +2146,13 @@ test("a slow start keeps one timer row and can be stopped before host acceptance
   await render();
   expect(actions.at(-1)).toEqual({ type: "stop" });
   const timer = byLabel(root, "Starting…").id;
+  expect(pill()?.id).toBe(timer);
   p.snapshot.starting = false;
-  p.snapshot.elapsedMs = 0;
+  p.snapshot.elapsedMs = 1_000;
+  p.snapshot.rows.items.push({ id: "live:t", commandId: "t", chosen: {}, open: false, value: { kind: "text", text: "On it" } });
+  p.snapshot.rows.count = p.snapshot.rows.range[1] = 2;
   await render();
-  expect(byLabel(root, "Working for 0s").id).toBe(timer);
+  expect(byLabel(root, "Writing · 1s").id).toBe(timer);
   await root.dispose();
 });
 

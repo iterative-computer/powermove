@@ -663,6 +663,8 @@ pub fn admit(action: &Value, connected: bool, live: bool) -> Result<(), String> 
         ) => true,
         Some("queueSend") => connected || live,
         Some("stop" | "stopTask") => true,
+        // A stalled run's Keep Waiting and Restart Turn (the run's own).
+        Some("keepWaiting" | "restartTurn") => live,
         Some("answer") => connected || live,
         Some("submit") => connected || live,
         Some("resumeInterrupted") => connected,
@@ -3271,6 +3273,15 @@ mod tests {
         assert!(admit(&json!({"type":"setAccess","access":"root"}), true, false).is_err());
         // Signed out mid-run: the run still takes its answers.
         assert!(admit(&json!({"type":"answer"}), false, true).is_ok());
+    }
+    #[test]
+    fn a_stalled_runs_keep_waiting_and_restart_turn_reach_the_run() {
+        for kind in ["keepWaiting", "restartTurn"] {
+            let action = json!({"type": kind});
+            assert!(admit(&action, true, true).is_ok());
+            assert!(admit(&action, false, true).is_ok());
+            assert!(admit(&action, true, false).is_err());
+        }
     }
     /// PMV-3: every Codex message started a new, ephemeral session.
     #[test]
