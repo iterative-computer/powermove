@@ -195,9 +195,15 @@ fn editor_window_number() -> Option<isize> {
         [app.keyWindow(), app.mainWindow()]
             .into_iter()
             .flatten()
-            .chain(app.orderedWindows().to_vec())
             .map(|w| w.windowNumber())
             .find(|n| r.contains_key(n))
+            .or_else(|| {
+                app.orderedWindows()
+                    .to_vec()
+                    .into_iter()
+                    .map(|w| w.windowNumber())
+                    .find(|n| r.contains_key(n))
+            })
     })
 }
 /// The key window when it is a window of its own rather than an editor's
@@ -2383,6 +2389,28 @@ struct Tab {
     /// The project's file, when it has one (the window's represented URL).
     file: Option<String>,
 }
+/// What a strip cell holds, told by a small glyph before its name as Home's
+/// cards tell them apart: a project, or a storyboard (Home's board mark).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabKind {
+    Project,
+    Storyboard,
+}
+impl TabKind {
+    fn symbol(self) -> &'static str {
+        match self {
+            TabKind::Project => "film",
+            TabKind::Storyboard => "rectangle.on.rectangle.angled",
+        }
+    }
+    /// What VoiceOver says the cell is, after its name.
+    fn role(self) -> &'static str {
+        match self {
+            TabKind::Project => "project tab",
+            TabKind::Storyboard => "storyboard tab",
+        }
+    }
+}
 /// Whether `window`'s tab strip floats over a storyboard (its toolbar's
 /// title item is bordered: the system's glass group).
 fn floats(window: Option<&NSWindow>) -> bool {
@@ -2402,6 +2430,8 @@ struct TabIvars {
     label: Retained<NSView>,
     /// The title's mask: its end fades out under the close button.
     fade: Option<Retained<CAGradientLayer>>,
+    /// What the tab holds, before its title (`TabKind`): inked as the title.
+    kind: RefCell<Option<Retained<NSImageView>>>,
     edited: bool,
     /// The project asks something only its tab shows (a Recover question in
     /// a tab behind): the dot is the accent, before an edited one.
@@ -2484,6 +2514,7 @@ impl TabView {
                     close,
                     label,
                     fade,
+                    kind: RefCell::new(None),
                     edited,
                     attention,
                     selected: Cell::new(selected),
@@ -2525,6 +2556,11 @@ impl TabView {
             fade.setLocations(Some(&NSArray::from_retained_slice(&stops)));
             CATransaction::commit();
         }
+    }
+    /// The tab's kind glyph, placed by the strip before the title.
+    fn set_kind(&self, glyph: Retained<NSImageView>) {
+        self.addSubview(&glyph);
+        *self.ivars().kind.borrow_mut() = Some(glyph);
     }
     fn select(&self, selected: bool) {
         if self.ivars().selected.replace(selected) != selected {
@@ -2582,6 +2618,9 @@ impl TabView {
             text.setTextColor(Some(&ink));
         } else if let Some(button) = label.downcast_ref::<NSButton>() {
             button.setContentTintColor(Some(&ink));
+        }
+        if let Some(kind) = self.ivars().kind.borrow().as_ref() {
+            kind.setContentTintColor(Some(&ink));
         }
         if let Some(close) = close {
             let close_ink = custom
@@ -3577,6 +3616,9 @@ const RENAME_MIN: f64 = 200.;
 /// An edited project's dot before its title, and the space after the dot.
 const TAB_DOT: f64 = 6.;
 const TAB_DOT_GAP: f64 = 6.;
+/// A tab's kind glyph before its title (`TabKind`), and the space after it.
+const TAB_KIND: f64 = 13.;
+const TAB_KIND_GAP: f64 = 5.;
 /// The close button: its side, how far it stands from the tab's trailing
 /// end, and how much of the title fades out before it.
 const TAB_CLOSE: f64 = pm_design::tab::CLOSE as f64;
@@ -11065,6 +11107,19 @@ impl Host {
                 } else {
                     0.
                 }
+                + TAB_KIND
+                + TAB_KIND_GAP
+        };
+        let kind_glyph = |kind: TabKind, x: f64| {
+            let image = glyph(kind.symbol(), "", TAB_KIND - 1.);
+            let view = NSImageView::imageViewWithImage(&image, mtm);
+            view.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+            view.setFrame(NSRect::new(
+                NSPoint::new(x, ((height - TAB_KIND) / 2.).floor()),
+                NSSize::new(TAB_KIND, TAB_KIND),
+            ));
+            view.setAccessibilityElement(false);
+            view
         };
         let labels: Vec<(Retained<NSTextField>, NSSize)> = tabs
             .iter()
@@ -11097,6 +11152,17 @@ impl Host {
                     .min(TAB_MAX)
             })
             .collect();
+        let page_id = |number: isize, index: usize| -> Option<String> {
+            if number == own {
+                self.pages.borrow().0.get(index).map(|(id, _)| id.clone())
+            } else {
+                others
+                    .iter()
+                    .find(|(n, _)| *n == number)
+                    .and_then(|(_, pages)| pages.get(index))
+                    .map(|(id, _)| id.clone())
+            }
+        };
         let pages: Vec<_> = page_cells
             .iter()
             .map(|(number, index, title, selected)| {
@@ -11107,8 +11173,11 @@ impl Host {
                 )));
                 label.setAccessibilityElement(false);
                 let size = label.fittingSize();
-                let width = (TAB_PAD + size.width - 2. * LABEL_PAD + TAB_PAD + TAB_CLOSE).ceil();
-                (*number, *index, title, *selected, label, size, width)
+                let board = page_id(*number, *index).is_some_and(|id| id.starts_with(STORYBOARD_PAGE));
+                let kind = if board { TAB_KIND + TAB_KIND_GAP } else { 0. };
+                let width =
+                    (TAB_PAD + kind + size.width - 2. * LABEL_PAD + TAB_PAD + TAB_CLOSE).ceil();
+                (*number, *index, title, *selected, label, size, width, board)
             })
             .collect();
         let layout = TabLayout::new(
@@ -11230,6 +11299,8 @@ impl Host {
                 view.set_control_style(Some(tab_style));
             }
             view.addSubview(label);
+            view.set_kind(kind_glyph(TabKind::Project, lead(tab) - TAB_KIND - TAB_KIND_GAP));
+            button.setAccessibilityRoleDescription(Some(&NSString::from_str(TabKind::Project.role())));
             view.addSubview(&button);
             view.addSubview(&close);
             document.addSubview(&view);
@@ -11240,21 +11311,10 @@ impl Host {
             view.restyle();
             x += width + TAB_GAP;
         }
-        let page_id = |number: isize, index: usize| -> Option<String> {
-            if number == own {
-                self.pages.borrow().0.get(index).map(|(id, _)| id.clone())
-            } else {
-                others
-                    .iter()
-                    .find(|(n, _)| *n == number)
-                    .and_then(|(_, pages)| pages.get(index))
-                    .map(|(id, _)| id.clone())
-            }
-        };
         // The open pages after the projects: a cell each, as a tab (its
         // title, its close button), in a holder of its own so a drag along
         // the strip reads the project tabs only. A storyboard's has its menu.
-        for (number, index, title, selected, label, size, width) in pages {
+        for (number, index, title, selected, label, size, width, board) in pages {
             let name = NSString::from_str(title);
             let button: Retained<TabButton> = unsafe {
                 msg_send![
@@ -11271,12 +11331,16 @@ impl Host {
             button.setTag(page_tag(number, index, number == own));
             button.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.page")));
             button.setAccessibilitySelected(selected);
-            if page_id(number, index).is_some_and(|id| id.starts_with(STORYBOARD_PAGE)) {
+            if board {
                 let menu = storyboard_page_menu(page_tag(number, index, number == own), target, mtm);
                 unsafe { button.setMenu(Some(&menu)) };
+                button.setAccessibilityRoleDescription(Some(&NSString::from_str(
+                    TabKind::Storyboard.role(),
+                )));
             }
+            let kind = if board { TAB_KIND + TAB_KIND_GAP } else { 0. };
             label.setFrame(NSRect::new(
-                NSPoint::new(TAB_PAD - LABEL_PAD, ((height - size.height) / 2.).floor()),
+                NSPoint::new(TAB_PAD + kind - LABEL_PAD, ((height - size.height) / 2.).floor()),
                 size,
             ));
             let close = unsafe {
@@ -11311,6 +11375,9 @@ impl Host {
                 view.set_control_style(Some(tab_style));
             }
             view.addSubview(&label);
+            if board {
+                view.set_kind(kind_glyph(TabKind::Storyboard, TAB_PAD));
+            }
             view.addSubview(&button);
             view.addSubview(&close);
             let page = NSView::initWithFrame(NSView::alloc(mtm), view.frame());
