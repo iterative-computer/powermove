@@ -835,8 +835,8 @@ fn image_rows(images: &Images, chatgpt: Option<&str>, chosen: &str) -> (Vec<Valu
                 }
             }
         }
-        Images::Unread | Images::Reading => hold("Finding image models…".into(), None),
-        Images::Failed(reason, _) => hold(reason.clone(), None),
+        Images::Unread | Images::Reading => hold("Finding image models…".into(), Some(aero_row())),
+        Images::Failed(reason, _) => hold(reason.clone(), Some(aero_row())),
     }
     let chatgpt_row = (imagegen::CHATGPT.to_owned(), "ChatGPT".to_owned(), "chatgpt");
     let mut signed_in = Vec::new();
@@ -865,13 +865,19 @@ fn image_rows(images: &Images, chatgpt: Option<&str>, chosen: &str) -> (Vec<Valu
     for (reason, entries) in held {
         let lone = entries.is_empty();
         for (n, (id, name, mark)) in entries.into_iter().enumerate() {
-            rows.push(json!({"kind": "model", "label": name, "checked": id == chosen, "disabled": true, "group": n == 0, "icon": format!("provider.{mark}")}));
-            values.push(format!("image:{id}"));
+            rows.push(json!({"kind": "model", "label": name, "checked": !id.is_empty() && id == chosen, "disabled": true, "group": n == 0, "icon": format!("provider.{mark}")}));
+            values.push(if id.is_empty() { String::new() } else { format!("image:{id}") });
         }
         rows.push(json!({"kind": "heading", "label": reason, "disabled": true, "hint": !lone}));
         values.push(String::new());
     }
     (rows, values)
+}
+
+/// Powermove's own image models while their catalogue can't be read: one
+/// row, so its reason stands under it as ChatGPT's does.
+fn aero_row() -> (String, String, &'static str) {
+    (String::new(), "Aero".to_owned(), "powermove")
 }
 
 /// Why ChatGPT can't make images now, or none when it can: on a ChatGPT
@@ -1381,6 +1387,8 @@ mod tests {
         assert!(!listed[at].3);
         assert_eq!((listed[at + 1].1.as_str(), listed[at + 1].2), ("ChatGPT", false));
         assert!(listed.iter().any(|r| r.1 == "Finding image models…" && r.3));
+        let finding = listed.iter().position(|r| r.1 == "Finding image models…").unwrap();
+        assert_eq!((listed[finding - 1].1.as_str(), listed[finding - 1].4.as_str()), ("Aero", ""), "Aero stands first with its reason under it, as ChatGPT does");
         let none = AgentPicker { connection: "connected", models: vec![], finding_models: true, ..AgentPicker::default() };
         let facts = Facts { harness: Harness::Chatgpt, picker: &none, shown: None, chosen: None, images: &reading, chatgpt: Some("Sign in to ChatGPT in Settings › Providers".into()) };
         let listed = rows(&facts);

@@ -190,9 +190,10 @@ pub struct ProjectLibrary {
     /// project is migrated, and so edited, as it opens) nothing moves under
     /// the pointer, so a double-click lands on the card it was aimed at.
     held_order: Option<Vec<String>>,
-    /// Titles more than one shown card has: those cards also say how long
-    /// they run, so they tell apart.
-    repeated: std::collections::HashSet<String>,
+    /// Titles more than one shown card of the same kind has: those cards
+    /// also say how long they run, so they tell apart. A storyboard named as
+    /// a project already says what it is.
+    repeated: std::collections::HashSet<(bool, String)>,
     /// Every shown card's title (`fit_title` tells apart those a cut makes alike).
     titles: Vec<String>,
     search: Option<Entity<NativeControl>>,
@@ -1548,7 +1549,7 @@ impl ProjectLibrary {
     }
     fn told_apart(&self, row: &Row, now: i64) -> String {
         let facts = row.facts(now);
-        if !self.repeated.contains(&row.title()) {
+        if !self.repeated.contains(&(row.is_storyboard(), row.title())) {
             return facts;
         }
         let (verb, at) = if row.trashed {
@@ -2538,8 +2539,8 @@ impl Render for ProjectLibrary {
                 let mut seen = std::collections::HashSet::new();
                 self.repeated = rows
                     .iter()
-                    .map(Row::title)
-                    .filter(|title| !seen.insert(title.clone()))
+                    .map(|row| (row.is_storyboard(), row.title()))
+                    .filter(|alike| !seen.insert(alike.clone()))
                     .collect();
                 self.numbers = numbers(&rows);
                 self.titles = rows.iter().map(|r| self.shown_title(r)).collect();
