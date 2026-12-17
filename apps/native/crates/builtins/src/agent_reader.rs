@@ -31,11 +31,15 @@ impl Runs {
             register(&attachments, run, files);
         }
     }
+    /// Gives a run on a model that reads media its reader: the project's
+    /// current assets and the run's own attachments, plus those a delegated
+    /// run inherits from the `parent` workspace it was started from.
     pub fn configure(
         &self,
         env: &mut Environment,
         request: &mut Request,
         original: Option<Arc<Original>>,
+        parent: Option<&Path>,
     ) {
         if !pm_agents::media::supported(request.model.as_deref())
             || !matches!(
@@ -63,18 +67,21 @@ impl Runs {
         runs.retain(|_, v| v.strong_count() > 0);
         runs.insert(request.run.clone(), Arc::downgrade(&attachments));
         drop(runs);
-        let root = request.workspace.clone();
+        let roots: Vec<PathBuf> = std::iter::once(request.workspace.as_path())
+            .chain(parent)
+            .map(|root| root.join("attachments"))
+            .collect();
         let project = request.project.clone();
 
         env.media = Some(Reader::new(move |range| {
             let attached = attachments.paths.shared().get(&range.source).cloned();
             if let Some(path) = attached {
                 let path = path.canonicalize().map_err(|_| "Attachment unavailable.")?;
-                if !path.starts_with(
-                    root.canonicalize()
-                        .map_err(|_| "Attachment unavailable.")?
-                        .join("attachments"),
-                ) {
+                if !roots
+                    .iter()
+                    .filter_map(|root| root.canonicalize().ok())
+                    .any(|root| path.starts_with(root))
+                {
                     return Err("Attachment unavailable.".into());
                 }
                 return decode(&bin, &path, range);
@@ -99,7 +106,15 @@ fn register(attachments: &Attachments, run: &str, files: &mut [Value]) {
             continue;
         }
         if let Some(path) = file["path"].as_str().map(PathBuf::from) {
-            let id = format!("attachment-{}-{}", &prefix[..16], paths.len() + 1);
+            // A delegated run keeps the ids its parent was shown, so the
+            // task it was handed still names its recordings.
+            let id = match file["mediaId"].as_str() {
+                Some(id) if id.starts_with("attachment-") => id.to_owned(),
+                _ => (paths.len() + 1..)
+                    .map(|n| format!("attachment-{}-{n}", &prefix[..16]))
+                    .find(|id| !paths.contains_key(id))
+                    .unwrap(),
+            };
             if file["type"]
                 .as_str()
                 .is_some_and(|t| t.starts_with("video/"))
@@ -458,6 +473,7 @@ mod tests {
                 Some(Arc::new(move |project, id| {
                     (project == "example" && id == "asset").then(|| original.clone())
                 })),
+                None,
             );
             let reader = env.media.unwrap();
             let mut live = [json!({"type":"video/quicktime","path":staged})];

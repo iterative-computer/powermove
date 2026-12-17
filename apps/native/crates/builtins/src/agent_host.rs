@@ -540,7 +540,7 @@ impl Drop for AgentCarry {
 pub(crate) struct AgentState {
     pub panel: Panel,
     pub runs: ProviderRuns,
-    media: crate::agent_reader::Runs,
+    pub(crate) media: crate::agent_reader::Runs,
     pub sends: VecDeque<Effect>,
     /// Subagent tasks and run watches (`agent_tasks`).
     pub tasks: crate::agent_tasks::Tasks,
@@ -912,7 +912,12 @@ pub fn run_effect(
                 })
                 .and_then(|launched| aero_checked(link, launched))
                 .and_then(|(mut environment, mut request)| {
-                    state.media.configure(&mut environment, &mut request, link.original.shared().clone());
+                    state.media.configure(
+                        &mut environment,
+                        &mut request,
+                        link.original.shared().clone(),
+                        None,
+                    );
                     request.prompt = if request.provider == Provider::Aero {
                         format!("{}{}", request.prompt, observation.0)
                     } else {
@@ -1068,7 +1073,7 @@ pub fn run_effect(
                         live,
                         images,
                         Box::new(move || {
-                            media.configure(&mut environment, &mut request, original);
+                            media.configure(&mut environment, &mut request, original, None);
                             launch::launch(&environment, request).map_err(Error::Host)
                         }),
                     )?;
