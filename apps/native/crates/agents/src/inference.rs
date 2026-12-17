@@ -25,12 +25,13 @@ use crate::aero::Live;
 use crate::edge::{Idle, Loopback, Net, NetRequest, STREAM_IDLE, fetch};
 use crate::launch::Environment;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Where Aero's calls live on the account's API origin.
 pub const PATH: &str = "/v2/aero";
+static FX_HISTORY_ORIGINS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// The account's billing state on its API origin.
 pub const BILLING: &str = "/v2/billing";
 /// The development switch's stand-in for Aero's API (debug builds only).
@@ -323,7 +324,7 @@ pub fn standing(env: &Environment) -> Standing {
         }
         Ok(BillingAnswer::Billing(billing)) if !billing.subscribed() => Standing::Free(billing),
         Ok(BillingAnswer::Billing(billing)) => match get(&format!("{PATH}/models")) {
-            Ok((200, body)) => match parse_models(&body) {
+            Ok((200, body)) => match catalogue(&body, &origin) {
                 Ok(models) => Standing::Ready { billing, models },
                 Err(_) => {
                     Standing::Unreachable("Aero couldn’t read its models from Powermove.".into())
@@ -499,7 +500,22 @@ fn calendar_day(iso: &str) -> Option<Day> {
 /// optionally with Powermove's `name`, `efforts`, `defaultEffort` and
 /// `context`. Ids come back in the catalogue's namespace (`pm/<id>`).
 pub fn parse_models(body: &[u8]) -> Result<Vec<Model>, String> {
+    models(&serde_json::from_slice(body).map_err(|_| "models is not JSON")?)
+}
+
+fn catalogue(body: &[u8], origin: &str) -> Result<Vec<Model>, String> {
     let value: Value = serde_json::from_slice(body).map_err(|_| "models is not JSON")?;
+    let entries = models(&value)?;
+    let mut origins = FX_HISTORY_ORIGINS.lock().unwrap();
+    if value["fxHistory"] == true {
+        origins.insert(origin.to_owned());
+    } else {
+        origins.remove(origin);
+    }
+    Ok(entries)
+}
+
+fn models(value: &Value) -> Result<Vec<Model>, String> {
     let level = |v: &Value| {
         v.as_str()
             .filter(|l| !l.is_empty() && l.len() <= 16 && l.bytes().all(|b| b.is_ascii_lowercase()))
@@ -680,6 +696,15 @@ pub fn live_in(
     effort: &str,
     thread: Option<&str>,
 ) -> Result<Live, String> {
+    for_thread(env, model, effort, thread).map(|(live, _)| live)
+}
+
+pub(crate) fn for_thread(
+    env: &Environment,
+    model: &str,
+    effort: &str,
+    thread: Option<&str>,
+) -> Result<(Live, bool), String> {
     let thread = thread
         .filter(|t| request_header_value(t))
         .map(|t| ("x-powermove-thread".to_owned(), t.to_owned()));
@@ -697,7 +722,8 @@ pub fn live_in(
     let client = client(env);
     let watched = account.clone();
     let fence = started.clone();
-    Ok(Live {
+    let fx_history = FX_HISTORY_ORIGINS.lock().unwrap().contains(&api);
+    let live = Live {
         provider: "aero".into(),
         configured: configured(&base, model, effort),
         model: model.into(),
@@ -731,7 +757,8 @@ pub fn live_in(
             headers.extend(thread.clone());
             Ok((origin.clone(), headers))
         }),
-    })
+    };
+    Ok((live, fx_history))
 }
 /// Why a thread's model can't run: it names none of the catalogue's.
 pub const CHOOSE: &str = "Choose a model for Aero from Powermove’s catalogue.";
@@ -1069,6 +1096,27 @@ mod tests {
         };
         assert!(live(&env, "pm/openai/gpt-6-sol", "").is_err());
         assert!(matches!(standing(&env), Standing::Unreachable(_)));
+    }
+
+    #[test]
+    fn only_the_worker_that_advertises_fx_history_uses_the_full_window() {
+        let origin = "http://127.0.0.1:54873";
+        let legacy = br#"{"data":[{"id":"openai/gpt-6.2-sol"}]}"#;
+        let current = br#"{"fxHistory":true,"data":[{"id":"openai/gpt-6.2-sol"}]}"#;
+        let window = || {
+            let model = crate::aero::Model::fake(|_| crate::aero::Reply::Hold);
+            let enabled = FX_HISTORY_ORIGINS.lock().unwrap().contains(origin);
+            crate::aero::Options::for_server(model, enabled).image_window
+        };
+        assert_eq!(window().images, 6);
+        catalogue(current, "http://127.0.0.1:54874").unwrap();
+        assert_eq!(window().images, 6);
+        catalogue(current, origin).unwrap();
+        assert_eq!(window(), Default::default());
+        catalogue(legacy, origin).unwrap();
+        assert_eq!(window().images, 6);
+        assert_eq!(window().bytes, 8 << 20);
+        catalogue(legacy, "http://127.0.0.1:54874").unwrap();
     }
 
     #[test]

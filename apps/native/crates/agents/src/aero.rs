@@ -406,6 +406,13 @@ impl Options {
             ..Self::development()
         }
     }
+    pub(crate) fn for_server(model: Model, fx_history: bool) -> Self {
+        let mut options = Self::live(model);
+        if !fx_history {
+            options.image_window = images::WINDOW;
+        }
+        options
+    }
 }
 
 /// Whether a thread's Aero session folder holds a conversation: the core's
@@ -1062,7 +1069,7 @@ fn drive(
     let (attached_lines, attached) = images::attach(writer.folder(), &request.images);
     let image_scope = scope.to_path_buf();
     let image_writer = writer.clone();
-    let mut budget = if options.model.provider().is_empty() {
+    let mut budget = if options.image_window == images::WINDOW {
         images::Budget::new(attached.len())
     } else {
         images::Budget::provider()
@@ -1966,7 +1973,7 @@ mod limits_tests {
             }
         }
         #[derive(Debug, Default)]
-        struct Cloud(std::sync::Mutex<Vec<usize>>);
+        struct Cloud(std::sync::Mutex<Vec<usize>>, AtomicBool);
         impl Net for Cloud {
             fn stream(
                 &self,
@@ -1976,11 +1983,9 @@ mod limits_tests {
             ) -> Result<(), String> {
                 let mut seen = self.0.lock().unwrap();
                 let i = seen.len();
-                seen.push(
-                    String::from_utf8_lossy(request.body)
-                        .matches("data:image/png;base64,")
-                        .count(),
-                );
+                let body = String::from_utf8_lossy(request.body);
+                seen.push(body.matches("data:image/png;base64,").count());
+                self.1.store(body.contains("2000 per side"), Ordering::SeqCst);
                 let (delta, reason) = if i < 24 {
                     let args = json!({"op":"run","args":{"script":format!("await pm.watch('clip-{i}');"),"view":true}});
                     (
@@ -2026,6 +2031,13 @@ mod limits_tests {
                 credentials: Arc::new(|_| Ok(("https://cloud.test".into(), vec![]))),
             });
             let mut request = aero_request(run, run, dir.clone());
+            if run == "continue" {
+                let mut wide = synthetic_png(0, 2000);
+                wide[16..20].copy_from_slice(&3001u32.to_be_bytes());
+                let attachment = dir.join("wide.png");
+                std::fs::write(&attachment, wide).unwrap();
+                request.images.push(attachment.to_string_lossy().into_owned());
+            }
             request.model = Some(format!("pm/{name}"));
             request.effort = Some("high".into());
             let result = finish_run(start(
@@ -2043,6 +2055,7 @@ mod limits_tests {
             }
         }
         let seen = cloud.0.lock().unwrap();
+        assert!(cloud.1.load(Ordering::SeqCst));
         assert_eq!(
             *seen,
             (0..=24).map(|n| n * 3).chain([72]).collect::<Vec<_>>()

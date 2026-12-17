@@ -58,7 +58,10 @@ before the page loads.
 ## Models
 
 `GET /v2/aero/models` →
-`{"data": [{"id", "name", "efforts", "defaultEffort", "context", "default"?}]}`.
+`{"fxHistory": true, "data": [{"id", "name", "efforts", "defaultEffort", "context", "default"?}]}`.
+The app uses FX's full image window only after this origin advertises
+`fxHistory`; absent that capability it uses the older six-image window
+and fourteen-image turn budget.
 Ids look like `openai/<model>` or `anthropic/<model>`; send the id back as
 `model`.
 

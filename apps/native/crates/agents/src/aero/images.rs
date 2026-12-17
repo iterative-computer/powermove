@@ -10,13 +10,13 @@ use pm_aero_core::{ImageWindow, journal::SessionFolder};
 use serde_json::Value;
 use std::path::Path;
 
-/// Older development and replay fixtures use a smaller window than libfx.
+/// Compatibility window for older Workers that trim the image prefix.
 pub const WINDOW: ImageWindow = ImageWindow {
     images: 6,
     bytes: 8 << 20,
 };
 
-/// Per-turn allowance for the development window.
+/// Per-turn allowance alongside the six images already open.
 pub const TURN_IMAGES: usize = 14;
 
 /// The most images one result opens: the core's limits for one tool

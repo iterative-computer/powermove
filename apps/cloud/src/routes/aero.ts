@@ -33,6 +33,7 @@ export const aero = new Hono<Env>()
     if (!c.var.session) throw new V2Error(401, 'unauthorized');
     const pricing = pricingOf(c.env);
     return c.json({
+      fxHistory: true,
       data: MODELS.filter(model => priced(pricing, model)).map(model => ({ id: model.id, name: model.name, efforts: model.efforts, defaultEffort: model.defaultEffort, context: model.context, ...(model.default && { default: true }) })),
     });
   })
