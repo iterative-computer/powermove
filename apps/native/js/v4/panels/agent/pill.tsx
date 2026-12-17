@@ -70,6 +70,12 @@ export function turnPhase(s: Snapshot, n: NativeFacts, starting: boolean): strin
   }
 }
 
+/** Who went quiet, named as a failed turn names it ("Codex"): the
+ * catalogue's name for the provider, else the provider's own. */
+function who(s: Snapshot): string {
+  return s.catalog.providers.find(([id]) => id === s.settings.provider)?.[1] || providerName(s.settings.provider);
+}
+
 /** The pill for this moment, or none: `shown` is whether the turn has
  * worked long enough to show it, `away` whether the person scrolled up,
  * `turnMs` the turn's age since it was sent (the run's own clock when
@@ -87,7 +93,7 @@ export function pillState(
   const running = s.runId !== null || starting;
   if (running && s.stalled) {
     return {
-      label: `No reply from ${providerName(s.settings.provider)} for ${workDuration(s.stalled.silentMs)}`,
+      label: `No reply from ${who(s)} for ${workDuration(s.stalled.silentMs)}`,
       detail: "The connection may have dropped. Your edits so far are safe.",
       tone: "warning",
       lead: "clock",

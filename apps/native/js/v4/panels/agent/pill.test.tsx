@@ -190,3 +190,12 @@ test("the clock counts from the send, before the provider takes the run (PMV-11)
     "Starting · 16s",
   );
 });
+test("a stall names the provider as a failed turn does, by the catalogue's name (PMV-11)", () => {
+  const p = fixture();
+  p.snapshot.runId = "run";
+  p.snapshot.stalled = { silentMs: 23_000 };
+  p.snapshot.catalog.providers = [["chatgpt", "Codex"]];
+  expect(pillState(p.snapshot, p.native, { starting: false, shown: true, away: false })?.label).toBe(
+    "No reply from Codex for 23s",
+  );
+});
