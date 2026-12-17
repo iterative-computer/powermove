@@ -5883,10 +5883,6 @@ impl TimelineSurface {
             rows.push(row);
             at
         };
-        let preset_index = matches!(context, MenuContext::Track { .. }).then_some(ids.len());
-        if preset_index.is_some() {
-            host_row(&mut rows, serde_json::json!({"id":"saveAnimationPreset","label":"Save Animation Preset…"}));
-        }
         let gap_index = if track_gap.is_some() {
             let at = host_row(
                 &mut rows,
@@ -5932,21 +5928,6 @@ impl TimelineSurface {
                             Err(err) => s.delegate.report(err.to_string(), cx),
                             _ => {}
                         }
-                    });
-                    return;
-                }
-                if index.is_some() && index == preset_index && matches!(context, MenuContext::Track { .. }) {
-                    let _ = weak.update(cx, |s, cx| {
-                        s.delegate.run(
-                            "saveAnimationPreset",
-                            match &context {
-                                MenuContext::Track { layer, channel } => {
-                                    vec![serde_json::json!({"layer":layer,"properties":[channel]})]
-                                }
-                                _ => vec![],
-                            },
-                            cx,
-                        )
                     });
                     return;
                 }

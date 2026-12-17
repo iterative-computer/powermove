@@ -189,6 +189,7 @@ pub struct Environment {
     /// The API or local model connection (Settings › Accounts), when the app has one.
     pub compatible: Option<std::sync::Arc<dyn compatible::ChatHost>>,
     pub aero: Option<crate::aero::Launcher>,
+    pub media: Option<crate::media::Reader>,
     /// The Powermove account Aero runs on (the app's Cloud session).
     pub powermove: Option<std::sync::Arc<dyn crate::inference::PowermoveAccount>>,
     /// The Keychain, for Providers' credentials (the app's).
@@ -220,6 +221,7 @@ impl Environment {
             composition_tools,
             compatible: None,
             aero: None,
+            media: None,
             powermove: None,
             secrets: None,
             net: None,
@@ -520,12 +522,20 @@ pub fn launch_prepared(
     // A skill chosen from the composer's menu is pinned where the host builds
     // the request from the person's words, never here, where a prompt may
     // carry what a task or a check returned.
+    // Only Aero's GPT-6.3 Astra reads footage natively (video_read); every
+    // other run watches and hears it with pm.watch (agent/instructions.md).
+    let reads_media = request.provider == Provider::Aero
+        && environment.media.is_some()
+        && crate::media::supported(request.model.as_deref());
     let prepare = |prompt: &str| {
         let mut prompt = prompt.to_owned();
+        if reads_media {
+            prompt.push_str(crate::media::AERO_GUIDANCE);
+        }
         if !request.files.is_empty() {
             prompt = format!(
                 "{prompt}\n\nATTACHED FILES\n{}",
-                Value::Array(request.files.clone())
+                crate::media::prompt_files(&request.files)
             );
         }
         // Aero carries its own instructions (aero/instructions.md): this brief
@@ -577,7 +587,9 @@ pub fn launch_prepared(
             Some(model) => {
                 let effort = request.effort.as_deref().unwrap_or("");
                 let model = crate::inference::live_in(environment, model, effort, Some(&id))?;
-                crate::aero::Options::live(crate::aero::Model::live(model))
+                crate::aero::Options::live(
+                    crate::aero::Model::live(model).with_media(environment.media.clone()),
+                )
             }
             None => return Err(crate::inference::CHOOSE.into()),
         };
@@ -1282,6 +1294,7 @@ mod exec_reply_tests {
             composition_tools: vec![],
             compatible: None,
             aero: None,
+            media: None,
             powermove: None,
             secrets: None,
             net: None,

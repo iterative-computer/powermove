@@ -724,6 +724,15 @@ impl Controller {
         let profile = self.mcp.profile.clone();
         let (environment, open) =
             agent_environment(environment, crate::cloud::aero_account(cx), switch, profile);
+        // Resolve only current assets through the same original-media catalogue as MCP.
+        let media_kernel = self.kernel.clone();
+        let cache = crate::media::cache_root(&self.mcp.profile);
+        runtime.set_agent_original(Arc::new(move |project, asset| {
+            let published = media_kernel.published(project)?;
+            published.snapshot.root()?.get("assets")?.get(asset)?;
+            crate::media::for_session(&published.snapshot, &published.media, published.path.as_deref(), &cache)
+                .ok()?.catalog.originals.remove(asset)
+        }));
         runtime.set_agent_environment(environment, open);
         let observation_kernel = self.kernel.clone();
         runtime.set_agent_media_preview(Arc::new(crate::media_thumbs::reply_preview));
@@ -890,6 +899,14 @@ impl Controller {
             }
             for (name, args) in run {
                 self.host.borrow().send_command(&name, args);
+            }
+            // Made from dropped files: they import now.
+            if !shown {
+                drop(crate::new_from_media::take(project));
+            } else if crate::new_from_media::waiting(project) {
+                self.host
+                    .borrow()
+                    .send_command("importNewProjectMedia", vec![]);
             }
             if shown && std::mem::take(&mut self.workspace_after_open) {
                 self.host.borrow().send_command("bringWorkspace", vec![]);

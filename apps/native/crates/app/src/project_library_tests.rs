@@ -570,3 +570,42 @@ impl gpui::Render for Backed {
             .child(self.view.clone())
     }
 }
+
+/// Files held over Home say what letting go does, and the project made from
+/// them waits for its window with them.
+#[::core::prelude::v1::test]
+fn files_dropped_on_home_start_a_project_that_holds_them() {
+    let fixture = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx, log) = open(&mut cx, &fixture);
+    let clip = PathBuf::from("/footage/Second Film.mp3");
+    cx.simulate_event(FileDropEvent::Entered {
+        position: point(px(400.), px(300.)),
+        paths: ExternalPaths([clip.clone()].into_iter().collect()),
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-drop-target").is_some());
+    cx.simulate_event(FileDropEvent::Exited);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("home-drop-target").is_none());
+    assert_eq!(drop_label(&[clip.clone()]), "Drop to start a project with Second Film.mp3");
+    assert_eq!(
+        drop_label(&[clip.clone(), "/a/Cut.PMV".into()]),
+        "Drop to open Cut.PMV"
+    );
+
+    let values = crate::library_surface::form::NewProject {
+        name: "Second Film".into(),
+        format: default_format(),
+        output: crate::library_surface::form::ProjectOutput::Sdr,
+        mastering_peak: crate::library_surface::form::DEFAULT_MASTERING_PEAK,
+    };
+    let media = crate::new_from_media::Media { paths: vec![clip.clone()], received: None };
+    view.update(cx, |v, cx| v.create_from(values, media, cx));
+    settle(&view, cx, |v| !v.controller.busy());
+    assert!(log.borrow().contains(&"opened Second Film 2".to_owned()), "{:?}", log.borrow());
+    let made = crate::new_from_media::only_waiting().expect("the files wait for their project");
+    assert!(fixture.actor.handle().published(&made).is_some());
+    assert_eq!(crate::new_from_media::take(&made).unwrap().paths, [clip]);
+    fixture.actor.shutdown();
+}

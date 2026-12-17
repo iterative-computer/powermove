@@ -7,8 +7,10 @@
      (priced in case a provider reports one; Aero never asks for it).
    - long: a tier for requests whose input (cache reads and writes included) is over `above` tokens, priced at it
      in full.
-   Every catalogue model must be priced; anything else makes the pricing unusable: Aero (/v2/aero) then answers 503
-   `misconfigured`, and the rest of the Worker shows credit figures as zero. */
+   A pricing that doesn't parse is unusable: Aero (/v2/aero) then answers 503 `misconfigured`, and the rest of the
+   Worker shows credit figures as zero. A catalogue model the pricing leaves out is only unavailable itself (logged
+   by id): /v2/aero/models leaves it out and a request for it is refused 400 `unknown_model`, so adding a model to
+   the catalogue before its price is in the secret never takes the others down. */
 import { z } from 'zod';
 import { type AeroModel, MODELS, type Metered } from './catalogue';
 import { V2Error } from '../v2-error';
@@ -21,7 +23,7 @@ const PricingJson = z.object({
   version: z.string().min(1).max(200),
   creditNanoUsd: z.number().int().positive(),
   models: z.record(z.string(), ModelPrice),
-}).strict().refine(pricing => MODELS.every(model => pricing.models[model.id] !== undefined), 'a catalogue model has no price');
+}).strict();
 export type Price = z.infer<typeof Price>;
 export type Pricing = z.infer<typeof PricingJson>;
 
@@ -34,6 +36,8 @@ export function parsePricing(raw: string | undefined): Pricing | null {
     try { value = JSON.parse(raw); } catch { value = null; }
     const result = PricingJson.safeParse(value);
     parsed.set(raw, result.success ? result.data : null);
+    const unpriced = result.success ? MODELS.filter(model => !priced(result.data, model)).map(model => model.id) : [];
+    if (unpriced.length) console.error('AERO_PRICING has no price for', unpriced.join(', '));
   }
   return parsed.get(raw)!;
 }
@@ -58,7 +62,10 @@ export function pricingOf(env: CloudflareBindings): Pricing {
 /** USD per million tokens is micro-USD per token; a thousand times that is nano-USD per token, a whole number. */
 const nano = (usdPerMillion: number) => Math.round(usdPerMillion * 1000);
 
-/** The tier a request with `input` tokens of input (cache included) is priced at. */
+/** Whether `model` has a price (an unpriced catalogue model is unavailable). */
+export const priced = (pricing: Pricing, model: AeroModel): boolean => pricing.models[model.id] !== undefined;
+
+/** The tier a request with `input` tokens of input (cache included) is priced at. The model must be priced. */
 export function tier(pricing: Pricing, model: AeroModel, input: number): Price {
   const price = pricing.models[model.id]!;
   return price.long && input > price.long.above ? price.long : price;

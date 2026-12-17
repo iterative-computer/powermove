@@ -62,6 +62,41 @@ before the page loads.
 Ids look like `openai/<model>` or `anthropic/<model>`; send the id back as
 `model`.
 
+Deploy order for GPT-6.3 Astra: add `openai/gpt-6.3-astra` and its
+long-context tier to the production `AERO_PRICING` secret, then deploy the
+Worker, then ship the Mac app. A catalogue model the secret doesn't price is
+unavailable by itself: `/v2/aero/models` leaves it out and a request for it
+answers 400 `unknown_model`, while the other models, billing and
+transcription keep working (the Worker logs the unpriced ids). So a Worker
+deployed before the price only hides Astra. A Mac app released before the
+Worker never lists Astra in Aero, since the picker reads `/v2/aero/models`.
+The test and local development prices are fixtures.
+
+## Client-side video and audio on Mac
+
+For GPT-6.3 Astra the app sends `video_ids` for attached videos. The
+`read_media` function also opens a project asset by ID. When the source is
+video, the next request includes its ID. The Worker sends
+`input_video_reference` and OpenAI’s [native video_read tool](https://developers.openai.com/api/docs/guides/tools-video-understanding)
+with `execution: "client"`. The original file stays on the Mac.
+
+The SDK exposes native metadata and read calls in raw stream events. The
+Worker carries each completed item through the desktop’s Chat Completions
+loop as `pm_video`. This internal function is removed before provider
+dispatch. The Worker restores the native call, including compression, and
+pairs its output by call ID. The desktop returns source metadata or the
+requested timestamped frames and audio. It crops before resizing, stops at
+the end of the source and returns a diagnostic for unsupported reads.
+Each read allows 30 seconds, 16 frames and 2048 pixels per side. Ask for
+shorter ranges or smaller frames when a read exceeds the limits.
+
+Aero keeps the four most recent media results in memory for that run.
+Only text enters the tool journal. Expired video reads replay as diagnostics.
+Video frames share the request’s image budget. For audio the desktop sends
+mono PCM16 at 16 kHz. The Worker builds WAV for video reads and inline
+`input_audio` for standalone audio. The meter reserves credits based on
+image dimensions and audio duration before dispatch and settles from usage.
+
 ## Chat completions
 
 `POST /v2/aero/chat/completions`: OpenAI Chat Completions with `stream: true`, the

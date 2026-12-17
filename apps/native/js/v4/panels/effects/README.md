@@ -2,7 +2,7 @@
 
 ## Customizing a fork
 
-Call `fork_builtin_extension` with `{"id":"fxbrowser"}` to copy this panel into your extension staging directory. Edit panel.tsx and preset-sheet.tsx (browser, search, filter, rows and presets); wire changes through the model and existing commands.
+Call `fork_builtin_extension` with `{"id":"fxbrowser"}` to copy this panel into your extension staging directory. Edit panel.tsx (browser, search, filter, rows and presets); wire changes through the model and existing commands.
 Use Powermove design tokens for styles, not literal colors or dimensions. Keep `mount.tsx` as the entry and use the shipped `powermove/*` runtime modules; they provide the same exports as the original panel.
 Do not edit `.forked-from/` (the rebase baseline). Call `publish_extensions` with `{"extensions":[{"id":"fxbrowser-fork","action":"created","summary":"Customize panel"}]}` to replace the built-in, or action `updated` for later edits. The panel ID and host data remain the same.
 

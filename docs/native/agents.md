@@ -384,8 +384,20 @@ span and packs it. The app's `EngineHook::sound` (`span_sound` in
   read, and from a sign-out or a new sign-in until it is read again, a
   model that hears by name gets the sound and the transcript, as Codex's
   default does, since Codex's run may be without that list too.
-  Claude models and the API-connected link take no sound, and Aero passes none
-  until the cloud's Astra route ships (`AERO_SOUND`). A client Powermove
+  Claude models and the API-connected link take no sound. Aero carries no
+  watch's sound (`AERO_SOUND`): its GPT-6.3 Astra hears source footage in its
+  own media reads instead (`read_media` and `video_read`, see
+  [aero-inference.md](aero-inference.md)), and a watch of the edit hands it
+  what was said.
+- **One way per harness.** Codex (any model; GPT-6.3 Astra hears) and
+  Claude Code watch everything with `pm.watch`: the composition, a clip
+  where it plays, an imported file, an attached recording by its path.
+  Aero's GPT-6.3 Astra reads source footage, imported or attached, with
+  OpenAI's native `video_read` (opened by `read_media`, which also plays
+  audio files), and checks the edit as it plays with `pm.watch`
+  (`pm_agents::media::AERO_GUIDANCE` says so in its prompt). Only Aero's
+  Astra runs get the scoped reader (`agent_reader`), including subagents and
+  continuations, which also read the attachments their root was given. A client Powermove
   didn't launch is known by `initialize`'s `clientInfo`, which the stdio
   bridge forwards to the running app.
 - **What was said.** A model that doesn't hear, or may not (Codex on its own
@@ -481,6 +493,8 @@ No Electron code is pruned: its consumers still exist.
   access threads are kept, and a panel thread's next run resumes them (see
   Sessions above). Editor runs carry bounded history instead.
   Client RPC timeouts are 30 seconds; turn timeouts are one hour.
+  Codex sees and hears footage with `pm.watch` (below), the edit and its
+  sources alike, attachments by path; it gets no dynamic media tool.
 - `claude::Client` handles stream-json, structured results, streamed-tool updates,
   stream/full-message deduplication, retry and compaction housekeeping, stdio
   `can_use_tool`, `AskUserQuestion`, control cancellation and held approvals.
@@ -526,8 +540,8 @@ No Electron code is pruned: its consumers still exist.
   `Agent State/<safe-project>/threads/<thread>/session-v2[-provider]-<authority>.txt`
   spelling (ChatGPT omits the provider suffix). Replaced handles are archived.
 - `runtime` installs reviewed exact npm packages, never a mutable `latest` tag.
-  `bundled_pin` uses reviewed public npm archives: Codex 0.169.0 and Claude
-  2.1.280, both macOS architectures. The HTTPS adapter uses system curl, disables
+  `bundled_pin` uses reviewed public npm archives: Codex 0.178.0 and Claude
+  2.1.334, both macOS architectures. The HTTPS adapter uses system curl, disables
   curl configuration, supplies no auth and streams downloads. SHA-512 SRI,
   metadata/version and tar header/path checks precede native executable probing.
   The native vendor tree retains code-mode/voice helpers, the search

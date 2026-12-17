@@ -13,6 +13,7 @@
    bun scripts/ai-simulator.ts [--port 4010]
    AERO_OPENAI_BASE_URL=http://localhost:4010/openai/v1  AERO_ANTHROPIC_BASE_URL=http://localhost:4010/anthropic/v1
    ELEVENLABS_BASE_URL=http://localhost:4010/elevenlabs */
+import { pcmBytes } from '../src/aero/audio';
 import { streamInfo } from '../src/transcribe/flac';
 
 export interface SimulatorRequest { provider: 'openai' | 'anthropic'; body: Record<string, any>; headers: Record<string, string> }
@@ -21,7 +22,7 @@ export interface SimulatorRequest { provider: 'openai' | 'anthropic'; body: Reco
     streams the start and some text, then an error event; 'cut' streams the start and some text, then ends; 'failed'
     ends an OpenAI response with response.failed carrying partial usage; 'cut-after-delta' ends an Anthropic
     stream after its message_delta, before message_stop; 'stall' goes silent after its first text for 30 s. */
-export interface Script { start?: Record<string, unknown>; delta?: Record<string, unknown>; usage?: Record<string, unknown>; fail?: 'http' | 'http500' | 'http429' | 'error' | 'cut' | 'failed' | 'cut-after-delta' | 'stall' }
+export interface Script { videoCalls?: Record<string, unknown>[]; start?: Record<string, unknown>; delta?: Record<string, unknown>; usage?: Record<string, unknown>; fail?: 'http' | 'http500' | 'http429' | 'error' | 'cut' | 'failed' | 'cut-after-delta' | 'stall' }
 export interface Simulator {
   url: string;
   requests: SimulatorRequest[];
@@ -45,7 +46,29 @@ export const SCRIBE_WORDS = ['Okay,', 'um,', 'so', 'this', 'is', 'the', 'the', '
 
 const encoder = new TextEncoder();
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-/** The simulator's token count: a token per four characters of JSON. */
+/** Count PCM by duration and ordinary JSON at one token per four characters. */
+function openaiTokens(body: Record<string, any>) {
+  let audio = 0;
+  const input = Array.isArray(body.input) ? body.input.map(item => {
+    if (item?.type === 'video_read_call_output' && typeof item.output === 'object') {
+      const url = item.output.audio?.audio_url;
+      if (url) audio += Math.ceil((atob(url.split(',')[1]).length - 44) / 1600);
+      return { ...item, output: {} };
+    }
+    if (item?.type !== 'function_call_output' || !Array.isArray(item.output)) return item;
+    return { ...item, output: item.output.map((part: any) => {
+      if (part?.type !== 'input_audio' || typeof part.audio_url !== 'string') return part;
+      audio += Math.ceil(pcmBytes(part.audio_url.split(',')[1] ?? '') / 1600);
+      return { ...part, audio_url: '' };
+    }) };
+  }) : body.input;
+  return tokens([body.instructions, input, body.tools]) + audio;
+}
+
+/** A JPEG's header alone: its SOF0 says the pixel size (for tests that only read dimensions). */
+export function jpegHeader(width: number, height: number): Uint8Array {
+  return new Uint8Array([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, height >> 8, height & 0xff, width >> 8, width & 0xff, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9]);
+}
 export const tokens = (value: unknown) => Math.max(1, Math.ceil(JSON.stringify(value ?? '').length / 4));
 
 function lastUserText(messages: any[]): string {
@@ -114,7 +137,7 @@ export function startAiSimulator(options: { port?: number } = {}): Simulator {
       request.headers.forEach((value, key) => { headers[key] = value; });
       if (url.pathname === '/openai/v1/responses/input_tokens') {
         counts.push({ provider: 'openai', body, headers });
-        return Response.json({ object: 'response.input_tokens', input_tokens: Math.floor(tokens([body.instructions, body.input, body.tools]) * simulator.countScale) });
+        return Response.json({ object: 'response.input_tokens', input_tokens: Math.floor(openaiTokens(body) * simulator.countScale) });
       }
       if (url.pathname === '/anthropic/v1/messages/count_tokens') {
         counts.push({ provider: 'anthropic', body, headers });
@@ -160,7 +183,7 @@ export function startAiSimulator(options: { port?: number } = {}): Simulator {
     const input: any[] = Array.isArray(body.input) ? body.input : [];
     const lastIsToolResult = input.at(-1)?.type === 'function_call_output';
     const { slow, toolName, pieces, reasoning } = plan(input, body.tools, lastIsToolResult);
-    const inputTokens = tokens([body.instructions, body.input, body.tools]);
+    const inputTokens = openaiTokens(body);
     const key = body.prompt_cache_key ? `openai:${body.prompt_cache_key}` : null;
     const cached = key && seenThreads.has(key) ? Math.floor(inputTokens * 0.8 / 64) * 64 : 0;
     if (key) seenThreads.add(key);
@@ -207,6 +230,10 @@ export function startAiSimulator(options: { port?: number } = {}): Simulator {
         out('response.function_call_arguments.done', { item_id: fid, output_index: index, arguments: args });
         out('response.output_item.done', { output_index: index, item: { type: 'function_call', id: fid, call_id: callId, name: toolName, arguments: args, status: 'completed' } });
         outputTokens += 10;
+      }
+      for (const item of script.videoCalls ?? []) {
+        out('response.output_item.added', { output_index: index, item });
+        out('response.output_item.done', { output_index: index++, item });
       }
       if (script.fail === 'failed') { out('response.failed', { response: { id, object: 'response', created_at: created, model: body.model, status: 'failed', error: { code: 'server_error', message: 'scripted failure' }, usage: { input_tokens: 3, input_tokens_details: { cached_tokens: 0 }, output_tokens: 2, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 5 } } }); return; }
       out('response.completed', { response: { id, object: 'response', created_at: created, model: body.model, status: 'completed', usage: script.usage ?? { input_tokens: inputTokens, input_tokens_details: { cached_tokens: cached }, output_tokens: outputTokens, output_tokens_details: { reasoning_tokens: body.reasoning?.effort && body.reasoning.effort !== 'none' ? 12 : 0 }, total_tokens: inputTokens + outputTokens } } });

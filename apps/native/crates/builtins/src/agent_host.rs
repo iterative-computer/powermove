@@ -39,6 +39,7 @@ pub(crate) struct AgentLink {
     pub(crate) files: Mutex<crate::agent_media::Files>,
     environment: Mutex<Option<Environment>>,
     capture: Mutex<Option<Arc<crate::agent_context::FrameCapture>>>,
+    pub original: Mutex<Option<Arc<crate::agent_reader::Original>>>,
     focus: Mutex<Value>,
     accounts: Mutex<Option<Arc<Accounts>>>,
     realms: Mutex<Vec<Realm>>,
@@ -66,6 +67,7 @@ impl Default for AgentLink {
             files: Mutex::default(),
             environment: Mutex::default(),
             capture: Mutex::default(),
+            original: Mutex::default(),
             focus: Mutex::default(),
             accounts: Mutex::default(),
             realms: Mutex::default(),
@@ -548,6 +550,7 @@ impl Drop for AgentCarry {
 pub(crate) struct AgentState {
     pub panel: Panel,
     pub runs: ProviderRuns,
+    pub(crate) media: crate::agent_reader::Runs,
     pub sends: VecDeque<Effect>,
     /// Subagent tasks and run watches (`agent_tasks`).
     pub tasks: crate::agent_tasks::Tasks,
@@ -602,6 +605,7 @@ impl AgentState {
         Self {
             panel,
             runs: ProviderRuns::default(),
+            media: Default::default(),
             sends: VecDeque::new(),
             tasks: Default::default(),
             completion: Default::default(),
@@ -1401,7 +1405,13 @@ pub(crate) fn dispatch_effect(
                     launch_request(state, environment, effect, text, settings, staged)
                 })
                 .and_then(|launched| aero_checked(link, launched))
-                .and_then(|(environment, mut request)| {
+                .and_then(|(mut environment, mut request)| {
+                    state.media.configure(
+                        &mut environment,
+                        &mut request,
+                        link.original.shared().clone(),
+                        None,
+                    );
                     let words = asked(&environment, text, attachments_of(effect));
                     request.prompt = if request.provider == Provider::Aero {
                         // A new conversation carries the thread so far, after
@@ -1577,7 +1587,7 @@ pub(crate) fn dispatch_effect(
                     .map_err(|e| {
                         Error::Host(format!("The agent's workspace could not be created: {e}"))
                     })?;
-                let (images, files) = lay_out_direction(
+                let (images, mut files) = lay_out_direction(
                     &directory
                         .join("attachments")
                         .join(safe(target.run.as_deref().ok_or(Error::Stale)?))
@@ -1588,6 +1598,7 @@ pub(crate) fn dispatch_effect(
                 let document = kernel
                     .published(&target.project)
                     .map_or(0, |p| p.snapshot.doc_id);
+                state.media.steer(target.run.as_deref().ok_or(Error::Stale)?, &mut files);
                 let told = directing(text, files, images, attachments, &target.project, document);
                 state
                     .runs
@@ -1605,7 +1616,7 @@ pub(crate) fn dispatch_effect(
             run.and_then(|run| state.runs.continued_request(run, text))
                 .and_then(|continued| {
                     let continued_effect = state.runs.continuation_effect(effect)?;
-                    let (environment, mut request) = aero_checked(
+                    let (mut environment, mut request) = aero_checked(
                         link,
                         launch_request(
                             state,
@@ -1622,7 +1633,7 @@ pub(crate) fn dispatch_effect(
                         EffectKind::Send { attachments, .. } => attachments.as_slice(),
                         _ => &[],
                     };
-                    let (images, files) = lay_out_direction(
+                    let (images, mut files) = lay_out_direction(
                         &request
                             .workspace
                             .join("attachments")
@@ -1636,6 +1647,7 @@ pub(crate) fn dispatch_effect(
                     let document = kernel
                         .published(&effect.target.project)
                         .map_or(0, |p| p.snapshot.doc_id);
+                    state.media.steer(effect.target.run.as_deref().ok_or(Error::Stale)?, &mut files);
                     let told = directing(
                         text,
                         files,
@@ -1672,6 +1684,8 @@ pub(crate) fn dispatch_effect(
                         completion: state.completion.original_of(&kept.run),
                         tasks: state.tasks.request_of(&kept.run),
                     };
+                    let original = link.original.shared().clone();
+                    let media = state.media.clone();
                     let restarted = state.runs.steer(
                         &mut state.panel,
                         &mut store,
@@ -1679,6 +1693,7 @@ pub(crate) fn dispatch_effect(
                         now(),
                         told,
                         Box::new(move || {
+                            media.configure(&mut environment, &mut request, original, None);
                             relaunch_directed(&environment, request, &restart_memory, &project)
                         }),
                     )?;
