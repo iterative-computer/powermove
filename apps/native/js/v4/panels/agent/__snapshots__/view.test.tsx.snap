@@ -47423,13 +47423,12 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "id": 100,
       "input": null,
       "listeners": {},
-      "parent": 99,
+      "parent": 96,
       "props": {
-        "role": "presentation",
         "style": {
-          "flexShrink": 0,
-          "width": {
-            "token": "metrics.symbol_inline",
+          "flexGrow": 1,
+          "minWidth": {
+            "token": "metrics.gap",
           },
         },
       },
@@ -47443,16 +47442,17 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "id": 101,
       "input": null,
       "listeners": {},
-      "parent": 99,
+      "parent": 96,
       "props": {
         "style": {
           "color": {
             "token": "colors.muted",
           },
-          "flexShrink": 1,
+          "flexShrink": 0,
           "fontSize": {
             "token": "typography.body",
           },
+          "fontVariantNumeric": "tabular-nums",
           "lineHeight": {
             "token": "typography.reading_leading",
           },
@@ -47468,13 +47468,13 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "listeners": {},
       "parent": 101,
       "props": {},
-      "text": "Added · Blur",
+      "text": "0:00–0:03",
       "type": "text",
     },
     "103": {
       "children": [
         104,
-        111,
+        108,
       ],
       "id": 103,
       "input": null,
@@ -47535,8 +47535,6 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "children": [
         105,
         106,
-        108,
-        109,
       ],
       "id": 104,
       "input": null,
@@ -47624,16 +47622,23 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "type": "text",
     },
     "108": {
-      "children": [],
+      "children": [
+        109,
+        110,
+        112,
+        113,
+      ],
       "id": 108,
       "input": null,
       "listeners": {},
-      "parent": 104,
+      "parent": 103,
       "props": {
         "style": {
-          "flexGrow": 1,
-          "minWidth": {
-            "token": "metrics.gap",
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "gap": {
+            "token": "metrics.text_padding",
           },
         },
       },
@@ -47641,30 +47646,22 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "type": "div",
     },
     "109": {
-      "children": [
-        110,
-      ],
+      "children": [],
       "id": 109,
       "input": null,
       "listeners": {},
-      "parent": 104,
+      "parent": 108,
       "props": {
+        "role": "presentation",
         "style": {
-          "color": {
-            "token": "colors.muted",
-          },
           "flexShrink": 0,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "fontVariantNumeric": "tabular-nums",
-          "lineHeight": {
-            "token": "typography.reading_leading",
+          "width": {
+            "token": "metrics.symbol_inline",
           },
         },
       },
       "text": "",
-      "type": "text",
+      "type": "div",
     },
     "11": {
       "children": [
@@ -47694,49 +47691,54 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "type": "div",
     },
     "110": {
-      "children": [],
+      "children": [
+        111,
+      ],
       "id": 110,
       "input": null,
       "listeners": {},
-      "parent": 109,
-      "props": {},
-      "text": "0:20–0:23",
-      "type": "text",
-    },
-    "111": {
-      "children": [
-        112,
-        113,
-      ],
-      "id": 111,
-      "input": null,
-      "listeners": {},
-      "parent": 103,
+      "parent": 108,
       "props": {
         "style": {
-          "alignItems": "center",
-          "display": "flex",
-          "flexDirection": "row",
-          "gap": {
-            "token": "metrics.text_padding",
+          "color": {
+            "token": "colors.muted",
           },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
         },
       },
       "text": "",
-      "type": "div",
+      "type": "text",
+    },
+    "111": {
+      "children": [],
+      "id": 111,
+      "input": null,
+      "listeners": {},
+      "parent": 110,
+      "props": {},
+      "text": "Added",
+      "type": "text",
     },
     "112": {
       "children": [],
       "id": 112,
       "input": null,
       "listeners": {},
-      "parent": 111,
+      "parent": 108,
       "props": {
-        "role": "presentation",
         "style": {
-          "flexShrink": 0,
-          "width": {
-            "token": "metrics.symbol_inline",
+          "flexGrow": 1,
+          "minWidth": {
+            "token": "metrics.gap",
           },
         },
       },
@@ -47750,16 +47752,17 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "id": 113,
       "input": null,
       "listeners": {},
-      "parent": 111,
+      "parent": 108,
       "props": {
         "style": {
           "color": {
             "token": "colors.muted",
           },
-          "flexShrink": 1,
+          "flexShrink": 0,
           "fontSize": {
             "token": "typography.body",
           },
+          "fontVariantNumeric": "tabular-nums",
           "lineHeight": {
             "token": "typography.reading_leading",
           },
@@ -47775,7 +47778,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "listeners": {},
       "parent": 113,
       "props": {},
-      "text": "Added",
+      "text": "0:20–0:23",
       "type": "text",
     },
     "115": {
@@ -51080,7 +51083,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "91": {
       "children": [
         92,
-        99,
+        96,
       ],
       "id": 91,
       "input": null,
@@ -51141,8 +51144,6 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "children": [
         93,
         94,
-        96,
-        97,
       ],
       "id": 92,
       "input": null,
@@ -51230,64 +51231,13 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "type": "text",
     },
     "96": {
-      "children": [],
-      "id": 96,
-      "input": null,
-      "listeners": {},
-      "parent": 92,
-      "props": {
-        "style": {
-          "flexGrow": 1,
-          "minWidth": {
-            "token": "metrics.gap",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "97": {
       "children": [
+        97,
         98,
-      ],
-      "id": 97,
-      "input": null,
-      "listeners": {},
-      "parent": 92,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.muted",
-          },
-          "flexShrink": 0,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "fontVariantNumeric": "tabular-nums",
-          "lineHeight": {
-            "token": "typography.reading_leading",
-          },
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
-    "98": {
-      "children": [],
-      "id": 98,
-      "input": null,
-      "listeners": {},
-      "parent": 97,
-      "props": {},
-      "text": "0:00–0:03",
-      "type": "text",
-    },
-    "99": {
-      "children": [
         100,
         101,
       ],
-      "id": 99,
+      "id": 96,
       "input": null,
       "listeners": {},
       "parent": 91,
@@ -51303,6 +51253,62 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       },
       "text": "",
       "type": "div",
+    },
+    "97": {
+      "children": [],
+      "id": 97,
+      "input": null,
+      "listeners": {},
+      "parent": 96,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "flexShrink": 0,
+          "width": {
+            "token": "metrics.symbol_inline",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "98": {
+      "children": [
+        99,
+      ],
+      "id": 98,
+      "input": null,
+      "listeners": {},
+      "parent": 96,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "99": {
+      "children": [],
+      "id": 99,
+      "input": null,
+      "listeners": {},
+      "parent": 98,
+      "props": {},
+      "text": "Added · Blur",
+      "type": "text",
     },
   },
   "ops": [
@@ -51705,7 +51711,11 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "setText",
     "insertBefore",
     "insertBefore",
+    "insertBefore",
     "create",
+    "setProps",
+    "create",
+    "setProps",
     "setProps",
     "insertBefore",
     "create",
@@ -51714,11 +51724,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "setText",
     "insertBefore",
     "insertBefore",
-    "insertBefore",
     "create",
-    "setProps",
-    "create",
-    "setProps",
     "setProps",
     "insertBefore",
     "create",
@@ -51748,7 +51754,11 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "setText",
     "insertBefore",
     "insertBefore",
+    "insertBefore",
     "create",
+    "setProps",
+    "create",
+    "setProps",
     "setProps",
     "insertBefore",
     "create",
@@ -51757,11 +51767,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "setText",
     "insertBefore",
     "insertBefore",
-    "insertBefore",
     "create",
-    "setProps",
-    "create",
-    "setProps",
     "setProps",
     "insertBefore",
     "create",

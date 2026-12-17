@@ -226,19 +226,19 @@ function ChangeLine({ card, r, send }: { key?: string; card: ChangeCard; r: Chan
         borderRadius: t("metrics.inner_radius"),
       }}
     >
-      {/* The layer and when, on one line; what changed reads whole on its
-          own line under the name, so a narrow dock cuts neither. */}
+      {/* The layer's name has its line to itself; what changed and when
+          read under it, so a narrow dock cuts neither. */}
       <div style={{ ...row, gap: t("metrics.text_padding") }}>
         <Swatch label={r.label} />
         <text style={{ ...ink, ...shrink, fontWeight: t("typography.medium_weight") }}>
           {r.name}
         </text>
-        <div style={{ flexGrow: 1, minWidth: t("metrics.gap") }} />
-        <text style={{ ...muted, ...numbers, flexShrink: 0 }}>{range(r)}</text>
       </div>
       <div style={{ ...row, gap: t("metrics.text_padding") }}>
         <div role="presentation" style={{ width: t("metrics.symbol_inline"), flexShrink: 0 }} />
-        <text style={{ ...muted, flexShrink: 1 }}>{sentence(words)}</text>
+        <text style={{ ...muted, ...shrink }}>{sentence(words)}</text>
+        <div style={{ flexGrow: 1, minWidth: t("metrics.gap") }} />
+        <text style={{ ...muted, ...numbers, flexShrink: 0 }}>{range(r)}</text>
       </div>
     </div>
   );
