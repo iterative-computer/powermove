@@ -351,13 +351,15 @@ test("the thread picker lists threads with their state, switches, and offers New
   ).toContain("Ask which title to add");
   await root.drive(picker.id, "click");
   await Promise.resolve();
-  // The working thread leads (PMV-11).
+  // The working thread leads (PMV-11); it's the composer's own searchable
+  // picker, and each thread's row deletes from its hover trashcan.
+  expect(asked[0]).toMatchObject({ picker: "threads", search: true });
   expect(asked[0]!.options.map((o) => o.label)).toEqual([
     "New Thread",
     "Make the headline · Working…",
     "Ask which title to add",
-    "Delete Thread…",
   ]);
+  expect(asked[0]!.options.map((o) => o.deleteValue)).toEqual([undefined, "delete:older", "delete:thread"]);
   pick = "delete:thread";
   await root.drive(picker.id, "click");
   await Promise.resolve();
