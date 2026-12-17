@@ -3156,8 +3156,6 @@ impl Project {
     }
 }
 
-/// `edit.mutate` may change only the layer tree and compositions (plus the
-/// revision/provenance bookkeeping the kernel owns).
 /// Every layer of every composition (and of a root `layers` list), with
 /// its id.
 fn layers_by_id(root: Option<&Node>) -> Vec<(&str, &Node)> {
@@ -3178,6 +3176,8 @@ fn layers_by_id(root: Option<&Node>) -> Vec<(&str, &Node)> {
         .collect()
 }
 
+/// `edit.mutate` may change only the layer tree and compositions (plus the
+/// revision/provenance bookkeeping the kernel owns).
 fn structural_path(path: &[PathPart]) -> bool {
     let first = path.first().map(PathPart::property_key);
     matches!(
