@@ -59,6 +59,16 @@ pub trait EngineHook: Send + Sync {
     ) -> Result<Value> {
         self.capture(request)
     }
+    /// [`Self::capture_snapshot`] that stops drawing when `stop` says so
+    /// (pm.watch: the script's Stop, its time running out, the run ending).
+    fn capture_snapshot_until(
+        &self,
+        request: &CaptureRequest,
+        snapshot: &crate::services::FrozenProject,
+        _stop: &crate::media_tools::Stop,
+    ) -> Result<Value> {
+        self.capture_snapshot(request, snapshot)
+    }
     fn scene3d_assets(
         &self,
         _snapshot: &crate::services::FrozenProject,
@@ -181,6 +191,11 @@ pub trait EngineHook: Send + Sync {
     /// Tempo, beats, bars and onsets of what a source plays.
     fn beats(&self, _: &crate::media_tools::BeatsRequest) -> Result<Value> {
         Err(Error::unavailable("engine beat reading"))
+    }
+    /// What a span sounds like, mono at the rate asked, with where it holds
+    /// speech, music and silence and how loud it is (`pm.watch`).
+    fn sound(&self, _: &crate::media_tools::SoundRequest) -> Result<crate::media_tools::Sound> {
+        Err(Error::unavailable("engine span sound"))
     }
 }
 /// The running app's panels and workspace (open_panel, get_panel_state,

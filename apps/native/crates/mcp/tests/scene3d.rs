@@ -155,6 +155,21 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
                     .find(|t| t["name"] == name)
                     .unwrap()
             );
+        } else if name == "project_memory" {
+            // Project memory keeps facts too (what footage shows, names,
+            // brand values): the native overlay replaces main's description.
+            let memory: Value =
+                serde_json::from_str(include_str!("../fixtures/memory-native-catalog.json"))
+                    .unwrap();
+            assert_eq!(
+                tool,
+                memory["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["name"] == name)
+                    .unwrap()
+            );
         } else if name == "validate_effect" {
             let effects: Value = serde_json::from_str(include_str!(
                 "../fixtures/viewer-handles-native-catalog.json"

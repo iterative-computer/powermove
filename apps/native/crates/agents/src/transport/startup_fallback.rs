@@ -1,11 +1,14 @@
 //! Legacy Codex transport used only if the App Server never initializes.
-use super::{Action, Handle, Machine, Outbox, ProcessSpec, QueuedAction, spawn_process};
+use super::{
+    Action, BeforeSpawn, Handle, Machine, Outbox, ProcessSpec, QueuedAction, spawn_process,
+};
 use crate::{Effects, Event, RunResult, codex};
 use std::{
     sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError},
     time::Duration,
 };
 
+#[derive(Clone)]
 pub(crate) struct Direction {
     pub prompt: String,
     pub images: Vec<String>,
@@ -22,11 +25,11 @@ pub(super) struct StartupFallback {
 pub(crate) fn spawn_project(
     spec: ProcessSpec,
     run: codex::Run,
-    media: Option<crate::media::Reader>,
+    before_spawn: Option<BeforeSpawn>,
     launch_turn: impl FnMut(Option<String>, Vec<Direction>) -> Result<Handle, String> + Send + 'static,
 ) -> Result<Handle, String> {
     let run_id = run.id.clone();
-    let mut client = codex::Client::with_media(media);
+    let mut client = codex::Client::default();
     let initial = client.run(run, 0)?;
     let fallback = StartupFallback {
         run_id,
@@ -38,6 +41,7 @@ pub(crate) fn spawn_project(
         Machine::Codex(client),
         initial,
         Some(fallback),
+        before_spawn,
     ))
 }
 

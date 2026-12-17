@@ -299,6 +299,9 @@ impl ToolConnection for Connection {
     fn bind_agent_run(&mut self, run: &str) {
         self.session.set_agent_run(run);
     }
+    fn bind_client(&mut self, name: &str, version: &str) {
+        self.session.set_client(name, version);
+    }
     fn list(&mut self) -> Result<Value> {
         Ok(self.session.tools())
     }

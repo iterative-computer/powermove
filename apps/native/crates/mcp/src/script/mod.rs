@@ -73,6 +73,7 @@ pub fn script_tools(allowed: impl Fn(&str) -> bool) -> Vec<String> {
     tools.push(crate::session::SCRIPT_SKILLS.to_owned());
     tools.push(crate::session::SCRIPT_CARD.to_owned());
     tools.push(crate::session::SCRIPT_PROGRESS.to_owned());
+    tools.push(crate::session::SCRIPT_WATCH.to_owned());
     tools
 }
 
@@ -251,7 +252,7 @@ pub fn compact_overview(registry: &Registry) -> String {
     let lt_count = registry.data["layerTypes"].as_array().map_or(0, Vec::len);
     format!(
         "Powermove `pm` compact index (strict TS; 1 Undo step/script; atomic rollback unless keepPartial:true).\n\
-Edit: project, compositions, layers, properties, keyframes, effects ({fx_count}), transitions ({tr_count}), layerTypes ({lt_count}), timeline(+ripple/roll/slide/link/unlink), color, audio, captions, text, media(+wait), review, look, markers, scene3d, exports(video/status/project), commands, extensions(+staging), change, context.\n\
+Edit: project, compositions, layers, properties, keyframes, effects ({fx_count}), transitions ({tr_count}), layerTypes ({lt_count}), timeline(+ripple/roll/slide/link/unlink), color, audio, captions, text, media(+wait), review, watch, look, markers, scene3d, exports(video/status/project), commands, extensions(+staging), change, context.\n\
 Control: tools(get/set/list/Defaults), layout(get/set/movePanel/tabWith/setSizes/collapse/maximize/open/close/popout/dockFloating), workspace(list/get/activate/create/update/rename/duplicate/delete/reset/export/import/exportJson/importJson/applyPreset), theme(get/setMode/patch/applyCss/reset), chrome(toolbar/home/projectTitle/projectMenu/settingsButton/panelHeaders/statusBar/timeline), keymap(get/presets/setPreset/bind/unbind/conflicts/set), viewport, timelineUi, fonts(list/measure), panels(+slots/listRegistered/replace/restore), controls(inventory/get/set/setMany/preset/mount/unmount/reset; chrome.* rails/timeline:mode), ui.\n\
 Drill in: run_script({{ types: [\"overview\"|\"control\"|\"effects\"|\"effect:<id>\"|\"<ns>\"] }}) or pm.help(topic). Verify UI: capture_panel(\"window\"|\"toolbar\")."
     )
@@ -281,7 +282,7 @@ pub const REVIEW_FIELDS: &str = "→ { ok, verdict, findings, joins, loudness: {
 
 /// The option interfaces of the editing calls, whose fields the overview
 /// lists.
-const OPTION_SHAPES: [&str; 6] = ["TightenOptions", "CutChange", "CutOptions", "ReviewOptions", "WordsOptions", "WaveformOptions"];
+const OPTION_SHAPES: [&str; 7] = ["TightenOptions", "CutChange", "CutOptions", "ReviewOptions", "WatchOptions", "WordsOptions", "WaveformOptions"];
 
 /// The field names of `interface <name> { ... }` in api.d.ts (`?` marks an
 /// optional one), comments left out.

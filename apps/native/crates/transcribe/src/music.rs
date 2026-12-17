@@ -27,10 +27,10 @@ const FFT: usize = 1024;
 const LOW_HZ: f64 = 150.;
 const HIGH_HZ: f64 = 4000.;
 /// Music stands at least this far over the noise floor.
-const OVER_NOISE_DB: f64 = 6.;
+pub const OVER_NOISE_DB: f64 = 6.;
 /// …and its spectrum is at least this peaked (flatness under it; white noise
 /// reads about 0.55 over the band, pink about 0.7, a chord over noise 0.02–0.2).
-const TONAL: f64 = 0.25;
+pub const TONAL: f64 = 0.25;
 /// The shortest stretch with no words read, and the shortest run kept.
 const MIN_STRETCH: f64 = 1.;
 const MIN_RUN: f64 = 0.8;

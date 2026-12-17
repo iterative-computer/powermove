@@ -310,6 +310,43 @@ impl SessionFolder {
         std::fs::read(dir.join("images").join(name))
     }
 
+    /// Forgets the conversation `dir` holds, under the writer lock: its
+    /// events, checkpoint and images, and every entry the host keeps of it
+    /// (`host`, by name). The folder's other files, such as a tool's
+    /// drafts, stay. `Fenced` while another writer holds it.
+    pub fn forget(dir: &Path, host: impl Fn(&str) -> bool) -> Result<(), StoreError> {
+        if !dir.is_dir() {
+            return Ok(());
+        }
+        let lock = private_file(
+            OpenOptions::new().truncate(false).write(true),
+            &dir.join("writer.lock"),
+        )?;
+        // SAFETY: a valid descriptor; flock has no other preconditions.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(StoreError::Fenced);
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !matches!(
+                &*name,
+                "events" | "checkpoint" | "checkpoint.new" | "images"
+            ) && !host(&name)
+            {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+
     /// What `dir` holds, read without the writer lock (for inspection; a
     /// writer opens with [`SessionFolder::open`] and
     /// [`SessionFolder::take_stored`]): the newest checkpoint and the events

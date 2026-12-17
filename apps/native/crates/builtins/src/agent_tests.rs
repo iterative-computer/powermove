@@ -24,7 +24,10 @@ fn finish(ticket: Ticket<Evaluation>) {
     wait(ticket).expect("v4 worker execution");
 }
 fn actor() -> KernelActor {
-    let actor = KernelActor::spawn(KernelConfig::default());
+    actor_with_config(KernelConfig::default())
+}
+fn actor_with_config(config: KernelConfig) -> KernelActor {
+    let actor = KernelActor::spawn(config);
     let project = pm_model::json::parse(
         r##"{"id":"synthetic","name":"Synthetic","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[]}"##,
     )
@@ -61,6 +64,7 @@ fn environment(profile: &Path, mode: &str) -> Environment {
         net: None,
         media: None,
         keychain_prefix: String::new(),
+        user_mcp: Default::default(),
     }
 }
 struct Agent {
@@ -351,6 +355,280 @@ fn thread_id(agent: &agent_host::SharedAgent) -> String {
 fn idle(state: &agent_host::AgentState) -> bool {
     state.runs.is_empty()
 }
+#[test]
+fn remembered_notes_open_project_memory_with_the_clicked_rows_note_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    let backend = panel
+        .panels
+        .broker
+        .entry("agent")
+        .unwrap()
+        .lock()
+        .unwrap()
+        .backend
+        .clone();
+    let mut backend = backend.lock().unwrap();
+    let snapshot = backend.agent_snapshot().unwrap();
+    backend.native_command("panel.agent.dispatch", &json!({
+        "sequence":snapshot["sequence"],
+        "target":{
+            "project":snapshot["snapshot"]["projectId"],
+            "thread":snapshot["snapshot"]["threadId"],
+            "run":snapshot["snapshot"]["runId"]
+        },
+        "action":{"type":"openSettings","section":"memory","keptNotes":["note-2","note-1","note-2",null,""]}
+    })).unwrap();
+    let (_, input) = backend
+        .native
+        .platform
+        .iter()
+        .find(|(op, _)| op == "agent.settings")
+        .unwrap();
+    assert_eq!(
+        input,
+        &json!({"section":"memory","keptNotes":["note-2","note-1"]})
+    );
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings-kept-notes".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut settings = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    settings.native.facts = std::sync::Arc::new(json!({"settingsKeptNotes":input["keptNotes"]}));
+    assert_eq!(
+        settings.settings_snapshot().unwrap()["memory"]["keptNotes"],
+        input["keptNotes"]
+    );
+}
+
+#[test]
+fn a_transient_note_is_not_safe_to_resume_even_when_the_memory_is_empty_again() {
+    use pm_kernel::{Caller, MemoryCall, Request};
+    use pm_model::memory::Operation;
+
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path();
+    let actor = actor_with_config(KernelConfig {
+        journal_root: Some(root.join("journals")),
+        ..Default::default()
+    });
+    let requests = root.join("requests.jsonl");
+    let release = root.join("release");
+    let mut environment = slow_environment(root, "0");
+    environment.vars.extend([
+        (
+            "PM_FAKE_REQUESTS".into(),
+            requests.to_string_lossy().into_owned(),
+        ),
+        (
+            "PM_FAKE_CHILD_RELEASE".into(),
+            release.to_string_lossy().into_owned(),
+        ),
+    ]);
+    let mut panel = Agent::mount(&actor, environment);
+    panel.connected(Provider::Chatgpt);
+    panel.choose("agent-access", "auto");
+    let thread = thread_id(&panel.agent());
+    panel.send("Child brief");
+    panel
+        .wait(|_| std::fs::read_to_string(&requests).is_ok_and(|text| text.contains("turn/start")));
+    let kernel = actor.handle();
+    let change = |operation| {
+        let p = kernel.published("synthetic").unwrap();
+        let expected = p
+            .snapshot
+            .root()
+            .unwrap()
+            .get("memory")
+            .map(pm_model::Node::to_value);
+        kernel
+            .call_blocking(
+                "synthetic",
+                Request::new(
+                    Caller::native(),
+                    MemoryCall::Mutate {
+                        expected,
+                        operation,
+                        now: 1000.,
+                        id: "transient".into(),
+                    },
+                )
+                .with_document(p.snapshot.doc_id),
+            )
+            .unwrap()
+    };
+    let added = change(Operation::Add {
+        kind: "fact".into(),
+        text: "A short-lived note".into(),
+        why: None,
+        resolved: false,
+    });
+    assert!(matches!(added.reply, pm_kernel::Reply::Memory { .. }));
+    let removed = change(Operation::Remove {
+        id: "transient".into(),
+    });
+    assert!(matches!(removed.reply, pm_kernel::Reply::Memory { .. }));
+    std::fs::write(release, "").unwrap();
+    panel.wait(idle);
+    assert!(
+        agent_host::thread_session(
+            root,
+            "synthetic",
+            &thread,
+            Provider::Chatgpt,
+            pm_agents::Access::Project
+        )
+        .is_none()
+    );
+    panel.panels.close();
+}
+
+/// PMV-7's live session: a Codex turn that kept a project note through its
+/// own tool call lost its session, and the thread's next turn started a new
+/// one that could not say what the previous turn did. The note the turn
+/// kept is one its session saw; a note anyone else changes meanwhile still
+/// starts the next turn fresh.
+fn remember_then_follow_up(other_changes: bool) -> String {
+    use pm_kernel::{Caller, MemoryCall, Request};
+    use pm_model::memory::Operation;
+
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path();
+    let actor = actor_with_config(KernelConfig {
+        journal_root: Some(root.join("journals")),
+        ..Default::default()
+    });
+    let requests = root.join("requests.jsonl");
+    let release = root.join("release");
+    let mut environment = environment(root, "reply");
+    environment.vars.extend([
+        (
+            "PM_FAKE_REQUESTS".into(),
+            requests.to_string_lossy().into_owned(),
+        ),
+        (
+            "PM_FAKE_MEMORY_RELEASE".into(),
+            release.to_string_lossy().into_owned(),
+        ),
+    ]);
+    let mut panel = Agent::mount(&actor, environment);
+    panel.connected(Provider::Chatgpt);
+    panel.choose("agent-access", "auto");
+    panel.send("Remember: The hero colour is electric blue");
+    panel
+        .wait(|_| std::fs::read_to_string(&requests).is_ok_and(|text| text.contains("turn/start")));
+    let kernel = actor.handle();
+    let change = |id: &str, operation| {
+        let p = kernel.published("synthetic").unwrap();
+        let expected = p
+            .snapshot
+            .root()
+            .unwrap()
+            .get("memory")
+            .map(pm_model::Node::to_value);
+        let reply = kernel
+            .call_blocking(
+                "synthetic",
+                Request::new(
+                    Caller::native(),
+                    MemoryCall::Mutate {
+                        expected,
+                        operation,
+                        now: 1000.,
+                        id: id.into(),
+                    },
+                )
+                .with_document(p.snapshot.doc_id),
+            )
+            .unwrap();
+        assert!(matches!(reply.reply, pm_kernel::Reply::Memory { .. }));
+    };
+    let note = |text: &str| Operation::Add {
+        kind: "fact".into(),
+        text: text.into(),
+        why: None,
+        resolved: false,
+    };
+    if other_changes {
+        change("other", note("The person added this meanwhile"));
+    }
+    change("kept", note("The hero colour is electric blue"));
+    std::fs::write(&release, "").unwrap();
+    panel.wait(idle);
+    panel.send("Follow up");
+    panel.wait(idle);
+    panel.panels.close();
+    std::fs::read_to_string(requests).unwrap()
+}
+
+#[test]
+fn a_turn_that_remembers_a_note_keeps_its_session_for_the_next_turn() {
+    let records = remember_then_follow_up(false);
+    let resumed = records
+        .lines()
+        .find(|line| line.contains("thread/resume"))
+        .expect("the follow-up resumes the turn that kept the note");
+    assert!(resumed.contains("\"threadId\": \"thread\""));
+    let last = records.lines().last().unwrap();
+    assert!(last.contains("Follow up") && !last.contains("Remember:"));
+}
+
+#[test]
+fn a_note_someone_else_adds_while_a_turn_remembers_still_starts_fresh() {
+    let records = remember_then_follow_up(true);
+    assert!(!records.contains("thread/resume"));
+    let last = records.lines().last().unwrap();
+    assert!(last.contains("Remember:") && last.contains("Follow up"));
+}
+
+#[test]
+fn a_sign_in_between_selection_and_launch_starts_fresh_with_history() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let profile = root.path().to_path_buf();
+    let requests = profile.join("requests.jsonl");
+    let mut environment = environment(&profile, "reply");
+    environment.vars.insert(
+        "PM_FAKE_REQUESTS".into(),
+        requests.to_string_lossy().into_owned(),
+    );
+    let mut panel = Agent::mount(&actor, environment);
+    panel.connected(Provider::Chatgpt);
+    panel.choose("agent-access", "auto");
+    let thread = thread_id(&panel.agent());
+    let saved = || {
+        agent_host::thread_session(
+            &profile,
+            "synthetic",
+            &thread,
+            Provider::Chatgpt,
+            pm_agents::Access::Project,
+        )
+    };
+    panel.send("Original request");
+    panel.wait(idle);
+    assert!(saved().is_some());
+    let at_begin = profile.clone();
+    panel
+        .panels
+        .set_agent_completion(std::sync::Arc::new(move |operation, _, _, _| {
+            if operation == "begin" {
+                pm_agents::workspace::sign_in_changed(&at_begin, Provider::Chatgpt);
+            }
+            Ok(json!({"changed":false,"errors":[]}))
+        }));
+    panel.send("Follow up");
+    panel.wait(idle);
+    let records = std::fs::read_to_string(requests).unwrap();
+    assert!(!records.contains("thread/resume"));
+    let last = records.lines().last().unwrap();
+    assert!(last.contains("Original request") && last.contains("Follow up"));
+    assert!(saved().is_none());
+    panel.panels.close();
+}
+
 #[test]
 fn typed_message_runs_a_bundled_provider_and_its_reply_survives_reopen() {
     let root = tempfile::tempdir().unwrap();
@@ -2062,6 +2340,123 @@ fn a_private_answer_reaches_the_subagent_but_never_its_prompt() {
     panel.wait(|state| state.panel.session(&thread).unwrap().run.is_none() && state.tasks.idle());
     panel.panels.close();
 }
+/// Subagent 3: a subagent started from its task alone, without what the
+/// project remembers. Memory joins each process at launch: the person's
+/// words stay last, and what a task keeps for its next turns never holds it.
+#[test]
+fn a_subagent_starts_from_what_the_project_remembers() {
+    let root = tempfile::tempdir().unwrap();
+    // Project memory is durable metadata: its kernel keeps a journal.
+    let actor = KernelActor::spawn(KernelConfig {
+        journal_root: Some(root.path().join("journals")),
+        ..Default::default()
+    });
+    let project = pm_model::json::parse(
+        r##"{"id":"synthetic","name":"Synthetic","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[]}"##,
+    )
+    .unwrap();
+    actor
+        .handle()
+        .open("synthetic", OpenSource::Untitled(project))
+        .wait()
+        .unwrap()
+        .unwrap();
+    let kernel = actor.handle();
+    let document = kernel.published("synthetic").unwrap().snapshot.doc_id;
+    kernel
+        .call(
+            "synthetic",
+            pm_kernel::Request::new(
+                pm_kernel::Caller::realm(7, 1, pm_kernel::Origin::Mcp),
+                pm_kernel::MemoryCall::Mutate {
+                    expected: None,
+                    operation: pm_model::memory::Operation::Add {
+                        kind: "constraint".into(),
+                        text: "Keep the guitar bed".into(),
+                        why: None,
+                        resolved: false,
+                    },
+                    now: 1000.,
+                    id: "bed".into(),
+                },
+            )
+            .with_document(document),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    let mut environment = environment(root.path(), "hold");
+    let requests = root.path().join("requests.jsonl");
+    environment.vars.insert(
+        "PM_FAKE_REQUESTS".into(),
+        requests.to_string_lossy().into_owned(),
+    );
+    let mut panel = Agent::mount(&actor, environment);
+    panel.connected(Provider::Chatgpt);
+    panel.send("Hold the parent");
+    let agent = panel.agent();
+    let thread = thread_id(&agent);
+    let run = live_run(&agent, &thread);
+    let task = panel
+        .panels
+        .agent_orchestrate(
+            "delegate_task",
+            &json!({"agentRunId":run,"task":"Hold the child"}),
+        )
+        .unwrap();
+    let child = task["childRunId"].as_str().unwrap().to_owned();
+    let sent = |words: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let sent = std::fs::read_to_string(&requests).unwrap_or_default();
+            if let Some(text) = sent
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|line| line["request"]["method"] == "turn/start")
+                .filter_map(|line| {
+                    line["request"]["params"]["input"][0]["text"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .find(|text| text.contains(words))
+            {
+                return text;
+            }
+            assert!(Instant::now() < deadline, "{words} never started: {sent}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let block = |text: &str| {
+        assert!(text.contains("\n- Keep the guitar bed [bed]\n"), "{text}");
+        text.find("\n\nPROJECT MEMORY (kept").unwrap()
+    };
+    // The person's words stay last, after the block.
+    let parent = sent("Hold the parent");
+    assert!(
+        parent.ends_with("\n\nUSER REQUEST\nHold the parent"),
+        "{parent}"
+    );
+    assert!(block(&parent) < parent.rfind("\n\nUSER REQUEST\n").unwrap());
+    // A task names no request section: the block follows it.
+    let task = sent("Hold the child");
+    assert!(
+        block(&task) > task.rfind("Hold the child").unwrap(),
+        "{task}"
+    );
+    assert!(
+        !agent
+            .lock()
+            .unwrap()
+            .tasks
+            .child_request(&child)
+            .unwrap()
+            .prompt
+            .contains("PROJECT MEMORY (kept")
+    );
+    panel.click("agent-stop");
+    panel.wait(|state| state.panel.session(&thread).unwrap().run.is_none() && state.tasks.idle());
+    panel.panels.close();
+}
 #[test]
 fn subagents_inherit_the_runs_attachments() {
     let root = tempfile::tempdir().unwrap();
@@ -2893,11 +3288,9 @@ fn completion_verifies_before_settling_and_bounds_failed_repairs() {
     let shared = panel.agent();
     let state = shared.lock().unwrap();
     let session = state.panel.session(state.panel.active_id()).unwrap();
-    assert!(
-        session.result.as_ref().unwrap()["verificationError"]
-            .as_str()
-            .unwrap()
-            .contains("three-pass")
+    assert_eq!(
+        session.result.as_ref().unwrap()["verificationError"],
+        "A check didn't pass: Synthetic capture failure. Your edits are kept."
     );
     drop(state);
     panel.panels.close();
@@ -2938,8 +3331,10 @@ fn completion_clean_changes_without_errors_or_images_settles_immediately() {
     panel.panels.close();
 }
 
+/// PMV-3: captured frames started a second, cold "HOST FINAL VERIFICATION"
+/// session after every editing turn; its reply was appended to the first.
 #[test]
-fn completion_images_trigger_single_review_pass_then_settle() {
+fn completion_frames_alone_never_start_a_second_pass() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
@@ -2963,8 +3358,8 @@ fn completion_images_trigger_single_review_pass_then_settle() {
     assert_eq!(calls.first().map(String::as_str), Some("begin"));
     assert_eq!(
         calls.iter().filter(|op| *op == "verify").count(),
-        2,
-        "visual edits with captured frames trigger one review pass then settle"
+        1,
+        "frames that pass the checks settle the turn on its own reply"
     );
     let shared = panel.agent();
     let state = shared.lock().unwrap();

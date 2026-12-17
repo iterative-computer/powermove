@@ -113,6 +113,23 @@ test("the empty thread starts at the top of the conversation above the pinned co
   root.dispose();
 });
 
+test("a direction going in reads Steering once, however both say so", async () => {
+  const { root } = mount();
+  const p = states.selected();
+  const first = p.snapshot.rows.items[0]!;
+  p.snapshot.rows.items = [
+    { ...first, value: { ...(first.value as object), steering: true, delivery: "steering" } },
+  ];
+  p.snapshot.rows.count = 1;
+  p.snapshot.rows.range = [0, 1];
+  p.snapshot.runId = "run";
+  p.snapshot.elapsedMs = 1_000;
+  await root.render(<AgentView publication={p} send={() => {}} />);
+  const said = JSON.stringify(root.inspect().nodes);
+  expect(said.split('"Steering"').length - 1).toBe(2);
+  expect(has(root, "You said: Make the headline (Steering)")).toBe(true);
+  root.dispose();
+});
 test("the user message keeps a fill and radius without a border while working and after finishing", async () => {
   const { root } = mount();
   const p = states.selected();
@@ -2075,7 +2092,7 @@ test("a host refusal keeps the first bubble, restores the draft and offers Retry
   await root.flush();
   expect(has(root, "You said: Keep these words (Couldn’t send)")).toBe(true);
   expect(byId(root, "agent-composer-text").props.value).toBe("Keep these words");
-  await root.drive(byLabel(root, "Retry").id, "click");
+  await root.drive(byLabel(root, "Send Again").id, "click");
   expect(actions).toHaveLength(2);
   await root.dispose();
 });
@@ -2929,7 +2946,7 @@ test("a failed send followed by its error card: the card alone says it and offer
   ]);
   await root.render(<AgentView publication={p} send={(a) => void actions.push(a)} />);
   expect(root.inspect().nodes.some((n) => n.text === "Couldn’t send")).toBe(false);
-  expect(has(root, "Retry")).toBe(false);
+  expect(has(root, "Send Again")).toBe(false);
   await root.drive(byLabel(root, "Try Again").id, "click");
   expect(actions).toEqual([{ type: "retry", id: "history:message-1" }]);
   assertWire(commits);
@@ -3069,7 +3086,7 @@ test("Direction C quiet inline thread: hairline spine, absorbed retries, hidden 
     expect(nodes.some((n) => n.text === "Retried")).toBe(true);
     // Opening the succeeding script shows structured trace ops and Undo label, raw JSON behind Trace.
     const okBtn = nodes.find(
-      (n) => n.type === "button" && n.props.label === "Raise captions 2 steps",
+      (n) => n.type === "button" && n.props.label === "Raise captions 2 calls",
     )!;
     await root.drive(okBtn.id, "click");
     const afterOpen = root.inspect().nodes;
@@ -3209,4 +3226,102 @@ test("reply files stay flat until a folder is returned, with separate Finder act
   });
   assertWire(commits);
   root.dispose();
+});
+test("a run Powermove closed on offers Resume and Dismiss under the thread (PMV-7 design review B1)", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
+  const p = withRows([
+    { id: "history:message-0", commandId: "", chosen: {}, open: false,
+      value: { role: "user", text: "Grade it warmer" } },
+  ]);
+  p.snapshot.interruptedRun = {
+    runId: "old",
+    appliedSummary: "Last saved completed edit operations: Warm grade; Trim the tail. Later or unfinished edits may also be present; inspect the current project before continuing.",
+    requestAvailable: true,
+    requiresComputerConsent: false,
+    unavailableReason: null,
+    canResume: true,
+    canDismiss: true,
+    directionsDropped: 2,
+  };
+  await root.render(<AgentView publication={p} send={(a) => void actions.push(a)} />);
+  const notice = byId(root, "agent-interrupted");
+  expect(notice.props.label).toBe(
+    "This run stopped when Powermove closed. Saved before it stopped: Warm grade; Trim the tail. Its edits stay in the project. 2 earlier directions weren’t kept.",
+  );
+  await root.drive(byId(root, "agent-interrupted-resume").id, "click");
+  await root.drive(byId(root, "agent-interrupted-dismiss").id, "click");
+  expect(actions).toEqual([
+    { type: "resumeInterrupted", runId: "old" },
+    { type: "dismissInterrupted", runId: "old" },
+  ]);
+  assertWire(commits);
+  // A request that wasn't saved can only be dismissed, and says why.
+  p.snapshot.interruptedRun = {
+    ...p.snapshot.interruptedRun,
+    appliedSummary: "Applied changes are not fully known from the saved checkpoint.",
+    requestAvailable: false,
+    unavailableReason: "The original request is unavailable. Dismiss this notice and start a new task.",
+    canResume: false,
+    directionsDropped: 0,
+  };
+  await root.render(<AgentView publication={{ ...p }} send={(a) => void actions.push(a)} />);
+  expect(byId(root, "agent-interrupted").props.label).toBe(
+    "This run stopped when Powermove closed. Its edits so far stay in the project. The original request is unavailable. Dismiss this notice and start a new task.",
+  );
+  expect(root.inspect().nodes.some((n) => n.props.id === "agent-interrupted-resume")).toBe(false);
+  // While a run goes (the resumed one), the notice steps aside.
+  p.snapshot.runId = "fresh";
+  await root.render(<AgentView publication={{ ...p }} send={(a) => void actions.push(a)} />);
+  expect(root.inspect().nodes.some((n) => n.props.id === "agent-interrupted")).toBe(false);
+  await root.dispose();
+});
+test("a direction the run refused can be sent again while the turn still runs (S1)", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
+  const p = withRows([
+    { id: "history:message-0", commandId: "", chosen: {}, open: false,
+      value: { role: "user", text: "Trim the tail" } },
+    { id: "history:message-1", commandId: "", chosen: {}, open: false,
+      value: { role: "user", text: "Keep the guitar bed", steering: true, delivery: "failed" } },
+  ]);
+  p.snapshot.runId = "run";
+  await root.render(<AgentView publication={p} send={(a) => void actions.push(a)} />);
+  expect(has(root, "You said: Keep the guitar bed (Couldn’t send)")).toBe(true);
+  await root.drive(byLabel(root, "Send Again").id, "click");
+  expect(actions.at(-1)).toMatchObject({ type: "submit", text: "Keep the guitar bed", queue: true });
+  assertWire(commits);
+  // Its words never replace a draft the person is writing.
+  p.snapshot.draft = { ...p.snapshot.draft, text: "Then export." };
+  await root.render(<AgentView publication={{ ...p }} send={(a) => void actions.push(a)} />);
+  expect(has(root, "Send Again")).toBe(false);
+  await root.dispose();
+});
+test("a Remembered row says it opens Project Settings and holds its notes whole (S2, S3)", async () => {
+  const { root, commits } = mount();
+  const actions: Action[] = [];
+  const trace = { id: "t", durationMs: 6_000, steering: false };
+  const p = withRows([
+    { id: "history:u", commandId: "", chosen: {}, open: false, value: { role: "user", text: "Remember the bed" } },
+    { id: "history:t/step-0:a", commandId: "", chosen: {}, open: false, trace,
+      value: { id: "a", kind: "tool", toolName: "run_script", label: "Run script", status: "done",
+        effects: { changed: false, memory: [{ operation: "add", id: "m1", text: "Keep the acoustic guitar bed under every cut" }] } } } as Row,
+    { id: "history:t/step-1:b", commandId: "", chosen: {}, open: false, trace,
+      value: { id: "b", kind: "text", text: "Kept it." } } as Row,
+  ]);
+  await root.render(<AgentView publication={p} send={(a) => void actions.push(a)} />);
+  const kept = node(root, (n) => String(n.props.label ?? "").startsWith("Remembered:"));
+  expect(kept.props.label).toBe("Remembered: Keep the acoustic guitar bed under every cut. Opens Project Settings");
+  expect(kept.props.title).toBe("Keep the acoustic guitar bed under every cut\nShow in Project Settings");
+  const glyphs = kept.children.map(
+    (id: number) => (root.inspect().nodes.find((n) => n.id === id)?.props.metadata as any)?.symbol,
+  );
+  expect(glyphs).toContain("chevron.right");
+  // The work row leaves the note to it.
+  expect(has(root, "Worked for 6s")).toBe(true);
+  await root.drive(kept.id, "click");
+  // It names the notes it kept, for Settings to mark (S6).
+  expect(actions.at(-1)).toEqual({ type: "openSettings", section: "memory", keptNotes: ["m1"] });
+  assertWire(commits);
+  await root.dispose();
 });

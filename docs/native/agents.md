@@ -99,8 +99,401 @@ Open:
   consent alert exists.
 - Attachments refuse with an explanation.
 - `INSTRUCTIONS` in `launch.rs` is a short stand-in for main's generated workspace
-  instructions, and user MCP servers and skills aren't shared into the homes.
+  instructions, and user skills aren't shared into the homes. User MCP servers
+  are opt-in; see below.
 - Project access has no OS confinement host for Compatible-only workspace tools.
+
+## Your MCP servers (2026-12-17)
+
+Settings › Agents › Use My MCP Servers (profile key `agentUserMcpServers`) is
+off by default. Off, every run gets Powermove's MCP server and nothing else.
+On, a Codex run also gets the servers in `$CODEX_HOME/config.toml` (else
+`~/.codex/config.toml`), and a Claude run those in `~/.claude.json` (or
+`$CLAUDE_CONFIG_DIR`), on Project and Computer access, and on Editor access
+for Codex only. `user_mcp::load` reads them at each launch. It skips a server
+turned off there or named inside Powermove's namespace, and starts none
+itself. The row's subtitle counts what each app lists ("3 from Codex, 1 from
+Claude Code"). The app counts at launch and again each time the switch changes.
+
+A server that the harness reports as failed to start (Codex's startup status
+or stderr, Claude's `init`) is left out of that harness's later runs until
+Powermove restarts. The run that hit it still warns.
+
+Aero's `mcp` coding tool still lists and calls these servers on demand, with
+the switch off too. It reads them only when the model calls it, never at
+launch. Gating it means changing Aero's tool list.
+
+Proof: `agents/tests/user_mcp.rs`
+(`user_servers_stay_out_of_every_launch_until_turned_on`,
+`fixture_provider_launches_receive_user_servers_without_starting_them`,
+`a_server_that_failed_to_start_is_left_out_until_relaunch_for_its_harness`),
+`user_mcp::tests::found_counts_what_each_app_would_pass`, and
+`settings::agent_client_tests::your_mcp_servers_row_is_a_profile_switch_naming_what_it_found`.
+
+## Project memory, sessions and one reply (2026-12-16)
+
+**Project memory** belongs to the project: its document's `memory` notes
+(`pm_model::memory`). Settings › Project lists and edits them, and Use Project
+Memory turns them off. No global memory file exists. The kinds are goal,
+constraint, fact, decision, rejected, feedback and open. `fact` (what footage
+shows or says and where its beats are, names, brand values) is native-only, so
+`mcp/fixtures/memory-native-catalog.json` replaces main's `project_memory`
+description.
+
+- Every process an agent run starts gets a PROJECT MEMORY block, read when it
+  starts, whether it runs on Aero, Codex or Claude Code: a new send, a continued
+  session, a direction that restarts the turn, a verification repair, a
+  subagent and a continuation after its tasks. A live steer doesn't.
+  `builtins::agent_context::memory_snapshot` reads the notes, their marks
+  and their publication generation
+  from the same snapshot, and `pm_agents::context::memory` writes the block.
+  Its order is the newest goal, then rules, open work, facts, and decisions,
+  feedback and turned-down ideas.
+  Each section runs newest first, each note is one line and each line ends in
+  its `[id]`. The whole block, heading and closing line included, stays within
+  6,000 characters (counted as characters, not bytes). What doesn't fit is
+  counted and left to `pm.project.memory()`. Resolved open work and notes
+  without an id or text are left out.
+- `context::with_memory` puts the block before the person's latest words (the
+  USER REQUEST section before any pinned guide), or after a prompt that has none (Aero's, a
+  subagent's task). The request the host keeps for recovery, repairs, Try Again
+  and later turns never holds it, so a note removed or memory turned off since
+  never comes back. The turn guard reads the person's words alone, never the
+  block or headings inside the guide (`context::RequestSections`).
+- A request that starts with `/<skill>` carries the skill's guide right after
+  the person's words, before anything the host adds: the thread so far, memory,
+  the composition. The host pins it where it builds the request from the words
+  (`agent_host::asked`), never at launch, so nothing a run is sent later (a
+  task's result, a continuation, a check) picks one, and a subagent's task
+  never gets one. The request kept for recovery, repairs and restarts holds
+  the guide. The guide is a section of its own (`skills::PINNED`), so the
+  turn guard still reads the words alone, and Aero's Try Again from a steer
+  keeps it with the request's files.
+- Agents keep notes with `pm.project.remember({ kind, text, why })` in a script,
+  which Aero routes as project › memory. They fix or drop a note with
+  `{ operation: "update" | "remove", id }`. `agent/instructions.md` says what's
+  worth keeping. The call's trace reads "Remember: <text>".
+- A turn that kept notes shows a Remembered row under its reply
+  (`present.ts` `rememberedNotes`). The row opens Settings › Project. It
+  lists the notes by id as the turn left them: a note updated later reads as
+  updated, and a note removed again isn't listed.
+- A row reads what its call did from the whole reply, never from the excerpt
+  it shows, which is cut at 600 characters (1,000 for Aero). Each harness
+  attaches `trace::effects` to the call's tool-end event, for Powermove's own
+  tools only: Codex names another MCP server's tool `mcp__<server>__<tool>`,
+  only `mcp__powermove__<tool>` exactly is Powermove's (a user server can't
+  take that name in any case, nor one inside it like `powermove__aux`,
+  `user_mcp::load`), and a row saved before calls said what they did is read
+  only for Powermove's. For a script, that is whether
+  it succeeded and changed the project, its first 24 calls as its trace words
+  them, its call count, its Undo, its error and failing call, and the notes
+  it added, updated or removed. For a `project_memory` call, it is the note
+  it changed. So a `pm.watch` script reads as "Watched IMG_6475.MOV
+  0:00–0:10 · 31 frames · with sound", not "Edited the composition". A script
+  that changed nothing is summarised as "Kept a note", "Watched footage" or
+  "Inspected the project".
+
+**Sessions.** A thread's next run continues the provider session that saw its
+latest run. It no longer starts from zero on every message.
+
+- A Codex or Claude Code run's session is kept for the thread once the run
+  settles (`agent_completion`'s `keep_session`), never when it is only
+  reported: a run stopped, failed or still starting keeps none. The record
+  (`agent_host::KeptSession`, in the shipped
+  `session-v2[-provider]-<authority>.txt` beside the thread's workspace) names
+  the session, the run that settled in it, marks of the notes it was sent
+  (`context::memory_marks`), the sign-in it ran under
+  (`workspace::sign_in_mark`) and the file it was kept in, so a record moved
+  into another provider's or access's place never continues. The notes include
+  those its continuations after its tasks were sent (`Tasks::take_exposure`)
+  and every note the project held when its turn ended, which it may have read
+  or kept (`agent_completion::poll`). If project metadata changed while the
+  provider could read it, the host cannot account for every version it may
+  have seen through the tools. It discards the session, even when the
+  launch and finish snapshots contain the same notes.
+- The next run continues it only when that run is the thread's latest
+  (`Session::previous_run`: the run admitted before, saved as `previousRunId`
+  even when it left no row), every note it was sent is still the project's
+  unchanged and memory is still on, and nobody has signed the provider out or in
+  since. Anything else, an older record or one put back by hand included,
+  starts a new session from the thread's history. `thread_session` deletes the
+  thread's other session files, because they never saw this run.
+- Sign Out, and a sign-in as someone new, forget every session the profile's
+  threads kept for that provider and move its sign-in mark
+  (`workspace::sign_in_changed`, called from `account.rs`). The selected
+  session carries the mark it was validated against. If it moves before
+  the worker spawns the provider, the process starts with the whole request
+  instead; a run cannot keep a session after its mark moves.
+- A recovery launch forgets the thread's sessions and keeps none. It asks the
+  saved request again with what the turn was told on the way: each direction
+  it was given, live or by restarting it, is saved with that request in its
+  parts, its words, files, targets and images (`context::Told`,
+  `Panel::host_accepted_direction`, `nativeRunRequest.directions`), never
+  read back out of a prompt, and asked again as NEW DIRECTION. A direction
+  that restarts a resumed turn joins them. Each is saved with its message
+  before it goes in, so the app stopping at any point leaves the two
+  agreeing: one from the host has its message settled in the same save
+  (`ProviderRuns::steer`), and one from the composer, still "steering" when
+  the app stopped, reads as sent when the project reopens
+  (`ProviderRuns::steer_live`, `Panel::load`). One the run refuses is taken
+  back by its message, never by its words, which a later one may repeat.
+- A direction to Codex counts as taken only once the App Server takes it:
+  its reply waits for `turn/steer`'s answer, and a refusal, a timeout, a stop
+  or the turn ending first all read as not taken, so a composer direction
+  waits to be the next turn instead of reading as sent and being dropped.
+  While a reply waits, the transport reads on past a full mailbox (the panel
+  reads no events until then). Before the App Server is ready, the startup
+  fallback carries every direction, so those are taken at once
+  (`codex::Client::take_steered`, `transport`).
+- A direction the run refuses waits until nothing else is in flight, then
+  restarts the turn with the newest direction, which carries every one
+  before it; the new process is checked and repaired as a turn of its own
+  (`Coordinator::restarted`). When that restart fails, the person is told to
+  send the refused ones again: their messages read as not delivered, saved
+  at once, and neither the recovery, the turn's next restart, its repairs
+  nor its tasks' continuations ask them (`Panel::host_refused_direction`,
+  `ProviderRuns::take_settled_directions`, `Coordinator::restore`,
+  `Tasks::restore`). What the host keeps of the request goes back to before
+  them, and the directions the run did take there are asked with the words
+  it took live (`ProviderRuns::live_directions`), which a repair and a
+  continuation after the turn's tasks both say again. The host keeps one
+  copy of the request per run while directions are in flight, none after.
+- A direction the run can't take never reads as the run's reply: the
+  person's message says it wasn't delivered, one sent from another thread
+  (`thread_send`) too.
+- A saved request is part of its thread, and a project saves every thread in
+  one 32 MiB store. A file's text over 16 KB is saved as the path it was
+  written to in the run's workspace, text files included, and a recovery
+  reads it back into the request, so a run that can't read files (Claude
+  Code or Aero in Editor) gets it (`context::kept_file`,
+  `context::restore_file`): every file together within 12 MiB
+  (`RESTORED_TEXT`), the request's own first, since the turn goes in one
+  message and Claude Code takes 32 MiB at most. Past that, a file is given
+  by its start and a note saying where the rest is, and one edited since
+  the turn was given it is read as it is now, with a note saying so. A
+  recovery refuses when any file or image it names, binary files included,
+  is missing, outside the thread's workspace or a link; a file is checked
+  as it was opened, so nothing put in its place after the check is read
+  (`context::open_inside`). A direction's words are kept to 256 KB, and of
+  the directions the request keeps the newest that fit 1 MiB, counted only
+  once the run has answered them, so one it refuses never costs one it
+  took its place; the recovery says how many it left out
+  (`directionsDropped`).
+- A direction that restarts a finished turn waiting on its checks drops that
+  check; the new process is checked, repaired and kept as itself
+  (`ProviderRuns::steer` returns whether it restarted; `Coordinator::directed`).
+  Once the host has settled the turn (its checks passed, its session kept,
+  `ProviderRuns::releasing`), until its completion is saved, a failed save and
+  its retry included, a direction never restarts it or reaches its process, from
+  the composer or another thread: it waits to be the next turn. Stop and the
+  window closing leave its result as it finished. A turn stopped after its
+  checks passed keeps no session. The completion is told to the host (settled,
+  notices, sessions) only once it is saved, so a retry never tells it twice.
+- `thread_send` says where a direction went as its dispatch left it, under the
+  same lock (`agent_host::Delivery`): `delivery: "queued"` with no `runId` when
+  it waits to be the next turn, else `live` with the run that took it. A
+  direction that never reached the run is an error to the caller. Composition
+  editor runs keep no session and continue none.
+- Aero keeps a thread in its own journal. The host records marks of the notes
+  each of its processes was sent, the record open from a turn's launch
+  (`agent_host::aero_memory_sent`; a launch that can't save it doesn't start),
+  and, when the turn settles, those the project held then and those its
+  continuations were sent, the record closed (`aero_memory_ended`, from
+  `Tasks::poll`), in `aero/memory/<session>.json` in the profile, written
+  whole and synced (`runtime::atomic_write`); no notes is an empty set. Before
+  a turn whose journal holds a note since removed, changed or turned off, or
+  whose record is missing, unreadable or still open (its turn never ended
+  here: the app quit, or its end couldn't be saved), the journal's
+  conversation is forgotten under its writer lock
+  (`aero::forget_history`: the core's events, checkpoint and images, the host's
+  journal files, and review and sub-agent sessions). The tools' drafts and
+  stage stay. The turn then starts a new conversation, as a thread's first
+  Aero turn does, with the thread so far after the person's words (EARLIER IN
+  THIS THREAD, a host section).
+- A direction restart, a continuation after tasks, and a task's next Aero
+  process also check those marks before reopening the journal. They can use an
+  open record from the same turn, but if its notes no longer match or its
+  document's metadata generation moved since launch, they
+  discard the conversation and use the supplied request and directions.
+  A turn that could have seen an unaccounted-for note leaves its record open.
+  Codex and Claude task continuations and direction restarts start fresh.
+  Codex's legacy CLI fallback also drops its session when project memory
+  changes, and sends the current notes with the request and directions.
+- Each request an Aero run is launched with is an input of its own
+  (`<run>-prompt-<hash of the request>` in its journal). The host launches a
+  run again with new words: a direction that restarts its turn, a
+  continuation after its tasks, a task's next turn. Only the same request
+  launched again runs the input it stored.
+- Try Again can pick up a failed Aero turn's accepted directions only when
+  the panel identifies that failed run. A new message never takes a retry
+  simply because it uses the same words.
+- A continued run (`launch::Resume`) gets this request with its observation,
+  without the thread history. Codex Project and Full access threads are no longer
+  ephemeral, so the next run resumes them with `thread/resume`. If Codex no
+  longer has the thread, a new thread runs the whole request with its history
+  (`codex::Run::fresh_prompt`). Claude Code resumes with `--resume <id>` only
+  when the transcript is in the run's config home
+  (`projects/<cwd>/<id>.jsonl`) as a plain file and holds a whole message of
+  that session in its first 8 MiB; an empty, cut-off or linked transcript
+  doesn't count. Otherwise the run starts a new session from the history.
+
+**One reply.** A turn ends on one reply, and host checks never add a second
+(`builtins/src/agent_completion.rs`).
+
+- After an editing turn, Powermove runs its checks: media, extensions, window
+  health and the interface gate. Captured frames alone never start another pass.
+- When checks fail on changed work, the run's own session continues, for at most
+  three passes. Each pass gets a POWERMOVE CHECKS brief naming what failed
+  and the current project memory. Interface work also gets the real window. A run with no session to
+  continue starts a new one with the original request, and so does one whose
+  session was sent a note since removed, changed or turned off, or whose
+  provider won't resume it after all (Codex's `thread/resume`, Claude Code's
+  transcript check). That request also carries, as NEW DIRECTION, what the
+  person said as the turn ran, with its images
+  (`ProviderRuns::live_directions`), which only the session had heard.
+  Nothing is repaired when the provider was signed out or into another
+  account while the checks ran. The repair's reply replaces the earlier one:
+  the reply is only the rows that say the turn's answer whole (`activity.rs`
+  `reply_rows`, `present.ts` `trailing`). Whitespace within a message is
+  significant; only separators between streamed messages may differ.
+- Checks that still fail after the last pass become one quiet line on the
+  result: "A check didn't pass: Final frames: render failed. Your edits are
+  kept."
+- Each provider message streams into the live reply verbatim. Messages the
+  provider separates never run together, and the answer's end closes the live
+  text row (`panel-agentpanel/src/activity.rs`).
+
+## Perception: pm.watch (2026-12-16)
+
+`pm.watch(of, { start, end, fps, width, sound })` watches a span the way a
+person does. `of` is a clip (composition time: its own picture and sound where
+it plays), a media file (source time) or `"composition"` (its rendered frames
+and its mix). The frames and the sound come back with the script's result, and
+the script gets a summary (`Watch` in api.d.ts). `mcp/src/watch.rs` plans the
+span and packs it. The app's `EngineHook::sound` (`span_sound` in
+`app/src/mcp_services.rs`) renders the sound.
+
+- **Frames.** Without `fps`, a watch takes the fastest of 3, 2, 1.5, 1, 0.75,
+  0.5, ⅓, ¼, ⅕ and 0.1 fps whose frames fit: a 9 s clip is 27 frames at 3 fps,
+  a minute is 45 at 0.75. Frames are 768 px on the long side (OpenAI's video
+  reads hand GPT-6.3 Astra 768×432 frames) and JPEG at quality 82. GPT through
+  Codex gets each frame as one image after a line with its time, at most 48 a
+  watch. Claude and Aero get four frames to a contact sheet, each cell stamped
+  with its time, at most 32 frames on 8 sheets a watch: Claude takes 100
+  images a request, history included, and Aero opens 8 at once (a tool result
+  carrying more opens none of them, so `aero/images.rs` attaches at most 8
+  and says how to open the rest). Frames are rendered or decoded 16 at a
+  time, a composition's several frames in one warm engine child (its
+  effect shaders compiled and its media opened once, not once a frame).
+- **Sound.** The span's sound comes as one 16 kHz mono 16-bit WAV (an MCP
+  `audio` block after the frames), at most 120 s a watch. It is the
+  composition's mix through the app's offline mixer, one clip's own voices
+  (its gain, fades and effects, with the master off), or a file's heard
+  streams (at its Interpret Footage rate, as its picture plays). With it
+  come the voices the mixer plays in the span (`Sound::voices`): for each,
+  the media second it plays at each second of the span, from the mixer's
+  own evaluation, so switched-off, unsoloed and grouped-off clips, clips in
+  precompositions, speeds, remaps and conformed rates read as they sound.
+  Whether sound is handed back is the mix's to say: a mix that sounds where
+  the mixer names none of its clips is still heard, and `transcriptNote`
+  says which clips sound there couldn't be told. Every watch also measures
+  where speech is (the transcriber's voice check), where music is (its
+  music detector, reaching over a bed's steps that are music, so a bed
+  reads from its first note), where silence is (under −50 dBFS for half a
+  second) and the BS.1770 loudness.
+- **Who hears.** `pm_agents::hearing` decides from the run's provider and
+  model; the launch grant now carries the model. Codex 0.169 turns MCP audio
+  into `input_audio` and leaves it out for a model without audio input, so a
+  Codex run always gets the sound. GPT-6.3 Astra and later Astra models hear.
+  Codex's own model list outranks the name: once the account has read
+  `model/list`, a model listed without `audio` in its `inputModalities` does
+  not hear (Codex puts a note where the sound was), so its watches wait for
+  the transcript. Only that list says a model hears for sure: before it is
+  read, and from a sign-out or a new sign-in until it is read again, a
+  model that hears by name gets the sound and the transcript, as Codex's
+  default does, since Codex's run may be without that list too.
+  Claude models and the API-connected link take no sound. Aero carries no
+  watch's sound (`AERO_SOUND`): its GPT-6.3 Astra hears source footage in its
+  own media reads instead (`read_media` and `video_read`, see
+  [aero-inference.md](aero-inference.md)), and a watch of the edit hands it
+  what was said.
+- **One way per harness.** Codex (any model; GPT-6.3 Astra hears) and
+  Claude Code watch everything with `pm.watch`: the composition, a clip
+  where it plays, an imported file, an attached recording by its path.
+  Aero's GPT-6.3 Astra reads source footage, imported or attached, with
+  OpenAI's native `video_read` (opened by `read_media`, which also plays
+  audio files), and checks the edit as it plays with `pm.watch`
+  (`pm_agents::media::AERO_GUIDANCE` says so in its prompt). Only Aero's
+  Astra runs get the scoped reader (`agent_reader`), including subagents and
+  continuations, which also read the attachments their root was given. A client Powermove
+  didn't launch is known by `initialize`'s `clientInfo`, which the stdio
+  bridge forwards to the running app.
+- **What was said.** A model that doesn't hear, or may not (Codex on its own
+  default model, or on one its list hasn't confirmed), or is handed only part of the span's sound, also gets the
+  span's transcript: each voice's words where it plays them (a word a remap
+  plays twice is said twice; media rushed past or held says nothing). Only
+  what the voices play is read (a window of each file, a second either
+  side), at most three reads started a watch, those heard longest first;
+  the rest come only when already kept. Reads are kept per file fingerprint
+  and window (`KEPT_READS`) and made by the app's speech service (this
+  Mac's model, else the cloud), waited on at most 20 s and never past the
+  script's time; one still being read keeps going for the next watch. Agent
+  transcriptions run two at a time (`agent_speech.rs`); a running job is
+  never dropped from the jobs an identical call joins. Media that plays only
+  some of its audio tracks isn't read (its transcript reads the file's main
+  track), and a span shorter than the voice check's 1.6 s window is never
+  called speechless. Only the media the watch froze is read: media relinked
+  after the watch began isn't transcribed for it (the speech service also
+  refuses a file other than the one frozen), and the transcript says why. A
+  clip silent in the cut (muted, its sound off) whose file sounds where it
+  plays says so, with what its file says there, unheard in the cut. Transcription never fails a watch: `heard`
+  (`"sound"`, `"transcript"` or `"nothing"`) and `why` say what reached
+  the model.
+- **Caps.** One script's watches hand back at most 96 frames (48 on sheets,
+  at most 12 sheets, which share pm.show's 16 images), 240 s of sound and
+  40 MB of pictures and sound; one watch reads at most 10 minutes. What is left out is said in `left`. Twelve sheets (at most
+  about 1,500 tokens each to Claude) fit Claude Code's default 25,000-token
+  tool output with room for text; Powermove's own runs raise it to 64,000
+  (`MCP_OUTPUT_TOKENS`). Codex charges a tool result's text and audio, in
+  order, against the same 64,000 tokens (`tool_output_token_limit`; 10,000
+  on a model's default) and lets images through; audio costs 10 tokens a
+  second, so 240 s is 2,400, and past the budget Codex drops the sound and
+  says so.
+- **A conversation's sound.** OpenAI refuses a request carrying more than
+  64 MiB of decoded sound, earlier turns included, and Codex 0.169 doesn't
+  recover from that. A conversation's watches hand back at most 12 minutes
+  of sound; later ones give what was said, and `why` says so. The host
+  keeps the count per thread in its own profile (`watch-heard/`, never the
+  agent's workspace; a link there is replaced, not followed), shared by the
+  thread's runs and connections. A watch takes the seconds it packs as it
+  packs them, and they count as heard (and are kept) once the script's
+  result hands them over. What a watch took and doesn't hand over goes back
+  to the conversation it was taken from, also once the run has ended, so
+  two watches at once never pass the cap, and one still drawing or waiting
+  holds none of it.
+- **Gates.** A watch is checked as every call is (the script's time, the
+  run's grant, Pause), and its engine work stops when the script is stopped
+  or runs out of time: a frame's render or decode and the wait for a
+  window's extensions, not only the gaps between batches, and the sound
+  between blocks. Cut off by the script's time, a watch hands back the
+  frames drawn by then, marked `partial` (`left` says how many weren't),
+  and no sound; cut off by its run ending (Stop, the grant taken back) it
+  fails, as before, since nothing reaches a run that ended. With
+  Composition-only access no media read takes a file by path ("No shell,
+  files or web").
+- **Trace.** The call's row reads "Watched IMG_6476.MOV 0:00–0:09 · 27 frames ·
+  with sound" (`settled_label` in `runtime-v8/src/script.rs`).
+
+**pm.review and transcription.** Transcription that fails no longer fails the
+review. The checks on words are left out and said in the verdict and in
+`unchecked`, and joins that couldn't be heard are said as that; a stop or
+the script's time still ends the review. Each file's words are read once a
+review. A review of some joins (`joins`) counts what it finds at the times
+asked even when they couldn't be heard. When Powermove Cloud's speech provider refuses (its 401, 403 and
+429 come back as 503 `transcription_unavailable`), the message now reads
+"Powermove Cloud answered but couldn’t transcribe right now (…)" instead of
+"couldn’t be reached" (`Refusal::Unavailable` in `transcribe/src/cloud.rs`).
+This Mac's model stands in as before.
 
 The sections below are older dated notes.
 
@@ -124,14 +517,12 @@ No Electron code is pruned: its consumers still exist.
 - `codex::Client` is a deterministic App Server state machine. It initializes with
   the shipped experimental question capability, sends `initialized`, starts an
   ephemeral read-only editor thread, starts/steers/interrupts turns, multiplexes
-  request IDs and scopes notifications to thread/turn IDs. Explicit thread resume
-  is separate from normal editor runs: the latter already carry bounded history.
-  Client RPC timeouts are 30 seconds. Turn timeouts are one hour.
-  On GPT-6.3 Astra the app server also receives a dynamic `read_media` tool.
-  The host resolves a project asset id or a run-scoped attachment id, then
-  decodes the requested interval off the transport thread. The result carries
-  source times, JPEG frames and mono WAV audio. The legacy CLI fallback has
-  no dynamic tools.
+  request IDs and scopes notifications to thread/turn IDs. Project and Full
+  access threads are kept, and a panel thread's next run resumes them (see
+  Sessions above). Editor runs carry bounded history instead.
+  Client RPC timeouts are 30 seconds; turn timeouts are one hour.
+  Codex sees and hears footage with `pm.watch` (below), the edit and its
+  sources alike, attachments by path; it gets no dynamic media tool.
 - `claude::Client` handles stream-json, structured results, streamed-tool updates,
   stream/full-message deduplication, retry and compaction housekeeping, stdio
   `can_use_tool`, `AskUserQuestion`, control cancellation and held approvals.

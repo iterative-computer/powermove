@@ -41,11 +41,9 @@ impl Runs {
         original: Option<Arc<Original>>,
         parent: Option<&Path>,
     ) {
+        // Codex and Claude Code watch footage with pm.watch, by path.
         if !pm_agents::media::supported(request.model.as_deref())
-            || !matches!(
-                request.provider,
-                pm_agents::Provider::Aero | pm_agents::Provider::Chatgpt
-            )
+            || request.provider != pm_agents::Provider::Aero
         {
             return;
         }
@@ -446,7 +444,8 @@ mod tests {
         assert_eq!(audio.pcm.len(), 16000);
         assert!(read(3., 1, true).is_err());
 
-        // Both providers get the same scoped reader, including live steers.
+        // Aero's Astra gets the scoped reader, including live steers; Codex
+        // watches footage with pm.watch, by path.
         let folder = dir.path().join("attachments");
         std::fs::create_dir(&folder).unwrap();
         let staged = folder.join("attached.mov");
@@ -475,6 +474,11 @@ mod tests {
                 })),
                 None,
             );
+            if provider == "chatgpt" {
+                assert!(env.media.is_none());
+                assert!(request.files[0]["mediaId"].is_null());
+                continue;
+            }
             let reader = env.media.unwrap();
             let mut live = [json!({"type":"video/quicktime","path":staged})];
             runs.steer("r", &mut live);

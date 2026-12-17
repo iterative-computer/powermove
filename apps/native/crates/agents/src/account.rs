@@ -748,6 +748,8 @@ impl Accounts {
                         Some("Codex couldn’t remove the sign-in. Try Sign Out again.".into());
                     return Ok(status);
                 }
+                crate::workspace::sign_in_changed(&self.environment.profile, Provider::Chatgpt);
+                crate::hearing::codex_inputs(Default::default());
                 if self.environment.provider_keys() {
                     crate::codex_auth::identity_changed();
                 }
@@ -815,8 +817,13 @@ impl Accounts {
         if let Some(failure) = unfinished.filter(|_| status.state == State::Connected) {
             status.detail = Some(failure);
         }
-        if new_identity && status.state == State::Connected && self.environment.provider_keys() {
-            crate::codex_auth::identity_changed();
+        if new_identity && status.state == State::Connected {
+            crate::workspace::sign_in_changed(&self.environment.profile, Provider::Chatgpt);
+            // What the last sign-in's list said each model takes isn't this one's.
+            crate::hearing::codex_inputs(Default::default());
+            if self.environment.provider_keys() {
+                crate::codex_auth::identity_changed();
+            }
         }
         if status.state == State::Connected {
             self.slots.lock().unwrap().get_mut(Provider::Chatgpt.name()).unwrap().finding_models = true;
@@ -858,6 +865,7 @@ impl Accounts {
                 });
                 return Ok(status);
             }
+            crate::workspace::sign_in_changed(&self.environment.profile, Provider::Claude);
             self.set_models(Provider::Claude, vec![]);
             return Ok(Status::of(State::Disconnected, None));
         }
@@ -891,6 +899,7 @@ impl Accounts {
                     Some("Claude Code finished signing in but doesn’t report an account. Try again.".into()),
                 ));
             }
+            crate::workspace::sign_in_changed(&self.environment.profile, Provider::Claude);
         }
         if status.state == State::Connected {
             self.slots
@@ -1186,6 +1195,8 @@ fn chatgpt_status(peer: &mut Peer) -> Result<Status, String> {
 }
 fn chatgpt_models(peer: &mut Peer) -> Result<Vec<Model>, String> {
     let mut models = Vec::<Model>::new();
+    // Whether each model takes sound, as Codex's list says (`crate::hearing`).
+    let mut hears = std::collections::BTreeMap::new();
     let mut seen = vec![];
     let mut cursor = None::<String>;
     for _ in 0..5 {
@@ -1200,6 +1211,12 @@ fn chatgpt_models(peer: &mut Peer) -> Result<Vec<Model>, String> {
             let Some(id) = id.filter(|id| is_valid_model_id(id)) else {
                 continue;
             };
+            if let Some(inputs) = entry["inputModalities"].as_array() {
+                let audio = inputs
+                    .iter()
+                    .any(|m| m.as_str().is_some_and(|m| m.eq_ignore_ascii_case("audio")));
+                hears.insert(id.to_owned(), audio);
+            }
             if entry["hidden"] == true || models.iter().any(|m| m.id == id) {
                 continue;
             }
@@ -1219,7 +1236,11 @@ fn chatgpt_models(peer: &mut Peer) -> Result<Vec<Model>, String> {
             });
         }
         if page["nextCursor"].is_null() {
-            return if models.is_empty() { Err("Codex returned no usable models.".into()) } else { Ok(models) };
+            if models.is_empty() {
+                return Err("Codex returned no usable models.".into());
+            }
+            crate::hearing::codex_inputs(hears);
+            return Ok(models);
         }
         let next = text(&page["nextCursor"], 500)
             .filter(|c| !seen.contains(c))
@@ -2525,6 +2546,57 @@ exit 2
                 assert_eq!(status.detail.as_deref(), Some("Sign-in was cancelled."));
             }
         }
+    }
+    /// Subagent 3: a sign-out or a sign-in kept the threads' sessions, so
+    /// the next person signed in continued the last one's transcripts. A
+    /// cancelled sign-in changes nobody.
+    #[test]
+    fn claudes_sign_in_and_sign_out_forget_its_sessions_and_a_cancelled_one_keeps_them() {
+        let profile = Profile::new("account-claude-sessions");
+        let (accounts, _, home) = login_claude(&profile, &[]);
+        let session = || {
+            let path = crate::workspace::session_path(
+                &profile.path(),
+                "p",
+                Provider::Claude,
+                crate::Access::Project,
+                Some("t"),
+            )
+            .unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            crate::workspace::write_session(&path, "claude-session").unwrap();
+            path
+        };
+        let mark = || crate::workspace::sign_in_mark(&profile.path(), Provider::Claude);
+        let kept = session();
+        accounts.connect(Provider::Claude);
+        until(&accounts, Provider::Claude, "waiting on the browser", |s| {
+            s.sign_in_url.is_some()
+        });
+        accounts.cancel(Provider::Claude);
+        until(&accounts, Provider::Claude, "cancelled", |s| {
+            !matches!(s.state, State::Connecting | State::Checking)
+        });
+        assert!(kept.exists());
+        assert_eq!(mark(), "");
+        accounts.connect(Provider::Claude);
+        until(&accounts, Provider::Claude, "waiting on the browser", |s| {
+            s.sign_in_url.is_some()
+        });
+        std::fs::write(home.join("browser-returned"), "").unwrap();
+        until(&accounts, Provider::Claude, "signed in", |s| {
+            s.state == State::Connected
+        });
+        assert!(!kept.exists());
+        let signed_in = mark();
+        assert!(!signed_in.is_empty());
+        let kept = session();
+        accounts.disconnect(Provider::Claude);
+        until(&accounts, Provider::Claude, "signed out", |s| {
+            s.state == State::Disconnected
+        });
+        assert!(!kept.exists());
+        assert_ne!(mark(), signed_in);
     }
     /// A Claude Code that hands its page over late (after Powermove assumed
     /// it opened the browser itself) still gets it offered.

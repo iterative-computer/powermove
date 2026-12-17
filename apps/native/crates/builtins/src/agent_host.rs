@@ -6,6 +6,7 @@ use crate::models::KernelStore;
 use pm_agents::{
     Provider,
     account::{Accounts, Opener, State},
+    context::Told,
     launch::{self, Environment, Request},
     runtime::Runtime,
 };
@@ -79,6 +80,15 @@ impl Default for AgentLink {
             account_revision: AtomicU64::new(0),
             wake: Mutex::default(),
         }
+    }
+}
+#[cfg(test)]
+impl AgentLink {
+    /// A link whose runs use `environment`, with no accounts or window.
+    pub(crate) fn with_environment(environment: Environment) -> Self {
+        let link = Self::default();
+        *link.environment.shared() = Some(environment);
+        link
     }
 }
 impl AgentLink {
@@ -545,7 +555,50 @@ pub(crate) struct AgentState {
     /// Subagent tasks and run watches (`agent_tasks`).
     pub tasks: crate::agent_tasks::Tasks,
     pub completion: crate::agent_completion::Coordinator,
+    /// What the host kept of a run's request before the directions it has
+    /// sent live and the run hasn't answered yet, one for each such run:
+    /// one the person is told to send again takes it back
+    /// (`settle_directions`).
+    steered: Vec<Before>,
     worker: Option<std::thread::Thread>,
+}
+pub(crate) struct Before {
+    run: String,
+    completion: Option<Request>,
+    tasks: Option<Request>,
+}
+/// Batches of directions the runs answered (`ProviderRuns::take_settled_directions`).
+/// One the person was told to send again leaves what the host keeps of the
+/// request: its repairs and its tasks' continuations start from what they
+/// were before the batch, and what the run took of it is asked with the
+/// words it took live (`ProviderRuns::live_directions`). A restart that
+/// carried the batch begins a turn of its own (`Coordinator::restarted`).
+/// Either way, nothing is kept for the batch any longer.
+fn settle_directions(state: &mut AgentState) {
+    for settled in state.runs.take_settled_directions() {
+        let before = state
+            .steered
+            .iter()
+            .position(|before| before.run == settled.run)
+            .map(|at| state.steered.remove(at));
+        if !settled.forgotten.is_empty()
+            && let Some(before) = before
+        {
+            if let Some(request) = before.completion {
+                state.completion.restore(&request);
+            }
+            if let Some(request) = before.tasks {
+                state.tasks.restore(&request);
+            }
+        }
+        if settled.restarted {
+            state.completion.restarted(&settled.run);
+        }
+    }
+    let runs = &state.runs;
+    state
+        .steered
+        .retain(|before| runs.live(&before.run).is_some());
 }
 impl AgentState {
     pub fn new(panel: Panel) -> Self {
@@ -556,6 +609,7 @@ impl AgentState {
             sends: VecDeque::new(),
             tasks: Default::default(),
             completion: Default::default(),
+            steered: vec![],
             worker: None,
         }
     }
@@ -609,6 +663,8 @@ pub fn admit(action: &Value, connected: bool, live: bool) -> Result<(), String> 
         ) => true,
         Some("queueSend") => connected || live,
         Some("stop" | "stopTask") => true,
+        // A stalled run's Keep Waiting and Restart Turn (the run's own).
+        Some("keepWaiting" | "restartTurn") => live,
         Some("answer") => connected || live,
         Some("submit") => connected || live,
         Some("resumeInterrupted") => connected,
@@ -711,6 +767,377 @@ fn workspace(profile: &std::path::Path, project: &str, thread: &str) -> std::io:
     std::fs::create_dir_all(&path)?;
     Ok(path)
 }
+/// The provider session that saw a thread's latest run (Codex's thread,
+/// Claude Code's session) is kept beside the thread's workspace in the
+/// shipped `session-v2[-provider]-<authority>.txt`: the thread's next run
+/// with the same provider and access continues it instead of starting from
+/// zero. Aero keeps its own journal; Composition editor runs keep none.
+fn session_of(
+    profile: &std::path::Path,
+    project: &str,
+    thread: &str,
+    provider: Provider,
+    access: pm_agents::Access,
+) -> Option<PathBuf> {
+    matches!(provider, Provider::Claude | Provider::Chatgpt)
+        .then(|| {
+            pm_agents::workspace::session_path(profile, project, provider, access, Some(thread))
+                .ok()
+        })
+        .flatten()
+}
+/// A session the thread keeps: the provider's id, the run that last settled
+/// in it, marks of the project notes it has been sent
+/// (`context::memory_marks`) and the sign-in it ran under
+/// (`workspace::sign_in_mark`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct KeptSession {
+    pub session: String,
+    pub run: String,
+    pub notes: std::collections::BTreeSet<String>,
+    pub sign_in: String,
+}
+impl KeptSession {
+    /// It saw the thread's latest run (`previous`), every note it was sent
+    /// is still the project's as it was (`marks`, now), and nobody signed
+    /// out or in since (`sign_in`, now).
+    fn continues(
+        &self,
+        previous: Option<&str>,
+        marks: &std::collections::BTreeSet<String>,
+        sign_in: &str,
+    ) -> bool {
+        previous == Some(self.run.as_str())
+            && self.notes.is_subset(marks)
+            && self.sign_in == sign_in
+    }
+    fn record(&self) -> Value {
+        serde_json::json!({
+            "session": self.session,
+            "run": self.run,
+            "notes": self.notes,
+            "signIn": self.sign_in,
+        })
+    }
+    /// A record this build wrote whole; anything else never continues.
+    fn read(record: &Value) -> Option<Self> {
+        Some(Self {
+            session: record["session"].as_str()?.to_owned(),
+            run: record["run"].as_str()?.to_owned(),
+            notes: record["notes"]
+                .as_array()?
+                .iter()
+                .map(|note| note.as_str().map(str::to_owned))
+                .collect::<Option<_>>()?,
+            sign_in: record["signIn"].as_str()?.to_owned(),
+        })
+        .filter(|kept| pm_agents::workspace::valid_session_id(&kept.session))
+    }
+}
+/// The thread's session files other than `keep`, which never saw its latest
+/// run, are removed.
+fn sweep_thread_sessions(
+    profile: &std::path::Path,
+    project: &str,
+    thread: &str,
+    keep: Option<&std::path::Path>,
+) {
+    let any = pm_agents::workspace::session_path(
+        profile,
+        project,
+        Provider::Chatgpt,
+        pm_agents::Access::Project,
+        Some(thread),
+    );
+    if let Ok(any) = any
+        && let Some(folder) = any.parent()
+        && let Ok(files) = std::fs::read_dir(folder)
+    {
+        for file in files.flatten() {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("session-v2")
+                && name.ends_with(".txt")
+                && keep != Some(file.path().as_path())
+            {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+    }
+}
+/// Nothing the thread kept continues: its next run starts a new session.
+pub(crate) fn forget_thread_sessions(profile: &std::path::Path, project: &str, thread: &str) {
+    sweep_thread_sessions(profile, project, thread, None);
+}
+/// The session a run may continue. Only the one that saw the thread's
+/// latest run can: a run with another provider or access leaves the others
+/// behind, and a record kept for another provider or access, moved into this
+/// one's place, never continues. The caller checks it is bound to that run.
+pub(crate) fn thread_session(
+    profile: &std::path::Path,
+    project: &str,
+    thread: &str,
+    provider: Provider,
+    access: pm_agents::Access,
+) -> Option<KeptSession> {
+    let current = session_of(profile, project, thread, provider, access);
+    sweep_thread_sessions(profile, project, thread, current.as_deref());
+    let current = current?;
+    let record: Value = serde_json::from_slice(&std::fs::read(&current).ok()?).ok()?;
+    (record["scope"].as_str() == current.file_name().and_then(|name| name.to_str()))
+        .then(|| KeptSession::read(&record))?
+}
+pub(crate) fn keep_thread_session(
+    profile: &std::path::Path,
+    project: &str,
+    thread: &str,
+    request: &Request,
+    kept: &KeptSession,
+) {
+    let Some(file) = session_of(profile, project, thread, request.provider, request.access)
+        .filter(|_| pm_agents::workspace::valid_session_id(&kept.session))
+    else {
+        return;
+    };
+    let mut record = kept.record();
+    record["scope"] = file.file_name().and_then(|name| name.to_str()).into();
+    if let Some(folder) = file.parent()
+        && std::fs::create_dir_all(folder).is_ok()
+        && let Ok(bytes) = serde_json::to_vec(&record)
+    {
+        let _ = pm_agents::workspace::write_session_record(&file, &kept.session, &bytes);
+    }
+}
+/// Where the host keeps what a thread's Aero journal holds of the project's
+/// memory, by the session's id, in the profile: marks of its notes
+/// (`context::memory_marks`), and whether a turn is still running, which
+/// may read or keep more of them.
+fn aero_memory_file(profile: &std::path::Path, request: &Request) -> Option<PathBuf> {
+    let (id, _) =
+        pm_agents::launch::aero_session(profile, request.project.as_deref()?, &request.workspace);
+    Some(
+        profile
+            .join("aero")
+            .join("memory")
+            .join(format!("{id}.json")),
+    )
+}
+/// The thread's record of what its Aero journal holds: its notes, and
+/// whether a turn may still be adding to them (open). None when there is
+/// none.
+fn aero_memory_read(
+    file: &std::path::Path,
+) -> Result<Option<(std::collections::BTreeSet<String>, bool)>, String> {
+    let unread = |error: String| format!("Aero's memory record couldn't be read: {error}");
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unread(error.to_string())),
+    };
+    let record: Value = serde_json::from_slice(&bytes).map_err(|e| unread(e.to_string()))?;
+    let notes = record["notes"]
+        .as_array()
+        .ok_or_else(|| unread("it holds no notes".into()))?
+        .iter()
+        .map(|note| note.as_str().map(str::to_owned))
+        .collect::<Option<_>>()
+        .ok_or_else(|| unread("a note isn't a mark".into()))?;
+    Ok(Some((notes, record["open"] != false)))
+}
+/// Updates the record with `marks`, whole and on disk or not at all.
+fn aero_memory_record(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+    open: bool,
+) -> Result<(), String> {
+    aero_memory_record_at(profile, request, marks, open, None)
+}
+fn aero_memory_record_at(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+    open: bool,
+    epoch: crate::agent_context::MemoryEpoch,
+) -> Result<(), String> {
+    let Some(file) = aero_memory_file(profile, request) else {
+        return Ok(());
+    };
+    let mut notes = match aero_memory_read(&file)? {
+        Some((notes, _)) => notes,
+        // With no record from its launch, a turn's end vouches for nothing.
+        None if !open => return Ok(()),
+        None => Default::default(),
+    };
+    notes.extend(marks.iter().cloned());
+    let bytes = serde_json::json!({"notes": notes, "open": open, "epoch": epoch}).to_string();
+    pm_agents::runtime::atomic_write(&file, bytes.as_bytes())
+        .map_err(|error| format!("Aero's memory record couldn't be saved: {error}"))
+}
+#[cfg(test)]
+fn aero_relaunch(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    aero_relaunch_at(profile, request, marks, None).map(|_| ())
+}
+fn aero_relaunch_at(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+    epoch: crate::agent_context::MemoryEpoch,
+) -> Result<bool, String> {
+    let anew =
+        aero_reset_if_needed(profile, request, marks, Some(epoch)).map_err(|e| e.to_string())?;
+    aero_memory_sent_at(profile, request, marks, epoch)?;
+    Ok(anew)
+}
+/// A relaunched Aero process whose journal begins anew holds none of what
+/// the person said live to the turn, so it is told again (`live`).
+fn aero_reopen(
+    profile: &std::path::Path,
+    request: &mut Request,
+    marks: &std::collections::BTreeSet<String>,
+    epoch: crate::agent_context::MemoryEpoch,
+    live: Vec<(String, Vec<String>)>,
+) -> Result<(), String> {
+    if aero_relaunch_at(profile, request, marks, epoch)? {
+        crate::agent_tasks::tell(request, live);
+    }
+    Ok(())
+}
+pub(crate) fn prepare_aero_relaunch(
+    environment: &Environment,
+    kernel: &KernelHandle,
+    project: &str,
+    live: Vec<(String, Vec<String>)>,
+) -> pm_agents::aero::BeforeOpen {
+    let profile = environment.profile.clone();
+    let kernel = kernel.clone();
+    let project = project.to_owned();
+    Box::new(move |request| {
+        let ((memory, marks), epoch) = crate::agent_context::memory_snapshot(&kernel, &project);
+        aero_reopen(&profile, request, &marks, epoch, live)?;
+        request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
+        Ok(())
+    })
+}
+fn relaunch_directed(
+    environment: &Environment,
+    mut request: Request,
+    kernel: &KernelHandle,
+    project: &str,
+) -> Result<pm_agents::transport::Handle, Error> {
+    if request.provider == Provider::Aero {
+        let context = launch::LaunchContext {
+            before_aero_open: Some(prepare_aero_relaunch(
+                environment,
+                kernel,
+                project,
+                Vec::new(),
+            )),
+            ..Default::default()
+        };
+        return launch::launch_prepared(environment, request, None, context).map_err(Error::Host);
+    }
+    let ((memory, _), epoch) = crate::agent_context::memory_snapshot(kernel, project);
+    request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
+    let context = launch::LaunchContext {
+        fallback_memory: Some(crate::agent_context::fallback_memory(
+            kernel, project, memory, epoch,
+        )),
+        ..Default::default()
+    };
+    launch::launch_prepared(environment, request, None, context).map_err(Error::Host)
+}
+pub(crate) fn aero_memory_known(
+    profile: &std::path::Path,
+    request: &Request,
+    now: crate::agent_context::MemoryEpoch,
+) -> bool {
+    aero_memory_file(profile, request)
+        .and_then(|file| std::fs::read(file).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|record| record["epoch"] == serde_json::json!(now))
+}
+pub(crate) fn aero_memory_sent_at(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+    epoch: crate::agent_context::MemoryEpoch,
+) -> Result<(), String> {
+    aero_memory_record_at(profile, request, marks, true, epoch)
+}
+/// A process of the thread's Aero session is sent these notes: its journal
+/// holds them from now on, and its turn may read or keep more until it ends
+/// (`aero_memory_ended`). A process that can't record them doesn't start.
+#[cfg(test)]
+fn aero_memory_sent(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    aero_memory_record(profile, request, marks, true)
+}
+/// The thread's Aero turn ended, with the project's notes then (`marks`):
+/// it may have read or kept any of them. Until this is saved, the record
+/// stays open and the thread's next turn starts a new conversation.
+pub(crate) fn aero_memory_ended(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    aero_memory_record(profile, request, marks, false)
+}
+/// Aero keeps a thread in its own journal, with the memory each turn was
+/// sent. Before a new turn, with the project's notes now (`marks`): once a
+/// note the journal holds has been removed, changed or turned off, or when
+/// what it holds isn't known (no record, one that can't be read, or one a
+/// turn left open: it never ended here), its conversation is forgotten
+/// (`aero::forget_history`; the tools' drafts stay) and the turn starts a
+/// new one. True when the turn starts a new conversation (that one, or a
+/// thread's first Aero turn), which then carries the thread's history.
+fn aero_turn_starts_anew(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+) -> Result<bool, Error> {
+    aero_reset_if_needed(profile, request, marks, None)
+}
+fn aero_reset_if_needed(
+    profile: &std::path::Path,
+    request: &Request,
+    marks: &std::collections::BTreeSet<String>,
+    relaunch: Option<crate::agent_context::MemoryEpoch>,
+) -> Result<bool, Error> {
+    let (Some(project), Some(file)) = (
+        request.project.as_deref(),
+        aero_memory_file(profile, request),
+    ) else {
+        return Ok(false);
+    };
+    let (_, scope) = pm_agents::launch::aero_session(profile, project, &request.workspace);
+    if pm_agents::aero::has_history(&scope).map_err(Error::Host)? {
+        if let Ok(Some((seen, open))) = aero_memory_read(&file)
+            && (!open || relaunch.is_some())
+            && seen.is_subset(marks)
+            && relaunch.is_none_or(|epoch| aero_memory_known(profile, request, epoch))
+        {
+            return Ok(false);
+        }
+        pm_agents::aero::forget_history(&scope).map_err(Error::Host)?;
+    }
+    match std::fs::remove_file(&file) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(Error::Host(format!(
+            "Aero's memory record couldn't be reset: {error}"
+        ))),
+        _ => Ok(true),
+    }
+}
+/// The host section that carries the thread so far to an Aero turn that
+/// starts a new conversation.
+const EARLIER: &str = "\n\nEARLIER IN THIS THREAD\n";
 /// Settings › General › Bring My Workspace…: what the person sees in the
 /// composer and the conversation for the After Effects import.
 pub const WORKSPACE_IMPORT_LABEL: &str = "Bring my After Effects workspace into Powermove.";
@@ -738,9 +1165,40 @@ fn expand_attached_request<'a>(text: &'a str, attached: &[Value]) -> std::borrow
         text.into()
     }
 }
-/// A run carries bounded thread history, so it needs no provider session.
+/// The words a run is asked: built-in workflow labels expanded, and a skill
+/// chosen from the composer's menu ("/dialogue-pass …") pinned right after
+/// them, its guide a section of its own (`skills::PINNED`). A guide joins a
+/// request only here, where the words are the request's own: nothing a run
+/// is sent later (a task's result, a continuation, a check) picks one.
+fn asked<'a>(
+    environment: &Environment,
+    text: &'a str,
+    attached: &[Value],
+) -> std::borrow::Cow<'a, str> {
+    let text = expand_attached_request(text, attached);
+    match pm_agents::skills::pin_in(Some(&environment.profile), &text) {
+        Some(pinned) => pinned.into(),
+        None => text,
+    }
+}
+fn attachments_of(effect: &Effect) -> &[Value] {
+    match &effect.kind {
+        EffectKind::Send { attachments, .. } => attachments,
+        _ => &[],
+    }
+}
+/// A run carries bounded thread history: a new provider session starts from
+/// it, and a run that can't continue the thread's session falls back on it.
 fn prompt(panel: &Panel, thread: &str, text: &str, message: Option<&str>) -> Result<String, Error> {
     let text = &*expand_request(text);
+    Ok(match history(panel, thread, message)? {
+        None => text.to_owned(),
+        Some(history) => format!("THREAD CONTEXT\n{history}\n\nUSER REQUEST\n{text}"),
+    })
+}
+/// The thread's messages but `message` (bounded), or None when there are
+/// none.
+fn history(panel: &Panel, thread: &str, message: Option<&str>) -> Result<Option<Value>, Error> {
     let conversation = &panel.session(thread)?.conversation;
     let mut messages = conversation
         .page(0..conversation.len())
@@ -748,18 +1206,31 @@ fn prompt(panel: &Panel, thread: &str, text: &str, message: Option<&str>) -> Res
         .enumerate()
         .filter_map(|(position, row)| {
             (Some(row.id.as_str()) != message
-                && !matches!(row.value["delivery"].as_str(), Some("queued" | "failed")))
+                && !matches!(
+                    row.value["delivery"].as_str(),
+                    Some("queued" | "failed" | "resent")
+                ))
             .then_some((position, row.value.as_ref()))
         })
         .peekable();
-    Ok(if messages.peek().is_none() {
-        text.to_owned()
-    } else {
-        format!(
-            "THREAD CONTEXT\n{}\n\nUSER REQUEST\n{text}",
-            pm_agents::conversation::indexed_context(messages, conversation.len(), thread)
-        )
-    })
+    Ok(messages
+        .peek()
+        .is_some()
+        .then(|| pm_agents::conversation::indexed_context(messages, conversation.len(), thread)))
+}
+/// Where a direction for a running turn went, as its dispatch left it: read
+/// under the same lock, since once it is free the worker may make a queued
+/// one the thread's next turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    /// The run took it, live or by restarting its turn.
+    Taken,
+    /// It waits to be the thread's next turn.
+    Queued,
+    /// It never reached the run, for this reason.
+    Refused(String),
+    /// Not a direction for a running turn.
+    Other,
 }
 /// Run a panel effect that reaches a provider. Anything that keeps it from the
 /// provider settles in the conversation: a start fails its run, a Stop or an
@@ -771,6 +1242,16 @@ pub fn run_effect(
     application: bool,
     effect: &Effect,
 ) -> Result<(), String> {
+    dispatch_effect(shared, link, kernel, application, effect).map(drop)
+}
+/// `run_effect`, saying where a direction went.
+pub(crate) fn dispatch_effect(
+    shared: &SharedAgent,
+    link: &Arc<AgentLink>,
+    kernel: &KernelHandle,
+    application: bool,
+    effect: &Effect,
+) -> Result<Delivery, String> {
     let mut store = KernelStore::new(kernel.clone(), application);
     let mut hydrated_effect;
     let effect = if let EffectKind::Send { attachments, .. } = &effect.kind
@@ -797,7 +1278,9 @@ pub fn run_effect(
                 let refused = runs.refuse(panel, &mut store, effect, now(), &error);
                 drop(state);
                 ensure_worker(shared, link, kernel, application);
-                return refused.map_err(|error| format!("{error:?}"));
+                return refused
+                    .map(|()| Delivery::Refused(error.to_string()))
+                    .map_err(|error| format!("{error:?}"));
             }
         }
         &hydrated_effect
@@ -853,6 +1336,14 @@ pub fn run_effect(
             &focus,
         );
     }
+    // Every harness starts from what the project remembers now. The request
+    // kept for recovery and repairs never holds it: it joins at launch.
+    let ((memory, marks), memory_epoch) = match &effect.kind {
+        EffectKind::Send { .. } => {
+            crate::agent_context::memory_snapshot(kernel, &effect.target.project)
+        }
+        _ => Default::default(),
+    };
     let staged = match (&effect.kind, &observation_environment) {
         (
             EffectKind::Send {
@@ -870,6 +1361,11 @@ pub fn run_effect(
         .tasks
         .panel_effect(&mut state.runs, &mut state.panel, link, effect);
     if let Some(result) = child_result {
+        let delivered = match (&effect.kind, &result) {
+            (EffectKind::Send { .. }, Ok(())) => Delivery::Taken,
+            (EffectKind::Send { .. }, Err(error)) => Delivery::Refused(error.clone()),
+            _ => Delivery::Other,
+        };
         let result = if matches!(effect.kind, EffectKind::Send { .. }) {
             if effect.live_or_queue() {
                 match result {
@@ -896,7 +1392,7 @@ pub fn run_effect(
         link.touch();
         link.publish_now();
         ensure_worker(shared, link, kernel, application);
-        return result;
+        return result.map(|()| delivered);
     }
     let result = match &effect.kind {
         EffectKind::Send {
@@ -918,10 +1414,30 @@ pub fn run_effect(
                         link.original.shared().clone(),
                         None,
                     );
+                    let words = asked(&environment, text, attachments_of(effect));
                     request.prompt = if request.provider == Provider::Aero {
-                        format!("{}{}", request.prompt, observation.0)
+                        // A new conversation carries the thread so far, after
+                        // the person's words like every host section.
+                        let asked = format!("{}{}", request.prompt, observation.0);
+                        let earlier =
+                            if aero_turn_starts_anew(&environment.profile, &request, &marks)? {
+                                history(&state.panel, &effect.target.thread, effect.message_id())?
+                            } else {
+                                None
+                            };
+                        // A recovery's saved request may carry it already.
+                        match earlier {
+                            Some(earlier) if !asked.contains(EARLIER) => {
+                                format!("{asked}{EARLIER}{earlier}")
+                            }
+                            _ => asked,
+                        }
                     } else {
-                        pm_agents::context::with_observation(&request.prompt, &observation.0, text)
+                        pm_agents::context::with_observation(
+                            &request.prompt,
+                            &observation.0,
+                            &words,
+                        )
                     };
                     request.images.extend(observation.1.clone());
                     state.panel.host_admitted_request(
@@ -931,6 +1447,11 @@ pub fn run_effect(
                         settings,
                     )?;
                     let kept = request.clone();
+                    request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
+                    if request.provider == Provider::Aero {
+                        aero_memory_sent_at(&environment.profile, &request, &marks, memory_epoch)
+                            .map_err(Error::Host)?;
+                    }
                     // Built-in workflow labels expand before launch. Retain
                     // those same instructions when a later direction restarts it.
                     let mut original = effect.clone();
@@ -938,22 +1459,97 @@ pub fn run_effect(
                         text, attachments, ..
                     } = &mut original.kind
                     {
-                        *text = expand_attached_request(text, attachments).into_owned();
-                    }
-                    state.runs.completion_gate();
-                    if kept.provider != Provider::Aero {
-                        state.completion.begin(
-                            link,
-                            &effect.target.project,
-                            &effect.target.thread,
-                            &kept,
-                        );
+                        *text = asked(&environment, text, attachments).into_owned();
                     }
                     let recovery = state
                         .panel
                         .recovery_launch(&effect.target.thread, &request.run)?
                         .is_some();
-                    let start = || launch::launch(&environment, request).map_err(Error::Host);
+                    // A recovery starts over from the saved request: no session
+                    // the thread kept saw it.
+                    if recovery {
+                        forget_thread_sessions(
+                            &environment.profile,
+                            &effect.target.project,
+                            &effect.target.thread,
+                        );
+                    }
+                    // The thread's provider session already holds its history:
+                    // the run continues it with this request alone, when it saw
+                    // the thread's latest run and no note it was sent has since
+                    // been removed, changed or turned off.
+                    let previous = state
+                        .panel
+                        .session(&effect.target.thread)?
+                        .previous_run(&request.run)
+                        .map(str::to_owned);
+                    let sign_in =
+                        pm_agents::workspace::sign_in_mark(&environment.profile, request.provider);
+                    let continued = (!recovery)
+                        .then(|| {
+                            thread_session(
+                                &environment.profile,
+                                &effect.target.project,
+                                &effect.target.thread,
+                                request.provider,
+                                request.access,
+                            )
+                        })
+                        .flatten()
+                        .filter(|saved| saved.continues(previous.as_deref(), &marks, &sign_in));
+                    let resume = continued.as_ref().map(|saved| launch::Resume {
+                        session: saved.session.clone(),
+                        sign_in: sign_in.clone(),
+                        prompt: pm_agents::context::with_memory(
+                            &pm_agents::context::with_observation(&words, &observation.0, &words),
+                            &memory,
+                        ),
+                    });
+                    state.runs.completion_gate();
+                    if kept.provider != Provider::Aero {
+                        let mut notes = continued.map(|saved| saved.notes).unwrap_or_default();
+                        notes.extend(marks.iter().cloned());
+                        state.completion.begin_with_mark(
+                            link,
+                            &effect.target.project,
+                            &effect.target.thread,
+                            &kept,
+                            notes,
+                            recovery,
+                            sign_in,
+                        );
+                        state.completion.observe_memory(
+                            &kept.run,
+                            memory_epoch,
+                            kernel,
+                            &effect.target.project,
+                        );
+                    }
+                    let retry_of = effect.message_id().and_then(|message| {
+                        state
+                            .panel
+                            .session(&effect.target.thread)
+                            .ok()?
+                            .conversation
+                            .get(message)?
+                            .value["retryOfRunId"]
+                            .as_str()
+                            .map(str::to_owned)
+                    });
+                    let start = || {
+                        let context = launch::LaunchContext {
+                            retry_of,
+                            fallback_memory: Some(crate::agent_context::fallback_memory(
+                                kernel,
+                                &effect.target.project,
+                                memory,
+                                memory_epoch,
+                            )),
+                            ..Default::default()
+                        };
+                        launch::launch_prepared(&environment, request, resume, context)
+                            .map_err(Error::Host)
+                    };
                     if recovery {
                         state
                             .runs
@@ -969,17 +1565,25 @@ pub fn run_effect(
                     Ok(())
                 })
         }
+        // A held turn being checked restarts with the direction; one the
+        // host has settled (its checks passed, its session kept) does not,
+        // whoever sent it, so the direction waits to be the next turn.
         EffectKind::Send {
             text,
             attachments,
             steer: true,
             ..
-        } if effect.live_or_queue()
-            && !effect
-                .target
-                .run
-                .as_deref()
-                .is_some_and(|run| state.runs.held(run)) =>
+        } if effect
+            .target
+            .run
+            .as_deref()
+            .is_some_and(|run| state.runs.releasing(run))
+            || effect.live_or_queue()
+                && effect
+                    .target
+                    .run
+                    .as_deref()
+                    .is_none_or(|run| !state.runs.held(run)) =>
         {
             (|| {
                 let environment = link
@@ -1002,10 +1606,10 @@ pub fn run_effect(
                     .published(&target.project)
                     .map_or(0, |p| p.snapshot.doc_id);
                 state.media.steer(target.run.as_deref().ok_or(Error::Stale)?, &mut files);
-                let prompt = steering_prompt(text, &files, attachments, &target.project, document);
+                let told = directing(text, files, images, attachments, &target.project, document);
                 state
                     .runs
-                    .steer_live(&mut state.panel, effect, now(), prompt, images)
+                    .steer_live(&mut state.panel, &mut store, effect, now(), told)
             })()
         }
         EffectKind::Send {
@@ -1051,8 +1655,25 @@ pub fn run_effect(
                         .published(&effect.target.project)
                         .map_or(0, |p| p.snapshot.doc_id);
                     state.media.steer(effect.target.run.as_deref().ok_or(Error::Stale)?, &mut files);
-                    let live =
-                        steering_prompt(text, &files, attached, &effect.target.project, document);
+                    let told = directing(
+                        text,
+                        files,
+                        images,
+                        attached,
+                        &effect.target.project,
+                        document,
+                    );
+                    // A recovery runs its saved request again (`launch_request`),
+                    // which carries what it was told before: this direction joins it.
+                    if state
+                        .panel
+                        .recovery_launch(&effect.target.thread, &request.run)?
+                        .is_some()
+                    {
+                        request.prompt =
+                            format!("{}\n\nNEW DIRECTION\n{}", request.prompt, told.prompt());
+                        request.images.extend(told.images.iter().cloned());
+                    }
                     append_restart_targets(
                         &mut request.prompt,
                         match &continued_effect.kind {
@@ -1063,24 +1684,37 @@ pub fn run_effect(
                         document,
                     );
                     let kept = request.clone();
+                    let restart_memory = kernel.clone();
+                    let project = effect.target.project.clone();
+                    let before = Before {
+                        run: kept.run.clone(),
+                        completion: state.completion.original_of(&kept.run),
+                        tasks: state.tasks.request_of(&kept.run),
+                    };
                     let original = link.original.shared().clone();
                     let media = state.media.clone();
-                    state.runs.steer(
+                    let restarted = state.runs.steer(
                         &mut state.panel,
                         &mut store,
                         effect,
                         now(),
-                        live,
-                        images,
+                        told,
                         Box::new(move || {
                             media.configure(&mut environment, &mut request, original, None);
-                            launch::launch(&environment, request).map_err(Error::Host)
+                            relaunch_directed(&environment, request, &restart_memory, &project)
                         }),
                     )?;
-                    state.tasks.directed(&kept);
-                    if effect.live_or_queue() {
-                        state.panel.settle_direction(effect, now())?;
+                    // Only what it kept before the batch is kept; a restart
+                    // carried every direction the run had.
+                    if restarted {
+                        state.steered.retain(|before| before.run != kept.run);
+                    } else if !state.steered.iter().any(|before| before.run == kept.run) {
+                        state.steered.push(before);
                     }
+                    // A turn it restarted was checked or waiting to settle:
+                    // the new process is checked and kept as itself.
+                    state.completion.directed(&kept, marks.clone(), restarted);
+                    state.tasks.directed(&kept);
                     Ok(())
                 })
         }
@@ -1106,6 +1740,28 @@ pub fn run_effect(
             .runs
             .dispatch(&mut state.panel, &mut store, effect, now()),
     };
+    let delivered = match (&effect.kind, &result) {
+        (EffectKind::Send { steer: true, .. }, Err(error)) => Delivery::Refused(error.to_string()),
+        (EffectKind::Send { steer: true, .. }, Ok(())) => {
+            let queued = effect.message_id().is_some_and(|message| {
+                state
+                    .panel
+                    .session(&effect.target.thread)
+                    .is_ok_and(|session| {
+                        session
+                            .conversation
+                            .get(message)
+                            .is_some_and(|row| row.value["delivery"] == "queued")
+                    })
+            });
+            if queued {
+                Delivery::Queued
+            } else {
+                Delivery::Taken
+            }
+        }
+        _ => Delivery::Other,
+    };
     let refused = result.err().and_then(|error| {
         state
             .runs
@@ -1115,7 +1771,7 @@ pub fn run_effect(
     });
     drop(guard);
     ensure_worker(shared, link, kernel, application);
-    refused.map_or(Ok(()), Err)
+    refused.map_or(Ok(delivered), Err)
 }
 
 fn needs_payload(attachment: &Value) -> bool {
@@ -1137,19 +1793,20 @@ fn append_restart_targets(prompt: &mut String, attached: &[Value], project: &str
     }
 }
 /// Only the new direction and its references travel over a live transport.
-fn steering_prompt(
+fn directing(
     text: &str,
-    files: &[Value],
+    files: Vec<Value>,
+    images: Vec<String>,
     attached: &[Value],
     project: &str,
     document: u64,
-) -> String {
-    let mut prompt = text.to_owned();
-    if !files.is_empty() {
-        prompt.push_str(&format!("\n\nATTACHED FILES\n{}", pm_agents::media::prompt_files(files)));
+) -> Told {
+    Told {
+        words: text.to_owned(),
+        files,
+        targets: pm_agents::context::targets(attached, project, document),
+        images,
     }
-    prompt.push_str(&pm_agents::context::targets(attached, project, document));
-    prompt
 }
 
 #[cfg(test)]
@@ -1162,7 +1819,7 @@ mod steering_prompt_tests {
             "compositionTime":1.5,"time":1.5,"area":{"x":10,"y":20,"width":30,"height":40}
         }})];
         let targets = pm_agents::context::targets(&attached, "p", 7);
-        let prompt = steering_prompt("Move this left", &[], &attached, "p", 7);
+        let prompt = directing("Move this left", vec![], vec![], &attached, "p", 7).prompt();
         assert!(!targets.is_empty());
         assert_eq!(prompt, format!("Move this left{targets}"));
         assert!(prompt.contains("\"sameDocument\":true"));
@@ -1308,17 +1965,49 @@ fn launch_request(
                 "The original agent workspace is unavailable. Start a new task.".into(),
             ));
         }
+        let unavailable = || {
+            Error::Host(
+                "An original attachment is unavailable. Restore it or start a new task.".into(),
+            )
+        };
+        // A long file's text, left where it was written, is read back, the
+        // request's own and then each direction's, all within one budget.
+        let mut budget = pm_agents::context::RESTORED_TEXT;
+        for file in &mut request.files {
+            pm_agents::context::restore_file(file, &root, &mut budget).map_err(|_| unavailable())?;
+        }
+        // What the turn was told since it started, live or by a restart, in
+        // order, made whole again: nothing else the thread keeps carries it.
+        let directions = serde_json::from_value::<Vec<Told>>(
+            saved
+                .get("directions")
+                .filter(|directions| directions.is_array())
+                .cloned()
+                .unwrap_or_else(|| Value::Array(vec![])),
+        )
+        .map_err(|e| Error::Host(e.to_string()))?
+        .into_iter()
+        .map(|told| told.restored(&root, &mut budget))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|_| unavailable())?;
+        let dropped = saved["directionsDropped"].as_u64().unwrap_or(0);
+        let told = (dropped > 0)
+            .then(|| format!("[{dropped} earlier directions are left out here.]"))
+            .into_iter()
+            .chain(directions.iter().map(Told::prompt))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !told.is_empty() {
+            request.prompt = format!("{}\n\nNEW DIRECTION\n{told}", request.prompt);
+        }
+        request.images.extend(
+            directions
+                .iter()
+                .flat_map(|told| told.images.iter().cloned()),
+        );
         for image in &request.images {
-            let path = std::path::Path::new(image);
-            if !path.is_file()
-                || !path
-                    .canonicalize()
-                    .is_ok_and(|path| path.starts_with(&root))
-            {
-                return Err(Error::Host(
-                    "An original attachment is unavailable. Restore it or start a new task.".into(),
-                ));
-            }
+            pm_agents::context::open_inside(std::path::Path::new(image), &root)
+                .map_err(|_| unavailable())?;
         }
         request.workspace = directory;
         // Requests saved before runs carried their project resume in it too.
@@ -1347,17 +2036,13 @@ fn launch_request(
         EffectKind::Send { attachments, .. } => attachments.as_slice(),
         _ => &[],
     };
+    let words = asked(&environment, text, attached);
     let request = Request {
         run: effect.target.run.clone().ok_or(Error::Stale)?,
         prompt: if settings.provider == Provider::Aero {
-            expand_attached_request(text, attached).into_owned()
+            words.into_owned()
         } else {
-            prompt(
-                &state.panel,
-                thread,
-                &expand_attached_request(text, attached),
-                effect.message_id(),
-            )?
+            prompt(&state.panel, thread, &words, effect.message_id())?
         },
         provider: settings.provider,
         // Codex and Claude Code run their own default when none is chosen;
@@ -1367,9 +2052,6 @@ fn launch_request(
                 |_| settings.model.clone(),
                 |s| s.catalog.resolve(&settings.model).to_owned(),
             )
-        } else if settings.provider == Provider::Chatgpt && let Ok(session) = state.panel.session(thread)
-            && pm_agents::media::supported(Some(session.catalog.resolve(&settings.model))) {
-            session.catalog.resolve(&settings.model).to_owned()
         } else {
             settings.model.clone()
         })
@@ -1414,7 +2096,9 @@ fn lay_out_direction(
     lay_out(&directory.join("direction"), attached)
 }
 /// Main's attachment layout: images become files in the run's workspace for
-/// the provider to look at; other files travel in the prompt (ATTACHED FILES).
+/// the provider to look at; other files travel in the prompt (ATTACHED FILES)
+/// and are written there too, where a request saved for recovery leaves a
+/// long one's text (`pm_agents::context::kept_file`).
 pub(crate) fn lay_out(
     directory: &std::path::Path,
     attached: &[Value],
@@ -1453,7 +2137,12 @@ pub(crate) fn lay_out(
                         .and_then(decode_base64)
                         .and_then(|bytes| String::from_utf8(bytes).ok())
                 });
-                let path = if let Some(bytes) = encoded.and_then(decode_base64) {
+                let bytes = encoded.and_then(decode_base64).or_else(|| {
+                    record["content"]
+                        .as_str()
+                        .map(|text| text.as_bytes().to_vec())
+                });
+                let path = if let Some(bytes) = bytes {
                     std::fs::create_dir_all(directory)?;
                     let file = directory.join(format!("attachment-{index}-{}", safe(name)));
                     std::fs::write(&file, bytes)?;
@@ -1552,8 +2241,16 @@ fn deliver(shared: SharedAgent, link: Arc<AgentLink>, kernel: KernelHandle, appl
             if send.is_none() {
                 let polled = state.runs.poll(&mut state.panel, &mut store, now(), 64);
                 link.tell(state.runs.take_notices());
-                let tasks = crate::agent_tasks::Tasks::poll(state, &link, now());
-                crate::agent_completion::poll(state, &link, &mut store, now());
+                // A run's session is kept for the thread once the run settles.
+                for (run, session) in state.runs.take_sessions() {
+                    state.completion.session(&run, &session);
+                }
+                for (run, notes) in state.runs.take_memory_writes() {
+                    state.completion.wrote_memory(&run, &notes, &kernel);
+                }
+                settle_directions(state);
+                let tasks = crate::agent_tasks::Tasks::poll(state, &link, &kernel, now());
+                crate::agent_completion::poll(state, &link, &kernel, &mut store, now());
                 failed = polled.is_err();
                 changed = polled.is_ok_and(|count| count > 0) || tasks;
                 if closed.is_some() {
@@ -1979,6 +2676,574 @@ mod tests {
         assert!(format!("{error:?}").contains("original agent workspace is unavailable"));
         assert!(!request.workspace.exists());
     }
+    #[derive(Default)]
+    struct Records(std::collections::BTreeMap<String, Value>);
+    impl pm_agents::persistence::Store for Records {
+        fn get(&mut self, key: &str) -> std::io::Result<Option<Value>> {
+            Ok(self.0.get(key).cloned())
+        }
+        fn set(&mut self, key: &str, value: &Value) -> std::io::Result<()> {
+            self.0.insert(key.into(), value.clone());
+            Ok(())
+        }
+    }
+    /// Subagent 3, round five: in a thread with history, an Aero turn asked
+    /// for red, steered live to blue and then interrupted resumed as red. Its
+    /// saved request already held the thread so far, so nothing rebuilt it,
+    /// and recovery replays only tool checkpoints. A resumed turn is asked
+    /// what it was told on the way too, with its images, and a direction it
+    /// takes after resuming joins them.
+    #[test]
+    fn an_interrupted_turn_resumes_with_what_it_was_told_on_the_way() {
+        let profile = tempfile::tempdir().unwrap();
+        let environment = Environment {
+            profile: profile.path().into(),
+            ..Default::default()
+        };
+        let mut store = Records::default();
+        let mut panel = Panel::load(&mut store, "project", "thread", 0).unwrap();
+        panel
+            .draft_mut("thread")
+            .unwrap()
+            .insert_text("Make it red", 1, false);
+        panel.submit("thread", "old", "old-request", 1).unwrap();
+        let directory = workspace(profile.path(), "project", "thread").unwrap();
+        let blue = directory.join("attachments/old/7/blue.png");
+        std::fs::create_dir_all(blue.parent().unwrap()).unwrap();
+        std::fs::write(&blue, b"synthetic image").unwrap();
+        let blue = blue.to_string_lossy().into_owned();
+        let settings = panel.session("thread").unwrap().settings.clone();
+        let asked = format!("Make it red{EARLIER}[\"Cut it to 30 s\"]");
+        let request = Request {
+            run: "old".into(),
+            prompt: asked.clone(),
+            provider: Provider::Aero,
+            model: Some("original-model".into()),
+            effort: None,
+            access: pm_agents::Access::Project,
+            approval: pm_agents::ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: directory,
+            images: vec![],
+            files: vec![],
+            role: None,
+            project: None,
+        };
+        panel
+            .host_admitted_request("thread", "old", &request, &settings)
+            .unwrap();
+        panel.host_accepted_direction(
+            "thread",
+            "old",
+            None,
+            &Told::words("Make it blue", vec![blue.clone()]),
+            2,
+        );
+        panel.save(&mut store, 2).unwrap();
+        // The app quit mid-turn: the thread reopens with it interrupted.
+        let mut panel = Panel::load(&mut store, "project", "blank", 3).unwrap();
+        let effect = panel
+            .resume_interrupted("thread", "old", "fresh", "fresh-request", 4)
+            .unwrap();
+        let launched = |panel: &Panel| {
+            launch_request(
+                &AgentState::new(panel.clone()),
+                Some(environment.clone()),
+                &effect,
+                "Resume interrupted run",
+                &settings,
+                None,
+            )
+        };
+        let resumed = launched(&panel).unwrap().1;
+        assert!(
+            resumed.prompt.starts_with(&format!(
+                "{asked}\n\nNEW DIRECTION\nMake it blue\n\nINTERRUPTED WORK CHECKPOINTS"
+            )),
+            "{}",
+            resumed.prompt
+        );
+        assert_eq!(resumed.images, [blue.clone()]);
+        // What it is told once resumed joins what it was told before.
+        panel.host_accepted_direction(
+            "thread",
+            "fresh",
+            None,
+            &Told::words("Keep it short", vec![]),
+            5,
+        );
+        let again = launched(&panel).unwrap().1;
+        assert!(
+            again.prompt.contains(
+                "\n\nNEW DIRECTION\nMake it blue\n\nKeep it short\n\nINTERRUPTED WORK CHECKPOINTS"
+            ),
+            "{}",
+            again.prompt
+        );
+        // A direction's image is the person's attachment: gone, the turn
+        // can't be resumed as it was.
+        std::fs::remove_file(&blue).unwrap();
+        let error = launched(&panel).unwrap_err();
+        assert!(format!("{error:?}").contains("original attachment is unavailable"));
+    }
+    /// Subagent 3, rounds six and seven: the text files a turn was given
+    /// went whole into the request saved for its recovery, so two 17 MiB
+    /// ones on one long turn put the project's thread store past its 32 MiB
+    /// and no save went through, its last answer's included. Then a long one
+    /// was kept only as its path, which a run in Editor access can't read,
+    /// and words that looked like a file list were read as one. A direction
+    /// is saved in its parts, a long file as the path it was written to, and
+    /// a recovery reads the text back. Round eight: it read every one back
+    /// whole, 51 MiB here, past the 32 MiB one message to Claude Code can
+    /// carry; all of them together are read back within `RESTORED_TEXT`, the
+    /// request's own first, each past it given by its start and where it is.
+    #[test]
+    fn a_long_file_a_turn_was_given_is_saved_as_where_it_is() {
+        let profile = tempfile::tempdir().unwrap();
+        let environment = Environment {
+            profile: profile.path().into(),
+            ..Default::default()
+        };
+        let mut store = Records::default();
+        let mut panel = Panel::load(&mut store, "project", "thread", 0).unwrap();
+        panel
+            .draft_mut("thread")
+            .unwrap()
+            .insert_text("Summarize the notes", 1, false);
+        panel.submit("thread", "old", "old-request", 1).unwrap();
+        let directory = workspace(profile.path(), "project", "thread").unwrap();
+        let notes = "a".repeat(17 * 1024 * 1024);
+        let attached = [json!({"name":"notes.txt","type":"text/plain","content":notes})];
+        let (_, files) = lay_out(&directory.join("attachments/old/4"), &attached).unwrap();
+        let settings = panel.session("thread").unwrap().settings.clone();
+        let request = Request {
+            run: "old".into(),
+            prompt: "Summarize the notes".into(),
+            provider: Provider::Claude,
+            model: None,
+            effort: None,
+            access: pm_agents::Access::Editor,
+            approval: pm_agents::ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: directory.clone(),
+            images: vec![],
+            files: files.clone(),
+            role: None,
+            project: None,
+        };
+        panel
+            .host_admitted_request("thread", "old", &request, &settings)
+            .unwrap();
+        let mut written = vec![files[0]["path"].as_str().unwrap().to_owned()];
+        for (id, words) in [(5, "Use these too"), (6, "And these")] {
+            let (images, files) =
+                lay_out_direction(&directory.join(format!("attachments/old/{id}")), &attached)
+                    .unwrap();
+            written.push(files[0]["path"].as_str().unwrap().to_owned());
+            let told = directing(words, files, images, &attached, "project", 0);
+            assert!(told.prompt().contains(&notes), "the turn is sent all of it");
+            panel.host_accepted_direction("thread", "old", None, &told, id);
+        }
+        // Words that look like a file list are words; a binary file is
+        // the person's attachment as much as text is.
+        let typed = "Then this\n\nATTACHED FILES\n[{\"path\":\"/missing\",\"content\":\"typed\"}]";
+        let pdf = [json!({"name":"cue.pdf","type":"application/pdf","dataBase64":"JVBERi0="})];
+        let (images, files) =
+            lay_out_direction(&directory.join("attachments/old/7"), &pdf).unwrap();
+        written.push(files[0]["path"].as_str().unwrap().to_owned());
+        let told = directing(typed, files, images, &pdf, "project", 0);
+        panel.host_accepted_direction("thread", "old", None, &told, 7);
+        panel.save(&mut store, 8).unwrap();
+        let saved = serde_json::to_vec(&store.0["agentThreads.project"]).unwrap();
+        assert!(saved.len() < 256 * 1024, "{} bytes saved", saved.len());
+        // The app quit mid-turn: the thread reopens with it interrupted.
+        let mut panel = Panel::load(&mut store, "project", "blank", 9).unwrap();
+        let effect = panel
+            .resume_interrupted("thread", "old", "fresh", "fresh-request", 10)
+            .unwrap();
+        let launched = |panel: &Panel| {
+            launch_request(
+                &AgentState::new(panel.clone()),
+                Some(environment.clone()),
+                &effect,
+                "Resume interrupted run",
+                &settings,
+                None,
+            )
+        };
+        let resumed = launched(&panel).unwrap().1;
+        let budget = pm_agents::context::RESTORED_TEXT;
+        assert_eq!(resumed.files[0]["content"], notes[..budget]);
+        let rest = |given: usize| {
+            format!(
+                "Only its first {given} of {} bytes are given here; the whole file is at path.",
+                notes.len()
+            )
+        };
+        assert_eq!(resumed.files[0]["contentKept"], rest(budget));
+        assert!(!resumed.prompt.contains(&notes[..1024]), "nothing past the budget");
+        assert_eq!(resumed.prompt.matches(&rest(0)).count(), 2);
+        assert!(
+            resumed
+                .prompt
+                .contains("Use these too\n\nATTACHED FILES\n[{\"name\":\"notes.txt\"")
+        );
+        assert!(
+            resumed
+                .prompt
+                .contains("And these\n\nATTACHED FILES\n[{\"name\":\"notes.txt\"")
+        );
+        assert!(resumed.prompt.contains(&format!(
+            "\n\n{typed}\n\nATTACHED FILES\n[{{\"name\":\"cue.pdf\""
+        )));
+        // Each is the person's attachment: gone, the turn can't be resumed
+        // as it was.
+        for path in &written {
+            let kept = std::fs::read(path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let error = launched(&panel).unwrap_err();
+            assert!(format!("{error:?}").contains("original attachment is unavailable"));
+            std::fs::write(path, kept).unwrap();
+        }
+        launched(&panel).unwrap();
+    }
+    /// Subagent 3, round eight: the run refused one direction and took the
+    /// next, and the restart that would have carried the first failed. The
+    /// host kept both in its copies of the request, for the one it took was
+    /// built on the first, so a cold repair or a task's continuation still
+    /// asked the one the person was told to send again. It also kept two
+    /// whole requests for every direction it sent live until the run ended.
+    /// Its copies go back to before the batch, the one the run took is asked
+    /// with the words it took live, and nothing is kept once the run answered.
+    #[test]
+    fn a_refused_direction_leaves_the_hosts_copies_and_the_one_taken_stays_asked() {
+        let profile = tempfile::tempdir().unwrap();
+        let link = AgentLink::with_environment(Environment {
+            profile: profile.path().into(),
+            ..Default::default()
+        });
+        let request = |prompt: &str| Request {
+            run: "run".into(),
+            prompt: prompt.into(),
+            provider: Provider::Claude,
+            model: None,
+            effort: None,
+            access: pm_agents::Access::Editor,
+            approval: pm_agents::ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: profile.path().into(),
+            images: vec![],
+            files: vec![],
+            role: None,
+            project: None,
+        };
+        let mut store = Records::default();
+        let mut panel = Panel::load(&mut store, "project", "thread", 0).unwrap();
+        panel
+            .draft_mut("thread")
+            .unwrap()
+            .insert_text("Brief", 1, false);
+        let start = panel.submit("thread", "run", "request", 1).unwrap();
+        let mut state = AgentState::new(panel);
+        let (handle, actions, _events) =
+            pm_agents::transport::worker(pm_agents::delivery::Surface::Compatible);
+        state
+            .runs
+            .start(&mut state.panel, &mut store, &start, 2, || Ok(handle))
+            .unwrap();
+        state.completion.begin(
+            &link,
+            "project",
+            "thread",
+            &request("Brief"),
+            Default::default(),
+            false,
+        );
+        state.tasks.launched("project", "thread", &request("Brief"));
+        // The host sends a direction live, as `handle_effect` does.
+        let direct = |state: &mut AgentState, store: &mut Records, words: &str, at: u64| {
+            state
+                .panel
+                .draft_mut("thread")
+                .unwrap()
+                .insert_text(words, at, false);
+            let steer = state.panel.submit("thread", "run", "direction", at).unwrap();
+            let before = Before {
+                run: "run".into(),
+                completion: state.completion.original_of("run"),
+                tasks: state.tasks.request_of("run"),
+            };
+            let restarted = state
+                .runs
+                .steer(
+                    &mut state.panel,
+                    store,
+                    &steer,
+                    at,
+                    Told::words(words, vec![]),
+                    Box::new(|| Err(Error::Host("synthetic restart refused".into()))),
+                )
+                .unwrap();
+            assert!(!restarted);
+            if !state.steered.iter().any(|before| before.run == "run") {
+                state.steered.push(before);
+            }
+            let prompt = format!("{}, {words}", state.completion.original_of("run").unwrap().prompt);
+            state
+                .completion
+                .directed(&request(&prompt), Default::default(), false);
+            state.tasks.directed(&request(&prompt));
+        };
+        let answer = |accept: bool| {
+            let (_, reply) = actions.recv_timeout(Duration::from_secs(3)).unwrap();
+            reply.unwrap().send(accept).unwrap();
+        };
+        let settled = |state: &mut AgentState, store: &mut Records| {
+            let end = Instant::now() + Duration::from_secs(3);
+            while !state.steered.is_empty() {
+                assert!(Instant::now() < end, "the batch never settled");
+                state.runs.poll(&mut state.panel, store, 9, 64).unwrap();
+                settle_directions(state);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        // Taken: nothing is kept for it once the run answered.
+        direct(&mut state, &mut store, "blue", 3);
+        answer(true);
+        settled(&mut state, &mut store);
+        assert_eq!(state.completion.original_of("run").unwrap().prompt, "Brief, blue");
+        // One refused, the next taken, and the restart fails.
+        direct(&mut state, &mut store, "short", 4);
+        direct(&mut state, &mut store, "export", 5);
+        assert_eq!(state.steered.len(), 1, "one copy for the batch");
+        answer(false);
+        answer(true);
+        settled(&mut state, &mut store);
+        assert_eq!(state.completion.original_of("run").unwrap().prompt, "Brief, blue");
+        assert_eq!(state.tasks.request_of("run").unwrap().prompt, "Brief, blue");
+        assert_eq!(
+            state.runs.live_directions("run"),
+            vec![(Told::words("export", vec![]).prompt(), vec![])]
+        );
+    }
+    /// Subagent 3, round eight: what the person said as a root ran, live,
+    /// only its process heard, and a continuation after its tasks starts a
+    /// new process from what the host keeps, so it was never said again
+    /// there. It is, except to Aero, whose journal holds it.
+    #[test]
+    fn a_continuation_after_tasks_is_told_what_the_root_took_live() {
+        let mut next = Request {
+            run: "run".into(),
+            prompt: "Continue".into(),
+            provider: Provider::Claude,
+            model: None,
+            effort: None,
+            access: pm_agents::Access::Editor,
+            approval: pm_agents::ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: "/synthetic".into(),
+            images: vec!["brief.png".into()],
+            files: vec![],
+            role: None,
+            project: None,
+        };
+        let live = vec![
+            ("Make it blue".to_owned(), vec!["blue.png".to_owned()]),
+            ("Keep it short".to_owned(), vec![]),
+        ];
+        let mut aero = next.clone();
+        aero.provider = Provider::Aero;
+        crate::agent_tasks::told_again(&mut aero, live.clone());
+        assert_eq!(aero.prompt, "Continue");
+        crate::agent_tasks::told_again(&mut next, live);
+        assert_eq!(next.prompt, "Continue\n\nNEW DIRECTION\nMake it blue\n\nKeep it short");
+        assert_eq!(next.images, ["brief.png", "blue.png"]);
+    }
+    /// Subagent 3, round seven: a direction the run refused, whose restart
+    /// then failed, left the turn's saved request but stayed in what the host
+    /// keeps for the run's repairs and its tasks' continuations, so a cold
+    /// repair or a task's result would still ask it. Both go back to what
+    /// they were before it.
+    #[test]
+    fn a_direction_the_person_is_told_to_send_again_leaves_repairs_and_continuations() {
+        let profile = tempfile::tempdir().unwrap();
+        let link = AgentLink::with_environment(Environment {
+            profile: profile.path().into(),
+            ..Default::default()
+        });
+        let request = |prompt: &str| Request {
+            run: "run".into(),
+            prompt: prompt.into(),
+            provider: Provider::Claude,
+            model: None,
+            effort: None,
+            access: pm_agents::Access::Editor,
+            approval: pm_agents::ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: profile.path().into(),
+            images: vec![],
+            files: vec![],
+            role: None,
+            project: None,
+        };
+        let mut store = Records::default();
+        let mut panel = Panel::load(&mut store, "project", "thread", 0).unwrap();
+        panel
+            .draft_mut("thread")
+            .unwrap()
+            .insert_text("Brief", 1, false);
+        let start = panel.submit("thread", "run", "request", 1).unwrap();
+        let mut state = AgentState::new(panel);
+        let (handle, actions, _events) =
+            pm_agents::transport::worker(pm_agents::delivery::Surface::Compatible);
+        state
+            .runs
+            .start(&mut state.panel, &mut store, &start, 2, || Ok(handle))
+            .unwrap();
+        state.completion.begin(
+            &link,
+            "project",
+            "thread",
+            &request("Brief"),
+            Default::default(),
+            false,
+        );
+        state.tasks.launched("project", "thread", &request("Brief"));
+        // The host sends a direction live, as `handle_effect` does.
+        state
+            .panel
+            .draft_mut("thread")
+            .unwrap()
+            .insert_text("Make it blue", 3, false);
+        let steer = state.panel.submit("thread", "run", "direction", 3).unwrap();
+        let before = Before {
+            run: "run".into(),
+            completion: state.completion.original_of("run"),
+            tasks: state.tasks.request_of("run"),
+        };
+        let restarted = state
+            .runs
+            .steer(
+                &mut state.panel,
+                &mut store,
+                &steer,
+                4,
+                Told::words("Make it blue", vec![]),
+                Box::new(|| Err(Error::Host("synthetic restart refused".into()))),
+            )
+            .unwrap();
+        assert!(!restarted);
+        state.steered.push(before);
+        state
+            .completion
+            .directed(&request("Brief, blue"), Default::default(), false);
+        state.tasks.directed(&request("Brief, blue"));
+        // The run refuses it, and the restart that would carry it fails.
+        let (_, reply) = actions.recv_timeout(Duration::from_secs(3)).unwrap();
+        reply.unwrap().send(false).unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        while state.completion.original_of("run").unwrap().prompt != "Brief" {
+            assert!(Instant::now() < end, "the host kept the refused words");
+            state
+                .runs
+                .poll(&mut state.panel, &mut store, 5, 64)
+                .unwrap();
+            settle_directions(&mut state);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(state.tasks.request_of("run").unwrap().prompt, "Brief");
+        assert!(state.steered.is_empty());
+    }
+    /// A text file a turn is given is written beside it too, as it is.
+    #[test]
+    fn a_text_attachment_is_written_where_the_run_can_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (images, files) = lay_out(
+            dir.path(),
+            &[json!({"name":"Notes.txt","type":"text/plain","content":"Warm grade, 2.39:1"})],
+        )
+        .unwrap();
+        assert!(images.is_empty());
+        assert_eq!(files[0]["content"], "Warm grade, 2.39:1");
+        assert_eq!(
+            std::fs::read_to_string(files[0]["path"].as_str().unwrap()).unwrap(),
+            "Warm grade, 2.39:1"
+        );
+    }
+    /// Subagent 3, round five: a chosen skill's guide was pinned from the
+    /// whole request at launch, so a task's result that said "USER REQUEST
+    /// /dialogue-pass …" in a continuation picked one nobody chose. It is
+    /// pinned where the host builds the request from the person's words:
+    /// right after them, before anything the host adds, for every harness.
+    #[test]
+    fn a_chosen_skills_guide_goes_right_after_the_persons_words() {
+        let profile = tempfile::tempdir().unwrap();
+        let environment = Environment {
+            profile: profile.path().into(),
+            ..Default::default()
+        };
+        let mut store = Records::default();
+        let mut panel = Panel::load(&mut store, "project", "thread", 0).unwrap();
+        panel
+            .draft_mut("thread")
+            .unwrap()
+            .insert_text("Cut it to 30 s", 1, false);
+        panel.submit("thread", "first", "first-request", 1).unwrap();
+        panel
+            .provider_event(
+                &mut store,
+                "thread",
+                &pm_agents::history::Receipt {
+                    source: "first".into(),
+                    sequence: 0,
+                    event: pm_agents::Event::Completed {
+                        run: "first".into(),
+                        result: pm_agents::RunResult::success(
+                            "Thirty seconds now.".into(),
+                            pm_agents::Access::Project,
+                        ),
+                    },
+                },
+                2,
+            )
+            .unwrap();
+        let words = "/dialogue-pass tighten the opening";
+        panel
+            .draft_mut("thread")
+            .unwrap()
+            .insert_text(words, 3, false);
+        let effect = panel
+            .submit("thread", "second", "second-request", 3)
+            .unwrap();
+        let guide = pm_agents::skills::pin_in(Some(profile.path()), words).unwrap();
+        let mut settings = panel.session("thread").unwrap().settings.clone();
+        let state = AgentState::new(panel);
+        let mut launched = |provider| {
+            settings.provider = provider;
+            launch_request(
+                &state,
+                Some(environment.clone()),
+                &effect,
+                words,
+                &settings,
+                None,
+            )
+            .unwrap()
+            .1
+            .prompt
+        };
+        // Codex's and Claude Code's: the thread so far, then the words.
+        let cli = launched(Provider::Claude);
+        assert!(cli.starts_with("THREAD CONTEXT\n"), "{cli}");
+        assert!(
+            cli.ends_with(&format!("\n\nUSER REQUEST\n{guide}")),
+            "{cli}"
+        );
+        // Aero's: the words first; the host adds the thread after them.
+        assert_eq!(launched(Provider::Aero), guide);
+        // Words that name no skill are left as they are.
+        assert_eq!(asked(&environment, "/model sol", &[]), "/model sol");
+    }
     #[test]
     fn interrupted_resume_requires_connection_but_dismiss_is_available_offline() {
         let resume = json!({"type":"resumeInterrupted","runId":"old"});
@@ -2008,5 +3273,374 @@ mod tests {
         assert!(admit(&json!({"type":"setAccess","access":"root"}), true, false).is_err());
         // Signed out mid-run: the run still takes its answers.
         assert!(admit(&json!({"type":"answer"}), false, true).is_ok());
+    }
+    #[test]
+    fn a_stalled_runs_keep_waiting_and_restart_turn_reach_the_run() {
+        for kind in ["keepWaiting", "restartTurn"] {
+            let action = json!({"type": kind});
+            assert!(admit(&action, true, true).is_ok());
+            assert!(admit(&action, false, true).is_ok());
+            assert!(admit(&action, true, false).is_err());
+        }
+    }
+    /// PMV-3: every Codex message started a new, ephemeral session.
+    #[test]
+    fn a_thread_continues_only_the_session_that_saw_its_latest_run() {
+        use pm_agents::Access;
+        let profile = tempfile::tempdir().unwrap();
+        let profile = profile.path();
+        let request = |provider, access| Request {
+            run: "run1".into(),
+            prompt: String::new(),
+            provider,
+            model: None,
+            effort: None,
+            access,
+            approval: pm_agents::ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: profile.into(),
+            images: vec![],
+            role: None,
+            files: vec![],
+            project: None,
+        };
+        let kept = |session: &str| KeptSession {
+            session: session.into(),
+            run: "run1".into(),
+            ..Default::default()
+        };
+        let session = |provider, access| {
+            thread_session(profile, "p", "thread1", provider, access).map(|kept| kept.session)
+        };
+        assert_eq!(session(Provider::Chatgpt, Access::Project), None);
+        keep_thread_session(
+            profile,
+            "p",
+            "thread1",
+            &request(Provider::Chatgpt, Access::Project),
+            &kept("019b-codex"),
+        );
+        assert_eq!(
+            session(Provider::Chatgpt, Access::Project).as_deref(),
+            Some("019b-codex")
+        );
+        assert_eq!(
+            session(Provider::Chatgpt, Access::Project).as_deref(),
+            Some("019b-codex")
+        );
+        // Another thread starts from its own history.
+        assert_eq!(
+            thread_session(profile, "p", "thread2", Provider::Chatgpt, Access::Project),
+            None
+        );
+        // Claude takes a turn: Codex's session never saw it, so it's done.
+        assert_eq!(session(Provider::Claude, Access::Project), None);
+        keep_thread_session(
+            profile,
+            "p",
+            "thread1",
+            &request(Provider::Claude, Access::Project),
+            &kept("claude-1"),
+        );
+        assert_eq!(session(Provider::Chatgpt, Access::Project), None);
+        assert_eq!(session(Provider::Claude, Access::Project), None);
+        // Aero, the Composition editor and other access keep and continue none.
+        keep_thread_session(
+            profile,
+            "p",
+            "thread1",
+            &request(Provider::Claude, Access::Project),
+            &kept("claude-2"),
+        );
+        assert_eq!(session(Provider::Claude, Access::Computer), None);
+        keep_thread_session(
+            profile,
+            "p",
+            "thread1",
+            &request(Provider::Claude, Access::Project),
+            &kept("claude-3"),
+        );
+        assert_eq!(session(Provider::Aero, Access::Project), None);
+        assert_eq!(session(Provider::Claude, Access::Project), None);
+        keep_thread_session(
+            profile,
+            "p",
+            "thread1",
+            &request(Provider::Chatgpt, Access::Editor),
+            &kept("codex-editor"),
+        );
+        keep_thread_session(
+            profile,
+            "p",
+            "thread1",
+            &request(Provider::Aero, Access::Project),
+            &kept("aero"),
+        );
+        assert_eq!(session(Provider::Chatgpt, Access::Editor), None);
+        assert_eq!(session(Provider::Aero, Access::Project), None);
+    }
+    #[test]
+    fn a_kept_session_names_its_run_and_notes_and_an_old_or_forged_record_never_continues() {
+        use pm_agents::Access;
+        let profile = tempfile::tempdir().unwrap();
+        let profile = profile.path();
+        let request = Request {
+            run: "run7".into(),
+            prompt: String::new(),
+            provider: Provider::Chatgpt,
+            model: None,
+            effort: None,
+            access: Access::Project,
+            approval: pm_agents::ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: profile.into(),
+            images: vec![],
+            role: None,
+            files: vec![],
+            project: None,
+        };
+        let kept = KeptSession {
+            session: "019b-codex".into(),
+            run: "run7".into(),
+            notes: ["n1".to_owned()].into(),
+            sign_in: "s1".into(),
+        };
+        let read = || thread_session(profile, "p", "t", Provider::Chatgpt, Access::Project);
+        keep_thread_session(profile, "p", "t", &request, &kept);
+        assert_eq!(read(), Some(kept.clone()));
+        let file = session_of(profile, "p", "t", Provider::Chatgpt, Access::Project).unwrap();
+        // What a build before this one kept names no run: never continued.
+        std::fs::write(&file, "019b-codex").unwrap();
+        assert_eq!(read(), None);
+        std::fs::write(
+            &file,
+            json!({"session":"--dangerously","run":"run7","notes":["n1"],"signIn":"s1",
+                "scope":"session-v2-project.txt"})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(read(), None);
+        keep_thread_session(profile, "p", "t", &request, &kept);
+        forget_thread_sessions(profile, "p", "t");
+        assert_eq!(read(), None);
+        // A Full access session's record moved into Project access's place.
+        let full = Request {
+            access: Access::Computer,
+            ..request.clone()
+        };
+        keep_thread_session(profile, "p", "t", &full, &kept);
+        let kept_full = session_of(profile, "p", "t", Provider::Chatgpt, Access::Computer).unwrap();
+        assert_eq!(
+            thread_session(profile, "p", "t", Provider::Chatgpt, Access::Computer),
+            Some(kept.clone())
+        );
+        std::fs::rename(&kept_full, &file).unwrap();
+        assert_eq!(read(), None);
+    }
+    #[test]
+    fn a_session_continues_only_after_its_own_run_and_with_every_note_it_saw_unchanged() {
+        let kept = KeptSession {
+            session: "019b-codex".into(),
+            run: "run7".into(),
+            notes: ["n1".to_owned()].into(),
+            sign_in: "s1".into(),
+        };
+        let now = |marks: &[&str]| marks.iter().map(|m| m.to_string()).collect();
+        assert!(kept.continues(Some("run7"), &now(&["n1", "n2"]), "s1"));
+        // A later run it never saw, an old copy put back, or another thread's.
+        assert!(!kept.continues(Some("run8"), &now(&["n1"]), "s1"));
+        assert!(!kept.continues(None, &now(&["n1"]), "s1"));
+        // A note it was sent, removed or changed, or memory turned off.
+        assert!(!kept.continues(Some("run7"), &now(&["n2"]), "s1"));
+        assert!(!kept.continues(Some("run7"), &now(&[]), "s1"));
+        // Signed out, or in again, since.
+        assert!(!kept.continues(Some("run7"), &now(&["n1"]), "s2"));
+        assert!(!kept.continues(Some("run7"), &now(&["n1"]), ""));
+    }
+    fn aero_request(profile: &std::path::Path) -> Request {
+        Request {
+            run: "run1".into(),
+            prompt: String::new(),
+            provider: Provider::Aero,
+            model: None,
+            effort: None,
+            access: pm_agents::Access::Project,
+            approval: pm_agents::ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: profile.join("thread"),
+            images: vec![],
+            role: None,
+            files: vec![],
+            project: Some("p".into()),
+        }
+    }
+    fn marks(marks: &[&str]) -> std::collections::BTreeSet<String> {
+        marks.iter().map(|m| m.to_string()).collect()
+    }
+    /// What a turn leaves in the thread's Aero session folder.
+    fn talk(journal: &std::path::Path) {
+        std::fs::create_dir_all(journal.join("images")).unwrap();
+        std::fs::write(journal.join("events"), "1 1 []\n").unwrap();
+        std::fs::write(journal.join("context.json"), "{}").unwrap();
+        std::fs::write(journal.join("run1-prompt.input"), "\"asked\"").unwrap();
+    }
+    #[test]
+    fn a_note_kept_then_removed_during_the_turn_fences_its_journal() {
+        let profile = tempfile::tempdir().unwrap();
+        let profile = profile.path();
+        let request = aero_request(profile);
+        let (_, journal) = launch::aero_session(profile, "p", &request.workspace);
+        let empty = marks(&[]);
+        aero_memory_sent_at(profile, &request, &empty, Some((1, 0))).unwrap();
+        talk(&journal);
+        // The same notes at both boundaries, but two metadata changes in between.
+        aero_relaunch_at(profile, &request, &empty, Some((1, 2))).unwrap();
+        assert!(!pm_agents::aero::has_history(&journal).unwrap());
+        talk(&journal);
+        aero_relaunch_at(profile, &request, &empty, Some((1, 2))).unwrap();
+        assert!(pm_agents::aero::has_history(&journal).unwrap());
+    }
+    /// Subagent 10: a root's continuation on Aero is told what the person
+    /// said live only when its journal begins anew; a journal kept holds it.
+    #[test]
+    fn an_aero_journal_begun_anew_is_told_what_the_root_took_live() {
+        let profile = tempfile::tempdir().unwrap();
+        let profile = profile.path();
+        let mut request = aero_request(profile);
+        request.prompt = "Continue".into();
+        let (_, journal) = launch::aero_session(profile, "p", &request.workspace);
+        let empty = marks(&[]);
+        let live = || vec![("Make it blue".to_owned(), vec!["blue.png".to_owned()])];
+        aero_memory_sent_at(profile, &request, &empty, Some((1, 0))).unwrap();
+        talk(&journal);
+        let mut anew = request.clone();
+        aero_reopen(profile, &mut anew, &empty, Some((1, 2)), live()).unwrap();
+        assert_eq!(anew.prompt, "Continue\n\nNEW DIRECTION\nMake it blue");
+        assert_eq!(anew.images, ["blue.png"]);
+        talk(&journal);
+        let mut kept = request.clone();
+        aero_reopen(profile, &mut kept, &empty, Some((1, 2)), live()).unwrap();
+        assert!(pm_agents::aero::has_history(&journal).unwrap());
+        assert_eq!(kept.prompt, "Continue");
+        assert!(kept.images.is_empty());
+    }
+    #[test]
+    fn an_aero_relaunch_rechecks_the_open_turns_memory_before_sending() {
+        let profile = tempfile::tempdir().unwrap();
+        let profile = profile.path();
+        let mut request = aero_request(profile);
+        for thread in ["thread", "subagent-child"] {
+            request.workspace = profile.join(thread);
+            let (_, journal) = launch::aero_session(profile, "p", &request.workspace);
+            aero_memory_sent(profile, &request, &marks(&["n1"])).unwrap();
+            talk(&journal);
+            aero_relaunch(profile, &request, &marks(&["n1", "n2"])).unwrap();
+            assert!(journal.join("events").exists());
+            aero_relaunch(profile, &request, &marks(&["n2"])).unwrap();
+            assert!(!pm_agents::aero::has_history(&journal).unwrap());
+            let record = aero_memory_file(profile, &request).unwrap();
+            assert_eq!(
+                aero_memory_read(&record).unwrap(),
+                Some((marks(&["n2"]), true))
+            );
+            talk(&journal);
+            std::fs::remove_file(&record).unwrap();
+            aero_relaunch(profile, &request, &marks(&["n2"])).unwrap();
+            assert!(!pm_agents::aero::has_history(&journal).unwrap());
+        }
+    }
+    /// Subagent 3: Aero keeps a thread in its own journal, so a note it was
+    /// sent and the person then removed stayed in what the next turn saw.
+    /// Round three: forgetting it took the tools' drafts too, and a journal
+    /// with no record of what it was sent was trusted.
+    #[test]
+    fn an_aero_journal_holding_a_removed_note_forgets_its_conversation_and_keeps_its_drafts() {
+        let profile = tempfile::tempdir().unwrap();
+        let profile = profile.path();
+        let request = aero_request(profile);
+        let (_, journal) = pm_agents::launch::aero_session(profile, "p", &request.workspace);
+        let anew = |now: &[&str]| aero_turn_starts_anew(profile, &request, &marks(now)).unwrap();
+        let turn = |sent: &[&str]| {
+            aero_memory_sent(profile, &request, &marks(sent)).unwrap();
+            talk(&journal);
+            aero_memory_ended(profile, &request, &marks(sent)).unwrap();
+        };
+        // The thread's first Aero turn; its tools stage a draft.
+        assert!(anew(&["n1"]));
+        turn(&["n1"]);
+        std::fs::create_dir_all(journal.join("extensions/glow")).unwrap();
+        std::fs::write(journal.join("extensions/glow/index.ts"), "draft").unwrap();
+        std::fs::write(journal.join("stage.json"), "{}").unwrap();
+        std::fs::write(journal.join("plan.json"), "[]").unwrap();
+        // A note added since, and one its journal was sent kept: it goes on.
+        assert!(!anew(&["n1", "n2"]));
+        turn(&["n1", "n2"]);
+        assert!(journal.join("events").exists());
+        // One it was sent is removed: its conversation is forgotten and the
+        // turn starts a new one; the drafts stay.
+        assert!(anew(&["n2"]));
+        for gone in ["events", "context.json", "run1-prompt.input", "images"] {
+            assert!(!journal.join(gone).exists(), "{gone}");
+        }
+        for kept in ["extensions/glow/index.ts", "stage.json", "plan.json"] {
+            assert!(journal.join(kept).exists(), "{kept}");
+        }
+        turn(&["n2"]);
+        assert!(!anew(&["n2"]));
+        // A journal with no record of what it was sent is never trusted.
+        std::fs::remove_file(aero_memory_file(profile, &request).unwrap()).unwrap();
+        assert!(anew(&["n2"]));
+        assert!(!journal.join("events").exists());
+        turn(&["n2"]);
+        // Memory turned off.
+        assert!(anew(&[]));
+        assert!(journal.join("stage.json").exists());
+    }
+    /// Subagent 3, round four: a turn sent no notes kept no record, so each
+    /// later one forgot the conversation; a note a turn read as it ran never
+    /// reached the record; and a record that couldn't be saved, or a session
+    /// folder that couldn't be read, passed for none.
+    #[test]
+    fn an_aero_journal_is_trusted_only_as_far_as_the_saved_record_of_a_turn_that_ended() {
+        use std::os::unix::fs::PermissionsExt;
+        let profile = tempfile::tempdir().unwrap();
+        let profile = profile.path();
+        let request = aero_request(profile);
+        let (_, journal) = pm_agents::launch::aero_session(profile, "p", &request.workspace);
+        let anew = |now: &[&str]| aero_turn_starts_anew(profile, &request, &marks(now)).unwrap();
+        // No notes at all: the record says so, and the next turn goes on.
+        assert!(anew(&[]));
+        aero_memory_sent(profile, &request, &marks(&[])).unwrap();
+        talk(&journal);
+        aero_memory_ended(profile, &request, &marks(&[])).unwrap();
+        assert!(!anew(&[]));
+        assert!(!anew(&[]));
+        // A note kept and read as a turn ran is the journal's once it ends:
+        // removed, the next turn starts anew.
+        aero_memory_sent(profile, &request, &marks(&[])).unwrap();
+        aero_memory_ended(profile, &request, &marks(&["n1"])).unwrap();
+        assert!(!anew(&["n1"]));
+        assert!(anew(&[]));
+        // A turn that never ended here (the app quit as it ran) leaves its
+        // record open: the next starts anew.
+        aero_memory_sent(profile, &request, &marks(&[])).unwrap();
+        talk(&journal);
+        assert!(anew(&[]));
+        assert!(!journal.join("events").exists());
+        // A turn whose start left no record vouches for nothing at its end.
+        aero_memory_ended(profile, &request, &marks(&[])).unwrap();
+        let file = aero_memory_file(profile, &request).unwrap();
+        assert!(!file.exists());
+        // A record that can't be saved: the turn doesn't start.
+        let folder = file.parent().unwrap();
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let refused = aero_memory_sent(profile, &request, &marks(&[]));
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(refused.unwrap_err().contains("couldn't be saved"));
+        // A session folder that can't be read is never taken for an empty one.
+        std::fs::remove_dir_all(&journal).unwrap();
+        std::fs::write(&journal, "").unwrap();
+        assert!(aero_turn_starts_anew(profile, &request, &marks(&[])).is_err());
     }
 }

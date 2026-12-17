@@ -1158,7 +1158,10 @@ impl Backend {
                     "resolved":note.get("resolved")==Some(&pm_model::Value::Bool(true))})
             }).collect::<Vec<_>>();
             publication["memory"] =
-                json!({"enabled":pm_model::memory::enabled(&root),"entries":entries});
+                json!({"enabled":pm_model::memory::enabled(&root),"entries":entries,"forget":true});
+            if let Some(kept) = self.native.facts["settingsKeptNotes"].as_array() {
+                publication["memory"]["keptNotes"] = json!(kept);
+            }
         }
         // Settings › Shortcuts, General › Timeline and Storage show with or
         // without a project.
@@ -3103,6 +3106,7 @@ impl Backend {
                                 effect.kind,
                                 EffectKind::Send { .. }
                                     | EffectKind::Stop
+                                    | EffectKind::ResolveStall { .. }
                                     | EffectKind::Answer { .. }
                             ) =>
                         {
@@ -3118,15 +3122,30 @@ impl Backend {
                     let now = crate::agent_host::now_ms();
                     let mut store = KernelStore::new(self.kernel.clone(), self.application);
                     let operation = match &effect.kind {
-                        EffectKind::OpenSettings(page) => Some((
-                            "agent.settings",
-                            json!({
+                        EffectKind::OpenSettings(page) => {
+                            let mut input = json!({
                                 "section": match page {
                                     SettingsPage::Account => "account",
                                     SettingsPage::Providers => "providers",
+                                    SettingsPage::Memory => "memory",
                                 }
-                            }),
-                        )),
+                            });
+                            if matches!(page, SettingsPage::Memory) {
+                                let mut seen = std::collections::BTreeSet::new();
+                                let kept: Vec<_> = args["action"]["keptNotes"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(Value::as_str)
+                                    .filter(|id| {
+                                        !id.trim().is_empty() && id.len() <= 120 && seen.insert(*id)
+                                    })
+                                    .take(100)
+                                    .collect();
+                                input["keptNotes"] = json!(kept);
+                            }
+                            Some(("agent.settings", input))
+                        }
                         EffectKind::OpenSpeechSettings => {
                             Some(("agent.settings", json!({"section":"transcription"})))
                         }
@@ -3497,6 +3516,7 @@ fn profile_key(key: &str) -> bool {
             | "openProjectsIn"
             | "shareUsageData"
             | "autoDownloadUpdates"
+            | "agentUserMcpServers"
     )
 }
 

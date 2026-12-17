@@ -79,6 +79,12 @@ for line in sys.stdin:
         })
         if scenario == "crash":
             raise SystemExit(17)
+    elif method == "turn/steer" and scenario == "refuse-steer":
+        emit({"id": request["id"], "error": {"code": -32600, "message": "turn is not steerable right now"}})
+        notify("item/completed", turnId="turn", item={
+            "type": "agentMessage", "id": "answer", "text": '{"reply":"Original answer"}'
+        })
+        notify("turn/completed", turn={"id": "turn", "status": "completed"})
     elif method == "turn/steer":
         assert params["threadId"] == "thread" and params["expectedTurnId"] == "turn"
         steers.append(params["input"][0]["text"])

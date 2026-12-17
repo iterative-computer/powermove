@@ -1,6 +1,7 @@
 import { useLayoutEffect, useState } from "preact/hooks";
 import type { ComponentChildren } from "preact";
 import * as UI from "../../src/components";
+import { clockDate, clockTime, daysAgo, hostOffset, type Offset } from "../../src/clock";
 import type { Json, SurfaceEvent } from "../../src/protocol";
 import {
   type ExtensionType,
@@ -367,6 +368,7 @@ function RowCopy({
   );
 }
 function Group({
+  id,
   title,
   symbol,
   muted,
@@ -374,6 +376,8 @@ function Group({
   note,
   children,
 }: {
+  /** Where Settings can be opened scrolled to (settings.section.…). */
+  id?: string;
   title: string;
   symbol?: string;
   muted?: boolean;
@@ -392,7 +396,7 @@ function Group({
     </text>
   );
   return (
-    <div role="group" label={title} metadata={{ settingsLayout: "group" }}>
+    <div id={id} role="group" label={title} metadata={{ settingsLayout: "group" }}>
       {untitled ? null : <div metadata={{ settingsLayout: "headingLine" }}>
         {symbol ? (
           <div metadata={{ settingsLayout: "line" }}>
@@ -1051,14 +1055,40 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
     </>
   );
 }
+/** In the order agents are given them (PROJECT MEMORY). */
 const memoryGroups = [
   ["goal", "Goal"],
   ["constraint", "Rules"],
   ["open", "Open Items"],
+  ["fact", "Facts"],
   ["decision", "Decisions"],
-  ["rejected", "Rejected Ideas"],
   ["feedback", "Feedback"],
+  ["rejected", "Rejected Ideas"],
 ] as const;
+/** When a note was kept: today's by the time, so the one an agent just kept
+ * reads apart from the rest; earlier ones by the date. */
+export function noteDate(updatedAt: unknown, now = Date.now(), offset: Offset = hostOffset): string {
+  if (typeof updatedAt !== "number" || !Number.isFinite(updatedAt)) return "";
+  return daysAgo(updatedAt, now, offset) === 0
+    ? `Today, ${clockTime(updatedAt, { hour: "numeric", minute: "2-digit" }, offset)}`
+    : clockDate(updatedAt, { month: "short", day: "numeric", year: "numeric" }, offset);
+}
+/** A note's quiet line: who kept it and when, resolved, and whether the
+ * turn whose Remembered row opened Settings kept it. */
+export function noteMeta(
+  note: { author: string; resolved: boolean },
+  date: string,
+  keptThisTurn: boolean,
+): string {
+  return [
+    note.author === "user" ? "You" : "Agent",
+    date,
+    note.resolved ? "Resolved" : "",
+    keptThisTurn ? "Kept in this turn" : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
 function MemoryNotes({ model }: { model: SettingsModel }) {
   const memory = model.publication.memory;
   if (!memory) return null;
@@ -1080,40 +1110,37 @@ function MemoryNotes({ model }: { model: SettingsModel }) {
         >
           <RowCopy
             title="No Notes Yet"
-            detail="When an agent records a goal, rule or decision for this project, it will show up here."
+            detail="When an agent keeps a goal, rule, fact or decision for this project, it will show up here."
           />
         </div>
       </Group>
     );
+  const kept = new Set(memory.keptNotes ?? []);
+  const groups = memoryGroups.map(([kind, title]) => ({
+    kind,
+    title,
+    notes: matches
+      .filter((note) => note.kind === kind)
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)),
+  }));
+  // The note the window scrolls to (`scrollTo("kept")`): the first one kept.
+  const first = groups.flatMap((group) => group.notes).find((note) => kept.has(note.id));
   return (
     <>
-      {memoryGroups.map(([kind, title]) => {
-        const notes = matches
-          .filter((note) => note.kind === kind)
-          .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+      {groups.map(({ kind, title, notes }) => {
         if (!notes.length) return null;
         return (
           <Group key={kind} title={title} muted={!memory.enabled}>
             {notes.map((note, index) => {
-              const date =
-                typeof note.updatedAt === "number" &&
-                Number.isFinite(note.updatedAt)
-                  ? new Date(note.updatedAt).toLocaleDateString(undefined, {
-                      month: "short",
-                      day: "numeric",
-                      year: "numeric",
-                    })
-                  : "";
-              const meta = `${note.author === "user" ? "You" : "Agent"}${date ? ` · ${date}` : ""}${note.resolved ? " · Resolved" : ""}`;
-              return (
-                <div
-                  key={`${kind}.${index}`}
-                  role="group"
-                  label={note.text}
-                  metadata={{ settingsLayout: "note" }}
-                >
+              const date = noteDate(note.updatedAt);
+              const meta = noteMeta(note, date, kept.has(note.id));
+              const anchor = note === first ? { id: "settings.section.kept" } : {};
+              const copy = (
+                <>
                   <text>{note.text}</text>
-                  {note.why && <text>{note.why}</text>}
+                  {note.why && (
+                    <text metadata={{ settingsLayout: "secondary" }}>{note.why}</text>
+                  )}
                   <text
                     metadata={{
                       settingsLayout: "secondary",
@@ -1122,6 +1149,39 @@ function MemoryNotes({ model }: { model: SettingsModel }) {
                   >
                     {meta}
                   </text>
+                </>
+              );
+              // A note can be forgotten here once the host takes it
+              // (`memory.forget`): a row, its words over its reason, with
+              // Forget at the trailing edge.
+              return memory.forget ? (
+                <div
+                  key={`${kind}.${index}`}
+                  {...anchor}
+                  role="group"
+                  label={note.text}
+                  metadata={{ settingsLayout: "row" }}
+                >
+                  {/* Its words wrap (three lines at most) and Forget keeps its width. */}
+                  <div metadata={{ settingsLayout: "copy", wrapTitle: 3 }}>{copy}</div>
+                  <Button
+                    label="Forget"
+                    accessibilityLabel={`Forget ${note.text}`}
+                    disabled={!model.services}
+                    onClick={() =>
+                      void model.perform({ type: "row", id: "memory.forget", action: note.id })
+                    }
+                  />
+                </div>
+              ) : (
+                <div
+                  key={`${kind}.${index}`}
+                  {...anchor}
+                  role="group"
+                  label={note.text}
+                  metadata={{ settingsLayout: "note" }}
+                >
+                  {copy}
                 </div>
               );
             })}
@@ -1516,6 +1576,7 @@ function SectionContent({
       {groups.map((group) => (
         <Group
           key={group}
+          id={section === "project" && group === "Project Memory" ? "settings.section.memory" : undefined}
           title={group}
           note={
             !searching && section === "agents" && group === "MCP Server (External Agent Apps)"

@@ -98,6 +98,16 @@ impl Net for Proxy {
 }
 
 fn run(proxy: &Arc<Proxy>, path: &PathBuf, revision: u32, run: &str) -> Result<String, String> {
+    asked(proxy, path, revision, run, "Continue the edit")
+}
+
+fn asked(
+    proxy: &Arc<Proxy>,
+    path: &PathBuf,
+    revision: u32,
+    run: &str,
+    prompt: &str,
+) -> Result<String, String> {
     let mut env = Environment::current(path.clone(), vec![], vec![]);
     env.powermove = Some(Arc::new(Account));
     env.net = Some(proxy.clone());
@@ -108,7 +118,7 @@ fn run(proxy: &Arc<Proxy>, path: &PathBuf, revision: u32, run: &str) -> Result<S
         &env,
         Request {
             run: run.into(),
-            prompt: "Continue the edit".into(),
+            prompt: prompt.into(),
             provider: Provider::Aero,
             model: Some("pm/anthropic/claude-opus-5-5".into()),
             effort: Some("high".into()),
@@ -261,5 +271,33 @@ fn a_proven_unsent_admission_can_retry_and_a_busy_resume_keeps_the_cursor() {
         assert_eq!(request.method, "GET");
         assert_eq!(request.frame, "1");
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Subagent 3, round five: a run launched again with new words (a direction
+/// that restarted its turn, a continuation after its tasks, a task's next
+/// turn) ran the prompt it stored the first time, so the new words never
+/// reached the model. Each request a run is launched with is its own input.
+#[test]
+fn a_run_launched_again_with_new_words_is_asked_them() {
+    if !pm_aero_core::available() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("aero-again-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let proxy = Arc::new(Proxy::default());
+    proxy.replies.lock().unwrap().extend([
+        (200, format!("{FIRST}{LAST}")),
+        (200, format!("{FIRST}{LAST}")),
+    ]);
+    asked(&proxy, &root, 1, "same", "Make it red").unwrap();
+    asked(&proxy, &root, 1, "same", "Now make it blue").unwrap();
+    let seen = proxy.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(
+        seen[1].body.contains("Now make it blue"),
+        "{}",
+        seen[1].body
+    );
     std::fs::remove_dir_all(root).unwrap();
 }

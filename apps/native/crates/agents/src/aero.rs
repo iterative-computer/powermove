@@ -360,6 +360,8 @@ fn tools(access: Access) -> Vec<Tool<'static>> {
     all
 }
 
+pub type BeforeOpen = Box<dyn FnOnce(&mut Request) -> Result<(), String> + Send>;
+
 pub struct Options {
     pub model: Model,
     pub wall: Duration,
@@ -369,6 +371,8 @@ pub struct Options {
     pub skip_topics: bool,
     pub skip_review: bool,
     pub report: Option<Report>,
+    pub retry_of: Option<String>,
+    pub before_open: Option<BeforeOpen>,
     /// The newest images the session keeps besides the running turn's.
     pub image_window: pm_aero_core::ImageWindow,
 }
@@ -384,6 +388,8 @@ impl Options {
             skip_topics: false,
             skip_review: false,
             report: None,
+            retry_of: None,
+            before_open: None,
             image_window: images::WINDOW,
         }
     }
@@ -397,6 +403,50 @@ impl Options {
             wall: Duration::from_secs(60 * 60),
             steps: 400,
             ..Self::development()
+        }
+    }
+}
+
+/// Whether a thread's Aero session folder holds a conversation: the core's
+/// events or checkpoint, or what the host keeps beside them
+/// (`journal::is_history`). A tool's drafts alone are none, as is a folder
+/// that isn't there; one that can't be read is an error.
+pub fn has_history(scope: &Path) -> Result<bool, String> {
+    let unread =
+        |error: std::io::Error| format!("Aero's session storage couldn't be read: {error}");
+    let entries = match std::fs::read_dir(scope) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(unread(error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(unread)?;
+        let held = match &*entry.file_name().to_string_lossy() {
+            "events" => entry.metadata().map_err(unread)?.len() > 0,
+            "checkpoint" => true,
+            name => journal::is_history(name),
+        };
+        if held {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+/// Forgets the conversation in a thread's Aero session folder, under its
+/// writer lock, once its previous turn has let go of it: the next turn
+/// starts a new one. The tools' drafts and stage stay.
+pub fn forget_history(scope: &Path) -> Result<(), String> {
+    let settle = Instant::now() + Duration::from_secs(2);
+    loop {
+        match SessionFolder::forget(scope, journal::is_history) {
+            Err(StoreError::Fenced) if Instant::now() < settle => {
+                thread::sleep(Duration::from_millis(10))
+            }
+            Err(StoreError::Fenced) => {
+                return Err("This Aero session is still running elsewhere.".into());
+            }
+            Err(error) => return Err(format!("Aero's session storage failed: {error}")),
+            Ok(()) => return Ok(()),
         }
     }
 }
@@ -596,6 +646,7 @@ type WorkerAnswer = (
     Result<ToolResult, String>,
     Option<(Option<String>, String)>,
     Option<i64>,
+    Option<Value>,
 );
 
 enum Work {
@@ -846,16 +897,19 @@ fn wait_ready(runtime: &Runtime) {
 
 #[allow(clippy::too_many_arguments)]
 fn drive(
-    request: Request,
+    mut request: Request,
     id: &str,
     scope: &Path,
-    options: Options,
+    mut options: Options,
     actions: &Receiver<transport::Queued>,
     events: &SyncSender<Event>,
     open: impl FnOnce(&Path) -> Result<Box<dyn Session>, String>,
 ) -> Result<End, String> {
     use pm_aero_core::Event as Core;
     let err = |e: pm_aero_core::Error| e.to_string();
+    if let Some(prepare) = options.before_open.take() {
+        prepare(&mut request)?;
+    }
     let run = request.run;
     let deadline = Instant::now() + options.wall;
     let journal = journal::Journal::new(scope);
@@ -1074,6 +1128,7 @@ fn drive(
                     && rx.recv().unwrap_or(false)
             };
             let mut exit_code = None;
+            let mut effects = None;
             let result = if halted.load(Ordering::Acquire) {
                 // Stop came after the call was dispatched: it never starts.
                 Err("The turn was stopped before this tool ran.".into())
@@ -1148,6 +1203,12 @@ fn drive(
             } else {
                 let mut approve = |title: &str| approve_with_detail(title, "");
                 session.call(name, input, &mut approve).and_then(|result| {
+                    let args = serde_json::from_str(tool.input_json()).unwrap_or(Value::Null);
+                    let output = serde_json::from_str::<Value>(&result.text)
+                        .ok()
+                        .filter(Value::is_array)
+                        .unwrap_or_else(|| json!(result.text));
+                    effects = crate::trace::effects(name, &args, &output);
                     // The review takes a capture by its handle.
                     for (mime, bytes) in &result.images {
                         if captures.len() < 16 {
@@ -1167,7 +1228,10 @@ fn drive(
                     )
                 })
             };
-            if answer_tx.send((tool, result, routed, exit_code)).is_err() {
+            if answer_tx
+                .send((tool, result, routed, exit_code, effects))
+                .is_err()
+            {
                 break;
             }
         }
@@ -1179,8 +1243,18 @@ fn drive(
         run: run.clone(),
         id: id.into(),
     })?;
-    let id_prompt = format!("{run}-prompt");
-    let mut retry = journal.retry(&request.prompt)?;
+    // Each request a run is launched with is an input of its own. The host
+    // launches a run again with new words (a direction that restarted its
+    // turn, a continuation after its tasks, a task's next turn): only the
+    // same request launched again, a retry, runs the input it stored.
+    let id_prompt = format!(
+        "{run}-prompt-{}",
+        &format!(
+            "{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(request.prompt.as_bytes())
+        )[..16]
+    );
+    let mut retry = journal.retry_for(&run, options.retry_of.as_deref(), &request.prompt)?;
     journal.save_retry(&retry)?;
     let retried = journal.input(&id_prompt);
     let prompt = match &retried {
@@ -1255,6 +1329,8 @@ fn drive(
     let mut stop_hook: Option<HookLease> = None;
     let mut gate_exhausted = None;
     let mut outputs = BTreeMap::new();
+    // What each call did, read before its output is cut (`trace::effects`).
+    let mut effects: BTreeMap<String, Value> = BTreeMap::new();
     let mut exit_codes: BTreeMap<String, i64> = BTreeMap::new();
     let mut tool_calls: HashMap<String, (String, Value)> = HashMap::new();
     let mut tool_outputs: HashMap<String, Value> = HashMap::new();
@@ -1464,7 +1540,7 @@ fn drive(
             }
             trace(ev)?;
         }
-        for (call, result, routed, exit_code) in answers.try_iter() {
+        for (call, result, routed, exit_code, done) in answers.try_iter() {
             in_flight -= 1;
             // The row reads as the Powermove tool the call ran.
             if let Some((label, name)) = routed {
@@ -1488,6 +1564,9 @@ fn drive(
                 tool_outputs.insert(id.clone(), parsed);
             }
             outputs.insert(id.clone(), crate::trace::truncate(&result.text, 1000));
+            if let Some(done) = done {
+                effects.insert(id.clone(), done);
+            }
             if let Some(code) = exit_code {
                 exit_codes.insert(id, code);
             }
@@ -1605,6 +1684,9 @@ fn drive(
                     }
                     let mut end_ev = json!({"kind":"tool-end","itemId":id,"isError":failed,
                         "output":outputs.remove(&id)});
+                    if let Some(done) = effects.remove(&id) {
+                        end_ev["effects"] = done;
+                    }
                     if let Some(code) = exit_codes.remove(&id) {
                         end_ev["exitCode"] = json!(code);
                     }
@@ -1734,6 +1816,7 @@ fn drive(
                                 auto_continuations,
                                 total_auto_continuations,
                                 brief,
+                                automated: false,
                                 reply: &text,
                                 wrote_in_turn,
                                 wrote_any_turn,
@@ -2693,6 +2776,132 @@ mod limits_tests {
         fn finish(&mut self) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_new_send_with_the_same_words_and_another_attachment_is_not_try_again() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pm-same-{}", crate::runtime::unique()));
+        let scope = dir.join("session");
+        std::fs::create_dir_all(&scope).unwrap();
+        std::fs::write(
+            scope.join("retry.json"),
+            json!({"run":"failed-run","prompt":"Grade this\n\nATTACHED FILES\n[\"first.mov\"]",
+                "steers":["Make it cooler"]})
+            .to_string(),
+        )
+        .unwrap();
+        let mut request = aero_request(
+            "new-run",
+            "Grade this\n\nATTACHED FILES\n[\"second.mov\"]",
+            dir.clone(),
+        );
+        let image = dir.join("reference.png");
+        std::fs::write(&image, synthetic_png(2, 128)).unwrap();
+        request.images.push(image.to_string_lossy().into_owned());
+        let sent = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured = sent.clone();
+        let options = Options {
+            model: Model::fake(move |body| {
+                *captured.lock().unwrap() = String::from_utf8_lossy(body).into_owned();
+                Reply::Text("Done.".into())
+            }),
+            skip_gate: true,
+            ..Options::development()
+        };
+        let run = start(request, "sess-same".into(), scope, options, |_| {
+            Ok(Box::new(Frames {
+                produced: Default::default(),
+            }))
+        });
+        assert!(matches!(finish_run(run), RunResult::Success { .. }));
+        std::fs::remove_dir_all(dir).unwrap();
+        let body = sent.lock().unwrap();
+        assert!(body.contains("second.mov"));
+        assert!(!body.contains("Make it cooler"));
+    }
+
+    #[test]
+    fn a_rich_script_reports_both_the_watch_and_the_note() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        struct Watch;
+        impl Session for Watch {
+            fn context(&mut self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn call(
+                &mut self,
+                tool: &str,
+                _: &str,
+                _: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<ToolResult, String> {
+                assert_eq!(tool, "script");
+                let reply = json!({"ok":true, "changed":false, "trace":[
+                    {"op":"script.watch","label":"Watched intro"},
+                    {"op":"project_memory.add","memory":{"operation":"add","id":"m1","text":"Blue"}}
+                ]});
+                Ok(ToolResult {
+                    text: json!([{"type":"text","text":reply.to_string()},
+                        {"type":"text","text":"Frame at 0 s"}])
+                    .to_string(),
+                    images: vec![("image/png".into(), synthetic_png(1, 256))],
+                })
+            }
+            fn failures(&mut self) -> Vec<Failure> {
+                vec![]
+            }
+            fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("pm-rich-{}", crate::runtime::unique()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let step = AtomicUsize::new(0);
+        let options = Options {
+            model: Model::fake(move |body| {
+                if step.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Reply::Tool {
+                        name: "script".into(),
+                        args: json!({"op":"run","args":{"script":"await pm.watch('intro'); await pm.project.remember({kind:'fact',text:'Blue'})"}}),
+                    };
+                }
+                assert!(String::from_utf8_lossy(body).contains("img-"));
+                Reply::Text("Done.".into())
+            }),
+            skip_gate: true,
+            ..Options::development()
+        };
+        let run = start(
+            aero_request("rich", "Watch the intro", dir.clone()),
+            "sess-rich".into(),
+            dir.join("session"),
+            options,
+            |_| Ok(Box::new(Watch)),
+        );
+        let mut effects = Value::Null;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline);
+            match run.try_event() {
+                Ok(Event::Trace { value, .. }) if value["kind"] == "tool-end" => {
+                    effects = value["effects"].clone();
+                }
+                Ok(Event::Completed { result, .. }) => {
+                    assert!(matches!(result, RunResult::Success { .. }));
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(5)),
+                Err(mpsc::TryRecvError::Disconnected) => panic!("missing result"),
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(effects["trace"][0]["label"], "Watched intro");
+        assert_eq!(effects["memory"][0]["text"], "Blue");
     }
 
     /// The handles a request's tool results named, oldest first.

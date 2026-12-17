@@ -46,6 +46,7 @@ pub mod transport;
 mod validation;
 pub mod video;
 pub mod views;
+pub mod watch;
 
 pub use automation::{
     ActorAutomation, Automation, AutomationEvent, CaptureRequest, EngineHook, ProjectView,

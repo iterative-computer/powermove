@@ -2,7 +2,7 @@
 //! tests never discover a home or start a registered server.
 use crate::{Access, Provider};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
 
 #[derive(Default)]
 pub struct Loaded {
@@ -87,7 +87,12 @@ pub fn load(provider: Provider, access: Access, vars: &BTreeMap<String, String>)
         return out;
     };
     for (name, server) in servers {
-        if name == "powermove"
+        // Powermove's own server's name, in any case, is reserved, and so is
+        // any that would name its tools inside Powermove's (powermove__aux's
+        // are mcp__powermove__aux__…).
+        let reserved = name.trim().to_ascii_lowercase();
+        if reserved == "powermove"
+            || reserved.starts_with("powermove__")
             || server["enabled"] == false
             || config["disabledMcpServers"]
                 .as_array()
@@ -202,6 +207,12 @@ pub fn load(provider: Provider, access: Access, vars: &BTreeMap<String, String>)
     }
     out
 }
+/// How many servers Codex and Claude Code each list, as a run of either would
+/// get them (Settings › Agents › Use My MCP Servers).
+pub fn found(vars: &BTreeMap<String, String>) -> (usize, usize) {
+    let count = |provider| load(provider, Access::Project, vars).servers.len();
+    (count(Provider::Chatgpt), count(Provider::Claude))
+}
 fn safe_name(name: &str) -> String {
     name.chars()
         .filter(|c| c.is_alphanumeric() || "-_.".contains(*c))
@@ -238,6 +249,14 @@ fn parse(provider: Provider, source: &str) -> Option<Value> {
     Some(item(document.as_item()))
 }
 impl Loaded {
+    /// Leaves out the servers that already failed to start for `provider`
+    /// in this app session.
+    pub(crate) fn without_failed(mut self, provider: Provider) -> Self {
+        let failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+        self.servers
+            .retain(|name, _| !failed.contains(&(provider, name.clone())));
+        self
+    }
     pub fn codex_argv(&self) -> Vec<String> {
         fn inline(v: &Value) -> String {
             match v {
@@ -264,6 +283,16 @@ impl Loaded {
             })
             .collect()
     }
+}
+/// Servers that failed to start, by harness, until Powermove restarts.
+static FAILED: Mutex<Vec<(Provider, String)>> = Mutex::new(Vec::new());
+fn failed(provider: Provider, name: &str) -> String {
+    let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (provider, name.to_owned());
+    if !failed.contains(&key) {
+        failed.push(key);
+    }
+    startup_message(name)
 }
 fn startup_message(name: &str) -> String {
     format!(
@@ -321,7 +350,7 @@ impl StderrFailures {
             if let Some((_, rest)) = line.split_once(prefix)
                 && let Some((name, _)) = rest.split_once(suffix)
             {
-                return (name != "powermove").then(|| startup_message(name));
+                return (name != "powermove").then(|| failed(Provider::Chatgpt, name));
             }
         }
         (line.contains("MCP startup failed") || line.contains("MCP startup: incomplete"))
@@ -333,15 +362,15 @@ impl StderrFailures {
 /// values. Report identity/status only; never forward the raw startup error.
 pub fn startup_warnings(message: &Value) -> Vec<crate::Event> {
     let mut events = vec![];
-    let mut failed = |name: &str| {
+    let mut report = |provider, name: &str| {
         if name != "powermove" {
-            events.push(crate::Event::Warning(startup_message(name)));
+            events.push(crate::Event::Warning(failed(provider, name)));
         }
     };
     if message["type"] == "system" && message["subtype"] == "init" {
         for s in message["mcp_servers"].as_array().into_iter().flatten() {
             if matches!(s["status"].as_str(), Some("failed" | "needs-auth")) {
-                failed(s["name"].as_str().unwrap_or("unknown"));
+                report(Provider::Claude, s["name"].as_str().unwrap_or("unknown"));
             }
         }
     }
@@ -351,7 +380,8 @@ pub fn startup_warnings(message: &Value) -> Vec<crate::Event> {
     ) {
         let p = message["params"].get("msg").unwrap_or(&message["params"]);
         if matches!(p["status"].as_str(), Some("failed" | "error")) {
-            failed(
+            report(
+                Provider::Chatgpt,
                 p["server"]
                     .as_str()
                     .or(p["name"].as_str())
@@ -366,9 +396,11 @@ pub fn startup_warnings(message: &Value) -> Vec<crate::Event> {
 mod tests {
     use super::*;
     fn temp() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
-            "user-mcp-fixture-{}-{}",
+            "user-mcp-fixture-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -421,6 +453,29 @@ mod tests {
             load(Provider::Compatible, Access::Computer, &vars)
                 .servers
                 .is_empty()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    /// Subagent 3, round four: a server named Powermove's name in another
+    /// case went through, and its tools passed for Powermove's own. Round
+    /// five: so did one named inside Powermove's namespace.
+    #[test]
+    fn powermoves_name_is_reserved_in_any_case() {
+        let root = temp();
+        let vars = BTreeMap::from([("CLAUDE_CONFIG_DIR".into(), root.display().to_string())]);
+        std::fs::write(
+            root.join(".claude.json"),
+            json!({"mcpServers":{
+                "PowerMove":{"command":"fixture"},"POWERMOVE ":{"command":"fixture"},
+                "powermove__aux":{"command":"fixture"},"PowerMove__Aux":{"command":"fixture"},
+                "powermove-tools":{"command":"fixture"}}})
+            .to_string(),
+        )
+        .unwrap();
+        let loaded = load(Provider::Claude, Access::Project, &vars);
+        assert_eq!(
+            loaded.servers.keys().collect::<Vec<_>>(),
+            ["powermove-tools"]
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -478,6 +533,27 @@ mod tests {
             &json!({"method":"mcpServer/startupStatus/updated","params":{"server":"fixture","status":"failed","error":"sensitive-fixture"}}),
         );
         assert_eq!(warnings.len(), 1);
+    }
+    #[test]
+    fn found_counts_what_each_app_would_pass() {
+        let root = temp();
+        let vars = BTreeMap::from([
+            ("CODEX_HOME".into(), root.display().to_string()),
+            ("CLAUDE_CONFIG_DIR".into(), root.display().to_string()),
+        ]);
+        assert_eq!(found(&vars), (0, 0));
+        std::fs::write(
+            root.join("config.toml"),
+            "[mcp_servers.a]\ncommand='a'\n[mcp_servers.b]\nurl='https://example.test/mcp'\n[mcp_servers.off]\ncommand='off'\nenabled=false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".claude.json"),
+            json!({"mcpServers":{"c":{"command":"c"},"powermove":{"command":"wrong"}}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(found(&vars), (2, 1));
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn fixture_loads_only_enabled_global_registrations_and_reloads() {

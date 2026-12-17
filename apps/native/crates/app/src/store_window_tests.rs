@@ -1963,6 +1963,7 @@ fn capture_store_redesign() {
             net: None,
             media: None,
             keychain_prefix: String::new(),
+            user_mcp: Default::default(),
         },
         Arc::new(|_| Ok(())),
     );

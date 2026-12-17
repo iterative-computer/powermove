@@ -142,7 +142,9 @@ pub(crate) fn unique() -> String {
         SEQUENCE.fetch_add(1, Ordering::Relaxed)
     )
 }
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Replaces the file whole or not at all, saved to disk before it returns,
+/// in a folder that is no link.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| error("Missing parent"))?;
     real_dir(parent)?;
     let temporary = parent.join(format!(".write-{}", unique()));

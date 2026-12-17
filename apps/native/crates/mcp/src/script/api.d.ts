@@ -79,9 +79,12 @@ declare namespace pm {
   /** Help on a topic: "overview", "roadmap", a namespace ("effects", "timeline"…), or "effect:<id>". The same text as run_script types. */
   function help(topic?: string): string;
   /** Hand frames back with the script's result so you see them (at most 16 per script; bytes stay host-side behind opaque ids): each comes back as an image, and the result's `shown` names its label and the file it was written to, to open when images don't reach you. A script that fails still shows them. */
-  /** Never fails the script: past 16 images (or a frame not from pm.look/pm.media) the rest are left out, with a `warning` (logged too). */
+  /** Never fails the script: past 16 images (or a frame not from pm.look/pm.media) the rest are left out, with a `warning` (logged too). Where frames come four to a contact sheet (Claude, Aero), pm.watch's sheets count toward the 16. */
   function show(...frames: readonly FrameHandle[]): ShowResult;
-  /** Check the edit like an editor before delivery: flash frames, blank or offline spans, jump cuts (same footage, same framing), vertical captions outside the safe zone, cuts inside words (parallel transcription, skips music-only clips), rendered mix loudness (LUFS, true peak, LRA) and clipping, clips past their media; each problem with a frame to look at. Pass `transcript: false` to skip cut-in-word checks; failures are thrown rather than swallowed. */
+  /** Watch a span as a person does: its frames in time order, handed back with the script's result (each after a line with its time), and its sound. A model that hears gets the sound itself (16 kHz mono WAV after the frames, at most 120 s a watch); one that doesn't, or is handed only part of the span's sound, gets what was said (`transcript`: the clips' words where the mix plays them, read only for what they play, never waited on past 20 s) and where it holds speech, music and silence (`sound`). `heard` and `why` say what reached you. Use it to judge timing, motion, delivery and sound together; pm.look for a still you mean to compare. */
+  /** `of`: a clip (composition time: its own picture and sound as it plays there), a media file (source time), or "composition" (what the person sees and hears). Without `fps` it takes the fastest rate whose frames fit (a 9 s clip at 3 fps is 27 frames; a minute at 0.75 fps). At most 48 frames a watch (32 on 8 sheets where frames come four to a contact sheet, as on Claude and Aero, each cell stamped with its time) and 96 frames (48 on 12 sheets, which share pm.show's 16 images) and 240 s of sound a script; at most 10 minutes a watch, and 12 minutes of sound a conversation (then what was said). A file by path needs Project access. Stops with the script (Stop, its time). Never fails on sound or transcription: what it couldn't hear is said in `why` and `left`. */
+  function watch(of: MediaSource | "composition", options?: WatchOptions): Promise<Watch>;
+  /** Check the edit like an editor before delivery: flash frames, blank or offline spans, jump cuts (same footage, same framing), vertical captions outside the safe zone, cuts inside words (parallel transcription, skips music-only clips), rendered mix loudness (LUFS, true peak, LRA) and clipping, clips past their media; each problem with a frame to look at. Pass `transcript: false` to skip cut-in-word checks. Transcription that fails (no speech model, the cloud refusing) skips them too, said in the verdict and `unchecked`; other failures are thrown rather than swallowed. */
   function review(options?: ReviewOptions): Promise<Review>;
   /** A video or audio clip (the same as pm.layers.isClip): `(await pm.layers.list()).filter(pm.isClip)`, or `pm.layers.list({ clips: true })`. */
   function isClip<L extends Layer>(layer: L): layer is L & ClipLayer;
@@ -142,9 +145,9 @@ declare namespace pm {
     function state(): Promise<ProjectState>;
     /** Lint: blank spans, layers that never show, offline media, clips past their media, clipping audio. Run before finishing. */
     function check(): Promise<ProjectCheck>;
-    /** The project's memory notes: goal, rules, decisions (read). */
+    /** The project's memory, shared by every agent (Aero, Claude Code, Codex) and the person (Settings ▸ Project ▸ Notes): goal, rules, facts, decisions (read). Each run already gets it as PROJECT MEMORY; read this for older notes. */
     function memory(): Promise<ProjectMemory>;
-    /** Add, update or remove a memory entry: a lasting rule (constraint), a decision and why, a rejected idea, feedback, open work or the goal. */
+    /** Keep, update or remove a memory note, one plain sentence, for later turns of any agent: the goal, a lasting rule or preference (constraint), what footage shows or says and where its beats are, names and brand values (fact), a decision and why, a rejected idea, feedback, or open work. `{ operation: "update" | "remove", id }` fixes or drops a stale note. */
     function remember(entry: Omit<ToolArgs["project_memory"], "operation" | "limit"> & { operation?: "add" | "update" | "remove" }): Promise<JsonObject>;
     /** Settings ▸ Project in one place. get: the project's id and name and the open composition's settings. set: rename the project (name) and change the composition (size, rate, duration, background, work area, colour depth, audio gain/limit, shutter) — document edits, each set one Undo step; an unknown field is an error listing the valid ones. To show the person the Project Settings page, add { builtin: "projectSettings" } to pm.chrome.projectMenu or run the "projectSettings" command. */
     namespace settings {
@@ -861,6 +864,39 @@ declare namespace pm {
 /** One page of an oversized value: `value` is the value with the list named by `part` cut to its `items` (first and last position, of `of`); a dialogue read's page names its first and last word index (`words`). */
 interface StateSet { ok: boolean; /** kept whole beside the state (over 8 KB) */ byReference?: true; bytes?: number; /** why it was not kept (also logged); the script goes on */ warning?: string }
 interface ShowResult { shown: number; /** frames left out (past 16, or not a frame) */ dropped?: number; warning?: string }
+interface WatchOptions {
+  /** where it starts and ends (seconds: composition time for the composition and a clip, source time for media); default the whole of it */
+  start?: Seconds; end?: Seconds;
+  /** frames a second, at most 8 (default: the fastest that fits the cap) */
+  fps?: number;
+  /** a frame's width in pixels, 160–1536 (default 768 on the long side) */
+  width?: number;
+  /** listen too (default true); false hands back frames only */
+  sound?: boolean;
+}
+/** What a watch handed back: frames and sound reach you with the script's result; this is what the script reads. Times are `span.timeBase` seconds. */
+interface Watch {
+  /** the line it is known by: "IMG_6476.MOV 0:00–0:09 · 27 frames · with sound" */
+  watched: string;
+  of: { kind: "composition" | "clip" | "media"; id: string; name: string };
+  span: { start: Seconds; end: Seconds; timeBase: "composition" | "source" };
+  /** frames handed back and their times; fps and a frame's (a sheet cell's) size, null without frames */
+  frames: number; times: Seconds[]; fps: number | null; size: { width: number; height: number } | null;
+  /** one image a frame, or four frames to a contact sheet */
+  layout: "frames" | "sheets";
+  /** what reached you of its sound: the sound itself, what was said, or nothing; `why` says why */
+  heard: "sound" | "transcript" | "nothing"; why: string;
+  /** what was said in the span (also beside the sound when it was already transcribed) */
+  transcript: { start: Seconds; end: Seconds; text: string; speaker?: number }[];
+  /** why the transcript is empty or partial (still being read, no speech heard, transcription failed) */
+  transcriptNote?: string;
+  /** where it holds speech, music and silence ([start, end]) and how loud it is; null when it wasn't listened to */
+  sound: { speech: [Seconds, Seconds][]; music: [Seconds, Seconds][]; silence: [Seconds, Seconds][]; loudness: { integratedLufs: number | null; peakDb: number | null }; notes?: string[] } | null;
+  /** the sound handed back, when `heard` is "sound" */
+  audio?: { seconds: Seconds; rate: number; format: "wav" };
+  /** what was left out and why (a cap, a file with no picture) */
+  left?: string[];
+}
 interface ResultPage<T = Json> { page: number; pages: number; part?: string; items?: [number, number]; of?: number; words?: [number, number]; value: T }
 /** A frame to look at: pm.show(frame) hands it back with the script's result. */
 type FrameHandle = { readonly label: string; readonly time: Seconds | null; readonly __kind: "frame" };
@@ -915,6 +951,8 @@ interface Review {
   verdict: string;
   /** What blocks: the joins ranked blocking (joinRanks.blocking: a join with a blocking finding at it is one) plus blocking findings at no join. A review of some joins (`joins`) counts only those. */
   blocking: number;
+  /** What this review couldn't check, and why (transcription failed: cuts inside words and the joins went unchecked). */
+  unchecked?: string[];
   /** With `joins`: how many joins were reviewed, and findings away from them (not counted in the totals; listed in `outside`). */
   scope?: { joins: number; heard: number; outside: number; outsideBlocking?: number; note?: string };
   outside?: { kind: string; rank: string; time: Seconds | null; message: string }[];

@@ -13,6 +13,7 @@ import type {
   Access,
   Action,
   AgentModel,
+  InterruptedRun,
   NativeFacts,
   Publication,
   ReviewCut,
@@ -1662,6 +1663,74 @@ function Gate({
 
 // ── Errors ───────────────────────────────────────────────────────────────
 
+/** What an interrupted run's saved checkpoint says it did, in a person's
+ * words (the host words it for the agent that resumes it). */
+export function interruptedSummary(summary: string): string {
+  const saved = /^Last saved completed edit operations: (.+?)\. Later or unfinished edits/s.exec(summary);
+  return saved
+    ? `Saved before it stopped: ${saved[1]}. Its edits stay in the project.`
+    : "Its edits so far stay in the project.";
+}
+/** The thread's last run stopped with the app (it quit or crashed): Resume
+ * asks its saved request again, with the directions it was given on the
+ * way; Dismiss keeps its work in the thread and closes the notice. */
+function InterruptedNotice({ run, send }: { run: InterruptedRun; send: Send }) {
+  const dropped = run.directionsDropped ?? 0;
+  const reason = !run.requestAvailable
+    ? run.unavailableReason ?? "Its request wasn’t saved."
+    : run.requiresComputerConsent && run.canResume !== true
+      ? "Approve Full Access again to resume it."
+      : "";
+  const message = [
+    interruptedSummary(run.appliedSummary),
+    dropped > 0
+      ? `${dropped === 1 ? "One earlier direction wasn’t" : `${dropped} earlier directions weren’t`} kept.`
+      : "",
+    reason,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const title = "This run stopped when Powermove closed";
+  return (
+    <div id="agent-interrupted" role="status" label={`${title}. ${message}`} style={card}>
+      <div style={{ ...row, gap: t("metrics.text_padding") }}>
+        <div
+          metadata={{ symbol: "arrow.clockwise.circle" }}
+          style={{
+            color: t("colors.muted"),
+            symbolSize: t("metrics.symbol_panel"),
+            flexShrink: 0,
+          }}
+        />
+        <text style={{ ...strong, ...shrink }}>{title}</text>
+      </div>
+      <div style={{ ...column, gap: t("metrics.text_padding"), paddingLeft: t("metrics.hit") }}>
+        <text style={{ ...quiet, ...shrink }}>{message}</text>
+        {(run.canResume === true || run.canDismiss === true) && (
+          <div style={{ ...row, gap: t("metrics.text_padding") }}>
+            {run.canResume === true && (
+              <UI.PushButton
+                id="agent-interrupted-resume"
+                style={cardControl}
+                role="default"
+                label="Resume"
+                onClick={() => send({ type: "resumeInterrupted", runId: run.runId })}
+              />
+            )}
+            {run.canDismiss === true && (
+              <UI.PushButton
+                id="agent-interrupted-dismiss"
+                style={cardControl}
+                label="Dismiss"
+                onClick={() => send({ type: "dismissInterrupted", runId: run.runId })}
+              />
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
 function ErrorNotice({
   raw,
   retry,
@@ -1811,12 +1880,16 @@ function UserMessageView({
   const text = str(m.value.text);
   const files = Array.isArray(m.value.attachments) ? m.value.attachments : [];
   const citations = Array.isArray(m.value.citations) ? m.value.citations : [];
+  // One "Steering" while it goes in: the run hasn't answered it yet
+  // (`pending`), or the host hasn't heard whether the run took it.
+  const steering = pending || m.value.delivery === "steering";
   const delivery =
-    m.value.delivery === "steering"
-      ? "Steering"
-      : m.value.delivery === "failed" && !told
-        ? "Couldn’t send"
+    m.value.delivery === "failed" && !told
+      ? "Couldn’t send"
+      : m.value.delivery === "resent"
+        ? "Sent again"
         : null;
+  const status = delivery ?? (steering ? "Steering" : null);
   const shown =
     text ||
     (files.length
@@ -1825,7 +1898,7 @@ function UserMessageView({
   return (
     <div
       role="listitem"
-      label={delivery ? `You said: ${shown} (${delivery})` : `You said: ${shown}`}
+      label={status ? `You said: ${shown} (${status})` : `You said: ${shown}`}
       metadata={{ rowId: m.rowId }}
       // The bubble keeps a reply's width of room on its leading side.
       style={{
@@ -1851,7 +1924,7 @@ function UserMessageView({
             ))}
           </div>
         )}
-        {(citations.length > 0 || text || pending || delivery) && (
+        {(citations.length > 0 || text || steering || delivery) && (
           <div
             style={{
               ...column,
@@ -1882,7 +1955,7 @@ function UserMessageView({
               );
             })}
             {text && <QuoteSource id={m.rowId} text={text} userMessage />}
-            {pending && (
+            {steering && !delivery && (
               <text role="status" label="Steering" style={faint}>
                 Steering
               </text>
@@ -1891,7 +1964,7 @@ function UserMessageView({
               (retry ? (
                 <div style={{ ...row, gap: t("metrics.gap") }}>
                   <text style={{ ...faint, whiteSpace: "nowrap" }}>{delivery}</text>
-                  <QueueAction label="Retry" title="Send it again" onClick={retry} />
+                  <QueueAction label="Send Again" title="Send it again" onClick={retry} />
                 </div>
               ) : (
                 <text style={quiet}>{delivery}</text>
@@ -3067,7 +3140,7 @@ function ToolLine({
   };
   const traceCount = d.failure
     ? d.failure.calls
-    : (d.trace?.steps.length ?? 0);
+    : (d.trace?.count ?? d.trace?.steps.length ?? 0);
   return (
     <div
       role="listitem"
@@ -3242,6 +3315,11 @@ function ScriptTraceLines({ trace }: { trace: ScriptTrace }) {
           )}
         </div>
       ))}
+      {trace.count !== undefined && trace.count > trace.steps.length && (
+        <text style={{ ...faint, color: t("colors.faint"), ...shrink }}>
+          {`and ${trace.count - trace.steps.length} more ${trace.count - trace.steps.length === 1 ? "call" : "calls"}`}
+        </text>
+      )}
       {trace.undo && (
         <text style={{ ...faint, color: t("colors.faint"), ...shrink }}>
           {`Undo: ${trace.undo}`}
@@ -3511,12 +3589,16 @@ function Conversation({
   local,
   starting,
   retryLocal,
+  resend,
 }: {
   s: Snapshot;
   send: Send;
   local: Local;
   starting: "waiting" | "delayed" | null;
   retryLocal?: { id: string; run: () => void };
+  /** Send a direction the run refused again, as a message of its own
+   * (queued while a turn runs); absent while the composer holds a draft. */
+  resend?: (from: string, text: string) => void;
 }) {
   const list = entries(s);
   // An error card after a failed send tells its failure (with Try Again),
@@ -3552,6 +3634,63 @@ function Conversation({
         </div>
       );
     }
+    if (e.kind === "kept")
+      // What the turn kept in project memory, quietly under its reply, in
+      // the work row's shape; pressed, Settings opens at the project's notes.
+      // It leaves the panel, so it says so as Welcome's rows do (a trailing
+      // chevron), and its tooltip holds its notes whole.
+      return (
+        <button
+          key={e.key}
+          id={e.key}
+          role="button"
+          label={`Remembered: ${e.notes.join("; ")}. Opens Project Settings`}
+          title={[...e.notes, "Show in Project Settings"].join("\n")}
+          tabIndex={0}
+          onClick={() =>
+            send({
+              type: "openSettings",
+              section: "memory",
+              ...(e.ids.length ? { keptNotes: e.ids } : {}),
+            })}
+          metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
+          style={{
+            ...target,
+            ...row,
+            height: t("metrics.hit"),
+            paddingRight: t("metrics.gap"),
+            borderRadius: t("metrics.inner_radius"),
+          }}
+        >
+          <div style={glyphColumn}>
+            <div
+              metadata={{ symbol: "bookmark.fill" }}
+              style={{ color: t("colors.muted"), symbolSize: t("metrics.symbol_inline") }}
+            />
+          </div>
+          <text style={{ ...quiet, flexShrink: 0 }}>Remembered</text>
+          <text
+            style={{
+              ...faint,
+              ...shrink,
+              whiteSpace: "nowrap",
+              textOverflow: "ellipsis",
+              paddingLeft: t("metrics.gap"),
+            }}
+          >
+            {e.notes.join(" · ")}
+          </text>
+          <div style={{ flexGrow: 1, minWidth: t("metrics.gap") }} />
+          <div
+            metadata={{ symbol: "chevron.right" }}
+            style={{
+              color: t("colors.muted"),
+              symbolSize: t("metrics.symbol_inline"),
+              flexShrink: 0,
+            }}
+          />
+        </button>
+      );
     if (e.kind === "work") {
       // A finished turn's work, folded behind how long it took and what it
       // did; pressed, the whole history opens in place.
@@ -3620,11 +3759,19 @@ function Conversation({
     m.role === "user" ? (
       <UserMessage key={m.key} m={m} send={send} pending={pending}
         told={told.has(m.rowId)}
-        retry={m.value.delivery !== "failed" || s.runId !== null || told.has(m.rowId)
+        retry={m.value.delivery !== "failed" || told.has(m.rowId)
           ? undefined
-          : retryLocal?.id === m.rowId
-            ? retryLocal.run
-            : () => send({ type: "retry", id: m.rowId })}
+          : m.steering
+            // A direction the run refused: its words go again, as a message
+            // of their own, even while the turn still runs.
+            ? resend && (str(m.value.text).trim() || Array.isArray(m.value.attachments) && m.value.attachments.length)
+              ? () => resend(m.rowId, str(m.value.text))
+              : undefined
+            : s.runId !== null
+              ? undefined
+              : retryLocal?.id === m.rowId
+                ? retryLocal.run
+                : () => send({ type: "retry", id: m.rowId })}
       />
     ) : m.role === "assistant" ? (
       <AssistantMessage key={m.key} m={m} s={s} send={send} latest={m.rowId === latestError} />
@@ -5116,6 +5263,18 @@ export function AgentView({
                   send={send}
                   local={local}
                   starting={waiting ? delayed ? "delayed" : "waiting" : null}
+                  resend={
+                    published.draft.text.trim() === "" && published.attachments.length === 0
+                      ? (from, text) =>
+                          submit({
+                            type: "submit",
+                            from,
+                            text,
+                            ...(published.runId === null ? {} : { queue: true }),
+                            ...(published.draft.sent === undefined ? {} : { composerEpoch: published.draft.sent }),
+                          })
+                      : undefined
+                  }
                   retryLocal={localSend?.failed ? {
                     id: localSend.row.id,
                     run: () => submit({
@@ -5126,6 +5285,9 @@ export function AgentView({
                   } : undefined}
                 />
               ))}
+            {!setup && s.runId === null && s.interruptedRun && (
+              <InterruptedNotice run={s.interruptedRun} send={send} />
+            )}
             {/* Any agent's cuts, this panel's runs or one connected from
                 outside (an empty thread), wait here for review. */}
             {!setup && s.runId === null && s.cutReview && s.cutReview.cuts.length > 0 && (

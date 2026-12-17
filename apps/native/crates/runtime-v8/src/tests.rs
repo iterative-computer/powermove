@@ -447,6 +447,27 @@ fn url_and_live_search_params() {
     close(&r);
 }
 #[test]
+fn local_offsets_are_the_operating_systems_not_the_bundled_icu_zone_rules() {
+    // Bundled ICU zone rules lag the OS's (Vancouver's permanent UTC-7):
+    // __localOffset reads localtime_r, as the Mac's clock does, before and
+    // after a zone's rules change.
+    let f = fixture();
+    let r = f.pool.realm(RealmKind::Compat).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    for at in [now, now - 150 * 86_400, now + 150 * 86_400, 1_734_400_000, 1_784_500_000] {
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let time: libc::time_t = at;
+        assert!(!unsafe { libc::localtime_r(&time, &mut tm) }.is_null());
+        assert_eq!(
+            eval(&r, &format!("String(__localOffset({}) * 60)", at * 1000 + 999)),
+            tm.tm_gmtoff.to_string(),
+            "offset at {at}"
+        );
+    }
+    assert_eq!(eval(&r, "String(__localOffset('soon'))"), "undefined");
+    close(&r);
+}
+#[test]
 fn structured_clone_preserves_cycles_maps_typed_arrays_and_transfers() {
     let f = fixture();
     let r = f.pool.realm(RealmKind::Compat).unwrap();
@@ -1153,6 +1174,116 @@ fn builtin_panels_get_a_higher_heap_ceiling() {
     assert_eq!(f.admission.used(), 0);
 }
 
+fn shared_panels(f: &Fixture) -> (Realm, Realm) {
+    let wake = || -> Arc<dyn Fn() + Send + Sync> { Arc::new(|| {}) };
+    let agent = f.pool.shared_builtin_panel_realm("agent", wake()).unwrap();
+    let easing = f.pool.shared_builtin_panel_realm("easing", wake()).unwrap();
+    assert_eq!(
+        eval(&agent, "globalThis.panel = {updates: 0}; 'mounted'"),
+        "mounted"
+    );
+    assert_eq!(eval(&easing, "'mounted'"), "mounted");
+    (agent, easing)
+}
+#[test]
+fn closing_a_shared_panel_never_ends_another_panels_running_script() {
+    let f = fixture_with(|config| config.watchdog.prompt = Duration::from_secs(5));
+    let (agent, easing) = shared_panels(&f);
+    // The agent panel's update holds the isolate the built-in panels share,
+    // the easing panel's waits for it, and a workspace switch parks easing.
+    let update = agent
+        .eval("(() => { const until = Date.now() + 400; while (Date.now() < until); return String(++panel.updates) })()")
+        .unwrap();
+    thread::sleep(Duration::from_millis(100));
+    let waiting = easing.eval("'easing'").unwrap();
+    thread::sleep(Duration::from_millis(100));
+    close(&easing);
+    drop(waiting);
+    assert_eq!(wait(update).unwrap().value, "1");
+    assert_eq!(eval(&agent, "String(++panel.updates)"), "2");
+    close(&agent);
+}
+#[test]
+fn a_stop_never_waits_on_a_shared_isolate_for_the_next_panels_script() {
+    let f = fixture();
+    let (agent, easing) = shared_panels(&f);
+    // Easing waits on a timer, no script running anywhere, when it closes.
+    let waiting = easing
+        .eval("new Promise((resolve) => setTimeout(resolve, 10_000))")
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    close(&easing);
+    assert!(matches!(
+        wait(waiting),
+        Err(Error::Terminated | Error::Closed)
+    ));
+    assert_eq!(eval(&agent, "String(++panel.updates)"), "1");
+    assert_eq!(eval(&agent, "String(++panel.updates)"), "2");
+    close(&agent);
+}
+#[test]
+fn a_stopped_shared_panel_still_stops_once_its_script_runs() {
+    let f = fixture_with(|config| config.watchdog.prompt = Duration::from_secs(5));
+    let (agent, easing) = shared_panels(&f);
+    let update = agent
+        .eval("(() => { const until = Date.now() + 300; while (Date.now() < until); return String(++panel.updates) })()")
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    // Closed while it waits for the isolate, easing's endless script ends
+    // as it starts, and the agent panel goes on.
+    let endless = easing.eval("for (;;) {}").unwrap();
+    thread::sleep(Duration::from_millis(50));
+    close(&easing);
+    assert!(matches!(
+        wait(endless),
+        Err(Error::Terminated | Error::Closed)
+    ));
+    assert_eq!(wait(update).unwrap().value, "1");
+    assert_eq!(eval(&agent, "String(++panel.updates)"), "2");
+    close(&agent);
+}
+#[test]
+fn a_stop_lands_before_its_panels_turn_passes_to_another_panel() {
+    let f = fixture_with(|config| config.watchdog.prompt = Duration::from_secs(5));
+    let (agent, easing) = shared_panels(&f);
+    let busy = easing
+        .eval("(() => { const until = Date.now() + 200; while (Date.now() < until); return 'easing' })()")
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    let update = agent
+        .eval("(() => { const until = Date.now() + 400; while (Date.now() < until); return String(++panel.updates) })()")
+        .unwrap();
+    // The stop finds easing's turn, then pauses while easing's script ends
+    // and the agent panel's script would start.
+    crate::vm::STOPPING.with(|pause| pause.set(Some(|| thread::sleep(Duration::from_millis(400)))));
+    assert!(easing.stop(busy.execution));
+    assert!(matches!(wait(busy), Err(Error::Terminated)));
+    assert_eq!(wait(update).unwrap().value, "1");
+    assert_eq!(eval(&easing, "'easing'"), "easing");
+    close(&easing);
+    close(&agent);
+}
+#[test]
+fn a_closed_panels_promise_jobs_never_run_in_another_panels_turn() {
+    let f = fixture_with(|config| config.watchdog.prompt = Duration::from_secs(5));
+    let (agent, easing) = shared_panels(&f);
+    // Easing queues a promise job, and closes before its script settles.
+    let busy = easing
+        .eval("Promise.resolve().then(() => performance.now()); (() => { const until = Date.now() + 2_000; while (Date.now() < until); })()")
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    close(&easing);
+    assert!(matches!(wait(busy), Err(Error::Terminated | Error::Closed)));
+    assert_eq!(eval(&agent, "String(++panel.updates)"), "1");
+    assert_eq!(
+        eval(
+            &agent,
+            "Promise.resolve().then(() => String(++panel.updates))"
+        ),
+        "2"
+    );
+    close(&agent);
+}
 #[test]
 fn builtin_panel_memory_failure_wakes_the_host_without_a_ticket() {
     let f = fixture_with(|config| config.watchdog.prompt = Duration::from_secs(2));
@@ -1173,6 +1304,7 @@ fn builtin_panel_memory_failure_wakes_the_host_without_a_ticket() {
                         let _ = tx.send(());
                     }
                 })),
+                None,
             )
             .unwrap()
     };

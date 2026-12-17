@@ -176,6 +176,12 @@ impl Window {
         value["elapsedMs"] = json!(session.elapsed_ms(now));
         // What the run is doing before its first step lands.
         value["activity"] = json!(session.activity);
+        // The provider has gone quiet: the panel offers Keep Waiting and
+        // Restart Turn (`keepWaiting`, `restartTurn`).
+        value["stalled"] = session.stalled.map_or(
+            Value::Null,
+            |since| json!({"silentMs":now.saturating_sub(since)}),
+        );
         value["stopping"] = json!(session.run.as_ref().is_some_and(|r| r.stopping));
         value["showJump"] = json!(session.follow.show_jump);
         let access = match session.settings.access {
@@ -347,6 +353,13 @@ fn retry_turn(
         .or_else(|| rows[..end].iter().rev().find(|r| r.value["role"] == "user"))
         .ok_or(Error::Invalid("retry has no user turn"))?;
     let failed = user.value["delivery"] == "failed";
+    let retry_of = rows
+        .iter()
+        .rev()
+        .find(|r| r.value["role"] == "user" && r.value["delivery"] != "queued")
+        .filter(|r| r.id == user.id)
+        .and_then(|_| s.last_run())
+        .map(str::to_owned);
     let message = user.id.clone();
     let text = user.value["text"].as_str().unwrap_or_default().to_owned();
     let files = user.value["attachments"]
@@ -369,6 +382,17 @@ fn retry_turn(
         saved.clear_after_send();
     }
     *panel.draft_mut(thread)? = saved;
+    if let Ok(effect) = &effect
+        && let Some(message) = effect.message_id()
+        && let Some(run) = retry_of
+    {
+        panel
+            .session_mut(thread)?
+            .conversation
+            .update(message, |row| {
+                row["retryOfRunId"] = json!(run);
+            })?;
+    }
     effect
 }
 fn optional_boolean(value: &Value, name: &str) -> Result<bool> {
@@ -502,6 +526,7 @@ fn dispatch_composer(
         "openSettings" => {
             let page = match action["section"].as_str() {
                 Some("account") => crate::model::SettingsPage::Account,
+                Some("memory") => crate::model::SettingsPage::Memory,
                 Some("providers") | None => crate::model::SettingsPage::Providers,
                 Some(_) => return Err(Error::Invalid("unknown settings section")),
             };
@@ -516,6 +541,13 @@ fn dispatch_composer(
             None
         }
         "submit" => {
+            let resent = action["from"].as_str().map(|from| {
+                let message = from.strip_prefix("history:").unwrap_or(from);
+                message.split('/').next().unwrap_or(message).to_owned()
+            });
+            if let Some(message) = &resent {
+                panel.restore_refused(thread, message)?;
+            }
             let draft = if composer {
                 Some(set_submission_text(
                     panel,
@@ -534,9 +566,14 @@ fn dispatch_composer(
             if let Some(draft) = draft {
                 panel.track_composer_send(&mut effect, draft)?;
             }
+            if let Some(message) = &resent {
+                panel.mark_resent(thread, message, now)?;
+            }
             Some(effect)
         }
         "stop" => Some(panel.stop(thread)?),
+        "keepWaiting" => Some(panel.resolve_stall(thread, false)?),
+        "restartTurn" => Some(panel.resolve_stall(thread, true)?),
         // The queue above the composer: each message can be taken back,
         // edited in the composer (saved in its place) or sent now.
         "queueRemove" => {
@@ -1019,6 +1056,52 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(e.kind, EffectKind::Shell(ShellAction::Close)));
+    }
+    #[test]
+    fn a_quiet_provider_offers_keep_waiting_and_restart_until_it_speaks_or_ends() {
+        let mut p = panel();
+        draft(&mut p);
+        act(&mut p, json!({"type":"submit"})).unwrap();
+        assert_eq!(snapshot(&p)["stalled"], Value::Null);
+        assert!(act(&mut p, json!({"type":"keepWaiting"})).is_err());
+        let stall = |stalled: bool| {
+            Update::Trace(json!({"kind":"stall","stalled":stalled,"silentMs":20_000}))
+        };
+        p.receive("thread", "run", 1, stall(true), 25_000).unwrap();
+        let s = p.session("thread").unwrap();
+        assert_eq!(s.stalled, Some(5_000));
+        assert!(s.trace.rows.is_empty());
+        assert!(snapshot(&p)["stalled"]["silentMs"].is_u64());
+        let e = act(&mut p, json!({"type":"keepWaiting"})).unwrap().unwrap();
+        assert!(matches!(
+            e.kind,
+            EffectKind::ResolveStall { restart: false }
+        ));
+        assert_eq!(snapshot(&p)["stalled"], Value::Null);
+        assert!(act(&mut p, json!({"type":"restartTurn"})).is_err());
+
+        p.receive("thread", "run", 2, stall(true), 60_000).unwrap();
+        let e = act(&mut p, json!({"type":"restartTurn"})).unwrap().unwrap();
+        assert!(matches!(e.kind, EffectKind::ResolveStall { restart: true }));
+
+        p.receive("thread", "run", 3, stall(true), 90_000).unwrap();
+        p.receive("thread", "run", 4, stall(false), 91_000).unwrap();
+        assert_eq!(snapshot(&p)["stalled"], Value::Null);
+        p.receive("thread", "run", 5, stall(true), 120_000).unwrap();
+        p.receive(
+            "thread",
+            "run",
+            6,
+            Update::Complete {
+                text: "Done.".into(),
+                error: false,
+                cancelled: false,
+            },
+            121_000,
+        )
+        .unwrap();
+        assert_eq!(snapshot(&p)["stalled"], Value::Null);
+        assert!(act(&mut p, json!({"type":"restartTurn"})).is_err());
     }
     #[test]
     fn a_reply_returned_only_at_the_end_is_shown_once_after_earlier_notes() {
@@ -1643,6 +1726,88 @@ mod admission_tests {
         assert_eq!(session.draft.text(), "Keep the original draft");
         assert_eq!(session.conversation.at(0).unwrap().value["delivery"], "failed");
     }
+    /// Review, round one: Send Again on a refused direction sent its words
+    /// alone, so "match this image" went without the image.
+    #[test]
+    fn send_again_sends_a_refused_direction_whole() {
+        let mut panel = Panel::load(&mut Empty, "p", "t", 0).unwrap();
+        panel
+            .draft_mut("t")
+            .unwrap()
+            .insert_text("Cut the intro", 0, false);
+        panel.submit("t", "run", "request", 1).unwrap();
+        let attachment = crate::composer::Attachment::from_record(json!({
+            "id":"image","name":"reference.png","type":"image/png",
+            "dataUrl":"data:image/png;base64,c3ludGhldGlj","thumbnail":"synthetic-thumbnail",
+        }))
+        .unwrap();
+        panel.add_attachments("t", vec![attachment], 2).unwrap();
+        panel
+            .draft_mut("t")
+            .unwrap()
+            .insert_text("Match this image", 2, false);
+        let steer = panel.submit("t", "run", "direction", 3).unwrap();
+        let message = steer.message_id().unwrap().to_owned();
+        panel
+            .restore_failed_send("t", Some(&message), None)
+            .unwrap();
+        assert!(panel.session("t").unwrap().draft.text().is_empty());
+        let again = dispatch(
+            &mut panel,
+            "t",
+            &json!({"type":"submit","from":format!("history:{message}"),"text":"Match this image"}),
+            context(),
+        )
+        .unwrap()
+        .unwrap();
+        let sent = again.message_id().unwrap().to_owned();
+        let EffectKind::Send {
+            text,
+            attachments,
+            steer: true,
+            ..
+        } = again.kind
+        else {
+            panic!("expected a live direction");
+        };
+        assert!(text.contains("Match this image"), "{text}");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(
+            attachments[0]["dataUrl"],
+            "data:image/png;base64,c3ludGhldGlj"
+        );
+        // Sent again, it offers Send Again no more, and only its copy is
+        // the thread's.
+        assert_eq!(
+            panel
+                .session("t")
+                .unwrap()
+                .conversation
+                .get(&message)
+                .unwrap()
+                .value["delivery"],
+            "resent"
+        );
+        assert!(
+            dispatch(
+                &mut panel,
+                "t",
+                &json!({"type":"submit","from":message,"text":"Match this image"}),
+                context(),
+            )
+            .is_err()
+        );
+        // Only a refused message goes again this way.
+        assert!(
+            dispatch(
+                &mut panel,
+                "t",
+                &json!({"type":"submit","from":sent,"text":"x"}),
+                context()
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn the_sent_attachment_is_previewable_without_republishing_its_full_payload() {
         let mut panel = Panel::load(&mut Empty, "p", "t", 0).unwrap();
@@ -1864,6 +2029,19 @@ mod scoped_tests {
         assert!(matches!(
             account_effect.kind,
             EffectKind::OpenSettings(crate::model::SettingsPage::Account)
+        ));
+        // A turn's remembered notes open at the project's notes.
+        let memory_effect = dispatch(
+            &mut panel,
+            "t",
+            &json!({"type": "openSettings", "section": "memory"}),
+            ctx(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            memory_effect.kind,
+            EffectKind::OpenSettings(crate::model::SettingsPage::Memory)
         ));
         assert!(matches!(
             dispatch(

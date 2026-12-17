@@ -81,6 +81,8 @@ export interface Snapshot {
   elapsedMs: number | null;
   /** What the run is doing before its first step lands. */
   activity?: string;
+  /** The provider has sent nothing for a while: offer Keep Waiting (`keepWaiting`) and Restart Turn (`restartTurn`). */
+  stalled?: { silentMs: number } | null;
   showJump: boolean;
   draft: {
     citations?: Citation[];
@@ -128,6 +130,10 @@ export interface Snapshot {
   /** Cuts in the open composition still waiting for review (time: where the
    * join sits now), and how many were kept. */
   cutReview?: { cuts: ReviewCut[]; kept: number } | null;
+  /** The thread's last run stopped with the app (it quit or crashed): what
+   * it saved, and whether its request can be asked again
+   * (`panel-agentpanel` `recovery::notice` and `interrupted_snapshot`). */
+  interruptedRun?: InterruptedRun | null;
 }
 /** These facts belong to the shell/provider/native input coordinator, not Panel. */
 export interface NativeFacts {
@@ -190,8 +196,25 @@ export interface NativeFacts {
   /** Host-issued binding handles, used only after native registration ack. */
   bindings: { access: string; model: string };
 }
+export interface InterruptedRun {
+  runId: string;
+  /** What the saved checkpoint says the run had already done. */
+  appliedSummary: string;
+  requestAvailable: boolean;
+  requiresComputerConsent: boolean;
+  /** Why it can't be resumed, when it can't. */
+  unavailableReason: string | null;
+  canResume?: boolean;
+  canDismiss?: boolean;
+  /** Directions the saved request left out (it keeps the newest that fit). */
+  directionsDropped?: number;
+}
 export type Action =
   | { type: "citations"; citations: Citation[] }
+  /** Ask the interrupted run's saved request again, in a new run. */
+  | { type: "resumeInterrupted"; runId: string }
+  /** Keep the interrupted run's work in the thread and close its notice. */
+  | { type: "dismissInterrupted"; runId: string }
   | { type: "openResultPanel"; extensionId: string; panelId: string }
   | { type: "attachInput"; paths: string[] }
   | {
@@ -204,12 +227,14 @@ export type Action =
     }
   | { type: "focus"; focused: boolean }
   | { type: "key"; key: EventDetail; composerEpoch?: number }
-  | { type: "submit"; text?: string; composerEpoch?: number; queue?: boolean }
+  | { type: "submit"; text?: string; composerEpoch?: number; queue?: boolean; from?: string }
   | {
       type:
         | "attach"
         | "pickRegion"
         | "stop"
+        | "keepWaiting"
+        | "restartTurn"
         | "newThread"
         | "subscribe"
         | "applyPlan"
@@ -221,8 +246,13 @@ export type Action =
     }
   /** Sign In Again: the provider's sign-in even while it reports the old one. */
   | { type: "connect"; again: true }
-  /** Settings › Providers (default), Account, or Transcription (from a step that needs a speech model). */
-  | { type: "openSettings"; section?: "providers" | "account" | "transcription" }
+  /** Settings › Providers (default), Account, Transcription (from a step that needs a speech model), or the project's memory notes. */
+  | {
+      type: "openSettings";
+      section?: "providers" | "account" | "transcription" | "memory";
+      /** With "memory": the notes the pressed turn kept, for Settings to mark. */
+      keptNotes?: string[];
+    }
   /** Try Again: the request before this failed turn (or the last one). */
   | { type: "retry"; id?: string }
   | {

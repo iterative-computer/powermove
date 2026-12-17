@@ -121,6 +121,7 @@ impl Drop for GenerationPin {
 struct Execution {
     id: u64,
     handle: v8::IsolateHandle,
+    stop: crate::vm::Stop,
     cancellation: Cancellation,
     generation: Generation,
     epoch: u64,
@@ -257,7 +258,7 @@ impl Drop for Inner {
         self.control.wake.notify_all();
         if let Some(e) = &*self.control.active.lock().unwrap() {
             e.cancellation.cancel();
-            e.handle.terminate_execution();
+            e.stop.terminate();
         }
     }
 }
@@ -824,7 +825,7 @@ impl Realm {
         let active = self.inner.control.active.lock().unwrap();
         if let Some(active) = active.as_ref().filter(|a| a.id == execution) {
             active.cancellation.cancel();
-            active.handle.terminate_execution();
+            active.stop.terminate();
             true
         } else {
             false
@@ -837,7 +838,7 @@ impl Realm {
         self.inner.control.wake.notify_all();
         if let Some(e) = &*self.inner.control.active.lock().unwrap() {
             e.cancellation.cancel();
-            e.handle.terminate_execution();
+            e.stop.terminate();
         }
     }
     pub fn is_disposed(&self) -> bool {
@@ -1276,7 +1277,7 @@ fn shared_watchdog() -> &'static Arc<SharedWatchdog> {
                             continue;
                         };
                         if execution.cancellation.is_cancelled() {
-                            execution.handle.terminate_execution();
+                            execution.stop.terminate();
                         }
                         execution
                             .handle
@@ -1315,7 +1316,7 @@ fn shared_watchdog() -> &'static Arc<SharedWatchdog> {
                             let active = slot.control.active.lock().unwrap();
                             if let Some(execution) = active.as_ref().filter(|e| e.epoch == epoch) {
                                 execution.cancellation.cancel();
-                                execution.handle.terminate_execution();
+                                execution.stop.terminate();
                             }
                         }
                     }
@@ -1373,13 +1374,15 @@ impl Guard {
         static EPOCH: AtomicU64 = AtomicU64::new(1);
         let epoch = EPOCH.fetch_add(1, Ordering::Relaxed);
         let handle = vm.handle();
+        let stop = vm.stop();
         let cancellation = Cancellation::default();
         vm.begin_task(cancellation.clone());
         *control.active.lock().unwrap() = Some(Execution {
             id,
             epoch,
             generation: generation.clone(),
-            handle: handle.clone(),
+            handle,
+            stop: stop.clone(),
             cancellation: cancellation.clone(),
             started: Instant::now(),
             blocked: vm.blocked(),
@@ -1391,7 +1394,7 @@ impl Guard {
         shared_watchdog().notify();
         if control.closing.load(Ordering::Acquire) {
             cancellation.cancel();
-            handle.terminate_execution();
+            stop.terminate();
         }
         Self {
             control: control.clone(),
@@ -1639,11 +1642,11 @@ impl Live {
         let mut poll_us = 250u64;
         loop {
             if self.vm.task_cancelled() {
-                self.vm.handle().terminate_execution();
+                self.vm.stop().terminate();
                 return Err(Error::Terminated);
             }
             if control.closing.load(Ordering::Acquire) {
-                self.vm.handle().terminate_execution();
+                self.vm.stop().terminate();
                 return Err(Error::Closed);
             }
             let settled = self.vm.settle(&value);

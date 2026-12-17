@@ -22,7 +22,7 @@
   // this list may change the document and clears them (w247: three reels
   // read the timeline 739 times).
   const read = new Map();
-  const PURE = new Set(["get_timeline", "get_project_state", "probe_media", "transcribe_media", "media_waveform", "sample_media_frames", "list_media", "check_project", "render_frames", "script.state", "script.progress", "script.card", "script.show", "script.result", "script.skills", "media_contact_sheet", "list_commands", "get_panel_state", "get_panel_layout"]);
+  const PURE = new Set(["get_timeline", "get_project_state", "probe_media", "transcribe_media", "media_waveform", "sample_media_frames", "list_media", "check_project", "render_frames", "script.state", "script.progress", "script.card", "script.show", "script.watch", "script.result", "script.skills", "media_contact_sheet", "list_commands", "get_panel_state", "get_panel_layout"]);
   const CACHED = new Set(["get_timeline", "get_project_state"]);
   Object.defineProperty(globalThis, "__settle", {
     value: (id, ok, text) => {
@@ -526,13 +526,15 @@
   // `lookup(id)` says whether a bare id is a media asset, a layer, or both.
   const asSource = (where, v, lookup) => {
     if (isObj(v)) {
+      // A clip or a media asset pm handed out is itself, by its id: never
+      // its own asset or path fields read as the { asset } / { path } forms.
+      if (isLayerObj(v)) return { clip: v.id };
+      if (isMediaObj(v)) return { asset: v.id };
       const a = "asset" in v, c = "clip" in v;
       if (a && !c && isId(v.asset)) return { asset: v.asset };
       // A file by absolute path, read without importing it.
       if (!a && !c && typeof v.path === "string" && v.path.startsWith("/")) return { path: v.path };
       if (c && !a && isId(v.clip)) return { clip: v.clip };
-      if (!a && !c && isMediaObj(v)) return { asset: v.id };
-      if (!a && !c && isLayerObj(v)) return { clip: v.id };
     } else if (isId(v)) {
       const { media: m, layer: l } = lookup(v);
       if (m && !l) return { asset: v };
@@ -4618,13 +4620,13 @@
     // The edit as heard: every word the composition's clips play, in
     // playback order with composition times (the dialogue read's words,
     // each once when picture and sound play it together).
-    const editTranscript = async () => {
+    const editTranscript = async (known) => {
       const fps = call("get_timeline", { limit: 1 }).fps ?? 30;
       // Only what plays sound: a muted cutaway's words are not the edit's.
       const pieces = strips().filter((x) => (x.type === "video" || x.type === "audio") && x.assetId && x.visible !== false && x.audible !== false && typeof x.sourceIn === "number")
         .sort((a, b) => a.from - b.from);
       const reads = new Map();
-      for (const a of new Set(pieces.map((x) => x.assetId))) reads.set(a, await dialogueWords(a).catch(() => []));
+      for (const a of new Set(pieces.map((x) => x.assetId))) reads.set(a, known?.has(a) ? known.get(a) : await dialogueWords(a).catch(() => []));
       const out = [];
       for (const p of pieces) {
         const speed = p.speed ?? 1, out_ = p.sourceOut ?? p.sourceIn + p.duration * speed;
@@ -7035,6 +7037,20 @@
       // never silently swallow transcription failures into empty lists.
       let joins = [];
       let listened;
+      // Transcription that fails (no speech model, the cloud refusing)
+      // leaves the checks on words unchecked, said in the verdict and
+      // `unchecked`, never fails the whole review (PMV-3: a day of failed
+      // cloud transcription failed every review).
+      // A stop or the script's time running out ends the review as it ends
+      // any call. `unheard` keeps why the words went unread, `deaf` why
+      // the joins went unheard.
+      const unheard = [], deaf = [];
+      const unread = (into) => (e) => {
+        let why = String(e?.message ?? e).replace(/^.*?Error: /, "").replace(/^Call #\d+ \([^,]+, args [\s\S]*?\): /, "").replace(/[.\s]+$/, "");
+        if (/time limit|time ran out|was stopped|paused or stopped|no longer active/.test(why)) throw e;
+        try { const j = JSON.parse(why); if (j?.status === "model-required") why = "no speech model can transcribe it on this Mac yet (Settings › Transcription)"; } catch { /* plain words */ }
+        if (!into.includes(why)) into.push(why);
+      };
       if ((o.transcript !== false || o.listen === true) && sound.length) {
         const beds = Array.isArray(safeStateGet("__music_beds")) ? safeStateGet("__music_beds") : [];
         const audioOnlyIds = sound.filter((c) => c.type === "audio").map((c) => c.id);
@@ -7047,13 +7063,14 @@
         const uniqueAssets = [...new Set(speechClips.map((c) => c.assetId))];
         // The dialogue read's words (aligned and brought to the measured
         // sound), the same edges tighten, cut and the gate use.
-        const transcribed = await Promise.all(uniqueAssets.map(async (assetId) => [assetId, await dialogueWords(assetId)]));
+        const transcribed = await Promise.all(uniqueAssets.map(async (assetId) => { try { return [assetId, await dialogueWords(assetId)]; } catch (e) { unread(unheard)(e); return [assetId, []]; } }));
         const wordsByAsset = new Map(transcribed);
         // Every join as heard (pause, edge in a sounding word, voice entry,
         // doubled words): at a join its audit is the one verdict on a cut in
         // a word; edges with no join beside them are checked below on the
         // same dialogue words.
-        const read = await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), ...(o.listen === true ? { listen: true } : {}), ...(hearAt ? { at: hearAt } : {}) });
+        let read = {};
+        try { read = await settled("transcribe_media", { perceive: "joins", compositionId: currentCompId(), ...(o.listen === true ? { listen: true } : {}), ...(hearAt ? { at: hearAt } : {}) }); } catch (e) { unread(deaf)(e); }
         joins = (read.joins ?? []).filter((j) => !hearAt || hearAt.some((t) => Math.abs(j.at - t) < 0.02));
         if (read.listened) {
           listened = read.listened;
@@ -7127,7 +7144,7 @@
         // opening that points back to something the edit leaves out.
         let played = null;
         try {
-          played = await editTranscript();
+          played = await editTranscript(wordsByAsset);
           for (const f of wordingFindings(played, wordsByAsset)) add(f.kind, f.message, f.time, f.layer);
         } catch { /* no transcript to read: the joins above stand */ }
         // A card over the speaker while they speak (w263, r08: an end card
@@ -7243,14 +7260,25 @@
       // A review of some joins (joins: [...]) counts only those joins (w251:
       // a scoped review's totals counted blockers elsewhere in the edit):
       // what it found elsewhere is listed apart (outside), never totalled.
-      const scopedOut = hearAt ? findings.filter((f) => !joinOf(f)) : [];
-      const counted = hearAt ? findings.filter((f) => joinOf(f)) : findings;
+      // In scope: at a join heard, or at a time asked (a join that went
+      // unheard keeps what was found at it).
+      const asked = (f) => !!joinOf(f) || (typeof f.time === "number" && hearAt.some((t) => Math.abs(f.time - t) < 0.02));
+      const scopedOut = hearAt ? findings.filter((f) => !asked(f)) : [];
+      const counted = hearAt ? findings.filter(asked) : findings;
       const blocking = byRank("blocking") + counted.filter((f) => f.rank === "blocking" && !joinOf(f)).length;
+      // Words and joins unread for the same reasons read as one line.
+      const sameWhy = unheard.length > 0 && deaf.length > 0 && deaf.every((w) => unheard.includes(w));
       return {
         ...(cached.length ? { cached } : {}),
         ok: blocking === 0,
-        verdict: (blocking ? `${blocking} blocking problem${blocking === 1 ? "" : "s"} to fix (${byRank("blocking")} at joins)` : counted.length || byRank("listen") ? `nothing blocking; ${counted.length + byRank("listen")} worth a listen` : "nothing to fix") + (hearAt ? ` in the ${hearAt.length} join${hearAt.length === 1 ? "" : "s"} asked` : ""),
+        verdict: (blocking ? `${blocking} blocking problem${blocking === 1 ? "" : "s"} to fix (${byRank("blocking")} at joins)` : counted.length || byRank("listen") ? `nothing blocking; ${counted.length + byRank("listen")} worth a listen` : "nothing to fix") + (hearAt ? ` in the ${hearAt.length} join${hearAt.length === 1 ? "" : "s"} asked` : "") + (unheard.length ? "; cuts inside words not checked (transcription failed)" : "") + (deaf.length && !sameWhy ? `; ${hearAt ? "the joins asked" : "the joins"} not heard` : ""),
         blocking,
+        ...(unheard.length || deaf.length ? { unchecked: sameWhy
+          ? [`Cuts inside words and the joins: transcription failed (${unheard.join("; ")}). Watch the joins instead (pm.watch), or fix transcription and review again.`]
+          : [
+            ...(unheard.length ? [`Cuts inside words: transcription failed (${unheard.join("; ")}). Fix transcription and review again, or watch the cuts (pm.watch).`] : []),
+            ...(deaf.length ? [`The joins${hearAt ? " asked" : ""}: they couldn't be heard (${deaf.join("; ")}). Watch them instead (pm.watch), or review again.`] : []),
+          ] } : {}),
         ...(hearAt ? { scope: { joins: hearAt.length, heard: joins.length, outside: scopedOut.length, ...(scopedOut.length ? { outsideBlocking: scopedOut.filter((f) => f.rank === "blocking").length, note: "Findings away from the joins asked (outside) are not counted in this review's totals: review without joins for the whole edit." } : {}) } } : {}),
         ...(joins.length ? { joinRanks: { blocking: byRank("blocking"), listen: byRank("listen"), info: byRank("info"), clean: byRank("clean") } } : {}),
         composition: currentCompId(),
@@ -7616,6 +7644,15 @@
         try { r = JSON.parse(raw("script.show", JSON.stringify({ ids, labels: frames.map((f) => String(f?.label ?? "")) }))); } catch (e) { r = { warning: `pm.show: ${String(e?.message ?? e).replace(/^.*?Error: /, "")}` }; }
         if (r?.warning) console.warn(r.warning);
         return r;
+      },
+      watch: async (of, options) => {
+        const o = options ?? {};
+        if (!isObj(o)) fail(`pm.watch(of, options): options is an object, got ${shape(o)}.`);
+        const known = ["start", "end", "fps", "width", "sound"];
+        const unknown = Object.keys(o).filter((k) => !known.includes(k));
+        if (unknown.length) fail(`pm.watch(of, options): no option ${unknown.map((k) => JSON.stringify(k)).join(", ")}; options are ${known.join(", ")}.`);
+        const target = of === "composition" ? { target: "composition" } : source(of);
+        return JSON.parse(raw("script.watch", JSON.stringify({ ...target, ...o, ...(compId !== null ? { compositionId: compId } : {}) })));
       },
       review: (o) => review(o ?? {}),
       // Where agents look for it first (w242): the same as pm.layers.isClip.
@@ -10043,7 +10080,7 @@
     "audio.bed": ["music:media"], "audio.duck": ["music:layer"], "audio.set": ["clips:layers"], "audio.evenSpeakers": ["clips:layers"], "audio.loudness": ["source:source"], "audio.align": ["a:source", "b:source"], "audio.beats": ["source:source"],
     "audio.mixLoudness": [{ options: { composition: "composition" } }],
     "cuts.record": [{ cut: { clip: "layer" } }],
-    "look.sheet": ["of:sourceOrComposition"], "look.source": ["of:source"], "captions.sentences": ["layer:layer"], "captions.translate": ["layer:layer"], "captions.segment": ["layer:layer"],
+    "look.sheet": ["of:sourceOrComposition"], "look.source": ["of:source"], "watch": ["of:sourceOrComposition"], "captions.sentences": ["layer:layer"], "captions.translate": ["layer:layer"], "captions.segment": ["layer:layer"],
     "extensions.updateSvg": ["layer:layer"],
     "reels.make": ["asset:media"],
     "compositions.with": ["id:composition"], "compositions.duplicate": ["id:composition"], "compositions.remove": ["id:composition"],
