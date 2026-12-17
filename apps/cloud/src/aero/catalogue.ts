@@ -1,6 +1,5 @@
 /* The curated Aero catalogue: the public facts of each model (ids, names, efforts, the default, context and output
-   sizes), chat and image generation. What a model costs is not here: it comes from the AERO_PRICING secret
-   (pricing.ts). */
+   sizes). What a model costs is not here: it comes from the AERO_PRICING secret (pricing.ts). */
 export type Provider = 'openai' | 'anthropic';
 export interface AeroModel {
   id: `${Provider}/${string}`;
@@ -24,28 +23,6 @@ export const MODELS: readonly AeroModel[] = [
 ];
 export const modelById = (id: string): AeroModel | undefined => MODELS.find(model => model.id === id);
 
-/** Image generation models (POST /v2/aero/images). Their ids are bare: the app lists them from GET /v2/aero/models
-    and sends one back as `model`. */
-export type ImageProvider = 'openai' | 'google';
-export interface ImageModel {
-  id: string;
-  name: string;
-  provider: ImageProvider;
-  providerModel: string;
-  default?: true;
-  /** Google: the output tokens one image costs at each size (the provider's published counts). */
-  imageTokens?: { '1K': number; '2K': number; '4K': number };
-}
-export const IMAGE_MODELS: readonly ImageModel[] = [
-  { id: 'gpt-image-2.6-sunburst', name: 'GPT Image 2.6 Sunburst', provider: 'openai', providerModel: 'gpt-image-2.6-sunburst', default: true },
-  { id: 'gpt-image-2.6-flare', name: 'GPT Image 2.6 Flare', provider: 'openai', providerModel: 'gpt-image-2.6-flare' },
-  { id: 'nano-banana-3', name: 'Nano Banana 3', provider: 'google', providerModel: 'gemini-nano-banana-3', imageTokens: { '1K': 1120, '2K': 1680, '4K': 3780 } },
-  { id: 'nano-banana-pro', name: 'Nano Banana Pro', provider: 'google', providerModel: 'gemini-3-pro-image', imageTokens: { '1K': 1120, '2K': 1120, '4K': 2000 } },
-];
-export const imageModelById = (id: string): ImageModel | undefined => IMAGE_MODELS.find(model => model.id === id);
-
 /** Token counts as the provider reported them. `input` is the total, cache reads and writes included; `cacheWrite`
     is every cache write, `cacheWriteLong` the part of it written at the long TTL; `output` includes reasoning. */
 export interface Metered { input: number; cacheRead: number; cacheWrite: number; cacheWriteLong: number; output: number }
-/** An image call's tokens by what they are: text and image input, text (thinking included) and image output. */
-export interface ImageMetered { textInput: number; imageInput: number; textOutput: number; imageOutput: number }

@@ -272,9 +272,8 @@ export class Meter {
       // At most MAX_IN_FLIGHT calls of one account at a time.
       const [{ running }] = await tx.select({ running: sql<number>`count(*)::int` }).from(creditLedger)
         .where(and(eq(creditLedger.userId, userId), eq(creditLedger.kind, 'hold'), sql`${creditLedger.holdExpiresAt} > clock_timestamp()`,
-          // Transcriptions (transcribe/meter.ts) and images (image-meter.ts) have limits of their own: an import's or
-          // a storyboard's never holds up the agent.
-          sql`coalesce(${creditLedger.model}, '') not like 'transcribe/%'`, sql`coalesce(${creditLedger.model}, '') not like 'image/%'`)) as [{ running: number }];
+          // Transcriptions (transcribe/meter.ts) have a limit of their own: an import's never holds up the agent.
+          sql`coalesce(${creditLedger.model}, '') not like 'transcribe/%'`)) as [{ running: number }];
       if (running >= MAX_IN_FLIGHT) throw new V2Error(429, 'too_many_calls', 5);
       // A repayment a settlement couldn't make (plan credits free while extra usage paid for them) is made now.
       await repayExtra(tx, userId, now.period, this.options.pricing.creditNanoUsd);

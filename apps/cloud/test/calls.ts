@@ -1,13 +1,9 @@
-/* A stand-in for a Durable Object namespace: AERO_CALLS (one AeroCall per name) by default, or AERO_IMAGES (one
-   AeroImage per name), each object with its own storage. `evict` is the runtime dropping an object (a deploy, an
-   eviction): the old instance loses its storage (every call on it fails from then on) and the next request or alarm
-   gets a fresh instance over the same stored data. Alarms fire only when a test runs them. */
+/* A stand-in for the AERO_CALLS Durable Object namespace: one AeroCall per name, each with its own storage.
+   `evict` is the runtime dropping an object (a deploy, an eviction): the old instance loses its storage (every
+   call on it fails from then on) and the next request or alarm gets a fresh instance over the same stored data.
+   Alarms fire only when a test runs them. */
 import { AeroCall, type CallState } from '../src/aero/call';
 import type { Data } from '../src/db/client';
-
-/** A Durable Object class the fake hosts. */
-interface Hosted { fetch(request: Request): Promise<Response>; alarm(): Promise<void> }
-type Host = (state: CallState, env: CloudflareBindings, data: (env: CloudflareBindings) => Data) => Hosted;
 
 class Storage {
   fenced = false;
@@ -28,8 +24,8 @@ class Storage {
 export class FakeCalls {
   readonly stored = new Map<string, Map<string, unknown>>();
   readonly alarms = new Map<string, number>();
-  private readonly live = new Map<string, { call: Hosted; storage: Storage }>();
-  constructor(public env: () => CloudflareBindings, private readonly data: (env: CloudflareBindings) => Data, private readonly host: Host = (state, env, data) => new AeroCall(state, env, data)) {}
+  private readonly live = new Map<string, { call: AeroCall; storage: Storage }>();
+  constructor(public env: () => CloudflareBindings, private readonly data: (env: CloudflareBindings) => Data) {}
 
   idFromName(name: string) { return { name, toString: () => name, equals: (other: { name: string }) => other.name === name }; }
   get(id: { name: string }) { return { fetch: (input: RequestInfo, init?: RequestInit) => this.object(id.name).call.fetch(new Request(input, init)) }; }
@@ -40,7 +36,7 @@ export class FakeCalls {
       if (!this.stored.has(name)) this.stored.set(name, new Map());
       const storage = new Storage(this.stored.get(name)!, this.alarms, name);
       const state: CallState = { storage, waitUntil: () => {} };
-      entry = { call: this.host(state, this.env(), this.data), storage };
+      entry = { call: new AeroCall(state, this.env(), this.data), storage };
       this.live.set(name, entry);
     }
     return entry;

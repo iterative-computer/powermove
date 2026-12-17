@@ -5,7 +5,6 @@ import { seedSession } from './helpers';
 import { FAKE_SECRET_KEY, FAKE_WEBHOOK_SECRET, startFakeStripe, type FakeStripe } from '../scripts/fake-stripe';
 import { startAiSimulator, type Simulator } from '../scripts/ai-simulator';
 import { FakeCalls } from './calls';
-import { AeroImage } from '../src/aero/image-call';
 import { desc, eq } from 'drizzle-orm';
 import { subscriptions } from '../src/db/schema';
 
@@ -16,16 +15,14 @@ export interface Stack {
   ai: Simulator;
   /** The AERO_CALLS Durable Objects. */
   calls: FakeCalls;
-  /** The AERO_IMAGES Durable Objects. */
-  images: FakeCalls;
   user: Awaited<ReturnType<typeof seedSession>>;
   request(path: string, init?: RequestInit & { json?: unknown }, headers?: Record<string, string>): Promise<Response>;
   stop(): Promise<void>;
 }
 
 /** The Worker on PGlite, with the fake Stripe delivering its webhooks straight to it, the AI simulator behind the AI
-    SDK and the image models, and the Aero calls' and images' Durable Objects in process. `callData` is the
-    connection the call and image objects get (a test can make it fail). */
+    SDK, and the Aero calls' Durable Objects in process. `callData` is the connection the call objects get (a test
+    can make it fail). */
 export async function stack(data: Data, email = 'jude@example.com', options: { callData?: (env: CloudflareBindings) => Data } = {}): Promise<Stack> {
   const app = createApp({ data: () => data });
   let deliver: (payload: string, signature: string) => Promise<number> = async () => 0;
@@ -33,17 +30,15 @@ export async function stack(data: Data, email = 'jude@example.com', options: { c
   const ai = startAiSimulator();
   let env: CloudflareBindings;
   const calls = new FakeCalls(() => env, options.callData ?? (() => data));
-  const images = new FakeCalls(() => env, options.callData ?? (() => data), (state, env, data) => new AeroImage(state, env, data));
   env = {
     ...makeEnv(data),
     AERO_CALLS: calls as unknown as DurableObjectNamespace,
-    AERO_IMAGES: images as unknown as DurableObjectNamespace,
     STRIPE_SECRET_KEY: FAKE_SECRET_KEY, STRIPE_WEBHOOK_SECRET: FAKE_WEBHOOK_SECRET, STRIPE_API_BASE: stripe.url,
     // The exact price ids, as production configures them (the Worker never resolves a plan by lookup key).
     STRIPE_PRICE_AEROLITE: priceId(stripe, 'powermove_aerolite_monthly'), STRIPE_PRICE_AERO: priceId(stripe, 'powermove_aero_monthly'),
     STRIPE_PRICE_EXTRA_USAGE: priceId(stripe, 'powermove_extra_usage_1000'),
-    OPENAI_API_KEY: 'simulator', ANTHROPIC_API_KEY: 'simulator', GEMINI_API_KEY: 'simulator-gemini',
-    AERO_OPENAI_BASE_URL: `${ai.url}/openai/v1`, AERO_ANTHROPIC_BASE_URL: `${ai.url}/anthropic/v1`, AERO_GEMINI_BASE_URL: `${ai.url}/google/v1`,
+    OPENAI_API_KEY: 'simulator', ANTHROPIC_API_KEY: 'simulator',
+    AERO_OPENAI_BASE_URL: `${ai.url}/openai/v1`, AERO_ANTHROPIC_BASE_URL: `${ai.url}/anthropic/v1`,
     ELEVENLABS_API_KEY: 'simulator-elevenlabs', ELEVENLABS_BASE_URL: `${ai.url}/elevenlabs`,
   };
   deliver = async (payload, signature) => (await app.request('/v2/stripe/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'stripe-signature': signature }, body: payload }, env)).status;
@@ -52,7 +47,7 @@ export async function stack(data: Data, email = 'jude@example.com', options: { c
     const { json, ...rest } = init;
     return app.request(path, { ...rest, ...(json !== undefined && { method: rest.method ?? 'POST', body: JSON.stringify(json) }), headers: { 'content-type': 'application/json', ...headers, ...(rest.headers as Record<string, string>) } }, env);
   };
-  return { app, env, stripe, ai, calls, images, user, request, stop: async () => { await stripe.stop(); await ai.stop(); } };
+  return { app, env, stripe, ai, calls, user, request, stop: async () => { await stripe.stop(); await ai.stop(); } };
 }
 
 /** The fake's price id for a lookup key. */
