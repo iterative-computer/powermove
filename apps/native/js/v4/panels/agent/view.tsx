@@ -1209,10 +1209,14 @@ function ModelChooser({
   openModels,
   openEffort,
   signedOut = false,
+  shown,
 }: {
   /** The provider mark before the name; none while signed out. */
   mark: string | null;
   model: string;
+  /** What the pill reads when `model` (its spoken name) is too long for
+   * the composer's row. */
+  shown?: string;
   /** Null for a model with no effort levels. */
   effort: string | null;
   disabled: boolean;
@@ -1310,7 +1314,7 @@ function ModelChooser({
               textOverflow: "ellipsis",
             }}
           >
-            {modelBase(model)}
+            {shown ?? modelBase(model)}
           </text>
           {chevron(opened === "model", split)}
         </>,
@@ -4706,6 +4710,9 @@ function Composer({
                   )
                 : modelName
           }
+          // Signed out, the pill says what it does in a word, so it and
+          // Approvals fit a narrow panel whole; its name says the rest.
+          shown={signedOut ? (s.settings.provider === "aero" ? "Sign In" : "Connect") : undefined}
           effort={!signedOut && efforts.length > 0 ? effortName : null}
           disabled={!menu || choicesLocked}
           opened={openPicker}
@@ -4732,10 +4739,11 @@ function Composer({
             if (!canApprove || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
             if (e.key === "Enter" || e.key === " ") openAccess(Number(e.currentTarget));
           }}
+          // Approvals reads whole: the model's name gives way first.
           style={{
             ...target,
             ...row,
-            ...shrink,
+            flexShrink: 0,
             height: t("metrics.hit"),
             paddingLeft: t("space.sm"),
             paddingRight: t("space.sm"),
@@ -4745,7 +4753,7 @@ function Composer({
         >
           <text
             style={{
-              ...shrink,
+              flexShrink: 0,
               fontSize: t("typography.body"),
               color: t(
                 !canApprove
@@ -5133,7 +5141,10 @@ export function AgentView({
   // Nothing to keep yet: the connection is the whole panel.
   const setup = gate && !harness && empty && !s.draft.text && !s.attachments.length;
   const popover = n.presentation === "popover";
-  const welcome = empty && !setup;
+  // A storyboard waiting to be sent (Create Project's kickoff) is the
+  // panel's whole subject: no suggestions stand over it.
+  const kickoff = s.attachments.some((a) => attachmentKind(a) === "storyboard");
+  const welcome = empty && !setup && !kickoff;
   const content = (
     <div
       id="agent-panel"
@@ -5250,7 +5261,7 @@ export function AgentView({
               ) : null)}
             {!setup &&
               (empty ? (
-                <Welcome s={s} n={n} send={send} compact={compactWelcome} />
+                kickoff ? null : <Welcome s={s} n={n} send={send} compact={compactWelcome} />
               ) : (
                 <Conversation
                   s={s}
