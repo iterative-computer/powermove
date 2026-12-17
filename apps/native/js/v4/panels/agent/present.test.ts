@@ -969,5 +969,26 @@ test("a script still running reads as what it does: a watch watches, a note is k
   expect(keeping.title).toBe("Keeping a note");
   const editing = running();
   if (editing.kind !== "tools") throw new Error("tools");
-  expect(editing.title).toBe("Editing the composition");
+  // A script with no label and nothing to read says only that it works.
+  expect(editing.title).toBe("Working in the project");
+  const labelled = activity([step("s", { kind: "tool", toolName: "run_script", label: "Run script", detail: "Duck the guitar bed", status: "running" })])[0]!;
+  if (labelled.kind !== "tools") throw new Error("tools");
+  expect(labelled.title).toBe("Duck the guitar bed");
+});
+test("a script that changed nothing never reads as an edit, done or failed (PMV-11)", () => {
+  const looked = activity([step("s", { kind: "tool", toolName: "run_script", label: "Run script", status: "done", effects: { ok: true, changed: false, trace: [] } })])[0]!;
+  if (looked.kind !== "tools") throw new Error("tools");
+  expect(looked.details[0]!.verb).toBe("Looked through the project");
+  const failed = { kind: "tool", toolName: "run_script", label: "Run script", status: "error", output: FAILED_SCRIPT };
+  const row = activity([step("f", failed)])[0]!;
+  if (row.kind !== "tools") throw new Error("tools");
+  expect(row.details[0]!.verb).toBe("Couldn’t sample source frames");
+  expect(row.summary).toBe("Changed nothing");
+  expect(workSummary([failed])).toBe("Changed nothing · 1 didn’t finish");
+  expect(workSummary([{ kind: "tool", toolName: "apply_commands", status: "done", output: JSON.stringify({ changedLayerIds: ["a"] }) }, failed])).toBe("Edited 1 layer · 1 didn’t finish");
+});
+test("a list marker still waiting for its words is never an empty item (PMV-11)", () => {
+  expect(markdown("1. **Trim** it\n2. ").map((b) => b.kind)).toEqual(["li"]);
+  expect(markdown("Here:\n\n- one\n-").map((b) => b.kind)).toEqual(["p", "li"]);
+  expect(markdown("1. one\n2. two").length).toBe(2);
 });

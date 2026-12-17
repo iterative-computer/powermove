@@ -225,7 +225,7 @@ const isScriptTool = (toolName: unknown) =>
 function runningScript(intent: unknown): string {
   if (intent === "watch") return "Watching footage";
   if (intent === "note") return "Keeping a note";
-  return "Editing the composition";
+  return "Working in the project";
 }
 /** Powermove's own tool, by its own name: Codex and Aero name it bare,
  * Claude Code and compatible clients `mcp__powermove__<name>`, exactly. A
@@ -394,6 +394,7 @@ export function workSummary(
   const layers = new Set<string>();
   const recovered = recoveredToolIndices(steps);
   let failed = 0;
+  let untouchedFailures = 0;
   // Each note's net change over the turn: kept, then dropped again, is
   // nothing; changed without being kept here is an update.
   const notes = new Map<string, { added: boolean; updated: boolean; removed: boolean }>();
@@ -408,6 +409,11 @@ export function workSummary(
     // a memory call names the note it kept or dropped.
     const effects = obj(v.effects);
     const memory = Array.isArray(effects.memory) ? effects.memory.map(obj) : [];
+    // A script that failed before it changed anything did nothing but fail.
+    if (v.status === "error" && isScriptTool(v.toolName) && untouched(v)) {
+      untouchedFailures++;
+      continue;
+    }
     const quiet =
       v.status !== "error" &&
       (isScriptTool(v.toolName) ? effects.changed === false : memory.length > 0);
@@ -493,10 +499,16 @@ export function workSummary(
         return key;
     }
   });
+  if (!parts.some(Boolean) && untouchedFailures) parts.push("changed nothing");
   if (failed && failures) parts.push(`${failed} didn’t finish`);
   return capital(parts.filter(Boolean).join(" · "));
 }
 
+/** A script's reply, or what its call kept whole, says it changed nothing. */
+function untouched(step: Obj): boolean {
+  if (obj(step.effects).changed === false) return true;
+  return replyObject(str(step.output))?.changed === false;
+}
 /** Powermove's edits of the composition, worded as layers, not files. */
 const COMPOSITION_EDITS = /^(apply_commands|edit_layer_strips|edit_3d)$/;
 /** The layers an edit's reply names as changed or new. */
@@ -801,7 +813,13 @@ function groupedToolRow(work: Step[]): ToolsRow {
           rowVerb =
             v.status === "running"
               ? runningScript(v.scriptIntent)
-              : "Edited the composition";
+              : v.status === "error"
+                ? failure?.call
+                  ? `Couldn’t ${failure.call.replace(/^./, (c) => c.toLowerCase())}`
+                  : "The script stopped"
+                : untouched(v) || trace?.changed === false
+                  ? "Looked through the project"
+                  : "Edited the composition";
           rowLabel = rowVerb;
         } else if (!looksLikeScript(rowVerb)) {
           scriptIntents.push(rowVerb);
@@ -1843,6 +1861,10 @@ export function markdown(source: string): Block[] {
     }
     lines.push(line);
   }
+  // A list marker with nothing after it yet (a reply still arriving) is
+  // never drawn as an empty item.
+  while (lines.length && !lines.at(-1)!.trim()) lines.pop();
+  if (lines.length && /^\s*([-*+]|\d{1,3}[.)])\s*$/.test(lines.at(-1)!)) lines.pop();
   const runInline = (s: string) => inline(s, refs.size > 0 ? refs : undefined);
   let para: string[] = [];
   const flush = () => {

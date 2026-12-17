@@ -3000,9 +3000,10 @@ test("a failed script opens to its error, the failing call and its argument shap
     };
     const texts = () => JSON.stringify(root.inspect().nodes.map((n) => [n.text, (n.props.metadata as any)?.quoteText]));
     await click((l) => l.startsWith("Worked for"));
-    await click((l) => l === "Edited the composition, Didn’t finish · <1s");
+    // A script that failed before changing anything never reads as an edit (PMV-11).
+    await click((l) => l === "Changed nothing, Didn’t finish · <1s");
     expect(texts()).not.toContain("Supply assetId or layerId.");
-    await click((l) => l === "Edited the composition");
+    await click((l) => l === "Couldn’t sample source frames");
     // Plain words: the error, the call (line, label, op) and its arguments, with no danger colour.
     expect(JSON.stringify(root.inspect().nodes)).not.toContain("colors.danger");
     expect(texts()).toContain("Supply assetId or layerId.");
