@@ -9,6 +9,7 @@ pub mod account;
 pub mod agent_surface;
 pub mod aero;
 pub mod approvals;
+pub mod auth_import;
 pub mod citations;
 pub mod claude;
 pub mod claude_launch;
