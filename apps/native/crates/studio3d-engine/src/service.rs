@@ -613,17 +613,24 @@ impl StudioService {
         // filtering. Everything else, including vertex-colored terrain, shares
         // the export shader and denoiser, so it keeps its exposure at rest.
         let live_guided = input.view.orthographic_span.is_some();
+        let interactive_preview = source.is_interactive_preview();
         // High-sample / low-noise custom stills (e.g. minSamples >= 32 or
         // maxSamples >= 256 with noiseThreshold <= 0.03) may use full-resolution
         // zero-copy Metal OIDN (`instant_cycles`), but must never silently
-        // downgrade to 2/3-resolution MetalFX (`instant_export`).
+        // downgrade offline exports/stills to 2/3-resolution MetalFX (`instant_export`).
         let high_sample_custom = quality.is_some_and(|q| {
             !q.fast_denoise
                 && (q.min_samples >= 32
                     || (q.max_samples >= 256 && q.noise_threshold <= 0.03))
         });
+        // Paused interactive viewport previews stay on the fast, interruptible
+        // MetalFX path so releasing orbit/scroll never tears down MetalFX,
+        // compiles a `mode=3` RT pipeline, or stalls behind full-res OIDN.
+        // Exports, captures, and MCP stills (`!interactive_preview`) keep full
+        // native zero-copy Metal OIDN.
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         let mut instant_cycles = matches!(tier, Tier::Final { .. })
+            && !interactive_preview
             && denoise == Denoise::Oidn
             && quality.is_some_and(|q| q.denoise && !q.fast_denoise && q.half_resolution_guides && !q.unhurried())
             && input.view.orthographic_span.is_none()
@@ -635,7 +642,7 @@ impl StudioService {
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         let mut instant_export = matches!(tier, Tier::Final { .. })
             && quality.is_some_and(|q| q.denoise && q.half_resolution_guides && !q.unhurried())
-            && !high_sample_custom
+            && (!high_sample_custom || interactive_preview)
             && input.view.orthographic_span.is_none()
             && request.width >= 128
             && request.height >= 72
@@ -796,7 +803,9 @@ impl StudioService {
                 interactive_size(request.width, request.height, dense, reconstruct)
             }
             Tier::Final { .. } if instant_export && !instant_cycles && request.width > 960 => {
-                if quality.is_some_and(|q| q.fast_denoise) {
+                if quality.is_some_and(|q| q.fast_denoise)
+                    || (interactive_preview && extracted.triangle_count >= DENSE_TRIANGLES)
+                {
                     (request.width.div_ceil(2), request.height.div_ceil(2))
                 } else {
                     ((request.width * 2).div_ceil(3), (request.height * 2).div_ceil(3))
