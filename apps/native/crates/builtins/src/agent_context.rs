@@ -64,12 +64,23 @@ pub fn append(
     );
     let mut reports = vec![];
     // One render for every representative time: opening each source once
-    // instead of once a frame is most of a slow start's wait.
-    let frames = capture
-        .ok_or_else(|| {
-            "Frame capture is unavailable; use render_frames before visual edits.".to_owned()
-        })
-        .and_then(|capture| capture(project, p.snapshot.doc_id, p.revision(), &times))
+    // instead of once a frame is most of a slow start's wait. The look
+    // taken while the brief was typed serves when nothing has moved since.
+    let ahead = (project.to_owned(), p.snapshot.doc_id, p.revision(), bits(&times));
+    let frames = looked_ahead(&ahead)
+        .map_or_else(
+            || {
+                capture
+                    .ok_or_else(|| {
+                        "Frame capture is unavailable; use render_frames before visual edits."
+                            .to_owned()
+                    })
+                    .and_then(|capture| {
+                        capture(project, p.snapshot.doc_id, p.revision(), &times)
+                    })
+            },
+            Ok,
+        )
         .and_then(|frames| {
             if !same_document(kernel, &p) {
                 return Err(
@@ -174,6 +185,98 @@ fn memory_document(p: &Published) -> Option<Value> {
     };
     Some(json!({"memory":field("memory"),"memoryEnabled":field("memoryEnabled")}))
 }
+/// The document, revision and representative times a look was taken at.
+type LookKey = (String, u64, u64, Vec<u64>);
+fn bits(times: &[f64]) -> Vec<u64> {
+    times.iter().map(|t| t.to_bits()).collect()
+}
+/// A visual brief's first look, taken while the brief is still typed: a
+/// cold engine's render then overlaps the typing instead of the wait after
+/// Send. `None` frames: still rendering.
+struct Ahead {
+    key: LookKey,
+    frames: Option<Vec<Vec<u8>>>,
+}
+static AHEAD: std::sync::Mutex<Option<Ahead>> = std::sync::Mutex::new(None);
+static AHEAD_DONE: std::sync::Condvar = std::sync::Condvar::new();
+/// How long a send waits for the look still being taken before taking its own.
+const AHEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Starts the look a send of `brief` would take, once per document state.
+pub fn look_ahead(
+    kernel: &KernelHandle,
+    project: &str,
+    brief: &str,
+    capture: std::sync::Arc<FrameCapture>,
+) {
+    if !context::visual_edit(brief) {
+        return;
+    }
+    let Some(p) = kernel.published(project) else {
+        return;
+    };
+    let Some(root) = p.snapshot.root() else {
+        return;
+    };
+    let Some(comp) = pm_kernel::model::comp_node(root, p.snapshot.open_comp().as_deref()).or(Some(root)) else {
+        return;
+    };
+    let comp = json_value(&comp.to_value());
+    let time = p
+        .ui_state
+        .transport
+        .get("time")
+        .and_then(pm_model::Value::as_f64)
+        .unwrap_or(0.);
+    let times = context::representative_times(
+        time,
+        comp["dur"].as_f64().unwrap_or(0.),
+        comp["fps"].as_f64().unwrap_or(30.),
+    );
+    let key = (project.to_owned(), p.snapshot.doc_id, p.revision(), bits(&times));
+    {
+        let mut ahead = AHEAD.lock().unwrap();
+        if ahead.as_ref().is_some_and(|a| a.key == key) {
+            return;
+        }
+        *ahead = Some(Ahead {
+            key: key.clone(),
+            frames: None,
+        });
+    }
+    let kernel = kernel.clone();
+    let _ = std::thread::Builder::new()
+        .name("pm-agent-look-ahead".into())
+        .spawn(move || {
+            let frames = capture(&key.0, key.1, key.2, &times)
+                .ok()
+                .filter(|frames| frames.len() == times.len() && same_document(&kernel, &p));
+            let mut ahead = AHEAD.lock().unwrap();
+            match ahead.as_mut() {
+                Some(a) if a.key == key && frames.is_some() => a.frames = frames,
+                Some(a) if a.key == key => *ahead = None,
+                _ => {}
+            }
+            AHEAD_DONE.notify_all();
+        });
+}
+/// The look taken ahead at `key`, waiting for it while it is being taken;
+/// `None` when there is none to take (the send renders its own).
+fn looked_ahead(key: &LookKey) -> Option<Vec<Vec<u8>>> {
+    let deadline = std::time::Instant::now() + AHEAD_WAIT;
+    let mut ahead = AHEAD.lock().unwrap();
+    loop {
+        match ahead.as_ref() {
+            Some(a) if a.key == *key && a.frames.is_some() => {
+                return ahead.take().and_then(|a| a.frames);
+            }
+            Some(a) if a.key == *key => {
+                let left = deadline.checked_duration_since(std::time::Instant::now())?;
+                ahead = AHEAD_DONE.wait_timeout(ahead, left).unwrap().0;
+            }
+            _ => return None,
+        }
+    }
+}
 fn same_document(kernel: &KernelHandle, p: &Published) -> bool {
     kernel.published(&p.project).is_some_and(|now| {
         now.snapshot.doc_id == p.snapshot.doc_id
@@ -238,6 +341,56 @@ mod tests {
         assert_eq!(images[0], "user-reference.png");
         assert_eq!(images.len(), 4);
         assert!(images[1..].iter().all(|p| Path::new(p).is_file()));
+    }
+    #[test]
+    fn a_look_taken_while_the_brief_is_typed_serves_its_send() {
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let project = pm_model::json::parse(r##"{"id":"look-ahead","name":"Look ahead","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"layers":[]}"##).unwrap();
+        actor
+            .handle()
+            .open("look-ahead", OpenSource::Untitled(project))
+            .wait()
+            .unwrap()
+            .unwrap();
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let seen = calls.clone();
+        let capture: std::sync::Arc<FrameCapture> = std::sync::Arc::new(move |_, _, _, times: &[f64]| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            *seen.lock().unwrap() += 1;
+            Ok(times.iter().map(|_| vec![1, 2, 3]).collect())
+        });
+        // Each keystroke of a visual brief asks; one look is taken.
+        for typed in ["Move", "Move the title", "Move the title left"] {
+            look_ahead(&actor.handle(), "look-ahead", typed, capture.clone());
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let (mut prompt, mut images) = (String::new(), vec![]);
+        append(
+            &actor.handle(),
+            "look-ahead",
+            "Move the title left",
+            &mut prompt,
+            &mut images,
+            &[],
+            folder.path(),
+            Some(&*capture),
+            &Value::Null,
+        );
+        assert_eq!(*calls.lock().unwrap(), 1, "the send took the look already taken");
+        assert_eq!(images.len(), 3);
+        // Taken once: the next send renders its own.
+        append(
+            &actor.handle(),
+            "look-ahead",
+            "Move the title left",
+            &mut prompt,
+            &mut images,
+            &[],
+            folder.path(),
+            Some(&*capture),
+            &Value::Null,
+        );
+        assert_eq!(*calls.lock().unwrap(), 2);
     }
     #[test]
     fn unavailable_capture_is_honest_and_nonvisual_questions_do_not_capture() {

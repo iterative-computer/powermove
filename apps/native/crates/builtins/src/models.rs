@@ -3096,6 +3096,14 @@ impl Backend {
                         && let Some(text) = action["text"].as_str()
                     {
                         link.typed(&thread, text);
+                        // Aero's session looks with its own tool: nothing to take ahead.
+                        if state
+                            .panel
+                            .session(&thread)
+                            .is_ok_and(|s| s.settings.provider != pm_agents::Provider::Aero)
+                        {
+                            link.look_ahead(&self.kernel, state.panel.project(), text);
+                        }
                     }
                     if sending {
                         link.reset_rows(&thread);

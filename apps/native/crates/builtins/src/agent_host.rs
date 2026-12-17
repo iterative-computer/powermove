@@ -95,6 +95,12 @@ impl AgentLink {
     pub fn set_capture(&self, capture: Arc<crate::agent_context::FrameCapture>) {
         *self.capture.shared() = Some(capture);
     }
+    /// The first look a send of `text` would take, started while it is typed.
+    pub fn look_ahead(&self, kernel: &pm_kernel::KernelHandle, project: &str, text: &str) {
+        if let Some(capture) = self.capture.shared().clone() {
+            crate::agent_context::look_ahead(kernel, project, text, capture);
+        }
+    }
     pub fn set_focus(&self, focus: Value) {
         *self.focus.shared() = focus;
     }
