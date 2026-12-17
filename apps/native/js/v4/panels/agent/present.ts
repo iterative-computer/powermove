@@ -4,6 +4,7 @@
  * same (activity-rows.ts, work-groups.ts, errors/presentation.ts,
  * slash-commands.ts and the conversation's copy).
  */
+import { clockDate } from "../../src/clock";
 import type { Json } from "../../src/protocol";
 import type { CutKind, ReviewCut, Row, Snapshot, ThreadSummary } from "./contract";
 
@@ -45,7 +46,7 @@ export function relativeOpened(at: number, now: number): string {
   if (hours < 24) return `${hours}h ago`;
   const days = Math.round(hours / 24);
   if (days < 7) return `${days}d ago`;
-  return new Date(at).toLocaleDateString(undefined, {
+  return clockDate(at, {
     month: "short",
     day: "numeric",
   });

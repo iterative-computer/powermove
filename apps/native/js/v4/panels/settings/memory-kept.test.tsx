@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createRoot } from "../../src/index";
 import { bindings, fixture } from "./fixtures";
-import { noteMeta, SettingsPanel } from "./index";
+import { noteDate, noteMeta, SettingsPanel } from "./index";
 
 test("a note's quiet line says who kept it, when, and whether this turn did (S6)", () => {
   expect(noteMeta({ author: "agent", resolved: false }, "Today, 10:38 AM", true)).toBe(
@@ -10,6 +10,29 @@ test("a note's quiet line says who kept it, when, and whether this turn did (S6)
   expect(noteMeta({ author: "user", resolved: true }, "", false)).toBe("You · Resolved");
 });
 
+test("a note's time is the Mac's clock, not the bundled ICU zone rules (PMV-7)", () => {
+  // The Mac keeps Vancouver on permanent UTC-7 (MST); V8's bundled ICU still
+  // has PST, UTC-8. The host's offset is what the note reads by.
+  const mst = () => -7 * 60;
+  const pst = () => -8 * 60;
+  const now = Date.UTC(2026, 11, 17, 9, 0);
+  const kept = Date.UTC(2026, 11, 17, 8, 44);
+  expect(noteDate(kept, now, mst)).toBe("Today, 1:44 AM");
+  expect(noteDate(kept, now, pst)).toBe("Today, 12:44 AM");
+  // Just past local midnight is today by the host's clock, yesterday by ICU's.
+  const midnight = Date.UTC(2026, 11, 17, 7, 30);
+  expect(noteDate(midnight, now, mst)).toBe("Today, 12:30 AM");
+  expect(noteDate(midnight, now, pst)).toBe("Dec 16, 2026");
+  expect(noteDate(undefined, now, mst)).toBe("");
+  // By default it asks the runtime for the OS's offset (`__localOffset`).
+  const host = globalThis as { __localOffset?: (at: number) => number };
+  host.__localOffset = mst;
+  try {
+    expect(noteDate(kept, now)).toBe("Today, 1:44 AM");
+  } finally {
+    delete host.__localOffset;
+  }
+});
 test("the notes a turn kept read so, and the first of them is where the window scrolls (S6)", async () => {
   const note = (id: string, kind: "goal" | "fact", text: string, updatedAt: number) => ({
     id,
