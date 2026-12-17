@@ -351,10 +351,11 @@ test("the thread picker lists threads with their state, switches, and offers New
   ).toContain("Ask which title to add");
   await root.drive(picker.id, "click");
   await Promise.resolve();
+  // The working thread leads (PMV-11).
   expect(asked[0]!.options.map((o) => o.label)).toEqual([
     "New Thread",
-    "Ask which title to add",
     "Make the headline · Working…",
+    "Ask which title to add",
     "Delete Thread…",
   ]);
   pick = "delete:thread";
@@ -3360,5 +3361,39 @@ test("opening a fold holds the transcript where the reader is (PMV-11)", async (
   await root.drive(byLabel(root, "Worked for 9s, Ran 1 command").id, "click");
   expect(hold()).toBe(1);
   assertWire(commits);
+  root.dispose();
+});
+test("the composer shows what the next message carries from the editor: the playhead and the selection (PMV-11)", async () => {
+  const { root, commits } = mount();
+  const p = fixture();
+  p.snapshot.context = { time: 14.24, clips: [{ id: "l1", name: "IMG_6472" }, { id: "l2", name: "" }], selected: 4 };
+  await root.render(<AgentView publication={p} send={() => {}} />);
+  expect(byId(root, "agent-composer").children).toContain(byId(root, "agent-context").id);
+  expect(has(root, "Playhead at 0:14.2, sent with your message")).toBe(true);
+  expect(has(root, "IMG_6472 is selected, sent with your message")).toBe(true);
+  expect(has(root, "Untitled clip is selected, sent with your message")).toBe(true);
+  expect(root.inspect().nodes.some((n) => n.text === "+2")).toBe(true);
+  assertWire(commits);
+  root.dispose();
+});
+test("the thread list puts what's working first, each thread with its subthreads (PMV-11)", async () => {
+  const { root } = mount();
+  const p = fixture();
+  p.snapshot.threads = [
+    { id: "a", title: "Polish the ad", busy: false, updatedAt: 3 },
+    { id: "a1", parentId: "a", title: "Captions", busy: true, updatedAt: 3 },
+    { id: "b", title: "Rough cut", busy: false, updatedAt: 2 },
+    { id: "c", title: "Grade", busy: true, updatedAt: 1 },
+  ];
+  const requests: Parameters<Menu>[0][] = [];
+  await root.render(<AgentView publication={p} menu={(r) => { requests.push(r); return new Promise(() => {}); }} send={() => {}} />);
+  await root.drive(byId(root, "agent-threads").id, "click");
+  const rows = requests[0]!.options.filter((o) => String(o.value).startsWith("thread:"));
+  expect(rows.map((o) => [o.value, o.category])).toEqual([
+    ["thread:a", "Working"],
+    ["thread:a1", "Working"],
+    ["thread:c", "Working"],
+    ["thread:b", "Earlier"],
+  ]);
   root.dispose();
 });

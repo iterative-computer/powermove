@@ -1241,6 +1241,22 @@ function ModelChooser({
     </div>
   );
 }
+/** Threads by what they're doing: each top-level thread with its
+ * subthreads, working ones (any of them busy) first, each section in the
+ * list's own order. */
+export function threadSections<T extends { thread: { busy: boolean }; depth: number }>(
+  rows: T[],
+): (T & { working: boolean })[] {
+  const families: T[][] = [];
+  for (const r of rows) {
+    if (r.depth === 0 || !families.length) families.push([r]);
+    else families.at(-1)!.push(r);
+  }
+  const marked = families.map((f) => ({ f, working: f.some((r) => r.thread.busy) }));
+  return [...marked.filter((m) => m.working), ...marked.filter((m) => !m.working)].flatMap(
+    ({ f, working }) => f.map((r) => ({ ...r, working })),
+  );
+}
 function Header({
   s,
   n,
@@ -1296,11 +1312,13 @@ function Header({
             placeholder: "Search threads…",
             options: [
               ...(blocked ? [] : [{ label: "New Thread", value: "new" }]),
-              ...nestedThreads(threads).map(({ thread: t, depth }) => ({
+              // What's working first, then the rest; a thread keeps its
+              // subthreads under it, in its section.
+              ...threadSections(nestedThreads(threads)).map(({ thread: t, depth, working }) => ({
                 label: `${"  ".repeat(depth)}${depth ? "↳ " : ""}${threadName(t.title)}${t.busy ? " · Working…" : ""}`,
                 value: `thread:${t.id}`,
                 checked: t.id === s.threadId,
-                category: "Threads",
+                category: working ? "Working" : "Earlier",
               })),
               // Apart from the list, last: the one destructive row.
               ...(current
@@ -4121,6 +4139,65 @@ function UpNext({ s, n, send }: { s: Snapshot; n: NativeFacts; send: Send }) {
     </div>
   );
 }
+/** A time as the editor's clock reads it to a person: m:ss.t. */
+function clock(seconds: number): string {
+  const tenths = Math.max(0, Math.round(seconds * 10));
+  const m = Math.floor(tenths / 600);
+  const sec = Math.floor((tenths % 600) / 10);
+  return `${m}:${String(sec).padStart(2, "0")}.${tenths % 10}`;
+}
+/**
+ * What the next message carries from the editor without being asked: the
+ * playhead and the selected clips, as quiet chips over the draft, so what
+ * the agent will look at is never a guess.
+ */
+function ContextChips({ s }: { s: Snapshot }) {
+  const c = s.context;
+  if (!c) return null;
+  const more = c.selected - c.clips.length;
+  const chip = (key: string, symbol: string, label: string, title: string) => (
+    <div
+      key={key}
+      role="note"
+      label={title}
+      title={title}
+      style={{
+        ...row,
+        flexShrink: 0,
+        gap: t("space.xs"),
+        height: t("metrics.hit"),
+        paddingLeft: t("space.sm"),
+        paddingRight: t("space.sm"),
+        borderRadius: t("metrics.inner_radius"),
+        background: t("colors.hover"),
+      }}
+    >
+      <div metadata={{ symbol }} style={{ color: t("colors.muted"), symbolSize: t("metrics.symbol_inline") }} />
+      <text style={{ ...quiet, whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}>{label}</text>
+    </div>
+  );
+  return (
+    <div
+      id="agent-context"
+      role="group"
+      label="Sent with your message"
+      style={{
+        ...row,
+        flexWrap: "wrap",
+        gap: t("space.xs"),
+        paddingTop: t("space.sm"),
+        paddingLeft: t("space.sm"),
+        paddingRight: t("space.sm"),
+      }}
+    >
+      {chip("time", "timeline.selection", clock(c.time), `Playhead at ${clock(c.time)}, sent with your message`)}
+      {c.clips.map((clip) =>
+        chip(`clip-${clip.id}`, "film", clip.name || "Untitled clip", `${clip.name || "Untitled clip"} is selected, sent with your message`),
+      )}
+      {more > 0 && <text style={faint}>{`+${more}`}</text>}
+    </div>
+  );
+}
 /** Turns in which the key line over the composer has shown; it introduces
  * the keys the first few times, then shows only for Steer's hover or focus. */
 const HINT_TURNS = 3;
@@ -4737,6 +4814,7 @@ function Composer({
       }}
     >
       <UpNext s={s} n={n} send={send} />
+      <ContextChips s={s} />
       {(s.attachments.length > 0 || dropTarget || (s.draft.citations?.length ?? 0) > 0) && (
         <div
           style={{
