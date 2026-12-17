@@ -649,6 +649,37 @@ test("a turn that remembered and edited says it edited, and its Remembered row k
   const cut = { ...rows[1]!, value: { ...rows[1]!.value, effects: { ok: true, changed: true, memory: [memory], trace: [calls[1]], count: 2 } } };
   expect(entries(withRows([rows[0]!, cut, rows[2]!]).snapshot)[1]).toMatchObject({ summary: "Edited the composition" });
 });
+test("a read-only watch turn with a types lookup never says it edited (PMV-7's Astra turn)", () => {
+  const trace = { id: "t", durationMs: 60_000, steering: false };
+  const run = (id: string, effects: Record<string, unknown>) =>
+    step(`history:t/step-${id}:${id}`, {
+      id,
+      kind: "tool",
+      toolName: "run_script",
+      label: "Run script",
+      status: "done",
+      output: "{\"declarations\":\"Powermove `pm` API (strict TypeScript; err",
+      effects,
+    }, trace);
+  const lookup = { ok: true, changed: false, memory: [], trace: [], count: 0, lookup: true };
+  const watch = { ok: true, changed: false, memory: [], count: 2, trace: [
+    { op: "get_timeline", tool: "get_timeline", label: "Read timeline", ok: true },
+    { op: "script.watch", tool: "script.watch", label: "Watch the composition", ok: true },
+  ] };
+  const rows = [
+    step("history:u", { role: "user", text: "Watch and listen to the cut. Don't change anything yet." }),
+    run("a", lookup),
+    run("b", watch),
+    step("history:t/step-c:c", { id: "c", kind: "text", text: "Nothing was changed." }, trace),
+  ];
+  const list = entries(withRows(rows).snapshot);
+  expect(list[1]!.summary).not.toMatch(/edited/i);
+  expect(workSummary(rows.map((r) => r.value as Record<string, never>))).not.toMatch(/edited/i);
+  const group = activity(rows.slice(1, 3))[0]!;
+  if (group.kind !== "tools") throw new Error("tools");
+  expect(JSON.stringify(group)).not.toContain("Edited the composition");
+  expect(JSON.stringify(group)).toContain("Read the pm API");
+});
 test("a script whose output was cut reads as what it did: a watch, its steps, its failure", () => {
   // A watch returns frames and sound, so its output is always cut (PMV-7).
   const cut = `{"ok":true,"value":{"frames":"${"x".repeat(580)}…`;
