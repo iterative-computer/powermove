@@ -50,8 +50,14 @@ return report.changed
 - `measure(seconds)` uses the active Studio models' evaluated world transforms and the shot camera. Projected bounding rectangles are conservative. They do not measure occlusion or pixel coverage. Inspect `pm.look.frames` for the final result. `pick(x,y)` identifies imported-model material slots at the playhead.
 - `studio()` reframes the active camera and updates three tagged area lights. Hand-created lights and rigs predating the tags are left alone. Run it before custom lighting adjustments.
 
-## Modeling limits and dependency
+## Kernel behavior and limits
 
 The script bridge accepts typed operations only. Each request supports up to 64 parts, 64 explicit pairs, 256 KiB of input and 24,000 triangles. Each part supports up to 24 modifiers and 8,192 triangles. Curves use up to 64 points, lofts up to 32 sections, and circular profiles 3–96 segments. The document's 8 MiB geometry budget still applies. Linear and radial patterns bake into one mesh. Use separate parts for individually animatable copies.
 
-The pinned [Sculta core](https://github.com/wrong-nebula/sculta/tree/bdf85539a2b458ba50e2acd92ec8a15d3bbc048b/crates/sculta-core) dependency declares [GPL-3.0-or-later](https://github.com/wrong-nebula/sculta/blob/bdf85539a2b458ba50e2acd92ec8a15d3bbc048b/Cargo.toml). Its kernel runs during authoring and geometry preview. Studio continues to render ordinary mesh layers. The bridge exposes no external script evaluator, path or file loader.
+Powermove’s `pm-modeling` crate constructs and validates polygons in Y-up Studio coordinates. It uses `glam` for vector math, `png` for geometry preview encoding and Serde for recipes. Studio renders the resulting indexed meshes. The bridge exposes no external script evaluator, path or file loader.
+
+- Existing projects retain baked geometry. Rebuilding a changed recipe can produce different tessellation, smoothing and UV layouts. Save a copy before revising a finished shot.
+- For revolutions, repeat the first point to close a hollow profile. Open profiles receive end caps. Loft sections use increasing heights. Keep corresponding profile corners in the same order. Sweeps transport a local frame along the path and reject reversals.
+- Bevel convex parts before combining them. Boxes have dedicated rounded corners. Other convex bevels accept up to 512 faces. Face selectors use local normals. The `tag:` prefix accepts the same named directions. Custom face lineage is unavailable.
+- Booleans split surfaces along planes, stitch shared edges and reject open or over-budget results. For difficult cuts, simplify the tool or avoid tiny slivers. Shell thickness is a local plane offset estimate. Unwrapping packs separately projected face islands into a padded atlas.
+- Contacts use triangle distances and sampled containment tests. Near gaps are within 0.001 Studio units. Section measurements use a horizontal slice with a half-open boundary convention. Feature reports estimate wall thickness with inward rays and recognize regular upright cylindrical bands. Use these diagnostics as modeling aids, not manufacturing tolerances.

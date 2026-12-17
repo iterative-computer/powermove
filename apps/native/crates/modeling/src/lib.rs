@@ -1,11 +1,22 @@
-//! A pure, bounded bridge between Studio's script API and Sculta.
-//! No project access, file loading, scripting language, or renderer dependency.
+//! Independent Studio modeling kernel. All geometry is in Y-up Studio units.
+mod boolean;
+mod edit;
+mod generate;
+mod inspect;
+mod mesh;
+mod preview;
 mod solid;
-use sculta_core::{PolyMesh, math::Vec3, render, spatial};
+mod spatial;
+use glam::DVec3 as V;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use solid::{Solid, kernel, studio};
+use solid::Solid;
+use spatial::Surface;
+
 use std::collections::BTreeMap;
+
+type Result<T> = std::result::Result<T, String>;
+const MAX: usize = 8192;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,7 +50,7 @@ pub struct Output {
     pub preview: Option<Vec<u8>>,
 }
 
-pub fn evaluate(args: &Value) -> Result<Output, String> {
+pub fn evaluate(args: &Value) -> Result<Output> {
     if args.to_string().len() > 262144 {
         return Err("modeling request exceeds 256 KiB".into());
     }
@@ -48,7 +59,7 @@ pub fn evaluate(args: &Value) -> Result<Output, String> {
         .map_err(|_| "modeling operation failed; simplify the solid".to_string())?
 }
 
-fn assemble(req: Request) -> Result<Output, String> {
+fn assemble(req: Request) -> Result<Output> {
     if !(1..=64).contains(&req.parts.len()) || req.pairs.len() > 64 {
         return Err("expected 1..64 parts and at most 64 clearance pairs".into());
     }
@@ -68,7 +79,7 @@ fn assemble(req: Request) -> Result<Output, String> {
             return Err(format!("{}: choose floor or on", p.id));
         }
     }
-    let mut meshes: BTreeMap<&str, PolyMesh> = BTreeMap::new();
+    let mut meshes: BTreeMap<&str, Surface> = BTreeMap::new();
     let mut facts = vec![];
     let mut sources = vec![];
     let mut triangles = 0;
@@ -84,59 +95,52 @@ fn assemble(req: Request) -> Result<Output, String> {
         };
         pending.remove(id);
         let mut warnings = vec![];
-        let (mut mesh, info) = part
+
+        let mesh = part
             .solid
             .compile(&mut warnings)
             .map_err(|e| format!("{id}: {e}"))?;
-        triangles += info.tris;
-        if triangles > 24000 {
-            return Err("split the assembly into batches of at most 24000 triangles".into());
-        }
-        if req.bake {
-            sources.push(solid::source(&mesh));
-        }
-        let local = mesh.aabb();
-        let mut offset = kernel(part.at);
+        let (lo, hi) = mesh::bounds(&mesh.p);
+        let mut offset = V::from(part.at);
         if let Some(base) = part.on.as_deref() {
-            let other = meshes[base].aabb();
-            let d = (other.min + other.max - local.min - local.max) * 0.5;
-            offset += Vec3::new(d.x, d.y, other.max.z - local.min.z);
+            let (a, b) = mesh::bounds(&meshes[base].mesh.p);
+            let d = (a + b - lo - hi) * 0.5;
+            offset += V::new(d.x, b.y - lo.y, d.z);
         } else if part.floor {
-            offset.z -= local.min.z;
+            offset.y -= lo.y
         }
-        mesh.translate(offset);
-        let bb = mesh.aabb();
-        let mut min = studio(bb.min);
-        let mut max = studio(bb.max);
-        std::mem::swap(&mut min[2], &mut max[2]);
-        if min
-            .iter()
-            .chain(max.iter())
-            .any(|v| !v.is_finite() || v.abs() > 100000.)
+        let min = lo + offset;
+        let max = hi + offset;
+        if !min.is_finite() || !max.is_finite() || min.abs().max(max.abs()).max_element() > 100000.
         {
             return Err(format!("{id}: placement outside scene range"));
         }
-        let mut report = json!({"id":id,"position":studio(offset),"min":min,"max":max,
-            "triangles":info.tris,"volume":info.volume,"genus":info.genus,"watertight":info.watertight,"warnings":warnings});
+        triangles += mesh.faces.iter().map(|f| f.len() - 2).sum::<usize>();
+        if triangles > 24000 {
+            return Err("split assembly into batches of at most 24000 triangles".into());
+        }
+        let mut surface = Surface::new(mesh).map_err(|e| format!("{id}: {e}"))?;
+        if req.bake {
+            sources.push(surface.mesh.bake(
+                &surface.tris,
+                part.solid.smooth.unwrap_or(40.),
+                part.solid.unwrap,
+            ))
+        }
+        surface.translate(offset);
+        let mut report = json!({
+            "id": id, "position": offset.to_array(), "min": min.to_array(), "max": max.to_array(),
+            "triangles": surface.tris.len(), "volume": surface.volume, "genus": surface.genus,
+            "watertight": true, "warnings": warnings
+        });
         if let Some(y) = req.section {
-            let s = spatial::section_z(&mesh, y);
-            report["section"] =
-                json!({"y":y,"loops":s.loops,"area":s.area,"perimeter":s.perimeter});
+            report["section"] = inspect::section(&surface, y)
         }
         if req.features {
-            let f = sculta_core::features::extract_features(&mesh);
-            let cylinders=f.cylinders.iter().take(8).map(|c|json!({
-                "kind":c.kind,"radius":c.radius,"height":c.height,
-                "center":studio(Vec3::from_array(c.center)), "axis":studio(Vec3::from_array(c.axis))
-            })).collect::<Vec<_>>();
-            report["features"] = json!({
-                "symmetry":[f.symmetry[0],f.symmetry[2],f.symmetry[1]],
-                "wallThickness":f.wall_thickness,"planes":f.planes.len(),
-                "cylinderCount":f.cylinders.len(),"cylinders":cylinders
-            });
+            report["features"] = inspect::features(&surface)
         }
         facts.push(report);
-        meshes.insert(id, mesh);
+        meshes.insert(id, surface);
     }
     let mut contacts = vec![];
     for (&id, a) in &meshes {
@@ -144,31 +148,27 @@ fn assemble(req: Request) -> Result<Output, String> {
             if id >= other {
                 continue;
             }
-            let (kind, _) = spatial::classify_contact(a, b, 0.001, None);
-            if req.strict && kind == sculta_core::ContactKind::Intersecting {
-                return Err(format!("{id} intersects {other}"));
-            }
-            if kind != sculta_core::ContactKind::Disjoint {
-                contacts.push(json!({"a":id,"b":other,"kind":kind.as_str()}));
+            if let Some(c) = a.compare(b, false)? {
+                if c.overlap && req.strict {
+                    return Err(format!("{id} intersects {other}"));
+                }
+                contacts.push(json!({"a":id,"b":other,"kind":c.kind()}));
             }
         }
     }
     let mut clearances = vec![];
     for [a, b] in req.pairs {
         let get = |id: &str| meshes.get(id).ok_or_else(|| format!("unknown part {id}"));
-        let c = spatial::clearance(get(&a)?, get(&b)?);
-        clearances.push(json!({"a":a,"b":b,"distance":c.min_distance,"intersecting":c.intersecting,
-            "pointA":studio(Vec3::from_array(c.closest_a)),"pointB":studio(Vec3::from_array(c.closest_b))}));
+        let c = get(&a)?
+            .compare(get(&b)?, true)?
+            .ok_or("could not measure clearance")?;
+        clearances.push(c.report(&a, &b));
     }
-    let preview = if let Some(view) = req.preview {
-        let mut all = PolyMesh::new();
-        for m in meshes.values() {
-            all.append_mesh(m);
-        }
-        Some(render::render_view_png_bytes(&all, 640, &view)?)
-    } else {
-        None
-    };
+    let preview = req
+        .preview
+        .as_deref()
+        .map(|view| preview::png(meshes.values().collect(), view))
+        .transpose()?;
     let value = json!({"report":{"parts":facts,"contacts":contacts,"clearances":clearances},"sources":sources});
     Ok(Output { value, preview })
 }
