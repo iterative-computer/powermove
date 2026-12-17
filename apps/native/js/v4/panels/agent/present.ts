@@ -831,7 +831,11 @@ function groupedToolRow(work: Step[]): ToolsRow {
           rowVerb =
             v.status === "running"
               ? runningScript(v.scriptIntent)
-              : "Edited the composition";
+              : effects.lookup === true
+                ? "Read the pm API"
+                : effects.changed === false
+                  ? "Inspected the project"
+                  : "Edited the composition";
           rowLabel = rowVerb;
         } else if (!looksLikeScript(rowVerb)) {
           scriptIntents.push(rowVerb);
