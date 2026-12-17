@@ -2,7 +2,7 @@
  * The Changes list: every agent turn that changed the project ends with
  * one (pm-panel-agentpanel `changes`), in the reading column under its
  * reply. One row per changed layer (its name and range, what changed under
- * it), then Play, Before / After and the turn's own Undo. A row under the
+ * it), then Play Changes, Before / After and the turn's own Undo. A row under the
  * pointer rings its layer on the real timeline. In history a list is one
  * line, "<undo step> · <clip> · N changes · Undo", and "undone · Redo"
  * once it is taken back.
@@ -183,12 +183,12 @@ function WholeCard({ card, send }: { card: ChangeCard; send: Send }) {
       <div style={{ ...row, flexWrap: "wrap", gap: t("metrics.text_padding") }}>
         <UI.PushButton
           label={card.review === "playing" ? "Stop" : "Play Changes"}
-          style={control}
+          style={{ ...control, flexShrink: 0 }}
           onClick={() => send({ type: "playChanges", runId: card.runId })}
         />
         <UI.PushButton
-          label={card.review === "before" ? "Before…" : card.review === "after" ? "After…" : "Before / After"}
-          style={control}
+          label={card.review === "before" ? "Showing Before" : card.review === "after" ? "Showing After" : "Before / After"}
+          style={{ ...control, flexShrink: 0 }}
           onClick={() => send({ type: "compareChanges", runId: card.runId })}
         />
         <div style={{ flexGrow: 1 }} />

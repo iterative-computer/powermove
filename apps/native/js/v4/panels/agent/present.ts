@@ -495,8 +495,9 @@ export function workSummary(
           ? scriptEdits[0]!.replace(/^./, (c) => c.toLowerCase())
           : `made ${scriptEdits.length} edits`;
       case "composition":
+        // Edits already counted or named say the composition changed.
         return layers.size === 0
-          ? "edited the composition"
+          ? scriptEdits.length ? "" : "edited the composition"
           : layers.size === 1
             ? "edited 1 layer"
             : `edited ${layers.size} layers`;

@@ -1135,3 +1135,12 @@ test("a provider under high demand reads as busy, by name (PMV-11)", () => {
   const p = presentError("We’re currently experiencing high demand, which may cause temporary errors. (request id req_7f3a91)", "ChatGPT");
   expect(p.title).toBe("ChatGPT is busy right now");
 });
+
+test("a turn's edits, counted or named, are not said again as editing the composition", () => {
+  const edit = (id: string, detail: string) =>
+    ({ id, kind: "tool", toolName: "run_script", label: "Run script", detail, status: "done", output: "{}",
+      effects: { ok: true, changed: true, trace: [], count: 1 } }) as Record<string, never>;
+  const plain = { id: "c", kind: "tool", toolName: "apply_commands", label: "Apply commands", status: "done", output: "{}" } as Record<string, never>;
+  expect(workSummary([edit("a", "Added the warm wash"), edit("b", "Added the end card"), plain])).toBe("Made 2 edits");
+  expect(workSummary([plain])).toBe("Edited the composition");
+});

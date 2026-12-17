@@ -114,7 +114,7 @@ test("an undone card reads undone with Redo; a card past undoing offers neither"
   const second = await show(q);
   expect(has(second.root, "Redo Tighter middle")).toBe(false);
   expect(has(second.root, "Undo")).toBe(false);
-  expect(has(second.root, "Before…")).toBe(true);
+  expect(has(second.root, "Showing Before")).toBe(true);
   second.root.dispose();
 
   const r = states.changes!();
