@@ -1522,7 +1522,7 @@ export function presentError(
       "Couldn’t reopen the conversation",
       "Send your request again. If this continues, start a new conversation.",
     );
-  if (/rate.?limit|\b429\b|overloaded|usage limit/i.test(text))
+  if (/rate.?limit|\b429\b|\b503\b|overloaded|usage limit|high demand|over capacity/i.test(text))
     return result(
       who ? `${who} is busy right now` : "Agent is temporarily unavailable",
       "Wait a moment, then send your request again. Check your account if you’ve reached a usage limit.",

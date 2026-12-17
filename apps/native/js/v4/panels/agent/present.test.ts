@@ -1114,3 +1114,7 @@ test("an error names who failed, and what the turn left in the project (PMV-11)"
   // The receipt says the edit in its own words.
   expect(workSummary(rows.slice(3, 5).map((r) => r.value))).toBe("Inspected the project · trimmed the second attempt");
 });
+test("a provider under high demand reads as busy, by name (PMV-11)", () => {
+  const p = presentError("We’re currently experiencing high demand, which may cause temporary errors. (request id req_7f3a91)", "ChatGPT");
+  expect(p.title).toBe("ChatGPT is busy right now");
+});
