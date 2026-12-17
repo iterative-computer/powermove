@@ -92,7 +92,7 @@ shorter ranges or smaller frames when a read exceeds the limits.
 
 Aero keeps the four most recent media results in memory for that run.
 Only text enters the tool journal. Expired video reads replay as diagnostics.
-Video frames share the request’s image budget. For audio the desktop sends
+Video frames have a separate budget from the images FX sends. For audio the desktop sends
 mono PCM16 at 16 kHz. The Worker builds WAV for video reads and inline
 `input_audio` for standalone audio. The meter reserves credits based on
 image dimensions and audio duration before dispatch and settles from usage.
@@ -123,6 +123,15 @@ with `choices: []` and `usage` (`prompt_tokens` including cached,
 `reasoning_details` items (`{"type": "reasoning.aero", "provider", "text", "metadata"}`)
 carry the provider's reasoning continuity data. Send them back unchanged on the
 assistant message so a tool loop keeps its reasoning.
+
+On `resume-v1`, FX chooses the images, fits the request to the fetch bridge
+and compacts at 80% of the model's usable input. The Worker doesn't trim
+that history again. Legacy clients without this header still get the
+newest-20 fallback. For signed visual histories the Worker opts into
+[Claude's prefix check](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)
+with `drop_block`: if FX had to omit an earlier frame, Claude can drop
+only the thinking that depended on the old prefix. Deploy the Worker before
+shipping the desktop change so an older Worker won't cut the prefix again.
 
 | Answer | Meaning |
 |---|---|
@@ -159,11 +168,11 @@ different: the provider wasn't called, so retry with a new request ID.
 
 An error event terminates the stream. A `provider_rate_limit` refusal can
 carry `retryAfter` in seconds. Only before any model output, a definitive
-rate-limit, `provider_history`, `provider_context` or `provider_invalid_request`
-refusal permits one fresh request with a new ID: strip prior reasoning and
-shorten large historical tool results, keeping the user's instructions and
-tool/result associations. A rate-limit retry may resend an unchanged prompt
-after a delay. `provider_access` and `provider_model` require a configuration
+`provider_context` refusal goes back to FX as a context overflow for normal
+compaction. A `provider_history` refusal permits one retry without rejected
+reasoning. A rate-limit retry resends the unchanged prompt after a delay.
+Every new generation gets a new ID; the app never truncates tool results
+to force a retry. `provider_access` and `provider_model` require a configuration
 or model change. `provider_timeout`, `provider_unavailable` and
 `provider_interrupted` are ambiguous, not safe regeneration signals.
 

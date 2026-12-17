@@ -259,7 +259,7 @@ export class Meter {
     const { model, requestedMax, userId, data } = this.options;
     const desired = Math.min(requestedMax ?? model.maxOutput, model.maxOutput);
     const floor = Math.min(MIN_OUTPUT, desired);
-    const bound = inputBound(model.provider, body);
+    const bound = Math.min(inputBound(model.provider, body), model.context);
     const rates = ceilingRates(this.options.pricing, model, bound);
     await data.tx(async (tx) => {
       // Under the account's lock (which period changes take too), the period by the database clock.

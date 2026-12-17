@@ -741,7 +741,13 @@ pub const CHANGED: &str = "The Powermove account changed during this turn. Send 
 /// `reasoning_effort` (none sent for no level). Tool choice is left to the
 /// model: the catalogue's Claude models refuse a forced one.
 pub(crate) fn configured(base: &str, model: &str, effort: &str) -> String {
-    let mut entry = json!({"supports_tool_use": true, "supports_vision": true});
+    let context = if model.starts_with("openai/") {
+        1_050_000
+    } else {
+        1_000_000
+    };
+    let mut entry = json!({"supports_tool_use": true, "supports_vision": true,
+        "context_window": context, "max_output_tokens": 128_000});
     if !effort.is_empty() {
         entry["reasoning_efforts"] = json!({effort: {"reasoning_effort": effort}});
     }

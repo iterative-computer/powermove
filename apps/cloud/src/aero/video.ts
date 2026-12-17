@@ -83,7 +83,7 @@ export function prepareVideo(request: ChatRequest): Video | null {
     }
   }
   if (!ids.size) return null;
-  if (ids.size > 128 || [...replay.values()].some(v => v.result === undefined)) throw Error();
+  if ([...replay.values()].some(v => v.result === undefined)) throw Error();
   return { ids, replay, frameCount: count, frameBytes: bytes, audioCount: audio };
 }
 

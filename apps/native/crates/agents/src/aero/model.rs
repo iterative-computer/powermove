@@ -540,16 +540,31 @@ fn deliver_live(
         }
         let retry = attempt < 3 && id.is_some();
         if let Some(words) = &guard.failure {
-            if retry && !entered && repaired.is_none() && guard.repair && guard.retry_after <= 60 {
-                let lean = compact_history(body);
-                if lean.is_some() || guard.limited {
-                    repaired = Some(lean.unwrap_or_else(|| body.to_vec()));
-                    delay = delay.max(Duration::from_secs(guard.retry_after));
-                    credentials = (live.credentials)(None)?.1;
-                    resume = false;
-                    frames = 0;
-                    continue;
+            if !entered && guard.refusal == Refusal::Context {
+                *failed.lock().unwrap() = Some(explain(words));
+                status(remote, fetch, 400)?;
+                return push(
+                    remote,
+                    fetch,
+                    br#"{"error":{"code":"context_length_exceeded"}}"#,
+                );
+            }
+            if retry
+                && !entered
+                && repaired.is_none()
+                && guard.retry_after <= 60
+                && let Some(next) = match guard.refusal {
+                    Refusal::Rate => Some(body.to_vec()),
+                    Refusal::History => without_rejected_reasoning(body),
+                    _ => None,
                 }
+            {
+                repaired = Some(next);
+                delay = delay.max(Duration::from_secs(guard.retry_after));
+                credentials = (live.credentials)(None)?.1;
+                resume = false;
+                frames = 0;
+                continue;
             }
             return Err(explain(words));
         }
@@ -633,26 +648,15 @@ fn deliver_live(
     Err("Aero couldn’t reconnect. Try again.".into())
 }
 
-fn compact_history(body: &[u8]) -> Option<Vec<u8>> {
+fn without_rejected_reasoning(body: &[u8]) -> Option<Vec<u8>> {
     let mut request: Value = serde_json::from_slice(body).ok()?;
     let messages = request["messages"].as_array_mut()?;
-    let last_user = messages.iter().rposition(|m| m["role"] == "user")?;
     let mut changed = false;
-    for message in &mut messages[..last_user] {
+    for message in messages {
         if message["role"] == "assistant" {
             for key in ["reasoning", "reasoning_details", "reasoning_content"] {
                 changed |= message.as_object_mut()?.remove(key).is_some();
             }
-        } else if message["role"] == "tool"
-            && let Some(text) = message["content"].as_str()
-            && text.len() > 4096
-        {
-            let keep = text.floor_char_boundary(2048);
-            message["content"] = json!(format!(
-                "{}\n[Earlier tool output shortened. Read it again if needed.]",
-                &text[..keep]
-            ));
-            changed = true;
         }
     }
     changed.then(|| request.to_string().into_bytes())
@@ -786,13 +790,21 @@ fn error_words(kind: &str) -> &'static str {
     }
 }
 
+#[derive(Default, PartialEq)]
+enum Refusal {
+    Context,
+    History,
+    Rate,
+    #[default]
+    Other,
+}
+
 #[derive(Default)]
 struct SseGuard {
     pending: Vec<u8>,
     frames: usize,
     complete: bool,
-    repair: bool,
-    limited: bool,
+    refusal: Refusal,
     retry_after: u64,
     /// Powermove's words for the error the stream carried.
     failure: Option<String>,
@@ -853,15 +865,15 @@ impl SseGuard {
             Some("response.failed") => kind_of(&value["response"]["error"]),
             None if value["error"].is_object() => {
                 let code = kind_of(&value["error"]);
-                self.limited = code == "provider_rate_limit";
-                self.repair = self.limited
-                    || matches!(
-                        code.as_str(),
-                        "provider_invalid_request" | "provider_history" | "provider_context"
-                    );
+                self.refusal = match code.as_str() {
+                    "provider_rate_limit" => Refusal::Rate,
+                    "provider_context" => Refusal::Context,
+                    "provider_history" => Refusal::History,
+                    _ => Refusal::Other,
+                };
                 self.retry_after = value["error"]["retryAfter"]
                     .as_u64()
-                    .unwrap_or(if self.limited { 5 } else { 0 });
+                    .unwrap_or(if self.refusal == Refusal::Rate { 5 } else { 0 });
                 code
             }
             _ => return raw.to_vec(),

@@ -3,25 +3,20 @@
 //! pixels in front of itself with `look view` when it chooses to, or with
 //! `view: true` on the call that makes them. The person's own images go to
 //! the model with their message. Whatever was attached leaves the session
-//! with the image window ([`WINDOW`]) and stays viewable by its handle.
+//! with libfx's image window and stays viewable by its handle.
 
 use super::ToolResult;
 use pm_aero_core::{ImageWindow, journal::SessionFolder};
 use serde_json::Value;
 use std::path::Path;
 
-/// The newest images a session keeps besides the running turn's, which it
-/// always keeps. A `look frames` call renders up to five frames and a turn
-/// usually views one such burst, so six keep the last thing looked at, and
-/// the person's question about it, for the next message; 8 MiB holds six
-/// 720 px frames with room to spare. Older images keep only their names.
+/// Older development and replay fixtures use a smaller window than libfx.
 pub const WINDOW: ImageWindow = ImageWindow {
     images: 6,
     bytes: 8 << 20,
 };
 
-/// The most images one turn attaches: the person's and what it views. With
-/// the window's six, no request carries more than the Powermove cloud's 20.
+/// Per-turn allowance for the development window.
 pub const TURN_IMAGES: usize = 14;
 
 /// The most images one result opens: the core's limits for one tool
@@ -50,20 +45,26 @@ pub fn handle(name: &str) -> String {
 
 /// Stored images a turn has attached so far, against [`TURN_IMAGES`].
 #[derive(Default)]
-pub struct Budget(usize);
+pub struct Budget(Option<usize>);
 
 impl Budget {
     pub fn new(attached: usize) -> Self {
-        Self(attached)
+        Self(Some(attached))
+    }
+    pub fn provider() -> Self {
+        Self(None)
     }
     pub fn reset(&mut self) {
-        self.0 = 0;
+        if let Some(used) = &mut self.0 {
+            *used = 0;
+        }
     }
     fn take(&mut self, count: usize) -> bool {
-        if self.0 + count > TURN_IMAGES {
+        let Some(used) = &mut self.0 else { return true };
+        if *used + count > TURN_IMAGES {
             return false;
         }
-        self.0 += count;
+        *used += count;
         true
     }
 }

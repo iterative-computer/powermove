@@ -400,6 +400,7 @@ impl Options {
     pub fn live(model: Model) -> Self {
         Self {
             model,
+            image_window: Default::default(),
             wall: Duration::from_secs(60 * 60),
             steps: 400,
             ..Self::development()
@@ -917,7 +918,7 @@ fn drive(
     let opened_folder = {
         let settle = Instant::now() + Duration::from_secs(2);
         loop {
-            match SessionFolder::open(scope) {
+            match SessionFolder::open_for_replay(scope) {
                 Err(StoreError::Fenced) if Instant::now() < settle => {
                     thread::sleep(Duration::from_millis(10))
                 }
@@ -1061,7 +1062,11 @@ fn drive(
     let (attached_lines, attached) = images::attach(writer.folder(), &request.images);
     let image_scope = scope.to_path_buf();
     let image_writer = writer.clone();
-    let mut budget = images::Budget::new(attached.len());
+    let mut budget = if options.model.provider().is_empty() {
+        images::Budget::new(attached.len())
+    } else {
+        images::Budget::provider()
+    };
     let worker_workspace = workspace.clone();
     let worker_scope = scope.to_path_buf();
     let worker_access = request.access;
@@ -1921,6 +1926,128 @@ mod limits_tests {
         assert!(live.steps >= 400, "{}", live.steps);
         assert_eq!(live.continuations, dev.continuations);
         assert!(!live.skip_gate && !live.skip_review);
+    }
+
+    #[test]
+    fn live_fx_reopens_a_long_watch_turn_without_changing_its_image_prefix() {
+        use crate::edge::{Chunk, Net, NetRequest};
+        if !pm_aero_core::available() {
+            return;
+        }
+        struct Watch(usize);
+        impl Session for Watch {
+            fn context(&mut self) -> Result<Value, String> {
+                Ok(json!({"revision": 1}))
+            }
+            fn call(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<ToolResult, String> {
+                self.0 += 1;
+                Ok(ToolResult {
+                    text: "clip facts ".repeat(5900),
+                    images: (0..3)
+                        .map(|i| {
+                            (
+                                "image/png".into(),
+                                synthetic_png((self.0 * 3 + i) as u8, 2000),
+                            )
+                        })
+                        .collect(),
+                })
+            }
+            fn failures(&mut self) -> Vec<Failure> {
+                vec![]
+            }
+            fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        #[derive(Debug, Default)]
+        struct Cloud(std::sync::Mutex<Vec<usize>>);
+        impl Net for Cloud {
+            fn stream(
+                &self,
+                request: &NetRequest<'_>,
+                _: &AtomicBool,
+                on: &mut dyn FnMut(Chunk<'_>) -> Result<(), String>,
+            ) -> Result<(), String> {
+                let mut seen = self.0.lock().unwrap();
+                let i = seen.len();
+                seen.push(
+                    String::from_utf8_lossy(request.body)
+                        .matches("data:image/png;base64,")
+                        .count(),
+                );
+                let (delta, reason) = if i < 24 {
+                    let args = json!({"op":"run","args":{"script":format!("await pm.watch('clip-{i}');"),"view":true}});
+                    (
+                        json!({"role":"assistant","tool_calls":[{"index":0,"id":format!("call_{i}"),"type":"function","function":{"name":"script","arguments":args.to_string()}}]}),
+                        "tool_calls",
+                    )
+                } else {
+                    (json!({"role":"assistant","content":"Done."}), "stop")
+                };
+                let chunk = |delta: Value, reason: Value| json!({"id":"c","choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+                on(Chunk::Status(200))?;
+                on(Chunk::Data(
+                    format!(
+                        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        chunk(delta, Value::Null),
+                        chunk(json!({}), json!(reason))
+                    )
+                    .as_bytes(),
+                ))
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("aero-fx-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cloud = Arc::new(Cloud::default());
+        let name = "anthropic/claude-opus-5-5";
+        for run in ["watch", "continue"] {
+            if run == "continue" {
+                let session = dir.join("session");
+                std::fs::remove_file(session.join("checkpoint")).unwrap();
+                assert!(SessionFolder::load(&session).unwrap().journal_json.len() > 4 << 20);
+            }
+            let model = Model::live(Live {
+                provider: "aero".into(),
+                configured: crate::inference::configured(
+                    "https://cloud.test/v2/aero",
+                    name,
+                    "high",
+                ),
+                model: name.into(),
+                net: cloud.clone(),
+                current: Arc::new(|| true),
+                credentials: Arc::new(|_| Ok(("https://cloud.test".into(), vec![]))),
+            });
+            let mut request = aero_request(run, run, dir.clone());
+            request.model = Some(format!("pm/{name}"));
+            request.effort = Some("high".into());
+            let result = finish_run(start(
+                request,
+                "watch".into(),
+                dir.join("session"),
+                Options {
+                    skip_gate: true,
+                    ..Options::live(model)
+                },
+                |_| Ok(Box::new(Watch(0))),
+            ));
+            if let RunResult::Failure { error, .. } = result {
+                panic!("{error}");
+            }
+        }
+        let seen = cloud.0.lock().unwrap();
+        assert_eq!(
+            *seen,
+            (0..=24).map(|n| n * 3).chain([72]).collect::<Vec<_>>()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn synthetic_png(seed: u8, total_len: usize) -> Vec<u8> {
