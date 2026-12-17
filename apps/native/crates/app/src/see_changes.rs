@@ -101,12 +101,11 @@ pub fn read_before(kernel: &KernelHandle, project: &str, comp: &str, writers: &[
         .into_iter()
         .filter_map(|l| Some((l["id"].as_str()?.to_owned(), l)))
         .collect();
-    let touched = doc["paths"]
+    let touched = doc["layers"]
         .as_array()
         .into_iter()
         .flatten()
-        .flat_map(|p| p.as_array().cloned().unwrap_or_default())
-        .filter_map(|s| s.as_str().map(str::to_owned))
+        .filter_map(|id| id.as_str().map(str::to_owned))
         .collect();
     Some(Before { layers, touched, others: HashSet::new() })
 }

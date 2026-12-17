@@ -1128,6 +1128,72 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_to_an_existing_layer_is_a_changed_row_and_another_writers_edit_is_not() {
+        use pm_kernel::{Call, Command, WriteBody};
+        use pm_panel_agentpanel::changes::Kind;
+        let layer = |id: &str, name: &str| {
+            json!({"id":id, "name":name, "type":"shape", "from":0, "dur":2, "on":true,
+                "p":{"opacity":{"v":100, "kf":[]}}, "d":{"shape":"rect", "w":10, "h":10}})
+        };
+        let t = Turns::with(project(vec![layer("base", "Base"), layer("keep", "Keep")]));
+        t.host.begin_builtin_turn(t.project(), "run-1");
+        let mut client = t.tools.connect();
+        client.bind_agent_run("run-1");
+        client.dispatch("start_session", &json!({"prompt":"Test turn"})).unwrap();
+        client
+            .dispatch(
+                "apply_commands",
+                &json!({"commands": [{"type":"set_property", "target":"base", "path":"opacity", "value":40}]}),
+            )
+            .unwrap();
+        client.dispatch("finish_session", &json!({"commit":true})).unwrap();
+        let rename = Request::new(
+            Caller::native(),
+            Call::Transact {
+                label: Some("Rename layer".into()),
+                body: WriteBody::Commands(vec![Command::SetLayerName {
+                    layer_id: "keep".into(),
+                    name: "Mine".into(),
+                }]),
+                expected_revision: None,
+            },
+        );
+        t.desk.kernel().call_blocking(t.project(), rename).unwrap();
+        t.write("run-1", "wash");
+        t.host.finish_builtin_turn(t.project(), t.document);
+
+        let p = t.desk.published();
+        let writers = t.writers("run-1");
+        let before =
+            crate::see_changes::read_before(&t.desk.kernel(), t.project(), &p.snapshot.render_comp(), &writers)
+                .unwrap();
+        let mut touched: Vec<&str> = before.touched.iter().map(String::as_str).collect();
+        touched.sort();
+        assert_eq!(touched, ["base", "wash"], "the turn's own layers, by id");
+
+        let order = t.host.writer_order(t.project(), t.document);
+        let card = crate::agent_changes::read_card(
+            &t.desk.kernel(),
+            t.project(),
+            &p,
+            "run-1",
+            "x",
+            &writers,
+            &order,
+            &Default::default(),
+        )
+        .expect("the turn changed the project");
+        let rows: Vec<(&str, Kind, &[String])> =
+            card.rows.iter().map(|r| (r.layer_id.as_str(), r.kind, r.lines.as_slice())).collect();
+        assert_eq!(rows.len(), 2, "the person's rename is not the turn's: {rows:?}");
+        let base = rows.iter().find(|r| r.0 == "base").expect("the edited layer is listed");
+        assert_eq!(base.1, Kind::Changed, "{rows:?}");
+        assert!(base.2.iter().any(|l| l.starts_with("Opacity")), "{rows:?}");
+        let wash = rows.iter().find(|r| r.0 == "wash").expect("the added layer is listed");
+        assert_eq!(wash.1, Kind::Added);
+    }
+
+    #[test]
     fn ordinary_undo_and_redo_after_a_cards_undo_move_the_card_with_them() {
         use pm_kernel::HistoryCall;
 
