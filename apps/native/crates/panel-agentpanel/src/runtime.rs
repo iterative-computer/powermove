@@ -765,6 +765,13 @@ impl ProviderRuns {
         }
         let (action, ack) = match &effect.kind {
             EffectKind::Stop => (Action::Cancel(run), true),
+            EffectKind::ResolveStall { restart } => (
+                Action::ResolveStall {
+                    run,
+                    restart: *restart,
+                },
+                false,
+            ),
             EffectKind::Answer {
                 question,
                 answers,

@@ -13,13 +13,25 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const CONTEXT_EXHAUSTED: &str = "This conversation is too long for the model, even after compacting it. Start a new thread to continue.";
 /// How long a live turn may hear nothing from ChatGPT before the panel says
-/// so, and before the turn is interrupted and continued once.
-pub const STALL_NOTICE_MS: u64 = 60_000;
+/// so (and offers Keep Waiting or Restart Turn), and before the turn is
+/// interrupted and continued once on its own.
+pub const STALL_NOTICE_MS: u64 = 20_000;
 pub const STALL_RESTART_MS: u64 = 180_000;
 pub const STILL_WAITING: &str = "Still waiting on ChatGPT…";
 pub const STALL_RESTARTING: &str =
     "ChatGPT sent nothing for 3 minutes. Asking it to pick up where it stopped…";
 pub const STALL_NOTE: &str = "Your previous attempt stalled: nothing arrived from the model for 3 minutes, so Powermove interrupted it. Continue the request from where you stopped, without repeating work that already finished.";
+pub const RESTART_NOTE: &str = "Your previous attempt went quiet, so the person restarted it. Continue the request from where you stopped, without repeating work that already finished.";
+pub const RESTARTING: &str = "Restarting the turn where it stopped…";
+/// The panel's `stalled` state: set when a live turn has heard nothing for
+/// `STALL_NOTICE_MS`, cleared when anything arrives or the turn restarts.
+fn stall_trace(stalled: bool, silent: u64) -> Value {
+    if stalled {
+        json!({"kind":"stall","stalled":true,"silentMs":silent})
+    } else {
+        json!({"kind":"stall","stalled":false})
+    }
+}
 pub const STALLED: &str = "ChatGPT sent nothing for 3 minutes, twice, so Powermove stopped this reply. Try again in a moment.";
 #[derive(Clone, Copy)]
 struct Watchdog {
@@ -205,8 +217,11 @@ struct Turn {
     /// Tool items started and not yet completed.
     tools: BTreeSet<String>,
     quiet: bool,
+    /// The panel shows this turn as stalled (Keep Waiting, Restart Turn).
+    stall_shown: bool,
     stalled: bool,
     restarting: bool,
+    restart_note: &'static str,
 }
 impl Turn {
     /// Forget the last turn's reply stream before the next turn starts.
@@ -343,6 +358,8 @@ impl Client {
                 quiet: false,
                 stalled: false,
                 restarting: false,
+                stall_shown: false,
+                restart_note: STALL_NOTE,
             },
         );
         self.admission.push_back(id.clone());
@@ -608,28 +625,63 @@ impl Client {
             let silent = now.saturating_sub(t.heard);
             if silent >= watchdog.restart {
                 stalled.push(id.clone());
-            } else if silent >= watchdog.notice && !t.quiet {
+            } else if silent >= watchdog.notice && !t.stall_shown && !t.restarting {
                 t.quiet = true;
+                t.stall_shown = true;
                 e.progress(id, STILL_WAITING);
+                e.trace(id, stall_trace(true, silent));
             }
         }
         for id in stalled {
             let Some(t) = self.turns.get_mut(&id) else {
                 continue;
             };
-            let p = json!({"threadId":t.thread,"turnId":t.turn});
             let again = t.stalled;
             t.stalled = true;
-            t.restarting = true;
-            t.quiet = true;
-            t.heard = now;
-            self.request("turn/interrupt", p, Purpose::Other, now, e);
             if again {
+                let p = json!({"threadId":t.thread,"turnId":t.turn});
+                self.request("turn/interrupt", p, Purpose::Other, now, e);
                 self.finish(&id, RunResult::failure(STALLED, false), e);
             } else {
-                e.progress(&id, STALL_RESTARTING);
+                self.restart(&id, STALL_NOTE, STALL_RESTARTING, now, e);
             }
         }
+    }
+    /// Interrupts the live turn and continues its thread with `note` once the
+    /// interruption settles.
+    fn restart(&mut self, id: &str, note: &'static str, line: &str, now: u64, e: &mut Effects) {
+        let Some(t) = self.turns.get_mut(id) else {
+            return;
+        };
+        let p = json!({"threadId":t.thread,"turnId":t.turn});
+        t.restarting = true;
+        t.restart_note = note;
+        t.quiet = true;
+        t.heard = now;
+        let shown = std::mem::take(&mut t.stall_shown);
+        self.request("turn/interrupt", p, Purpose::Other, now, e);
+        e.progress(id, line);
+        if shown {
+            e.trace(id, stall_trace(false, 0));
+        }
+    }
+    /// The person's answer to a stalled turn: keep waiting on the model, or
+    /// restart the turn where it stopped. A turn that is no longer stalled
+    /// (its model spoke again first) is left alone.
+    pub fn resolve_stall(&mut self, id: &str, restart: bool, now: u64) -> Option<Effects> {
+        let t = self.turns.get_mut(id)?;
+        let mut e = Effects::default();
+        if t.turn.is_none() || t.cancelled || t.reported || t.restarting || !t.stall_shown {
+            return Some(e);
+        }
+        if restart {
+            self.restart(id, RESTART_NOTE, RESTARTING, now, &mut e);
+        } else {
+            t.stall_shown = false;
+            t.heard = now;
+            e.trace(id, stall_trace(false, 0));
+        }
+        Some(e)
     }
     pub fn tick(&mut self, now: u64) -> Effects {
         let mut e = Effects::default();
@@ -976,6 +1028,9 @@ impl Client {
             || (method_is(m, "turn/completed") && p["turn"]["status"] == "completed")
             || (m.contains("Delta") || m.ends_with("/delta"))
                 && p["delta"].as_str().is_some_and(|s| !s.is_empty());
+        if resumed && std::mem::take(&mut t.stall_shown) {
+            e.trace(&id, stall_trace(false, 0));
+        }
         if t.reconnecting && resumed {
             t.reconnecting = false;
             t.quiet = false;
@@ -1107,7 +1162,8 @@ impl Client {
             if t.restarting && p["turn"]["status"].as_str() == Some("interrupted") {
                 t.restarting = false;
                 t.next_turn();
-                self.start_turn_with(&id, STALL_NOTE, &[], now, e);
+                let note = t.restart_note;
+                self.start_turn_with(&id, note, &[], now, e);
                 return;
             }
             if p["turn"]["status"].as_str() == Some("completed") {
@@ -2035,6 +2091,18 @@ mod stall_tests {
         })
     }
 
+    fn stalls(e: &Effects) -> Vec<bool> {
+        e.events
+            .iter()
+            .filter_map(|ev| match ev {
+                Event::Trace { value, .. } if value["kind"] == "stall" => {
+                    Some(value["stalled"] == true)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn quiet(e: &Effects) -> bool {
         e.events.is_empty() && e.outgoing.is_empty()
     }
@@ -2065,18 +2133,20 @@ mod stall_tests {
     }
 
     #[test]
-    fn a_minute_of_silence_says_so_once_and_the_next_event_clears_it() {
+    fn twenty_seconds_of_silence_says_so_once_and_the_next_event_clears_it() {
         let mut c = live(None);
         assert!(quiet(&c.tick(LIVE + STALL_NOTICE_MS - 1)));
         let e = c.tick(LIVE + STALL_NOTICE_MS);
         assert_eq!(progress(&e), [STILL_WAITING]);
+        assert_eq!(stalls(&e), [true]);
+        assert!(e.events.iter().any(|ev| matches!(ev,
+            Event::Trace { value, .. } if value["silentMs"] == STALL_NOTICE_MS)));
         assert!(e.outgoing.is_empty());
         assert!(quiet(&c.tick(LIVE + STALL_NOTICE_MS + 30_000)));
         let at = LIVE + STALL_NOTICE_MS + 40_000;
-        assert_eq!(
-            progress(&delta(&mut c, "u1", "Trimmed", at)),
-            ["Continuing…"]
-        );
+        let e = delta(&mut c, "u1", "Trimmed", at);
+        assert_eq!(progress(&e), ["Continuing…"]);
+        assert_eq!(stalls(&e), [false]);
         assert!(quiet(&c.tick(at + STALL_NOTICE_MS - 1)));
         assert_eq!(progress(&c.tick(at + STALL_NOTICE_MS)), [STILL_WAITING]);
     }
@@ -2195,5 +2265,67 @@ mod stall_tests {
         assert!(quiet(&c.tick(at + STALL_NOTICE_MS - 1)));
         assert_eq!(progress(&c.tick(at + STALL_NOTICE_MS)), [STILL_WAITING]);
         assert!(sent(&c.tick(at + STALL_RESTART_MS), "turn/interrupt").is_some());
+    }
+
+    #[test]
+    fn keep_waiting_clears_the_stall_and_gives_the_model_its_time_again() {
+        let mut c = live(None);
+        let at = LIVE + STALL_NOTICE_MS;
+        assert_eq!(stalls(&c.tick(at)), [true]);
+        let e = c.resolve_stall("r1", false, at + 5_000).unwrap();
+        assert_eq!(stalls(&e), [false]);
+        assert!(e.outgoing.is_empty());
+        let since = at + 5_000;
+        assert!(quiet(&c.tick(since + STALL_NOTICE_MS - 1)));
+        assert_eq!(stalls(&c.tick(since + STALL_NOTICE_MS)), [true]);
+        assert!(sent(&c.tick(since + STALL_RESTART_MS - 1), "turn/interrupt").is_none());
+    }
+
+    #[test]
+    fn restart_turn_interrupts_and_continues_the_thread_with_the_persons_note() {
+        let mut c = live(None);
+        let _ = delta(&mut c, "u1", "Half a reply", 10);
+        let at = 10 + STALL_NOTICE_MS;
+        assert_eq!(stalls(&c.tick(at)), [true]);
+        let e = c.resolve_stall("r1", true, at + 1).unwrap();
+        let interrupt = sent(&e, "turn/interrupt").expect("the quiet turn is interrupted");
+        assert_eq!(interrupt["params"], json!({"threadId":"t1","turnId":"u1"}));
+        assert_eq!(progress(&e), [RESTARTING]);
+        assert_eq!(stalls(&e), [false]);
+        assert!(quiet(&c.resolve_stall("r1", true, at + 2).unwrap()));
+        let _ = c.receive(json!({"id": interrupt["id"], "result": {}}), at + 3);
+        let e = c.receive(
+            json!({"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","status":"interrupted","error":null}}}),
+            at + 4,
+        );
+        assert!(result(&e).is_none());
+        let start = sent(&e, "turn/start").expect("the same thread continues");
+        assert_eq!(start["params"]["threadId"], "t1");
+        assert_eq!(start["params"]["input"][0]["text"], RESTART_NOTE);
+
+        // A restart the person chose is not a stall: the watchdog still has
+        // its own restart to spend before it gives up.
+        let _ = c.receive(
+            json!({"id": start["id"], "result": {"turn": {"id": "u2"}}}),
+            at + 5,
+        );
+        assert_eq!(stalls(&c.tick(at + 5 + STALL_NOTICE_MS)), [true]);
+        let e = c.tick(at + 5 + STALL_RESTART_MS);
+        assert_eq!(progress(&e), [STALL_RESTARTING]);
+        assert!(result(&e).is_none());
+    }
+
+    #[test]
+    fn an_answer_to_a_stall_that_already_ended_changes_nothing() {
+        let mut c = live(None);
+        let at = LIVE + STALL_NOTICE_MS;
+        let _ = c.tick(at);
+        let _ = delta(&mut c, "u1", "Back", at + 1);
+        for restart in [false, true] {
+            assert!(quiet(&c.resolve_stall("r1", restart, at + 2).unwrap()));
+        }
+        assert!(c.resolve_stall("nobody", true, at + 3).is_none());
+        let mut c = live(None);
+        assert!(quiet(&c.resolve_stall("r1", true, LIVE + 1).unwrap()));
     }
 }
