@@ -4281,6 +4281,9 @@ export const NARROW = 400;
 /** Below this the effort takes its short name ("Med"): the host's
  *  `atMinimumDockWidth` (builtins' `AGENT_FULL_ROW`). */
 export const NARROWEST = 340;
+/** Below this (the dock goes to 200 pt) the effort steps out too, so the
+ *  model's name keeps its room. */
+export const TIGHTEST = 260;
 
 /** The catalog's name for a value (the value itself when unlisted). The
  *  model already names the provider's default model for "no choice"; only
@@ -4342,7 +4345,8 @@ function Composer({
   const [dragging, setDragging] = useState(false);
   const working = s.runId !== null;
   // The row fits its real width, never clipping a control part-way:
-  // Approvals steps out first, then the effort takes its short name.
+  // Approvals steps out first, then the effort takes its short name, then
+  // the effort steps out.
   const fit =
     n.atMinimumDockWidth || (width !== null && width < NARROWEST)
       ? "narrowest"
@@ -5004,7 +5008,7 @@ function Composer({
                   )
                 : modelName
           }
-          effort={!signedOut && efforts.length > 0 ? effortName : null}
+          effort={!signedOut && efforts.length > 0 && !(width !== null && width < TIGHTEST) ? effortName : null}
           effortText={!signedOut && efforts.length > 0 ? (fit === "narrowest" && effortNow ? effortShort(effortNow) : effortName) : null}
           disabled={!menu || choicesLocked}
           opened={openPicker}

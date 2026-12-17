@@ -3451,9 +3451,13 @@ test("the composer's row fits the panel's measured width without clipping a cont
   await minimum.render(<AgentView publication={docked} send={() => {}} />);
   expect(textIn(minimum, "agent-effort")).toBe("Med");
   expect(minimum.inspect().nodes.some((n: any) => n.props.id === "agent-access")).toBe(false);
-  // Narrower still (the dock goes to 200 pt): the effort gives way first,
-  // then the model's name ends in an ellipsis instead of being cut.
+  // Narrower still the effort gives way first, then the model's name ends
+  // in an ellipsis instead of being cut.
   expect(byId(minimum, "agent-effort").props.style).toMatchObject({ flexShrink: 8, overflow: "hidden" });
   expect(byId(minimum, "agent-model").props.style).toMatchObject({ flexShrink: 1, overflow: "hidden" });
+  // Near the dock's 200 pt floor the effort steps out; the model stays.
+  await minimum.drive(byId(minimum, "agent-conversation").id, "scroll", { value: { width: 220 } });
+  expect(minimum.inspect().nodes.some((n: any) => n.props.id === "agent-effort")).toBe(false);
+  expect(byId(minimum, "agent-model").props.label).toBe("Model, GPT-6.1");
   minimum.dispose();
 });
