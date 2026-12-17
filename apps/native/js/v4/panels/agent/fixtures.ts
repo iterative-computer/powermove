@@ -184,6 +184,17 @@ export const states: Record<string, () => Publication> = {
   "increase-contrast": () => state({}, { increaseContrast: true }),
   "reduce-transparency": () => state({}, { reduceTransparency: true }),
   "reduce-motion": () => state({}, { reduceMotion: true }),
+  /** The provider went quiet mid-turn: the status pill's amber card. */
+  stalled: () => {
+    const p = withRows(messages());
+    Object.assign(p.snapshot, {
+      runId: "run",
+      elapsedMs: 52_000,
+      stalled: { silentMs: 32_000 },
+      activity: "Still waiting on ChatGPT…",
+    });
+    return p;
+  },
 };
 
 /** A failed run_script reply, as the host sends it (`script.rs` outcome). */

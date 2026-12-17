@@ -397,6 +397,9 @@ mod grade;
 #[path = "v4_cull.rs"]
 mod cull;
 
+#[path = "v4_glass.rs"]
+mod glass;
+
 /// A number field's value after an arrow key: the typed text (else the
 /// field's value) one step up or down, ten with Shift, within its limits.
 pub(crate) fn arrow_step(typed: &str, facts: crate::v4_compile::NumberFacts, key: &str) -> f64 {
@@ -540,6 +543,8 @@ pub struct SurfaceView {
     colour_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     controls: BTreeMap<Id, Entity<crate::v4_control::NativeControl>>,
     control_kinds: BTreeMap<Id, crate::v4_control::Kind>,
+    /// Nodes drawn as the system's glass capsule (`v4_glass`).
+    glass_pills: BTreeMap<Id, glass::Pill>,
     /// Rows of a long scroller left out of a frame (`v4_cull`).
     cull: cull::Cull,
     /// Pop-ups whose rows the host lists, by the source they were given.
@@ -819,6 +824,7 @@ impl SurfaceView {
             natives,
             quote_selection: Default::default(),
             fields: BTreeMap::new(),
+            glass_pills: BTreeMap::new(),
             colour: None,
             colour_bounds: Rc::new(Cell::new(None)),
             controls: BTreeMap::new(),
@@ -1646,6 +1652,8 @@ impl SurfaceView {
 
         self.controls.retain(|id, _| live_visible(id));
         self.control_kinds.retain(|id, _| live_visible(id));
+        let glass = self.glass_pills_shown(window);
+        self.glass_pills.retain(|id, _| glass && live_visible(id));
         self.anchors.borrow_mut().retain(|id, _| live_visible(id));
         if self.pressed.is_some_and(|id| !live(&id)) {
             self.pressed = None;
@@ -1725,6 +1733,13 @@ impl SurfaceView {
             }
             if view.scroll_y || view.scroll_x {
                 self.scrolls.entry(id).or_default();
+            }
+            if glass
+                && !view.hidden
+                && let Some(spec) = glass::spec(&surface, node)
+            {
+                self.mount_glass_pill(id, spec, window, cx);
+                continue;
             }
             let kind = (!view.hidden && !in_hidden_header(id) && self.appkit)
                 .then(|| control_kind(&self.publication.panel, node))
@@ -3176,6 +3191,7 @@ impl SurfaceView {
         for field in self.fields.values() {
             field.read(cx).keep(window);
         }
+        self.keep_glass_pills(cx);
         // The timeline surface's own slot (its change bar), when its cached
         // paint was replayed.
         if let Some(surface) = self.natives.outline.surface.borrow().as_ref().and_then(|s| s.upgrade()) {
@@ -5311,6 +5327,9 @@ impl SurfaceView {
             && let Some(mount) = self.chrome_mounts.get(semantic)
         {
             return Err(mount());
+        }
+        if let Some(pill) = self.glass_pill_element(id, cx) {
+            return Err(pill);
         }
         if let Some(control) = self.controls.get(&id) {
             // A control whose node may shrink gives way (and truncates)
