@@ -557,6 +557,19 @@ fn now(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::Retur
     let elapsed = state.lock().unwrap().start.elapsed().as_secs_f64() * 1000.;
     rv.set_double(elapsed);
 }
+/// The OS's offset from UTC at an instant (ms), in minutes east: its zone
+/// rules, which the bundled ICU's can lag (Vancouver's permanent UTC-7).
+fn local_offset(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
+    let Some(ms) = a.get(0).number_value(s).filter(|ms| ms.is_finite()) else {
+        return;
+    };
+    let time = (ms / 1000.).floor() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&time, &mut tm) }.is_null() {
+        return;
+    }
+    rv.set_double(tm.tm_gmtoff as f64 / 60.);
+}
 fn native(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
     let op = a.get(0).to_rust_string_lossy(s);
     let Some(text) = a.get(1).to_string(s) else {
@@ -1286,6 +1299,7 @@ impl Vm {
             for (name, function) in [
                 ("__host", v8::Function::new(cs, native).unwrap()),
                 ("__now", v8::Function::new(cs, now).unwrap()),
+                ("__localOffset", v8::Function::new(cs, local_offset).unwrap()),
                 ("__task", v8::Function::new(cs, task).unwrap()),
                 ("__clone", v8::Function::new(cs, clone_value).unwrap()),
                 ("__bytes", v8::Function::new(cs, bytes_op).unwrap()),
@@ -1408,6 +1422,7 @@ impl Vm {
             for (name, function) in [
                 ("__host", v8::Function::builder(native).data(id_val).build(cs).unwrap()),
                 ("__now", v8::Function::builder(now).data(id_val).build(cs).unwrap()),
+                ("__localOffset", v8::Function::builder(local_offset).build(cs).unwrap()),
                 ("__task", v8::Function::builder(task).data(id_val).build(cs).unwrap()),
                 ("__clone", v8::Function::builder(clone_value).data(id_val).build(cs).unwrap()),
                 ("__bytes", v8::Function::builder(bytes_op).data(id_val).build(cs).unwrap()),
