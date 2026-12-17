@@ -100,8 +100,21 @@ export function pillState(
   const latest = away ? [LATEST] : [];
   if (running && shown) {
     const phase = turnPhase(s, n, starting);
-    const clock = phase.endsWith("…") || s.elapsedMs === null ? "" : ` · ${workDuration(s.elapsedMs)}`;
-    return { label: phase + clock, detail: "", tone: null, lead: "spinner", stacked: false, buttons: latest };
+    // A phase still opening ("Starting…") takes the clock too once it has
+    // taken a few seconds, so a slow start never reads as a frozen one.
+    const opening = phase.endsWith("…");
+    const clock =
+      s.elapsedMs === null || s.stopping || (opening && s.elapsedMs < 3000)
+        ? ""
+        : ` · ${workDuration(s.elapsedMs)}`;
+    return {
+      label: (clock && opening ? phase.slice(0, -1) : phase) + clock,
+      detail: "",
+      tone: null,
+      lead: "spinner",
+      stacked: false,
+      buttons: latest,
+    };
   }
   if (away) return { label: "", detail: "", tone: null, lead: null, stacked: false, buttons: latest };
   return null;

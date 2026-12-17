@@ -168,3 +168,11 @@ test("fixtures: the stalled state renders through the native wire", async () => 
   assertWire(commits);
   root.dispose();
 });
+test("a slow start takes the turn's clock after a few seconds (PMV-11)", () => {
+  const p = fixture();
+  p.snapshot.runId = "run";
+  p.snapshot.elapsedMs = 1_000;
+  expect(pillState(p.snapshot, p.native, { starting: false, shown: true, away: false })?.label).toBe("Starting…");
+  p.snapshot.elapsedMs = 12_000;
+  expect(pillState(p.snapshot, p.native, { starting: false, shown: true, away: false })?.label).toBe("Starting · 12s");
+});

@@ -1597,8 +1597,13 @@ fn a_quiet_run_still_republishes_its_working_time() {
     panel.choose("agent-access", "editor");
     panel.send("Make the headline");
     panel.wait(|s| !s.runs.is_empty());
-    // The original's timer copy: "Working for 0s".
-    assert!(panel.text().contains("Working for 0s"));
+    // The turn's one clock is the status pill's (PMV-11): a run that has
+    // said nothing yet is still starting, and takes the clock after 3s.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !panel.text().contains("Starting · 3s") {
+        assert!(Instant::now() < deadline, "{}", panel.text());
+        thread::sleep(Duration::from_millis(50));
+    }
     // The held run sends nothing; only the clock moves.
     let before = panel.revision();
     thread::sleep(Duration::from_millis(2300));
@@ -2994,7 +2999,16 @@ fn send_latency_status_never_waits_for_provider_or_storage_locks() {
         worst.as_secs_f64() * 1000.
     );
     assert!(worst < Duration::from_millis(8));
-    panel.click("agent-stop");
+    // With words in the composer the send slot steers; ⌘. still stops.
+    panel.press(
+        "agent-composer-text",
+        "keydown",
+        EventDetail {
+            key: Some(".".into()),
+            meta_key: Some(true),
+            ..Default::default()
+        },
+    );
     panel.wait(idle);
 }
 
