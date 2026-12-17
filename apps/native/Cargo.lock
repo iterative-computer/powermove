@@ -6220,6 +6220,7 @@ dependencies = [
  "pm-glsl",
  "pm-kernel",
  "pm-model",
+ "pm-modeling",
  "pm-panel-studio3d",
  "pm-runtime-v8",
  "pm-scene3d",
@@ -6288,6 +6289,15 @@ dependencies = [
  "pm-time",
  "ryu-js",
  "sha2",
+]
+
+[[package]]
+name = "pm-modeling"
+version = "0.1.0"
+dependencies = [
+ "sculta-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -7813,6 +7823,17 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "sculta-core"
+version = "0.4.8-dev"
+source = "git+https://github.com/wrong-nebula/sculta.git?rev=bdf85539a2b458ba50e2acd92ec8a15d3bbc048b#bdf85539a2b458ba50e2acd92ec8a15d3bbc048b"
+dependencies = [
+ "serde",
+ "serde_json",
+ "smallvec",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "seahash"

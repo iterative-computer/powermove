@@ -762,10 +762,10 @@ pub(crate) fn studio_plan(
                     json!({"operation":"add_camera","camera":{"camera":cam,"environment":{"shadowCatcher":true}}}),
                 )?
             };
-            for (name, az, el, power, scale) in [
-                ("Key softbox", -40f64, 50f64, 6., 1.4),
-                ("Fill softbox", 60., 20., 2.2, 1.8),
-                ("Rim strip", 150., 25., 7., 0.9),
+            for (slot, name, az, el, power, scale) in [
+                ("key", "Key softbox", -40f64, 50f64, 6., 1.4),
+                ("fill", "Fill softbox", 60., 20., 2.2, 1.8),
+                ("rim", "Rim strip", 150., 25., 7., 0.9),
             ] {
                 let a = az.to_radians();
                 let e = el.to_radians();
@@ -776,9 +776,24 @@ pub(crate) fn studio_plan(
                         distance * 0.9,
                     ),
                 );
-                let p = edit(
-                    json!({"operation":"add_light","name":name,"light":{"type":"area","p":{"x":at[0],"y":at[1],"z":at[2],"targetX":c[0],"targetY":c[1],"targetZ":c[2],"width":r*2.2*scale,"height":r*if name=="Rim strip"{0.35}else{1.4}*scale,"intensity":power}}}),
-                )?;
+                let props = json!({
+                    "x":at[0],"y":at[1],"z":at[2],
+                    "targetX":c[0],"targetY":c[1],"targetZ":c[2],
+                    "width":r*2.2*scale,"height":r*if slot=="rim"{0.35}else{1.4}*scale,
+                    "intensity":power
+                });
+                // Never commandeer an artist's light by its display name.
+                let existing = layers.iter().find(|l| {
+                    schema::role(l) == Some(Role::Light)
+                        && l["d"]["data"]["light"]["studioSlot"] == slot
+                });
+                let p = if let Some(light) = existing {
+                    edit(json!({"operation":"update_light","target":light["id"],
+                        "patch":{"type":"area","p":props}}))?
+                } else {
+                    edit(json!({"operation":"add_light","name":name,
+                        "light":{"type":"area","studioSlot":slot,"p":props}}))?
+                };
                 result.actions.extend(p.actions);
             }
             if camera.is_some() {

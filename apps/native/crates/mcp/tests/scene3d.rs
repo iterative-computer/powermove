@@ -617,3 +617,145 @@ fn get_3d_scene_picks_the_imported_part_under_a_pixel() {
             .is_err()
     );
 }
+
+#[test]
+fn procedural_models_are_editable_across_scripts_and_studio_reuses_its_lights() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    let make = ok(s.call("run_script",json!({"script":r##"
+        const parts: pm.ModelPart[] = [
+          {id:"cap", on:"body", solid:{shape:pm.model.cylinder(0.23,0.24)}, material:{preset:"gold"}},
+          {id:"body", floor:true, solid:{shape:pm.model.box(1,1.5,1),
+            ops:[{op:"bevel",edges:"vertical",width:0.1}]}}
+        ];
+        const inspection = await pm.scene.inspect(parts,{pairs:[["body","cap"]]});
+        pm.show(await pm.scene.preview(parts));
+        const built = await pm.scene.build(parts);
+        await pm.scene.studio();
+        return [inspection.clearances[0].distance,built.changed];
+    "##})));
+    assert_eq!(make["value"], json!([0, ["body", "cap"]]), "{make}");
+    let before = f.read();
+    assert_eq!(before["layers"].as_array().unwrap().len(), 6);
+    let update = ok(s.call("run_script",json!({"script":r#"
+        const parts = await pm.scene.parts();
+        const body = parts.find(p=>p.id==="body")!;
+        body.solid.shape = pm.model.box(1,1.95,1);
+        const report = await pm.scene.build([body]);
+        await pm.scene.studio();
+        const shot = await pm.scene.measure(0);
+        if (shot.objects.length !== 2 || shot.objects.some(p=>p.framing !== "inside")) throw Error(JSON.stringify(shot));
+        return report.changed;
+    "#})));
+    assert_eq!(update["value"], json!(["body", "cap"]), "{update}");
+    let after = f.read();
+    let layers = after["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 6);
+    for old in before["layers"].as_array().unwrap() {
+        assert!(layers.iter().any(|l| l["id"] == old["id"]));
+    }
+    let cap = layers.iter().find(|l| l["id"] == "cap").unwrap();
+    assert!((cap["p"]["position.y"]["v"].as_f64().unwrap() - 2.07).abs() < 1e-6);
+    assert_eq!(cap["d"]["data"]["object"]["modeling"]["on"], "body");
+    let rejected = s.call(
+        "run_script",
+        json!({"script":r#"
+        await pm.scene.build([{id:"body",on:"cap",solid:{shape:pm.model.box(1,1,1)}}]);
+    "#}),
+    );
+    assert!(rejected.to_string().contains("cycle"), "{rejected}");
+    assert_eq!(f.read()["layers"], after["layers"]);
+}
+
+#[test]
+fn rejected_assembly_rolls_back_and_ordinary_models_are_protected() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    ok(s.call("edit_3d", json!({"operation":"add_object","id":"existing"})));
+    let before = f.read();
+    let attempt = ok(s.call(
+        "run_script",
+        json!({"script":r#"
+        const solid = {shape:pm.model.box(1,1,1)};
+        const errors: string[] = [];
+        try { await pm.scene.build([{id:"existing",solid}]); }
+        catch(e) { errors.push(String(e)); }
+        try {
+          await pm.scene.build([
+            {id:"first",solid},
+            {id:"second",solid,on:"first",material:{preset:"ceramic",p:{roughness:99}}}
+          ]);
+        } catch(e) { errors.push(String(e)); }
+        return errors;
+    "#}),
+    ));
+    assert_eq!(attempt["value"].as_array().unwrap().len(), 2, "{attempt}");
+    assert!(
+        attempt["value"][0]
+            .as_str()
+            .unwrap()
+            .contains("not a procedural model")
+    );
+    assert_eq!(f.read()["layers"], before["layers"]);
+}
+
+#[test]
+fn setup_never_adopts_a_hand_light_with_the_same_name() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    ok(s.call("edit_3d", json!({"operation":"add_object","id":"model"})));
+    ok(s.call(
+        "edit_3d",
+        json!({"operation":"add_light","id":"custom","name":"Key softbox",
+        "light":{"type":"area","p":{"intensity":17}}}),
+    ));
+    for _ in 0..2 {
+        ok(s.call("edit_3d", json!({"operation":"auto_studio"})));
+    }
+    let doc = f.read();
+    let layers = doc["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 6);
+    let custom = layers.iter().find(|l| l["id"] == "custom").unwrap();
+    assert_eq!(custom["d"]["data"]["light"]["p"]["intensity"]["v"], 17);
+    assert_eq!(
+        layers
+            .iter()
+            .filter(|l| l["d"]["data"]["light"]["studioSlot"].is_string())
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn documented_bottle_script_returns_a_geometry_preview_and_measured_shot() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    let script = include_str!("../../../../../docs/native/agent-modeling.md")
+        .split_once("```ts\n").unwrap().1.split_once("```").unwrap().0;
+    let reply = s.call("run_script", json!({"script":script}));
+    let output = ok(reply.clone());
+    assert_eq!(output["value"]["changed"], json!(["body","cap"]), "{output}");
+    assert_eq!(output["value"]["shot"]["objects"].as_array().unwrap().len(), 2);
+    assert!(reply["content"].as_array().unwrap().iter().any(|part|
+        part["type"] == "image" && part["mimeType"] == "image/png"
+    ), "{output}");
+}
+
+#[test]
+fn modeling_is_discoverable_through_script_types_and_scene_reads() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    let reply = s.call("run_script", json!({"types":["model","scene"]}));
+    assert_eq!(reply["isError"], false, "{reply}");
+    let text = reply["content"][0]["text"].as_str().unwrap();
+    for name in ["function revolve(", "function build(", "function measure("] {
+        assert!(text.contains(name), "missing {name} in {text}");
+    }
+    let scene = catalog::tools().iter().find(|t| t["name"] == "get_3d_scene").unwrap();
+    let properties = &scene["inputSchema"]["properties"];
+    for field in ["recipes", "measure", "time", "pick"] {
+        assert!(properties.get(field).is_some(), "{field}");
+    }
+    let empty = ok(s.call("get_3d_scene", json!({"recipes":true})));
+    assert_eq!(empty["layers"], json!([]));
+}

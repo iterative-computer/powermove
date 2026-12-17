@@ -28,6 +28,8 @@ pub const SKILLS: &str = "script.skills";
 /// The pseudo-call a join card makes: a PNG drawn from the levels and words
 /// the script read (see `crate::join_card`), kept as a frame.
 pub const CARD: &str = "script.card";
+/// Pure modeling kernel. All document writes still go through edit_3d.
+pub const MODEL: &str = "script.model";
 /// The pseudo-call `pm.progress` makes: a line on the call's progress
 /// channel while the script runs (dropped when nothing listens).
 pub const PROGRESS: &str = "script.progress";
@@ -360,6 +362,7 @@ fn cached_script_tools(allowed: &dyn Fn(&str) -> bool) -> Vec<String> {
     tools.push(SKILLS.to_owned());
     tools.push(PROGRESS.to_owned());
     tools.push(CARD.to_owned());
+    tools.push(MODEL.to_owned());
     tools
 }
 
@@ -850,6 +853,19 @@ impl McpSession {
                 sink(json!({"message":args["message"].as_str().unwrap_or_default(),"done":args["done"],"total":args["total"]}));
             }
             return Ok(Ok(json!({})));
+        }
+        if name == MODEL {
+            let output = pm_modeling::evaluate(args)
+                .map_err(|e| Error::invalid(format!("3D modeling: {e}")))?;
+            let mut value = output.value;
+            if let Some(png) = output.preview {
+                use base64::Engine as _;
+                let data = base64::engine::general_purpose::STANDARD.encode(png);
+                let id = self.script_frames.lock().unwrap()
+                    .insert(json!({"type":"image","data":data,"mimeType":"image/png"}));
+                value["__images"] = json!([{"id":id,"mimeType":"image/png"}]);
+            }
+            return Ok(Ok(value));
         }
         if name == CARD {
             let png = crate::join_card::render(args).map_err(|e| Error::invalid(format!("join card: {e}")))?;

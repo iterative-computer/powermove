@@ -499,7 +499,8 @@ pub fn model_part(
     result.map_err(Into::into)
 }
 
-fn eye_of(r: &pm_scene3d::service::ResolvedScene, width: f64, height: f64) -> Eye {
+/// Shot projection shared with headless spatial inspection.
+pub fn eye_of(r: &pm_scene3d::service::ResolvedScene, width: f64, height: f64) -> Eye {
     let cam = &r.scene["camera"];
     let n = |k: &str, d: f64| cam["p"][k]["v"].as_f64().unwrap_or(d);
     let mut pose = Pose {
