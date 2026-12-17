@@ -328,6 +328,7 @@ pub struct Controller {
     pub cut_preview: crate::cut_review::Preview,
     /// What the latest agent turn changed, shown on the timeline.
     pub review: crate::see_changes::State,
+    pub agent_changes: crate::agent_changes::State,
     pub transcript: crate::transcript_panel::State,
     pub shader: crate::shader_panel::State,
     pub takes: crate::takes_panel::State,
@@ -1854,6 +1855,7 @@ impl Controller {
             captions: Default::default(),
             cut_preview: Default::default(),
             review: Default::default(),
+            agent_changes: Default::default(),
             transcript: Default::default(),
             shader: Default::default(),
             takes: Default::default(),
@@ -2635,6 +2637,7 @@ impl Controller {
         }
         if timeline_changed {
             self.refresh_review(cx);
+            self.follow_change_cards(cx);
         }
         if (gizmos_changed || viewer_changed) && let Some(gizmos) = &self.builtins.gizmos {
             gizmos.update(cx, |g, cx| g.refresh(cx));

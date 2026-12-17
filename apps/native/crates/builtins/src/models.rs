@@ -913,6 +913,12 @@ impl Backend {
             }
         }
         let session = panel.session(active).map_err(|e| format!("{e:?}"))?;
+        // What each of this thread's turns changed: its Changes card.
+        snapshot["changes"] = json!(pm_panel_agentpanel::changes::publish(
+            &self.native.facts["agentChanges"],
+            panel.project(),
+            session.conversation.values(),
+        ));
         let (connection, reason) = self.native.agent_link.connection(provider);
         let signed_out = connection == "unavailable" && self.native.agent_link.signed_out(provider);
         // A sign-in waiting on the browser offers its page again; one that
@@ -2869,6 +2875,29 @@ impl Backend {
                         self.native
                             .platform
                             .push(("agent.cut".into(), action.clone()));
+                        return Ok(NativeCommand::Value(self.agent_snapshot()?));
+                    }
+                    if pm_panel_agentpanel::changes::Action::is_change(
+                        action["type"].as_str().unwrap_or_default(),
+                    ) {
+                        // A Changes card: the window plays, compares, undoes
+                        // or points at what the card it was shown lists.
+                        let cards = pm_panel_agentpanel::changes::publish(
+                            &self.native.facts["agentChanges"],
+                            state.panel.project(),
+                            state
+                                .panel
+                                .session(&thread)
+                                .map_err(|e| format!("{e:?}"))?
+                                .conversation
+                                .values(),
+                        );
+                        let change = pm_panel_agentpanel::changes::Action::read(action, &cards)
+                            .map_err(|e| format!("{e:?}"))?;
+                        drop(state);
+                        self.native
+                            .platform
+                            .push(("agent.changes".into(), change.to_json()));
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
                     if action["type"] == "openMedia" {

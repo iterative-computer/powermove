@@ -8596,7 +8596,7 @@ impl Render for TimelineSurface {
                                 {
                                     paint_with_controls(&op, origin, &tracks_tokens, &tracks_controls, window, cx);
                                 }
-                                if !review.is_empty() || !review.seams.is_empty() {
+                                if !review.is_empty() || !review.seams.is_empty() || looking.focus.is_some() {
                                     for op in pm_panel_timeline::changes::ops(
                                         &frame, &review, &looking, tracks_mode, &tracks_tokens,
                                     ) {
@@ -9163,6 +9163,14 @@ impl TimelineSurface {
             &self.tokens,
         );
         pm_panel_timeline::changes::hit(&ops, x, y)
+    }
+    /// Rings layer `id`'s strip (a Changes card row under the pointer in the
+    /// Agent panel), or none. A repaint only: no frame or row is rebuilt.
+    pub fn focus_layer(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.looking.focus != id {
+            self.looking.focus = id;
+            cx.notify();
+        }
     }
     /// Opens ghost `id` (the playhead goes to its join) or closes the open one.
     fn open_ghost(&mut self, id: Option<String>, cx: &mut Context<Self>) {

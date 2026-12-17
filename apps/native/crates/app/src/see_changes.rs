@@ -20,8 +20,8 @@ use std::sync::Arc;
 /// the layer ids its steps wrote.
 #[derive(Default)]
 pub struct Before {
-    layers: HashMap<String, Value>,
-    touched: HashSet<String>,
+    pub(crate) layers: HashMap<String, Value>,
+    pub(crate) touched: HashSet<String>,
 }
 
 /// The Controller's review state.
@@ -54,7 +54,7 @@ fn num(v: &Value) -> f64 {
 }
 
 /// The open composition's layers as JSON (`pm-mcp`'s shape), in stack order.
-fn layers(p: &Published) -> Vec<Value> {
+pub(crate) fn layers(p: &Published) -> Vec<Value> {
     let Some(root) = p.snapshot.root() else {
         return vec![];
     };

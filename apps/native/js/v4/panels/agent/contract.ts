@@ -11,7 +11,14 @@ export interface Row {
   open: boolean;
   /** An archived step's run: its trace message, how long it worked and
    * whether it was steering (the view folds a finished turn's work). */
-  trace?: { id: string; durationMs: number | null; steering: boolean; stopped?: boolean };
+  trace?: {
+    id: string;
+    durationMs: number | null;
+    steering: boolean;
+    stopped?: boolean;
+    /** The run the work belongs to (its Changes card names it). */
+    runId?: string | null;
+  };
 }
 export type CutKind = "pause" | "filler" | "retake" | "aside" | "other";
 export interface ReviewCut {
@@ -287,7 +294,8 @@ export type Action =
   | { type: "cutPlay"; id: string; side: "before" | "after" }
   | { type: "cutKeep"; ids: string[] }
   | { type: "cutRestore"; id: string }
-  | { type: "loadRows"; direction: "earlier" | "later" | "latest" };
+  | { type: "loadRows"; direction: "earlier" | "later" | "latest" }
+  | ChangesAction;
 export interface Publication {
   generation: number;
   sequence: number;
@@ -299,3 +307,57 @@ export interface AgentModel {
   subscribe(callback: () => void): () => void;
   dispatch(action: Action): Promise<void>;
 }
+
+// ── Changes card (pm-panel-agentpanel/src/changes.rs) ────────────────────
+
+/** One layer an agent turn added, changed or removed. */
+export interface ChangeRow {
+  layerId: string;
+  name: string;
+  kind: "added" | "changed" | "removed";
+  /** The layer's kind (text, video, solid…). */
+  type: string;
+  /** Its swatch: a `colors.labels.*` name, as the timeline colours it. */
+  label: string;
+  /** What changed, in plain words ("Scale 100% → 110%", "Added Blur"). */
+  lines: string[];
+  /** Composition seconds it spans. */
+  from: number;
+  to: number;
+}
+/** One strip of the card's mini timeline. */
+export interface ChangeSpan {
+  layerId: string;
+  from: number;
+  to: number;
+  label: string;
+  /** The turn added or changed it: ringed in accent. */
+  changed: boolean;
+}
+/** What one agent turn changed in the project, read from history. */
+export interface ChangeCard {
+  runId: string;
+  /** The turn's undo step, as Edit ▸ Undo names it. */
+  label: string;
+  rows: ChangeRow[];
+  /** The composition's lanes, top first, as the timeline lays them out. */
+  lanes: ChangeSpan[][];
+  duration: number;
+  state: "applied" | "undone";
+  /** This turn's own Undo (or, undone, its Redo) can still be taken. */
+  canUndo: boolean;
+  canRedo: boolean;
+  /** The viewer is playing its changes, or its Before / After pass. */
+  review?: "playing" | "before" | "after" | null;
+}
+export interface Snapshot {
+  /** The Changes cards of this thread's turns, oldest first. */
+  changes?: ChangeCard[];
+}
+/** A Changes card's actions: play the edited ranges, play them Before then
+ * After, take the turn's step back or forward, and point at a row's layer
+ * on the timeline (`layerId: null`: the pointer left). */
+export type ChangesAction =
+  | { type: "playChanges" | "compareChanges" | "undoTurn" | "redoTurn"; runId: string }
+  | { type: "hoverChange"; runId: string; layerId: string | null };
+

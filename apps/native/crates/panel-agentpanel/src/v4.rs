@@ -109,7 +109,8 @@ impl Window {
                 {
                     trace = json!({"id":row.message,"durationMs":message.value["durationMs"],
                         "steering":message.value["steering"] == true,
-                        "stopped":message.value["stopped"] == true});
+                        "stopped":message.value["stopped"] == true,
+                        "runId":message.value["runId"]});
                 }
                 (
                     format!("history:{}", row.id),

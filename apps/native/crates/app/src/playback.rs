@@ -516,6 +516,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                 let mut playing_now = sample.playing;
                 if let Some(clock) = status.clock {
                     playing_now = v.watch_run(&clock, &sample);
+                    v.flush_change_cards(cx);
                     v.sync_popout(&clock);
                     v.sync_studio_pane_clock(&clock);
                 }

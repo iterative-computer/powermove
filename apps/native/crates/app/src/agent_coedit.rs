@@ -1,10 +1,13 @@
-//! Explicit turn undo, with the user's changes retained after confirmation.
+//! Explicit turn undo, with the user's changes retained after confirmation,
+//! and its Redo. Each Undo or Redo of a turn writes as a writer of its own,
+//! so that one step can later be undone by itself: the turn's Redo (and
+//! after a Redo, its Undo again) is checked for conflicts like the Undo.
 use crate::{
     alert::{Alert, Button},
     session::Controller,
 };
 use gpui::Context;
-use pm_kernel::{Caller, HistoryCall, KernelError, KernelHandle, Reply, Request, Writer};
+use pm_kernel::{Caller, HistoryCall, KernelError, KernelHandle, Origin, Reply, Request, Writer};
 use pm_shell::AgentStatus;
 
 #[derive(Debug, PartialEq)]
@@ -19,8 +22,19 @@ enum UndoResult {
     },
 }
 
+#[cfg(test)]
 fn undo_request(document: u64, writers: &[Writer], label: &str, keep_mine: bool) -> Request {
-    let label = format!("Undo Agent · {label}");
+    step_request(Caller::native(), document, writers, &format!("Undo Agent · {label}"), keep_mine)
+}
+
+fn step_request(
+    caller: Caller,
+    document: u64,
+    writers: &[Writer],
+    label: &str,
+    keep_mine: bool,
+) -> Request {
+    let label = label.to_owned();
     let call = match writers {
         [writer] => HistoryCall::UndoWriter {
             writer: *writer,
@@ -33,7 +47,18 @@ fn undo_request(document: u64, writers: &[Writer], label: &str, keep_mine: bool)
             label,
         },
     };
-    Request::new(Caller::native(), call).with_document(document)
+    Request::new(caller, call).with_document(document)
+}
+
+/// The writer one Undo or Redo of a turn writes as: never the native UI's
+/// own, nor an MCP session's (those count up from 1000).
+fn step_writer() -> Caller {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x7000_0000);
+    Caller::realm(
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        1,
+        Origin::Interface,
+    )
 }
 
 fn undo_result(reply: Option<Reply>) -> UndoResult {
@@ -62,19 +87,31 @@ fn undo_result(reply: Option<Reply>) -> UndoResult {
 async fn undo_turn(
     kernel: &KernelHandle,
     project: &str,
-    document: u64,
-    writers: &[Writer],
-    label: &str,
-    keep_mine: bool,
+    request: Request,
 ) -> UndoResult {
-    let ack = kernel
-        .call(project, undo_request(document, writers, label, keep_mine))
-        .await;
+    let ack = kernel.call(project, request).await;
     undo_result(ack.and_then(Result::ok).map(|ack| ack.reply))
 }
 
+/// What one Undo or Redo takes back: whose steps, for which run (none for
+/// an external client's turn) and the turn's label.
+struct Target {
+    project: String,
+    document: u64,
+    run: Option<String>,
+    writers: Vec<Writer>,
+    label: String,
+}
+
 impl Controller {
+    /// Undo Agent Turn: the latest agent turn.
     pub(crate) fn undo_agent_turn(&mut self, cx: &mut Context<Self>) {
+        self.take_back_turn(None, false, cx);
+    }
+
+    /// Undoes built-in run `run`'s edits (`None`: the latest agent turn's),
+    /// or with `redo`, undoes the step that undid them.
+    pub(crate) fn take_back_turn(&mut self, run: Option<String>, redo: bool, cx: &mut Context<Self>) {
         let project = self.session.as_ref().map(|s| s.project.clone());
         let document = project
             .as_deref()
@@ -83,27 +120,56 @@ impl Controller {
         let Some(version) = self.host.borrow_mut().begin_agent_undo(document) else {
             return;
         };
-        let Some((project, document, turn)) = project
-            .zip(document)
-            .and_then(|(id, doc)| self.mcp.latest_turn(&id, doc).map(|turn| (id, doc, turn)))
-        else {
-            self.finish_agent_undo(
+        let target = project.zip(document).and_then(|(project, document)| {
+            let (run, writers, label) = if redo {
+                let run = run?;
+                let (writer, label) = self.mcp.run_undone(&project, document, &run)?;
+                (Some(run), vec![writer], label)
+            } else {
+                let (run, turn) = match run {
+                    Some(run) => {
+                        let turn = self.mcp.run_turn(&project, document, &run)?;
+                        (Some(run), turn)
+                    }
+                    None => {
+                        let turn = self.mcp.latest_turn(&project, document)?;
+                        (self.mcp.latest_builtin_run(&project, document), turn)
+                    }
+                };
+                let label = turn
+                    .writers
+                    .last()
+                    .map_or("Project edits", |(_, label)| label.as_str())
+                    .to_owned();
+                (run, turn.writers.iter().map(|(writer, _)| *writer).collect(), label)
+            };
+            Some(Target {
+                project,
                 document,
-                version,
-                "Nothing to undo",
-                "This agent turn has no project edits to undo.".into(),
-                false,
-                cx,
-            );
+                run,
+                writers,
+                label,
+            })
+        });
+        let Some(Target {
+            project,
+            document,
+            run,
+            writers,
+            label,
+        }) = target
+        else {
+            let (title, message) = if redo {
+                ("Nothing to redo", "This agent turn has no undone edits to redo.")
+            } else {
+                ("Nothing to undo", "This agent turn has no project edits to undo.")
+            };
+            self.finish_agent_undo(document, version, title, message.into(), false, cx);
             return;
         };
         let (kernel, host) = (self.kernel.clone(), self.mcp.clone());
-        let writers: Vec<_> = turn.writers.iter().map(|(writer, _)| *writer).collect();
-        let label = turn
-            .writers
-            .last()
-            .map_or("Project edits", |(_, label)| label.as_str())
-            .to_owned();
+        let caller = step_writer();
+        let step = format!("{} Agent · {label}", if redo { "Redo" } else { "Undo" });
         cx.spawn(async move |this, cx| {
             let is_pending = |s: &Controller| {
                 s.session
@@ -114,20 +180,26 @@ impl Controller {
                         .is_some_and(|view| view.snapshot.doc_id == document)
                     && s.host.borrow().agent_undo_pending(Some(document), version)
             };
+            let request = |keep_mine| step_request(caller, document, &writers, &step, keep_mine);
             let mut keep_mine = false;
-            let mut result = undo_turn(&kernel, &project, document, &writers, &label, false).await;
+            let mut result = undo_turn(&kernel, &project, request(false)).await;
             if result == UndoResult::Confirm {
                 let answer = this
                     .update(cx, |s, _| {
                         if !is_pending(s) {
                             return None;
                         }
+                        let (question, confirm) = if redo {
+                            ("Redo the rest of this agent turn and keep your changes?", "Keep Mine and Redo Rest")
+                        } else {
+                            ("Undo the rest of this agent turn and keep your changes?", "Keep Mine and Undo Rest")
+                        };
                         Some(
                             Alert::new(
                                 "You've changed things the agent edited.",
-                                "Undo the rest of this agent turn and keep your changes?",
+                                question,
                                 vec![
-                                    Button::new("Keep Mine and Undo Rest", true).default(),
+                                    Button::new(confirm, true).default(),
                                     Button::new("Cancel", false).cancel(),
                                 ],
                             )
@@ -143,14 +215,8 @@ impl Controller {
                 if !keep_mine {
                     let _ = this.update(cx, |s, cx| {
                         if is_pending(s) {
-                            s.finish_agent_undo(
-                                Some(document),
-                                version,
-                                "Undo cancelled",
-                                "Undo cancelled.".into(),
-                                true,
-                                cx,
-                            );
+                            let title = if redo { "Redo cancelled" } else { "Undo cancelled" };
+                            s.finish_agent_undo(Some(document), version, title, format!("{title}."), true, cx);
                         }
                     });
                     return;
@@ -158,13 +224,43 @@ impl Controller {
                 if this.update(cx, |s, _| is_pending(s)).ok() != Some(true) {
                     return;
                 }
-                result = undo_turn(&kernel, &project, document, &writers, &label, true).await;
+                result = undo_turn(&kernel, &project, request(true)).await;
+            }
+            let applied = match result {
+                UndoResult::Applied { changed } => Some(changed),
+                _ => None,
+            };
+            match (applied, redo, run.as_deref()) {
+                (Some(true), true, Some(run)) => {
+                    host.turn_redone(&project, document, run, caller.writer, &label);
+                }
+                (Some(true), false, Some(run)) => {
+                    host.turn_undone(&project, document, run, caller.writer, &label);
+                }
+                (Some(_), false, _) => {
+                    for writer in &writers {
+                        host.forget_turn_writer(&project, document, *writer);
+                    }
+                }
+                _ => {}
             }
             let (title, message, retry) = match result {
-                UndoResult::Applied { changed } => {
-                    for writer in writers {
-                        host.forget_turn_writer(&project, document, writer);
+                UndoResult::Applied { changed: true } if redo => (
+                    "Redone",
+                    if keep_mine {
+                        "Redid the agent's project edits and kept your changes."
+                    } else {
+                        "Redid the agent's project edits."
                     }
+                    .into(),
+                    false,
+                ),
+                UndoResult::Applied { changed: false } if redo => (
+                    "Nothing to redo",
+                    "This agent turn has no undone edits to redo.".into(),
+                    false,
+                ),
+                UndoResult::Applied { changed } => {
                     if changed && keep_mine {
                         (
                             AgentStatus::UNDONE,
@@ -199,6 +295,9 @@ impl Controller {
                 ),
             };
             let _ = this.update(cx, |s, cx| {
+                if let Some(run) = &run {
+                    s.change_card_settled(run, cx);
+                }
                 if is_pending(s) {
                     s.finish_agent_undo(Some(document), version, title, message, retry, cx);
                 }
@@ -528,7 +627,10 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
-    use super::{Caller, KernelError, Reply, Request, UndoResult, Writer, undo_request, undo_result};
+    use super::{
+        Caller, KernelError, Reply, Request, UndoResult, Writer, step_request, step_writer,
+        undo_request, undo_result,
+    };
     use crate::{
         mcp::{Host, Tools},
         parity_tests::{Desk, project},
@@ -638,6 +740,125 @@ mod tests {
         assert!(host.latest_turn(project, document + 1).is_none());
         let layers: Vec<_> = desk.layers().into_iter().map(|layer| layer.id).collect();
         assert_eq!(layers, ["external", "base"]);
+    }
+
+    #[test]
+    fn an_earlier_runs_card_undoes_and_redoes_its_own_step_while_a_later_run_stays() {
+        let profile = tempfile::tempdir().unwrap();
+        let desk = Desk::new(project(vec![json!({
+            "id":"base", "name":"Base", "type":"shape", "from":0, "dur":2, "on":true,
+            "d":{"shape":"rect", "w":10, "h":10}
+        })]));
+        let kernel = desk.kernel();
+        let project = &desk.session.project;
+        let document = desk.published().snapshot.doc_id;
+        let host = Host::new(kernel.clone(), profile.path().to_owned());
+        let _changes = host.attach_window(1);
+        host.bind_window(1, Some(desk.session.clone()));
+        let tools = Tools::new(host.clone(), profile.path().join("exports"));
+        let run = Arc::new(std::sync::Mutex::new(String::from("run-1")));
+        let granted = run.clone();
+        tools.automation.lock().unwrap().agent_grants = Some(Arc::new(move |_| {
+            Some((granted.lock().unwrap().clone(), "project".into()))
+        }));
+        let turn = |id: &str, layer: &str| {
+            *run.lock().unwrap() = id.into();
+            host.begin_builtin_turn(project, id);
+            let mut client = tools.connect();
+            client.bind_agent_run(id);
+            client.dispatch("start_session", &json!({"prompt":"Test turn"})).unwrap();
+            client
+                .dispatch(
+                    "apply_commands",
+                    &json!({"commands": [{"type": "add_layer", "id": layer, "layerType": "solid"}]}),
+                )
+                .unwrap();
+            client.dispatch("finish_session", &json!({"commit":true})).unwrap();
+            host.finish_builtin_turn(project, document);
+        };
+        let ids = || desk.layers().into_iter().map(|layer| layer.id).collect::<Vec<_>>();
+        let step = |caller: Caller, writers: &[Writer], label: &str| {
+            let request = step_request(caller, document, writers, label, false);
+            undo_result(Some(kernel.call_blocking(project, request).unwrap().reply))
+        };
+        turn("run-1", "wash");
+        turn("run-2", "title");
+        assert_eq!(host.latest_builtin_run(project, document).as_deref(), Some("run-2"));
+        let first = host.run_turn(project, document, "run-1").expect("an earlier run keeps its writers");
+        let writers: Vec<Writer> = first.writers.iter().map(|(w, _)| *w).collect();
+
+        let undo = step_writer();
+        assert_eq!(step(undo, &writers, "Undo Agent · first"), UndoResult::Applied { changed: true });
+        host.turn_undone(project, document, "run-1", undo.writer, "first");
+        assert!(host.run_turn(project, document, "run-1").is_none());
+        assert!(host.run_turn(project, document, "run-2").is_some(), "the later run is untouched");
+        assert!(!ids().contains(&"wash".to_owned()) && ids().contains(&"title".to_owned()));
+
+        let (undo_writer, label) = host.run_undone(project, document, "run-1").unwrap();
+        assert_eq!((undo_writer, label.as_str()), (undo.writer, "first"));
+        let redo = step_writer();
+        assert_ne!(redo.writer, undo.writer, "each step writes as its own writer");
+        assert_eq!(step(redo, &[undo_writer], "Redo Agent · first"), UndoResult::Applied { changed: true });
+        host.turn_redone(project, document, "run-1", redo.writer, "first");
+        assert!(ids().contains(&"wash".to_owned()) && ids().contains(&"title".to_owned()));
+        assert!(host.run_undone(project, document, "run-1").is_none());
+        let again = host.run_turn(project, document, "run-1").unwrap();
+        assert_eq!(again.writers.iter().map(|(w, _)| *w).collect::<Vec<_>>(), [redo.writer]);
+        assert_eq!(
+            step(step_writer(), &[redo.writer], "Undo Agent · first"),
+            UndoResult::Applied { changed: true },
+            "after a Redo, its Undo takes the redone step back"
+        );
+        assert!(!ids().contains(&"wash".to_owned()));
+        assert!(ids().contains(&"title".to_owned()), "never another run's edits");
+    }
+
+    #[test]
+    fn a_turns_card_reads_its_changes_from_history() {
+        let profile = tempfile::tempdir().unwrap();
+        let desk = Desk::new(project(vec![json!({
+            "id":"base", "name":"Base", "type":"shape", "from":0, "dur":2, "on":true,
+            "d":{"shape":"rect", "w":10, "h":10}
+        })]));
+        let kernel = desk.kernel();
+        let project = &desk.session.project;
+        let document = desk.published().snapshot.doc_id;
+        let host = Host::new(kernel.clone(), profile.path().to_owned());
+        let _changes = host.attach_window(1);
+        host.bind_window(1, Some(desk.session.clone()));
+        let tools = Tools::new(host.clone(), profile.path().join("exports"));
+        tools.automation.lock().unwrap().agent_grants =
+            Some(Arc::new(|_| Some(("run-1".into(), "project".into()))));
+        host.begin_builtin_turn(project, "run-1");
+        let mut client = tools.connect();
+        client.bind_agent_run("run-1");
+        client.dispatch("start_session", &json!({"prompt":"Test turn"})).unwrap();
+        client
+            .dispatch(
+                "apply_commands",
+                &json!({"commands": [{"type": "add_layer", "id": "wash", "layerType": "solid", "name": "Warm wash"}]}),
+            )
+            .unwrap();
+        client.dispatch("finish_session", &json!({"commit":true})).unwrap();
+        host.finish_builtin_turn(project, document);
+        let turn = host.run_turn(project, document, "run-1").unwrap();
+        let writers: Vec<Writer> = turn.writers.iter().map(|(w, _)| *w).collect();
+        let p = desk.published();
+        let before =
+            crate::see_changes::read_before(&kernel, project, &p.snapshot.render_comp(), &writers).unwrap();
+        let card = crate::agent_changes::card(
+            "run-1",
+            &turn.writers.last().unwrap().1,
+            &crate::see_changes::layers(&p),
+            &before,
+            &Default::default(),
+        )
+        .expect("the turn changed the project");
+        assert_eq!(card.rows.len(), 1, "{:?}", card.rows);
+        assert_eq!(card.rows[0].layer_id, "wash");
+        assert_eq!(card.rows[0].name, "Warm wash");
+        assert_eq!(card.rows[0].kind, pm_panel_agentpanel::changes::Kind::Added);
+        assert_eq!(card.rows[0].label, "violet", "a solid's swatch");
     }
 
     #[test]

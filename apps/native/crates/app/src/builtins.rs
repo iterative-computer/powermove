@@ -1199,6 +1199,7 @@ impl Controller {
         // Read from the interface fact synced from the shell, never the shell
         // itself: facts are built while the shell may be mid-update.
         facts["agentStarters"] = self.builtins.interface_mods["agentStarters"].clone();
+        facts["agentChanges"] = self.agent_changes.fact();
         facts["vectorEdit"] = vector_edit;
         facts["vectorGhosts"] = vector_ghosts;
         (facts, io)
@@ -2422,6 +2423,10 @@ impl Controller {
             if let Some((session, document)) = self.session.as_ref().zip(undo_document) {
                 self.mcp.finish_builtin_turn(&session.project, document);
             }
+            self.agent_turn_ended(cx);
+        }
+        if working && !was_working {
+            self.end_changes_pass();
         }
         let undo_available = self.session.as_ref().zip(undo_document)
             .is_some_and(|(session, document)| self.mcp.latest_turn(&session.project, document).is_some());
@@ -4857,6 +4862,10 @@ impl Controller {
                 }
                 "agent.cut" => {
                     self.cut_action(&request.input, cx);
+                    Ok(Value::Null)
+                }
+                "agent.changes" => {
+                    self.changes_action(&request.input, cx);
                     Ok(Value::Null)
                 }
                 "agent.open" => {
