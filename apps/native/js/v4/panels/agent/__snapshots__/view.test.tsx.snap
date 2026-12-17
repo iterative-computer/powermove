@@ -47710,9 +47710,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "lineHeight": {
             "token": "typography.reading_leading",
           },
-          "overflow": "hidden",
-          "textOverflow": "ellipsis",
-          "whiteSpace": "nowrap",
+          "minWidth": 0,
         },
       },
       "text": "",
@@ -51292,9 +51290,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "lineHeight": {
             "token": "typography.reading_leading",
           },
-          "overflow": "hidden",
-          "textOverflow": "ellipsis",
-          "whiteSpace": "nowrap",
+          "minWidth": 0,
         },
       },
       "text": "",
