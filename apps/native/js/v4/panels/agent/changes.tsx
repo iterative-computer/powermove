@@ -68,8 +68,7 @@ function runsOf(m: Message): string[] {
     return typeof run === "string" && run ? [run] : [];
   });
 }
-/** The runs an entry's work came from, oldest first. */
-export function entryRuns(e: Entry): string[] {
+function entryRuns(e: Entry): string[] {
   const any = e as Entry & { items?: Message[]; message?: Message };
   return [...(any.items ?? []), ...(any.message ? [any.message] : [])].flatMap(runsOf);
 }

@@ -144,19 +144,14 @@ test("a lane is its gaps and strips in proportion, overlaps clipped to the compo
   expect(parts.reduce((s, p) => s + p.seconds, 0)).toBe(20);
 });
 
-test("a stopped turn whose edits are still in the project offers Undo It beside Resume (PMV-11)", async () => {
+test("a stopped turn whose edits are still in the project offers one Undo, the card's (PMV-11)", async () => {
   const rows = changesRows().slice(0, 5);
   rows[4] = { ...rows[4]!, trace: { ...rows[4]!.trace!, stopped: true } } as (typeof rows)[number];
   const p = withRows(rows);
   p.snapshot.changes = changesCards();
-  const { root, actions } = await show(p);
+  const { root } = await show(p);
   expect(has(root, "Resume")).toBe(true);
-  await root.drive(byLabel(root, "Undo It").id, "click");
-  expect(actions.at(-1)).toEqual({ type: "undoTurn", runId: "run-2" });
+  const undos = nodes(root).flatMap((n: any) => (/^Undo( It)?$/.test(String(n.props.label)) ? [n.props.label] : []));
+  expect(undos).toEqual(["Undo"]);
   root.dispose();
-  p.snapshot.changes = changesCards().map((c) => ({ ...c, state: "undone" as const, canUndo: false }));
-  const again = await show(p);
-  expect(has(again.root, "Resume")).toBe(true);
-  expect(has(again.root, "Undo It")).toBe(false);
-  again.root.dispose();
 });
