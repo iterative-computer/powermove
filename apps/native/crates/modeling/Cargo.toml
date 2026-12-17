@@ -1,12 +1,13 @@
 [package]
 name = "pm-modeling"
-description = "Bounded procedural solids and spatial inspection for Studio scripts"
+description = "Powermove procedural modeling and mesh inspection"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
 [dependencies]
-sculta-core = { git = "https://github.com/wrong-nebula/sculta.git", rev = "bdf85539a2b458ba50e2acd92ec8a15d3bbc048b" }
+glam = "0.30"
+png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

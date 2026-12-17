@@ -1,25 +1,12 @@
-//! Typed operations only. No Sculta language evaluator, external paths or I/O.
-use sculta_core::{
-    EdgeSelector, FaceSelector, MeshInvariants, PolyMesh,
-    boolean::{self, BoolOp},
-    math::Vec3,
-    ops, primitives as prim,
+//! Typed modeling recipes, evaluated entirely in Studio space.
+use crate::{
+    MAX, Result, V, boolean, edit,
+    generate::{self, Profile},
+    mesh::{Builder, Mesh},
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
-
-type Result<T> = std::result::Result<T, String>;
+use std::f64::consts::{PI, TAU};
 type Point = [f64; 3];
-type Profile = Vec<(f64, f64)>;
-const MAX: usize = 8192;
-
-// Powermove is Y-up. Rotate into the kernel's right-handed Z-up space.
-pub fn kernel([x, y, z]: Point) -> Vec3 {
-    Vec3::new(x, -z, y)
-}
-pub fn studio(p: Vec3) -> Point {
-    [p.x, p.z, -p.y]
-}
 fn segments() -> usize {
     32
 }
@@ -73,61 +60,6 @@ enum Shape {
     },
 }
 
-impl Shape {
-    fn make(&self, id: u32) -> Result<PolyMesh> {
-        let m = match self {
-            Self::Box { size: [x, y, z] } => {
-                prim::make_box(positive(*x)?, positive(*z)?, positive(*y)?, id)
-            }
-            Self::Cylinder {
-                radius,
-                height,
-                segments,
-            } => prim::make_cylinder(
-                positive(*radius)?,
-                positive(*height)?,
-                count(*segments)?,
-                id,
-            ),
-            Self::Sphere { radius, segments } => prim::make_sphere(
-                positive(*radius)?,
-                count(*segments)?,
-                (*segments / 2).max(3),
-                id,
-            ),
-            Self::Revolve { profile, segments } if profile.len() <= 64 => {
-                prim::make_revolve(profile, count(*segments)?, id)?
-            }
-            Self::Loft { sections }
-                if sections.len() <= 32 && sections.iter().all(|(_, p)| p.len() <= 64) =>
-            {
-                prim::make_loft(sections, 32, id)?
-            }
-            Self::Sweep { profile, path } if profile.len() <= 64 && path.len() <= 64 => {
-                prim::make_sweep(
-                    profile,
-                    &path.iter().copied().map(kernel).collect::<Vec<_>>(),
-                    false,
-                    id,
-                )?
-            }
-            Self::Tube {
-                radius,
-                path,
-                segments,
-            } if path.len() <= 64 => prim::make_tube(
-                &path.iter().copied().map(kernel).collect::<Vec<_>>(),
-                positive(*radius)?,
-                count(*segments)?,
-                false,
-                id,
-            )?,
-            _ => return Err("use at most 64 points and 32 loft sections".into()),
-        };
-        budget(&m)?;
-        Ok(m)
-    }
-}
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 enum Op {
@@ -178,29 +110,10 @@ fn one() -> usize {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum Mode {
+pub enum Mode {
     Cut,
     Union,
     Intersect,
-}
-
-fn budget(m: &PolyMesh) -> Result<()> {
-    if m.faces.is_empty()
-        || m.verts.len() > MAX
-        || m.faces
-            .iter()
-            .map(|f| f.verts.len().saturating_sub(2))
-            .sum::<usize>()
-            > MAX
-        || m.verts.iter().any(|v| {
-            v.to_array()
-                .iter()
-                .any(|x| !x.is_finite() || x.abs() > 100000.)
-        })
-    {
-        return Err("empty solid or geometry outside 8192 triangles / ±100000 units".into());
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -210,154 +123,163 @@ pub struct Solid {
     #[serde(default)]
     ops: Vec<Op>,
     #[serde(default)]
-    unwrap: bool,
+    pub unwrap: bool,
     #[serde(default)]
-    smooth: Option<f64>,
+    pub smooth: Option<f64>,
 }
 
-impl Op {
-    fn apply(&self, m: &PolyMesh, id: u32, warnings: &mut Vec<String>) -> Result<PolyMesh> {
-        let result = match self {
-            Op::Bevel {
-                edges,
-                width,
+impl Shape {
+    fn make(&self) -> Result<Mesh> {
+        let m = match self {
+            Shape::Box { size } => {
+                for &v in size {
+                    positive(v)?;
+                }
+                generate::cuboid(V::from(*size), "all", 0., 1)?
+            }
+            Shape::Cylinder {
+                radius,
+                height,
                 segments,
             } => {
-                if !(1..=8).contains(segments) || m.faces.len() > 2048 {
-                    return Err("bevel requires 1..8 segments and at most 2048 faces".into());
-                }
-                let (mesh, warning) = ops::bevel_edges_with_warning(
-                    m,
-                    &EdgeSelector::parse_simple(edges)?,
-                    positive(*width)?,
-                    *segments,
-                    id,
-                )?;
-                warnings.extend(warning);
-                mesh
+                let r = positive(*radius)?;
+                let h = positive(*height)? * 0.5;
+                generate::revolve(&vec![(r, -h), (r, h)], count(*segments)?)?
             }
-            Op::Inset {
-                faces,
-                amount,
-                depth,
-            } => ops::inset_faces(
-                m,
-                &FaceSelector::parse_simple(faces)?,
-                positive(*amount)?,
-                *depth,
-                id,
+            Shape::Sphere { radius, segments } => {
+                let r = positive(*radius)?;
+                let n = count(*segments)?;
+                let rows = (n / 2).max(3);
+                let profile = (0..=rows)
+                    .map(|i| {
+                        let a = PI * i as f64 / rows as f64;
+                        (
+                            if i == 0 || i == rows { 0. } else { r * a.sin() },
+                            -r * a.cos(),
+                        )
+                    })
+                    .collect();
+                generate::revolve(&profile, n)?
+            }
+            Shape::Revolve { profile, segments } => generate::revolve(profile, count(*segments)?)?,
+            Shape::Loft { sections } => generate::loft(sections)?,
+            Shape::Sweep { profile, path } => generate::sweep(profile, path, 64)?,
+            Shape::Tube {
+                path,
+                radius,
+                segments,
+            } => generate::sweep(
+                &generate::circle(positive(*radius)?, count(*segments)?),
+                path,
+                96,
             )?,
-            Op::Extrude { faces, distance } => {
-                ops::extrude_faces(m, &FaceSelector::parse_simple(faces)?, *distance, None, id)?
-            }
-            Op::Shell {
-                thickness,
-                open_top,
-            } => ops::shell_solid(m, positive(*thickness)?, *open_top, id)?,
-            Op::Boolean {
-                mode,
-                tool,
-                at,
-                rotation: [x, y, z],
-            } => {
-                let mut cutter = tool.make(id)?;
-                if cutter.faces.len().saturating_mul(m.faces.len()) > 2_000_000 {
-                    return Err("boolean pair too complex".into());
-                }
-                cutter.rotate_deg(*x, -*z, *y);
-                cutter.translate(kernel(*at));
-                let kind = match mode {
-                    Mode::Cut => BoolOp::Difference,
-                    Mode::Union => BoolOp::Union,
-                    Mode::Intersect => BoolOp::Intersect,
-                };
-                let (mesh, nudges) = boolean::with_tool_nudge_report(|| {
-                    boolean::boolean_op(m, &cutter, kind, None, id)
-                })?;
-                if nudges.iter().any(|n| n.kind.perturbs_result()) {
-                    return Err("approximate boolean rejected; adjust the tool offset".into());
-                }
-                mesh
-            }
-            Op::Array { count, step } => {
-                if !(1..=128).contains(count) {
-                    return Err("array count must be 1..128".into());
-                }
-                ops::array_linear_bounded(m, *count, kernel(*step), false, MAX, id)?
-            }
-            Op::Radial { count, radius } => {
-                if !(1..=128).contains(count) {
-                    return Err("radial count must be 1..128".into());
-                }
-                ops::array_radial_ex_bounded(m, *count, positive(*radius)?, 'z', false, MAX, id)?
-            }
-            Op::Subdivide => ops::subsurf_catmull_clark(m, 1, id),
-            Op::Simplify { ratio } => ops::decimate_mesh(m, *ratio, None, id)?,
         };
-        budget(&result)?;
-        Ok(result)
+        m.budget()?;
+        Ok(m)
     }
 }
-
+fn pattern(m: &Mesh, n: usize, step: V, radial: bool) -> Result<Mesh> {
+    if !(1..=128).contains(&n) || n * m.faces.iter().map(|f| f.len() - 2).sum::<usize>() > MAX {
+        return Err("pattern requires 1..128 copies within the triangle budget".into());
+    }
+    let mut b = Builder::default();
+    for i in 0..n {
+        let a = i as f64;
+        let rot = glam::DQuat::from_rotation_y(a * TAU / n as f64);
+        for f in &m.faces {
+            b.face(f.iter().map(|&j| {
+                if radial {
+                    rot * (m.p[j] + step)
+                } else {
+                    m.p[j] + step * a
+                }
+            }))
+        }
+    }
+    Ok(b.mesh)
+}
 impl Solid {
-    pub fn compile(&self, warnings: &mut Vec<String>) -> Result<(PolyMesh, MeshInvariants)> {
+    pub fn compile(&self, warnings: &mut Vec<String>) -> Result<Mesh> {
         if self.ops.len() > 24 {
             return Err("at most 24 modifiers".into());
         }
-        let mut m = self.shape.make(1)?;
+        if self.smooth.is_some_and(|a| !(0.0..=180.).contains(&a)) {
+            return Err("smooth angle must be 0..180 degrees".into());
+        }
+        let mut m = self.shape.make()?;
         for (index, op) in self.ops.iter().enumerate() {
-            m = op
-                .apply(&m, index as u32 + 2, warnings)
-                .map_err(|e| format!("modifier {}: {e}", index + 1))?;
-        }
-        let facts = MeshInvariants::compute(&m);
-        if !facts.is_valid_solid() || facts.degenerate_faces != 0 {
-            return Err(format!("invalid solid: {}", facts.summary_line("result")));
-        }
-        if !matches!(
-            boolean::check_self_intersections(&m, 2_000_000),
-            boolean::OverlapCheck::Clear
-        ) {
-            return Err("self-intersection detected or validation budget exceeded".into());
-        }
-        if let Some(angle) = self.smooth {
-            if !(0.0..=180.).contains(&angle) {
-                return Err("smooth angle must be 0..180 degrees".into());
+            let apply = || -> Result<Mesh> {
+                match op {
+                    Op::Bevel {
+                        edges,
+                        width,
+                        segments,
+                    } => {
+                        if !matches!(
+                            edges.as_str(),
+                            "vertical"
+                                | "horizontal"
+                                | "all"
+                                | "sharp"
+                                | "seam"
+                                | "top_rim"
+                                | "bottom_rim"
+                                | "outer_rim"
+                        ) || !(1..=8).contains(segments)
+                        {
+                            return Err("invalid bevel selection or segment count".into());
+                        }
+                        let r = positive(*width)?;
+                        if index == 0
+                            && let Shape::Box { size } = self.shape
+                        {
+                            return generate::cuboid(size.into(), edges, r, *segments);
+                        }
+                        boolean::bevel(&m, edges, r, *segments)
+                    }
+                    Op::Inset {
+                        faces,
+                        amount,
+                        depth,
+                    } => edit::relief(&m, faces, positive(*amount)?, *depth),
+                    Op::Extrude { faces, distance } => edit::relief(&m, faces, 0., *distance),
+                    Op::Shell {
+                        thickness,
+                        open_top,
+                    } => edit::shell(&m, positive(*thickness)?, *open_top),
+                    Op::Boolean {
+                        mode,
+                        tool,
+                        at,
+                        rotation,
+                    } => {
+                        let mut cutter = tool.make()?;
+                        let [x, y, z] = rotation.map(f64::to_radians);
+                        let rot = glam::DQuat::from_euler(glam::EulerRot::ZYX, z, y, x);
+                        for p in &mut cutter.p {
+                            *p = rot * *p + V::from(*at)
+                        }
+                        cutter.budget()?;
+                        boolean::combine(&m, &cutter, mode)
+                    }
+                    Op::Array { count, step } => pattern(&m, *count, V::from(*step), false),
+                    Op::Radial { count, radius } => {
+                        pattern(&m, *count, V::X * positive(*radius)?, true)
+                    }
+                    Op::Subdivide => edit::subdivide(&m),
+                    Op::Simplify { ratio } => edit::simplify(&m, *ratio),
+                }
+            };
+            let next = apply().map_err(|e| format!("modifier {}: {e}", index + 1))?;
+            next.budget()?;
+            if let Op::Simplify { ratio } = op {
+                let target = m.faces.iter().map(|f| f.len() - 2).sum::<usize>() as f64 * ratio;
+                if next.faces.len() as f64 > target + 1. {
+                    warnings.push("simplification stopped to preserve topology".into())
+                }
             }
-            m.smooth_angle_deg = Some(angle);
+            m = next;
         }
-        if self.unwrap {
-            sculta_core::uv::unwrap_lscm(&mut m, 60., 0.01)?;
-        }
-        Ok((m, facts))
+        Ok(m)
     }
-}
-
-// Split face corners so hard edges and UV seams survive the indexed mesh bridge.
-pub fn source(m: &PolyMesh) -> Value {
-    let normals = m.compute_corner_normals();
-    let mut positions = vec![];
-    let mut shading = vec![];
-    let mut indices = vec![];
-    let mut uvs = vec![];
-    for (i, face) in m.faces.iter().enumerate() {
-        let start = positions.len() / 3;
-        for &vertex in &face.verts {
-            positions.extend(studio(m.verts[vertex]));
-        }
-        for &n in &normals[i] {
-            shading.extend(studio(n).map(|x| x.clamp(-1., 1.)));
-        }
-        for uv in &face.uvs {
-            uvs.extend_from_slice(uv);
-        }
-        for tri in m.triangulate_face_corners(i) {
-            indices.extend(tri.map(|j| start + j));
-        }
-    }
-    let mut mesh = json!({"positions":positions,"normals":shading,"indices":indices});
-    if !uvs.is_empty() {
-        mesh["uvs"] = json!(uvs);
-    }
-    json!({"mesh":mesh})
 }
