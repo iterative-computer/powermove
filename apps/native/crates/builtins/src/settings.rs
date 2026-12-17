@@ -11,6 +11,8 @@ use pm_kernel::{
 };
 use serde_json::{Value, json};
 
+const REDUCE_MOTION: &str = "interface.reduceMotion";
+
 /// The shipped composition size presets (v1.2.0 `RESOLUTION_PRESETS`).
 /// Settings ▸ Project ▸ Export defaults: (row id, field, label, detail).
 const EXPORT_ROWS: [(&str, &str, &str, &str); 8] = [
@@ -117,6 +119,9 @@ impl Backend {
             rows.extend(provider_rows(&self.native.facts["provider"]));
         }
         rows.extend(agent_client_rows(&self.native.facts["agentClients"]));
+        let on = self.kernel.state().settings.get("agentUserMcpServers")
+            == Some(&pm_model::Value::Bool(true));
+        rows.push(user_mcp_row(on, &self.native.facts["userMcp"]));
         rows
     }
     /// Settings › Providers: three providers, each for its harness (the
@@ -148,8 +153,21 @@ impl Backend {
                 Some(pm_agents::account::Download::Failed(_))
             )
         };
+        // A sign-in waiting on the browser keeps its page one click away.
+        let sign_in_page = |mut row: Value, status: &pm_agents::account::Status, open: &str| {
+            if status.sign_in_url.is_some() {
+                row["secondaryAction"] = json!(open);
+                row["secondaryActionLabel"] = json!("Open Sign-In Page");
+            }
+            row
+        };
         let mut rows = self.powermove_provider_rows(&row, &action);
         let accounts = self.native.agent_link.accounts();
+        // Signed out, whether the person's own CLI has signed in since.
+        if let Some(accounts) = &accounts {
+            accounts.recheck_import(Provider::Chatgpt);
+            accounts.recheck_import(Provider::Claude);
+        }
         // OpenAI: Sign in with ChatGPT (Codex's sign-in) or an API key, in
         // Codex's own Keychain item.
         const OPENAI: &str = "OpenAI (Codex)";
@@ -178,8 +196,12 @@ impl Backend {
                     let mut r = action(
                         row("openai-key", OPENAI, "API key"),
                         "providers.openai.sign-out",
-                        "Remove",
-                        format!("Added. {both}"),
+                        if status.shared { "Stop Using" } else { "Remove" },
+                        if status.shared {
+                            format!("Added in Codex on this Mac, and shared with it. {both}")
+                        } else {
+                            format!("Added. {both}")
+                        },
                     );
                     // Codex never hands out the key: the sign-in it was
                     // added under stands for it (a new key moves it on).
@@ -191,15 +213,18 @@ impl Backend {
                         .flatten()
                         .collect::<Vec<_>>()
                         .join(" · ");
-                    let detail = if name.is_empty() {
-                        format!("Signed in. {both}")
+                    let who = if name.is_empty() { String::new() } else { format!(" as {name}") };
+                    let detail = if status.shared {
+                        format!("Signed in{who}, shared with Codex on this Mac. {both}")
                     } else {
-                        format!("Signed in as {name}. {both}")
+                        format!("Signed in{who}. {both}")
                     };
+                    // A shared login is let go of, never signed out: that
+                    // would sign Codex out on this Mac too.
                     let mut r = action(
                         row("openai", OPENAI, "Sign in with ChatGPT"),
                         "providers.openai.sign-out",
-                        "Sign Out",
+                        if status.shared { "Stop Using" } else { "Sign Out" },
                         detail,
                     );
                     r["target"] = json!(name);
@@ -212,12 +237,27 @@ impl Backend {
                     ));
                 }
             }
-            Some((State::Connecting, status)) => rows.push(downloading(
+            Some((State::Connecting, status)) => rows.push(sign_in_page(
+                downloading(
+                    action(
+                        row("openai", OPENAI, "Sign in with ChatGPT"),
+                        "providers.openai.cancel",
+                        "Cancel",
+                        status.detail.clone().unwrap_or_else(|| "Finish signing in in your browser.".into()),
+                    ),
+                    status,
+                ),
+                status,
+                "providers.openai.open-sign-in",
+            )),
+            // A saved sign-in whose Codex is downloading again: its bar and
+            // Cancel, the sign-in untouched.
+            Some((State::Checking, status)) if status.download.is_some() => rows.push(downloading(
                 action(
                     row("openai", OPENAI, "Sign in with ChatGPT"),
-                    "providers.openai.sign-out",
+                    "providers.openai.cancel",
                     "Cancel",
-                    status.detail.clone().unwrap_or_else(|| "Finish signing in in your browser.".into()),
+                    status.detail.clone().unwrap_or_default(),
                 ),
                 status,
             )),
@@ -227,25 +267,43 @@ impl Backend {
                 rows.push(r);
             }
             _ => {
-                let retry = openai.as_ref().is_some_and(failed);
+                // A fault (a saved sign-in whose Codex couldn't come back,
+                // say) is no sign-out: it says what happened beside Try Again.
+                let fault = openai.as_ref().is_some_and(|s| s.state == State::Unavailable);
+                let retry = fault || openai.as_ref().is_some_and(failed);
+                let importable = openai.as_ref().is_some_and(|s| s.importable && !fault);
                 let detail = openai.and_then(|s| s.detail);
                 let detail = match (retry, detail) {
                     (true, Some(d)) => d,
                     (_, None) => format!("Signed out. {both}"),
                     (_, Some(d)) => format!("Signed out. {d}"),
                 };
+                // The person's own Codex is signed in: one click uses it.
+                if importable {
+                    rows.push(action(
+                        row("openai-import", OPENAI, "Use your existing Codex login"),
+                        "providers.openai.import",
+                        "Use Login",
+                        "Codex is signed in on this Mac. Powermove can share its login, so you don’t sign in again.".into(),
+                    ));
+                }
                 rows.push(action(
                     row("openai", OPENAI, "Sign in with ChatGPT"),
-                    "providers.openai.sign-in",
+                    // A fault asks Codex again (a saved sign-in's runtime
+                    // comes back); a sign-in that failed starts again.
+                    if fault { "providers.openai.retry" } else { "providers.openai.sign-in" },
                     if retry { "Try Again" } else { "Sign In…" },
                     detail,
                 ));
-                rows.push(action(
-                    row("openai-key", OPENAI, "API key"),
-                    "providers.openai.key",
-                    "Add Key…",
-                    format!("Not added. {both}"),
-                ));
+                // A fault can't say whether a key is saved: only Codex can.
+                if !fault {
+                    rows.push(action(
+                        row("openai-key", OPENAI, "API key"),
+                        "providers.openai.key",
+                        "Add Key…",
+                        format!("Not added. {both}"),
+                    ));
+                }
             }
         }
         // Anthropic: Claude Code's own sign-in, or an API key it runs on
@@ -257,23 +315,33 @@ impl Backend {
             let who = [claude.email.clone(), claude.plan.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
             let r = match claude.state {
                 State::Connected => {
+                    // What didn't finish (Sign In Again, its models) reads
+                    // after who is signed in.
+                    let detail = claude.detail.as_deref().map_or_else(String::new, |d| format!(" {d}"));
+                    let shared = if claude.shared { ", shared with Claude Code on this Mac" } else { "" };
+                    // A shared login is let go of, never signed out: that
+                    // would sign Claude Code out on this Mac too.
                     let mut r = action(
                         row("claude", ANTHROPIC, "Sign in with Claude"),
                         "providers.claude.sign-out",
-                        "Sign Out",
-                        format!("Signed in as {who}. {terms}"),
+                        if claude.shared { "Stop Using" } else { "Sign Out" },
+                        format!("Signed in as {who}{shared}. {terms}{detail}"),
                     );
                     r["target"] = json!(who);
                     r
                 }
-                State::Connecting => downloading(
-                    action(
-                        row("claude", ANTHROPIC, "Sign in with Claude"),
-                        "providers.claude.sign-out",
-                        "Cancel",
-                        claude.detail.clone().unwrap_or_default(),
+                State::Connecting => sign_in_page(
+                    downloading(
+                        action(
+                            row("claude", ANTHROPIC, "Sign in with Claude"),
+                            "providers.claude.cancel",
+                            "Cancel",
+                            claude.detail.clone().unwrap_or_default(),
+                        ),
+                        &claude,
                     ),
                     &claude,
+                    "providers.claude.open-sign-in",
                 ),
                 State::Disconnected if failed(&claude) => action(
                     row("claude", ANTHROPIC, "Sign in with Claude"),
@@ -293,21 +361,39 @@ impl Backend {
                         detail,
                     )
                 }
+                State::Checking if claude.download.is_some() => downloading(
+                    action(
+                        row("claude", ANTHROPIC, "Sign in with Claude"),
+                        "providers.claude.cancel",
+                        "Cancel",
+                        claude.detail.clone().unwrap_or_default(),
+                    ),
+                    &claude,
+                ),
                 State::Checking => {
                     let mut r = row("claude", ANTHROPIC, "Sign in with Claude");
                     r["value"] = json!("Checking…");
                     r["detail"] = json!(terms);
                     r
                 }
-                // What went wrong reads under the title, and signing in
-                // again is at hand.
+                // What went wrong reads under the title (never "signed
+                // out": the runtime didn't say so), and Try Again is at hand.
                 State::Unavailable => action(
                     row("claude", ANTHROPIC, "Sign in with Claude"),
-                    "providers.claude.sign-in",
-                    "Sign In…",
+                    "providers.claude.retry",
+                    "Try Again",
                     format!("{} {terms}", claude.detail.clone().unwrap_or_default()).trim().to_owned(),
                 ),
             };
+            // The person's own Claude Code is signed in: one click uses it.
+            if claude.state == State::Disconnected && claude.importable {
+                rows.push(action(
+                    row("claude-import", ANTHROPIC, "Use your existing Claude Code login"),
+                    "providers.claude.import",
+                    "Use Login",
+                    "Claude Code is signed in on this Mac. Powermove can share its login, so you don’t sign in again.".into(),
+                ));
+            }
             rows.push(r);
             let key = accounts.anthropic();
             let used = "Used by Claude Code while signed out of Claude.";
@@ -420,6 +506,18 @@ impl Backend {
         }
         vec![row]
     }
+    /// Settings › General › Interface: this Mac's choice, shown with or
+    /// without a project. Off until turned on.
+    pub(crate) fn interface_rows(&mut self) -> Vec<Value> {
+        let on = self.native.facts["reduceInterfaceMotion"] == true;
+        let mut row = json!({"id":REDUCE_MOTION,"section":"general","group":"Interface",
+            "label":"Reduce Interface Motion","control":"switch","value":on,
+            "detail":"Turn off animations in Powermove’s interface. Your projects and their playback don’t change."});
+        if let Ok(fields) = self.fields(&json!([REDUCE_MOTION])) {
+            row["binding"] = fields[REDUCE_MOTION].clone();
+        }
+        vec![row]
+    }
     fn subscription_rows(&self) -> Vec<Value> {
         let aerolite = aerolite_subscription_row(&self.native.facts["cloud"]);
         let Some(accounts) = self.native.agent_link.accounts() else {
@@ -443,7 +541,7 @@ impl Backend {
                             "label":name,"target":target});
                         let (action, label) = match status.state {
                             State::Connected => (Some("account.disconnect"), "Sign Out"),
-                            State::Connecting => (Some("account.disconnect"), "Cancel"),
+                            State::Connecting => (Some("account.cancel"), "Cancel"),
                             State::Disconnected => (Some("account.connect"), "Sign In…"),
                             State::Checking | State::Unavailable => (None, ""),
                         };
@@ -834,7 +932,9 @@ impl Backend {
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["id"] == action["id"]))
             .is_some_and(|row| {
-                row["action"] == action["action"] && row["disabled"] != true && row["busy"] != true
+                (row["action"] == action["action"] || row["secondaryAction"] == action["action"])
+                    && row["disabled"] != true
+                    && row["busy"] != true
             });
         let id = action["id"].as_str().unwrap_or_default();
         let target = |revision: u64| {
@@ -847,7 +947,13 @@ impl Backend {
         let now = target(self.native.settings_sequence);
         Ok(offered
             && match seen.and_then(target) {
-                Some(then) => then["action"] == action["action"] && Some(then) == now,
+                Some(then) => {
+                    let offers = |row: &Value| {
+                        row["action"] == action["action"] || row["secondary"] == action["action"]
+                    };
+                    offers(&then)
+                        && now.is_some_and(|now| offers(&now) && now["target"] == then["target"])
+                }
                 None => !destructive(action["action"].as_str().unwrap_or_default()),
             })
     }
@@ -900,6 +1006,26 @@ impl Backend {
         }
         let shortcuts = |op: &str, value: &Value| json!({"name": "shortcuts", "args": [{"op": op, "value": value}]});
         match action["type"].as_str() {
+            Some("row") if action["id"] == "memory.forget" => {
+                let id = action["action"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && id.len() <= 120)
+                    .ok_or("Missing project note to forget")?;
+                let p = self.published().ok_or("No open project")?;
+                let root = p.snapshot.root().ok_or("Project closed")?;
+                Ok(NativeCommand::Kernel(
+                    Request::new(
+                        self.caller,
+                        pm_kernel::MemoryCall::Mutate {
+                            expected: root.get("memory").map(pm_model::Node::to_value),
+                            operation: pm_model::memory::Operation::Remove { id: id.into() },
+                            now: crate::agent_host::now_ms() as f64,
+                            id: Default::default(),
+                        },
+                    )
+                    .with_document(p.snapshot.doc_id),
+                ))
+            }
             Some("write") if action["id"] == "shortcuts.preset" => {
                 let options = &self.native.facts["shortcuts"]["presets"];
                 if !options
@@ -1014,6 +1140,19 @@ impl Backend {
                 // The row shows the choice at once; the app saves it.
                 std::sync::Arc::make_mut(&mut self.native.facts)["skimming"] = json!(on);
                 let name = if on { "skimmingOn" } else { "skimmingOff" };
+                self.native
+                    .platform
+                    .push(("command".into(), json!({ "name": name })));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("write") if action["id"] == REDUCE_MOTION => {
+                let on = action["value"]
+                    .as_bool()
+                    .ok_or("Reduce Interface Motion must be on or off")?;
+                // The row shows the choice at once; the app saves it.
+                std::sync::Arc::make_mut(&mut self.native.facts)["reduceInterfaceMotion"] =
+                    json!(on);
+                let name = if on { "reduceMotionOn" } else { "reduceMotionOff" };
                 self.native
                     .platform
                     .push(("command".into(), json!({ "name": name })));
@@ -1401,6 +1540,18 @@ impl Backend {
                     "providers.openai.sign-out" => accounts.disconnect(Provider::Chatgpt),
                     "providers.claude.sign-in" => accounts.connect(Provider::Claude),
                     "providers.claude.sign-out" => accounts.disconnect(Provider::Claude),
+                    // Use the person's own CLI login (they chose it here).
+                    "providers.openai.import" => accounts.import(Provider::Chatgpt),
+                    "providers.claude.import" => accounts.import(Provider::Claude),
+                    // Try Again on a fault asks the runtime again: a saved
+                    // sign-in stays saved while its runtime comes back.
+                    "providers.openai.retry" => accounts.refresh(Provider::Chatgpt),
+                    "providers.claude.retry" => accounts.refresh(Provider::Claude),
+                    // Cancel stops the sign-in or download; it signs nobody out.
+                    "providers.openai.cancel" => accounts.cancel(Provider::Chatgpt),
+                    "providers.claude.cancel" => accounts.cancel(Provider::Claude),
+                    "providers.openai.open-sign-in" => accounts.open_sign_in(Provider::Chatgpt)?,
+                    "providers.claude.open-sign-in" => accounts.open_sign_in(Provider::Claude)?,
                     "providers.anthropic.remove" => accounts.remove_anthropic_key()?,
                     // The secure field is the app's native sheet.
                     kind @ ("providers.openai.key" | "providers.anthropic.key") => {
@@ -1429,6 +1580,7 @@ impl Backend {
                 match action["action"].as_str() {
                     Some("account.connect") => accounts.connect(provider),
                     Some("account.disconnect") => accounts.disconnect(provider),
+                    Some("account.cancel") => accounts.cancel(provider),
                     _ => return Err("Unknown account action".into()),
                 }
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
@@ -2006,6 +2158,30 @@ pub(crate) fn agent_client_rows(agents: &Value) -> Vec<Value> {
         "detail":"Paste into any app that supports MCP servers, such as Cline, Roo Code or Kiro. It runs on that app’s own plan."}));
     rows
 }
+/// Settings › Agents › Use My MCP Servers: whether Codex and Claude runs also
+/// get the MCP servers set up in those apps (off by default), and how many
+/// each lists.
+pub(crate) fn user_mcp_row(on: bool, found: &Value) -> Value {
+    let from = [("codex", "Codex"), ("claude", "Claude Code")]
+        .into_iter()
+        .filter_map(|(key, app)| {
+            found[key]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .map(|n| format!("{n} from {app}"))
+        })
+        .collect::<Vec<_>>();
+    let found = if !found.is_object() {
+        "The MCP servers you set up in Codex and Claude Code".into()
+    } else if from.is_empty() {
+        "None found in Codex or Claude Code".into()
+    } else {
+        from.join(", ")
+    };
+    json!({"id":"agents.user-mcp","section":"agents","group":"Your MCP Servers",
+        "label":"Use My MCP Servers","control":"switch","value":on,"profileKey":"agentUserMcpServers",
+        "detail":format!("{found}. Agents start them beside Powermove’s tools. One that fails to start is left out until Powermove restarts.")})
+}
 fn number(value: &Value, min: f64, max: f64) -> Result<f64, String> {
     value
         .as_f64()
@@ -2081,9 +2257,11 @@ pub(crate) fn validate_profile(key: &str, value: &Value) -> Result<(), String> {
         "previewMemoryMiB" => value
             .as_f64()
             .is_some_and(|n| [0., 128., 256., 512., 1024., 2048.].contains(&n)),
-        "autoDownloadCloudMedia" | "restoreWindows" | "shareUsageData" | "autoDownloadUpdates" => {
-            value.is_boolean()
-        }
+        "autoDownloadCloudMedia"
+        | "restoreWindows"
+        | "shareUsageData"
+        | "autoDownloadUpdates"
+        | "agentUserMcpServers" => value.is_boolean(),
         _ => false,
     };
     if valid {
@@ -2558,7 +2736,7 @@ mod provider_tests {
 }
 #[cfg(test)]
 mod agent_client_tests {
-    use super::agent_client_rows;
+    use super::{agent_client_rows, user_mcp_row, validate_profile};
     use serde_json::json;
     #[test]
     fn agent_app_rows_offer_add_remove_and_copy_setup() {
@@ -2576,6 +2754,36 @@ mod agent_client_tests {
         assert_eq!(rows[1]["detail"], "Quit and reopen Claude to use it.");
         assert_eq!(rows[2]["value"], "Added");
         assert_eq!(rows[3]["action"], "agents.copy");
+    }
+    #[test]
+    fn your_mcp_servers_row_is_a_profile_switch_naming_what_it_found() {
+        let row = user_mcp_row(false, &json!({"codex":3,"claude":1}));
+        assert_eq!(row["control"], "switch");
+        assert_eq!(row["value"], false);
+        assert_eq!(row["profileKey"], "agentUserMcpServers");
+        assert!(
+            row["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("3 from Codex, 1 from Claude Code. ")
+        );
+        let row = user_mcp_row(true, &json!({"codex":0,"claude":2}));
+        assert_eq!(row["value"], true);
+        assert!(
+            row["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("2 from Claude Code. ")
+        );
+        let row = user_mcp_row(false, &json!({"codex":0,"claude":0}));
+        assert!(
+            row["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("None found in Codex or Claude Code. ")
+        );
+        assert!(validate_profile("agentUserMcpServers", &json!(true)).is_ok());
+        assert!(validate_profile("agentUserMcpServers", &json!("on")).is_err());
     }
     #[test]
     fn agent_app_rows_surface_errors_visibly() {

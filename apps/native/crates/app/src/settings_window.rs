@@ -12,7 +12,7 @@ use std::{cell::RefCell, rc::Rc};
 
 /// Settings follows the user's appearance and accessibility preferences.
 pub(crate) fn base_tokens(editor: &pm_design::Tokens) -> pm_design::Tokens {
-    pm_design::Tokens::new(editor.scheme, editor.accessibility)
+    pm_shell::theme::hold_still(pm_design::Tokens::new(editor.scheme, editor.accessibility))
 }
 
 thread_local! {
@@ -153,7 +153,11 @@ pub(crate) fn install(
     let runtime = owner.update(cx, |v, cx| {
         v.builtins.settings_chrome = Some(chrome.clone());
         v.builtins.settings_history = History::default();
-        v.builtins.settings_form = Some(form::Form::new(chrome.page()));
+        let mut form = form::Form::new(chrome.page());
+        if let Some(section) = v.builtins.settings_reveal.take() {
+            form.reveal(&section);
+        }
+        v.builtins.settings_form = Some(form);
         v.mount_settings_form(cx);
         v.builtins.runtime.clone()
     });

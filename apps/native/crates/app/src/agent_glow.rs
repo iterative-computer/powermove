@@ -1,6 +1,6 @@
 //! The agent's glow around the viewer's picture (pm-design `agent_glow`):
-//! while an agent's script edits the composition the viewer shows, the
-//! agent's colour drifts in from the corners of the surround. It lives under
+//! while an agent's script edits the composition the viewer shows,
+//! a steady tint marks the corners of the surround. It lives under
 //! the viewer's opaque Metal layer, so it never touches one pixel of the
 //! picture, and it is Core Animation only: the app does no work per frame,
 //! and nothing at all while it is off.
@@ -18,8 +18,7 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSNumber, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{
-    CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CASpringAnimation,
-    CATransaction, kCAMediaTimingFunctionEaseInEaseOut,
+    CABasicAnimation, CALayer, CAMediaTiming, CASpringAnimation, CATransaction,
 };
 use pm_design::{AgentGlow, motion::Spring};
 use pm_kernel::{Origin, document::Change, document::ChangeCause};
@@ -202,7 +201,6 @@ struct Layers {
     corners: [Retained<CALayer>; 4],
     bounds: NSSize,
     texture: Option<Texture>,
-    drifting: bool,
     glow: Cell<Option<AgentGlow>>,
 }
 
@@ -269,7 +267,6 @@ impl Glow {
             };
             if look == Look::On {
                 layers.container.setHidden(false);
-                layers.drift(glow, !reduce_motion);
             }
             let reduced = reduce_motion.then_some(glow.reduced);
             let ends = layers.fade(to, spring, reduced);
@@ -352,7 +349,6 @@ impl Glow {
         }
         CATransaction::commit();
         layers.texture = None;
-        layers.drifting = false;
         self.look = None;
     }
 }
@@ -403,7 +399,6 @@ impl Layers {
             corners,
             bounds: NSSize::new(0., 0.),
             texture: None,
-            drifting: false,
             glow: Cell::new(None),
         })
     }
@@ -446,52 +441,6 @@ impl Layers {
             CATransaction::commit();
         }
         self.texture_for(size)
-    }
-
-    /// The slow drift: each corner wanders on its own Lissajous path and
-    /// breathes, at unrelated periods, so the four never move as one.
-    fn drift(&mut self, glow: &AgentGlow, on: bool) {
-        if !on || self.drifting {
-            return;
-        }
-        self.drifting = true;
-        let side = corner_side(self.bounds.width, self.bounds.height, glow);
-        let reach = side / 2. * glow.sway as f64;
-        let ease =
-            unsafe { CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut) };
-        let periods = [1.0, 1.23, 0.87, 1.41];
-        for (i, (corner, [sx, sy])) in self.corners.iter().zip(CORNER_SIGNS).enumerate() {
-            let period = glow.drift * periods[i];
-            for (path, to, length, phase) in [
-                (
-                    "transform.translation.x",
-                    -sx * reach,
-                    period * 0.5,
-                    0.17 * i as f64,
-                ),
-                (
-                    "transform.translation.y",
-                    -sy * reach,
-                    period * 0.37,
-                    0.41 * i as f64,
-                ),
-                ("opacity", 0.72, period * 0.29, 0.29 * i as f64),
-            ] {
-                let from = if path == "opacity" { 1. } else { 0. };
-                let a = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str(path)));
-                unsafe {
-                    a.setFromValue(Some(&NSNumber::new_f64(from)));
-                    a.setToValue(Some(&NSNumber::new_f64(to)));
-                }
-                a.setDuration(length);
-                a.setAutoreverses(true);
-                a.setRepeatCount(f32::INFINITY);
-                a.setTimeOffset(length * phase);
-                a.setTimingFunction(Some(&ease));
-                corner
-                    .addAnimation_forKey(&a, Some(&NSString::from_str(&format!("pm.glow.{path}"))));
-            }
-        }
     }
 
     /// Fades the container to `to` from where it shows now, on `spring`

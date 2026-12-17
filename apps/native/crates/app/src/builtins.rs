@@ -352,6 +352,9 @@ pub struct Host {
     /// toolbar item has parked it (hidden, its place kept).
     pub agent_docked: bool,
     pub agent_shown: bool,
+    /// The docked Agent panel is narrower than its composer's full row
+    /// (`AGENT_FULL_ROW`): the composer takes its narrowest fit.
+    pub agent_at_minimum_width: bool,
     /// An extension closed the docked Agent (its own toggle): it goes away,
     /// not back to its popover as when the person closes its tab.
     pub agent_closed_by_extension: bool,
@@ -453,6 +456,10 @@ pub struct Host {
     pub(crate) steer_dismissed: Option<std::time::Instant>,
     /// The Settings page the next show asks for (Keyboard Shortcuts…).
     pub settings_page: Option<String>,
+    settings_kept_notes: Vec<String>,
+    /// A section Settings asked to scroll to while its window still opened:
+    /// the form takes it once made.
+    pub(crate) settings_reveal: Option<String>,
     /// The Settings window's AppKit chrome while this editor hosts it, and
     /// where its back and forward go (PM-375).
     pub settings_chrome: Option<std::rc::Rc<pm_shell::settings_window::SettingsChrome>>,
@@ -703,11 +710,12 @@ impl Controller {
             }
         };
         runtime.set_presets_folder(&self.mcp.profile);
-        let environment = pm_agents::launch::Environment::current(
+        let mut environment = pm_agents::launch::Environment::current(
             self.mcp.profile.clone(),
             pm_mcp::catalog::names(),
             pm_mcp::catalog::composition_names(),
         );
+        environment.user_mcp = crate::user_mcp::switch(cx);
         // The development switch: Settings › Providers (keys of the person's
         // own) and the fake model. Shipping builds leave it off.
         let switch = cfg!(feature = "aero-trial")
@@ -720,10 +728,19 @@ impl Controller {
         let profile = self.mcp.profile.clone();
         let (environment, open) =
             agent_environment(environment, crate::cloud::aero_account(cx), switch, profile);
+        // Resolve only current assets through the same original-media catalogue as MCP.
+        let media_kernel = self.kernel.clone();
+        let cache = crate::media::cache_root(&self.mcp.profile);
+        runtime.set_agent_original(Arc::new(move |project, asset| {
+            let published = media_kernel.published(project)?;
+            published.snapshot.root()?.get("assets")?.get(asset)?;
+            crate::media::for_session(&published.snapshot, &published.media, published.path.as_deref(), &cache)
+                .ok()?.catalog.originals.remove(asset)
+        }));
         runtime.set_agent_environment(environment, open);
         let observation_kernel = self.kernel.clone();
         runtime.set_agent_media_preview(Arc::new(crate::media_thumbs::reply_preview));
-        runtime.set_agent_capture(Arc::new(move |project, document, revision, time| {
+        runtime.set_agent_capture(Arc::new(move |project, document, revision, times| {
             let matches = || {
                 observation_kernel
                     .published(project)
@@ -732,11 +749,11 @@ impl Controller {
             if !matches() {
                 return Err("Document changed before frame capture".into());
             }
-            let png = crate::mcp::still(project, time, 960)?;
+            let pngs = crate::mcp::stills(project, times, 960)?;
             if !matches() {
                 return Err("Document changed during frame capture".into());
             }
-            Ok(png)
+            Ok(pngs)
         }));
         let coedit_host = self.mcp.clone();
         runtime.set_agent_completion(Arc::new(move |operation, project, run, payload| {
@@ -886,6 +903,14 @@ impl Controller {
             }
             for (name, args) in run {
                 self.host.borrow().send_command(&name, args);
+            }
+            // Made from dropped files: they import now.
+            if !shown {
+                drop(crate::new_from_media::take(project));
+            } else if crate::new_from_media::waiting(project) {
+                self.host
+                    .borrow()
+                    .send_command("importNewProjectMedia", vec![]);
             }
             if shown && std::mem::take(&mut self.workspace_after_open) {
                 self.host.borrow().send_command("bringWorkspace", vec![]);
@@ -1161,11 +1186,13 @@ impl Controller {
             "channels":crate::viewer2::CHANNELS.iter().find(|(m, _, _)| *m == self.channels).map_or("viewer.showRGB", |(_, _, c)| c),"effectiveQuality":effective,"layerFailures":failures,
             "studioRender": status.as_ref().and_then(|s| s.studio_render),
             "studioRefineProgress":status.as_ref().and_then(|s|s.refine_progress),"studioExportEstimate":status.as_ref().map(|s|&s.export_estimate),"studioDenoiser":if pm_engine_service::studio::OIDN{"oidn"}else{"guided"},"focusPart":self.part_focus.as_ref().map(|(layer,slot,seq)|json!({"layer":layer,"slot":slot,"seq":seq})),"stage":self.view.stage,"timelineShown":self.timeline_shown,"light":self.host.borrow().tokens.scheme==pm_design::Scheme::Light,
-            "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"updates":crate::updates::available(cx),"cloud":crate::cloud::fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),"interfaceMods":interface_mods,
+            "mediaSettings":self.media_settings_fact(),"storageSettings":Value::Null,"skimming":self.skimming.on,"reduceInterfaceMotion":pm_shell::reduce_interface_motion(),"shortcuts":self.shortcuts_page,"settingsHeader":header,"settingsVersion":crate::updates::current_version(),"updates":crate::updates::available(cx),"cloud":crate::cloud::fact(cx),"provider":crate::providers::fact(cx),"agentClients":crate::agent_clients::fact(cx),"userMcp":crate::user_mcp::fact(cx),"interfaceMods":interface_mods,
             "tool": json!({ "tool": crate::session::canonical_tool_name(&self.tool), "toolShape": self.shape_variant }),
+            "settingsKeptNotes":self.builtins.settings_kept_notes,
             // The Agent panel is a popover while its own window is open, a docked panel otherwise.
             "agentPopover":self.builtins.opening_windows.contains("agent")
-                || self.builtins.windows.get("agent").is_some_and(|w| cx.windows().contains(w))});
+                || self.builtins.windows.get("agent").is_some_and(|w| cx.windows().contains(w)),
+            "agentAtMinimumDockWidth":self.builtins.agent_at_minimum_width});
         let editing_points = matches!(self.tool.as_str(), "toolEditPoints" | "toolBend" | "toolCut");
         let (vector_edit, vector_ghosts) = self
             .builtins
@@ -1179,6 +1206,7 @@ impl Controller {
         // Read from the interface fact synced from the shell, never the shell
         // itself: facts are built while the shell may be mid-update.
         facts["agentStarters"] = self.builtins.interface_mods["agentStarters"].clone();
+        facts["agentChanges"] = self.agent_changes.fact();
         facts["vectorEdit"] = vector_edit;
         facts["vectorGhosts"] = vector_ghosts;
         (facts, io)
@@ -2397,11 +2425,20 @@ impl Controller {
         let undo_document = self.session.as_ref()
             .and_then(|s| self.kernel.published(&s.project))
             .map(|view| view.snapshot.doc_id);
+        let ended = if working || was_working || self.agent_runs_watched() {
+            self.agent_runs_seen(runtime.agent_running_runs(), cx)
+        } else {
+            vec![]
+        };
         if was_working && !working {
             self.close_agent_steer(cx);
             if let Some((session, document)) = self.session.as_ref().zip(undo_document) {
                 self.mcp.finish_builtin_turn(&session.project, document);
             }
+            self.agent_turn_ended(&ended, cx);
+        }
+        if working && !was_working {
+            self.end_changes_pass();
         }
         let undo_available = self.session.as_ref().zip(undo_document)
             .is_some_and(|(session, document)| self.mcp.latest_turn(&session.project, document).is_some());
@@ -3654,6 +3691,16 @@ impl Controller {
         }
     }
     pub fn show_builtin(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_builtin_with_notes(id, Vec::new(), window, cx);
+    }
+
+    fn show_builtin_with_notes(
+        &mut self,
+        id: &str,
+        kept_notes: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The Export sheet stands over a project in front: never over Home,
         // whatever asked for it (PM-472).
         if id == "export" && (self.session.is_none() || self.home_visible) {
@@ -3661,6 +3708,13 @@ impl Controller {
         }
         self.start_builtins(cx);
         if id == "settings" {
+            let notes_changed = self.builtins.settings_kept_notes != kept_notes;
+            self.builtins.settings_kept_notes = kept_notes;
+            // Settings republishes with the notes to mark, and the project's
+            // notes as they are now, open or not (its window outlives a close).
+            if notes_changed {
+                self.update_builtins(cx);
+            }
             // Settings › Media shows the protected folders as they are now,
             // and Settings › Storage what both folders take now.
             self.refresh_waiting_folders(cx);
@@ -3678,8 +3732,13 @@ impl Controller {
                 if let Some(page) = self.builtins.settings_page.take()
                     && let Some(runtime) = self.builtins.runtime.clone()
                 {
+                    let facts = notes_changed.then(|| self.facts_deferred(cx));
                     cx.background_executor()
                         .spawn(async move {
+                            if let Some((mut facts, io)) = facts {
+                                io.resolve(&mut facts);
+                                runtime.update_facts(facts);
+                            }
                             if let Ok(ticket) = runtime.show_section("settings", &page) {
                                 let _ = ticket.await;
                             }
@@ -4563,10 +4622,18 @@ impl Controller {
                     let page = match request.input["section"].as_str() {
                         Some("transcription") => "transcription",
                         Some("account") => "account",
+                        Some("memory") => "memory",
                         _ => "providers",
                     };
                     self.builtins.settings_page = Some(page.into());
-                    self.show_builtin("settings", window, cx);
+                    let kept_notes = request.input["keptNotes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    self.show_builtin_with_notes("settings", kept_notes, window, cx);
                     Ok(Value::Null)
                 }
                 // Select part of the screen (v1's): the popover gives way to a
@@ -4809,6 +4876,10 @@ impl Controller {
                     self.cut_action(&request.input, cx);
                     Ok(Value::Null)
                 }
+                "agent.changes" => {
+                    self.changes_action(&request.input, cx);
+                    Ok(Value::Null)
+                }
                 "agent.open" => {
                     self.show_builtin("agent", window, cx);
                     Ok(Value::Null)
@@ -5000,7 +5071,10 @@ impl Controller {
                     Ok(Value::Null)
                 }
                 "settings.present" => {
-                    self.show_builtin("settings", window, cx);
+                    // Settings' own model brings its window forward: the
+                    // notes a Remembered row opened it at stay marked.
+                    let kept = self.builtins.settings_kept_notes.clone();
+                    self.show_builtin_with_notes("settings", kept, window, cx);
                     Ok(Value::Null)
                 }
                 "settings.close" => {
@@ -5027,10 +5101,11 @@ impl Controller {
                     Ok(Value::Null)
                 }
                 "settings.scroll" => {
-                    if let Some(section) = request.input["section"].as_str()
-                        && let Some(form) = &mut self.builtins.settings_form
-                    {
-                        form.reveal(section);
+                    if let Some(section) = request.input["section"].as_str() {
+                        match &mut self.builtins.settings_form {
+                            Some(form) => form.reveal(section),
+                            None => self.builtins.settings_reveal = Some(section.into()),
+                        }
                     }
                     Ok(Value::Null)
                 }
@@ -6588,7 +6663,6 @@ impl Controller {
             hide(&mut out, "timeline:time");
         }
         if tl.show_graph_toggle == Some(false) {
-            hide(&mut out, "timeline:graph");
             hide(&mut out, "timeline:graph-options");
         }
         if tl.show_mode_switch == Some(false) {
@@ -6610,7 +6684,6 @@ impl Controller {
             hide(&mut out, "timeline:play");
         }
         if hide_header_col {
-            hide(&mut out, "timeline:graph");
             hide(&mut out, "timeline:graph-options");
             hide(&mut out, "timeline:outline");
             hide(&mut out, "timeline:tracks");
@@ -8057,6 +8130,10 @@ fn agent_toggle(open: bool, since_dismissed: Option<std::time::Duration>) -> Age
         AgentToggle::Open
     }
 }
+/// The narrowest docked Agent whose composer row shows every control at
+/// its full name (the panel's `NARROWEST`): below it the panel is told it
+/// is at its minimum width.
+pub(crate) const AGENT_FULL_ROW: f32 = 340.;
 /// The docked Agent left the workspace without being parked (closed, not
 /// hidden by its toolbar item): it comes back as the popover.
 pub(crate) fn returns_to_popover(was_docked: bool, docked: bool, parked: bool) -> bool {

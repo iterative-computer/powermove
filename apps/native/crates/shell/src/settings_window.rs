@@ -4,8 +4,7 @@
 //! the pages in named groups), a page header (the section's tile and name)
 //! on the traffic lights' line, and an AppKit detail scroll view below it.
 //!
-//! The selection is one view under the rows that glides between them with
-//! Radian's spring, its insets equal on every side of the row's tile and its
+//! The selection sits directly under the active row, with equal insets and a
 //! corner concentric with the tile's. The tiles are drawn once per
 //! appearance and size from SVG: Pierre's glyphs (ours in its grammar where
 //! it has none) on a monochrome lit squircle.
@@ -16,7 +15,7 @@ use objc2::{
 };
 use objc2_app_kit::*;
 use objc2_foundation::{
-    NSArray, NSIndexSet, NSInteger, NSNotification, NSNumber, NSObject, NSObjectProtocol, NSPoint,
+    NSArray, NSIndexSet, NSInteger, NSNotification, NSObject, NSObjectProtocol, NSPoint,
     NSRect, NSSize, NSString, ns_string,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -116,9 +115,6 @@ fn ns_colour(rgb: u32, alpha: f64) -> Retained<NSColor> {
 fn dark_veil() -> f64 {
     st().dark_veil as f64
 }
-/// The selection's glide, measured from Radian's (critically damped,
-/// settles in about 0.2 s): unit mass, stiffness and damping.
-const GLIDE: (f64, f64) = (900., 57.);
 const FRAME_NAME: &str = "PMSettingsWindow2";
 /// The Settings window's identifier (its title is the section's name).
 const IDENTIFIER: &str = "pm.settings";
@@ -279,7 +275,7 @@ define_class!(
             // Keep AppKit's unemphasized selection when the window becomes key.
             unsafe { let _: () = msg_send![super(self), setEmphasized: false]; }
         }
-        /// The selection is the one gliding view under the rows.
+        /// The selection is the fill under the rows.
         #[unsafe(method(drawSelectionInRect:))]
         fn draw_selection(&self, _: NSRect) {}
     }
@@ -288,8 +284,7 @@ define_class!(
 define_class!(
     /// The sidebar's list. Its cells span their rows edge to edge (AppKit
     /// insets them otherwise), so a tile's place in its row is ours exactly.
-    /// It also draws the hover: a faint wash under the row the pointer is
-    /// on, arriving quickly and leaving slowly (quiet-md's hover springs).
+    /// A faint wash marks the row under the pointer.
     #[unsafe(super(NSTableView))]
     #[thread_kind = MainThreadOnly]
     #[name = "PMSettingsSidebar"]
@@ -320,21 +315,11 @@ struct Hover {
     row: Cell<NSInteger>,
 }
 
-/// quiet-md's hover springs: in quickly, out slowly (unit mass).
-const HOVER_IN: (f64, f64) = (1100., 66.);
-const HOVER_OUT: (f64, f64) = (300., 35.);
-const HOVER_SWITCH: (f64, f64) = (2500., 100.);
-
 impl Sidebar {
     /// The pointer is on `row`: the wash goes under it, unless the row is
     /// the selected one or no section's.
     fn hover(&self, row: NSInteger) {
-        self.hover_with(row, false);
-    }
-    /// `arriving`: the selection is gliding onto the hovered row, whose wash
-    /// leaves at once (in about 80 ms) so the two never read as one band.
-    fn hover_with(&self, row: NSInteger, arriving: bool) {
-        use objc2_quartz_core::{CAMediaTiming, CATransaction};
+        use objc2_quartz_core::CATransaction;
         let section = row >= 0 && row < self.numberOfRows() && {
             let delegate: *mut AnyObject = unsafe { msg_send![self, delegate] };
             !delegate.is_null()
@@ -352,13 +337,11 @@ impl Sidebar {
             return;
         };
         let Some(layer) = wash.layer() else { return };
-        let shown = unsafe { layer.presentationLayer() };
-        let mut from = shown.as_deref().unwrap_or(&layer).opacity();
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
         let to = if target >= 0 { st().hover_opacity } else { 0. };
         if target >= 0 {
             let rect = self.rectOfRow(target);
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
             let rect = band(rect, self.bounds().size.width);
             wash.setFrame(rect);
             layer.setCornerRadius(if rect.size.height > row_height() {
@@ -366,36 +349,14 @@ impl Sidebar {
             } else {
                 selection_radius()
             });
-            CATransaction::commit();
-            // A new row's wash arrives from nothing (two rows never share one).
-            from = 0.;
         }
         layer.setOpacity(to);
-        let (stiffness, damping) = if target >= 0 {
-            HOVER_IN
-        } else if arriving {
-            HOVER_SWITCH
-        } else {
-            HOVER_OUT
-        };
-        let spring = objc2_quartz_core::CASpringAnimation::animationWithKeyPath(Some(
-            &NSString::from_str("opacity"),
-        ));
-        spring.setMass(1.);
-        spring.setStiffness(stiffness);
-        spring.setDamping(damping);
-        unsafe {
-            spring.setFromValue(Some(&NSNumber::new_f32(from)));
-            spring.setToValue(Some(&NSNumber::new_f32(to)));
-        }
-        spring.setDuration(spring.settlingDuration());
-        layer.addAnimation_forKey(&spring, Some(&NSString::from_str("pm.settings.hover")));
+        CATransaction::commit();
     }
 }
 
 define_class!(
-    /// The selected row's fill: one view under the rows that glides between
-    /// them. Clicks go through it to the rows.
+    /// Clicks pass through the selection fill to the rows.
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[name = "PMSettingsSelection"]
@@ -413,16 +374,12 @@ pub struct State {
     table: RefCell<Option<Retained<NSTableView>>>,
     search: RefCell<Option<Retained<NSSearchField>>>,
     selection: RefCell<Option<Retained<NSView>>>,
-    /// The glide in flight: when it began and its curve (for the velocity a
-    /// new glide starts with).
-    glide: Cell<Option<(std::time::Instant, pm_design::motion::Analytic)>>,
     /// The window's appearance: which tiles the rows show.
     dark: Cell<bool>,
     /// Set while the host changes the selection, so it is not sent back.
     quiet: Cell<bool>,
     /// The row the person just chose, until the page shows it: the panel
-    /// may still say the old page once, and the selection must not glide
-    /// back to it and out again.
+    /// may still report the old page once. Keep the current selection.
     chosen: RefCell<Option<(String, std::time::Instant)>>,
     /// The sidebar's material and dark mode's veil over it.
     material: RefCell<Option<(Retained<NSVisualEffectView>, Retained<NSView>)>>,
@@ -475,12 +432,12 @@ define_class!(
         #[unsafe(method(tableViewSelectionDidChange:))]
         fn selection_changed(&self, _: &NSNotification) {
             if self.ivars().quiet.get() { return; }
-            self.place_selection(true);
+            self.place_selection();
             let Some(table) = self.ivars().table.borrow().clone() else { return };
             if let Some(list) = table.downcast_ref::<Sidebar>() {
                 // The row just chosen loses its hover wash to the selection.
                 let row = list.ivars().row.replace(-2);
-                list.hover_with(row, true);
+                list.hover(row);
             }
             let row = table.selectedRow();
             if row < 0 { return; }
@@ -515,11 +472,9 @@ fn items() -> Retained<NSArray<NSString>> {
 }
 
 impl Chrome {
-    /// Puts the selection's fill under the selected row: gliding there with
-    /// Radian's spring when `animate` (interrupted glides keep their speed),
-    /// at once otherwise; a cross-fade with Reduce Motion.
-    fn place_selection(&self, animate: bool) {
-        use objc2_quartz_core::{CAMediaTiming, CATransaction};
+    /// Move the highlight immediately, including on search and history navigation.
+    fn place_selection(&self) {
+        use objc2_quartz_core::CATransaction;
         let state = self.ivars();
         let (Some(table), Some(fill)) = (
             state.table.borrow().clone(),
@@ -549,85 +504,14 @@ impl Chrome {
         } else {
             selection_radius()
         };
-        let appeared = fill.isHidden();
-        fill.setHidden(false);
-        let Some(layer) = fill.layer() else {
-            fill.setFrame(target);
-            return;
-        };
-        // What is on screen now (mid-glide, the presentation).
-        let shown = unsafe { layer.presentationLayer() };
-        let from = shown.as_deref().unwrap_or(&layer);
-        let (from_y, from_h, from_r) = (
-            from.position().y,
-            from.bounds().size.height,
-            from.cornerRadius(),
-        );
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         fill.setFrame(target);
-        layer.setCornerRadius(radius);
+        if let Some(layer) = fill.layer() {
+            layer.setCornerRadius(radius);
+        }
+        fill.setHidden(false);
         CATransaction::commit();
-        let to_y = layer.position().y;
-        let moved = (from_y - to_y).abs() > 0.25 || (from_h - target.size.height).abs() > 0.25;
-        if !animate || appeared || !moved {
-            layer.removeAllAnimations();
-            state.glide.set(None);
-            return;
-        }
-        let key = |k: &str| NSString::from_str(k);
-        let number = |v: f64| NSNumber::new_f64(v);
-        if NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
-            layer.removeAllAnimations();
-            state.glide.set(None);
-            let fade =
-                objc2_quartz_core::CABasicAnimation::animationWithKeyPath(Some(&key("opacity")));
-            unsafe {
-                fade.setFromValue(Some(&number(0.)));
-                fade.setToValue(Some(&number(1.)));
-            }
-            fade.setDuration(0.15);
-            layer.addAnimation_forKey(&fade, Some(&key("pm.settings.fade")));
-            return;
-        }
-        let (stiffness, damping) = GLIDE;
-        // The speed it moves at now carries into the new glide.
-        let velocity = state.glide.get().map_or(0., |(start, curve)| {
-            curve.sample(start.elapsed().as_secs_f64()).1
-        });
-        state.glide.set(Some((
-            std::time::Instant::now(),
-            pm_design::motion::Analytic {
-                from: from_y,
-                velocity,
-                target: to_y,
-                mass: 1.,
-                stiffness,
-                damping,
-            },
-        )));
-        for (path, from, to, speed) in [
-            ("position.y", from_y, to_y, velocity),
-            ("bounds.size.height", from_h, target.size.height, 0.),
-            ("cornerRadius", from_r, radius, 0.),
-        ] {
-            if (from - to).abs() < 0.01 {
-                continue;
-            }
-            let spring =
-                objc2_quartz_core::CASpringAnimation::animationWithKeyPath(Some(&key(path)));
-            spring.setMass(1.);
-            spring.setStiffness(stiffness);
-            spring.setDamping(damping);
-            // Core Animation's initial velocity is in distances per second.
-            spring.setInitialVelocity(speed / (to - from));
-            unsafe {
-                spring.setFromValue(Some(&number(from)));
-                spring.setToValue(Some(&number(to)));
-            }
-            spring.setDuration(spring.settlingDuration());
-            layer.addAnimation_forKey(&spring, Some(&key(&format!("pm.settings.{path}"))));
-        }
     }
 
     /// The selection's fill in the window's appearance.
@@ -778,7 +662,6 @@ impl SettingsChrome {
                 table: RefCell::new(None),
                 search: RefCell::new(None),
                 selection: RefCell::new(None),
-                glide: Cell::new(None),
                 dark: Cell::new(true),
                 quiet: Cell::new(false),
                 chosen: RefCell::new(None),
@@ -1120,7 +1003,7 @@ impl SettingsChrome {
             state.quiet.set(true);
             table.reloadData();
             state.quiet.set(false);
-            self.chrome.place_selection(false);
+            self.chrome.place_selection();
         }
         // A page the person did not choose, said while their choice is on its
         // way, leaves the selection where they put it.
@@ -1147,8 +1030,7 @@ impl SettingsChrome {
             state.quiet.set(true);
             table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(row), false);
             state.quiet.set(false);
-            // Back, forward and a search's pick glide as a click does.
-            self.chrome.place_selection(true);
+            self.chrome.place_selection();
         }
         if let Some(title) = sections.iter().find(|s| s.id == active).map(|s| &s.title) {
             self.window.setTitle(&NSString::from_str(title));

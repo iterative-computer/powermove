@@ -507,10 +507,19 @@ impl Kit {
         message: impl Into<SharedString>,
         undo: Stateful<Div>,
     ) -> Stateful<Div> {
+        self.message_toast("action-toast", message).child(undo)
+    }
+
+    /// A non-focusing message using the same surface as an action toast.
+    pub(crate) fn message_toast(
+        &self,
+        id: &'static str,
+        message: impl Into<SharedString>,
+    ) -> Stateful<Div> {
         let t = &self.t;
         let message = message.into();
         div()
-            .id("action-toast")
+            .id(id)
             .flex()
             .items_center()
             .gap(px(t.space.lg))
@@ -522,7 +531,6 @@ impl Kit {
             .elevated(t, Elevation::Menu)
             .aria_label(message.clone())
             .child(message)
-            .child(undo)
     }
 
     /// A push button: 28 pt, label in the medium weight, an optional leading

@@ -126,8 +126,29 @@ pub struct Look {
 
 /// The editor's grid, curve, handles and preview dot.
 pub fn paint_editor(graph: Graph, curve: &Curve, look: Look, t: &Tokens, window: &mut Window) {
+    paint_grid(graph, t, window);
+    paint_segment(
+        graph,
+        [(0., 0.), (1., 1.)],
+        Some(*curve),
+        [true; 2],
+        look,
+        t,
+        window,
+    );
+    if let Some(x) = look.dot.filter(|_| !look.disabled) {
+        dot(
+            graph.to_point((x, ease(curve, x))),
+            5.,
+            crate::kit::ink(t.colors.accent, 1.),
+            window,
+        );
+    }
+}
+
+/// One shared value grid, regardless of the number of selected keyframes.
+pub fn paint_grid(graph: Graph, t: &Tokens, window: &mut Window) {
     let c = &t.colors;
-    let alpha = if look.disabled { 0.45 } else { 1. };
     let w = t.metrics.border;
     let pad = px(t.metrics.keyframe / 2. + w);
     let a = graph.area;
@@ -164,12 +185,29 @@ pub fn paint_editor(graph: Graph, curve: &Curve, look: Look, t: &Tokens, window:
             window,
         );
     }
+}
 
+/// Endpoints and handles share graph coordinates. A hold has no handles.
+pub fn paint_segment(
+    graph: Graph,
+    ends: [(f64, f64); 2],
+    curve: Option<Curve>,
+    selected: [bool; 2],
+    look: Look,
+    t: &Tokens,
+    window: &mut Window,
+) {
+    let c = &t.colors;
+    let alpha = if look.disabled { 0.45 } else { 1. };
     let accent = crate::kit::ink(c.accent, alpha);
     let text = crate::kit::ink(c.text, alpha);
-    let handles = [(curve[0], curve[1]), (curve[2], curve[3])];
-    let ends = [(0., 0.), (1., 1.)];
-    for (end, handle) in ends.into_iter().zip(handles) {
+    let handles = curve
+        .map(|[x1, y1, x2, y2]| [(x1, y1), (x2, y2)])
+        .unwrap_or(ends);
+    for ((end, handle), visible) in ends.into_iter().zip(handles).zip(selected) {
+        if !visible {
+            continue;
+        }
         let from = graph.to_point(end);
         let to = graph.to_point(handle);
         if from != to {
@@ -181,12 +219,40 @@ pub fn paint_editor(graph: Graph, curve: &Curve, look: Look, t: &Tokens, window:
             }
         }
     }
-    paint_curve(&graph, curve, PathBuilder::stroke(px(1.9)), text, window);
-    for end in ends {
-        window.paint_quad(PaintQuad::new(marker(graph.to_point(end), 5.)).background(text));
+    let mut path = PathBuilder::stroke(px(1.9));
+    path.move_to(graph.to_point(ends[0]));
+    if curve.is_some() {
+        path.cubic_bezier_to(
+            graph.to_point(ends[1]),
+            graph.to_point(handles[0]),
+            graph.to_point(handles[1]),
+        );
+    } else {
+        path.line_to(graph.to_point((ends[1].0, ends[0].1)));
+        path.line_to(graph.to_point(ends[1]));
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, text);
+    }
+    for (end, active) in ends.into_iter().zip(selected) {
+        let ink = if active {
+            text
+        } else {
+            crate::kit::ink(c.secondary, alpha)
+        };
+        window.paint_quad(
+            PaintQuad::new(marker(graph.to_point(end), if active { 5. } else { 3. }))
+                .background(ink),
+        );
     }
 
+    if curve.is_none() {
+        return;
+    }
     for (i, h) in handles.iter().enumerate() {
+        if !selected[i] {
+            continue;
+        }
         let held = look.held == Some(i);
         let b = marker(graph.to_point(*h), if held { 9. } else { 7. });
         let corners = Corners::all(b.size.width / 2.);
@@ -209,9 +275,6 @@ pub fn paint_editor(graph: Graph, curve: &Curve, look: Look, t: &Tokens, window:
                 .border_widths(px(if held { 1. } else { 0. }))
                 .border_color(crate::kit::ink(c.text, 0.35)),
         );
-    }
-    if let Some(x) = look.dot.filter(|_| !look.disabled) {
-        dot(graph.to_point((x, ease(curve, x))), 5., accent, window);
     }
 }
 

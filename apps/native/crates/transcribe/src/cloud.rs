@@ -125,6 +125,10 @@ pub enum Refusal {
     /// Not reached (offline, or the service is down): the local model may
     /// stand in.
     Unreachable(String),
+    /// Reached, and it can't transcribe now: its speech service refused or
+    /// failed (`transcription_unavailable`, `upstream_error`), or too many
+    /// requests (`rate_limited`). The local model may stand in.
+    Unavailable(String),
     /// The account can't pay for it: `plan_required`, `credits_exhausted`,
     /// `payment_failed`, `extra_usage_paused` or `account_review`.
     Billing(String),
@@ -138,6 +142,16 @@ impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unreachable(why) => write!(f, "Powermove Cloud couldn’t be reached: {why}"),
+            Self::Unavailable(code) => match code.as_str() {
+                "rate_limited" | "too_many_calls" => {
+                    f.write_str("Powermove Cloud is transcribing too much at once. Try again in a minute.")
+                }
+                _ => write!(
+                    f,
+                    "Powermove Cloud answered but couldn’t transcribe right now ({}). The problem is on Powermove’s side, not your connection.",
+                    code.replace('_', " ")
+                ),
+            },
             Self::Billing(code) => f.write_str(match code.as_str() {
                 "plan_required" => "Cloud transcription needs Aerolite.",
                 "payment_failed" => "Cloud transcription is paused: your Aerolite payment failed.",
@@ -198,9 +212,10 @@ pub fn powermove(
             0 => Err(Refusal::Unreachable(if problem.is_empty() { "no answer".into() } else { problem })),
             401 => Err(Refusal::SignedOut),
             402 | 403 => Err(Refusal::Billing(error_code())),
-            429 | 502 | 503 | 504 | 500 => Err(Refusal::Unreachable(match error_code().as_str() {
+            // It answered: whatever stopped it is on its side.
+            429 | 502 | 503 | 504 | 500 => Err(Refusal::Unavailable(match error_code().as_str() {
                 "" => format!("it answered {code}"),
-                c => c.replace('_', " "),
+                c => c.to_owned(),
             })),
             _ => Err(Refusal::Failed(format!(
                 "Powermove Cloud couldn’t transcribe this audio ({}).",
@@ -456,9 +471,20 @@ mod tests {
         let err = powermove(&origin, "t", &[0.; 1600], None, &dir, &no).unwrap_err();
         assert_eq!(err, Refusal::Billing("plan_required".into()));
         assert_eq!(err.to_string(), "Cloud transcription needs Aerolite.");
+        // Its speech service refusing is no unreachable cloud (PMV-3: a day of
+        // ElevenLabs 401s behind it read "couldn’t be reached").
         let (url, _got) = serve(503, r#"{"error":{"code":"transcription_unavailable"}}"#);
         let origin = url.trim_end_matches("/v1/speech-to-text").to_owned();
-        assert!(matches!(powermove(&origin, "t", &[0.; 1600], None, &dir, &no), Err(Refusal::Unreachable(_))));
+        let err = powermove(&origin, "t", &[0.; 1600], None, &dir, &no).unwrap_err();
+        assert_eq!(err, Refusal::Unavailable("transcription_unavailable".into()));
+        assert_eq!(
+            err.to_string(),
+            "Powermove Cloud answered but couldn’t transcribe right now (transcription unavailable). The problem is on Powermove’s side, not your connection."
+        );
+        let (url, _got) = serve(429, r#"{"error":{"code":"rate_limited"}}"#);
+        let origin = url.trim_end_matches("/v1/speech-to-text").to_owned();
+        let err = powermove(&origin, "t", &[0.; 1600], None, &dir, &no).unwrap_err();
+        assert_eq!(err.to_string(), "Powermove Cloud is transcribing too much at once. Try again in a minute.");
         let (url, _got) = serve(401, r#"{"error":{"code":"unauthorized"}}"#);
         let origin = url.trim_end_matches("/v1/speech-to-text").to_owned();
         assert_eq!(powermove(&origin, "t", &[0.; 1600], None, &dir, &no), Err(Refusal::SignedOut));

@@ -5,9 +5,10 @@
 //! removed/evicted notes are archived, rather than discarded (N4).
 use crate::{JsString, Map, Value};
 
-pub const KINDS: [&str; 6] = [
+pub const KINDS: [&str; 7] = [
     "goal",
     "constraint",
+    "fact",
     "decision",
     "rejected",
     "feedback",
@@ -151,7 +152,9 @@ pub fn apply(
     operation: &Operation,
     context: &Context,
 ) -> Result<(Value, Option<Value>), &'static str> {
-    if !enabled(project) {
+    if !enabled(project)
+        && !(context.author == "user" && matches!(operation, Operation::Remove { .. }))
+    {
         return Err("project memory is disabled");
     }
     if !context.now.is_finite() || !["user", "agent"].contains(&context.author) {

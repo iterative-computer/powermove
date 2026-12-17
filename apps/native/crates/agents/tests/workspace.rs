@@ -237,6 +237,33 @@ fn resume_handles_archive_replaced_values_and_reject_flags() {
     assert!(workspace::write_session(&p, "--dangerously").is_err());
     assert_eq!(fs::read_to_string(&p).unwrap(), "thread-2");
 }
+/// Subagent 3: a sign-out or new sign-in kept every session, so the next
+/// person signed in continued the last one's transcripts.
+#[test]
+fn a_sign_in_or_sign_out_forgets_that_providers_sessions_and_moves_its_mark() {
+    let t = Temp::new();
+    let session = |provider, access, thread| {
+        let path = workspace::session_path(&t.0, "p", provider, access, Some(thread)).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        workspace::write_session(&path, "019b-session").unwrap();
+        path
+    };
+    let codex = [
+        session(Provider::Chatgpt, Access::Project, "t1"),
+        session(Provider::Chatgpt, Access::Computer, "t2"),
+    ];
+    let claude = session(Provider::Claude, Access::Project, "t1");
+    assert_eq!(workspace::sign_in_mark(&t.0, Provider::Chatgpt), "");
+    workspace::sign_in_changed(&t.0, Provider::Chatgpt);
+    let first = workspace::sign_in_mark(&t.0, Provider::Chatgpt);
+    assert!(!first.is_empty());
+    assert!(codex.iter().all(|path| !path.exists()));
+    // Another provider's sign-in is its own.
+    assert!(claude.exists());
+    assert_eq!(workspace::sign_in_mark(&t.0, Provider::Claude), "");
+    workspace::sign_in_changed(&t.0, Provider::Chatgpt);
+    assert_ne!(workspace::sign_in_mark(&t.0, Provider::Chatgpt), first);
+}
 
 #[test]
 fn computer_file_tools_require_consent_and_allow_explicit_external_paths() {

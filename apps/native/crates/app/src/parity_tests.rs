@@ -449,7 +449,6 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
             "Copy",
             "(Paste)",
             "-",
-            "Save Animation Preset…",
             "Duplicate",
             "Group Layers",
             "Pre-compose…",
@@ -500,14 +499,13 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
     desk.select(&["a", "b"]);
     let two = labels(&menu(&desk, "a", 1.));
     assert_eq!(
-        &two[..11],
+        &two[..10],
         [
             "2 Layers",
             "Cut",
             "Copy",
             "(Paste)",
             "-",
-            "Save Animation Preset…",
             "Duplicate",
             "Group Layers",
             "Pre-compose…",
@@ -518,7 +516,7 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
     // Text layers split; nothing else offers it.
     desk.select(&["t"]);
     // One layer: Rename… leads (v1).
-    assert_eq!(labels(&menu(&desk, "t", 1.))[9], "Split Text into Layers");
+    assert_eq!(labels(&menu(&desk, "t", 1.))[8], "Split Text into Layers");
     assert_eq!(
         child_labels(&menu(&desk, "t", 1.), "Split Text into Layers"),
         ["By Word", "By Character", "By Line"]
@@ -526,12 +524,12 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
     // A group ungroups, right after Group Layers, and has no timing of its own.
     desk.select(&["g"]);
     let group = labels(&menu(&desk, "g", 1.));
-    assert_eq!(group[7..9], ["Group Layers", "Ungroup Layers"]);
+    assert_eq!(group[6..8], ["Group Layers", "Ungroup Layers"]);
     assert!(!group.contains(&"Timing".to_owned()));
     // One pre-comp releases into its layers and can rasterize continuously.
     desk.select(&["p"]);
     let precomp = labels(&menu(&desk, "p", 1.));
-    assert_eq!(precomp[8..10], ["Pre-compose…", "Release Pre-comp"]);
+    assert_eq!(precomp[7..9], ["Pre-compose…", "Release Pre-comp"]);
     let raster = precomp.iter().position(|l| l == "Continuously Rasterize");
     assert_eq!(raster, Some(precomp.len() - 3), "{precomp:?}");
     // A video that carries its soundtrack.
@@ -553,7 +551,6 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
             "Copy",
             "(Paste)",
             "-",
-            "(Save Animation Preset…)",
             "(Duplicate)",
             "(Group Layers)",
             "(Pre-compose…)",

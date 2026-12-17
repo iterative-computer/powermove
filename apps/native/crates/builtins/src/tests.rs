@@ -2611,6 +2611,47 @@ fn collapsed_properties_dispose_native_binding_capabilities() {
 }
 
 #[test]
+fn forgetting_a_project_note_is_a_user_metadata_edit_even_with_memory_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let actor = KernelActor::spawn(KernelConfig {
+        journal_root: Some(dir.path().join("journals")),
+        ..Default::default()
+    });
+    let kernel = actor.handle();
+    let project = pm_model::json::parse(r#"{"id":"P","name":"Notes","w":320,"h":180,"fps":30,"dur":2,"layers":[],"assets":{},"comps":{},"memoryEnabled":false,"memory":[{"id":"keep","kind":"fact","text":"Keep this"},{"id":"remove","kind":"fact","text":"Forget this"}]}"#).unwrap();
+    kernel
+        .open("P", OpenSource::Untitled(project))
+        .wait()
+        .unwrap()
+        .unwrap();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings-forget".into(),
+        generation: 1,
+        project: "P".into(),
+    };
+    let mut backend = data::Backend::new(kernel.clone(), identity, "settings", false).unwrap();
+    let before = backend.settings_snapshot().unwrap();
+    assert_eq!(before["memory"]["forget"], true);
+    assert_eq!(before["memory"]["enabled"], false);
+    let p = kernel.published("P").unwrap();
+    let models::NativeCommand::Kernel(request) = backend.native_command("panel.settings", &json!({
+        "revision":before["revision"],"action":{"type":"row","id":"memory.forget","action":"remove"}
+    })).unwrap() else { panic!("metadata request") };
+    assert_eq!(request.expected_document, Some(p.snapshot.doc_id));
+    assert_eq!(request.caller.origin, pm_kernel::Origin::Interface);
+    let ack = kernel.call_blocking("P", request).unwrap();
+    assert!(
+        matches!(ack.reply, pm_kernel::Reply::Memory { total: 1, .. }),
+        "{ack:?}"
+    );
+    let after = backend.settings_snapshot().unwrap();
+    assert_eq!(after["memory"]["enabled"], false);
+    assert_eq!(after["memory"]["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(after["memory"]["entries"][0]["id"], "keep");
+    assert_eq!(kernel.published("P").unwrap().revision(), p.revision());
+}
+
+#[test]
 fn memory_settings_follow_durable_metadata_without_history_or_edited_changes() {
     let dir = tempfile::tempdir().unwrap();
     let actor = KernelActor::spawn(KernelConfig {
@@ -5363,6 +5404,61 @@ fn hover_to_scrub_is_a_settings_switch_that_follows_and_drives_skimming() {
     let menu = backend.settings_snapshot().unwrap();
     assert_ne!(menu["revision"], latest["revision"]);
     assert_eq!(skim(&menu)["value"], true);
+}
+/// Settings › General › Interface › Reduce Interface Motion: off until
+/// turned on, shown without a project, written through the app.
+#[test]
+fn reduce_interface_motion_is_a_general_switch_the_app_saves() {
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", false).unwrap();
+    let row = |p: &Value| {
+        p["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "interface.reduceMotion")
+            .cloned()
+            .unwrap()
+    };
+    let first = backend.settings_snapshot().unwrap();
+    assert_eq!(row(&first)["section"], "general");
+    assert_eq!(row(&first)["label"], "Reduce Interface Motion");
+    assert_eq!(row(&first)["control"], "switch");
+    assert_eq!(row(&first)["value"], false);
+    assert!(row(&first)["binding"].as_str().is_some_and(|b| !b.is_empty()));
+    let mut latest = first;
+    for (on, command) in [(true, "reduceMotionOn"), (false, "reduceMotionOff")] {
+        backend.native.platform.clear();
+        let models::NativeCommand::Value(after) = backend
+            .native_command(
+                "panel.settings",
+                &json!({"revision":latest["revision"],"action":{"type":"write","id":"interface.reduceMotion","value":on}}),
+            )
+            .unwrap()
+        else {
+            panic!("the new publication")
+        };
+        assert_eq!(
+            backend.native.platform,
+            [("command".to_owned(), json!({ "name": command }))]
+        );
+        assert_eq!(row(&after)["value"], on);
+        assert_ne!(after["revision"], latest["revision"]);
+        latest = after;
+    }
+    assert!(
+        backend
+            .native_command(
+                "panel.settings",
+                &json!({"revision":latest["revision"],"action":{"type":"write","id":"interface.reduceMotion","value":"yes"}}),
+            )
+            .is_err()
+    );
 }
 /// A press from an older Settings publication acts only on the account or
 /// provider that publication showed: provider B replacing A, or another

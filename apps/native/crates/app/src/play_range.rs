@@ -77,6 +77,8 @@ pub fn save(profile: &Path, looping: bool) -> std::io::Result<()> {
 /// Loop Playback and the run it shaped.
 pub struct Playback {
     pub looping: bool,
+    /// Temporary preview range in composition seconds, never saved to preferences.
+    easing: Option<[f64; 2]>,
     /// A loop is set in the engine for the run in progress.
     armed: bool,
     /// Where the run in progress stops (Loop off).
@@ -86,13 +88,70 @@ impl Default for Playback {
     fn default() -> Self {
         Self {
             looping: true,
+            easing: None,
             armed: false,
             stop: None,
         }
     }
 }
 
+impl Playback {
+    fn plan(&self, work: Option<[f64; 2]>, duration: f64, from: f64) -> Run {
+        match self.easing {
+            Some(range) => Run {
+                repeat: Some(range),
+                stop: None,
+            },
+            None => run(work, duration, from, self.looping),
+        }
+    }
+}
+
 impl Controller {
+    pub(crate) fn easing_preview_range(&self, cx: &gpui::App) -> Option<[f64; 2]> {
+        let [a, b] = self.builtins.timeline.as_ref()?.read(cx).easing_range()?;
+        let start = a.max(0.);
+        let end = b.min(self.duration());
+        (ticks(start) < ticks(end)).then_some([start, end])
+    }
+
+    /// Only Play issued from the open popup owns a loop. Merely hovering
+    /// over the easing control during normal playback must not change it.
+    pub(crate) fn start_easing_preview(&mut self, range: [f64; 2]) {
+        // A key can fall between video frames. Start at the same tick that
+        // the loop returns to, without rounding down to a ruler frame.
+        if !self.transport(TransportCommand::Seek {
+            time: ticks(range[0]),
+            mode: pm_protocol::clock::SeekMode::Exact,
+        }) {
+            return;
+        }
+        self.playback.easing = Some(range);
+        if !self.transport(TransportCommand::Play {
+            rate: PlaybackRate::NORMAL,
+        }) {
+            self.end_run();
+        }
+    }
+
+    pub(crate) fn sync_easing_preview(&mut self, cx: &gpui::App) {
+        let Some(previous) = self.playback.easing else {
+            return;
+        };
+        match self.easing_preview_range(cx) {
+            None => {
+                if !self.running() || !self.transport(TransportCommand::Pause) {
+                    self.end_run();
+                }
+            }
+            Some(range) if range != previous => {
+                self.playback.easing = Some(range);
+                self.shape_run();
+            }
+            _ => {}
+        }
+    }
+
     /// Reads the saved choice off the main thread and applies it.
     pub fn load_playback(&mut self, cx: &mut Context<Self>) {
         let profile = self.profile.clone();
@@ -135,12 +194,9 @@ impl Controller {
     /// Before a run starts (or as Loop changes during one): its loop in the
     /// engine, and where it stops.
     pub fn shape_run(&mut self) {
-        let run = run(
-            self.work_area(),
-            self.duration(),
-            self.time(),
-            self.playback.looping,
-        );
+        let run = self
+            .playback
+            .plan(self.work_area(), self.duration(), self.time());
         if let Some(v) = &self.viewer {
             let _ = v.command(loop_command(&run));
         }
@@ -166,6 +222,7 @@ impl Controller {
     }
     /// The run is over: a stopped playhead never wraps.
     pub fn end_run(&mut self) {
+        self.playback.easing = None;
         self.playback.stop = None;
         if std::mem::take(&mut self.playback.armed)
             && let Some(v) = &self.viewer
@@ -217,6 +274,7 @@ impl Controller {
         sample: &pm_engine_service::PlaybackTick,
     ) -> bool {
         self.watch_cut_preview();
+        self.watch_changes_pass(sample.running);
         if !sample.running {
             if self.playback.armed || self.playback.stop.is_some() {
                 self.end_run();
@@ -237,6 +295,7 @@ impl Controller {
         {
             self.transport(TransportCommand::Pause);
             self.seek(stop);
+            self.changes_passage_done();
             return self.playing();
         }
         sample.playing
@@ -247,6 +306,45 @@ impl Controller {
 mod tests {
     use super::*;
     use pm_engine_service::transport::Transport;
+
+    #[test]
+    fn easing_preview_wraps_between_keys_then_restores_normal_playback() {
+        let mut playback = Playback {
+            looping: false,
+            easing: Some([1.51, 3.01]),
+            ..Default::default()
+        };
+        let work = Some([0., 8.]);
+        let mut t = Transport::new(TICKS_PER_SECOND / 30);
+        t.clock.set_end(Some(10 * TICKS_PER_SECOND));
+        let preview = playback.plan(work, 10., 6.);
+        assert_eq!(preview.stop, None);
+        let start = preview.repeat.unwrap()[0];
+        t.command(
+            TransportCommand::Seek {
+                time: ticks(start),
+                mode: pm_protocol::clock::SeekMode::Exact,
+            },
+            0,
+        );
+        t.command(loop_command(&preview), 0);
+        t.command(
+            TransportCommand::Play {
+                rate: PlaybackRate::NORMAL,
+            },
+            0,
+        );
+        let at = pm_engine_service::transport::PREROLL_US;
+        for cycle in 0..4 {
+            let now = at + cycle * 1_500_000;
+            assert_eq!(t.clock.media_at(now), ticks(1.51).get());
+            assert_eq!(t.clock.media_at(now + 1_000_000), ticks(2.51).get());
+        }
+        playback.easing = None;
+        assert_eq!(playback.plan(work, 10., 2.), run(work, 10., 2., false));
+        playback.looping = true;
+        assert_eq!(playback.plan(work, 10., 2.).repeat, work);
+    }
 
     /// The old stop sequence clears the loop first. After crossing its end,
     /// this rebases the clock below run_start and Pause restores that start.

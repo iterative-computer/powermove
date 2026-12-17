@@ -261,6 +261,9 @@ impl Controller {
             // Settings › General › Timeline › Hover to Scrub.
             "skimmingOn" => self.set_skimming(true, cx),
             "skimmingOff" => self.set_skimming(false, cx),
+            // Settings › General › Interface › Reduce Interface Motion.
+            "reduceMotionOn" => crate::interface_motion::set(true, cx),
+            "reduceMotionOff" => crate::interface_motion::set(false, cx),
             "cloudRememberOn" => crate::cloud::set_remember(true, cx),
             "cloudRememberOff" => crate::cloud::set_remember(false, cx),
             "cloudDeleteAccount" => {

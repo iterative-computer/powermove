@@ -293,6 +293,7 @@ impl Backend {
                 self.native.facts["agentPopover"],
                 self.native.facts["interfaceMods"]["revision"]
             );
+            let stamp = format!("{stamp}:{}", self.native.facts["agentAtMinimumDockWidth"]);
             if self.native.stamp != stamp {
                 self.native.stamp = stamp;
                 self.native.settings_sequence += 1;
@@ -318,8 +319,13 @@ impl Backend {
                 self.native.facts["agentPopover"],
                 self.native.facts["interfaceMods"]["revision"]
             );
-            // A page's own Agent suggestions change with the page.
-            let stamp = format!("{stamp}:{}", self.native.facts["agentStarters"]);
+            // A page's own Agent suggestions change with the page; a turn's
+            // Changes card with what it changed, undid or plays.
+            let stamp = format!(
+                "{stamp}:{}:{}:{}",
+                self.native.facts["agentStarters"], self.native.facts["agentChanges"]["revision"],
+                self.native.facts["agentAtMinimumDockWidth"]
+            );
             // A finished encoder check is news for the Export sheet.
             let stamp = format!(
                 "{stamp}:{}",
@@ -1477,10 +1483,13 @@ fn media_stamp(facts: &Value) -> u64 {
     facts["storageSettings"].to_string().hash(&mut hash);
     // Settings › General › Timeline › Hover to Scrub follows View ▸ Skimming.
     facts["skimming"].as_bool().hash(&mut hash);
+    // Settings › General › Interface › Reduce Interface Motion.
+    facts["reduceInterfaceMotion"].as_bool().hash(&mut hash);
     // Settings › Shortcuts: its page is rebuilt with a new stamp.
     facts["shortcuts"]["stamp"].as_u64().hash(&mut hash);
     // Settings › Project's header: the poster, the path, the open projects.
     facts["settingsHeader"].to_string().hash(&mut hash);
+    facts["settingsKeptNotes"].to_string().hash(&mut hash);
     hash.finish()
 }
 

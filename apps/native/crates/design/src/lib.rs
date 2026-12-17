@@ -633,8 +633,7 @@ pub struct Translucency {
     /// rows keep their contrast over any content (a dark viewer in light).
     pub glass_menu: f32,
 }
-/// The agent's glow in the viewer's surround ([`Tokens::agent_glow`]): the
-/// agent's colour drifting in from the corners while it edits the picture.
+/// A steady tint at the viewer's corners while an agent edits the picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentGlow {
     /// The hot colour at a corner: the agent's (accent).
@@ -657,10 +656,6 @@ pub struct AgentGlow {
     pub reduced: f64,
     /// Held after the last write (s) while the edit settles.
     pub tail: f64,
-    /// One slow drift of the corners (s).
-    pub drift: f64,
-    /// How far a corner drifts, as a share of its reach.
-    pub sway: f32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Motion {
@@ -1025,18 +1020,14 @@ impl Tokens {
             // Laid over the surround at full chroma, close to the corners:
             // a screen blend, a whitened core or a reach along the edges
             // turns the orange to a brown frame.
-            peak: if dark { 0.5 } else { 0.22 },
-            reach: 0.3,
+            peak: if dark { 0.25 } else { 0.12 },
+            reach: 0.2,
             delay: 0.15,
-            // Critically damped: visibly there in about 300 ms, gone in
-            // about 400 ms, settled a little after.
-            fade_in: motion::Spring::settling(0.55),
-            fade_out: motion::Spring::settling(0.75),
+            fade_in: motion::Spring::settling(self.motion.interaction),
+            fade_out: motion::Spring::settling(self.motion.exit),
             hide: motion::Spring::settling(self.motion.exit),
             reduced: self.motion.reduced,
             tail: 0.3,
-            drift: 13.,
-            sway: 0.08,
         }
     }
     /// Header, the idle composer (one line of draft over its row of
@@ -1626,11 +1617,9 @@ pub mod tab {
     pub const FILL_INACTIVE: f32 = FILL * 0.6;
     /// A tab carried along its strip by the pointer.
     pub const FILL_LIFTED: f32 = FILL * 1.75;
-    /// The close button's side, its gap to the tab's trailing end, and how
-    /// far it slides in from.
+    /// The close button's side and gap to the trailing end.
     pub const CLOSE: f32 = 16.;
     pub const CLOSE_PAD: f32 = 8.;
-    pub const CLOSE_SLIDE: f32 = 6.;
     /// How much of the title fades out before the close button.
     pub const FADE: f32 = 14.;
     /// Narrowest a long title's tab gets: enough of a name to tell tabs apart.

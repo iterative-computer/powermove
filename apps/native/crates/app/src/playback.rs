@@ -5,7 +5,36 @@ use objc2::{MainThreadMarker, msg_send};
 use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use pm_engine_service::layers::PlaybackLayers;
+use pm_protocol::common::{TICKS_PER_SECOND, Ticks};
 use std::{cell::RefCell, rc::Rc};
+
+impl Controller {
+    /// Preview the frame under the graph pointer without moving the playhead
+    /// or drawing a second timeline skimmer through the popup.
+    fn sync_easing_skim(&self, previous: &mut Option<Ticks>, playing: bool, cx: &App) {
+        let frame = self.builtins.timeline.as_ref()
+            .filter(|_| !playing)
+            .and_then(|timeline| timeline.read(cx).easing_hover_time())
+            .and_then(|seconds| {
+                let at = seconds.clamp(0., self.duration());
+                self.rate.frame_start((at * self.rate.to_f64()).round() as i64).ok()
+            })
+            .and_then(|tick| Ticks::new(tick).ok());
+        if frame == *previous {
+            return;
+        }
+        // Leaving the graph can start a normal timeline skim in the same move.
+        let target = frame.or_else(|| {
+            self.skimming.at.and_then(|s| Ticks::new((s * TICKS_PER_SECOND as f64).round() as i64).ok())
+        });
+        if let Some(viewer) = &self.viewer
+            && viewer.skim(target, crate::skimming::input()).is_ok()
+        {
+            *previous = frame;
+        }
+    }
+}
+
 /// When panels hear about the transport: every paused time change, and only
 /// the start and end of playback (S3: no GPUI repaint while playing).
 #[derive(Default)]
@@ -257,11 +286,11 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let host = entity.read(cx).host.clone();
     let mut playhead = None;
     let mut skimmer = None;
+    let mut easing_skim = None;
     let mut audio_meter = None;
     if let Some(parent) = host.borrow().gpui.layer() {
         unsafe {
             let _: () = msg_send![&*parent,addSublayer:&*layers.timecode];
-            let _: () = msg_send![&*parent,addSublayer:&*layers.playhead];
             let _: () =
                 msg_send![&*layers.timecode,setAlignmentMode:objc2_quartz_core::kCAAlignmentLeft];
             let t = host.borrow().tokens.clone();
@@ -373,15 +402,18 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                 break;
             }
             if weak.update(cx, |v,cx| {
+                v.sync_easing_preview(cx);
                 let Some(viewer)=&v.viewer else{
                     link.set_paused(true); *current.borrow_mut()=None; binding=None; placeholder=None;
                     // A closed project (Home stays in the window) leaves no playhead.
+                    if let Some(p)=&mut playhead { p.hide(); p.place_easing(None, NSRect::default()); }
                     unsafe {let _:()=msg_send![&*layers.timecode,setHidden:true];let _:()=msg_send![&*layers.playhead,setHidden:true];let _:()=msg_send![&*viewer_time,setHidden:true];}
                     if let Some(s)=&mut skimmer { s.hide(); }
                     if let Some(m)=&mut audio_meter { m.hide(); }
                     return
                 };
                 let new_viewer = current.borrow().as_ref().map(|v|v.identity()) != Some(viewer.identity());
+                if new_viewer { easing_skim = None; }
                 let layer_id = foreign_types::ForeignType::as_ptr(&host.borrow().viewer_layer()) as usize;
                 if new_viewer || bound_layer != Some(layer_id) {
                     bound_layer = Some(layer_id);
@@ -487,6 +519,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                 let mut playing_now = sample.playing;
                 if let Some(clock) = status.clock {
                     playing_now = v.watch_run(&clock, &sample);
+                    v.flush_change_cards(cx);
                     v.sync_popout(&clock);
                     v.sync_studio_pane_clock(&clock);
                 }
@@ -494,6 +527,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                 if let Some(clock)=status.clock {
                     // Shuttling is a run too: the live timecode shows at every speed.
                     let playing=status.wants_display && clock.state!=pm_protocol::clock::TransportState::Stopped;
+                    v.sync_easing_skim(&mut easing_skim, playing || playing_now, cx);
                     let cur_ticks = clock.media_time.get();
                     if playing_now || last_activity_time != Some(cur_ticks) {
                         last_activity_time = Some(cur_ticks);
@@ -657,8 +691,18 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         }
                         let geometry=v.builtins.timeline_place;
                         let seconds=head_time.get()as f64/pm_protocol::common::TICKS_PER_SECOND as f64;
-                        // Playing, the timeline pages to keep its head in sight (v1).
-                        if playing && let Some(t)=&v.builtins.timeline { t.update(cx,|t,cx|t.follow_playhead(seconds,cx)); }
+                        // Both indicators sample the same presentation time, including
+                        // reverse playback, looping and the display link's lookahead.
+                        let easing = v.builtins.timeline.as_ref().and_then(|t| {
+                            t.update(cx, |t, cx| {
+                                if playing { t.follow_playhead(seconds, cx); }
+                                t.easing_playback(seconds, playing, cx)
+                            })
+                        });
+                        if let Some(p) = &mut playhead {
+                            let bounds = NSRect::new(NSPoint::new(0., 0.), NSSize::new(host.gpui.bounds().size.width, height));
+                            p.place_easing(geometry.and(easing), bounds);
+                        }
                         let (pps,scroll_time,column)=v.builtins.timeline.as_ref().map_or((100.,0.,0.),|t|t.read(cx).time_mapping());
                         // The playhead ends where the tracks do, above the bottom bar.
                         let bar=v.builtins.timeline.as_ref().map_or(0.,|t|t.read(cx).bar_height()) as f32;
@@ -705,7 +749,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             let tall=(r.h-y-foot).max(0.) as f64;
                             if let Some(p)=&mut playhead {
                                 if head_shown {
-                                    p.place(r.x as f64+offset,seconds*pps,r.x as f64+column,height-(r.y+r.h-foot)as f64,tall,timeline_tokens.metrics.ruler as f64,playing,timeline_tokens);
+                                    p.place(r.x as f64+offset,height-(r.y+r.h-foot)as f64,tall,timeline_tokens.metrics.ruler as f64,timeline_tokens);
                                     // The Value Graph's readouts ride on the head (v1).
                                     let marks=v.builtins.timeline.as_ref().map(|t|t.read(cx).graph_marks(seconds)).unwrap_or_default();
                                     p.marks(&marks,height,scale,&host.tokens);
@@ -744,7 +788,9 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         }
                         let _:()=msg_send![objc2::class!(CATransaction),commit];
                     }
-                } else if v.builtins.timeline_place.is_none() {
+                } else {
+                    if let Some(p)=&mut playhead { p.place_easing(None, NSRect::default()); }
+                    if v.builtins.timeline_place.is_some() { return; }
                     // No clock yet (or none any more): still nothing of a
                     // timeline that is not on screen.
                     unsafe {let _:()=msg_send![&*layers.timecode,setHidden:true];}

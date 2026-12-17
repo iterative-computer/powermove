@@ -1337,3 +1337,34 @@ fn unsaved_new_blank_project_stays_out_of_recents_until_saved() {
     assert_eq!(recents[0].id, saved_session.project);
     actor.shutdown();
 }
+
+/// Files dropped on Home make a project with no sheet, under a name no other
+/// project has, and it opens as New Project's does.
+#[test]
+fn a_project_made_from_files_needs_no_sheet_and_gets_a_name_of_its_own() {
+    use pm_kernel::{locks::OpenDecision, session::ShellReply};
+    let mut c = ready();
+    let values = NewProject {
+        name: "Trailer".into(),
+        format: format(),
+        output: ProjectOutput::Sdr,
+        mastering_peak: DEFAULT_MASTERING_PEAK,
+    };
+    c.create_named(values.clone()).unwrap();
+    assert!(matches!(c.create_named(values.clone()), Err(Failure::Busy)));
+    let sent = c.port.sent.last().unwrap().clone();
+    let Command::Create(created) = sent.command else {
+        panic!("create");
+    };
+    assert_eq!(created.name, "Trailer 2");
+    c.take_effects();
+    let reply = ShellReply::Library(OpenDecision::Writable);
+    complete(&mut c, sent.serial, Ok(Outcome::Opened(reply)));
+    let opened = c.take_effects().into_iter().find_map(|e| match e {
+        HostEffect::OpenEditor { name, created, .. } => Some((name, created)),
+        _ => None,
+    });
+    assert_eq!(opened, Some(("Trailer 2".into(), true)));
+    c.begin_new("owner".into(), None, &format()).unwrap();
+    assert!(matches!(c.create_named(values), Err(Failure::Busy)));
+}

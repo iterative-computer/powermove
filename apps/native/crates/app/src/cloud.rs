@@ -356,7 +356,10 @@ pub(crate) mod keychain {
 /// `{origin, token, expiresAt}`, as the shipped app sealed it.
 fn stored_token(vault: &dyn Vault, origin: &str) -> Option<Secret> {
     let bytes = vault.read().ok()??;
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    session_token(&bytes, origin)
+}
+fn session_token(bytes: &[u8], origin: &str) -> Option<Secret> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
     let same = value["origin"].as_str().map(|o| o.trim_end_matches('/'))
         == Some(origin.trim_end_matches('/'));
     let live = value["expiresAt"]
@@ -393,6 +396,7 @@ const REVOKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 pub struct Http {
     origin: &'static str,
     vault: Box<dyn Vault>,
+    aero: SessionSnapshot,
     profile: PathBuf,
     /// The browser check a protected route may ask for (`cloud_human`).
     human: std::sync::Arc<HumanGate>,
@@ -409,6 +413,7 @@ impl Http {
         Self {
             origin,
             vault,
+            aero: Default::default(),
             profile,
             human: Default::default(),
             opener: std::sync::Arc::new(crate::platform::open_url),
@@ -416,6 +421,11 @@ impl Http {
             patience: std::time::Duration::from_secs(180),
             ended: None,
         }
+    }
+    fn publish_session(mut self, snapshot: SessionSnapshot) -> Self {
+        self.aero = snapshot;
+        self.signed_in();
+        self
     }
     /// Where the app hears that the session ended.
     pub(crate) fn with_ended(mut self, ended: async_channel::Sender<()>) -> Self {
@@ -474,11 +484,14 @@ impl Http {
         auth: bool,
     ) -> pm_services::Result<Value> {
         let bearer = if auth {
-            Some(
-                stored_token(self.vault.as_ref(), self.origin).ok_or_else(|| {
-                    ServiceError::message(ServiceErrorCode::PermissionDenied, "api:unauthorized")
-                })?,
-            )
+            let sealed = self
+                .vault
+                .read()
+                .map_err(|_| ServiceError::message(ServiceErrorCode::Unavailable, "keychain"))?;
+            self.aero.replace(sealed);
+            Some(self.aero.token(self.origin).ok_or_else(|| {
+                ServiceError::message(ServiceErrorCode::PermissionDenied, "api:unauthorized")
+            })?)
         } else {
             None
         };
@@ -688,29 +701,17 @@ impl Http {
     /// Forgets the session on this Mac; a Keychain item that stays is an
     /// error (`keychain`), never a quiet sign-in on the next launch.
     fn forget(&mut self) -> pm_services::Result<()> {
+        self.aero.replace(None);
         let _ = std::fs::remove_file(self.cache_path());
         self.vault
             .delete()
             .map_err(|_| ServiceError::message(ServiceErrorCode::Unavailable, "keychain"))
     }
     pub fn signed_in(&self) -> bool {
-        stored_token(self.vault.as_ref(), self.origin).is_some()
-    }
-    /// The session Aero runs on, with the origin it belongs to. A
-    /// development review account has no inference origin ("review").
-    fn session(&self) -> Option<pm_agents::inference::Session> {
-        let token = stored_token(self.vault.as_ref(), self.origin)?;
-        #[cfg(debug_assertions)]
-        if review_cloud() {
-            return Some(pm_agents::inference::Session {
-                origin: "review".into(),
-                token: token.expose().to_owned(),
-            });
+        if let Ok(sealed) = self.vault.read() {
+            self.aero.replace(sealed);
         }
-        Some(pm_agents::inference::Session {
-            origin: self.origin.into(),
-            token: token.expose().to_owned(),
-        })
+        self.aero.token(self.origin).is_some()
     }
     /// `DELETE /v1/me`, then the session is forgotten.
     pub fn delete_account(&mut self) -> pm_services::Result<()> {
@@ -809,9 +810,12 @@ impl CloudHost for Http {
         };
         let sealed =
             json!({"origin":self.origin.trim_end_matches('/'),"token":token,"expiresAt":expires});
+        let bytes = sealed.to_string().into_bytes();
         self.vault
-            .write(sealed.to_string().as_bytes())
-            .map_err(|e| ServiceError::message(ServiceErrorCode::Unavailable, e))
+            .write(&bytes)
+            .map_err(|e| ServiceError::message(ServiceErrorCode::Unavailable, e))?;
+        self.aero.replace(Some(bytes));
+        Ok(())
     }
     fn refresh_account(&mut self) -> pm_services::Result<Option<Account>> {
         if !self.signed_in() {
@@ -905,6 +909,7 @@ struct Cloud {
     signed_in: bool,
     revision: u64,
     worker: ServiceWorker<Http>,
+    aero: AeroAccount,
     browser: BrowserAuth,
     google: Option<Google>,
     busy: bool,
@@ -978,7 +983,7 @@ pub(crate) fn init_with(
     let human = std::sync::Arc::new(HumanGate::default());
     let gate = human.clone();
     let (ended_tx, ended_rx) = async_channel::unbounded::<()>();
-    let Ok(worker) = ServiceWorker::start(move || Ok(host().with_gate(gate).with_ended(ended_tx)))
+    let Ok(aero) = AeroAccount::start(origin, move || host().with_gate(gate).with_ended(ended_tx))
     else {
         return;
     };
@@ -988,7 +993,8 @@ pub(crate) fn init_with(
         origin,
         signed_in: false,
         revision: 1,
-        worker,
+        worker: aero.worker.clone(),
+        aero: aero.clone(),
         browser: BrowserAuth::default(),
         google: None,
         busy: false,
@@ -997,9 +1003,7 @@ pub(crate) fn init_with(
         ended: false,
         checked: false,
     });
-    crate::transcription::set_account(std::sync::Arc::new(AeroAccount(
-        cx.global::<Cloud>().worker.clone(),
-    )));
+    crate::transcription::set_account(std::sync::Arc::new(aero));
     follow_activation(cx);
     // Any account call that finds the session refused (the account, billing,
     // Aero, the Store) lands here: one place says signed out, everywhere.
@@ -1104,11 +1108,46 @@ async fn wait<T>(pending: pm_services::worker::Pending<T>, cx: &mut AsyncApp) ->
             .await;
     }
 }
-/// The Powermove account as Aero reads it: the session, asked of the
-/// account's own worker each time (never cached), so a sign-out or another
-/// account is seen by the next request. Called on workers, never on main.
+#[derive(Clone, Default)]
+struct SessionSnapshot(std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>);
+impl SessionSnapshot {
+    fn replace(&self, sealed: Option<Vec<u8>>) {
+        *self.0.lock().unwrap() = sealed;
+    }
+    fn token(&self, origin: &str) -> Option<Secret> {
+        session_token(self.0.lock().unwrap().as_deref()?, origin)
+    }
+    fn session(&self, origin: &str) -> Option<pm_agents::inference::Session> {
+        let token = self.token(origin)?;
+        #[cfg(debug_assertions)]
+        let origin = if review_cloud() { "review" } else { origin };
+        Some(pm_agents::inference::Session {
+            origin: origin.into(),
+            token: token.expose().to_owned(),
+        })
+    }
+}
 #[derive(Clone)]
-pub struct AeroAccount(ServiceWorker<Http>);
+pub struct AeroAccount {
+    origin: &'static str,
+    worker: ServiceWorker<Http>,
+    snapshot: SessionSnapshot,
+}
+impl AeroAccount {
+    fn start(
+        origin: &'static str,
+        host: impl FnOnce() -> Http + Send + 'static,
+    ) -> pm_services::Result<Self> {
+        let snapshot = SessionSnapshot::default();
+        let published = snapshot.clone();
+        let worker = ServiceWorker::start(move || Ok(host().publish_session(published)))?;
+        Ok(Self {
+            origin,
+            worker,
+            snapshot,
+        })
+    }
+}
 impl std::fmt::Debug for AeroAccount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("AeroAccount")
@@ -1116,24 +1155,73 @@ impl std::fmt::Debug for AeroAccount {
 }
 impl pm_agents::inference::PowermoveAccount for AeroAccount {
     fn ended(&self) {
-        let _ = self.0.submit(|host| {
-            host.session_ended();
+        if let Some(session) = self.session() {
+            self.ended_for(&session);
+        }
+    }
+    fn ended_for(&self, rejected: &pm_agents::inference::Session) {
+        let rejected = rejected.clone();
+        let _ = self.worker.submit(move |host| {
+            if host.aero.session(host.origin).as_ref() == Some(&rejected) {
+                host.session_ended();
+            }
             Ok(())
         });
     }
     fn session(&self) -> Option<pm_agents::inference::Session> {
-        let pending = self.0.submit(|host| Ok(host.session())).ok()?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match pending.try_take() {
-                Ok(Some(session)) => return session,
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                _ => return None,
-            }
-        }
+        self.snapshot.session(self.origin)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn aero_session_is_independent_of_a_busy_service_and_rejects_only_the_matching_sign_in() {
+    use pm_agents::inference::PowermoveAccount;
+    use std::{sync::mpsc, time::Duration};
+    const ORIGIN: &str = "http://127.0.0.1:8787";
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_owned();
+    let sealed = |token: &str| local_session_from(ORIGIN, Some(token.into())).unwrap();
+    let first = sealed("first");
+    let account = AeroAccount::start(ORIGIN, move || {
+        Http::new(ORIGIN, Box::new(Memory(Some(first))), path)
+    })
+    .unwrap();
+    let (ready, entered) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let next = sealed("next");
+    let _busy = account
+        .worker
+        .submit(move |host| {
+            ready.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            host.vault.write(&next).unwrap();
+            assert!(host.signed_in());
+            Ok(())
+        })
+        .unwrap();
+    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    let start = std::time::Instant::now();
+    let old = account.session().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    account.ended_for(&old);
+    release.send(()).unwrap();
+    let (sent, done) = mpsc::channel();
+    let _settled = account
+        .worker
+        .submit(move |host| {
+            sent.send(host.aero.session(ORIGIN)).unwrap();
+            host.forget()?;
+            sent.send(host.aero.session(ORIGIN)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        done.recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_some_and(|s| s.token == "next")
+    );
+    assert!(done.recv_timeout(Duration::from_secs(2)).unwrap().is_none());
 }
 /// A headless eval host (`--listen`) on a local development stack: the
 /// account `PM_CLOUD_SESSION` names (memory only, never the Keychain) for
@@ -1144,10 +1232,13 @@ pub fn headless_account(profile: PathBuf) {
     let Some(sealed) = local_session(origin) else {
         return;
     };
-    let Ok(worker) = ServiceWorker::start(move || Ok(Http::new(origin, Box::new(Memory(Some(sealed))), profile))) else {
+    let Ok(aero) = AeroAccount::start(origin, move || {
+        Http::new(origin, Box::new(Memory(Some(sealed))), profile)
+    }) else {
         return;
     };
-    crate::transcription::set_account(std::sync::Arc::new(AeroAccount(worker.clone())));
+    let worker = aero.worker.clone();
+    crate::transcription::set_account(std::sync::Arc::new(aero));
     let Ok(pending) = worker.submit(|host| host.billing()) else {
         return;
     };
@@ -1172,7 +1263,7 @@ pub fn aero_account(
     cx: &App,
 ) -> Option<std::sync::Arc<dyn pm_agents::inference::PowermoveAccount>> {
     let cloud = cx.try_global::<Cloud>()?;
-    Some(std::sync::Arc::new(AeroAccount(cloud.worker.clone())))
+    Some(std::sync::Arc::new(cloud.aero.clone()))
 }
 /// Settings › Account reads this through the built-in facts.
 pub fn fact(cx: &App) -> Value {

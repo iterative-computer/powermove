@@ -782,8 +782,10 @@ impl Resampler {
             out.push((sum / weight.max(1e-9)) as f32);
             self.position += self.ratio;
         }
-        // Keep what the next outputs still read.
-        let keep_from = (self.position.floor() as usize).saturating_sub(TAPS);
+        // Keep what the next outputs still read. Past 48 source samples an
+        // output (a steep conform), the next one can lie beyond this block:
+        // everything goes, and the position keeps its place in what comes.
+        let keep_from = (self.position.floor() as usize).saturating_sub(TAPS).min(self.history.len());
         if keep_from > 0 {
             self.history.drain(..keep_from);
             self.position -= keep_from as f64;
@@ -1084,5 +1086,51 @@ mod tests {
         r.push(&[high], &mut out);
         let peak = out[1_000..15_000].iter().fold(0f32, |a, v| a.max(v.abs()));
         assert!(peak < 0.1, "{peak}");
+    }
+    /// `signal` resampled a watch's block (16,384 samples) at a time, and
+    /// all at once.
+    fn streamed(rate: u32, signal: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let mut r = Resampler::new(rate);
+        let mut blocks = vec![];
+        for block in signal.chunks(1 << 14) {
+            r.push(&[block.to_vec()], &mut blocks);
+        }
+        r.finish(&mut blocks);
+        let mut r = Resampler::new(rate);
+        let mut whole = vec![];
+        r.push(&[signal.to_vec()], &mut whole);
+        r.finish(&mut whole);
+        (blocks, whole)
+    }
+    fn tones(rate: u32, seconds: f64) -> Vec<f32> {
+        (0..(seconds * rate as f64) as usize)
+            .map(|i| {
+                let t = i as f64 / rate as f64;
+                (0.5 * (2. * std::f64::consts::PI * 100. * t).sin() + 0.2 * (2. * std::f64::consts::PI * 1_250. * t).sin()) as f32
+            })
+            .collect()
+    }
+    #[test]
+    fn a_conform_past_48x_streams_in_blocks() {
+        // 48 kHz sound of 3 fps media conformed to 120 fps is read 40 times
+        // as fast: 1.92 MHz, 120 source samples to each output sample.
+        let (blocks, whole) = streamed(1_920_000, &tones(1_920_000, 0.5));
+        assert!((blocks.len() as i64 - 8_000).abs() <= 2, "{}", blocks.len());
+        assert_eq!(blocks, whole);
+        let peak = blocks[500..7_500].iter().fold(0f32, |a, v| a.max(v.abs()));
+        assert!((peak - 0.7).abs() < 0.03, "{peak}");
+    }
+    #[test]
+    fn ordinary_rates_stream_as_they_read_whole() {
+        for rate in [16_000, 32_000, 48_000, 96_000, 192_000] {
+            let (blocks, whole) = streamed(rate, &tones(rate, 2.));
+            assert_eq!(blocks, whole, "{rate}");
+        }
+        for rate in [8_000, 22_050, 44_100] {
+            let (blocks, whole) = streamed(rate, &tones(rate, 2.));
+            assert_eq!(blocks.len(), whole.len(), "{rate}");
+            let apart = blocks.iter().zip(&whole).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            assert!(apart < 1e-6, "{rate}: {apart}");
+        }
     }
 }

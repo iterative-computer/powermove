@@ -83,8 +83,11 @@ export function createApp(deps: {
         // The bearer alone: no cookie (or any other header) can stand in for it, even when the bearer is invalid.
         const result = await createAuth(c.var.data, c.env).api.getSession({ headers: new Headers({ authorization }) });
         c.set('session', result?.session ?? null);
-      } catch {
-        /* invalid bearer remains anonymous */
+      } catch (error) {
+        if ((error as { status?: string })?.status !== 'UNAUTHORIZED' &&
+          (c.req.path.startsWith('/v2/aero/') || c.req.path === '/v2/billing' || c.req.path === '/v1/me')) {
+          return c.json({ error: { code: 'session_unavailable' } }, 503);
+        }
       }
     }
     await next();
@@ -93,6 +96,9 @@ export function createApp(deps: {
     // v2 answers with a code (and maybe a reason): `{"error": {"code": "..."}}`, never the backend's own text.
     if (err instanceof V2Error) {
       if (err.retryAfter !== undefined) c.header('Retry-After', String(err.retryAfter));
+      if (err.retryAfter && c.req.path.startsWith('/v2/aero/') && c.req.header('X-Powermove-Stream') === 'resume-v1') {
+        return c.json({ error: { ...v2Body(err).error, retryAfter: err.retryAfter } }, err.status);
+      }
       return c.json(v2Body(err), err.status);
     }
     if (c.req.path.startsWith('/v2/')) {

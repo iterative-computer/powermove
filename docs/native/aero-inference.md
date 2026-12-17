@@ -58,9 +58,47 @@ before the page loads.
 ## Models
 
 `GET /v2/aero/models` →
-`{"data": [{"id", "name", "efforts", "defaultEffort", "context", "default"?}]}`.
+`{"fxHistory": true, "data": [{"id", "name", "efforts", "defaultEffort", "context", "default"?}]}`.
+The app uses FX's full image window only after this origin advertises
+`fxHistory`; absent that capability it uses the older six-image window
+and fourteen-image turn budget.
 Ids look like `openai/<model>` or `anthropic/<model>`; send the id back as
 `model`.
+
+Deploy order for GPT-6.3 Astra: add `openai/gpt-6.3-astra` and its
+long-context tier to the production `AERO_PRICING` secret, then deploy the
+Worker, then ship the Mac app. A catalogue model the secret doesn't price is
+unavailable by itself: `/v2/aero/models` leaves it out and a request for it
+answers 400 `unknown_model`, while the other models, billing and
+transcription keep working (the Worker logs the unpriced ids). So a Worker
+deployed before the price only hides Astra. A Mac app released before the
+Worker never lists Astra in Aero, since the picker reads `/v2/aero/models`.
+The test and local development prices are fixtures.
+
+## Client-side video and audio on Mac
+
+For GPT-6.3 Astra the app sends `video_ids` for attached videos. The
+`read_media` function also opens a project asset by ID. When the source is
+video, the next request includes its ID. The Worker sends
+`input_video_reference` and OpenAI’s [native video_read tool](https://developers.openai.com/api/docs/guides/tools-video-understanding)
+with `execution: "client"`. The original file stays on the Mac.
+
+The SDK exposes native metadata and read calls in raw stream events. The
+Worker carries each completed item through the desktop’s Chat Completions
+loop as `pm_video`. This internal function is removed before provider
+dispatch. The Worker restores the native call, including compression, and
+pairs its output by call ID. The desktop returns source metadata or the
+requested timestamped frames and audio. It crops before resizing, stops at
+the end of the source and returns a diagnostic for unsupported reads.
+Each read allows 30 seconds, 16 frames and 2048 pixels per side. Ask for
+shorter ranges or smaller frames when a read exceeds the limits.
+
+Aero keeps the four most recent media results in memory for that run.
+Only text enters the tool journal. Expired video reads replay as diagnostics.
+Video frames have a separate budget from the images FX sends. For audio the desktop sends
+mono PCM16 at 16 kHz. The Worker builds WAV for video reads and inline
+`input_audio` for standalone audio. The meter reserves credits based on
+image dimensions and audio duration before dispatch and settles from usage.
 
 ## Chat completions
 
@@ -74,6 +112,9 @@ model id, `reasoning_effort` (one of the model's `efforts`; omitted means
 - `X-Powermove-Thread` (or the body's `prompt_cache_key`): names the thread for
   prompt caching. Without it, the thread's opening (system prompt and first user
   turn) names it.
+- `X-Powermove-Stream: resume-v1` opts into resumable SSE, heartbeat comments,
+  and classified errors. The app displays its own request ID, not a value
+  copied out of a provider error.
 
 The answer is Chat Completions SSE: one choice at index 0; `role`, `content`,
 `reasoning_content`, `reasoning_details` and `tool_calls` deltas; a
@@ -86,6 +127,15 @@ with `choices: []` and `usage` (`prompt_tokens` including cached,
 carry the provider's reasoning continuity data. Send them back unchanged on the
 assistant message so a tool loop keeps its reasoning.
 
+On `resume-v1`, FX chooses the images, fits the request to the fetch bridge
+and compacts at 80% of the model's usable input. The Worker doesn't trim
+that history again. Legacy clients without this header still get the
+newest-20 fallback. For signed visual histories the Worker opts into
+[Claude's prefix check](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)
+with `drop_block`: if FX had to omit an earlier frame, Claude can drop
+only the thinking that depended on the old prefix. Deploy the Worker before
+shipping the desktop change so an older Worker won't cut the prefix again.
+
 | Answer | Meaning |
 |---|---|
 | `200` SSE | The turn |
@@ -95,14 +145,39 @@ assistant message so a tool loop keeps its reasoning.
 | `409 duplicate_request` | That request id was already used |
 | `429 rate_limited` (`Retry-After`) | Too many requests for this account |
 | `503 inference_unavailable` | Inference is not configured on this backend |
-| `data: {"error": {"code": "upstream_error"}}` in the stream | The provider failed mid-turn |
+| `503 session_unavailable` | Account service unavailable; keep the session |
+| `data: {"error": {"code": "upstream_error"}}` in a legacy stream | The provider failed mid-turn |
 
 Every error body is `{"error": {"code": "…"}}`; the backend's own text never
 reaches the client.
 
-Credits are metered when the stream ends, or when the client goes away (which
-stops the provider call). A stream cut off before the provider reported usage is
-estimated.
+The call object keeps draining and metering after the client goes away. A
+definitive provider refusal costs nothing. If the provider may have generated
+but didn't report final usage, the existing conservative hold estimate applies:
+never send another generation automatically for that failure.
+
+### Recovering a request
+
+Before a response starts, transport retries use the same POST and request ID.
+After a 2xx stream starts, or on `409 duplicate_request`, reconnect with
+`GET /v2/aero/chat/completions` using the same account and request ID and
+`X-Powermove-Frame: N`. N counts complete SSE events already received
+(including heartbeat comments), starting at zero. Discard any incomplete last
+event. The GET never generates or bills. The call object keeps up to 4 MiB in
+memory while running and serves the tail for up to 90 seconds after finishing.
+After eviction, overflow, expiry or an invalid cursor, `404`/`409` means stop;
+the user can decide whether to try again. A `503 admission_timeout` is
+different: the provider wasn't called, so retry with a new request ID.
+
+An error event terminates the stream. A `provider_rate_limit` refusal can
+carry `retryAfter` in seconds. Only before any model output, a definitive
+`provider_context` refusal goes back to FX as a context overflow for normal
+compaction. A `provider_history` refusal permits one retry without rejected
+reasoning. A rate-limit retry resends the unchanged prompt after a delay.
+Every new generation gets a new ID; the app never truncates tool results
+to force a retry. `provider_access` and `provider_model` require a configuration
+or model change. `provider_timeout`, `provider_unavailable` and
+`provider_interrupted` are ambiguous, not safe regeneration signals.
 
 ## Prompt caching
 

@@ -14,7 +14,7 @@ pub(crate) mod hold;
 pub(crate) mod script;
 pub(crate) use script::{
     CARD as SCRIPT_CARD, FrameStore, PROGRESS as SCRIPT_PROGRESS, RESULT as SCRIPT_RESULT, SHOW as SCRIPT_SHOW,
-    SKILLS as SCRIPT_SKILLS, STATE as SCRIPT_STATE, UI as SCRIPT_UI,
+    SKILLS as SCRIPT_SKILLS, STATE as SCRIPT_STATE, UI as SCRIPT_UI, WATCH as SCRIPT_WATCH,
 };
 #[path = "aero_tools.rs"]
 pub mod aero_tools;
@@ -212,6 +212,21 @@ pub struct McpSession {
     /// Frames `pm.show` couldn't show this run (past the cap, or unknown):
     /// said in the script's result, never only in pm.show's return.
     pub(crate) script_not_shown: usize,
+    /// What the running script watched (`pm.watch`): each watch's digest,
+    /// frames and sound, as content blocks for its result.
+    pub(crate) script_watched: Vec<Value>,
+    /// What the running script's watches spent of its room.
+    pub(crate) script_watch_spent: crate::watch::Room,
+    /// Seconds of sound this session's watches handed its model (a session
+    /// outside a run's thread; a thread's count is the host's), and those
+    /// the running script holds for its result, taken from the count of
+    /// `heard_in` (its run's conversation, as found when they were taken).
+    pub(crate) heard: f64,
+    pub(crate) heard_held: f64,
+    pub(crate) heard_in: Option<(String, std::path::PathBuf)>,
+    /// The client's own name and version (`initialize`'s `clientInfo`):
+    /// what a client Powermove didn't launch is handed (`pm.watch`).
+    pub(crate) client: Option<(String, String)>,
     /// Where the running call's progress lines go (`pm.progress`): the
     /// transport sets it around a call whose client asked for progress.
     pub(crate) progress_sink: Option<Box<dyn FnMut(Value) + Send>>,
@@ -371,6 +386,12 @@ impl McpSession {
             deferred: None,
             script_shown: Vec::new(),
             script_not_shown: 0,
+            script_watched: Vec::new(),
+            script_watch_spent: crate::watch::Room::NONE,
+            heard: 0.,
+            heard_held: 0.,
+            heard_in: None,
+            client: None,
             progress_sink: None,
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
             script_state: std::collections::BTreeMap::new(),
@@ -437,6 +458,54 @@ impl McpSession {
 
     pub fn set_agent_run(&mut self, token: &str) {
         self.agent_token = Some(token.to_owned());
+    }
+    /// The client's own name and version, as `initialize` gave them.
+    pub fn set_client(&mut self, name: &str, version: &str) {
+        self.client = Some((name.to_owned(), version.to_owned()));
+    }
+    /// Who watches through this session (`pm.watch`): a run Powermove
+    /// launched by its provider and model, else the client by its name. GPT
+    /// through Codex reads single frames; Claude, Aero and clients Powermove
+    /// doesn't know read contact sheets. Only a model that hears gets sound;
+    /// one that doesn't, or may not, gets what was said.
+    pub(crate) fn viewer(&self) -> crate::watch::Viewer {
+        use crate::watch::{Layout, Viewer};
+        use pm_agents::{Provider, hearing::CODEX_PASSES, launch::grants};
+        let viewer = |layout, hears: std::result::Result<String, String>| Viewer {
+            reads: hears.as_ref().map_or(true, |how| how == CODEX_PASSES),
+            layout,
+            hears,
+            sound_left: crate::watch::CONVERSATION_SOUND_SECONDS_MAX,
+        };
+        let token = self.agent_token.as_deref();
+        if let Some(provider) = token.and_then(grants::provider) {
+            return viewer(
+                if provider == Provider::Chatgpt { Layout::Frames } else { Layout::Sheets },
+                token.and_then(grants::hearing).unwrap_or_else(|| Err("this run's model is unknown".into())),
+            );
+        }
+        let (name, version) = self.client.clone().unwrap_or_default();
+        let name = name.to_ascii_lowercase();
+        if name.contains("codex") {
+            let mut parts = version.split('.').map(|p| p.trim().parse::<u32>().unwrap_or(0));
+            let passes = (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (0, 169);
+            return viewer(
+                Layout::Frames,
+                if passes {
+                    Ok(CODEX_PASSES.into())
+                } else {
+                    Err(format!("Codex {version} passes no sound on (0.169 and later do)"))
+                },
+            );
+        }
+        viewer(
+            Layout::Sheets,
+            Err(if name.contains("claude") {
+                "Claude models take text and images, not sound".into()
+            } else {
+                "this client isn't known to take sound".into()
+            }),
+        )
     }
     pub fn call(&mut self, name: &str, args: Value) -> Value {
         if std::env::var_os("PM_MCP_TIMING").as_deref() != Some(std::ffi::OsStr::new("1")) {
@@ -1148,6 +1217,18 @@ impl McpSession {
                 "This run has Composition-only access. Switch Approvals to Supervised, Auto, or Full access to use this tool."
             } else {
                 "This connection can only inspect the project."
+            }));
+        }
+        // A file by path is outside the project: Composition-only access
+        // and an inspecting connection read the project's media, no files.
+        if session.access == "editor"
+            && matches!(name, "probe_media" | "sample_media_frames" | "media_contact_sheet" | "media_waveform" | "transcribe_media")
+            && [&args["path"], &args["align"]["path"]].iter().any(|p| p.as_str().is_some_and(|p| !p.trim().is_empty()))
+        {
+            return Err(Error::invalid(if session.internal {
+                "This run has Composition-only access, which reads no files: read the project's media or its clips. Switch Approvals to Supervised, Auto, or Full access to read a file by path."
+            } else {
+                "This connection reads the project's media, not files by path."
             }));
         }
         if session.context == "app" && session.project.is_none() && !catalog::permits("app", name) {

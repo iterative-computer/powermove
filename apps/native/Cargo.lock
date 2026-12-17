@@ -6210,6 +6210,7 @@ dependencies = [
  "async-channel",
  "base64 0.22.1",
  "icu_collator",
+ "image",
  "libc",
  "pm-agents",
  "pm-builtins",

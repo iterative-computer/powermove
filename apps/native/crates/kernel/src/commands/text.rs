@@ -227,7 +227,7 @@ impl TextCommand {
                 key,
             } => {
                 text_layer(cx, layer_id)?;
-                if matches!(
+                if pm_eval::text_anim::stagger_control(key).is_some() || matches!(
                     key.as_str(),
                     "amount"
                         | "delay"

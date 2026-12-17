@@ -857,9 +857,9 @@ pub fn attachment_records(paths: &[std::path::PathBuf]) -> Result<Vec<serde_json
         }
         let kind = if image.is_some() {
             "image"
-        } else if matches!(extension.as_str(), "mov" | "mp4" | "webm" | "m4v") {
+        } else if matches!(extension.as_str(), "mov" | "mp4" | "webm" | "m4v" | "mkv" | "avi") {
             "video"
-        } else if matches!(extension.as_str(), "wav" | "mp3" | "m4a" | "aiff" | "flac") {
+        } else if matches!(extension.as_str(), "wav" | "mp3" | "m4a" | "aiff" | "flac" | "ogg" | "aac") {
             "audio"
         } else {
             "document"
@@ -868,6 +868,10 @@ pub fn attachment_records(paths: &[std::path::PathBuf]) -> Result<Vec<serde_json
             "mov" => Some("video/quicktime"),
             "mp4" | "m4v" => Some("video/mp4"),
             "webm" => Some("video/webm"),
+            "mkv" => Some("video/x-matroska"),
+            "avi" => Some("video/x-msvideo"),
+            "ogg" => Some("audio/ogg"),
+            "aac" => Some("audio/aac"),
             "mp3" => Some("audio/mpeg"),
             "wav" => Some("audio/wav"),
             "m4a" => Some("audio/mp4"),
@@ -880,6 +884,11 @@ pub fn attachment_records(paths: &[std::path::PathBuf]) -> Result<Vec<serde_json
             record["type"] = mime.into();
         }
         if kind == "audio" || kind == "video" {
+            // Short, silent recordings can also be syntactically valid UTF-8.
+            if record["content"].is_string() {
+                record.as_object_mut().unwrap().remove("content");
+                record["dataBase64"] = encoded().into();
+            }
             if let Some(us) = pm_media::probe::probe(path)
                 .ok()
                 .and_then(|p| p.probe.duration_us)

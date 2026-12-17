@@ -4,7 +4,7 @@ import type { Provider } from './catalogue';
 
 export type ImageType = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
 /** Per request: how many images go to the provider (the newest; older ones are left out), and how big each may be. */
-export const IMAGE_LIMITS = { count: 20, totalBase64Bytes: 12 * 1024 * 1024, maxSide: 8000, maxPixels: 40_000_000 } as const;
+export const IMAGE_LIMITS = { count: 20, totalBase64Bytes: 12 * 1024 * 1024, maxSide: 8000 } as const;
 const sized = (type: ImageType, width: number, height: number) => (width > 0 && height > 0 ? { type, width, height } : null);
 
 /** An image's type and pixel size from its header (PNG, JPEG, GIF, WebP), or null when it is none of those. */
@@ -43,7 +43,7 @@ export function imageInfo(base64: string): { type: ImageType; width: number; hei
 export function imageProblem(base64: string): 'undecodable' | 'too_large' | null {
   const info = imageInfo(base64);
   if (!info) return 'undecodable';
-  if (info.width > IMAGE_LIMITS.maxSide || info.height > IMAGE_LIMITS.maxSide || info.width * info.height > IMAGE_LIMITS.maxPixels) return 'too_large';
+  if (info.width > IMAGE_LIMITS.maxSide || info.height > IMAGE_LIMITS.maxSide) return 'too_large';
   return null;
 }
 
@@ -68,5 +68,6 @@ export function imageTokens(provider: Provider, base64: string): number | null {
   const tiles = Math.ceil(w / 512) * Math.ceil(h / 512);
   const [pw, ph] = fit(info.width, info.height, 2048);
   const patches = Math.ceil(pw / 32) * Math.ceil(ph / 32);
-  return Math.max(85 + 170 * tiles, patches) + 64;
+  const original = Math.ceil(info.width / 32) * Math.ceil(info.height / 32);
+  return Math.max(85 + 170 * tiles, patches, Math.min(original, 2500)) + 64;
 }

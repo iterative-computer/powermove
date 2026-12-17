@@ -1,4 +1,4 @@
-//! Timeline-only dot reveal. The panel lane owns the shared sampling and shader.
+//! Only pending edits need a preview. Committed edits use the normal timeline paint.
 use crate::{
     RowId,
     render::{Frame, Rect, Scene},
@@ -30,7 +30,6 @@ pub struct Event {
 struct Active {
     event: Event,
     started: u64,
-    committed: Option<u64>,
 }
 #[derive(Clone, Debug)]
 pub struct DotGroup {
@@ -46,7 +45,6 @@ pub struct AgentInk {
     events: VecDeque<Active>,
 }
 const REFINE_MS: u64 = (dots::REFINE_SECONDS * 1000.) as u64;
-const RESOLVE_MS: u64 = (dots::RESOLVE_SECONDS * 1000.) as u64;
 impl AgentInk {
     pub fn receive(&mut self, event: Event, now: u64) {
         if event.kind == Kind::End {
@@ -57,6 +55,10 @@ impl AgentInk {
             self.events
                 .retain(|a| a.event.layer != event.layer || a.event.kind != Kind::Held);
         }
+        if event.committed && event.kind != Kind::Held {
+            self.commit(event.step, now);
+            return;
+        }
         if !matches!(event.kind, Kind::Create | Kind::Key | Kind::Held) {
             return;
         }
@@ -65,62 +67,27 @@ impl AgentInk {
             .iter()
             .find(|a| a.event.step == event.step && a.event.kind != Kind::Held)
             .map_or(now, |a| a.started);
-        let committed = event.committed.then_some(now);
         if let Some(old) = self
             .events
             .iter_mut()
             .find(|a| a.event.layer == event.layer && a.event.kind == event.kind)
         {
-            *old = Active {
-                event,
-                started,
-                committed,
-            };
+            *old = Active { event, started };
             return;
         }
         if self.events.len() == 6 {
             self.events.pop_front();
         }
-        self.events.push_back(Active {
-            event,
-            started,
-            committed,
-        });
+        self.events.push_back(Active { event, started });
     }
-    pub fn commit(&mut self, step: u64, now: u64) {
-        for a in &mut self.events {
-            if a.event.step == step {
-                a.committed = Some(now);
-            }
-        }
+    pub fn commit(&mut self, step: u64, _now: u64) {
+        self.events.retain(|a| a.event.kind == Kind::Held || a.event.step != step);
     }
     pub fn empty(&self) -> bool {
         self.events.is_empty()
     }
-    fn resolve_at(a: &Active) -> Option<u64> {
-        a.committed.map(|t| t.max(a.started + REFINE_MS))
-    }
-    pub fn moving(&mut self, now: u64) -> bool {
-        self.moving_with_motion(now, false)
-    }
-    pub fn moving_with_motion(&mut self, now: u64, reduced: bool) -> bool {
-        if reduced {
-            self.events.retain(|a| {
-                a.event.kind == Kind::Held || a.committed.is_none_or(|t| now < t + 160)
-            });
-            return self
-                .events
-                .iter()
-                .any(|a| a.event.kind != Kind::Held && a.committed.is_some_and(|t| now < t + 160));
-        }
-        self.events.retain(|a| {
-            a.event.kind == Kind::Held || Self::resolve_at(a).is_none_or(|t| now < t + RESOLVE_MS)
-        });
-        self.events.iter().any(|a| {
-            a.event.kind != Kind::Held
-                && (now < a.started + REFINE_MS
-                    || Self::resolve_at(a).is_some_and(|t| now < t + RESOLVE_MS))
-        })
+    pub fn moving(&self, now: u64) -> bool {
+        self.events.iter().any(|a| a.event.kind != Kind::Held && now < a.started + REFINE_MS)
     }
     /// Indices borrow the ordinary frame; native painting never clones its ops.
     pub fn groups(&self, frame: &Frame, scene: &Scene, t: &Tokens, now: u64) -> Vec<DotGroup> {
@@ -128,17 +95,7 @@ impl AgentInk {
         let v = frame.viewport;
         for a in &self.events {
             let age = now.saturating_sub(a.started) as f32 / 1000.;
-            let resolve = Self::resolve_at(a).map_or(0., |at| {
-                dots::resolve(now.saturating_sub(at) as f32 / 1000.)
-            });
-            let resolve = if t.accessibility.reduce_motion {
-                a.committed.map_or(0., |at| {
-                    dots::resolve(now.saturating_sub(at) as f32 / 160. * dots::RESOLVE_SECONDS)
-                })
-            } else {
-                resolve
-            };
-            if resolve >= 1. && a.event.kind != Kind::Held {
+            if t.accessibility.reduce_motion && a.event.kind != Kind::Held {
                 continue;
             }
             let clip = format!("clip:{}", a.event.layer);
@@ -231,15 +188,11 @@ impl AgentInk {
                     }
                 }
             } else if let Some(bounds) = bounds {
-                let detail = if t.accessibility.reduce_motion {
-                    4.
-                } else {
-                    dots::detail(age)
-                };
+                let detail = dots::detail(age);
                 // One filter per step bounds all its strip/key members together.
                 if let Some(group) = groups
                     .iter_mut()
-                    .find(|g| !g.pending && g.detail == detail && g.resolve == resolve)
+                    .find(|g| !g.pending && g.detail == detail)
                 {
                     let x = group.bounds.x.min(bounds.x);
                     let y = group.bounds.y.min(bounds.y);
@@ -255,9 +208,9 @@ impl AgentInk {
                         bounds,
                         indices,
                         detail,
-                        resolve,
+                        resolve: 0.,
                         pending: false,
-                        reduced: t.accessibility.reduce_motion,
+                        reduced: false,
                     });
                 }
             }
@@ -302,6 +255,7 @@ mod tests {
         let mut s = AgentInk::default();
         for n in 0..20 {
             let mut e = event(Kind::Key);
+            e.committed = false;
             e.layer = n.to_string();
             s.receive(e, n);
         }
@@ -315,7 +269,7 @@ mod tests {
         assert!(!s.empty());
     }
     #[test]
-    fn dotted_wait_sleeps_until_commit() {
+    fn pending_preview_stops_at_commit() {
         let mut s = AgentInk::default();
         let mut e = event(Kind::Create);
         e.committed = false;
@@ -324,8 +278,7 @@ mod tests {
         assert!(!s.moving(900));
         assert!(!s.empty());
         s.commit(1, 1000);
-        assert!(s.moving(1000));
-        assert!(!s.moving(1700));
+        assert!(!s.moving(1000));
         assert!(s.empty());
     }
 }

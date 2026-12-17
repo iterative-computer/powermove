@@ -53,6 +53,7 @@ pub struct Client {
     steered: bool,
     last_result: Option<RunResult>,
     guard_prompt: Option<String>,
+    automated: bool,
     auto_continuations: u8,
     total_auto_continuations: u8,
     wrote_in_turn: bool,
@@ -107,6 +108,7 @@ impl Client {
             steered: false,
             last_result: None,
             guard_prompt: None,
+            automated: false,
             auto_continuations: 0,
             total_auto_continuations: 0,
             wrote_in_turn: false,
@@ -119,6 +121,11 @@ impl Client {
     }
     pub fn with_guard_prompt(mut self, prompt: String) -> Self {
         self.guard_prompt = Some(prompt);
+        self
+    }
+    /// A turn the host sent on its own (a repair after failed checks).
+    pub fn automated(mut self, automated: bool) -> Self {
+        self.automated = automated;
         self
     }
     pub fn receive(&mut self, v: Value) -> Effects {
@@ -186,10 +193,11 @@ impl Client {
                     if b["type"] == "tool_result" {
                         let tool_use_id = text(b, "tool_use_id");
                         let is_error = b["is_error"] == true;
-                        if let Some((tool_name, tool_input)) = self.tool_uses.remove(&tool_use_id) {
+                        let used = self.tool_uses.remove(&tool_use_id);
+                        if let Some((tool_name, tool_input)) = &used {
                             match continuation_guard::classify_tool_call(
-                                &tool_name,
-                                &tool_input,
+                                tool_name,
+                                tool_input,
                                 b.get("content"),
                                 is_error,
                             ) {
@@ -215,6 +223,12 @@ impl Client {
                             let mut trace = json!({"kind":"tool-end","itemId":b["tool_use_id"],"isError":is_error});
                             if let Some(output) = b.get("content") {
                                 trace["output"] = json!(crate::trace::excerpt(output));
+                                if let Some((tool_name, tool_input)) = &used
+                                    && let Some(effects) =
+                                        crate::trace::effects(tool_name, tool_input, output)
+                                {
+                                    trace["effects"] = effects;
+                                }
                             }
                             e.trace(&self.run, trace);
                         }
@@ -254,6 +268,7 @@ impl Client {
                         auto_continuations: self.auto_continuations,
                         total_auto_continuations: self.total_auto_continuations,
                         brief,
+                        automated: self.automated,
                         reply: &output,
                         wrote_in_turn: self.wrote_in_turn,
                         wrote_any_turn: self.wrote_any_turn,
@@ -618,6 +633,9 @@ impl Client {
                 }
                 if let Some(subject) = crate::trace::subject(&name, &b["input"]) {
                     trace["subject"] = subject;
+                }
+                if let Some(intent) = crate::trace::script_intent(&name, &b["input"]) {
+                    trace["scriptIntent"] = json!(intent);
                 }
                 e.trace(&self.run, trace);
                 e.progress(&self.run, format!("Using {label}…"));

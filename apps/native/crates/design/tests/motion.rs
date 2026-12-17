@@ -118,6 +118,14 @@ fn reduce_motion_snaps_places_and_cross_fades_opacity() {
 }
 
 #[test]
+fn instant_fades_do_not_schedule_frames() {
+    let mut fade = Animated::unit(0.);
+    fade.to(1., Spring::settling(0.001));
+    assert_eq!(fade.get(), 1.);
+    assert!(!fade.step(1. / 60.));
+}
+
+#[test]
 fn a_stall_catches_up_a_quarter_second_at_most() {
     // A slow frame moves a value by the time it took (motion ends on time),
     // but a long stall moves it no further than a quarter second would.

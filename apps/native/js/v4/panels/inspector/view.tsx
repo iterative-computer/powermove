@@ -1,11 +1,12 @@
 import { EffectControls } from "../effect-controls/panel";
 import type { EffectsController } from "../effect-controls/controller";
-import { useLayoutEffect, useState } from "preact/hooks";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Fragment, type ComponentChildren } from "preact";
 import {
   Checkbox,
   ColourWell,
   DisclosureGroup,
+  EaseCurve,
   EmptyState,
   GradientBar,
   InspectorRow,
@@ -517,11 +518,13 @@ function Field({
   }
 }
 function KeyframeMark({
+  id,
   row,
   session,
   partTransform,
   compact,
 }: {
+  id?: string;
   row: Row;
   session: InspectorSession;
   partTransform?: boolean;
@@ -536,7 +539,7 @@ function KeyframeMark({
         : "not animated";
   return row.animation ? (
     <Action
-      id={`key:${row.id}`}
+      id={id ?? `key:${row.id}`}
       label={`Keyframe, ${row.label}`}
       value={keyValue}
       disabled={disabled}
@@ -588,11 +591,13 @@ function Property({
   row,
   session,
   partTransform,
+  trailingAction,
   compact,
 }: {
   row: Row;
   session: InspectorSession;
   partTransform?: boolean;
+  trailingAction?: ComponentChildren;
   compact?: boolean;
   key?: string;
 }) {
@@ -682,7 +687,7 @@ function Property({
             : (mark ?? (compact || vectorLabel ? undefined : gutter))
         }
         trailing={
-          row.pathNavigation || row.keyTrailing ? (
+          trailingAction ? trailingAction : row.pathNavigation || row.keyTrailing ? (
             mark
           ) : row.id === "camera.focusDistance" ? (
             <Action
@@ -1257,7 +1262,8 @@ const caption = {
 /** An audio effect's graph, drawn by the host from `metadata.audioGraph`:
  * the EQ's response over the field well, or a gain-reduction meter that
  * reads what playback hears as it draws. */
-function AudioGraph({ card }: { card: AudioEffectCard }) {
+function AudioGraph({ card }: { card: AudioEffectCard; key?: string }) {
+  if (!card.graph) return null;
   const curve = card.graph && "curve" in card.graph;
   return (
     <div style={{ ...horizontal, ...vectorInset, paddingBottom: token("metrics.gap") }}>
@@ -1422,6 +1428,405 @@ function RepeaterTiming({
       {field(delay, frames, "Delay")}
       <KeyframeMark row={delay} session={session} compact />
     </div>
+  );
+}
+
+type TextAnimator = NonNullable<Section["animators"]>[number];
+
+/** Keep each disclosure arrow in the keyframe gutter, independent of the
+ * actions at the other end of the row. */
+function AnimatorDisclosure({
+  label, open, onChange, accessory, heading, children,
+}: {
+  label: string;
+  open: boolean;
+  onChange: (open: boolean) => void;
+  accessory?: ComponentChildren;
+  heading?: boolean;
+  children?: ComponentChildren;
+}) {
+  const toggle = () => onChange(!open);
+  return (
+    <div style={column} role="group">
+      <div style={{ ...horizontal, paddingRight: token("metrics.gap") }}>
+        <ToolbarItem
+          label={label}
+          aria-expanded={open}
+          onClick={toggle}
+          preventDefault={{ keydown: ["Enter", " "] }}
+          onKeyDown={(event) => activate(event, toggle)}
+          style={{
+            ...horizontal,
+            height: token("metrics.row"),
+            flexGrow: 1,
+            justifyContent: "start",
+            paddingLeft: token("metrics.inset"),
+            gap: token("metrics.dock_gap"),
+          }}
+        >
+          <text
+            attr={{ symbol: open ? "chevron.down" : "chevron.right" }}
+            style={{
+              width: token("metrics.symbol_inline"),
+              symbolSize: token("metrics.symbol_inline"),
+              color: token("colors.muted"),
+            }}
+          />
+          <text style={{
+            fontSize: token("typography.label"),
+            color: token(heading ? "colors.text" : "colors.secondary"),
+            ...(heading ? { fontWeight: token("typography.semibold_weight") } : {}),
+            overflow: "hidden",
+            whiteSpace: "nowrap",
+            textOverflow: "ellipsis",
+          }}>{label}</text>
+        </ToolbarItem>
+        {accessory}
+      </div>
+      {open ? children : null}
+    </div>
+  );
+}
+
+function AnimatorCurve({
+  animator,
+  coordinates,
+  easing,
+  session,
+}: {
+  animator: TextAnimator;
+  key?: string;
+  coordinates: Row[];
+  easing: Row;
+  session: InspectorSession;
+}) {
+  const [draft, setDraft] = useState<number[]>();
+  if (easing.control.kind !== "choice") return null;
+  const handle = easing.control.binding.handle;
+  const curve = coordinates.map((row) =>
+    row.control.kind === "number" ? row.control.axes[0].value : NaN,
+  );
+  const disabled =
+    !!easing.locked || !!easing.disabled || !session.ready(handle);
+  const valid = (raw: unknown): raw is number[] =>
+    Array.isArray(raw) && raw.length === 4 && raw.every(Number.isFinite);
+  const commit = (next: unknown) => {
+    setDraft(undefined);
+    if (!disabled && valid(next) && next.some((v, i) => v !== curve[i]))
+      session.send({
+        type: "stagger-curve",
+        row: easing.id,
+        handle,
+        curve: next,
+      });
+  };
+  return (
+    <>
+      <Property
+        row={easing}
+        session={session}
+        trailingAction={
+          <Action
+            id={`reset-curve:${animator.id}`}
+            label="Reset Bézier curve"
+            tooltip=""
+            symbol="arrow.counterclockwise"
+            disabled={disabled}
+            onActivate={() => commit([0.33, 1, 0.68, 1])}
+          />
+        }
+      />
+      <div
+        style={{
+          ...column,
+          ...vectorInset,
+          height: token("metrics.grade_wheel"),
+          flexShrink: 0,
+          marginTop: token("metrics.gap"),
+          marginBottom: token("metrics.gap"),
+        }}
+      >
+        <EaseCurve
+          id={`animator-curve:${animator.id}`}
+          label={`${animator.name} Bézier curve`}
+          binding={`local:curve:${handle}`}
+          disabled={disabled}
+          value={draft ?? curve}
+          metadata={{ commitOnRelease: true }}
+          onInput={(e) => {
+            // Escape sends the original coordinates without a change event.
+            if (valid(e.value))
+              setDraft(e.value.some((v, i) => v !== curve[i]) ? e.value : undefined);
+          }}
+          onChange={(e) => commit(e.value)}
+          style={{
+            minHeight: token("metrics.grade_wheel"),
+            maxHeight: token("metrics.grade_wheel"),
+            flexShrink: 0,
+          }}
+        />
+      </div>
+    </>
+  );
+}
+
+// Simple controls edit the original tracks. Changing modes, keyframes or
+// advanced values therefore never leaves a second set of settings behind.
+const normalSpringSeconds = 0.6;
+type SpringRow = Row & { control: Extract<Row["control"], { axes: unknown }> };
+
+function AnimatorSpring({
+  rows,
+  session,
+}: {
+  key?: string;
+  rows: SpringRow[];
+  session: InspectorSession;
+}) {
+  const [draft, setDraft] = useState<{ row: string; value: number }>();
+  const drag = useRef<{ x: number; y: number; vertical?: boolean } | undefined>(undefined);
+  const [stiffness, damping, mass, duration] = rows.map((row) => row.control.axes[0].value);
+  const dampingRow = rows[1], durationRow = rows[3];
+  const damper = dampingRow.control.axes[0];
+  // Critical damping removes overshoot. The other end of the control is
+  // the lightest damping the original track supports.
+  const critical = Math.min(damper.max ?? 80, 2 * Math.sqrt(stiffness * mass));
+  const minimum = damper.min ?? 0.1;
+  const bounceFor = (d: number) => Math.max(0, 100 * (critical - d) / (critical - minimum));
+  const speedFor = (seconds: number) => seconds > 0 ? normalSpringSeconds / seconds : 0;
+  const visibleDamping = draft?.row === dampingRow.id ? draft.value : damping;
+  const seconds = draft?.row === durationRow.id ? draft.value : Math.max(0, duration);
+  const end = Math.max(1, seconds + 0.25);
+  const graph = [stiffness, visibleDamping, mass, seconds / end];
+  const blocked = (row: SpringRow) => !!row.disabled || !!row.locked ||
+    !!row.control.axes[0].disabled || !session.ready(row.control.axes[0].binding.handle);
+
+  const update = (row: SpringRow, raw: unknown, commit: boolean) => {
+    if (commit) setDraft(undefined);
+    if (blocked(row) || raw === null || raw === undefined || raw === "") return;
+    const n = Number(raw), isBounce = row === dampingRow;
+    if (!Number.isFinite(n) || n < 0 || (isBounce ? n > 100 : n === 0)) return;
+    const value = isBounce ? bounceFor(damping) : speedFor(duration);
+    const next = isBounce
+      ? Math.max(minimum, critical - n / 100 * (critical - minimum))
+      : normalSpringSeconds / n;
+    if (!Number.isFinite(next)) return;
+    // On Escape the native field sends the original, formatted number.
+    const unchanged = n === value || n === Number(value.toFixed(isBounce ? 1 : 2));
+    if (!commit) setDraft(unchanged ? undefined : { row: row.id, value: next });
+    else if (!unchanged) session.send({ type: "set-value", row: row.id, value: next });
+  };
+
+  // Lock to the first deliberate direction. A diagonal gesture must never
+  // add a key to both tracks. The document changes only on release.
+  const move = (event: SurfaceEvent, commit: boolean) => {
+    const start = drag.current;
+    if (!start) return;
+    if (commit) {
+      drag.current = undefined;
+      setDraft(undefined);
+    }
+    if (event.x === undefined || event.y === undefined) return;
+    const dx = event.x - start.x, dy = event.y - start.y;
+    if (start.vertical === undefined) {
+      if (Math.max(Math.abs(dx), Math.abs(dy)) < 3) return;
+      start.vertical = Math.abs(dy) > Math.abs(dx);
+    }
+    if (start.vertical) {
+      update(dampingRow, Math.min(100, Math.max(0, bounceFor(damping) - dy)), commit);
+    } else if (duration > 0) {
+      const stretch = Math.max(0.01, duration + dx * Math.max(1, duration) / 300);
+      update(durationRow, speedFor(stretch), commit);
+    }
+  };
+  const field = (row: SpringRow, label: "Bounce" | "Speed") => {
+    const isBounce = label === "Bounce";
+    const axis = row.control.axes[0];
+    const disabled = blocked(row);
+    const value = isBounce ? bounceFor(visibleDamping) : speedFor(seconds);
+    return (
+      <InspectorRow
+        label={isBounce ? "Bounce ↕" : "Speed ↔"}
+        leading={<KeyframeMark id={`spring-key:${row.id}`} row={{ ...row, label }} session={session} />}
+      >
+        {!isBounce && duration <= 0 ? (
+          <Action
+            id={`spring-instant:${row.id}`}
+            label="Set spring speed to 1×"
+            children="Instant · Use 1×"
+            disabled={disabled}
+            onActivate={() => update(row, 1, true)}
+          />
+        ) : (
+          <NumberField
+            id={`spring-${label.toLowerCase()}:${row.id}`}
+            label={label}
+            binding={`local:spring:${axis.binding.handle}`}
+            value={value}
+            min={isBounce ? 0 : Math.min(0.01, speedFor(duration))}
+            max={isBounce ? 100 : Math.max(60, speedFor(duration))}
+            step={isBounce ? 1 : 0.05}
+            precision={isBounce ? 1 : 2}
+            unit={isBounce ? "%" : "×"}
+            disabled={disabled}
+            metadata={{ commitOnRelease: true }}
+            onInput={(e) => update(row, e.value, false)}
+            onChange={(e) => update(row, e.value, true)}
+          />
+        )}
+      </InspectorRow>
+    );
+  };
+  return (
+    <>
+      <div style={{
+        ...column, ...vectorInset,
+        paddingTop: token("metrics.gap"),
+        paddingBottom: token("space.xs"),
+        gap: token("space.xs"),
+      }}>
+        <div
+          id={`spring-graph:${dampingRow.id}`}
+          role="img"
+          label="Spring motion. Drag vertically for bounce or horizontally for speed."
+          metadata={{ springGraph: graph }}
+          onPointerDown={(e) => {
+            if (e.button === 0 && e.x !== undefined && e.y !== undefined)
+              drag.current = { x: e.x, y: e.y };
+          }}
+          onPointerMove={(e) => move(e, false)}
+          onPointerUp={(e) => move(e, true)}
+          onPointerCancel={() => {
+            drag.current = undefined;
+            setDraft(undefined);
+          }}
+          style={{
+            ...well, height: token("metrics.grade_wheel"), flexShrink: 0,
+            cursor: blocked(dampingRow) && blocked(durationRow) ? "default"
+              : drag.current ? "grabbing" : "grab",
+          }}
+        />
+        <div style={{ ...horizontal, justifyContent: "space-between" }}>
+          <text style={caption}>0 s</text>
+          <text style={caption}>{`${Number(end.toFixed(2))} s`}</text>
+        </div>
+      </div>
+      {field(dampingRow, "Bounce")}
+      {field(durationRow, "Speed")}
+    </>
+  );
+}
+
+function TextAnimatorGroup({
+  animator,
+  session,
+  locked,
+}: {
+  animator: TextAnimator;
+  session: InspectorSession;
+  locked: boolean;
+  key?: string;
+}) {
+  const [open, setOpen] = useState(true);
+  const [more, setMore] = useState(false);
+  const { id, rows } = animator;
+  const easing = rows.find((row) => row.id === `animator.${id}.easing`);
+  const coordinates = ["bezierX1", "bezierY1", "bezierX2", "bezierY2"]
+    .map((key) => rows.find((row) => row.id === `ta.${id}.${key}`))
+    .filter((row): row is Row => row?.control.kind === "number");
+  const graph =
+    easing?.control.kind === "choice" &&
+    easing.control.value === "customBezier" &&
+    coordinates.length === 4;
+  const spring = easing?.control.kind === "choice" && easing.control.value === "customSpring"
+    ? ["springStiffness", "springDamping", "springMass", "duration"]
+        .map((key) => rows.find((row) => row.id === `ta.${id}.${key}`))
+        .filter((row): row is SpringRow => row?.control.kind === "number" && !!row.control.axes[0])
+    : [];
+  const showSpring = spring.length === 4;
+  const extras = rows.filter(
+    (row) =>
+      (showSpring && spring.some((item) => item === row)) ||
+      row.id === `animator.${id}.order` ||
+      row.id === `ta.${id}.amount` ||
+      row.id === `ta.${id}.delay`,
+  );
+  const detail = extras.some(
+    (row) =>
+      row.animation === "animated" ||
+      row.animation === "key-at-playhead" ||
+      row.expression?.source,
+  );
+  return (
+    <AnimatorDisclosure
+      label={animator.name}
+      heading
+      open={open}
+      onChange={setOpen}
+      accessory={
+        <div style={horizontal}>
+          <Action
+            id={`add-animator-property:${id}`}
+            label={`Add to ${animator.name}`}
+            tooltip=""
+            symbol="plus"
+            menu
+            disabled={locked}
+            onActivate={(event) =>
+              session.nativeRequest({
+                type: "animator-add-menu",
+                anchor: event.currentTarget,
+                animator: id,
+                items: animator.addItems ?? [],
+              })
+            }
+          />
+          <Action
+            id={`remove-animator:${id}`}
+            label={`Remove ${animator.name}`}
+            tooltip=""
+            symbol="minus"
+            disabled={locked}
+            onActivate={() =>
+              session.send({ type: "remove-animator", animator: id })
+            }
+          />
+        </div>
+      }
+    >
+      {rows.map((row) => {
+        if (extras.includes(row) || coordinates.includes(row)) return null;
+        if (showSpring && row === easing)
+          return (
+            <Fragment key={row.id}>
+              <Property row={row} session={session} />
+              <AnimatorSpring key={spring[1].control.axes[0].binding.handle} rows={spring} session={session} />
+            </Fragment>
+          );
+        return graph && row === easing ? (
+          <AnimatorCurve
+            key={row.id}
+            animator={animator}
+            coordinates={coordinates}
+            easing={row}
+            session={session}
+          />
+        ) : (
+          <Property key={row.id} row={row} session={session} />
+        );
+      })}
+      {extras.length > 0 && (
+        <AnimatorDisclosure
+          label={detail ? "More options · Animated" : "More options"}
+          open={more}
+          onChange={setMore}
+        >
+          {extras.map((row) => (
+            <Property key={row.id} row={row} session={session} />
+          ))}
+        </AnimatorDisclosure>
+      )}
+    </AnimatorDisclosure>
   );
 }
 
@@ -2383,64 +2788,14 @@ export function InspectorPanel({
                 session={session}
               />
             ) : null}
-            {section.animators?.flatMap((animator) => [
-              <InspectorRow
-                key={animator.id}
-                label={animator.name}
-                leading={gutter}
-              >
-                <div
-                  style={{
-                    ...horizontal,
-                    justifyContent: "flex-end",
-                    flexGrow: 1,
-                    gap: token("metrics.border"),
-                  }}
-                >
-                  <Action
-                    id={`add-animator-property:${animator.id}`}
-                    label={`Add to ${animator.name}`}
-                    tooltip="Add Property or Effect Control"
-                    symbol="plus"
-                    children="Add"
-                    menu
-                    style={{
-                      gap: token("metrics.border"),
-                      paddingLeft: token("metrics.gap"),
-                      paddingRight: token("metrics.gap"),
-                      color: token("colors.muted"),
-                      fontSize: token("typography.label"),
-                      symbolSize: token("metrics.symbol_inline"),
-                    }}
-                    disabled={target.kind === "layers" && target.first.locked}
-                    onActivate={(event) =>
-                      session.nativeRequest({
-                        type: "animator-add-menu",
-                        anchor: event.currentTarget,
-                        animator: animator.id,
-                        items: animator.addItems ?? [],
-                      })
-                    }
-                  />
-                  <Action
-                    id={`remove-animator:${animator.id}`}
-                    label={`Remove ${animator.name}`}
-                    tooltip="Remove Text Animator"
-                    symbol="minus"
-                    disabled={target.kind === "layers" && target.first.locked}
-                    onActivate={() =>
-                      session.send({
-                        type: "remove-animator",
-                        animator: animator.id,
-                      })
-                    }
-                  />
-                </div>
-              </InspectorRow>,
-              ...animator.rows.map((row) => (
-                <Property key={row.id} row={row} session={session} />
-              )),
-            ])}
+            {section.animators?.map((animator) => (
+              <TextAnimatorGroup
+                key={`${target.kind === "layers" ? target.key : ""}:${animator.id}`}
+                animator={animator}
+                session={session}
+                locked={target.kind === "layers" && target.first.locked}
+              />
+            ))}
             {section.audioEffects?.flatMap((fx) => [
               <InspectorRow
                 key={fx.id}

@@ -243,6 +243,11 @@ impl Outline {
             .as_ref()
             .is_none_or(|layout| layout.covers(model, scene, visible))
     }
+    pub(crate) fn mode_switch_bounds(&self, cx: &App) -> Option<Bounds<Pixels>> {
+        let view = self.view.borrow().as_ref()?.upgrade()?;
+        let view = view.read(cx);
+        view.anchor_bounds(*view.prepared.semantics.get("timeline:mode")?)
+    }
     pub(crate) fn reconcile_timeline(&self, cx: &mut App) {
         if let Some(view) = self.view.borrow().as_ref().and_then(WeakEntity::upgrade) {
             cx.defer(move |cx| {
@@ -392,6 +397,9 @@ mod grade;
 #[path = "v4_cull.rs"]
 mod cull;
 
+#[path = "v4_glass.rs"]
+mod glass;
+
 /// A number field's value after an arrow key: the typed text (else the
 /// field's value) one step up or down, ten with Shift, within its limits.
 pub(crate) fn arrow_step(typed: &str, facts: crate::v4_compile::NumberFacts, key: &str) -> f64 {
@@ -486,8 +494,15 @@ struct Capture {
 struct Follow {
     token: Value,
     range: Value,
+    /// `metadata.scrollHold`: a new value holds the scroller where the
+    /// reader is (they opened something to read), as if they'd scrolled
+    /// away; scrolling back to the end or a new token follows again.
+    hold: Value,
     anchor_start: bool,
     compact: Option<bool>,
+    /// `metadata.scrollReportWidth`: the scroller's width last reported, in
+    /// whole 10 pt steps, so a panel can fit its controls to its real width.
+    width: Option<u32>,
     away: bool,
     at_top: bool,
     at_bottom: bool,
@@ -535,6 +550,8 @@ pub struct SurfaceView {
     colour_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     controls: BTreeMap<Id, Entity<crate::v4_control::NativeControl>>,
     control_kinds: BTreeMap<Id, crate::v4_control::Kind>,
+    /// Nodes drawn as the system's glass capsule (`v4_glass`).
+    glass_pills: BTreeMap<Id, glass::Pill>,
     /// Rows of a long scroller left out of a frame (`v4_cull`).
     cull: cull::Cull,
     /// Pop-ups whose rows the host lists, by the source they were given.
@@ -814,6 +831,7 @@ impl SurfaceView {
             natives,
             quote_selection: Default::default(),
             fields: BTreeMap::new(),
+            glass_pills: BTreeMap::new(),
             colour: None,
             colour_bounds: Rc::new(Cell::new(None)),
             controls: BTreeMap::new(),
@@ -1641,6 +1659,8 @@ impl SurfaceView {
 
         self.controls.retain(|id, _| live_visible(id));
         self.control_kinds.retain(|id, _| live_visible(id));
+        let glass = self.glass_pills_shown(window);
+        self.glass_pills.retain(|id, _| glass && live_visible(id));
         self.anchors.borrow_mut().retain(|id, _| live_visible(id));
         if self.pressed.is_some_and(|id| !live(&id)) {
             self.pressed = None;
@@ -1720,6 +1740,13 @@ impl SurfaceView {
             }
             if view.scroll_y || view.scroll_x {
                 self.scrolls.entry(id).or_default();
+            }
+            if glass
+                && !view.hidden
+                && let Some(spec) = glass::spec(&surface, node)
+            {
+                self.mount_glass_pill(id, spec, window, cx);
+                continue;
             }
             let kind = (!view.hidden && !in_hidden_header(id) && self.appkit)
                 .then(|| control_kind(&self.publication.panel, node))
@@ -3171,10 +3198,11 @@ impl SurfaceView {
         for field in self.fields.values() {
             field.read(cx).keep(window);
         }
+        self.keep_glass_pills(cx);
         // The timeline surface's own slot (its change bar), when its cached
         // paint was replayed.
         if let Some(surface) = self.natives.outline.surface.borrow().as_ref().and_then(|s| s.upgrade()) {
-            surface.read(cx).keep_native_slots(cx);
+            surface.read(cx).keep_native_slots(window, cx);
         }
         if let Some((_, picker, _)) = &self.colour {
             if let Some(bounds) = self.colour_bounds.get() {
@@ -5001,6 +5029,9 @@ impl SurfaceView {
         if let Some(graph) = &node.audio_graph {
             children.push(graph.clone().element(&self.table.tokens));
         }
+        if let Some(graph) = &node.spring_graph {
+            children.push(graph.clone().element(&self.table.tokens));
+        }
         self.element_close(id, element, children, window, cx)
     }
     /// A split pill's row (`pm_shell::pill`): the hover wash that stands on
@@ -5303,6 +5334,9 @@ impl SurfaceView {
             && let Some(mount) = self.chrome_mounts.get(semantic)
         {
             return Err(mount());
+        }
+        if let Some(pill) = self.glass_pill_element(id, cx) {
+            return Err(pill);
         }
         if let Some(control) = self.controls.get(&id) {
             // A control whose node may shrink gives way (and truncates)
@@ -5616,6 +5650,18 @@ impl SurfaceView {
             let anchor = metadata.and_then(|m| m["scrollAnchor"].as_str());
             let follows = anchor == Some("end");
             let starts = anchor == Some("start");
+            if follows {
+                let hold = metadata.map_or(Value::Null, |m| m["scrollHold"].clone());
+                let mut follow = self.follow.borrow_mut();
+                if let Some(f) = follow.get_mut(&id)
+                    && f.hold != hold
+                {
+                    if !hold.is_null() {
+                        f.away = true;
+                    }
+                    f.hold = hold;
+                }
+            }
             let user_away = self
                 .follow
                 .borrow()
@@ -5643,6 +5689,7 @@ impl SurfaceView {
                 let f = follow.entry(id).or_insert_with(|| Follow {
                     token: token.clone(),
                     range: range.clone(),
+                    hold: metadata.map_or(Value::Null, |m| m["scrollHold"].clone()),
                     ..Follow::default()
                 });
                 if f.range != range {
@@ -5678,6 +5725,31 @@ impl SurfaceView {
                                     if previous != Some(compact) {
                                         v.send(id, "scroll", EventDetail {
                                             value: Some(json!({ "compact": compact })),
+                                            ..Default::default()
+                                        }, cx);
+                                    }
+                                });
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                ).absolute().inset_0());
+            }
+            if metadata.is_some_and(|m| m["scrollReportWidth"] == true) {
+                let view = cx.entity().downgrade();
+                let known = self.follow.borrow().get(&id).and_then(|f| f.width);
+                element = element.child(canvas(
+                    move |bounds, _, cx| {
+                        let width = (f32::from(bounds.size.width) / 10.).floor().max(0.) as u32 * 10;
+                        if known != Some(width) {
+                            let view = view.clone();
+                            cx.defer(move |cx| {
+                                let _ = view.update(cx, |v, cx| {
+                                    let previous = v.follow.borrow_mut().entry(id).or_default()
+                                        .width.replace(width);
+                                    if previous != Some(width) {
+                                        v.send(id, "scroll", EventDetail {
+                                            value: Some(json!({ "width": width })),
                                             ..Default::default()
                                         }, cx);
                                     }
@@ -6066,7 +6138,7 @@ impl SurfaceView {
                     MouseButton::Left,
                     cx.listener(move |v, event: &MouseDownEvent, window, cx| {
                         window.prevent_default();
-                        v.grade_press(id, event, cx);
+                        v.grade_press(id, event, window, cx);
                         cx.stop_propagation();
                     }),
                 );
@@ -7294,7 +7366,9 @@ impl SurfaceView {
                 }
             }, |_, _, _, _| {}).absolute().inset_0());
         }
-        if self.prepared.anchors.contains(&node.id) || self.prepared.quotes.is_message(node.id) {
+        if self.prepared.anchors.contains(&node.id) || self.prepared.quotes.is_message(node.id)
+            || node.semantic.as_deref() == Some("timeline:mode")
+        {
             let (id, anchors) = (node.id, self.anchors.clone());
             let wake = self
                 .prepared

@@ -274,19 +274,20 @@ pub fn animator_property_spec(key: &str) -> Option<&'static AnimatorPropertySpec
 }
 
 pub fn is_selector_channel(key: &str) -> bool {
-    matches!(
-        key,
-        "amount"
-            | "delay"
-            | "duration"
-            | "stagger"
-            | "start"
-            | "end"
-            | "offset"
-            | "smoothness"
-            | "speed"
-            | "spread"
-    )
+    pm_eval::text_anim::stagger_control(key).is_some()
+        || matches!(
+            key,
+            "amount"
+                | "delay"
+                | "duration"
+                | "stagger"
+                | "start"
+                | "end"
+                | "offset"
+                | "smoothness"
+                | "speed"
+                | "spread"
+        )
 }
 
 /// The menu in its reading order, each entry a label with an id or a header.
@@ -310,6 +311,40 @@ fn property(v: Value) -> Value {
     m.insert("kf", Value::Array(Vec::new()));
     m.insert("expr", Value::Null);
     Value::Object(m)
+}
+
+/// Create the parameters in the same undo step as the menu selection.
+/// Never overwrite existing keyframes when switching back to a custom mode.
+pub fn set_selector(animator: &mut Value, field: &str, value: Value) -> Result<(), InspectorError> {
+    use pm_eval::text_anim::{APPEAR, stagger_controls};
+    let obj = animator
+        .as_object_mut()
+        .ok_or(InspectorError::InvalidInput)?;
+    let choice = value.as_str().ok_or(InspectorError::InvalidInput)?;
+    let stagger = obj.get("mode").and_then(Value::as_str) == Some(STAGGER);
+    let controls = match field {
+        "easing" if stagger => stagger_controls(choice),
+        "timing" if stagger && choice == "appear" => &[APPEAR][..],
+        "timing" if stagger && choice == "auto" => &[],
+        "unit" | "order" | "shape" => &[],
+        _ => return Err(InspectorError::InvalidInput),
+    };
+    if !controls.is_empty() {
+        if obj.get("p").is_none() {
+            obj.insert("p", Value::Object(Map::new()));
+        }
+        let p = obj
+            .get_mut("p")
+            .and_then(Value::as_object_mut)
+            .ok_or(InspectorError::InvalidInput)?;
+        for spec in controls {
+            if p.get(spec.key).is_none() {
+                p.insert(spec.key, property(Value::Number(spec.default)));
+            }
+        }
+    }
+    obj.insert(field, value);
+    Ok(())
 }
 
 /// `makeAnimator`.

@@ -527,6 +527,26 @@ fn active_state() -> MenuState {
         .and_then(|n| MENU_STATES.with(|m| m.borrow().get(&n).cloned()))
         .unwrap_or_default()
 }
+/// Settings › General › Interface › Reduce Interface Motion: this Mac's
+/// choice, off until turned on. Views read it through [`settings`], as they
+/// do the system's Reduce Motion.
+const REDUCE_INTERFACE_MOTION: &str = "PowermoveReduceInterfaceMotion";
+fn interface_motion_choice() -> &'static std::sync::atomic::AtomicBool {
+    static CHOICE: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+    CHOICE.get_or_init(|| viewer_preference(REDUCE_INTERFACE_MOTION, false).into())
+}
+pub fn reduce_interface_motion() -> bool {
+    interface_motion_choice().load(std::sync::atomic::Ordering::Relaxed)
+}
+/// Saves the choice. Open windows follow once their tokens are rebuilt.
+pub fn set_reduce_interface_motion(on: bool) {
+    interface_motion_choice().store(on, std::sync::atomic::Ordering::Relaxed);
+    set_viewer_preference(REDUCE_INTERFACE_MOTION, on);
+}
+/// Whether the interface holds still: the person's choice or the system's.
+pub fn motion_reduced() -> bool {
+    settings().reduce_motion
+}
 pub fn settings() -> Accessibility {
     let w = NSWorkspace::sharedWorkspace();
     // Review captures may force settings for this process (comma-separated
@@ -543,7 +563,9 @@ pub fn settings() -> Accessibility {
             || w.accessibilityDisplayShouldReduceTransparency(),
         increase_contrast: on("increase-contrast")
             || w.accessibilityDisplayShouldIncreaseContrast(),
-        reduce_motion: on("reduce-motion") || w.accessibilityDisplayShouldReduceMotion(),
+        reduce_motion: on("reduce-motion")
+            || reduce_interface_motion()
+            || w.accessibilityDisplayShouldReduceMotion(),
     }
 }
 /// The highest zoom whose layer stays inside Metal's largest drawable.
@@ -2340,35 +2362,20 @@ impl TabView {
     }
     fn hover(&self, hovered: bool) {
         self.ivars().hovered.set(hovered);
-        self.reveal(hovered, true);
+        self.reveal(hovered);
         self.restyle();
     }
-    /// The close button slides in from the trailing end while the title's
-    /// end fades out under it, so the title itself never moves. Reduce
-    /// Motion (and a tab just built) places both at once.
-    fn reveal(&self, shown: bool, glide: bool) {
+    /// Keep the close target fixed as the pointer enters and leaves.
+    fn reveal(&self, shown: bool) {
         let TabIvars {
             close, fade, label, ..
         } = self.ivars();
         let Some(close) = close else {
             return;
         };
-        let glide =
-            glide && !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
-        let seconds = if glide { 0.16 } else { 0. };
         let rest = self.bounds().size.width - TAB_CLOSE_PAD - TAB_CLOSE;
-        let to = NSPoint::new(
-            if shown { rest } else { rest + TAB_CLOSE_SLIDE },
-            close.frame().origin.y,
-        );
-        NSAnimationContext::beginGrouping();
-        NSAnimationContext::currentContext().setDuration(seconds);
-        unsafe {
-            let animator: Retained<NSButton> = msg_send![&**close, animator];
-            animator.setFrameOrigin(to);
-            animator.setAlphaValue(if shown { 1. } else { 0. });
-        }
-        NSAnimationContext::endGrouping();
+        close.setFrameOrigin(NSPoint::new(rest, close.frame().origin.y));
+        close.setAlphaValue(if shown { 1. } else { 0. });
         if let Some(fade) = fade {
             let frame = label.frame();
             let at = |x: f64| ((x - frame.origin.x) / frame.size.width.max(1.)).clamp(0., 1.);
@@ -2379,7 +2386,7 @@ impl TabView {
             };
             let stops = [0., from, to, 1.].map(NSNumber::new_f64);
             CATransaction::begin();
-            CATransaction::setAnimationDuration(seconds);
+            CATransaction::setDisableActions(true);
             fade.setLocations(Some(&NSArray::from_retained_slice(&stops)));
             CATransaction::commit();
         }
@@ -2675,7 +2682,7 @@ fn track_tab(button: &TabButton, down: &NSEvent) {
     let mut torn = false;
     // Over another window's strip: let go there, the tab joins that window.
     let mut joining: Option<Retained<NSWindow>> = None;
-    let glide = !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+    let glide = !motion_reduced();
     // The others in their order with a gap where the dragged tab would land.
     let settle = |target: usize, dragged: Option<f64>| {
         NSAnimationContext::beginGrouping();
@@ -3429,10 +3436,9 @@ const TAB_PAD: f64 = pm_design::tab::PAD as f64;
 const TAB_DOT: f64 = 6.;
 const TAB_DOT_GAP: f64 = 6.;
 /// The close button: its side, how far it stands from the tab's trailing
-/// end, how far it slides in, and how much of the title fades out before it.
+/// end, and how much of the title fades out before it.
 const TAB_CLOSE: f64 = pm_design::tab::CLOSE as f64;
 const TAB_CLOSE_PAD: f64 = pm_design::tab::CLOSE_PAD as f64;
-const TAB_CLOSE_SLIDE: f64 = pm_design::tab::CLOSE_SLIDE as f64;
 const TAB_FADE: f64 = pm_design::tab::FADE as f64;
 /// Where the strip starts before the toolbar has laid it out (after the
 /// window buttons), the tools' width before they exist, and the clear space
@@ -11046,7 +11052,7 @@ impl Host {
             if tab.selected {
                 active = Some((tab.window, view.frame()));
             }
-            view.reveal(false, false);
+            view.reveal(false);
             view.restyle();
             x += width + TAB_GAP;
         }
@@ -11114,7 +11120,7 @@ impl Host {
             if selected {
                 active = Some((-1 - (number * 32 + index as isize), page.frame()));
             }
-            view.reveal(false, false);
+            view.reveal(false);
             view.restyle();
             x += width + TAB_GAP;
         }
@@ -12151,6 +12157,10 @@ impl Host {
             }
             self.replayed(token);
         }
+    }
+    /// The shortcut that dispatched a command, while it awaits resolution.
+    pub(crate) fn shortcut_chord(&self, token: u64) -> Option<String> {
+        self.events.get(&token).map(|event| chord(event))
     }
     pub fn resolve(&mut self, token: u64, handled: bool) {
         let effects = self.resolver.resolve(token, handled);

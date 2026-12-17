@@ -176,7 +176,7 @@ fn a_command_that_cannot_run_is_disabled_and_lives_with_a_selection(cx: &mut Tes
         let p = published(&s.rig.kernel);
         disabled(Some(&p), &layers(s))
     };
-    for name in ["trimIn", "split", "duplicate", "groupLayers", "easyEase"] {
+    for name in ["trimIn", "duplicate", "groupLayers", "easyEase"] {
         assert!(off(&s).contains(name), "{name}");
     }
     assert!(off(&s).contains("text.editSelected"));
@@ -194,6 +194,7 @@ fn a_command_that_cannot_run_is_disabled_and_lives_with_a_selection(cx: &mut Tes
     assert!(off(&s).contains("easyEase"));
     let none = disabled(None, &[]);
     assert!(none.contains("newSolid"));
+    assert!(none.contains("split"));
     assert!(none.contains("workIn"));
 }
 #[gpui::test]
@@ -212,6 +213,41 @@ fn bracket_keys_move_and_trim_at_the_playhead_and_undo_restores(cx: &mut TestApp
     assert_eq!(layer(&s, "l0").out_time, before.out_time + 1.);
     undo(&mut s, cx);
     assert_eq!(layer(&s, "l0").out_time, before.out_time);
+}
+#[gpui::test]
+fn split_without_selection_cuts_only_unlocked_clips_at_the_playhead(cx: &mut TestAppContext) {
+    let mut project: serde_json::Value =
+        serde_json::from_str(&crate::v4_view_tests::project_json(4)).unwrap();
+    project["layers"][1]["lock"] = serde_json::json!(true);
+    for (tracks, chord) in [(false, "cmd+b"), (true, "cmd+shift+d")] {
+        let mut s = stage_project(cx, project.to_string());
+        if tracks {
+            run(&mut s, cx, "timeline.toggleMode", &[]);
+        }
+        assert_eq!(s.surface.read_with(&s.vcx, |t, _| t.toggles().0), tracks);
+        let p = published(&s.rig.kernel);
+        assert!(p.selection.layers().is_empty());
+        assert!(!disabled(Some(&p), &layers(&s)).contains("split"));
+        assert!(disabled(Some(&p), &[]).contains("split"));
+        assert!(disabled(Some(&p), &[layer(&s, "l1")]).contains("split"));
+
+        *s.recorder.time.borrow_mut() = 5.;
+        press(&mut s, cx, chord);
+        assert_eq!(published(&s.rig.kernel).revision(), p.revision());
+        assert!(selected(&s).is_empty());
+
+        *s.recorder.time.borrow_mut() = 1.25;
+        press(&mut s, cx, chord);
+        assert_eq!(layers(&s).len(), 6);
+        assert_eq!(layer(&s, "l0").out_time, 1.25);
+        assert_eq!(layer(&s, "l2").out_time, 1.25);
+        assert_eq!(layer(&s, "l1").out_time, 2.5);
+        assert_eq!(layer(&s, "l3").in_time, 1.5);
+        undo(&mut s, cx);
+        assert_eq!(layers(&s).len(), 4);
+        assert_eq!(layer(&s, "l0").out_time, 2.);
+        assert_eq!(layer(&s, "l2").out_time, 3.);
+    }
 }
 #[gpui::test]
 fn split_duplicate_and_delete_change_the_stack_and_undo_restores(cx: &mut TestAppContext) {

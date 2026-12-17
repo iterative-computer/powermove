@@ -4,6 +4,7 @@
 //! on workers and acknowledge them; kernel writes return nonblocking futures.
 //! See docs/native/panels/agentpanel.md for tagged evidence and integration limits.
 pub mod activity;
+pub mod changes;
 pub mod composer;
 pub mod input;
 pub mod interaction;

@@ -10,10 +10,14 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
-pub const CODEX_VERSION: &str = "0.169.0";
+pub const CODEX_VERSION: &str = "0.178.0";
 pub const CLAUDE_VERSION: &str = "2.1.334";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -138,7 +142,9 @@ pub(crate) fn unique() -> String {
         SEQUENCE.fetch_add(1, Ordering::Relaxed)
     )
 }
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Replaces the file whole or not at all, saved to disk before it returns,
+/// in a folder that is no link.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| error("Missing parent"))?;
     real_dir(parent)?;
     let temporary = parent.join(format!(".write-{}", unique()));
@@ -168,15 +174,23 @@ pub(crate) fn real_dir(path: &Path) -> io::Result<()> {
         // root; a link a user (or another process running as the user) planted is not.
         Ok(m) if m.file_type().is_symlink() && root_owned_dir_link(path, &m) => Ok(()),
         Ok(_) => Err(error("Refusing a linked or non-directory parent")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir(path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+                }
+                Ok(())
             }
-            Ok(())
-        }
+            // Another installer (the other runtime's) made it first: it
+            // passes the same check.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match fs::symlink_metadata(path) {
+                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(()),
+                _ => Err(error("Refusing a linked or non-directory parent")),
+            },
+            Err(e) => Err(e),
+        },
         Err(e) => Err(e),
     }
 }
@@ -370,6 +384,12 @@ pub fn candidate(root: &Path, provider: Runtime, app_version: &str) -> io::Resul
         return Ok(None);
     }
     Ok(Some(bin))
+}
+/// The active managed runtime, whichever app version or pin installed it. An
+/// update that changes the pin (or the app's version) still finds the one a
+/// person signed in with, so they are never shown as signed out for it.
+pub fn installed(root: &Path, provider: Runtime) -> io::Result<Option<PathBuf>> {
+    Ok(resolve_installed(root, provider)?.map(|(_, bin)| bin))
 }
 /// Pin-keyed lookup: survives app updates while the reviewed runtime pin stays identical.
 pub fn candidate_for_pin(root: &Path, pin: &Pin) -> io::Result<Option<PathBuf>> {
@@ -628,8 +648,14 @@ pub fn bundled_pin(provider: Runtime, arch: Arch) -> Pin {
 pub struct NpmRegistry {
     /// A development build's loopback stand-in for npm (same paths).
     mirror: Option<String>,
+    /// Set, every request in flight ends at once (Cancel), however stalled.
+    stop: Arc<AtomicBool>,
 }
 impl NpmRegistry {
+    /// Requests that end as `cancelled()` the moment `stop` is set.
+    pub fn stopped_by(self, stop: Arc<AtomicBool>) -> Self {
+        Self { stop, ..self }
+    }
     /// npm itself; a development build given `PM_AGENT_FAKE_REGISTRY`
     /// (`http://127.0.0.1:<port>`) asks that local server instead, so a lane
     /// shows a real download without the network. Release builds never do.
@@ -638,9 +664,9 @@ impl NpmRegistry {
             .get("PM_AGENT_FAKE_REGISTRY")
             .filter(|base| cfg!(debug_assertions) && base.starts_with("http://127.0.0.1:"))
             .map(|base| base.trim_end_matches('/').to_owned());
-        Self { mirror }
+        Self { mirror, ..Self::default() }
     }
-    fn curl(&self, url: &str, max_bytes: u64, extra: &[&str]) -> io::Result<std::process::Child> {
+    fn curl(&self, url: &str, max_bytes: u64, extra: &[&str]) -> io::Result<Download> {
         if !url.starts_with("https://registry.npmjs.org/") || url.contains(['\r', '\n', '\\']) {
             return Err(error("Only public npm HTTPS URLs are supported"));
         }
@@ -651,10 +677,10 @@ impl NpmRegistry {
             ),
             None => (url.to_owned(), "=https"),
         };
-        std::process::Command::new("/usr/bin/curl")
+        let mut child = std::process::Command::new("/usr/bin/curl")
+            .arg("--disable")
             .args(extra)
             .args([
-                "--disable",
                 "--fail",
                 "--silent",
                 "--show-error",
@@ -670,30 +696,76 @@ impl NpmRegistry {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .spawn()
+            .spawn()?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| error("Missing curl stdout"))?;
+        // Read on its own thread: a request stalled on DNS or a dead
+        // connection never holds the worker past a Cancel.
+        let (send, chunks) = std::sync::mpsc::sync_channel(4);
+        let reader = std::thread::Builder::new()
+            .name("pm-runtime-download".into())
+            .spawn(move || {
+                let mut buf = vec![0; 256 * 1024];
+                while let Ok(n @ 1..) = stdout.read(&mut buf) {
+                    if send.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+        if let Err(error) = reader {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        Ok(Download {
+            child,
+            chunks,
+            chunk: vec![],
+            at: 0,
+            finished: false,
+            stop: self.stop.clone(),
+        })
     }
 }
 struct Download {
     child: std::process::Child,
-    stdout: std::process::ChildStdout,
+    chunks: std::sync::mpsc::Receiver<Vec<u8>>,
+    chunk: Vec<u8>,
+    at: usize,
     finished: bool,
+    stop: Arc<AtomicBool>,
 }
 impl Read for Download {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.stdout.read(buf)?;
-        if n == 0 && !self.finished {
-            self.finished = true;
-            let status = self.child.wait()?;
-            if !status.success() {
-                // curl's own codes: no host, no connection, timed out, a send
-                // or receive that broke off.
-                let kind = match status.code() {
-                    Some(5 | 6 | 7 | 28 | 35 | 52 | 55 | 56) => io::ErrorKind::NotConnected,
-                    _ => io::ErrorKind::Other,
-                };
-                return Err(io::Error::new(kind, "npm runtime download failed"));
+        use std::sync::mpsc::RecvTimeoutError;
+        while self.at == self.chunk.len() {
+            if self.finished {
+                return Ok(0);
+            }
+            if self.stop.load(Ordering::Acquire) {
+                self.finished = true;
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                // Not `Interrupted`, which `read_to_end` would retry.
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "The download was cancelled."));
+            }
+            match self.chunks.recv_timeout(Duration::from_millis(50)) {
+                Ok(chunk) => (self.chunk, self.at) = (chunk, 0),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.finished = true;
+                    let status = self.child.wait()?;
+                    if !status.success() {
+                        return Err(curl_failure(status.code()));
+                    }
+                }
             }
         }
+        let n = buf.len().min(self.chunk.len() - self.at);
+        buf[..n].copy_from_slice(&self.chunk[self.at..self.at + n]);
+        self.at += n;
         Ok(n)
     }
 }
@@ -705,19 +777,24 @@ impl Drop for Download {
         }
     }
 }
+/// What stopped a request, from curl's own exit code (its message, which
+/// names the URL, is never shown).
+fn curl_failure(code: Option<i32>) -> io::Error {
+    let (kind, why) = match code {
+        Some(6) => (io::ErrorKind::NotConnected, "npm's address couldn't be looked up (DNS)"),
+        Some(5 | 7) => (io::ErrorKind::NotConnected, "npm couldn't be reached"),
+        Some(28) => (io::ErrorKind::TimedOut, "npm didn't answer in time"),
+        Some(35 | 52 | 55 | 56) => (io::ErrorKind::NotConnected, "the connection to npm broke off"),
+        Some(22) => (io::ErrorKind::Other, "npm refused the request"),
+        Some(63) => (io::ErrorKind::InvalidData, "npm sent more than expected"),
+        _ => (io::ErrorKind::Other, "curl failed"),
+    };
+    io::Error::new(kind, format!("npm runtime download failed: {why} (curl {})", code.unwrap_or(-1)))
+}
 impl Registry for NpmRegistry {
     fn metadata(&mut self, url: &str) -> io::Result<Value> {
-        // A small request: done within three minutes.
-        let mut child = self.curl(url, 1024 * 1024, &["--max-time", "180"])?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| error("Missing curl stdout"))?;
-        let mut download = Download {
-            stdout,
-            child,
-            finished: false,
-        };
+        // A small request: done within a minute.
+        let mut download = self.curl(url, 1024 * 1024, &["--max-time", "60"])?;
         let mut bytes = vec![];
         Read::by_ref(&mut download)
             .take(1024 * 1024 + 1)
@@ -732,7 +809,7 @@ impl Registry for NpmRegistry {
     /// (a server that ignores the range sends the whole length, and curl
     /// stops at the headers: the size limit is one byte).
     fn length(&mut self, url: &str) -> Option<u64> {
-        let mut child = self
+        let download = self
             .curl(
                 url,
                 1,
@@ -744,37 +821,23 @@ impl Registry for NpmRegistry {
                     "--output",
                     "/dev/null",
                     "--max-time",
-                    "30",
+                    "15",
                 ],
             )
             .ok()?;
         let mut headers = vec![];
-        child
-            .stdout
-            .take()?
-            .take(64 * 1024)
-            .read_to_end(&mut headers)
-            .ok()?;
-        let _ = child.wait();
+        // A failed size is no failed download: the bar runs without a total.
+        let _ = download.take(64 * 1024).read_to_end(&mut headers);
         archive_size(&String::from_utf8_lossy(&headers))
     }
     fn download(&mut self, url: &str) -> io::Result<Box<dyn Read>> {
         // The archive (~180 MB) takes as long as the connection needs; a
         // stall (under 1 KB/s for 30 s) ends it.
-        let mut child = self.curl(
+        Ok(Box::new(self.curl(
             url,
             512 * 1024 * 1024,
             &["--speed-limit", "1024", "--speed-time", "30"],
-        )?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| error("Missing curl stdout"))?;
-        Ok(Box::new(Download {
-            child,
-            stdout,
-            finished: false,
-        }))
+        )?))
     }
 }
 /// An archive's size from the headers of a one-byte range request: the

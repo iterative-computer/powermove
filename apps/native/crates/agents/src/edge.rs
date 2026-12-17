@@ -209,10 +209,7 @@ pub fn fetch(net: &dyn Net, request: &NetRequest<'_>) -> Result<(u16, Vec<u8>), 
     Ok((status, body))
 }
 
-/// How long a model's stream may go without a byte before Powermove gives up
-/// on it: Codex's stream idle timeout. A provider that hangs mid-reply ends
-/// the turn with a clear error instead of leaving it working for an hour.
-pub const STREAM_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
+pub const STREAM_IDLE: std::time::Duration = std::time::Duration::from_secs(75);
 
 /// `inner`, stopped when no byte has arrived for `after` (headers count).
 #[derive(Debug)]
@@ -274,6 +271,19 @@ impl Net for Idle {
 /// Plain HTTP/1.1 to 127.0.0.1 only: the local fakes.
 #[derive(Debug)]
 pub struct Loopback;
+struct Stoppable<'a>(TcpStream, &'a AtomicBool);
+impl std::io::Read for Stoppable<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        while !self.1.load(Ordering::Acquire) {
+            match self.0.read(buf) {
+                Err(error) if matches!(error.kind(), TimedOut | WouldBlock) => continue,
+                result => return result,
+            }
+        }
+        Err(std::io::Error::other("Stopped."))
+    }
+}
 impl Net for Loopback {
     fn stream(
         &self,
@@ -304,30 +314,12 @@ impl Net for Loopback {
         }
         head.push_str("\r\n");
         stream
-            .write_all(head.as_bytes())
+            .set_read_timeout(Some(std::time::Duration::from_millis(100)))
+            .and_then(|_| stream.set_write_timeout(Some(std::time::Duration::from_secs(15))))
+            .and_then(|_| stream.write_all(head.as_bytes()))
             .and_then(|()| stream.write_all(request.body))
             .map_err(|e| e.to_string())?;
-        let fd = std::os::fd::AsRawFd::as_raw_fd(&stream);
-        let mut reader = BufReader::new(stream);
-        // A held answer must not outlast a stop (a sign-out, a cancelled turn).
-        let ready = |reader: &BufReader<TcpStream>| -> Result<(), String> {
-            while reader.buffer().is_empty() {
-                if stop.load(Ordering::Acquire) {
-                    return Err("Stopped.".into());
-                }
-                let mut poll = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: one pollfd for a descriptor this function owns.
-                if unsafe { libc::poll(&mut poll, 1, 100) } != 0 {
-                    break;
-                }
-            }
-            Ok(())
-        };
-        ready(&reader)?;
+        let mut reader = BufReader::new(Stoppable(stream, stop));
         let mut line = String::new();
         reader.read_line(&mut line).map_err(|e| e.to_string())?;
         let status = line
@@ -360,9 +352,16 @@ impl Net for Loopback {
                 if n == 0 {
                     break;
                 }
-                let mut data = vec![0; n];
-                reader.read_exact(&mut data).map_err(|e| e.to_string())?;
-                on(Chunk::Data(&data))?;
+                let mut remaining = n;
+                while remaining > 0 {
+                    let size = remaining.min(buf.len());
+                    let got = reader.read(&mut buf[..size]).map_err(|e| e.to_string())?;
+                    if got == 0 {
+                        return Err("Incomplete HTTP chunk.".into());
+                    }
+                    on(Chunk::Data(&buf[..got]))?;
+                    remaining -= got;
+                }
                 reader.read_line(&mut size).map_err(|e| e.to_string())?;
                 if stop.load(Ordering::Acquire) {
                     break;
@@ -371,7 +370,6 @@ impl Net for Loopback {
             return Ok(());
         }
         while !stop.load(Ordering::Acquire) {
-            ready(&reader)?;
             let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
             if n == 0 {
                 break;

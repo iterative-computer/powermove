@@ -917,10 +917,24 @@ impl Backend {
             if !review.is_null() {
                 snapshot["cutReview"] = review;
             }
+            snapshot["context"] = crate::agent_context::composer_context(&published);
         }
         let session = panel.session(active).map_err(|e| format!("{e:?}"))?;
+        // What each of this thread's turns changed: its Changes card.
+        snapshot["changes"] = json!(pm_panel_agentpanel::changes::publish(
+            &self.native.facts["agentChanges"],
+            panel.project(),
+            session.conversation.values(),
+        ));
         let (connection, reason) = self.native.agent_link.connection(provider);
         let signed_out = connection == "unavailable" && self.native.agent_link.signed_out(provider);
+        // A sign-in waiting on the browser offers its page again; one that
+        // stopped says why (a download that couldn't finish, say).
+        let status = self.native.agent_link.accounts().map(|a| a.status(provider));
+        let sign_in_page = status.as_ref().is_some_and(|s| s.sign_in_url.is_some());
+        let sign_in_failure = status
+            .filter(|s| s.state == pm_agents::account::State::Disconnected)
+            .and_then(|s| s.detail);
         let finding_models = self
             .native
             .agent_link
@@ -992,7 +1006,7 @@ impl Backend {
             "docked"
         };
         Ok(
-            json!({"generation":self.identity.generation,"sequence":sequence,"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":false,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
+            json!({"generation":self.identity.generation,"sequence":sequence,"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"signInPage":sign_in_page,"signInFailure":sign_in_failure,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":presentation == "docked" && self.native.facts["agentAtMinimumDockWidth"] == true,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
         )
     }
     pub(crate) fn settings_snapshot(&mut self) -> Result<Value, String> {
@@ -1157,14 +1171,19 @@ impl Backend {
                     "resolved":note.get("resolved")==Some(&pm_model::Value::Bool(true))})
             }).collect::<Vec<_>>();
             publication["memory"] =
-                json!({"enabled":pm_model::memory::enabled(&root),"entries":entries});
+                json!({"enabled":pm_model::memory::enabled(&root),"entries":entries,"forget":true});
+            if let Some(kept) = self.native.facts["settingsKeptNotes"].as_array() {
+                publication["memory"]["keptNotes"] = json!(kept);
+            }
         }
         // Settings › Shortcuts, General › Timeline and Storage show with or
         // without a project.
         let timeline_rows = self.timeline_rows();
+        let interface_rows = self.interface_rows();
         let storage_rows = self.storage_rows();
         if let Some(rows) = publication["rows"].as_array_mut() {
             rows.extend(timeline_rows);
+            rows.extend(interface_rows);
             rows.extend(shortcut_rows);
             let cache_limit = rows
                 .iter()
@@ -1200,7 +1219,7 @@ impl Backend {
             if let Some(id) = row["id"].as_str() {
                 targets.insert(
                     id.to_owned(),
-                    json!({"action":row["action"],"target":target}),
+                    json!({"action":row["action"],"secondary":row["secondaryAction"],"target":target}),
                 );
             }
         }
@@ -2781,7 +2800,26 @@ impl Backend {
                         if let Some(accounts) = link.accounts()
                             && provider != pm_agents::Provider::Compatible
                         {
-                            accounts.connect(provider);
+                            // Sign In Again (a run said the sign-in expired)
+                            // asks the provider even while its runtime still
+                            // reports the old one.
+                            if action["again"] == true {
+                                accounts.sign_in_again(provider);
+                            } else {
+                                accounts.connect(provider);
+                            }
+                        }
+                        drop(state);
+                        link.touch();
+                        return Ok(NativeCommand::Value(self.agent_snapshot()?));
+                    }
+                    if matches!(action["type"].as_str(), Some("openSignInPage" | "cancelSignIn")) {
+                        if let Some(accounts) = link.accounts() {
+                            if action["type"] == "cancelSignIn" {
+                                accounts.cancel(provider);
+                            } else {
+                                accounts.open_sign_in(provider)?;
+                            }
                         }
                         drop(state);
                         link.touch();
@@ -2844,6 +2882,29 @@ impl Backend {
                         self.native
                             .platform
                             .push(("agent.cut".into(), action.clone()));
+                        return Ok(NativeCommand::Value(self.agent_snapshot()?));
+                    }
+                    if pm_panel_agentpanel::changes::Action::is_change(
+                        action["type"].as_str().unwrap_or_default(),
+                    ) {
+                        // A Changes card: the window plays, compares, undoes
+                        // or points at what the card it was shown lists.
+                        let cards = pm_panel_agentpanel::changes::publish(
+                            &self.native.facts["agentChanges"],
+                            state.panel.project(),
+                            state
+                                .panel
+                                .session(&thread)
+                                .map_err(|e| format!("{e:?}"))?
+                                .conversation
+                                .values(),
+                        );
+                        let change = pm_panel_agentpanel::changes::Action::read(action, &cards)
+                            .map_err(|e| format!("{e:?}"))?;
+                        drop(state);
+                        self.native
+                            .platform
+                            .push(("agent.changes".into(), change.to_json()));
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
                     if action["type"] == "openMedia" {
@@ -3041,6 +3102,14 @@ impl Backend {
                         && let Some(text) = action["text"].as_str()
                     {
                         link.typed(&thread, text);
+                        // Aero's session looks with its own tool: nothing to take ahead.
+                        if state
+                            .panel
+                            .session(&thread)
+                            .is_ok_and(|s| s.settings.provider != pm_agents::Provider::Aero)
+                        {
+                            link.look_ahead(&self.kernel, state.panel.project(), text);
+                        }
                     }
                     if sending {
                         link.reset_rows(&thread);
@@ -3081,6 +3150,7 @@ impl Backend {
                                 effect.kind,
                                 EffectKind::Send { .. }
                                     | EffectKind::Stop
+                                    | EffectKind::ResolveStall { .. }
                                     | EffectKind::Answer { .. }
                             ) =>
                         {
@@ -3096,15 +3166,30 @@ impl Backend {
                     let now = crate::agent_host::now_ms();
                     let mut store = KernelStore::new(self.kernel.clone(), self.application);
                     let operation = match &effect.kind {
-                        EffectKind::OpenSettings(page) => Some((
-                            "agent.settings",
-                            json!({
+                        EffectKind::OpenSettings(page) => {
+                            let mut input = json!({
                                 "section": match page {
                                     SettingsPage::Account => "account",
                                     SettingsPage::Providers => "providers",
+                                    SettingsPage::Memory => "memory",
                                 }
-                            }),
-                        )),
+                            });
+                            if matches!(page, SettingsPage::Memory) {
+                                let mut seen = std::collections::BTreeSet::new();
+                                let kept: Vec<_> = args["action"]["keptNotes"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(Value::as_str)
+                                    .filter(|id| {
+                                        !id.trim().is_empty() && id.len() <= 120 && seen.insert(*id)
+                                    })
+                                    .take(100)
+                                    .collect();
+                                input["keptNotes"] = json!(kept);
+                            }
+                            Some(("agent.settings", input))
+                        }
                         EffectKind::OpenSpeechSettings => {
                             Some(("agent.settings", json!({"section":"transcription"})))
                         }
@@ -3475,6 +3560,7 @@ fn profile_key(key: &str) -> bool {
             | "openProjectsIn"
             | "shareUsageData"
             | "autoDownloadUpdates"
+            | "agentUserMcpServers"
     )
 }
 

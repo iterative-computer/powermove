@@ -3036,12 +3036,12 @@ static CHIME_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// intro's animation frames on the main UI thread.
 fn play_chime() {
     use objc2::{AnyThread, MainThreadMarker};
-    use objc2_app_kit::{NSSound, NSWorkspace};
+    use objc2_app_kit::NSSound;
     use objc2_foundation::NSData;
     use std::sync::atomic::Ordering;
     const SOUND: &[u8] = include_bytes!("../assets/onboarding-chime.wav");
     if MainThreadMarker::new().is_none()
-        || NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+        || pm_shell::motion_reduced()
     {
         return;
     }

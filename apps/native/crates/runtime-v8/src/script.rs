@@ -117,6 +117,26 @@ pub struct ScriptCallRecord {
     pub ok: bool,
     pub duration_ms: u64,
     pub error: Option<String>,
+    /// What a project_memory call committed (`memory_change`).
+    pub memory: Option<Value>,
+}
+/// What a project_memory call committed, for the turn's Remembered row: the
+/// note it added or changed (its id and text), or the id it removed. `args`
+/// may be the call's summarized shape, which keeps its operation and id.
+fn memory_change(tool: &str, args: &Value, reply: Option<&Value>) -> Option<Value> {
+    if tool != "project_memory" {
+        return None;
+    }
+    let reply = reply?;
+    match args["operation"].as_str()? {
+        operation @ ("add" | "update") => Some(serde_json::json!({
+            "operation": operation,
+            "id": reply["entry"]["id"].as_str()?,
+            "text": reply["entry"]["text"].as_str()?,
+        })),
+        "remove" => Some(serde_json::json!({"operation": "remove", "id": args["id"].as_str()?})),
+        _ => None,
+    }
 }
 
 /// Compact argument shape for errors and traces: keeps keys and short
@@ -187,6 +207,14 @@ fn summarize_at(value: &Value, depth: usize) -> Value {
 /// Specific operation name and short human-readable label for a host call.
 /// A cut that held ranges (left them in, an edge would split a word) says
 /// so in its trace line, so a held head cut never reads as done (w221).
+/// A watch says what it watched once it has (`pm.watch`): "Watched
+/// IMG_6476.MOV 0:00–0:09 · 27 frames · with sound".
+fn settled_label(tool: &str, label: String, value: &Value) -> String {
+    match value["watched"].as_str() {
+        Some(watched) if tool == "script.watch" => format!("Watched {watched}"),
+        _ => held_label(label, value),
+    }
+}
 fn held_label(label: String, value: &Value) -> String {
     let held = [&value["held"], &value["clip"]["held"]]
         .into_iter()
@@ -319,12 +347,20 @@ pub fn call_op_and_label(tool: &str, args: &Value) -> (String, String) {
         }
         "project_memory" => {
             let sub = args["operation"].as_str().unwrap_or("list");
+            let note = args["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
             (
                 format!("project_memory.{sub}"),
-                if sub == "list" {
-                    "Read project memory".into()
-                } else {
-                    "Update project memory".into()
+                match (sub, note) {
+                    ("list", _) => "Read project memory".into(),
+                    ("remove", _) => "Forget a memory note".into(),
+                    (_, Some(note)) if note.chars().count() > 80 => {
+                        format!("Remember: {}…", note.chars().take(79).collect::<String>())
+                    }
+                    (_, Some(note)) => format!("Remember: {note}"),
+                    _ => "Update project memory".into(),
                 },
             )
         }
@@ -344,6 +380,16 @@ pub fn call_op_and_label(tool: &str, args: &Value) -> (String, String) {
             (format!("script.state.{sub}"), format!("Session state ({sub})"))
         }
         "script.card" => ("script.card".into(), "Draw a join card".into()),
+        "script.watch" => {
+            let of = if args["target"] == "composition" {
+                "the composition"
+            } else if args["layerId"].is_string() {
+                "a clip"
+            } else {
+                "media"
+            };
+            ("script.watch".into(), format!("Watch {of}"))
+        }
         "script.progress" => ("script.progress".into(), "Report progress".into()),
         "script.result" => {
             let sub = args["op"].as_str().unwrap_or("last");
@@ -1646,6 +1692,8 @@ fn evaluate_cached(
                         short(&started.args_shape.to_string(), 160)
                     )
                 });
+                let memory =
+                    memory_change(&started.tool, &started.args_shape, result.as_ref().ok());
                 state.run.trace.push(ScriptCallRecord {
                     index: started.index,
                     tool: started.tool,
@@ -1655,6 +1703,7 @@ fn evaluate_cached(
                     ok: result.is_ok(),
                     duration_ms: started.started_at.elapsed().as_millis() as u64,
                     error: err_msg,
+                    memory,
                 });
                 formatted
             } else {
@@ -1860,7 +1909,7 @@ fn host_call(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8:
     let started_at = Instant::now();
     let result = (state.call)(Ask::Call(name.clone(), args));
     let label = match &result {
-        Ok(value) => held_label(label, value),
+        Ok(value) => settled_label(&name, label, value),
         Err(_) => label,
     };
     let duration_ms = started_at.elapsed().as_millis() as u64;
@@ -1874,6 +1923,7 @@ fn host_call(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8:
         ok: result.is_ok(),
         duration_ms,
         error: result.as_ref().err().cloned(),
+        memory: memory_change(&name, &args_shape, result.as_ref().ok()),
     });
     let past = Instant::now() >= state.deadline;
     if past {
@@ -1965,6 +2015,7 @@ fn host_start(s: &mut v8::PinScope, a: v8::FunctionCallbackArguments, mut rv: v8
                 ok: false,
                 duration_ms,
                 error: Some(message.clone()),
+                memory: None,
             });
             drop(state);
             throw(
@@ -2023,6 +2074,41 @@ mod tests {
         (run, seen)
     }
 
+    /// Subagent 3: the Remembered row parsed a clipped excerpt of the reply,
+    /// so a large return lost it and a note added then dropped stayed. Each
+    /// memory call says what it committed, by the note's id.
+    #[test]
+    fn a_memory_call_says_what_it_committed_by_the_notes_id() {
+        let api = ScriptApi {
+            library: "globalThis.pm = Object.freeze({ memory: (a) => JSON.parse(__call(\"project_memory\", JSON.stringify(a))) });".into(),
+            tools: vec!["project_memory".to_owned()],
+        };
+        let mut call = |_: &str, args: Value| match args["operation"].as_str() {
+            Some("remove") => Ok(json!({"ok": true, "entry": null, "total": 0})),
+            _ => Ok(
+                json!({"ok": true, "entry": {"id": "n1", "kind": "fact", "text": args["text"].clone()}, "total": 1}),
+            ),
+        };
+        let run = run_script(
+            "await pm.memory({operation: \"add\", kind: \"fact\", text: \"Acme\"});\nawait pm.memory({operation: \"update\", id: \"n1\", text: \"Acme Inc\"});\nawait pm.memory({operation: \"remove\", id: \"n1\"});\nawait pm.memory({operation: \"list\"});\nreturn \"x\".repeat(5000);",
+            &api,
+            &ScriptLimits::default(),
+            &mut call,
+            None,
+            None,
+        );
+        assert_eq!(run.failure, None);
+        let memory: Vec<_> = run.trace.iter().map(|c| c.memory.clone()).collect();
+        assert_eq!(
+            memory,
+            [
+                Some(json!({"operation": "add", "id": "n1", "text": "Acme"})),
+                Some(json!({"operation": "update", "id": "n1", "text": "Acme Inc"})),
+                Some(json!({"operation": "remove", "id": "n1"})),
+                None,
+            ]
+        );
+    }
     #[test]
     fn a_script_calls_tools_computes_and_returns_a_summary() {
         let (run, seen) = go(

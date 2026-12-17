@@ -159,9 +159,11 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": null,
           "feedback": null,
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {
@@ -572,40 +574,6 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                     },
                     {
                       "children": [
-                        {
-                          "props": {
-                            "aria-pressed": false,
-                            "data-pm-component": "toolbar-item",
-                            "id": "timeline:graph",
-                            "label": "Graph Editor",
-                            "metadata": {
-                              "designTodo": "T1",
-                              "requiredSymbol": "point.topleft.down.to.point.bottomright.curvepath",
-                            },
-                            "style": {
-                              "color": {
-                                "token": "colors.text",
-                              },
-                              "height": {
-                                "token": "metrics.hit",
-                              },
-                              "minHeight": {
-                                "token": "metrics.hit",
-                              },
-                              "minWidth": {
-                                "token": "metrics.hit",
-                              },
-                              "symbolSize": {
-                                "token": "metrics.symbol_panel",
-                              },
-                              "width": {
-                                "token": "metrics.hit",
-                              },
-                            },
-                            "title": "Show Graph Editor (⇧F3)",
-                          },
-                          "type": "button",
-                        },
                         {
                           "props": {
                             "aria-pressed": true,
@@ -1034,9 +1002,11 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": "18446744073709551614",
           "feedback": null,
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {
@@ -1449,40 +1419,6 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                       "children": [
                         {
                           "props": {
-                            "aria-pressed": false,
-                            "data-pm-component": "toolbar-item",
-                            "id": "timeline:graph",
-                            "label": "Graph Editor",
-                            "metadata": {
-                              "designTodo": "T1",
-                              "requiredSymbol": "point.topleft.down.to.point.bottomright.curvepath",
-                            },
-                            "style": {
-                              "color": {
-                                "token": "colors.text",
-                              },
-                              "height": {
-                                "token": "metrics.hit",
-                              },
-                              "minHeight": {
-                                "token": "metrics.hit",
-                              },
-                              "minWidth": {
-                                "token": "metrics.hit",
-                              },
-                              "symbolSize": {
-                                "token": "metrics.symbol_panel",
-                              },
-                              "width": {
-                                "token": "metrics.hit",
-                              },
-                            },
-                            "title": "Show Graph Editor (⇧F3)",
-                          },
-                          "type": "button",
-                        },
-                        {
-                          "props": {
                             "aria-pressed": true,
                             "data-pm-component": "toolbar-item",
                             "id": "timeline:snap",
@@ -1631,6 +1567,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "headline",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -2008,9 +1946,11 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": "18446744073709551614",
           "feedback": null,
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {
@@ -2423,40 +2363,6 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                       "children": [
                         {
                           "props": {
-                            "aria-pressed": false,
-                            "data-pm-component": "toolbar-item",
-                            "id": "timeline:graph",
-                            "label": "Graph Editor",
-                            "metadata": {
-                              "designTodo": "T1",
-                              "requiredSymbol": "point.topleft.down.to.point.bottomright.curvepath",
-                            },
-                            "style": {
-                              "color": {
-                                "token": "colors.text",
-                              },
-                              "height": {
-                                "token": "metrics.hit",
-                              },
-                              "minHeight": {
-                                "token": "metrics.hit",
-                              },
-                              "minWidth": {
-                                "token": "metrics.hit",
-                              },
-                              "symbolSize": {
-                                "token": "metrics.symbol_panel",
-                              },
-                              "width": {
-                                "token": "metrics.hit",
-                              },
-                            },
-                            "title": "Show Graph Editor (⇧F3)",
-                          },
-                          "type": "button",
-                        },
-                        {
-                          "props": {
                             "aria-pressed": true,
                             "data-pm-component": "toolbar-item",
                             "id": "timeline:snap",
@@ -2605,6 +2511,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "headline",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -2963,9 +2871,11 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": "18446744073709551614",
           "feedback": null,
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {
@@ -3378,40 +3288,6 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                       "children": [
                         {
                           "props": {
-                            "aria-pressed": false,
-                            "data-pm-component": "toolbar-item",
-                            "id": "timeline:graph",
-                            "label": "Graph Editor",
-                            "metadata": {
-                              "designTodo": "T1",
-                              "requiredSymbol": "point.topleft.down.to.point.bottomright.curvepath",
-                            },
-                            "style": {
-                              "color": {
-                                "token": "colors.text",
-                              },
-                              "height": {
-                                "token": "metrics.hit",
-                              },
-                              "minHeight": {
-                                "token": "metrics.hit",
-                              },
-                              "minWidth": {
-                                "token": "metrics.hit",
-                              },
-                              "symbolSize": {
-                                "token": "metrics.symbol_panel",
-                              },
-                              "width": {
-                                "token": "metrics.hit",
-                              },
-                            },
-                            "title": "Show Graph Editor (⇧F3)",
-                          },
-                          "type": "button",
-                        },
-                        {
-                          "props": {
                             "aria-pressed": true,
                             "data-pm-component": "toolbar-item",
                             "id": "timeline:snap",
@@ -3560,6 +3436,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "headline",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -3918,9 +3796,11 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": "18446744073709551614",
           "feedback": null,
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {
@@ -4333,40 +4213,6 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                       "children": [
                         {
                           "props": {
-                            "aria-pressed": false,
-                            "data-pm-component": "toolbar-item",
-                            "id": "timeline:graph",
-                            "label": "Graph Editor",
-                            "metadata": {
-                              "designTodo": "T1",
-                              "requiredSymbol": "point.topleft.down.to.point.bottomright.curvepath",
-                            },
-                            "style": {
-                              "color": {
-                                "token": "colors.text",
-                              },
-                              "height": {
-                                "token": "metrics.hit",
-                              },
-                              "minHeight": {
-                                "token": "metrics.hit",
-                              },
-                              "minWidth": {
-                                "token": "metrics.hit",
-                              },
-                              "symbolSize": {
-                                "token": "metrics.symbol_panel",
-                              },
-                              "width": {
-                                "token": "metrics.hit",
-                              },
-                            },
-                            "title": "Show Graph Editor (⇧F3)",
-                          },
-                          "type": "button",
-                        },
-                        {
-                          "props": {
                             "aria-pressed": true,
                             "data-pm-component": "toolbar-item",
                             "id": "timeline:snap",
@@ -4515,6 +4361,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "headline",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -4870,9 +4718,11 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": "18446744073709551614",
           "feedback": null,
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {
@@ -5285,40 +5135,6 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                       "children": [
                         {
                           "props": {
-                            "aria-pressed": false,
-                            "data-pm-component": "toolbar-item",
-                            "id": "timeline:graph",
-                            "label": "Graph Editor",
-                            "metadata": {
-                              "designTodo": "T1",
-                              "requiredSymbol": "point.topleft.down.to.point.bottomright.curvepath",
-                            },
-                            "style": {
-                              "color": {
-                                "token": "colors.text",
-                              },
-                              "height": {
-                                "token": "metrics.hit",
-                              },
-                              "minHeight": {
-                                "token": "metrics.hit",
-                              },
-                              "minWidth": {
-                                "token": "metrics.hit",
-                              },
-                              "symbolSize": {
-                                "token": "metrics.symbol_panel",
-                              },
-                              "width": {
-                                "token": "metrics.hit",
-                              },
-                            },
-                            "title": "Show Graph Editor (⇧F3)",
-                          },
-                          "type": "button",
-                        },
-                        {
-                          "props": {
                             "aria-pressed": true,
                             "data-pm-component": "toolbar-item",
                             "id": "timeline:snap",
@@ -5467,6 +5283,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "headline",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -6067,9 +5885,11 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": "18446744073709551614",
           "feedback": null,
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {
@@ -6482,40 +6302,6 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                       "children": [
                         {
                           "props": {
-                            "aria-pressed": false,
-                            "data-pm-component": "toolbar-item",
-                            "id": "timeline:graph",
-                            "label": "Graph Editor",
-                            "metadata": {
-                              "designTodo": "T1",
-                              "requiredSymbol": "point.topleft.down.to.point.bottomright.curvepath",
-                            },
-                            "style": {
-                              "color": {
-                                "token": "colors.text",
-                              },
-                              "height": {
-                                "token": "metrics.hit",
-                              },
-                              "minHeight": {
-                                "token": "metrics.hit",
-                              },
-                              "minWidth": {
-                                "token": "metrics.hit",
-                              },
-                              "symbolSize": {
-                                "token": "metrics.symbol_panel",
-                              },
-                              "width": {
-                                "token": "metrics.hit",
-                              },
-                            },
-                            "title": "Show Graph Editor (⇧F3)",
-                          },
-                          "type": "button",
-                        },
-                        {
-                          "props": {
                             "aria-pressed": true,
                             "data-pm-component": "toolbar-item",
                             "id": "timeline:snap",
@@ -6664,6 +6450,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "headline",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -7091,11 +6879,13 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": "18446744073709551614",
           "feedback": {
             "failedEdit": "outsideComposition",
           },
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {
@@ -7508,40 +7298,6 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                       "children": [
                         {
                           "props": {
-                            "aria-pressed": false,
-                            "data-pm-component": "toolbar-item",
-                            "id": "timeline:graph",
-                            "label": "Graph Editor",
-                            "metadata": {
-                              "designTodo": "T1",
-                              "requiredSymbol": "point.topleft.down.to.point.bottomright.curvepath",
-                            },
-                            "style": {
-                              "color": {
-                                "token": "colors.text",
-                              },
-                              "height": {
-                                "token": "metrics.hit",
-                              },
-                              "minHeight": {
-                                "token": "metrics.hit",
-                              },
-                              "minWidth": {
-                                "token": "metrics.hit",
-                              },
-                              "symbolSize": {
-                                "token": "metrics.symbol_panel",
-                              },
-                              "width": {
-                                "token": "metrics.hit",
-                              },
-                            },
-                            "title": "Show Graph Editor (⇧F3)",
-                          },
-                          "type": "button",
-                        },
-                        {
-                          "props": {
                             "aria-pressed": true,
                             "data-pm-component": "toolbar-item",
                             "id": "timeline:snap",
@@ -7690,6 +7446,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "headline",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -8048,6 +7806,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": "18446744073709551614",
           "feedback": {
             "drop": {
@@ -8057,6 +7816,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
             },
           },
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {
@@ -8469,40 +8229,6 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                       "children": [
                         {
                           "props": {
-                            "aria-pressed": false,
-                            "data-pm-component": "toolbar-item",
-                            "id": "timeline:graph",
-                            "label": "Graph Editor",
-                            "metadata": {
-                              "designTodo": "T1",
-                              "requiredSymbol": "point.topleft.down.to.point.bottomright.curvepath",
-                            },
-                            "style": {
-                              "color": {
-                                "token": "colors.text",
-                              },
-                              "height": {
-                                "token": "metrics.hit",
-                              },
-                              "minHeight": {
-                                "token": "metrics.hit",
-                              },
-                              "minWidth": {
-                                "token": "metrics.hit",
-                              },
-                              "symbolSize": {
-                                "token": "metrics.symbol_panel",
-                              },
-                              "width": {
-                                "token": "metrics.hit",
-                              },
-                            },
-                            "title": "Show Graph Editor (⇧F3)",
-                          },
-                          "type": "button",
-                        },
-                        {
-                          "props": {
                             "aria-pressed": true,
                             "data-pm-component": "toolbar-item",
                             "id": "timeline:snap",
@@ -8651,6 +8377,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "headline",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -9030,6 +8758,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "kicker",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -9418,9 +9148,11 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": "18446744073709551614",
           "feedback": null,
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {
@@ -9833,40 +9565,6 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                       "children": [
                         {
                           "props": {
-                            "aria-pressed": false,
-                            "data-pm-component": "toolbar-item",
-                            "id": "timeline:graph",
-                            "label": "Graph Editor",
-                            "metadata": {
-                              "designTodo": "T1",
-                              "requiredSymbol": "point.topleft.down.to.point.bottomright.curvepath",
-                            },
-                            "style": {
-                              "color": {
-                                "token": "colors.text",
-                              },
-                              "height": {
-                                "token": "metrics.hit",
-                              },
-                              "minHeight": {
-                                "token": "metrics.hit",
-                              },
-                              "minWidth": {
-                                "token": "metrics.hit",
-                              },
-                              "symbolSize": {
-                                "token": "metrics.symbol_panel",
-                              },
-                              "width": {
-                                "token": "metrics.hit",
-                              },
-                            },
-                            "title": "Show Graph Editor (⇧F3)",
-                          },
-                          "type": "button",
-                        },
-                        {
-                          "props": {
                             "aria-pressed": true,
                             "data-pm-component": "toolbar-item",
                             "id": "timeline:snap",
@@ -10015,6 +9713,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "headline",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -10392,9 +10092,11 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": "18446744073709551614",
           "feedback": null,
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {
@@ -10807,40 +10509,6 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                       "children": [
                         {
                           "props": {
-                            "aria-pressed": false,
-                            "data-pm-component": "toolbar-item",
-                            "id": "timeline:graph",
-                            "label": "Graph Editor",
-                            "metadata": {
-                              "designTodo": "T1",
-                              "requiredSymbol": "point.topleft.down.to.point.bottomright.curvepath",
-                            },
-                            "style": {
-                              "color": {
-                                "token": "colors.text",
-                              },
-                              "height": {
-                                "token": "metrics.hit",
-                              },
-                              "minHeight": {
-                                "token": "metrics.hit",
-                              },
-                              "minWidth": {
-                                "token": "metrics.hit",
-                              },
-                              "symbolSize": {
-                                "token": "metrics.symbol_panel",
-                              },
-                              "width": {
-                                "token": "metrics.hit",
-                              },
-                            },
-                            "title": "Show Graph Editor (⇧F3)",
-                          },
-                          "type": "button",
-                        },
-                        {
-                          "props": {
                             "aria-pressed": true,
                             "data-pm-component": "toolbar-item",
                             "id": "timeline:snap",
@@ -10989,6 +10657,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-29990",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -11365,6 +11035,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-29991",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -11741,6 +11413,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-29992",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -12117,6 +11791,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-29993",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -12493,6 +12169,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-29994",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -12869,6 +12547,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-29995",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -13245,6 +12925,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-29996",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -13621,6 +13303,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-29997",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -13997,6 +13681,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-29998",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -14373,6 +14059,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-29999",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -14749,6 +14437,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30000",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -15125,6 +14815,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30001",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -15501,6 +15193,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30002",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -15877,6 +15571,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30003",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -16253,6 +15949,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30004",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -16629,6 +16327,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30005",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -17005,6 +16705,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30006",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -17381,6 +17083,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30007",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -17757,6 +17461,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30008",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -18133,6 +17839,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30009",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -18509,6 +18217,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30010",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -18885,6 +18595,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30011",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -19261,6 +18973,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30012",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -19637,6 +19351,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30013",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -20013,6 +19729,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30014",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -20389,6 +20107,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30015",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -20765,6 +20485,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30016",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -21141,6 +20863,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30017",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -21517,6 +21241,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30018",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -21893,6 +21619,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "row-30019",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -22270,9 +21998,11 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": "18446744073709551614",
           "feedback": null,
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {
@@ -22714,43 +22444,6 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                           "props": {
                             "aria-pressed": true,
                             "data-pm-component": "toolbar-item",
-                            "id": "timeline:graph",
-                            "label": "Graph Editor",
-                            "metadata": {
-                              "designTodo": "T1",
-                              "requiredSymbol": "point.topleft.down.to.point.bottomright.curvepath",
-                            },
-                            "style": {
-                              "background": {
-                                "token": "colors.selected_fill",
-                              },
-                              "color": {
-                                "token": "colors.text",
-                              },
-                              "height": {
-                                "token": "metrics.hit",
-                              },
-                              "minHeight": {
-                                "token": "metrics.hit",
-                              },
-                              "minWidth": {
-                                "token": "metrics.hit",
-                              },
-                              "symbolSize": {
-                                "token": "metrics.symbol_panel",
-                              },
-                              "width": {
-                                "token": "metrics.hit",
-                              },
-                            },
-                            "title": "Hide Graph Editor (⇧F3)",
-                          },
-                          "type": "button",
-                        },
-                        {
-                          "props": {
-                            "aria-pressed": true,
-                            "data-pm-component": "toolbar-item",
                             "id": "timeline:snap",
                             "label": "Snapping",
                             "metadata": {
@@ -22897,6 +22590,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "headline",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -23274,9 +22969,11 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": "18446744073709551614",
           "feedback": null,
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {
@@ -23718,43 +23415,6 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                           "props": {
                             "aria-pressed": true,
                             "data-pm-component": "toolbar-item",
-                            "id": "timeline:graph",
-                            "label": "Graph Editor",
-                            "metadata": {
-                              "designTodo": "T1",
-                              "requiredSymbol": "point.topleft.down.to.point.bottomright.curvepath",
-                            },
-                            "style": {
-                              "background": {
-                                "token": "colors.selected_fill",
-                              },
-                              "color": {
-                                "token": "colors.text",
-                              },
-                              "height": {
-                                "token": "metrics.hit",
-                              },
-                              "minHeight": {
-                                "token": "metrics.hit",
-                              },
-                              "minWidth": {
-                                "token": "metrics.hit",
-                              },
-                              "symbolSize": {
-                                "token": "metrics.symbol_panel",
-                              },
-                              "width": {
-                                "token": "metrics.hit",
-                              },
-                            },
-                            "title": "Hide Graph Editor (⇧F3)",
-                          },
-                          "type": "button",
-                        },
-                        {
-                          "props": {
-                            "aria-pressed": true,
-                            "data-pm-component": "toolbar-item",
                             "id": "timeline:snap",
                             "label": "Snapping",
                             "metadata": {
@@ -23901,6 +23561,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "headline",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -24278,6 +23940,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": "18446744073709551614",
           "feedback": {
             "graph": {
@@ -24291,6 +23954,7 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
             },
           },
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {
@@ -24703,40 +24367,6 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                       "children": [
                         {
                           "props": {
-                            "aria-pressed": false,
-                            "data-pm-component": "toolbar-item",
-                            "id": "timeline:graph",
-                            "label": "Graph Editor",
-                            "metadata": {
-                              "designTodo": "T1",
-                              "requiredSymbol": "point.topleft.down.to.point.bottomright.curvepath",
-                            },
-                            "style": {
-                              "color": {
-                                "token": "colors.text",
-                              },
-                              "height": {
-                                "token": "metrics.hit",
-                              },
-                              "minHeight": {
-                                "token": "metrics.hit",
-                              },
-                              "minWidth": {
-                                "token": "metrics.hit",
-                              },
-                              "symbolSize": {
-                                "token": "metrics.symbol_panel",
-                              },
-                              "width": {
-                                "token": "metrics.hit",
-                              },
-                            },
-                            "title": "Show Graph Editor (⇧F3)",
-                          },
-                          "type": "button",
-                        },
-                        {
-                          "props": {
                             "aria-pressed": true,
                             "data-pm-component": "toolbar-item",
                             "id": "timeline:snap",
@@ -25113,9 +24743,11 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": "18446744073709551614",
           "feedback": null,
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {
@@ -25528,40 +25160,6 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                       "children": [
                         {
                           "props": {
-                            "aria-pressed": false,
-                            "data-pm-component": "toolbar-item",
-                            "id": "timeline:graph",
-                            "label": "Graph Editor",
-                            "metadata": {
-                              "designTodo": "T1",
-                              "requiredSymbol": "point.topleft.down.to.point.bottomright.curvepath",
-                            },
-                            "style": {
-                              "color": {
-                                "token": "colors.text",
-                              },
-                              "height": {
-                                "token": "metrics.hit",
-                              },
-                              "minHeight": {
-                                "token": "metrics.hit",
-                              },
-                              "minWidth": {
-                                "token": "metrics.hit",
-                              },
-                              "symbolSize": {
-                                "token": "metrics.symbol_panel",
-                              },
-                              "width": {
-                                "token": "metrics.hit",
-                              },
-                            },
-                            "title": "Show Graph Editor (⇧F3)",
-                          },
-                          "type": "button",
-                        },
-                        {
-                          "props": {
                             "aria-pressed": true,
                             "data-pm-component": "toolbar-item",
                             "id": "timeline:snap",
@@ -25710,6 +25308,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "headline",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -26087,9 +25687,11 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": "18446744073709551614",
           "feedback": null,
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {
@@ -26667,40 +26269,6 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                       "children": [
                         {
                           "props": {
-                            "aria-pressed": false,
-                            "data-pm-component": "toolbar-item",
-                            "id": "timeline:graph",
-                            "label": "Graph Editor",
-                            "metadata": {
-                              "designTodo": "T1",
-                              "requiredSymbol": "point.topleft.down.to.point.bottomright.curvepath",
-                            },
-                            "style": {
-                              "color": {
-                                "token": "colors.text",
-                              },
-                              "height": {
-                                "token": "metrics.hit",
-                              },
-                              "minHeight": {
-                                "token": "metrics.hit",
-                              },
-                              "minWidth": {
-                                "token": "metrics.hit",
-                              },
-                              "symbolSize": {
-                                "token": "metrics.symbol_panel",
-                              },
-                              "width": {
-                                "token": "metrics.hit",
-                              },
-                            },
-                            "title": "Show Graph Editor (⇧F3)",
-                          },
-                          "type": "button",
-                        },
-                        {
-                          "props": {
                             "aria-pressed": true,
                             "data-pm-component": "toolbar-item",
                             "id": "timeline:snap",
@@ -26849,6 +26417,8 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                                     "metadata": {
                                       "designTodo": null,
                                       "recipe": "kind-badge",
+                                      "storedLabelColor": null,
+                                      "timelineLayer": "headline",
                                     },
                                     "role": "presentation",
                                     "style": {
@@ -27234,9 +26804,11 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": "18446744073709551614",
           "feedback": null,
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {
@@ -27647,40 +27219,6 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
                     },
                     {
                       "children": [
-                        {
-                          "props": {
-                            "aria-pressed": false,
-                            "data-pm-component": "toolbar-item",
-                            "id": "timeline:graph",
-                            "label": "Graph Editor",
-                            "metadata": {
-                              "designTodo": "T1",
-                              "requiredSymbol": "point.topleft.down.to.point.bottomright.curvepath",
-                            },
-                            "style": {
-                              "color": {
-                                "token": "colors.text",
-                              },
-                              "height": {
-                                "token": "metrics.hit",
-                              },
-                              "minHeight": {
-                                "token": "metrics.hit",
-                              },
-                              "minWidth": {
-                                "token": "metrics.hit",
-                              },
-                              "symbolSize": {
-                                "token": "metrics.symbol_panel",
-                              },
-                              "width": {
-                                "token": "metrics.hit",
-                              },
-                            },
-                            "title": "Show Graph Editor (⇧F3)",
-                          },
-                          "type": "button",
-                        },
                         {
                           "props": {
                             "aria-pressed": true,
@@ -28153,9 +27691,11 @@ exports[`timeline: accepted six-op trees (provisional placeholders, not visual a
         "id": "timeline",
         "label": "Timeline",
         "metadata": {
+          "clipStyles": {},
           "document": "18446744073709551614",
           "feedback": null,
           "revision": "9007199254740993",
+          "timecodeStyle": {},
         },
         "role": "group",
         "style": {

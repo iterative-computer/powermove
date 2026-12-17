@@ -161,6 +161,11 @@ fn reset(
 ) -> Result<(), CommandError> {
     let (loc, layer, key, _) = resolve(cx, layer_id, channel)?;
     let value = default.cloned().or_else(|| {
+        if let Some((_, field)) = key.strip_prefix("ta.").and_then(|s| s.split_once('.'))
+            && let Some(spec) = pm_eval::text_anim::stagger_control(field)
+        {
+            return Some(Value::Number(spec.default));
+        }
         let comp = cx.comp_node(loc.comp_id.as_deref()).ok()?.to_value();
         let context = pm_fx_defs::DefaultContext {
             width: values::num(&comp, "w")?,
@@ -330,25 +335,34 @@ pub(crate) fn previous_speed(layer: &Value) -> Option<f64> {
     constant_video_speed(layer)
 }
 
-fn ease_name(ease: Option<&EaseSpec>) -> Result<Option<String>, CommandError> {
-    match ease {
-        None => Ok(None),
-        Some(EaseSpec::Preset(name)) => Ok(Some(name.clone())),
-        Some(EaseSpec::Curve(_)) => Err(CommandError::Invalid(
-            "set_property takes a named ease; use set_easing for a curve".into(),
-        )),
-    }
-}
-
-/// Named presets collected for one uninterrupted run of property commands.
-/// The pinned editor finishes these after every key has its final neighbours.
-type PresetEdits = Vec<(String, String, Option<bool>)>;
+/// Resolve easing after an uninterrupted run of property commands, once
+/// every key has its final neighbours.
+type PresetEdits = Vec<(String, EaseSpec, Option<bool>)>;
 type PropertyPresets = (String, String, PresetEdits);
 #[derive(Default)]
 pub(crate) struct Presets(Vec<PropertyPresets>);
 
+fn apply_property_easing(
+    keys: &mut [Value],
+    edits: &[(String, EaseSpec, Option<bool>)],
+) -> Result<(), CommandError> {
+    // A single property write cannot defer its curve to a future command.
+    // Check after batching so a later key in this transaction counts.
+    let last = keys.last().and_then(|k| k.get("i")).and_then(Value::as_str);
+    if edits
+        .iter()
+        .any(|(id, ease, _)| matches!(ease, EaseSpec::Curve(_)) && Some(id.as_str()) == last)
+    {
+        return Err(CommandError::Invalid(
+            "A custom curve needs a following keyframe. Set both keys with pm.keyframes.set."
+                .into(),
+        ));
+    }
+    track::apply_easing(keys, edits)
+}
+
 impl Presets {
-    fn remember(&mut self, layer: &str, channel: &str, id: String, name: String) {
+    fn remember(&mut self, layer: &str, channel: &str, id: String, ease: EaseSpec) {
         let index = self
             .0
             .iter()
@@ -359,9 +373,9 @@ impl Presets {
         });
         let edits = &mut self.0[index].2;
         if let Some(edit) = edits.iter_mut().find(|e| e.0 == id) {
-            edit.1 = name;
+            edit.1 = ease;
         } else {
-            edits.push((id, name, None));
+            edits.push((id, ease, None));
         }
     }
 
@@ -383,7 +397,7 @@ impl Presets {
                 let mut path = loc.path();
                 path.extend(["p".into(), channel.as_str().into()]);
                 if let Some(mut prop) = cx.value_at(&path).filter(values::is_property) {
-                    track::apply_presets(track::keys_mut(&mut prop), &edits);
+                    apply_property_easing(track::keys_mut(&mut prop), &edits)?;
                     cx.replace(path, prop)?;
                     continue;
                 }
@@ -391,7 +405,7 @@ impl Presets {
             let (loc, mut layer) = cx.layer_mut_checked(&layer_id)?;
             let path = channels::materialize(&mut layer, &channel).expect("written property");
             let prop = channels::get_mut(&mut layer, &path).expect("written property");
-            track::apply_presets(track::keys_mut(prop), &edits);
+            apply_property_easing(track::keys_mut(prop), &edits)?;
             cx.put_layer(&loc, layer)?;
         }
         Ok(cx.finish())
@@ -444,7 +458,6 @@ fn set_property_inner(
     }
     let time = values::finite(c.time, "time")?;
     let fps = cx.fps(loc.comp_id.as_deref());
-    let ease = ease_name(c.ease.as_ref())?;
     let prop = channels::get(&layer, &path).cloned().unwrap_or_default();
     let mut value = c.value.clone();
     if numeric_channel(&prop) {
@@ -456,6 +469,11 @@ fn set_property_inner(
         KeyMode::Auto => animated,
         KeyMode::Static => false,
     };
+    if !keyed && matches!(c.ease, Some(EaseSpec::Curve(_))) {
+        return Err(CommandError::Invalid(
+            "A custom curve needs keyframes. Set both keys with pm.keyframes.set.".into(),
+        ));
+    }
     let local = track::local_time(&layer, time);
     // Migrate only an inactive legacy atmosphere when it is first enabled.
     // This remains part of this single-writer edit and its Undo record.
@@ -511,7 +529,7 @@ fn set_property_inner(
             prop,
             local,
             value,
-            ease.as_deref().unwrap_or("linear"),
+            c.ease.as_ref().map_or("linear", EaseSpec::initial_preset),
             fps,
             true,
             || new_id("k"),
@@ -523,14 +541,13 @@ fn set_property_inner(
         {
             track::set_hold_flag(keys, i, hold);
         }
-        // Plain updates keep native velocity; new keys and explicit presets
-        // get their preset against the final neighbours.
-        if created || ease.is_some() {
-            let name = ease.clone().unwrap_or_else(|| "linear".into());
+        // Plain updates keep native velocity.
+        if created || c.ease.is_some() {
+            let ease = c.ease.clone().unwrap_or_else(EaseSpec::linear);
             if let Some(presets) = presets {
-                presets.remember(&c.layer_id, &channel, id, name);
+                presets.remember(&c.layer_id, &channel, id, ease);
             } else {
-                track::apply_presets(keys, &[(id, name, None)]);
+                apply_property_easing(keys, &[(id, ease, None)])?;
             }
         }
     } else {
@@ -665,8 +682,8 @@ pub(super) fn resize_text_anchor(
         if animated {
             let (id, created) =
                 track::set_key_on(prop, snapped, value, "linear", fps, true, || new_id("k"));
-            if created {
-                track::apply_presets(track::keys_mut(prop), &[(id, "linear".into(), None)]);
+            if created && let Some(i) = track::index_of(track::keys_of(prop), &id) {
+                track::apply_preset(track::keys_mut(prop), i, "linear");
             }
         } else {
             values::obj(prop).insert("v", value);

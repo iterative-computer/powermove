@@ -691,3 +691,125 @@ test("the Time section's three actions send their section actions", async () => 
     await f.session.dispose();
   }
 });
+
+test("Stagger edits the curve directly without displaying coordinate fields", async () => {
+  const s = snapshot();
+  const values = [0.25, 0.75, 0.68, 1];
+  const coordinates = ["X1", "Y1", "X2", "Y2"].map((label, i) => {
+    const row = numberRow("ta.a.bezier" + label, label);
+    if (row.control.kind === "number") row.control.axes[0].value = values[i];
+    return row;
+  });
+  s.sections = [{
+    id: "animators", title: "Text Animators", collapsed: false, rows: [],
+    animators: [{id:"a", name:"Stagger", rows:[
+      {id:"animator.a.easing", label:"Ease", control:{kind:"choice", binding:binding("ease"),
+        value:"customBezier",options:[{v:"customBezier",label:"Custom Bézier"}]}},
+      ...coordinates, numberRow("ta.a.amount", "Amount"), numberRow("ta.a.appear", "Appear")
+    ]}]
+  }];
+  const f = fixture(s), p = new Probe();
+  await f.session.start();
+  try {
+    await p.render(<InspectorPanel session={f.session} />);
+    const id = "animator-curve:a";
+    expect(p.node(id).props.value).toEqual(values);
+    expect(p.node("value:ta.a.appear:0")).toBeDefined();
+    expect(() => p.named("Coordinates")).toThrow();
+    for (const coordinate of coordinates)
+      expect(() => p.node(`value:${coordinate.id}:0`)).toThrow();
+    const next = [0.55, -0.1, 0.68, 1];
+    await p.drive(id, "input", {value: next});
+    expect(p.node(id).props.value).toEqual(next);
+    expect(f.model.intents).toEqual([]);
+    await p.drive(id, "change", {value: next});
+    expect(f.model.intents).toEqual([{type:"stagger-curve",row:"animator.a.easing",handle:"ease",curve:next}]);
+    await p.drive("reset-curve:a", "click");
+    expect(f.model.intents.at(-1)).toMatchObject({
+      type: "stagger-curve", curve: [0.33, 1, 0.68, 1],
+    });
+    await p.drive(p.named("More options").id, "click");
+    expect(p.node("value:ta.a.amount:0")).toBeDefined();
+    await p.drive(p.named("Stagger").id, "click");
+    expect(() => p.node(id)).toThrow();
+    expect(p.named("Remove Stagger")).toBeDefined();
+    expect(f.errors).toEqual([]);
+  } finally {
+    await p.dispose();
+    await f.session.dispose();
+  }
+});
+
+test("Custom Spring previews Bounce and Speed and edits the existing tracks only on commit", async () => {
+  const s = snapshot();
+  const settings = [
+    ["springStiffness", 100], ["springDamping", 10], ["springMass", 1], ["duration", 0.6],
+  ] as const;
+  const rows = settings.map(([key, value]) => {
+    const row = numberRow("ta.a." + key, key);
+    if (row.control.kind === "number") row.control.axes[0].value = value;
+    return row;
+  });
+  s.sections = [{
+    id: "animators", title: "Text Animators", collapsed: false, rows: [],
+    animators: [{ id: "a", name: "Spring", rows: [
+      { id: "animator.a.easing", label: "Ease", control: {
+        kind: "choice", binding: binding("ease"), value: "customSpring",
+        options: [{ v: "customSpring", label: "Custom Spring" }],
+      } },
+      ...rows,
+    ] }],
+  }];
+  const f = fixture(s), p = new Probe();
+  await f.session.start();
+  try {
+    await p.render(<InspectorPanel session={f.session} />);
+    const graph = () => p.node("spring-graph:ta.a.springDamping").props.metadata;
+    const bounce = "spring-bounce:ta.a.springDamping";
+    const speed = "spring-speed:ta.a.duration";
+    expect(graph()).toEqual({ springGraph: [100, 10, 1, 0.6] });
+    expect(p.node(speed).props.value).toBe(1);
+    expect(() => p.node("animator-curve:a")).toThrow();
+    for (const row of rows) expect(() => p.node(`value:${row.id}:0`)).toThrow();
+    await p.drive(bounce, "input", { value: "0" });
+    expect(graph()).toEqual({ springGraph: [100, 20, 1, 0.6] });
+    await p.drive(bounce, "input", { value: "50.3" });
+    expect(graph()).toEqual({ springGraph: [100, 10, 1, 0.6] });
+    await p.drive(speed, "input", { value: "2" });
+    expect(graph()).toEqual({ springGraph: [100, 10, 1, 0.3] });
+    expect(f.model.intents).toEqual([]);
+    await p.drive(speed, "change", { value: 2 });
+    await p.drive(bounce, "change", { value: 0 });
+    expect(f.model.intents).toEqual([
+      { type: "set-value", row: "ta.a.duration", value: 0.3 },
+      { type: "set-value", row: "ta.a.springDamping", value: 20 },
+    ]);
+    const plot = "spring-graph:ta.a.springDamping";
+    const press = () => p.drive(plot, "pointerdown", { button: 0, x: 150, y: 60 });
+    await press();
+    await p.drive(plot, "pointermove", { x: 145, y: 40 });
+    expect(Number(p.node(bounce).props.value)).toBeCloseTo(70.25);
+    expect(f.model.intents).toHaveLength(2);
+    await p.drive(plot, "pointercancel");
+    expect(graph()).toEqual({ springGraph: [100, 10, 1, 0.6] });
+    await press();
+    await p.drive(plot, "pointermove", { x: 140, y: 40 });
+    await p.drive(plot, "pointerup", { x: 65, y: 40 });
+    expect(f.model.intents).toHaveLength(3);
+    expect(f.model.intents.at(-1)).toMatchObject({ row: "ta.a.springDamping" });
+    await press();
+    await p.drive(plot, "pointermove", { x: 60, y: 55 });
+    expect(p.node(speed).props.value).toBe(2);
+    await p.drive(plot, "pointerup", { x: 60, y: 55 });
+    expect(f.model.intents).toHaveLength(4);
+    expect(f.model.intents.at(-1)).toMatchObject({ row: "ta.a.duration", value: 0.3 });
+    await p.drive("spring-key:ta.a.springDamping", "click");
+    expect(f.model.intents.at(-1)).toMatchObject({ type: "key", row: "ta.a.springDamping" });
+    await p.drive(p.named("More options").id, "click");
+    for (const row of rows) expect(p.node(`value:${row.id}:0`).props.binding).toBe(row.id);
+    expect(f.errors).toEqual([]);
+  } finally {
+    await p.dispose();
+    await f.session.dispose();
+  }
+});

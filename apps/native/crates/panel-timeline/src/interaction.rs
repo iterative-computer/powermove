@@ -444,7 +444,7 @@ impl TimelineModel {
             "split" => {
                 let tracks_mode = self.mode == TimelineMode::Tracks;
                 let margin = 1. / self.index.fps.max(1.);
-                let layers = if tracks_mode && layers.is_empty() {
+                let layers = if layers.is_empty() {
                     self.index
                         .layers
                         .iter()

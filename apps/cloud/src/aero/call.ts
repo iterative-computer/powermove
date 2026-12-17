@@ -6,6 +6,8 @@
    to DEADLINES.totalMs, then stops the drain), and if the object died mid-call (an eviction, a deploy) it settles from
    storage, retrying with backoff until the spend is written. Pending provider I/O keeps the object alive
    (wrangler.jsonc: durable_object_io_tasks_prevent_eviction). */
+import { VIDEO_TOOL } from './video';
+import { withMedia } from './media';
 import { streamText } from 'ai';
 import type { Data } from '../db/client';
 import { dataFor } from '../db/client';
@@ -17,12 +19,15 @@ import { ChunkEncoder } from './sse';
 import { V2Error, v2Body } from '../v2-error';
 import { productionProblems } from '../production';
 import { emitter } from '../telemetry';
-import { pricingOf } from './pricing';
+import { priced, pricingOf } from './pricing';
+import { providerFailure, Replay, streamHeaders } from './recovery';
 
 /** What the Worker hands the object: the client's request, already validated, and who it is for. */
-export interface CallStart { request: unknown; userId: string; requestId: string; key: string; cacheKey: string }
+export interface CallStart { request: unknown; userId: string; requestId: string; key: string; cacheKey: string; recover?: boolean }
 
-const refuse = (error: V2Error) => Response.json(v2Body(error), { status: error.status });
+const refuse = (error: V2Error, recover = false) => Response.json({
+  error: { ...v2Body(error).error, ...(recover && error.retryAfter && { retryAfter: error.retryAfter }) },
+}, { status: error.status, headers: error.retryAfter ? { 'Retry-After': String(error.retryAfter) } : {} });
 
 /** The Durable Object state the call uses (a subset of DurableObjectState). */
 export interface CallState { storage: CallStore & { get<T = unknown>(key: string): Promise<T | undefined> }; waitUntil?(promise: Promise<unknown>): void }
@@ -34,18 +39,25 @@ export class AeroCall {
   /** The start that owns this object's call (memory only: an object that died has lost it). Claimed before the
       first await, and kept in storage as `start`, so a concurrent or later duplicate never touches the call. */
   private owner: { token: string; abort: AbortController } | null = null;
+  private replay?: Replay;
 
   constructor(private readonly ctx: CallState, private readonly env: CloudflareBindings, private readonly data: (env: CloudflareBindings) => Data = dataFor) {}
 
   async fetch(request: Request): Promise<Response> {
     if (productionProblems(this.env).length) return refuse(new V2Error(503, 'misconfigured'));
+    if (request.method === 'GET') {
+      if (!this.replay && this.owner) return refuse(new V2Error(503, 'admitting'));
+      if (!this.replay) return refuse(new V2Error(404, 'stream_unavailable'));
+      try { return this.replay.resume(Number(request.headers.get('X-Powermove-Frame'))); }
+      catch (error) { if (error instanceof V2Error) return refuse(error); throw error; }
+    }
     if (this.owner) return refuse(new V2Error(409, 'duplicate_request'));
     const owner = { token: crypto.randomUUID(), abort: new AbortController() };
     this.owner = owner;
     const release = () => { if (this.owner === owner) this.owner = null; };
     try { return await this.start(request, owner, release); } catch (error) {
       release();
-      if (error instanceof V2Error) return refuse(error);
+      if (error instanceof V2Error) return refuse(error, request.headers.has('X-Powermove-Stream'));
       throw error;
     }
   }
@@ -55,7 +67,7 @@ export class AeroCall {
     const parsed = ChatRequest.safeParse(start.request);
     if (!parsed.success) throw invalidRequest(parsed.error);
     const model = modelById(parsed.data.model);
-    if (!model) throw new V2Error(400, 'unknown_model');
+    if (!model || !priced(pricingOf(this.env), model)) throw new V2Error(400, 'unknown_model');
     let prepared;
     try { prepared = prepare(parsed.data, model, start.cacheKey); } catch (error) {
       if (error instanceof UnsupportedRequest) throw invalidRequest(error);
@@ -70,8 +82,10 @@ export class AeroCall {
     const globalDailyUsd = Number(this.env.AERO_GLOBAL_DAILY_USD ?? 50);
     const meter = new Meter({ data, store: this.ctx.storage, pricing: pricingOf(this.env), userId: start.userId, key: start.key, model, requestedMax: prepared.maxOutputTokens, globalDailyNano: Math.round((Number.isFinite(globalDailyUsd) && globalDailyUsd >= 0 ? globalDailyUsd : 50) * 1e9), emit: emitter(this.env, (promise) => this.ctx.waitUntil?.(promise)) });
     const encoder = new ChunkEncoder(`chatcmpl-${start.requestId}`, model.id, model.provider);
+    const replay = start.recover ? new Replay() : undefined;
+    let failure: string | undefined;
     const result = streamText({
-      model: languageModel(this.env, model, meter.fetch),
+      model: languageModel(this.env, model, withMedia(meter.fetch, prepared.audio, prepared.video, model.provider === 'openai' && !!prepared.tools?.[VIDEO_TOOL])),
       instructions: prepared.instructions,
       messages: prepared.messages,
       tools: prepared.tools,
@@ -84,7 +98,7 @@ export class AeroCall {
       maxRetries: 0,
       includeRawChunks: true,
       abortSignal: owner.abort.signal,
-      onError: ({ error }) => { console.error('aero provider error', start.requestId, (error as Error)?.name ?? 'unknown'); },
+      onError: ({ error }) => { failure ??= providerFailure(meter.providerStatus, error); },
     });
     // The drain never waits on the client: frames are queued (never awaited), and a client that lets more than
     // CLIENT_BUFFER_BYTES pile up, or disconnects, is dropped while the provider stream is read to its end.
@@ -95,19 +109,25 @@ export class AeroCall {
     if (request.signal.aborted) clientGone = true;
     else request.signal.addEventListener('abort', () => { clientGone = true; }, { once: true });
     const write = (frame: string) => {
+      const encoded = bytes.encode(frame);
+      replay?.append(encoded);
       if (clientGone) return;
       if (writer.desiredSize !== null && writer.desiredSize <= 0) { clientGone = true; writer.abort().catch(() => {}); return; }
-      writer.write(bytes.encode(frame)).catch(() => { clientGone = true; });
+      writer.write(encoded).catch(() => { clientGone = true; });
     };
     // Deadlines: upstream silence and the whole call. Past either the drain stops, and the call (already sent, its
     // cost uncertain) settles at its whole hold.
     const startedAt = Date.now();
     let lastPart = startedAt;
+    let heartbeat = startedAt;
     const watchdog = setInterval(() => {
       const now = Date.now();
       if (now - lastPart > DEADLINES.idleMs || now - startedAt > DEADLINES.totalMs) {
-        console.error('aero call past its deadline', start.key, now - lastPart > DEADLINES.idleMs ? 'idle' : 'total');
+        failure = 'provider_timeout';
         owner.abort.abort();
+      } else if (replay && now - heartbeat >= 15_000) {
+        heartbeat = now;
+        write(': keepalive\n\n');
       }
     }, Math.max(20, Math.min(1000, DEADLINES.idleMs / 4)));
     const pump = (async () => {
@@ -127,10 +147,16 @@ export class AeroCall {
           console.error('aero settle deferred', start.key, (error as Error)?.name ?? 'unknown');
           await this.ctx.storage.setAlarm(Date.now() + retryDelay(0)).catch(() => {});
         }
-        const frames = encoder.usage && !encoder.failed && meter.reported ? encoder.close(encoder.usage) : [ChunkEncoder.error('upstream_error')];
-        for (const frame of frames) write(frame);
+        if (encoder.usage && !encoder.failed && meter.reported) {
+          for (const frame of encoder.close(encoder.usage)) write(frame);
+        } else if (meter.holdNano > 0) {
+          const reason = failure ?? providerFailure(meter.providerStatus, undefined);
+          console.error('aero failed', start.requestId, model.id, reason, meter.providerStatus ?? 0, Date.now() - startedAt);
+          write(ChunkEncoder.error(replay ? reason : 'upstream_error', replay ? meter.retryAfter : undefined));
+        }
         if (!clientGone) writer.close().catch(() => {});
       } finally {
+        replay?.close(() => { if (this.replay === replay) this.replay = undefined; });
         clearInterval(watchdog);
         release();
         await data.end().catch(() => {});
@@ -140,15 +166,18 @@ export class AeroCall {
     // Answer only once the reservation is made: a balance that can't cover the request is a 402, not a stream.
     // Admission has a deadline too: past it the call is canceled before it is sent (503).
     const admissionDeadline = setTimeout(() => meter.cancel(), DEADLINES.admissionMs);
-    try { await meter.admission; } catch (error) {
+    try { await meter.admission; this.replay = replay; } catch (error) {
       clientGone = true;
       owner.abort.abort();
       // A refused admission ends its stream, never leaves it open.
-      if (error instanceof V2Error && error.status !== 502) { writer.abort().catch(() => {}); throw error; }
+      writer.abort().catch(() => {});
+      if (replay && error instanceof V2Error && error.code === 'upstream_timeout') throw new V2Error(503, 'admission_timeout');
+      if (replay && meter.insufficientBalance) throw new V2Error(402, 'request_exceeds_balance');
+      throw error instanceof V2Error ? error : new V2Error(503, 'admission_unavailable');
     } finally {
       clearTimeout(admissionDeadline);
     }
-    return new Response(readable, { headers: { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', 'x-accel-buffering': 'no' } });
+    return new Response(readable, { headers: streamHeaders });
   }
 
   /** The call's check-in. While this instance drains the call, wait, up to DEADLINES.totalMs from dispatch; past that,

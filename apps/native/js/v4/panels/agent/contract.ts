@@ -11,7 +11,14 @@ export interface Row {
   open: boolean;
   /** An archived step's run: its trace message, how long it worked and
    * whether it was steering (the view folds a finished turn's work). */
-  trace?: { id: string; durationMs: number | null; steering: boolean; stopped?: boolean };
+  trace?: {
+    id: string;
+    durationMs: number | null;
+    steering: boolean;
+    stopped?: boolean;
+    /** The run the work belongs to (its Changes card names it). */
+    runId?: string | null;
+  };
 }
 export type CutKind = "pause" | "filler" | "retake" | "aside" | "other";
 export interface ReviewCut {
@@ -79,8 +86,13 @@ export interface Snapshot {
   saveError: string | null;
   stopError: string | null;
   elapsedMs: number | null;
+  /** What the next request is handed from the editor (the playhead, in
+   * seconds, and the selected clips), shown beside the draft. */
+  context?: { time: number; clips: { id: string; name: string }[]; selected: number } | null;
   /** What the run is doing before its first step lands. */
   activity?: string;
+  /** The provider has sent nothing for a while: offer Keep Waiting (`keepWaiting`) and Restart Turn (`restartTurn`). */
+  stalled?: { silentMs: number } | null;
   showJump: boolean;
   draft: {
     citations?: Citation[];
@@ -128,12 +140,20 @@ export interface Snapshot {
   /** Cuts in the open composition still waiting for review (time: where the
    * join sits now), and how many were kept. */
   cutReview?: { cuts: ReviewCut[]; kept: number } | null;
+  /** The thread's last run stopped with the app (it quit or crashed): what
+   * it saved, and whether its request can be asked again
+   * (`panel-agentpanel` `recovery::notice` and `interrupted_snapshot`). */
+  interruptedRun?: InterruptedRun | null;
 }
 /** These facts belong to the shell/provider/native input coordinator, not Panel. */
 export interface NativeFacts {
   connection: "checking" | "waiting" | "connected" | "unavailable";
   /** Unavailable because nobody is signed in: offer to connect. */
   signedOut?: boolean;
+  /** A sign-in waits on the browser and its page can be opened again. */
+  signInPage?: boolean;
+  /** Why the last sign-in (or its runtime's download) stopped. */
+  signInFailure?: string | null;
   /** The provider is currently discovering its models. */
   findingModels?: boolean;
   /** The discovered choices for each provider, including its default. */
@@ -186,8 +206,25 @@ export interface NativeFacts {
   /** Host-issued binding handles, used only after native registration ack. */
   bindings: { access: string; model: string };
 }
+export interface InterruptedRun {
+  runId: string;
+  /** What the saved checkpoint says the run had already done. */
+  appliedSummary: string;
+  requestAvailable: boolean;
+  requiresComputerConsent: boolean;
+  /** Why it can't be resumed, when it can't. */
+  unavailableReason: string | null;
+  canResume?: boolean;
+  canDismiss?: boolean;
+  /** Directions the saved request left out (it keeps the newest that fit). */
+  directionsDropped?: number;
+}
 export type Action =
   | { type: "citations"; citations: Citation[] }
+  /** Ask the interrupted run's saved request again, in a new run. */
+  | { type: "resumeInterrupted"; runId: string }
+  /** Keep the interrupted run's work in the thread and close its notice. */
+  | { type: "dismissInterrupted"; runId: string }
   | { type: "openResultPanel"; extensionId: string; panelId: string }
   | { type: "attachInput"; paths: string[] }
   | {
@@ -200,21 +237,32 @@ export type Action =
     }
   | { type: "focus"; focused: boolean }
   | { type: "key"; key: EventDetail; composerEpoch?: number }
-  | { type: "submit"; text?: string; composerEpoch?: number; queue?: boolean }
+  | { type: "submit"; text?: string; composerEpoch?: number; queue?: boolean; from?: string }
   | {
       type:
         | "attach"
         | "pickRegion"
         | "stop"
+        | "keepWaiting"
+        | "restartTurn"
         | "newThread"
         | "subscribe"
         | "applyPlan"
         | "keepResult"
         | "undoResult"
-        | "connect";
+        | "connect"
+        | "openSignInPage"
+        | "cancelSignIn";
     }
-  /** Settings › Providers (default), Account, or Transcription (from a step that needs a speech model). */
-  | { type: "openSettings"; section?: "providers" | "account" | "transcription" }
+  /** Sign In Again: the provider's sign-in even while it reports the old one. */
+  | { type: "connect"; again: true }
+  /** Settings › Providers (default), Account, Transcription (from a step that needs a speech model), or the project's memory notes. */
+  | {
+      type: "openSettings";
+      section?: "providers" | "account" | "transcription" | "memory";
+      /** With "memory": the notes the pressed turn kept, for Settings to mark. */
+      keptNotes?: string[];
+    }
   /** Try Again: the request before this failed turn (or the last one). */
   | { type: "retry"; id?: string }
   | {
@@ -253,7 +301,8 @@ export type Action =
   | { type: "cutPlay"; id: string; side: "before" | "after" }
   | { type: "cutKeep"; ids: string[] }
   | { type: "cutRestore"; id: string }
-  | { type: "loadRows"; direction: "earlier" | "later" | "latest" };
+  | { type: "loadRows"; direction: "earlier" | "later" | "latest" }
+  | ChangesAction;
 export interface Publication {
   generation: number;
   sequence: number;
@@ -265,3 +314,57 @@ export interface AgentModel {
   subscribe(callback: () => void): () => void;
   dispatch(action: Action): Promise<void>;
 }
+
+// ── Changes card (pm-panel-agentpanel/src/changes.rs) ────────────────────
+
+/** One layer an agent turn added, changed or removed. */
+export interface ChangeRow {
+  layerId: string;
+  name: string;
+  kind: "added" | "changed" | "removed";
+  /** The layer's kind (text, video, solid…). */
+  type: string;
+  /** Its swatch: a `colors.labels.*` name, as the timeline colours it. */
+  label: string;
+  /** What changed, in plain words ("Scale 100% → 110%", "Added Blur"). */
+  lines: string[];
+  /** Composition seconds it spans. */
+  from: number;
+  to: number;
+}
+/** One strip of the card's mini timeline. */
+export interface ChangeSpan {
+  layerId: string;
+  from: number;
+  to: number;
+  label: string;
+  /** The turn added or changed it: ringed in accent. */
+  changed: boolean;
+}
+/** What one agent turn changed in the project, read from history. */
+export interface ChangeCard {
+  runId: string;
+  /** The turn's undo step, as Edit ▸ Undo names it. */
+  label: string;
+  rows: ChangeRow[];
+  /** The composition's lanes, top first, as the timeline lays them out. */
+  lanes: ChangeSpan[][];
+  duration: number;
+  state: "applied" | "undone";
+  /** This turn's own Undo (or, undone, its Redo) can still be taken. */
+  canUndo: boolean;
+  canRedo: boolean;
+  /** The viewer is playing its changes, or its Before / After pass. */
+  review?: "playing" | "before" | "after" | null;
+}
+export interface Snapshot {
+  /** The Changes cards of this thread's turns, oldest first. */
+  changes?: ChangeCard[];
+}
+/** A Changes card's actions: play the edited ranges, play them Before then
+ * After, take the turn's step back or forward, and point at a row's layer
+ * on the timeline (`layerId: null`: the pointer left). */
+export type ChangesAction =
+  | { type: "playChanges" | "compareChanges" | "undoTurn" | "redoTurn"; runId: string }
+  | { type: "hoverChange"; runId: string; layerId: string | null };
+

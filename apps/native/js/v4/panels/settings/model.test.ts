@@ -206,6 +206,88 @@ test("reduced motion navigation jumps through the host contract", () => {
     { section: "agents", reduceMotion: true },
   ]);
 });
+test("a turn's Remembered row opens Project at its memory notes", () => {
+  const { model, effects } = fixture({ project: { id: "p", name: "Fixture" } });
+  model.show("project", "memory");
+  expect(model.active).toBe("project");
+  expect(effects.at(-1)).toEqual(["scroll", { section: "memory", reduceMotion: true }]);
+  model.show("general", "memory");
+  expect(effects.at(-1)).toEqual(["scroll", { section: "general", reduceMotion: true }]);
+  model.dispose();
+});
+test("opened cold from a Remembered row, Settings lands on Project's notes once the project arrives", () => {
+  // The window opens before its project is published (PMV-7 design review B2).
+  const { model, effects } = fixture();
+  model.show("project", "memory");
+  expect(model.active).toBe("general");
+  model.publish(publication({ revision: 2, project: { id: "p", name: "Fixture" } }));
+  expect(model.active).toBe("project");
+  expect(effects.at(-2)).toEqual(["scroll", { section: "memory", reduceMotion: true }]);
+  expect(effects.at(-1)).toEqual(["title", "project"]);
+  // Once shown, a later publication leaves the page where the person is.
+  model.select("general");
+  model.publish(publication({ revision: 3, project: { id: "p", name: "Fixture" } }));
+  expect(model.active).toBe("general");
+  model.dispose();
+});
+test("a Remembered row's kept notes open Settings at the first of them (S6)", () => {
+  const note = (id: string) => ({ id, kind: "fact" as const, text: id, author: "agent", resolved: false });
+  const memory = (keptNotes?: string[]) => ({
+    enabled: true,
+    entries: [note("m1"), note("m2")],
+    ...(keptNotes ? { keptNotes } : {}),
+  });
+  const { model, effects } = fixture({ project: { id: "p", name: "Fixture" }, memory: memory(["m2"]) });
+  model.show("project", "memory");
+  expect(effects.at(-1)).toEqual(["scroll", { section: "kept", reduceMotion: true }]);
+  // A kept note no longer listed (forgotten since) opens at the notes.
+  model.publish(publication({ revision: 2, project: { id: "p", name: "Fixture" }, memory: memory(["gone"]) }));
+  model.show("project", "memory");
+  expect(effects.at(-1)).toEqual(["scroll", { section: "memory", reduceMotion: true }]);
+  // Pressed again with the window open, the newly kept notes arrive after
+  // it shows, and it goes to them; the same notes again leave it be.
+  model.publish(publication({ revision: 3, project: { id: "p", name: "Fixture" }, memory: memory(["m1"]) }));
+  expect(effects.filter((e) => e[0] === "scroll").at(-1)).toEqual(["scroll", { section: "kept", reduceMotion: true }]);
+  const scrolls = effects.filter((e) => e[0] === "scroll").length;
+  model.publish(publication({ revision: 4, project: { id: "p", name: "Fixture" }, memory: memory(["m1"]) }));
+  expect(effects.filter((e) => e[0] === "scroll").length).toBe(scrolls);
+  model.dispose();
+});
+test("opened cold, the kept notes are where Settings lands once the project arrives (S6)", () => {
+  const { model, effects } = fixture();
+  model.show("project", "memory");
+  model.publish(publication({
+    revision: 2,
+    project: { id: "p", name: "Fixture" },
+    memory: { enabled: true, entries: [{ id: "m1", kind: "fact", text: "Acme", author: "agent", resolved: false }], keptNotes: ["m1"] },
+  }));
+  expect(model.active).toBe("project");
+  expect(effects.filter((e) => e[0] === "scroll").at(-1)).toEqual(["scroll", { section: "kept", reduceMotion: true }]);
+  model.dispose();
+});
+test("Forget sends a listed note to the host, and nothing else (S5)", async () => {
+  const note = { id: "m1", kind: "fact" as const, text: "Acme", author: "agent", resolved: false };
+  const { model, actions } = fixture({
+    project: { id: "p", name: "Fixture" },
+    memory: { enabled: true, entries: [note], forget: true },
+  });
+  expect(await model.perform({ type: "row", id: "memory.forget", action: "gone" })).toBe(false);
+  expect(actions).toEqual([]);
+  await model.perform({ type: "row", id: "memory.forget", action: "m1" });
+  expect(actions).toEqual([{ type: "row", id: "memory.forget", action: "m1" }]);
+  // A host that doesn't offer Forget gets none.
+  const off = fixture({ project: { id: "p", name: "Fixture" }, memory: { enabled: true, entries: [note] } });
+  expect(await off.model.perform({ type: "row", id: "memory.forget", action: "m1" })).toBe(false);
+  expect(off.actions).toEqual([]);
+});
+test("a page asked for before its project is dropped once the person picks another", () => {
+  const { model } = fixture();
+  model.show("project", "memory");
+  model.select("agents");
+  model.publish(publication({ revision: 2, project: { id: "p", name: "Fixture" } }));
+  expect(model.active).toBe("agents");
+  model.dispose();
+});
 test("Escape clears search, then closes detail, then window and restores editor focus", async () => {
   const { model, effects } = fixture({ extensions: [extension()] });
   model.show();
@@ -322,6 +404,36 @@ test("a published account row replaces the disabled catalogue row and performs i
   ).toBe(true);
   expect(actions).toEqual([
     { type: "row", id: "account.chatgpt", action: "account.connect" },
+  ]);
+});
+test("a sign-in waiting on the browser performs Cancel and Open Sign-In Page, and nothing else", async () => {
+  const { model, actions } = fixture();
+  model.publish(
+    publication({
+      revision: 2,
+      rows: [
+        {
+          id: "providers.claude",
+          section: "providers",
+          group: "Anthropic (Claude Code)",
+          label: "Sign in with Claude",
+          control: "action",
+          action: "providers.claude.cancel",
+          actionLabel: "Cancel",
+          secondaryAction: "providers.claude.open-sign-in",
+          secondaryActionLabel: "Open Sign-In Page",
+        },
+      ],
+    }),
+  );
+  for (const action of ["providers.claude.open-sign-in", "providers.claude.cancel"])
+    expect(await model.perform({ type: "row", id: "providers.claude", action })).toBe(true);
+  expect(
+    await model.perform({ type: "row", id: "providers.claude", action: "providers.claude.sign-out" }),
+  ).toBe(false);
+  expect(actions).toEqual([
+    { type: "row", id: "providers.claude", action: "providers.claude.open-sign-in" },
+    { type: "row", id: "providers.claude", action: "providers.claude.cancel" },
   ]);
 });
 test("secure input cannot be persisted or published through ordinary row writes", async () => {

@@ -1126,12 +1126,15 @@ impl Properties {
                                 "spring",
                                 "power",
                                 "linear",
+                                "customBezier",
+                                "customSpring",
                             ],
                         ),
+                        ("timing", "Timing", "auto", vec!["auto", "appear"]),
                     ] {
                         let mode = animator["mode"].as_str().unwrap_or("range");
                         if (field == "shape" && mode != "range")
-                            || (field == "easing" && mode != "stagger")
+                            || (matches!(field, "easing" | "timing") && mode != "stagger")
                         {
                             continue;
                         }
@@ -1164,6 +1167,10 @@ impl Properties {
                                     "cubicIn" => "Ease in",
                                     "backOut" => "Back out",
                                     "spring" => "Spring",
+                                    "customBezier" => "Custom Bézier",
+                                    "customSpring" => "Custom Spring",
+                                    "auto" => "Automatic",
+                                    "appear" => "Keyframe Appear",
                                     "power" => "Power",
                                     "linear" => "Linear",
                                     _ => v,
@@ -1174,8 +1181,14 @@ impl Properties {
                         rows.push(json!({"id":path,"label":label,"locked":!model.editable(&layer),"control":{"kind":"choice","binding":lease,"value":value,"options":options}}));
                     }
                     // Selector timing/range channels (non-removable).
-                    for (key, label, unit) in [
+                    use pm_eval::text_anim::{APPEAR, stagger_control, stagger_controls};
+                    let stagger = animator["mode"] == "stagger";
+                    let manual = stagger && animator["timing"] == "appear";
+                    let easing = animator["easing"].as_str().unwrap_or_default();
+                    let custom = stagger_controls(if stagger { easing } else { "" });
+                    let selectors = [
                         ("amount", "Amount", "%"),
+                        (APPEAR.key, APPEAR.label, "%"),
                         ("delay", "Start", "s"),
                         ("duration", "Duration", "s"),
                         ("stagger", "Stagger", "s"),
@@ -1185,8 +1198,11 @@ impl Properties {
                         ("smoothness", "Softness", "%"),
                         ("speed", "Speed", ""),
                         ("spread", "Spread", ""),
-                    ] {
-                        if animator["p"].get(key).is_none() {
+                    ];
+                    for (key, label, unit) in custom.iter().map(|c| (c.key, c.label, "")).chain(selectors) {
+                        if (key == "appear" && !manual) || (key == "delay" && manual)
+                            || animator["p"].get(key).is_none()
+                        {
                             continue;
                         }
                         let path = format!("ta.{id}.{key}");
@@ -1202,7 +1218,14 @@ impl Properties {
                         } else {
                             "static"
                         };
-                        let control = json!({"kind":"number","axes":[{"binding":lease,"value":super::data::wire(&state.value),"unit":unit,"step":if matches!(key,"delay"|"duration"|"stagger") {0.01} else {1.0},"precision":2}]});
+                        let step = if matches!(key, "delay" | "duration" | "stagger") { 0.01 } else { 1.0 };
+                        let mut axis = json!({"binding":lease,"value":super::data::wire(&state.value),"unit":unit,"step":step,"precision":2});
+                        if let Some(spec) = stagger_control(key) {
+                            axis["step"] = json!(spec.step);
+                            axis["min"] = json!(spec.min);
+                            axis["max"] = json!(spec.max);
+                        }
+                        let control = json!({"kind":"number","axes":[axis]});
                         let mut row = json!({"id":path,"label":label,"locked":!model.editable(&layer),"animation":animation,"control":control});
                         if let Some(expression) = self.expression(
                             model,
@@ -3743,7 +3766,7 @@ impl Properties {
             .and_then(|(path, _)| path.strip_prefix("animator."))
         {
             let (id, field) = control.rsplit_once('.').ok_or("Invalid animator field")?;
-            if !matches!(field, "unit" | "order" | "shape" | "easing") {
+            if !matches!(field, "unit" | "order" | "shape" | "easing" | "timing") {
                 return Err("Invalid animator field".into());
             }
             let layer = model.primary().ok_or("No selected layer")?.to_owned();
@@ -3761,10 +3784,8 @@ impl Properties {
                 .iter_mut()
                 .find(|a| a.get("id").and_then(pm_model::Value::as_str) == Some(id))
                 .ok_or("Animator removed")?;
-            animator
-                .as_object_mut()
-                .ok_or("Invalid animator")?
-                .insert(field, value);
+            pm_panel_inspector::text_animators::set_selector(animator, field, value)
+                .map_err(|e| e.to_string())?;
             let mut patch = pm_model::Map::new();
             patch.insert("animators", animators);
             return Ok(Request::new(
@@ -3978,6 +3999,55 @@ impl Properties {
         Ok(layer)
     }
 
+    /// Commit one handle drag as one edit. Only write changed coordinates so
+    /// the untouched handle never gains a keyframe at the playhead.
+    fn stagger_curve(
+        &self,
+        model: &mut Inspector,
+        caller: Caller,
+        intent: &Value,
+        time: f64,
+    ) -> Result<Option<Request>, String> {
+        let row = intent["row"].as_str().ok_or("Missing easing row")?;
+        let id = row.strip_prefix("animator.").and_then(|r| r.strip_suffix(".easing"))
+            .ok_or("Invalid easing row")?;
+        let layer = model.primary().ok_or("No selected layer")?.to_owned();
+        if model.selected_layers().len() != 1 || !model.editable(&layer)
+            || self.document != Some(model.document_id()) || self.selection != model.selected_layers()
+            || self.handles.get(row).map(String::as_str) != Some(intent["handle"].as_str().ok_or("Missing curve binding")?)
+        {
+            return Err("The selected animator changed or is locked".into());
+        }
+        let record = model.layer(&layer).map_err(|e| e.to_string())?;
+        let active = record.get("d").and_then(|d| d.get("animators"))
+            .and_then(pm_model::Value::as_array).into_iter().flatten().any(|a| {
+                let field = |key: &str| a.get(key).and_then(pm_model::Value::as_str);
+                field("id") == Some(id) && field("mode") == Some("stagger")
+                    && field("easing") == Some("customBezier")
+            });
+        if !active {
+            return Err("Select Custom Bézier first".into());
+        }
+        let curve: [f64; 4] = serde_json::from_value(intent["curve"].clone())
+            .map_err(|_| "Expected four curve coordinates")?;
+        let mut bindings = Vec::new();
+        let mut values = Vec::new();
+        for (spec, value) in pm_eval::text_anim::BEZIER_CONTROLS.iter().zip(curve) {
+            let path = format!("ta.{id}.{}", spec.key);
+            let binding = Binding::Property(PropertyId::new(&layer, &path));
+            let state = model.binding_state(&binding, time).map_err(|e| e.to_string())?;
+            let value = value.clamp(spec.min, spec.max);
+            if state.value.as_f64() != Some(value) {
+                bindings.push(binding);
+                values.push(pm_model::Value::Number(value));
+            }
+        }
+        if bindings.is_empty() {
+            return Ok(None);
+        }
+        model.set_many(caller, &bindings, &values, time).map(Some).map_err(|e| e.to_string())
+    }
+
     pub fn intent(
         &mut self,
         model: &mut Inspector,
@@ -3985,6 +4055,9 @@ impl Properties {
         intent: &Value,
         time: f64,
     ) -> Result<Option<Request>, String> {
+        if intent["type"] == "stagger-curve" {
+            return self.stagger_curve(model, caller, intent, time);
+        }
         if intent["type"] == "vector-action" {
             return self.vector_intent(model, caller, intent, time);
         }

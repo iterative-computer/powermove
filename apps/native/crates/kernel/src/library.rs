@@ -86,7 +86,8 @@ pub const STATIC_KEYS: [&str; 42] = [
 /// export count and asks. `autoDownloadUpdates`: Settings › General ›
 /// Download Updates Automatically. `timelineSnapping`: the timeline's magnet
 /// (View ▸ Timeline Snapping), the person's for every project.
-pub const NATIVE_KEYS: [&str; 11] = [
+/// `agentUserMcpServers`: Settings › Agents › Use My MCP Servers.
+pub const NATIVE_KEYS: [&str; 12] = [
     "keymap",
     // The extensions a studio workspace turned on (`state::switch_studio`).
     "studioExtensions",
@@ -103,6 +104,7 @@ pub const NATIVE_KEYS: [&str; 11] = [
     // Projects deleted from the Trash (Delete Forever, Empty Trash, or two
     // weeks in the Trash): their rows, out of Home; every slot is kept.
     "projectArchive",
+    "agentUserMcpServers",
 ];
 
 /// `DYNAMIC_PREFIXES` at v1.2.0.

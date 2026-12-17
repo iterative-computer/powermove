@@ -89,6 +89,119 @@ fn layers(f: &Fixture) -> usize {
         .unwrap()
         .len()
 }
+
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "requires bun run local:billing and the local Aerolite account"]
+fn local_aero_multi_turn_smoke() {
+    use pm_agents::{aero, inference, launch};
+    #[derive(Debug)]
+    struct Local(inference::Session);
+    impl inference::PowermoveAccount for Local {
+        fn session(&self) -> Option<inference::Session> {
+            Some(self.0.clone())
+        }
+    }
+    let origin = std::env::var("PM_CLOUD_ORIGIN").unwrap();
+    assert!(inference::local_origin(&origin));
+    let session = inference::Session {
+        origin,
+        token: std::env::var("PM_CLOUD_SESSION").unwrap(),
+    };
+    let f = Fixture::new();
+    let _jobs =
+        crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+            .unwrap();
+    let mut env = launch::Environment::current(f.host.profile.clone(), vec![], vec![]);
+    env.powermove = Some(Arc::new(Local(session)));
+    let tools = f.tools.automation.clone();
+    env.aero = Some(aero::Launcher(Arc::new(move |request, path, _| {
+        pm_mcp::session::aero_tools::Tools::open(
+            tools.clone(),
+            "test",
+            None,
+            path,
+            request.access,
+            None,
+        )
+        .map(|t| Box::new(t) as Box<dyn aero::Session>)
+        .map_err(|e| e.to_string())
+    })));
+    assert!(matches!(
+        inference::standing(&env),
+        inference::Standing::Ready { .. }
+    ));
+    let workspace = f._root.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    for turn in 1..=10 {
+        let run = format!("smoke-{turn}");
+        let multi = turn == 4 || turn == 8;
+        let prompt = if multi {
+            "[aero-smoke] [multi] Check the duration, then add one title."
+        } else {
+            "[aero-smoke] Add one title."
+        };
+        let handle = launch::launch(
+            &env,
+            launch::Request {
+                run: run.clone(),
+                prompt: prompt.into(),
+                provider: pm_agents::Provider::Aero,
+                model: Some("pm/anthropic/claude-opus-5-5".into()),
+                effort: Some("high".into()),
+                access: pm_agents::Access::Project,
+                approval: pm_agents::ApprovalMode::Auto,
+                computer_consent: false,
+                workspace: workspace.clone(),
+                images: vec![],
+                role: None,
+                files: vec![],
+                project: Some("test".into()),
+            },
+        )
+        .unwrap();
+        let mut calls = 0;
+        let mut steered = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "turn {turn} stalled");
+            match handle.try_event() {
+                Ok(pm_agents::Event::Completed { result, .. }) => {
+                    assert!(
+                        matches!(result, pm_agents::RunResult::Success { .. }),
+                        "{result:?}"
+                    );
+                    break;
+                }
+                Ok(pm_agents::Event::Trace { value, .. }) if value["kind"] == "tool-end" => {
+                    assert_ne!(value["isError"], true, "tool {calls} on turn {turn} failed");
+                    calls += 1;
+                    if multi && calls == 2 {
+                        let receipt = handle
+                            .send_checked(pm_agents::transport::Action::Steer {
+                                run: run.clone(),
+                                prompt: "Keep the title one second long.".into(),
+                                images: vec![],
+                            })
+                            .unwrap();
+                        steered = receipt
+                            .recv_timeout(std::time::Duration::from_secs(3))
+                            .unwrap();
+                    }
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(_) => panic!("turn {turn} closed"),
+            }
+        }
+        assert_eq!(calls, if multi { 8 } else { 1 });
+        assert_eq!(steered, multi);
+        assert_eq!(layers(&f), turn);
+        println!("Turn {turn}: {calls} tools, steer={steered}, {turn} titles");
+    }
+}
 /// What the agent panel saved is what `thread_read` returns.
 #[test]
 fn thread_tools_page_the_durable_archive() {

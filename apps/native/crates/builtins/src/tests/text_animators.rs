@@ -474,3 +474,87 @@ fn text_size_control_resizes_each_selected_layer_about_its_anchor() {
     assert_eq!(layers(), initial);
     panels.close();
 }
+
+#[test]
+fn custom_stagger_preserves_settings_and_appear_keys_across_mode_changes() {
+    let actor = setup();
+    let kernel = actor.handle();
+    let apply = |request: Request| {
+        let ack = kernel.call("synthetic", request).wait().unwrap().unwrap();
+        assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+    };
+    let inspector = || pm_panel_inspector::Inspector::new(
+        kernel.published("synthetic").unwrap(),
+        Default::default(),
+    );
+    apply(inspector().add_text_animator(Caller::native(), "t", "custom-stagger", 40.).unwrap());
+    let mut presenter = properties::Properties::default();
+    let mut edit = |label: &str, value: Option<Value>, time: f64| {
+        let mut model = inspector();
+        let snapshot = presenter.snapshot(&mut model, time, false).unwrap();
+        let section = snapshot["sections"].as_array().unwrap().iter()
+            .find(|s| s["id"] == "animators").unwrap();
+        let rows = section["animators"][0]["rows"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["label"] == label)
+            .unwrap_or_else(|| panic!("missing {label}"));
+        if label == "Ease" {
+            let options = row["control"]["options"].as_array().unwrap();
+            assert!(options.iter().any(|v| v["label"] == "Custom Bézier"));
+            assert!(options.iter().any(|v| v["label"] == "Custom Spring"));
+        }
+        if label == "Appear" {
+            assert!(!rows.iter().any(|r| r["label"] == "Start"));
+            assert_eq!(row["control"]["axes"][0]["unit"], "%");
+        }
+        if label == "Mass" {
+            assert!(!rows.iter().any(|r| r["label"] == "X1"));
+        }
+        let intent = match value {
+            Some(v) => json!({"type":"set-value","row":row["id"],"value":v}),
+            None => json!({"type":"key","row":row["id"]}),
+        };
+        let request = presenter.intent(&mut model, Caller::native(), &intent, time).unwrap().unwrap();
+        apply(request);
+    };
+
+    edit("Ease", Some(json!("customBezier")), 0.);
+    edit("Y1", Some(json!(1.35)), 0.);
+    edit("Ease", Some(json!("customSpring")), 0.);
+    edit("Mass", Some(json!(2.5)), 0.);
+    edit("Ease", Some(json!("customBezier")), 0.);
+    edit("Timing", Some(json!("appear")), 0.);
+    edit("Appear", None, 0.);
+    edit("Appear", Some(json!(100.)), 1.);
+    edit("Timing", Some(json!("auto")), 1.);
+    edit("Timing", Some(json!("appear")), 1.);
+    let a = &animators(&kernel)[0];
+    assert_eq!(a["p"]["bezierY1"]["v"], 1.35);
+    assert_eq!(a["p"]["springMass"]["v"], 2.5);
+    let keys = a["p"]["appear"]["kf"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0]["v"], 0.);
+    assert_eq!(keys[1]["v"], 100.);
+    apply(Request::new(Caller::native(), pm_kernel::HistoryCall::Undo));
+    assert_eq!(animators(&kernel)[0]["timing"], "auto");
+
+    edit("X2", None, 0.);
+    let before = animators(&kernel);
+    let mut model = inspector();
+    let snapshot = presenter.snapshot(&mut model, 1., false).unwrap();
+    let section = snapshot["sections"].as_array().unwrap().iter()
+        .find(|s| s["id"] == "animators").unwrap();
+    let ease = section["animators"][0]["rows"].as_array().unwrap().iter()
+        .find(|r| r["label"] == "Ease").unwrap();
+    let mut intent = json!({"type":"stagger-curve","row":ease["id"],
+        "handle":ease["control"]["binding"]["handle"],"curve":[0.4,-0.25,0.68,1.]});
+    let request = presenter.intent(&mut model, Caller::native(), &intent, 1.).unwrap().unwrap();
+    apply(request);
+    let after = animators(&kernel);
+    assert_eq!(after[0]["p"]["bezierX1"]["v"], 0.4);
+    assert_eq!(after[0]["p"]["bezierY1"]["v"], -0.25);
+    assert_eq!(after[0]["p"]["bezierX2"], before[0]["p"]["bezierX2"]);
+    apply(Request::new(Caller::native(), pm_kernel::HistoryCall::Undo));
+    assert_eq!(animators(&kernel), before);
+    intent["handle"] = json!("retired");
+    assert!(presenter.intent(&mut model, Caller::native(), &intent, 1.).is_err());
+}

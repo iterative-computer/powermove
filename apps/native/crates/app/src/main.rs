@@ -14,7 +14,9 @@ mod access;
 #[cfg(test)]
 #[path = "../../../vendor/gpui-ce/crates/gpui_macos/src/native_text_selection.rs"]
 mod native_text_selection;
+mod new_from_media;
 mod after_open;
+mod agent_changes;
 mod agent_coedit;
 mod agent_glow;
 mod agent_clients;
@@ -68,6 +70,7 @@ mod gizmo_layer;
 #[cfg(all(test, target_os = "macos"))]
 mod gpui_memory_tests;
 mod infinite_drag;
+mod interface_motion;
 mod interpret_sheet;
 mod interaction_work;
 mod keyframe_sheets;
@@ -116,6 +119,7 @@ mod migration_report;
 mod mixer_panel;
 mod audio_fixes;
 mod audio_graph;
+mod spring_graph;
 mod notes_panel;
 mod notifications;
 mod panel_bridge;
@@ -183,6 +187,7 @@ mod transcription;
 mod dialogue;
 mod transcripts;
 mod updates;
+mod user_mcp;
 mod whats_new_sheet;
 mod v4_compile;
 mod v4_control;
@@ -821,6 +826,7 @@ fn main() -> Result<()> {
                 entity.update(cx, |c, cx| {
                     c.apply_skimming(cx);
                     c.load_skimming(cx);
+                    crate::interface_motion::follow(cx);
                     c.load_playback(cx);
                 });
                 // Each window owns its project: MCP's slot for this window, and

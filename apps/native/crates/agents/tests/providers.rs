@@ -547,7 +547,9 @@ fn every_file(dir: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
 
 /// Item 1 (the Chief's sentinel test): with the switch on, the person's own
 /// `~/.codex/auth.json` is never opened and its tokens are never used,
-/// across launch, sign-in, a Codex refresh and sign-out.
+/// across launch, sign-in, a Codex refresh and sign-out, unless they choose
+/// Use Login. Signed out, Powermove may offer that login, from its metadata
+/// alone.
 #[test]
 fn with_the_switch_on_the_owners_codex_login_is_never_opened_or_used() {
     let _serial = serial();
@@ -580,7 +582,16 @@ fn with_the_switch_on_the_owners_codex_login_is_never_opened_or_used() {
     // Launch, sign-in, a Codex run's refresh, sign-out.
     env.codex_vars()
         .expect("launch never opens the owner's login");
-    let accounts = signed_in(&f);
+    let accounts = Accounts::new(f.env.clone(), browser(), Arc::new(|| {}));
+    accounts.refresh(Provider::Chatgpt);
+    wait(&accounts, Provider::Chatgpt, State::Disconnected);
+    assert!(
+        accounts.status(Provider::Chatgpt).importable,
+        "signed out, the owner's login is offered (its file unopened)"
+    );
+    accounts.connect(Provider::Chatgpt);
+    wait(&accounts, Provider::Chatgpt, State::Connected);
+    assert!(!accounts.status(Provider::Chatgpt).shared);
     let (mut run, replies) = codex_run_refreshing(env);
     until("the Codex run's refresh", || {
         replies.try_iter().any(|line| line.contains(r#""id": 2"#))
