@@ -1142,5 +1142,7 @@ test("a turn's edits, counted or named, are not said again as editing the compos
       effects: { ok: true, changed: true, trace: [], count: 1 } }) as Record<string, never>;
   const plain = { id: "c", kind: "tool", toolName: "apply_commands", label: "Apply commands", status: "done", output: "{}" } as Record<string, never>;
   expect(workSummary([edit("a", "Added the warm wash"), edit("b", "Added the end card"), plain])).toBe("Made 2 edits");
+  const script = { ...edit("s", ""), id: "s" } as Record<string, never>;
+  expect(workSummary([edit("a", "Added the warm wash"), edit("b", "Added the end card"), script])).toBe("Made 2 edits");
   expect(workSummary([plain])).toBe("Edited the composition");
 });

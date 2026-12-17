@@ -525,7 +525,8 @@ export function workSummary(
       case "search":
         return many("searched once", `searched ${n} times`);
       default:
-        return key;
+        // Edits already counted or named say the composition changed.
+        return key === "edited the composition" && scriptEdits.length ? "" : key;
     }
   });
   if (!parts.some(Boolean) && untouchedFailures) parts.push("changed nothing");
