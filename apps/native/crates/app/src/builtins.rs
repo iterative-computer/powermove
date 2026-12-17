@@ -887,6 +887,14 @@ impl Controller {
             for (name, args) in run {
                 self.host.borrow().send_command(&name, args);
             }
+            // Made from dropped files: they import now.
+            if !shown {
+                drop(crate::new_from_media::take(project));
+            } else if crate::new_from_media::waiting(project) {
+                self.host
+                    .borrow()
+                    .send_command("importNewProjectMedia", vec![]);
+            }
             if shown && std::mem::take(&mut self.workspace_after_open) {
                 self.host.borrow().send_command("bringWorkspace", vec![]);
             }

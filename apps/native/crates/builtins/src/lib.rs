@@ -424,7 +424,6 @@ struct Broker {
     /// The app's effect clipboard, given to each panel's inspector model.
     effect_clipboard: Mutex<EffectClipboard>,
     presets: Mutex<presets::Library>,
-    preset_sheet: Mutex<Option<Value>>,
     /// Set while the window closes: its realms' ends are not removals.
     closing: std::sync::atomic::AtomicBool,
     /// Built-in panels parked while closed (`Builtins::park`).
@@ -1525,17 +1524,6 @@ impl Builtins {
     /// Adding the effect `definition` to `layer` at `time` as the Effects
     /// panel `panel` adds one (its definitions, extensions' included): the
     /// commands of one Undo step.
-    pub fn show_preset_sheet(&self, hint: Value) {
-        *self.broker.preset_sheet.shared() = Some(hint);
-    }
-    pub fn preset_sheet(&self, hint: Value) -> Result<Ticket<Evaluation>> {
-        self.show_preset_sheet(hint);
-        match self.realm_of("fxbrowser") {
-            Ok(realm) => realm.eval("__pmBuiltin.publish()"),
-            Err(Error::Closed) => self.mount_builtin("fxbrowser"),
-            Err(e) => Err(e),
-        }
-    }
     pub fn effect_commands(
         &self,
         panel: &str,
@@ -1895,7 +1883,6 @@ impl Builtins {
             theme_request: Default::default(),
             effect_clipboard: Default::default(),
             presets: Default::default(),
-            preset_sheet: Default::default(),
             painters: Default::default(),
             chrome: Default::default(),
             closing: Default::default(),
@@ -2495,9 +2482,6 @@ impl Builtins {
         self.realm_of(panel).ok().map(|realm| realm.queue_stats())
     }
     fn needs_publication(&self, panel: &str) -> bool {
-        if panel == "fxbrowser" && self.broker.preset_sheet.shared().is_some() {
-            return true;
-        }
         let Some(entry) = self.broker.entry(panel) else {
             return true;
         };
@@ -4381,69 +4365,22 @@ impl EngineProxy for Broker {
                 entry.backend.shared().local_fields();
                 Ok(json!({"search":"effects.search", "scope":"effects.scope"}))
             }
-            "presets.takeSheet" => Ok(self.preset_sheet.shared().take().unwrap_or(Value::Null)),
             "presets.list" => Ok(json!(self.presets.shared().list())),
             "presets.action" => self.presets.shared().action(input).map_err(Error::Host),
-            "presets.choices" => {
-                let mut b = entry.backend.shared();
-                b.sync().map_err(Error::Host)?;
-                let m = b.ensure_model().map_err(|_| Error::Invalid("No open project"))?;
-                let layer = input["layer"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| m.primary().map(str::to_owned))
-                    .ok_or(Error::Invalid("Select a layer"))?;
-                m.preset_choices(&layer)
-                    .map(|v| data::wire(&v))
-                    .map_err(|e| Error::Host(e.to_string()))
-            }
-            "presets.save" => {
-                let mut b = entry.backend.shared();
-                b.sync().map_err(Error::Host)?;
-                let time = b.native.facts["time"].as_f64().unwrap_or(0.);
-                let m = b.ensure_model().map_err(|_| Error::Invalid("No open project"))?;
-                let layer = input["layer"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| m.primary().map(str::to_owned))
-                    .ok_or(Error::Invalid("Select a layer"))?;
-                let strings = |key: &str| {
-                    input[key]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect::<Vec<_>>()
-                };
-                let saved = m
-                    .capture_preset_parameters(
-                        &layer,
-                        input["name"].as_str().unwrap_or(""),
-                        &strings("effects"),
-                        &strings("properties"),
-                        input
-                            .get("parameters")
-                            .map(|_| strings("parameters"))
-                            .as_deref(),
-                        input["animated"] == true,
-                        time,
-                    )
-                    .map_err(|e| Error::Host(e.to_string()))?;
-                let saved = data::wire(&saved);
-                self.presets.shared().save(&saved).map_err(Error::Host)?;
-                Ok(saved)
-            }
             "effects.registry" => {
                 let mut registry = entry.backend.shared().registry();
                 let presets = self.presets.shared().list();
                 entry.backend.shared().presets = presets.clone();
-                for p in presets {
+                for p in &presets {
                     registry["items"].as_array_mut().unwrap().push(json!({"id":format!("preset:{}",p["id"].as_str().unwrap()),"label":p["name"],"group":"My Presets","kind":"preset","installed":true}));
                 }
-                registry["groups"]
-                    .as_array_mut()
-                    .unwrap()
-                    .insert(0, json!("My Presets"));
+                // Presets saved by earlier versions; none can be made now.
+                if !presets.is_empty() {
+                    registry["groups"]
+                        .as_array_mut()
+                        .unwrap()
+                        .insert(0, json!("My Presets"));
+                }
                 Ok(registry)
             }
             "effects.target" => entry.backend.shared().target().map_err(Error::Host),
