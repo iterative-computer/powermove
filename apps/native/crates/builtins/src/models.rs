@@ -3515,6 +3515,7 @@ fn profile_key(key: &str) -> bool {
             | "openProjectsIn"
             | "shareUsageData"
             | "autoDownloadUpdates"
+            | "agentUserMcpServers"
     )
 }
 
