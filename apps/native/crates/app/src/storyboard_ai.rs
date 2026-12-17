@@ -815,7 +815,7 @@ fn agent_standing(f: &Facts<'_>) -> Option<(String, Option<(&'static str, &'stat
 
 /// The Images section: the image models that can run, under the account
 /// that makes them (Powermove's catalogue, then a ChatGPT sign-in), then
-/// the ones that can't, greyed under one faint heading for each reason.
+/// the ones that can't, greyed, with one faint reason under each group.
 fn image_rows(images: &Images, chatgpt: Option<&str>, chosen: &str) -> (Vec<Value>, Vec<String>) {
     let mut ready: Vec<(String, String, &str)> = Vec::new();
     let mut held: Vec<(String, Vec<(String, String, &str)>)> = Vec::new();
@@ -860,13 +860,16 @@ fn image_rows(images: &Images, chatgpt: Option<&str>, chosen: &str) -> (Vec<Valu
             values.push(format!("image:{id}"));
         }
     }
+    // A reason over nothing stands alone; under models it can't run, it
+    // stands below them, each row first with its hint under it.
     for (reason, entries) in held {
-        rows.push(json!({"kind": "heading", "label": reason, "disabled": true}));
-        values.push(String::new());
-        for (id, name, mark) in entries {
-            rows.push(json!({"kind": "model", "label": name, "checked": id == chosen, "disabled": true, "icon": format!("provider.{mark}")}));
+        let lone = entries.is_empty();
+        for (n, (id, name, mark)) in entries.into_iter().enumerate() {
+            rows.push(json!({"kind": "model", "label": name, "checked": id == chosen, "disabled": true, "group": n == 0, "icon": format!("provider.{mark}")}));
             values.push(format!("image:{id}"));
         }
+        rows.push(json!({"kind": "heading", "label": reason, "disabled": true, "hint": !lone}));
+        values.push(String::new());
     }
     (rows, values)
 }
@@ -1311,8 +1314,8 @@ mod tests {
                 "Aero", "Claude Code", "Codex",
                 "Project Agent · Powermove", "GPT-6.3 Astra", "Claude Opus 5.5",
                 "Images · Powermove", "GPT Image 2.6 Sunburst", "GPT Image 2.6 Flare",
-                "Nano Banana isn’t set up on Powermove yet.", "Nano Banana Pro", "Nano Banana 3",
-                "Sign in to ChatGPT in Settings › Providers", "ChatGPT",
+                "Nano Banana Pro", "Nano Banana 3", "Nano Banana isn’t set up on Powermove yet.",
+                "ChatGPT", "Sign in to ChatGPT in Settings › Providers",
                 "Providers…",
             ]
         );
@@ -1354,7 +1357,7 @@ mod tests {
             [
                 "Images · Powermove", "GPT Image 2.6 Sunburst", "GPT Image 2.6 Flare",
                 "Images · ChatGPT", "ChatGPT",
-                "Nano Banana isn’t set up on Powermove yet.", "Nano Banana Pro", "Nano Banana 3",
+                "Nano Banana Pro", "Nano Banana 3", "Nano Banana isn’t set up on Powermove yet.",
                 "Providers…",
             ],
             "the images the person has, whatever the agent's state"
@@ -1408,7 +1411,11 @@ mod tests {
             let Maker::Blocked(why) = makers.maker(id) else { panic!("{id} can't make images") };
             assert!(makers.says(&why), "the picker says why, so the canvas needn't: {why}");
             let rows = image_rows(&images, chatgpt, id).0;
-            assert!(rows.iter().any(|r| r["kind"] == "heading" && r["label"] == why.as_str()), "{why}: {rows:?}");
+            let at = rows.iter().position(|r| r["kind"] == "heading" && r["label"] == why.as_str());
+            let at = at.unwrap_or_else(|| panic!("{why}: {rows:?}"));
+            if at > 0 && rows[at - 1]["kind"] == "model" && rows[at - 1]["disabled"] == true {
+                assert_eq!(rows[at]["hint"], true, "a reason under its models stands with them: {why}");
+            }
         }
         let Maker::Blocked(why) = listed.maker("retired-model") else { panic!("a retired model can't make images") };
         assert!(!listed.says(&why), "one the picker doesn't list, the canvas says why");

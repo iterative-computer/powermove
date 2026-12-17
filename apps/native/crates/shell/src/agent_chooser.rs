@@ -54,6 +54,12 @@ pub struct Row {
     pub default: bool,
     pub disabled: bool,
     pub stays: bool,
+    /// A model row that starts a group of its own: a hairline stands
+    /// above it, as above a heading.
+    pub group: bool,
+    /// A heading that says why the model above it can't run: it stands
+    /// under that row, with no hairline between them.
+    pub hint: bool,
 }
 
 /// `[[label, value], …]` as the panel sends the usage monitor.
@@ -103,6 +109,8 @@ impl Spec {
                         default: o["default"] == true,
                         disabled: o["disabled"] == true,
                         stays: o["stays"] == true,
+                        group: o["group"] == true,
+                        hint: o["hint"] == true,
                     })
                     .collect()
             })
@@ -129,8 +137,14 @@ impl Spec {
         let query = query.trim().to_lowercase();
         let mut out = vec![];
         let mut heading: Option<usize> = None;
+        let mut model_listed = false;
         for (i, row) in self.rows.iter().enumerate() {
             match row.part {
+                Some(Part::Heading) if row.hint => {
+                    if query.is_empty() || model_listed {
+                        out.push(i);
+                    }
+                }
                 Some(Part::Heading) => {
                     heading = Some(i);
                     if row.disabled && query.is_empty() {
@@ -138,11 +152,15 @@ impl Spec {
                         heading = None;
                     }
                 }
-                Some(Part::Model)
-                    if query.is_empty() || row.label.to_lowercase().contains(&query) =>
-                {
-                    out.extend(heading.take());
-                    out.push(i);
+                Some(Part::Model) => {
+                    if row.group {
+                        heading = None;
+                    }
+                    model_listed = query.is_empty() || row.label.to_lowercase().contains(&query);
+                    if model_listed {
+                        out.extend(heading.take());
+                        out.push(i);
+                    }
                 }
                 _ => {}
             }
@@ -1277,9 +1295,25 @@ fn build_list(state: &Rc<RefCell<State>>) -> f64 {
     let check = t.metrics.symbol_inline as f64;
     for (place_at, i) in listed.into_iter().enumerate() {
         let row = &spec.rows[i];
+        let ruled = match row.part {
+            Some(Part::Heading) => !row.hint,
+            Some(Part::Model) => row.group,
+            _ => false,
+        };
+        // Each account after the first starts after a gap with a hairline.
+        if ruled && place_at > 0 && row.part == Some(Part::Model) {
+            list.addSubview(&rule(
+                NSRect::new(
+                    NSPoint::new(0., y + ((shape.gap - shape.line) / 2.).floor()),
+                    NSSize::new(width, shape.line),
+                ),
+                &t,
+                mtm,
+            ));
+            y += shape.gap;
+        }
         if row.part == Some(Part::Heading) {
-            // Each account after the first starts after a gap with a hairline.
-            if place_at > 0 {
+            if ruled && place_at > 0 {
                 list.addSubview(&rule(
                     NSRect::new(
                         NSPoint::new(0., y + ((shape.gap - shape.line) / 2.).floor()),
@@ -1724,6 +1758,29 @@ mod tests {
         spec.rows
             .extend((0..12).map(|n| row(Part::Model, &format!("M{n}"))));
         assert_eq!(spec.numbered("").len(), 9);
+    }
+    #[test]
+    fn a_model_that_cant_run_stands_first_with_its_reason_under_it() {
+        let spec = Spec {
+            rows: vec![
+                row(Part::Heading, "Images · Powermove"),
+                row(Part::Model, "GPT Image"),
+                Row {
+                    disabled: true,
+                    group: true,
+                    ..row(Part::Model, "ChatGPT")
+                },
+                Row {
+                    disabled: true,
+                    hint: true,
+                    ..row(Part::Heading, "Sign in to ChatGPT")
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(spec.listed(""), vec![0, 1, 2, 3]);
+        assert_eq!(spec.listed("chat"), vec![2, 3], "no other account's heading over it");
+        assert_eq!(spec.listed("image"), vec![0, 1], "its reason goes with it");
     }
     #[test]
     fn a_choice_in_the_same_harness_keeps_the_list_place_and_a_harness_switch_does_not() {
