@@ -373,6 +373,7 @@ pub struct Options {
     pub report: Option<Report>,
     pub retry_of: Option<String>,
     pub before_open: Option<BeforeOpen>,
+    pub user_mcp: crate::user_mcp::Loaded,
     /// The newest images the session keeps besides the running turn's.
     pub image_window: pm_aero_core::ImageWindow,
 }
@@ -390,6 +391,7 @@ impl Options {
             report: None,
             retry_of: None,
             before_open: None,
+            user_mcp: Default::default(),
             image_window: images::WINDOW,
         }
     }
@@ -1180,6 +1182,7 @@ fn drive(
                     halt: &halted,
                     paused: &paused_check,
                     model: &model,
+                    user_mcp: &options.user_mcp,
                     stream: &stream_tx,
                     approve: &mut approve_with_detail,
                     ask_user: &mut ask_user,

@@ -199,12 +199,20 @@ pub struct Environment {
     /// Prefix of this app's own Keychain services (its bundle id), so each
     /// build keeps its own items.
     pub keychain_prefix: String,
-    /// Settings › Agents › Use My MCP Servers: while it's on, Codex and
-    /// Claude runs also get the MCP servers the person set up in those apps.
+    /// Settings › Agents › Use My MCP Servers: while it's on, Codex, Claude
+    /// and Aero can use the person's MCP servers.
     /// Off by default.
     pub user_mcp: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl Environment {
+    pub(crate) fn user_servers(&self, provider: Provider, access: Access) -> crate::user_mcp::Loaded {
+        if self.user_mcp.load(std::sync::atomic::Ordering::Acquire) {
+            crate::user_mcp::load(provider, access, &self.vars).without_failed(provider)
+        } else {
+            Default::default()
+        }
+    }
+
     /// Reads this process. Safe mode would drop the run's own MCP server.
     pub fn current(profile: PathBuf, tools: Vec<String>, composition_tools: Vec<String>) -> Self {
         let executable = std::env::current_exe().unwrap_or_default();
@@ -594,20 +602,13 @@ pub fn launch_prepared(
         };
         options.retry_of = retry_of;
         options.before_open = before_aero_open;
+        options.user_mcp = environment.user_servers(request.provider, request.access);
         let handle = crate::aero::start(request, id, scope, options, move |path| {
             open(&authority, path, &token)
         });
         return Ok(handle.hold(grant));
     }
-    let loaded = if environment
-        .user_mcp
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        crate::user_mcp::load(request.provider, request.access, &environment.vars)
-            .without_failed(request.provider)
-    } else {
-        Default::default()
-    };
+    let loaded = environment.user_servers(request.provider, request.access);
     let warnings = loaded
         .warnings
         .iter()
