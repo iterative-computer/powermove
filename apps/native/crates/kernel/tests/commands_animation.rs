@@ -325,7 +325,7 @@ fn the_old_refusals_apply() {
     assert_eq!(e.to_string(), "Layer “Locked” is locked");
     let e = refused(&mut s, set("s1", "nonsense", 1.0, 0.0), Origin::Interface);
     assert_eq!(e.to_string(), "Property “nonsense” was not found on “Box”");
-    // Hand-edit markers: preserved by default for everyone, always for
+    // Static hand edits: preserved by default for everyone, always for
     // extensions; humans and agents may explicitly overwrite.
     assert!(matches!(
         refused(
@@ -939,13 +939,55 @@ fn custom_ease_uses_facing_handles_after_sorting_with_or_without_ids() {
 }
 
 #[test]
+fn agents_can_replace_merge_and_clear_keys_on_hand_edited_channels() {
+    for origin in [Origin::Agent, Origin::Mcp] {
+        let mut s = store();
+        assert!(matches!(
+            refused(
+                &mut s,
+                replace_keys("locked", "opacity", vec![], true),
+                origin
+            ),
+            CommandError::Locked { .. }
+        ));
+        let mut first = SetProperty::new("marked", "opacity", 5., 0.);
+        first.mode = KeyMode::Keyframe;
+        s.execute(PropertyCommand::Set(first).into(), origin)
+            .unwrap();
+        let edit = |time, value, replace| {
+            replace_keys(
+                "marked",
+                "opacity",
+                vec![KeyframeSpec::new(time, value)],
+                replace,
+            )
+        };
+        s.execute(edit(0., 10., true), origin).unwrap();
+        s.execute(edit(1., 90., false), origin).unwrap();
+        s.execute(set("marked", "opacity", 60., 1.), origin)
+            .unwrap();
+        let track = keys(&s, "marked", "opacity");
+        assert_eq!(track.len(), 2);
+        assert_eq!(num(&track[0], &["v"]), 10.);
+        assert_eq!(num(&track[1], &["v"]), 60.);
+        s.execute(replace_keys("marked", "opacity", vec![], true), origin)
+            .unwrap();
+        assert!(keys(&s, "marked", "opacity").is_empty());
+        assert!(matches!(
+            refused(&mut s, set("marked", "opacity", 1., 0.), origin),
+            CommandError::PreservedHandEdit { .. }
+        ));
+    }
+}
+
+#[test]
 fn custom_ease_merges_into_existing_keys_and_respects_hand_edits() {
     let mut s = store();
     let mut key = KeyframeSpec::new(0., 0.);
     key.ease = Some(EaseSpec::Curve([0.2, 0.8, 0.75, 1.]));
     let protected = replace_keys("marked", "opacity", vec![key.clone()], false);
     assert!(matches!(
-        refused(&mut s, protected, Origin::Mcp),
+        refused(&mut s, protected, Origin::Extension),
         CommandError::PreservedHandEdit { .. }
     ));
     let merge = replace_keys("anim", "opacity", vec![key.clone()], false);

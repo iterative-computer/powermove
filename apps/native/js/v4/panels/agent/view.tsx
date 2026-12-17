@@ -127,11 +127,6 @@ const strong: Style = {
   fontSize: t("typography.title"),
   fontWeight: t("typography.semibold_weight"),
 };
-/** What the person asked, as its turn's heading. */
-const heading: Style = {
-  ...reading,
-  fontWeight: t("typography.display_weight"),
-};
 const citationChip: Style = {
   fontSize: t("typography.minimum"),
   color: t("colors.secondary"),
@@ -658,7 +653,8 @@ const Prose = memo(function Prose({
 }) {
   // As v1 reads: paragraphs apart, a list's items close together.
   const groups: Block[][] = [];
-  for (const block of markdown(text)) {
+  const literal = code || source?.metadata.userMessage === true;
+  for (const block of literal ? [] : markdown(text)) {
     const last = groups.at(-1);
     if (block.kind === "li" && last?.[0]?.kind === "li") last.push(block);
     else groups.push([block]);
@@ -673,10 +669,10 @@ const Prose = memo(function Prose({
         ...(source ? { ...target, position: "relative" } : {}),
       }}
     >
-      {code ? (
+      {literal ? (
         <text
           metadata={{ quoteText: text }}
-          data-pm-variant="code"
+          data-pm-variant={code ? "code" : undefined}
           style={style}
         >
           {breakable(text)}
@@ -1929,21 +1925,19 @@ function UserMessageView({
   retry?: () => void;
   /** Its failure is the error card right after it, which has Try Again. */
   told?: boolean;
-  /** A hairline over it: an earlier turn stands above. */
+  /** Leave a little space between turns. */
   divided?: boolean;
 }) {
   const text = str(m.value.text);
   const files = Array.isArray(m.value.attachments) ? m.value.attachments : [];
   const citations = Array.isArray(m.value.citations) ? m.value.citations : [];
-  // One "Steering" while it goes in: the run hasn't answered it yet
-  // (`pending`), or the host hasn't heard whether the run took it.
-  const steering = pending || m.value.delivery === "steering";
   const delivery =
     m.value.delivery === "failed" && !told
       ? "Couldn’t send"
       : m.value.delivery === "resent"
         ? "Sent again"
         : null;
+  const steering = !delivery && (pending || m.value.delivery === "steering");
   const status = delivery ?? (steering ? "Steering" : null);
   const shown =
     text ||
@@ -1955,25 +1949,29 @@ function UserMessageView({
       role="listitem"
       label={status ? `You said: ${shown} (${status})` : `You said: ${shown}`}
       metadata={{ rowId: m.rowId }}
-      // What the person asked heads its turn: the turn's title, in the
-      // reading column, set apart from the turn before by a hairline.
       style={{
-        ...column,
-        ...(divided
-          ? {
-              borderTopWidth: t("metrics.border"),
-              borderColor: t("colors.hairline"),
-              paddingTop: t("metrics.agent_gap"),
-            }
-          : {}),
+        ...row,
+        justifyContent: "end",
+        paddingLeft: t("metrics.section_gap"),
+        ...(divided ? { paddingTop: t("metrics.gap") } : {}),
       }}
     >
-      <div style={{ ...column, ...shrink, gap: t("metrics.gap") }}>
+      <div
+        style={{
+          ...column,
+          ...shrink,
+          background: t("colors.field"),
+          borderRadius: t("metrics.panel_radius"),
+          padding: t("space.sm"),
+          gap: t("metrics.gap"),
+        }}
+      >
         {files.length > 0 && (
           <div
             style={{
               ...row,
               flexWrap: "wrap",
+              justifyContent: "end",
               gap: t("metrics.gap"),
             }}
           >
@@ -2000,10 +1998,10 @@ function UserMessageView({
                 </div>
               );
             })}
-            {text && <QuoteSource id={m.rowId} text={text} style={heading} userMessage />}
-            {steering && !delivery && (
-              <text role="status" label="Steering" style={faint}>
-                Steering
+            {text && <QuoteSource id={m.rowId} text={text} userMessage />}
+            {steering && (
+              <text role="status" label="Not read yet" style={faint}>
+                Not read yet
               </text>
             )}
             {delivery &&
@@ -2021,80 +2019,10 @@ function UserMessageView({
     </div>
   );
 }
-/**
- * A direction given while the agent works: it joins the work where it was
- * said, as a quiet line in the steps' column, never a second message. Until
- * the run shows anything after it, it says the agent hasn't read it yet.
- */
-function DirectionView({
-  m,
-  pending,
-  retry,
-}: {
-  key?: string | number;
-  m: Message;
-  pending?: boolean;
-  retry?: () => void;
-}) {
-  const text = str(m.value.text);
-  const files = Array.isArray(m.value.attachments) ? m.value.attachments.length : 0;
-  const shown =
-    text || `Attached ${files} file${files === 1 ? "" : "s"}`;
-  const failed = m.value.delivery === "failed";
-  const waiting = !failed && (pending || m.value.delivery === "steering");
-  const status = failed
-    ? "Couldn’t send"
-    : waiting
-      ? "Not read yet"
-      : m.value.delivery === "resent"
-        ? "Sent again"
-        : null;
-  return (
-    <div
-      role="listitem"
-      label={`You said: ${shown}${failed ? " (Couldn’t send)" : waiting ? " (Steering)" : ""}`}
-      metadata={{ rowId: m.rowId }}
-      style={{ ...column, paddingTop: t("space.xs"), paddingBottom: t("space.xs") }}
-    >
-      <div style={{ ...row, alignItems: "start", minHeight: t("metrics.row") }}>
-        <div style={{ ...glyphColumn, height: t("metrics.row") }}>
-          <div
-            metadata={{ symbol: "arrow.turn.down.right" }}
-            style={{
-              color: t(failed ? "colors.muted" : "colors.accent_text"),
-              symbolSize: t("metrics.symbol_inline"),
-            }}
-          />
-        </div>
-        <div style={{ ...column, ...shrink, flexGrow: 1, gap: t("space.xs"), paddingRight: t("metrics.gap") }}>
-          <QuoteSource id={m.rowId} text={shown} userMessage />
-          {status && (
-            <div style={{ ...row, gap: t("metrics.gap") }}>
-              <text
-                role="status"
-                label={status}
-                style={{ ...faint, whiteSpace: "nowrap" }}
-              >
-                {status}
-              </text>
-              {failed && retry && (
-                <QueueAction label="Send Again" title="Send it again" onClick={retry} />
-              )}
-            </div>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-const Direction = memo(
-  DirectionView,
-  (a, b) => a.pending === b.pending && a.retry === b.retry && JSON.stringify(a.m) === JSON.stringify(b.m),
-);
 const UserMessage = memo(
   UserMessageView,
   (a, b) =>
-    a.pending === b.pending && a.retry === b.retry && a.told === b.told &&
+    a.pending === b.pending && a.retry === b.retry && a.told === b.told && a.divided === b.divided &&
     JSON.stringify(a.m) === JSON.stringify(b.m),
 );
 const MEDIA_KIND: Record<string, string> = {
@@ -3755,7 +3683,7 @@ function Conversation({
       told.add(m.rowId);
   });
   const lastWork = list.filter((e) => e.kind === "work").at(-1)?.key;
-  // Every turn after the first stands under a hairline.
+  // Leave space above follow-up prompts.
   const firstPrompt = list.find(
     (e) => e.kind === "message" && e.message.role === "user" && !e.message.steering,
   )?.key;
@@ -3893,14 +3821,7 @@ function Conversation({
     return e.kind === "message" ? item(e.message, e.pending === true, e.key !== firstPrompt) : null;
   };
   const item = (m: Message, pending = false, divided = false) =>
-    m.role === "user" && m.steering ? (
-      <Direction key={m.key} m={m} pending={pending}
-        retry={m.value.delivery === "failed" && resend &&
-          (str(m.value.text).trim() || Array.isArray(m.value.attachments) && m.value.attachments.length)
-          ? () => resend(m.rowId, str(m.value.text))
-          : undefined}
-      />
-    ) : m.role === "user" ? (
+    m.role === "user" ? (
       <UserMessage key={m.key} m={m} send={send} pending={pending}
         told={told.has(m.rowId)} divided={divided}
         retry={m.value.delivery !== "failed" || told.has(m.rowId)

@@ -73,13 +73,19 @@ test("a row says what changed and where", () => {
 test("the whole card plays, compares, undoes and points at its rows' layers", async () => {
   const { root, actions } = await show(states.changes!());
   expect(has(root, "2 changes, one undo step, Warm the opening")).toBe(true);
+  const disclosure = byLabel(root, "2 changes");
+  expect(disclosure.props["aria-expanded"]).toBe(false);
+  expect(texts(root)).not.toContain("Added");
+  expect(has(root, "Play Changes")).toBe(false);
+  await root.drive(disclosure.id, "click");
+  expect(byLabel(root, "2 changes").props["aria-expanded"]).toBe(true);
   // At a 310 pt dock every word reads whole: each layer's name and range,
   // what it changed on its own line under it. No header, glyph or picture
   // of the timeline: the reply names the step, Undo takes it back, and a
   // row under the pointer rings its layer on the real timeline.
   for (const line of ["Warm wash", "0:00–0:03", "Added\u00a0· Blur", "Added"])
     expect(texts(root)).toContain(line);
-  expect(texts(root)).not.toContain("2 changes");
+
   expect(nodes(root).some((n: any) => n.props.role === "img")).toBe(false);
   expect(nodes(root).some((n: any) => n.props.metadata?.symbol === "square.3.layers.3d")).toBe(false);
   expect(nodes(root).some((n: any) => n.props.style?.borderColor?.token === "colors.accent")).toBe(false);
@@ -153,6 +159,9 @@ test("a stopped turn whose edits are still in the project offers one Undo, the c
   const { root } = await show(p);
   expect(has(root, "Resume")).toBe(true);
   const undos = nodes(root).flatMap((n: any) => (/^Undo( It)?$/.test(String(n.props.label)) ? [n.props.label] : []));
-  expect(undos).toEqual(["Undo"]);
+  expect(undos).toEqual([]);
+  const disclosure = nodes(root).find((n) => /^\d+ changes?$/.test(String(n.props.label)))!;
+  await root.drive(disclosure.id, "click");
+  expect(has(root, "Undo")).toBe(true);
   root.dispose();
 });

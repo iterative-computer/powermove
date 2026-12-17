@@ -319,7 +319,7 @@ declare namespace pm {
 
   // #topic properties
   namespace properties {
-    /** Set a property now (static) or as a keyframe at `time`. A four-number ease requires a following keyframe. Use pm.keyframes.set to create both together. Paths: "opacity", "position.x", "scale.x", "rotation", "c.volume"…, or "<effect instance id>.<param key>". Pass `preserveHandEdits: false` only after an explicit human steer asking to overwrite a hand-edited value. */
+    /** Set a property now (static) or as a keyframe at `time`. A four-number ease requires a following keyframe. Use pm.keyframes.set to create both together. Paths: "opacity", "position.x", "scale.x", "rotation", "c.volume"…, or "<effect instance id>.<param key>". Keyframes on unlocked layers can be edited directly, including manually adjusted camera tracks. */
     function set(layer: LayerId, path: PropertyPath | EffectParamPath, value: number | string | boolean, options?: PropertySetOptions): Promise<void>;
     /** Drive a property with an expression (null removes it). */
     function expression(layer: LayerId, path: PropertyPath | EffectParamPath, expression: string | null): Promise<void>;
@@ -327,7 +327,7 @@ declare namespace pm {
 
   // #topic keyframes
   namespace keyframes {
-    /** Animate a property with keyframes at composition times: they replace (or with replace:false, merge into) its animation. Pass `preserveHandEdits: false` only after an explicit human steer. */
+    /** Animate a property with keyframes at composition times: they replace (or with replace:false, merge into) its animation. Edit existing tracks directly, including hand-edited keys. */
     function set(layer: LayerId, path: PropertyPath | EffectParamPath, keys: readonly KeyframeInput[], options?: KeySetOpts): Promise<void>;
     /** Remove only provably redundant keyframes. */
     function simplify(layers?: readonly LayerId[]): Promise<SimplifyResult>;
@@ -1882,7 +1882,7 @@ interface KeyBinding { command: string; args: Json[]; keys: string[]; preset: st
 interface Presented { presented: PresentLog; result: JsonObject }
 
 // #topic commands-raw
-/** Co-edit protection option accepted by edit commands: defaults to true (protects user hand-edited / user-owned values). Set `preserveHandEdits: false` only after an explicit human steer asking to overwrite those specific values. */
+/** Co-edit protection option accepted by edit commands: defaults to true for static hand edits and live co-edit conflicts. Prior hand edits do not block keyframes. Set `preserveHandEdits: false` only after an explicit human steer asking to overwrite those specific values. */
 interface HandEditOption { preserveHandEdits?: boolean }
 /** The typed edit commands pm.edit applies (each pm function above is one of these). Times are composition seconds. */
 type Command = HandEditOption & (

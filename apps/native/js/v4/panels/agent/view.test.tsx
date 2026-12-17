@@ -131,7 +131,7 @@ test("a direction going in reads Steering once, however both say so", async () =
   expect(has(root, "You said: Make the headline (Steering)")).toBe(true);
   root.dispose();
 });
-test("what the person asked heads its turn: no bubble, the reading column, a hairline over each later turn", async () => {
+test("sent prompts stay in right-aligned chat bubbles before, during and after a run", async () => {
   const { root } = mount();
   const p = states.selected();
   const first = p.snapshot.rows.items[0]!;
@@ -148,16 +148,31 @@ test("what the person asked heads its turn: no bubble, the reading column, a hai
       const message = byLabel(root, label);
       const content = node(root, (n) => n.id === message.children[0]);
       const words = node(root, (n) => n.id === content.children[0]);
-      expect(outer(label)).not.toHaveProperty("justifyContent");
+      expect(outer(label)).toMatchObject({ justifyContent: "end" });
+      expect(content.props.style).toMatchObject({
+        background: { token: "colors.field" },
+        borderRadius: { token: "metrics.panel_radius" },
+      });
       expect(words.props.style).not.toHaveProperty("background");
-      expect(words.props.style).not.toHaveProperty("borderRadius");
     }
-    expect(outer("You said: Make the headline")).not.toHaveProperty("borderTopWidth");
-    expect(outer("You said: Then the subtitle")).toMatchObject({
-      borderTopWidth: { token: "metrics.border" },
-      borderColor: { token: "colors.hairline" },
-    });
   }
+  root.dispose();
+});
+
+test("a mid-turn prompt keeps its exact text and opens its own attachment", async () => {
+  const { root } = mount();
+  const text = "# Display\nUse **this** motion";
+  const file = { id: "screen", name: "Screen.png", type: "image/png", thumbnail: "screen-thumb" };
+  const p = withRows([{
+    id: "history:direction", commandId: "direction", chosen: {}, open: false,
+    value: { role: "user", text, steering: true, attachments: [file] },
+  }]);
+  p.snapshot.runId = "run";
+  const actions: Action[] = [];
+  await root.render(<AgentView publication={p} send={(a) => actions.push(a)} />);
+  expect(node(root, (n) => n.props.metadata?.quoteText === text)).toBeDefined();
+  await root.drive(byLabel(root, "Open Screen.png").id, "click");
+  expect(actions).toEqual([{ type: "openAttachment", id: file.id }]);
   root.dispose();
 });
 
@@ -2052,6 +2067,8 @@ test(`${method} paints the user bubble and Stop in the first frame`, async () =>
   const { root, commits } = mount();
   const p = fixture();
   p.snapshot.draft.text = "Older draft";
+  const file = { id: "display", name: "Display.png", type: "image/png", thumbnail: "display-thumb", payloadAvailable: true };
+  p.snapshot.attachments = [file];
   p.snapshot.draft.sent = 0;
   p.snapshot.sendable = true;
   const actions: Action[] = [];
@@ -2070,6 +2087,7 @@ test(`${method} paints the user bubble and Stop in the first frame`, async () =>
   else await root.drive(byId(root, "agent-send").id, "click", detail);
   const nodes = Object.values(replay(commits)[firstFrame].nodes) as any[];
   expect(nodes.filter((n) => n.props.label === "You said: First message")).toHaveLength(1);
+  expect(nodes.filter((n) => n.props.resource === file.thumbnail)).toHaveLength(1);
   expect(nodes.some((n) => n.props.id === "agent-stop")).toBe(true);
   expect(nodes.some((n) => n.props.id === "agent-send")).toBe(false);
   expect(nodes.some((n) => n.text === "Make your next move")).toBe(false);
@@ -2087,14 +2105,17 @@ test(`${method} paints the user bubble and Stop in the first frame`, async () =>
   p.snapshot.draft.sent = 1;
   p.snapshot.sendable = false;
   p.snapshot.runId = "run";
+  p.snapshot.attachments = [];
   p.snapshot.rows = { count: 1, range: [0, 1], items: [{
     id: "history:message-0", commandId: "history:message-0", chosen: {}, open: false,
-    value: { role: "user", text: "First message" },
+    value: { role: "user", text: "First message", attachments: [file] },
   }] };
   finish();
   await pending;
   await render();
   expect(byLabel(root, "You said: First message").id).toBe(bubble);
+  await root.drive(byLabel(root, "Open Display.png").id, "click");
+  expect(actions.at(-1)).toEqual({ type: "openAttachment", id: file.id });
   // The turn's pill waits out its first 400 ms; no row stands in for it.
   expect(has(root, "Working for 0s")).toBe(false);
   expect(root.inspect().nodes.some((n) => n.props.id === "agent-status-pill")).toBe(false);
