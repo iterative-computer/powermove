@@ -616,7 +616,7 @@ impl StudioService {
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         let mut instant_cycles = matches!(tier, Tier::Final { .. })
             && denoise == Denoise::Oidn
-            && quality.is_some_and(|q| q.denoise && !q.fast_denoise && q.half_resolution_guides)
+            && quality.is_some_and(|q| q.denoise && !q.fast_denoise && q.half_resolution_guides && !q.unhurried())
             && input.view.orthographic_span.is_none()
             && request.width % 16 == 0
             && request.width >= 128
@@ -626,7 +626,7 @@ impl StudioService {
         let instant_cycles = false;
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         let mut instant_export = matches!(tier, Tier::Final { .. })
-            && quality.is_some_and(|q| q.denoise && q.half_resolution_guides)
+            && quality.is_some_and(|q| q.denoise && q.half_resolution_guides && !q.unhurried())
             && input.view.orthographic_span.is_none()
             && request.width >= 128
             && request.height >= 72

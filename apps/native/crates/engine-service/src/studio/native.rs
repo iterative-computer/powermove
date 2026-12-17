@@ -1083,6 +1083,14 @@ impl SceneSource for DocumentSource {
             None => pm_scene3d::quality::preset("production"),
         }
         .map_err(|e| e.to_string())?;
+        let min_samples = q["minSamples"].as_u64().unwrap() as u32;
+        let max_samples = q["maxSamples"].as_u64().unwrap() as u32;
+        let noise_threshold = q["noiseThreshold"].as_f64().unwrap() as f32;
+        let fast_denoise = q["preset"] == "draft";
+        let explicit_full = matches!(q["preset"].as_str(), Some("final" | "cinema"))
+            || (!fast_denoise
+                && (min_samples >= 32
+                    || (max_samples >= 256 && noise_threshold <= 0.03)));
         Ok(Some(
             pm_studio3d_engine::extract::FinalQuality {
                 sampling: pm_studio3d_engine::sampling::SamplingPolicy {
@@ -1092,14 +1100,14 @@ impl SceneSource for DocumentSource {
                     glossy_bounces:q["glossyBounces"].as_u64().unwrap_or(0) as u32,
                     transmission_bounces:q["transmissionBounces"].as_u64().unwrap_or(0) as u32,
                 },
-                min_samples: q["minSamples"].as_u64().unwrap() as u32,
-                max_samples: q["maxSamples"].as_u64().unwrap() as u32,
-                noise_threshold: q["noiseThreshold"].as_f64().unwrap() as f32,
+                min_samples,
+                max_samples,
+                noise_threshold,
                 max_bounces: q["maxBounces"].as_u64().unwrap() as u32,
                 caustics: q["caustics"].as_bool().unwrap(),
                 denoise: q["denoise"].as_bool().unwrap(),
-                fast_denoise: q["preset"] == "draft",
-                half_resolution_guides: !matches!(q["preset"].as_str(), Some("final" | "cinema")),
+                fast_denoise,
+                half_resolution_guides: !explicit_full,
             }
             .validate()?,
         ))

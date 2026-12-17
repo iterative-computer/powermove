@@ -58,10 +58,14 @@ pub struct FinalQuality {
     pub half_resolution_guides: bool,
 }
 impl FinalQuality {
-    /// The Final preset. The others may trade extra paths for speed where
-    /// the temporal denoiser already averages many frames.
+    /// Full-resolution adaptive path tracing (Final/Cinema presets, or custom
+    /// high-sample / low-noise still settings). Default Production/Preview/Draft
+    /// presets may trade extra paths for speed via accelerated denoisers.
     pub fn unhurried(&self) -> bool {
-        !self.half_resolution_guides && !self.fast_denoise
+        !self.fast_denoise
+            && (!self.half_resolution_guides
+                || self.min_samples >= 32
+                || (self.max_samples >= 256 && self.noise_threshold <= 0.03))
     }
 
     pub fn validate(self) -> Result<Self, String> {

@@ -1946,9 +1946,6 @@ impl Renderer {
             // When scaling, MetalFX needs the jittered guide for subpixel detail.
             let guide_mode = if !neural { 0 } else if (ow, oh) == (self.width, self.height) { 2 } else { 1 };
             let export_filter = neural && self.export_filter;
-            if !export_filter {
-                fx.stable_valid = false;
-            }
             let history_ok = self.history_valid && fx.valid && !needs_output_clear;
             // Precompute camera displacement (cam_pos - previous_pos) on the CPU
             // so Metal's fast-math optimizer can never reassociate
@@ -2155,6 +2152,8 @@ impl Renderer {
                 fx.stable_slot = next_slot;
                 fx.stable_valid = true;
                 stable_enc = Some(enc);
+            } else {
+                fx.stable_valid = false;
             }
         }
         if skip_pack {
