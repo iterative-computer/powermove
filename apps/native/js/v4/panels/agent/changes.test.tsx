@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { createRoot, type Commit } from "../../src";
 import { AgentView } from "./view";
 import { changesCards, changesRows, states, withRows } from "./fixtures";
-import { changeWords, laneParts, placeChanges, range } from "./changes";
+import { changeWords, laneParts, placeChanges, range, undoTurnAction } from "./changes";
 import { entries } from "./present";
 import type { Action, Publication } from "./contract";
 
@@ -123,6 +123,16 @@ test("an undone card reads undone with Redo; a card past undoing offers neither"
     { type: "redoTurn", runId: "run-2" },
   ]);
   third.root.dispose();
+});
+
+test("a turn's row offers Undo only while its card can take the step back", () => {
+  const s = { changes: changesCards() };
+  const [undone, applied] = s.changes;
+  expect(undoTurnAction(s, applied!.runId)).toEqual({ type: "undoTurn", runId: applied!.runId });
+  expect(undoTurnAction(s, undone!.runId)).toBeNull();
+  expect(undoTurnAction(s, "no-such-run")).toBeNull();
+  expect(undoTurnAction(s, null)).toBeNull();
+  expect(undoTurnAction({ changes: [{ ...applied!, canUndo: false }] }, applied!.runId)).toBeNull();
 });
 
 test("a lane is its gaps and strips in proportion, overlaps clipped to the composition", () => {

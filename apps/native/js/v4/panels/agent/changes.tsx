@@ -49,6 +49,18 @@ export function clipName(card: ChangeCard) {
   return card.rows[0]?.name ?? "";
 }
 
+/**
+ * The Undo a turn's row can offer ("Undo It" on a stopped turn): its
+ * `undoTurn` action while run `runId`'s Changes card is in the project and
+ * its own step can still be taken back, else `null`.
+ */
+export function undoTurnAction(s: Pick<Snapshot, "changes">, runId: string | null | undefined) {
+  const card = runId ? s.changes?.find((c) => c.runId === runId) : undefined;
+  return card && card.state === "applied" && card.canUndo
+    ? ({ type: "undoTurn", runId: card.runId } as const)
+    : null;
+}
+
 /** The run a message's work came from. */
 function runsOf(m: Message): string[] {
   return m.steps.flatMap((step) => {
