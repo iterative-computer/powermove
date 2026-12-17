@@ -4270,7 +4270,8 @@ function KeyHints({
 // ── Composer ─────────────────────────────────────────────────────────────
 /** Below this panel width Approvals steps out of the composer's row. */
 export const NARROW = 400;
-/** Below this the effort takes its short name ("Med"). */
+/** Below this the effort takes its short name ("Med"): the host's
+ *  `atMinimumDockWidth` (builtins' `AGENT_FULL_ROW`). */
 export const NARROWEST = 340;
 
 /** The catalog's name for a value (the value itself when unlisted). The
@@ -4334,7 +4335,12 @@ function Composer({
   const working = s.runId !== null;
   // The row fits its real width, never clipping a control part-way:
   // Approvals steps out first, then the effort takes its short name.
-  const fit = width === null ? "wide" : width < NARROWEST ? "narrowest" : width < NARROW ? "narrow" : "wide";
+  const fit =
+    n.atMinimumDockWidth || (width !== null && width < NARROWEST)
+      ? "narrowest"
+      : width !== null && width < NARROW
+        ? "narrow"
+        : "wide";
   const harness = harnessMode(s);
   const available = n.connection === "connected" || working;
   const disabled = !available || s.composerDisabled;

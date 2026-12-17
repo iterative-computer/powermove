@@ -1004,6 +1004,22 @@ impl pm_shell::integration::Integration for Bridge {
             }
         });
     }
+    fn shown_widths(&self, widths: &[(&str, f32)], cx: &mut App) {
+        // Below its composer's full row the docked Agent says so in its
+        // facts (`atMinimumDockWidth`), republished only when that changes.
+        let at_minimum = widths
+            .iter()
+            .any(|(id, width)| *id == "agent" && *width < crate::builtins::AGENT_FULL_ROW);
+        self.0.update(cx, |v, cx| {
+            if v.builtins.agent_at_minimum_width != at_minimum {
+                v.builtins.agent_at_minimum_width = at_minimum;
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update(cx, |v, cx| v.update_builtins(cx));
+                })
+                .detach();
+            }
+        });
+    }
     fn shown_panels(&self, shown: &[&str], cx: &mut App) {
         self.0.update(cx, |v, cx| {
             let agent_shown = shown.contains(&"agent");

@@ -1622,6 +1622,34 @@ fn a_quiet_run_still_republishes_its_working_time() {
     panel.panels.close();
 }
 #[test]
+fn a_docked_panel_at_its_minimum_width_republishes_its_narrowest_composer() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    panel.text();
+    let has_approvals = |panel: &mut Agent| {
+        panel
+            .surface()
+            .surface
+            .nodes()
+            .values()
+            .any(|n| n.props.get("id").and_then(Value::as_str) == Some("agent-access"))
+    };
+    assert!(has_approvals(&mut panel), "a wide dock shows Approvals");
+    // The app's fact once the dock is narrower than the composer's full row.
+    panel.panels.update_facts(json!({"agentAtMinimumDockWidth": true}));
+    panel.text();
+    assert!(!has_approvals(&mut panel), "at its minimum width Approvals steps out");
+    // A popover keeps its own width whatever the dock's.
+    panel.panels.update_facts(json!({"agentAtMinimumDockWidth": true, "agentPopover": true}));
+    panel.text();
+    assert!(has_approvals(&mut panel), "the popover is never at the dock's minimum");
+    panel.panels.update_facts(json!({"agentAtMinimumDockWidth": false, "agentPopover": false}));
+    panel.text();
+    assert!(has_approvals(&mut panel), "wide again");
+    panel.panels.close();
+}
+#[test]
 fn the_panel_republishes_as_a_popover_when_its_window_opens() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();

@@ -352,6 +352,9 @@ pub struct Host {
     /// toolbar item has parked it (hidden, its place kept).
     pub agent_docked: bool,
     pub agent_shown: bool,
+    /// The docked Agent panel is narrower than its composer's full row
+    /// (`AGENT_FULL_ROW`): the composer takes its narrowest fit.
+    pub agent_at_minimum_width: bool,
     /// An extension closed the docked Agent (its own toggle): it goes away,
     /// not back to its popover as when the person closes its tab.
     pub agent_closed_by_extension: bool,
@@ -1186,7 +1189,8 @@ impl Controller {
             "settingsKeptNotes":self.builtins.settings_kept_notes,
             // The Agent panel is a popover while its own window is open, a docked panel otherwise.
             "agentPopover":self.builtins.opening_windows.contains("agent")
-                || self.builtins.windows.get("agent").is_some_and(|w| cx.windows().contains(w))});
+                || self.builtins.windows.get("agent").is_some_and(|w| cx.windows().contains(w)),
+            "agentAtMinimumDockWidth":self.builtins.agent_at_minimum_width});
         let editing_points = matches!(self.tool.as_str(), "toolEditPoints" | "toolBend" | "toolCut");
         let (vector_edit, vector_ghosts) = self
             .builtins
@@ -8126,6 +8130,10 @@ fn agent_toggle(open: bool, since_dismissed: Option<std::time::Duration>) -> Age
         AgentToggle::Open
     }
 }
+/// The narrowest docked Agent whose composer row shows every control at
+/// its full name (the panel's `NARROWEST`): below it the panel is told it
+/// is at its minimum width.
+pub(crate) const AGENT_FULL_ROW: f32 = 340.;
 /// The docked Agent left the workspace without being parked (closed, not
 /// hidden by its toolbar item): it comes back as the popover.
 pub(crate) fn returns_to_popover(was_docked: bool, docked: bool, parked: bool) -> bool {

@@ -3441,4 +3441,15 @@ test("the composer's row fits the panel's measured width without clipping a cont
   expect(effort.props.label).toBe("Reasoning effort, Medium");
   expect(narrow.inspect().nodes.some((n: any) => n.props.id === "agent-access")).toBe(false);
   narrow.dispose();
+  // The host's own fact (the dock's width, `atMinimumDockWidth`) gives the
+  // narrowest fit before the conversation has measured anything.
+  const docked = fixture();
+  docked.snapshot.settings.effort = "medium";
+  docked.snapshot.catalog.efforts = ["low", "medium", "high"];
+  docked.native.atMinimumDockWidth = true;
+  const minimum = mount().root;
+  await minimum.render(<AgentView publication={docked} send={() => {}} />);
+  expect(textIn(minimum, "agent-effort")).toBe("Med");
+  expect(minimum.inspect().nodes.some((n: any) => n.props.id === "agent-access")).toBe(false);
+  minimum.dispose();
 });

@@ -34836,7 +34836,7 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
     14,
     20,
     24,
-    41,
+    37,
   ],
   "nodes": {
     "0": {
@@ -35416,9 +35416,8 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
         26,
         27,
         37,
-        41,
-        42,
-        43,
+        38,
+        39,
       ],
       "id": 25,
       "input": null,
@@ -35925,177 +35924,8 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
       "type": "div",
     },
     "37": {
-      "children": [
-        38,
-        40,
-      ],
+      "children": [],
       "id": 37,
-      "input": null,
-      "listeners": {
-        "click": {
-          "bubble": true,
-          "capture": false,
-          "keys": [],
-          "preventDefault": false,
-        },
-        "keydown": {
-          "bubble": true,
-          "capture": false,
-          "keys": [
-            "Enter",
-            " ",
-          ],
-          "preventDefault": true,
-        },
-      },
-      "parent": 25,
-      "props": {
-        "aria-expanded": false,
-        "aria-haspopup": "menu",
-        "disabled": true,
-        "id": "agent-access",
-        "label": "Approvals, Composition only",
-        "metadata": {
-          "menuAnchor": true,
-        },
-        "open": false,
-        "preventDefault": {
-          "keydown": [
-            "Enter",
-            " ",
-          ],
-        },
-        "role": "button",
-        "style": {
-          "alignItems": "center",
-          "borderRadius": {
-            "token": "metrics.inner_radius",
-          },
-          "display": "flex",
-          "flexDirection": "row",
-          "flexShrink": 8,
-          "height": {
-            "token": "metrics.hit",
-          },
-          "minHeight": {
-            "token": "metrics.hit",
-          },
-          "minWidth": {
-            "token": "metrics.hit",
-          },
-          "overflow": "hidden",
-          "paddingLeft": {
-            "token": "space.sm",
-          },
-          "paddingRight": {
-            "token": "space.sm",
-          },
-        },
-        "tabIndex": 0,
-        "title": "Approvals",
-      },
-      "text": "",
-      "type": "button",
-    },
-    "38": {
-      "children": [
-        39,
-      ],
-      "id": 38,
-      "input": null,
-      "listeners": {},
-      "parent": 37,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.faint",
-          },
-          "flexShrink": 1,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "overflow": "hidden",
-          "textOverflow": "ellipsis",
-          "whiteSpace": "nowrap",
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
-    "39": {
-      "children": [],
-      "id": 39,
-      "input": null,
-      "listeners": {},
-      "parent": 38,
-      "props": {},
-      "text": "Composition only",
-      "type": "text",
-    },
-    "4": {
-      "children": [
-        5,
-      ],
-      "id": 4,
-      "input": null,
-      "listeners": {},
-      "parent": 3,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.text",
-          },
-          "flexShrink": 1,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "lineHeight": {
-            "token": "typography.reading_leading",
-          },
-          "overflow": "hidden",
-          "textOverflow": "ellipsis",
-          "whiteSpace": "nowrap",
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
-    "40": {
-      "children": [],
-      "id": 40,
-      "input": null,
-      "listeners": {},
-      "parent": 37,
-      "props": {
-        "metadata": {
-          "symbol": "composer.chevron",
-          "turn": false,
-        },
-        "style": {
-          "color": {
-            "token": "colors.faint",
-          },
-          "flexShrink": 0,
-          "height": {
-            "token": "metrics.composer_symbol",
-          },
-          "marginLeft": {
-            "token": "space.xs",
-          },
-          "symbolSize": {
-            "token": "metrics.composer_symbol",
-          },
-          "width": {
-            "token": "metrics.composer_symbol",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "41": {
-      "children": [],
-      "id": 41,
       "input": null,
       "listeners": {
         "click": {
@@ -36164,9 +35994,9 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
       "text": "",
       "type": "button",
     },
-    "42": {
+    "38": {
       "children": [],
-      "id": 42,
+      "id": 38,
       "input": null,
       "listeners": {},
       "parent": 25,
@@ -36181,11 +36011,11 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
       "text": "",
       "type": "div",
     },
-    "43": {
+    "39": {
       "children": [
-        44,
+        40,
       ],
-      "id": 43,
+      "id": 39,
       "input": null,
       "listeners": {
         "click": {
@@ -36229,12 +36059,40 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
       "text": "",
       "type": "button",
     },
-    "44": {
-      "children": [],
-      "id": 44,
+    "4": {
+      "children": [
+        5,
+      ],
+      "id": 4,
       "input": null,
       "listeners": {},
-      "parent": 43,
+      "parent": 3,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.text",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "40": {
+      "children": [],
+      "id": 40,
+      "input": null,
+      "listeners": {},
+      "parent": 39,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -36637,33 +36495,6 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
     "setProps",
     "setProps",
     "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "create",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setListeners",
-    "setProps",
-    "create",
-    "setProps",
-    "create",
-    "setText",
-    "insertBefore",
-    "insertBefore",
-    "create",
-    "setProps",
-    "setProps",
     "insertBefore",
     "insertBefore",
     "create",
