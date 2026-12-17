@@ -2,7 +2,9 @@
 //!
 //! Catches two premature-exit failure modes without changing ReadOnly/Editor
 //! runs or blocking legitimate questions/delegations:
-//! - Case A: agent announces an unexecuted plan with zero writes in the run.
+//! - Case A: agent announces an unexecuted plan with zero writes in the run,
+//!   unless the person asked for a read-only answer or the reply asks them
+//!   for the go-ahead.
 //! - Case B: agent modifies live editor UI without visually inspecting via
 //!   `capture_panel({ panelId: "window" })` (or Aero `look({ op: "window" })`).
 
@@ -97,6 +99,7 @@ pub fn evaluate(input: &TurnGuardInput<'_>) -> Option<Continuation> {
         && !input.automated
         && !is_automated_followup(input.brief)
         && !is_pure_question_prompt(input.brief)
+        && !is_read_only_brief(input.brief)
         && reply_announces_unexecuted_plan(input.reply)
     {
         return Some(Continuation::AnnouncedPlanNoWrites);
@@ -851,55 +854,56 @@ pub fn is_automated_followup(brief: &str) -> bool {
     brief.trim_start().starts_with("HOST FINAL VERIFICATION")
 }
 
+const ACTION_WORDS: &[&str] = &[
+    "make",
+    "set",
+    "change",
+    "edit",
+    "create",
+    "add",
+    "update",
+    "apply",
+    "save",
+    "build",
+    "customize",
+    "mod",
+    "restyle",
+    "theme",
+    "match",
+    "dock",
+    "move",
+    "resize",
+    "remove",
+    "delete",
+    "fix",
+    "implement",
+    "publish",
+    "install",
+    "configure",
+    "setup",
+    "tab",
+    "collapse",
+    "expand",
+    "preset",
+    "clone",
+    "copy",
+    "mirror",
+    "recreate",
+    "write",
+    "animate",
+    "export",
+    "render",
+    "generate",
+    "import",
+    "1:1",
+];
+
 pub fn is_pure_question_prompt(brief: &str) -> bool {
     let lower = brief.trim().to_lowercase();
     if lower.is_empty() {
         return false;
     }
 
-    const ACTION_WORDS: &[&str] = &[
-        "make",
-        "set",
-        "change",
-        "edit",
-        "create",
-        "add",
-        "update",
-        "apply",
-        "save",
-        "build",
-        "customize",
-        "mod",
-        "restyle",
-        "theme",
-        "match",
-        "dock",
-        "move",
-        "resize",
-        "remove",
-        "delete",
-        "fix",
-        "implement",
-        "publish",
-        "install",
-        "configure",
-        "setup",
-        "tab",
-        "collapse",
-        "expand",
-        "preset",
-        "clone",
-        "copy",
-        "mirror",
-        "recreate",
-        "write",
-        "animate",
-        "export",
-        "render",
-        "generate",
-        "import",
-        "1:1",
-    ];
     if lower
         .split(|c: char| !c.is_alphanumeric() && c != ':')
         .any(|token| ACTION_WORDS.contains(&token))
@@ -936,6 +940,263 @@ pub fn is_pure_question_prompt(brief: &str) -> bool {
     QUESTION_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
+/// True when the person asked to look, judge, or suggest rather than edit:
+/// "critique the cut before changing anything", "don't change anything",
+/// "just tell me", "only suggest".
+pub fn is_read_only_brief(brief: &str) -> bool {
+    let lower = brief.trim().replace('’', "'").to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+
+    const HOLD_PHRASES: &[&str] = &[
+        "read-only",
+        "read only",
+        "no changes yet",
+        "no edits yet",
+        "no changes for now",
+        "no edits for now",
+        "hands off",
+        "leave it as is",
+        "leave everything as is",
+        "just tell me",
+        "only tell me",
+        "tell me what you",
+        "what would you change",
+        "what would you do",
+        "how would you",
+        "just suggest",
+        "only suggest",
+        "suggestions only",
+        "just your thoughts",
+        "just feedback",
+        "only feedback",
+        "just critique",
+        "just review",
+        "just look",
+        "only look",
+        "just explain",
+        "just answer",
+        "just a plan",
+        "plan only",
+    ];
+    if HOLD_PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    let tail = lower.trim_end_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace());
+    if tail.ends_with("no changes") || tail.ends_with("no edits") {
+        return true;
+    }
+
+    const HOLDS: &[&str] = &[
+        "don't",
+        "dont",
+        "do not",
+        "not",
+        "never",
+        "without",
+        "before",
+        "before you",
+        "before we",
+    ];
+    const VERBS: &[&str] = &[
+        "change",
+        "changing",
+        "edit",
+        "editing",
+        "touch",
+        "touching",
+        "modify",
+        "modifying",
+        "make",
+        "making",
+        "apply",
+        "applying",
+        "do",
+        "doing",
+    ];
+    const SCOPES: &[&str] = &[
+        "anything",
+        "a thing",
+        "any changes",
+        "any edits",
+        "changes",
+        "edits",
+        "yet",
+        "it yet",
+    ];
+    for hold in HOLDS {
+        for verb in VERBS {
+            let phrase = format!("{hold} {verb}");
+            for (idx, _) in lower.match_indices(&phrase) {
+                let starts_word = lower[..idx]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric() && c != '\'');
+                let rest = &lower[idx + phrase.len()..];
+                if !starts_word || rest.starts_with(|c: char| c.is_alphanumeric()) {
+                    continue;
+                }
+                let rest = rest.trim_start();
+                if !hold.starts_with("before")
+                    && (rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_punctuation()))
+                {
+                    return true;
+                }
+                let scoped = SCOPES.iter().any(|scope| {
+                    rest.strip_prefix(scope).is_some_and(|after| {
+                        !after.starts_with(|c: char| c.is_alphanumeric())
+                            && !after.trim_start().starts_with("else")
+                    })
+                });
+                if scoped {
+                    return true;
+                }
+            }
+        }
+    }
+
+    const REVIEW_LEADS: &[&str] = &[
+        "critique",
+        "review",
+        "assess",
+        "evaluate",
+        "audit",
+        "analyze",
+        "analyse",
+        "look at",
+        "take a look",
+        "have a look",
+        "what do you think",
+        "thoughts on",
+        "your thoughts",
+        "give me feedback",
+        "feedback on",
+        "give me notes",
+        "notes on",
+        "suggest",
+        "propose",
+        "recommend",
+        "brainstorm",
+        "compare",
+        "rate ",
+    ];
+    const POLITE: &[&str] = &[
+        "please ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "will you ",
+        "hey ",
+        "hi ",
+        "ok ",
+        "okay ",
+        "so ",
+        "now ",
+    ];
+    let mut lead = lower.as_str();
+    while let Some(rest) = POLITE.iter().find_map(|p| lead.strip_prefix(p)) {
+        lead = rest.trim_start_matches([',', ' ']);
+    }
+    if !REVIEW_LEADS.iter().any(|p| lead.starts_with(p)) {
+        return false;
+    }
+    const EDIT_VERBS: &[&str] = &[
+        "trim",
+        "shorten",
+        "lengthen",
+        "tighten",
+        "replace",
+        "insert",
+        "rename",
+        "crop",
+        "swap",
+        "reorder",
+        "retime",
+        "mute",
+        "rearrange",
+        "redo",
+        "rework",
+        "adjust",
+        "tweak",
+        "improve",
+        "polish",
+    ];
+    !lower
+        .split(|c: char| !c.is_alphanumeric() && c != ':')
+        .any(|token| ACTION_WORDS.contains(&token) || EDIT_VERBS.contains(&token))
+}
+
+/// True when the reply hands the next move to the person: it ends on a
+/// question or its closing paragraph asks for a go-ahead ("Say go and I'll…",
+/// "Want me to…", "Let me know if you'd like me to…").
+pub fn reply_awaits_go_ahead(reply: &str) -> bool {
+    let unwrapped = crate::launch::reply_text(reply);
+    let norm: String = unwrapped
+        .replace('’', "'")
+        .to_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '*' | '_' | '`'))
+        .collect();
+    let norm = norm.trim();
+    if norm
+        .trim_end_matches(|c: char| matches!(c, ')' | '"' | '\'' | ']') || c.is_whitespace())
+        .ends_with('?')
+    {
+        return true;
+    }
+    let closing = norm
+        .rsplit("\n\n")
+        .map(|p| p.trim().trim_start_matches(['>', ' ']))
+        .find(|p| !p.is_empty())
+        .unwrap_or("");
+
+    const ASKS: &[&str] = &[
+        "say go",
+        "say yes",
+        "say the word",
+        "say when",
+        "just say",
+        "reply yes",
+        "reply go",
+        "reply with",
+        "give me the go",
+        "the go-ahead",
+        "your go-ahead",
+        "let me know if",
+        "let me know whether",
+        "let me know and",
+        "let me know when",
+        "let me know which",
+        "tell me if you",
+        "tell me which",
+        "if you'd like",
+        "if you would like",
+        "if you want",
+        "if that works",
+        "if that sounds",
+        "want me to",
+        "would you like",
+        "shall i",
+        "should i",
+        "do you want",
+        "ok to proceed",
+        "okay to proceed",
+        "once you confirm",
+        "once you approve",
+        "when you confirm",
+        "if you confirm",
+        "if you approve",
+        "confirm and i",
+        "approve and i",
+        "when you're ready",
+        "ready when you are",
+        "happy to make",
+        "happy to apply",
+    ];
+    ASKS.iter().any(|ask| closing.contains(ask))
+}
+
 pub fn reply_announces_unexecuted_plan(reply: &str) -> bool {
     let unwrapped = crate::launch::reply_text(reply);
     let norm = unwrapped.trim().replace('’', "'").to_lowercase();
@@ -965,31 +1226,11 @@ pub fn reply_announces_unexecuted_plan(reply: &str) -> bool {
     ];
 
     let has_explicit_plan = PLAN_PHRASES.iter().any(|p| norm.contains(p));
-    let has_let_me = !norm.ends_with('?')
-        && norm
-            .match_indices("let me ")
-            .any(|(idx, _)| !norm[idx..].starts_with("let me know"));
+    let has_let_me = norm
+        .match_indices("let me ")
+        .any(|(idx, _)| !norm[idx..].starts_with("let me know"));
 
-    if !has_explicit_plan && !has_let_me {
-        return false;
-    }
-
-    // Pure single-turn clarifying questions (e.g. "I'll need your choice — A or B?")
-    // without multi-line plan markers should not trigger a continuation.
-    if norm.ends_with('?')
-        && !norm.contains('\n')
-        && !norm.contains("plan:\n")
-        && !norm.contains("here's the plan")
-        && !norm.contains("here is the plan")
-        && !norm.contains("here's my plan")
-        && !norm.contains("my plan is")
-        && !norm.contains("next steps:")
-        && !norm.contains("step 1:")
-    {
-        return false;
-    }
-
-    true
+    (has_explicit_plan || has_let_me) && !reply_awaits_go_ahead(reply)
 }
 
 #[cfg(test)]
@@ -1278,5 +1519,120 @@ mod tests {
 
         let wrapped_reply = json!({"reply": "Here’s the plan:\nStep 1: Update theme."}).to_string();
         assert!(reply_announces_unexecuted_plan(&wrapped_reply));
+    }
+
+    const CRITIQUE_BRIEF: &str = "critique the cut before changing anything";
+    const CRITIQUE_REPLY: &str = "Here's how I'd tighten the ad without losing the story.\n\n**What works.** The opening on the bench lands fast, and the handoff at **0:14** is the emotional beat. Keep it whole.\n\n**What I'd change**\n\n1. **Trim the second attempt** (0:06–0:09). It repeats the first one; cutting 1.6 s keeps the rhythm.\n2. **Hold the reaction** at 0:17 for another 12 frames, so the surprise reads.\n3. **Lift the grade** slightly: the shade under the bench crushes to black.\n\n**Sound.** Right now the clips are muted. A soft acoustic bed around **96 BPM** would sit under the handoff without fighting the dialogue.\n\n> Nothing has changed yet. Say *go* and I'll make all three edits as one undo step.";
+
+    #[test]
+    fn a_critique_that_waits_for_go_is_never_continued() {
+        let prompt = format!("INSTR\n\nUSER REQUEST\n{CRITIQUE_BRIEF}\n\nATTACHED FILES\n[]");
+        let edit_brief = "Tighten the cut: trim the second attempt and hold the reaction";
+        for brief in [CRITIQUE_BRIEF, user_brief(&prompt), edit_brief] {
+            let input = TurnGuardInput {
+                brief,
+                reply: CRITIQUE_REPLY,
+                ..base_input()
+            };
+            assert_eq!(evaluate(&input), None, "{brief}");
+        }
+        let wrapped = json!({ "reply": CRITIQUE_REPLY }).to_string();
+        let bare_plan = TurnGuardInput {
+            brief: CRITIQUE_BRIEF,
+            reply: "I'll trim the second attempt, hold the reaction, and lift the grade.",
+            ..base_input()
+        };
+        assert_eq!(evaluate(&bare_plan), None);
+        assert!(is_read_only_brief(CRITIQUE_BRIEF));
+        assert!(reply_awaits_go_ahead(CRITIQUE_REPLY));
+        assert!(!reply_announces_unexecuted_plan(CRITIQUE_REPLY));
+        assert!(!reply_announces_unexecuted_plan(&wrapped));
+    }
+
+    #[test]
+    fn a_reply_that_asks_before_acting_is_never_continued() {
+        for reply in [
+            "I'll apply the After Effects preset and restyle the theme tokens. Want me to go ahead?",
+            "Shall I apply the After Effects preset and restyle the theme tokens?",
+            "I'll apply the After Effects preset, then restyle the theme tokens.\n\nLet me know if you'd like me to proceed.",
+            "Reply *yes* and I'll apply the After Effects preset and restyle the theme tokens.",
+            "Here's the plan:\n1. Apply the After Effects preset\n2. Restyle the theme tokens\n\nShould I start?",
+            "I'll restyle the theme tokens to match. Would you like me to keep the current accent?",
+            "If you'd like, I can apply the After Effects preset and restyle the theme tokens.",
+            "I'll apply the preset as one undo step once you confirm.",
+            "Say the word and I’ll apply the After Effects preset.",
+        ] {
+            let input = TurnGuardInput {
+                reply,
+                ..base_input()
+            };
+            assert_eq!(evaluate(&input), None, "{reply}");
+            assert!(reply_awaits_go_ahead(reply), "{reply}");
+            assert!(!reply_announces_unexecuted_plan(reply), "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_read_only_brief_is_never_continued() {
+        for brief in [
+            "Don't change anything, just look at the grade",
+            "Do not make any changes. Is the pacing right?",
+            "Review the cut before you change anything",
+            "Assess the color grade without editing",
+            "What do you think of the opening? Don't edit yet.",
+            "Look at the intro and just tell me what's off",
+            "Only suggest titles for the end card, I'll add one myself",
+            "Please critique the opening",
+            "Can you review the pacing and tell me what you'd change",
+            "Give me feedback on the music before touching anything",
+            "Evaluate the sound mix — no changes yet",
+        ] {
+            let input = TurnGuardInput {
+                brief,
+                reply: "I'll trim the second attempt and add a warm wash over the opening.",
+                ..base_input()
+            };
+            assert_eq!(evaluate(&input), None, "{brief}");
+            assert!(is_read_only_brief(brief), "{brief}");
+        }
+    }
+
+    #[test]
+    fn an_edit_brief_with_an_announced_plan_still_continues() {
+        for (brief, reply) in [
+            (
+                "Tighten the cut: trim the second attempt and hold the reaction",
+                "I'll now trim the second attempt and hold the reaction for 12 frames.",
+            ),
+            (
+                "Review the pacing and fix the slow middle",
+                "I'll trim the middle section by two seconds.",
+            ),
+            (
+                "Don't change the music, but add a title card at the end",
+                "I'll add a title card over the last three seconds.",
+            ),
+            (
+                "Before doing anything else, add a warm wash over the opening",
+                "Let me add the warm wash at 18% opacity.",
+            ),
+            (
+                "Make the editor look like After Effects 1:1",
+                "Here's the plan:\n1. Apply the After Effects preset\n2. Restyle the theme tokens\n\nI'll start with the preset.",
+            ),
+        ] {
+            let input = TurnGuardInput {
+                brief,
+                reply,
+                ..base_input()
+            };
+            assert_eq!(
+                evaluate(&input),
+                Some(Continuation::AnnouncedPlanNoWrites),
+                "{brief}"
+            );
+            assert!(!is_read_only_brief(brief), "{brief}");
+            assert!(!reply_awaits_go_ahead(reply), "{reply}");
+        }
     }
 }

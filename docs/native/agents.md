@@ -99,8 +99,36 @@ Open:
   consent alert exists.
 - Attachments refuse with an explanation.
 - `INSTRUCTIONS` in `launch.rs` is a short stand-in for main's generated workspace
-  instructions, and user MCP servers and skills aren't shared into the homes.
+  instructions, and user skills aren't shared into the homes. User MCP servers
+  are opt-in; see below.
 - Project access has no OS confinement host for Compatible-only workspace tools.
+
+## Your MCP servers (2026-12-17)
+
+Settings › Agents › Use My MCP Servers (profile key `agentUserMcpServers`) is
+off by default. Off, every run gets Powermove's MCP server and nothing else.
+On, a Codex run also gets the servers in `$CODEX_HOME/config.toml` (else
+`~/.codex/config.toml`), and a Claude run those in `~/.claude.json` (or
+`$CLAUDE_CONFIG_DIR`), on Project and Computer access, and on Editor access
+for Codex only. `user_mcp::load` reads them at each launch. It skips a server
+turned off there or named inside Powermove's namespace, and starts none
+itself. The row's subtitle counts what each app lists ("3 from Codex, 1 from
+Claude Code"). The app counts at launch and again each time the switch changes.
+
+A server that the harness reports as failed to start (Codex's startup status
+or stderr, Claude's `init`) is left out of that harness's later runs until
+Powermove restarts. The run that hit it still warns.
+
+Aero's `mcp` coding tool still lists and calls these servers on demand, with
+the switch off too. It reads them only when the model calls it, never at
+launch. Gating it means changing Aero's tool list.
+
+Proof: `agents/tests/user_mcp.rs`
+(`user_servers_stay_out_of_every_launch_until_turned_on`,
+`fixture_provider_launches_receive_user_servers_without_starting_them`,
+`a_server_that_failed_to_start_is_left_out_until_relaunch_for_its_harness`),
+`user_mcp::tests::found_counts_what_each_app_would_pass`, and
+`settings::agent_client_tests::your_mcp_servers_row_is_a_profile_switch_naming_what_it_found`.
 
 ## Project memory, sessions and one reply (2026-12-16)
 

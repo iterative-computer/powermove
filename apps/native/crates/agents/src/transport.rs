@@ -149,6 +149,10 @@ impl Machine {
                 Self::CodexExec { client, .. } if client.run_id() == run => cancel(client.cancel()),
                 _ => warning("No active run with this id".into()),
             },
+            Action::ResolveStall { run, restart } => match self {
+                Self::Codex(c) => optional(c.resolve_stall(&run, restart, now)),
+                _ => warning("This run can't restart its turn".into()),
+            },
             Action::Shutdown => (Effects::default(), true),
         }
     }
@@ -166,6 +170,11 @@ pub enum Action {
         answers: BTreeMap<String, Vec<String>>,
     },
     Cancel(String),
+    /// The person's answer to a stalled turn: keep waiting, or restart it.
+    ResolveStall {
+        run: String,
+        restart: bool,
+    },
     Shutdown,
 }
 struct QueuedAction {
@@ -445,6 +454,9 @@ fn spawn_process(
             let input = if out.waiting() && awaiting.is_empty() {
                 // Keep servicing actions and provider deadlines. A slow reader
                 // has no deadline of its own and cannot erase a pending result.
+                if let Machine::Codex(c) = &mut machine {
+                    c.unread(now());
+                }
                 thread::sleep(Duration::from_millis(10));
                 Err(mpsc::RecvTimeoutError::Timeout)
             } else {

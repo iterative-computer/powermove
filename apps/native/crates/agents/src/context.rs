@@ -716,17 +716,26 @@ pub fn memory(project: &Value) -> Option<String> {
 /// session that was sent a note no longer marked holds words the person
 /// has since removed or changed.
 pub fn memory_marks(project: &Value) -> std::collections::BTreeSet<String> {
+    sent_notes(project).map(|(_, mark)| mark).collect()
+}
+/// Each note `memory_marks` marks, by its id.
+pub fn memory_marks_by_id(project: &Value) -> std::collections::BTreeMap<String, String> {
+    sent_notes(project).collect()
+}
+fn sent_notes(project: &Value) -> impl Iterator<Item = (String, String)> + '_ {
     use sha2::{Digest, Sha256};
-    if project["memoryEnabled"] == false {
-        return Default::default();
-    }
     project["memory"]
         .as_array()
+        .filter(|_| project["memoryEnabled"] != false)
         .into_iter()
         .flatten()
         .filter(|note| note_valid(note))
-        .map(|note| format!("{:x}", Sha256::digest(note_line(note, true)))[..16].to_owned())
-        .collect()
+        .map(|note| {
+            (
+                one_line(&note["id"]),
+                format!("{:x}", Sha256::digest(note_line(note, true)))[..16].to_owned(),
+            )
+        })
 }
 pub(crate) struct RequestSections<'a> {
     pub brief: &'a str,

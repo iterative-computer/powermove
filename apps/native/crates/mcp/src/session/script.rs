@@ -37,6 +37,9 @@ pub const WATCH: &str = "script.watch";
 /// How long a watch waits for a transcript a model that doesn't hear needs
 /// (the job keeps going after it).
 const TRANSCRIPT_WAIT: Duration = Duration::from_secs(20);
+/// The longest one ask for a transcript waits before the watch looks again
+/// whether its run is still going.
+const WORDS_TURN: Duration = Duration::from_secs(1);
 /// The most images one script hands back with its result.
 const SHOWN_MAX: usize = 16;
 /// Byte and entry caps for `pm.state`.
@@ -583,9 +586,24 @@ impl crate::watch::Ears for WatchEars<'_> {
                     if !wait {
                         return Err("not transcribed yet (pm.media.transcribe reads it)".into());
                     }
-                    let mut asked = args.clone();
-                    asked["_waitMs"] = json!(self.until.saturating_duration_since(Instant::now()).as_millis() as u64);
-                    let page = speech.transcribe_for_run(&self.frozen, &asked, &self.run).map_err(|e| unheard(&e))?;
+                    // Waited for in short turns, so a run that ends meanwhile
+                    // ends the watch then rather than at the wait's end.
+                    let page = loop {
+                        let mut asked = args.clone();
+                        let left = self.until.saturating_duration_since(Instant::now());
+                        asked["_waitMs"] = json!(left.min(WORDS_TURN).as_millis() as u64);
+                        let page = speech
+                            .transcribe_for_run(&self.frozen, &asked, &self.run)
+                            .map_err(|e| unheard(&e))?;
+                        let making =
+                            matches!(page["status"].as_str(), Some("transcribing" | "running"));
+                        if !making || self.stop.now() || Instant::now() >= self.until {
+                            break page;
+                        }
+                    };
+                    if self.stop.now() {
+                        return Err("the watch was stopped".into());
+                    }
                     if let Some(key) = &key {
                         keep(key, &page);
                     }

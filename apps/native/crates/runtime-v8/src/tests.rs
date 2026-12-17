@@ -447,6 +447,27 @@ fn url_and_live_search_params() {
     close(&r);
 }
 #[test]
+fn local_offsets_are_the_operating_systems_not_the_bundled_icu_zone_rules() {
+    // Bundled ICU zone rules lag the OS's (Vancouver's permanent UTC-7):
+    // __localOffset reads localtime_r, as the Mac's clock does, before and
+    // after a zone's rules change.
+    let f = fixture();
+    let r = f.pool.realm(RealmKind::Compat).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    for at in [now, now - 150 * 86_400, now + 150 * 86_400, 1_734_400_000, 1_784_500_000] {
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let time: libc::time_t = at;
+        assert!(!unsafe { libc::localtime_r(&time, &mut tm) }.is_null());
+        assert_eq!(
+            eval(&r, &format!("String(__localOffset({}) * 60)", at * 1000 + 999)),
+            tm.tm_gmtoff.to_string(),
+            "offset at {at}"
+        );
+    }
+    assert_eq!(eval(&r, "String(__localOffset('soon'))"), "undefined");
+    close(&r);
+}
+#[test]
 fn structured_clone_preserves_cycles_maps_typed_arrays_and_transfers() {
     let f = fixture();
     let r = f.pool.realm(RealmKind::Compat).unwrap();

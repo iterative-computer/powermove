@@ -199,6 +199,10 @@ pub struct Environment {
     /// Prefix of this app's own Keychain services (its bundle id), so each
     /// build keeps its own items.
     pub keychain_prefix: String,
+    /// Settings › Agents › Use My MCP Servers: while it's on, Codex and
+    /// Claude runs also get the MCP servers the person set up in those apps.
+    /// Off by default.
+    pub user_mcp: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl Environment {
     /// Reads this process. Safe mode would drop the run's own MCP server.
@@ -226,6 +230,7 @@ impl Environment {
             secrets: None,
             net: None,
             keychain_prefix: "com.powermove.native.dev".into(),
+            user_mcp: Default::default(),
         }
     }
     /// Managed on-demand runtime installs live under the profile's `runtimes` folder.
@@ -594,7 +599,15 @@ pub fn launch_prepared(
         });
         return Ok(handle.hold(grant));
     }
-    let loaded = crate::user_mcp::load(request.provider, request.access, &environment.vars);
+    let loaded = if environment
+        .user_mcp
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        crate::user_mcp::load(request.provider, request.access, &environment.vars)
+            .without_failed(request.provider)
+    } else {
+        Default::default()
+    };
     let warnings = loaded
         .warnings
         .iter()
@@ -1293,6 +1306,7 @@ mod exec_reply_tests {
             secrets: None,
             net: None,
             keychain_prefix: String::new(),
+            user_mcp: Default::default(),
         };
         let request = Request {
             run: "same-run".into(),
