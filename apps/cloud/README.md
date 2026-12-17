@@ -19,7 +19,7 @@ them on the desktop.
   tombstone, reports, icons), `admin` (everything under `/v1/admin`), `store`
   (public reads, versions batch), `installs`, `health`; v2: `billing`
   (`/v2/billing`, checkout, portal, the return page), `stripe-webhook`
-  (`/v2/stripe/webhook`), `aero` (`/v2/aero/models`, `/v2/aero/chat/completions`).
+  (`/v2/stripe/webhook`), `aero` (`/v2/aero/models`, `/v2/aero/chat/completions`, `/v2/aero/images`).
   v2 errors are `{"error": {"code": "…"}}` and never carry the backend's text.
 - `src/billing/` plans (`plans.ts`, matching the website), the credit ledger and
   billing state (`ledger.ts`), the Stripe client (`stripe.ts`) and the webhook's
@@ -30,7 +30,10 @@ them on the desktop.
   back to Chat Completions SSE in the subset fx parses (`sse.ts`). Each call runs in
   a Durable Object of its own (`call.ts`, binding `AERO_CALLS`) that reserves, calls the
   provider once and settles the request's credits (`meter.ts`); an uncertain settle takes the whole
-  hold, and a period never spends past its grant.
+  hold, and a period never spends past its grant. Image generation (`imagegen.ts`: what a request may ask, what
+  GPT Image and Nano Banana are sent, what their answers come to) runs the same way, in a Durable Object per request
+  (`image-call.ts`, binding `AERO_IMAGES`) that holds, calls the provider once, settles (`image-meter.ts`) and
+  keeps the answer for the request's repeats.
 - `src/lifecycle.ts` is the state table (visibility × moderation × tombstone
   × yank). Every read decides through it.
 - `src/objects/` presence, references (the one reachability predicate shared
@@ -41,7 +44,7 @@ them on the desktop.
 - `test/` bun:test suites on PGlite plus an in-memory R2 fake; the billing and
   Aero suites run the fake Stripe and the AI simulator in process.
 - `scripts/fake-stripe.ts`, `scripts/ai-simulator.ts` the local Stripe and the
-  local OpenAI Responses / Anthropic Messages stand-ins (below).
+  local OpenAI Responses / Anthropic Messages / OpenAI Images / Gemini stand-ins (below).
 
 ## Local commands
 
@@ -107,6 +110,9 @@ curl -s $W/v2/billing -H "$H"                                   # active, 1,000 
 curl -sN $W/v2/aero/chat/completions -H "$H" -H 'content-type: application/json' \
   -d '{"model":"openai/gpt-6.2-sol","stream":true,"messages":[{"role":"user","content":"hi"}]}'
 curl -s $W/v2/billing -H "$H" | jq .credits                     # credits dropped
+curl -s $W/v2/aero/images -H "$H" -H 'content-type: application/json' \
+  -d '{"model":"gpt-image-2.6-sunburst","prompt":"A lighthouse at dusk","aspect":"16:9"}' \
+  | jq '{id, model, credits, image: (.images[0] | {mime, width, height})}'   # a striped 2048x1152 PNG
 ```
 
 The fake Stripe also serves the Customer Portal page (cancel at period end,
@@ -249,7 +255,10 @@ while any development setting is present or a required one is missing
    `TURNSTILE_SECRET_KEY` (live, not Cloudflare's `1x0000…` test key),
    `STRIPE_SECRET_KEY` (`sk_live_` or a live restricted `rk_live_` key),
    `STRIPE_WEBHOOK_SECRET`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
-   `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `DATABASE_URL`.
+   `GEMINI_API_KEY` (Nano Banana; without it those models are listed unavailable),
+   `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `DATABASE_URL`. `AERO_PRICING`'s
+   `images` prices each image model at its provider's list prices; one without a price is
+   listed unavailable.
 2. **Vars set** (wrangler.jsonc or `--var`): `ENVIRONMENT=production`,
    `TURNSTILE_ENABLED=1`, a live `TURNSTILE_SITE_KEY`, `STRIPE_PRICE_AEROLITE`
    (and `STRIPE_PRICE_AERO`) and `STRIPE_PRICE_EXTRA_USAGE` as the live price ids `stripe:setup --live` printed, the webhook endpoint also
@@ -261,9 +270,9 @@ while any development setting is present or a required one is missing
    from a private one). Without it the Worker sends no PostHog events.
 3. **Unset everywhere** (secrets and vars): `DEV_LOG_OTP`, `OTP_SENDER`,
    `GOOGLE_DISCOVERY_URL`, `LOCAL_POSTGRES`, `STRIPE_API_BASE`,
-   `AERO_OPENAI_BASE_URL`, `AERO_ANTHROPIC_BASE_URL`. `wrangler secret list`
+   `AERO_OPENAI_BASE_URL`, `AERO_ANTHROPIC_BASE_URL`, `AERO_GEMINI_BASE_URL`. `wrangler secret list`
    must show none of them.
-4. **Bindings**: `AERO_CALLS` (Durable Object, migration `aero-calls`), the rate
+4. **Bindings**: `AERO_CALLS` and `AERO_IMAGES` (Durable Objects, migrations `aero-calls` and `aero-images`), the rate
    limits `RL_UPLOAD`, `RL_AUTH`, `RL_ADMIN`, `RL_AERO`, and the cron (it also
    sweeps expired Aero holds into full-hold spends).
 5. **Stripe dashboard** (live mode): business branding **Iterative Computer**;
@@ -275,10 +284,11 @@ while any development setting is present or a required one is missing
    `invoice.payment_failed`, `invoice.voided`, `invoice.marked_uncollectible`,
    `charge.refunded` and `charge.dispute.created` (the last four reverse a
    period's credits); its signing secret is `STRIPE_WEBHOOK_SECRET`.
-6. **Spend alerts**: provider budget alerts on the OpenAI and Anthropic accounts
+6. **Spend alerts**: provider budget alerts on the OpenAI, Anthropic and Google (Gemini) accounts
    (hard limits where offered) at or under `AERO_GLOBAL_DAILY_USD` × 30; alerts
    on the logs `aero global daily ceiling reached`, `aero spend over its hold`
-   (an account blocked for review in `aero_blocks`), `billing: duplicate
+   (an account blocked for review in `aero_blocks`), `aero image global daily ceiling reached`,
+   `aero image spend over its hold` (charged the hold: an image bound to review), `billing: duplicate
    subscription` and `email ceiling reached`; a Stripe alert on disputes.
 7. **Migrations** applied to the production database before the Worker deploy.
 8. **Support (Median) after every deploy**: `MEDIAN_KEY` (`median_key_…`) is a Worker secret and

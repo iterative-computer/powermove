@@ -61,5 +61,31 @@
       "cacheWriteLong": 4,
       "output": 10
     }
+  },
+  "images": {
+    "gpt-image-2.6-sunburst": {
+      "input": 5,
+      "imageInput": 8,
+      "output": 0,
+      "imageOutput": 30
+    },
+    "gpt-image-2.6-flare": {
+      "input": 5,
+      "imageInput": 8,
+      "output": 0,
+      "imageOutput": 30
+    },
+    "nano-banana-3": {
+      "input": 1.5,
+      "imageInput": 1.5,
+      "output": 7.5,
+      "imageOutput": 30
+    },
+    "nano-banana-pro": {
+      "input": 2,
+      "imageInput": 2,
+      "output": 12,
+      "imageOutput": 120
+    }
   }
 }
