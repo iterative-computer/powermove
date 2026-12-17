@@ -33,6 +33,7 @@ import {
   markdown,
   plain,
   presentError,
+  keptBefore,
   SIGN_IN_TITLE,
   providerName,
   slashCopy,
@@ -1733,6 +1734,15 @@ function InterruptedNotice({ run, send }: { run: InterruptedRun; send: Send }) {
     </div>
   );
 }
+/** What a failed turn left in the project, in words: the person reads
+ * whether their project changed before deciding to try again. */
+function keptLine({ edits, steps, label }: ReturnType<typeof keptBefore>): string | undefined {
+  if (edits === 1 && label) return `Kept from before it stopped: ${label}.`;
+  if (edits === 1) return "The edit it made before stopping is kept.";
+  if (edits > 1) return `The ${edits} edits it made before stopping are kept.`;
+  if (steps > 0) return "Nothing in the project changed.";
+  return undefined;
+}
 function ErrorNotice({
   raw,
   retry,
@@ -1740,8 +1750,14 @@ function ErrorNotice({
   fallbackTitle,
   signIn,
   id,
+  who,
+  kept,
 }: {
   raw: string;
+  /** The provider that failed, named in the title. */
+  who?: string;
+  /** What the failed turn left in the project, in a line of its own. */
+  kept?: string;
   retry?: () => void;
   retryDisabled?: boolean;
   fallbackTitle?: string;
@@ -1750,7 +1766,7 @@ function ErrorNotice({
   id: string;
 }) {
   const [open, setOpen] = useState(false);
-  const p = presentError(raw);
+  const p = presentError(raw, who);
   const reconnect = p.title === SIGN_IN_TITLE ? signIn : undefined;
   const title =
     fallbackTitle && p.title === "Something needs attention"
@@ -1779,6 +1795,7 @@ function ErrorNotice({
         }}
       >
         <text style={{ ...quiet, ...shrink }}>{p.message}</text>
+        {kept && <text style={{ ...quiet, ...shrink, color: t("colors.text") }}>{kept}</text>}
         {(retry || reconnect || details) && (
           <div style={{ ...row, gap: t("metrics.text_padding") }}>
             {reconnect && (
@@ -2102,6 +2119,8 @@ function AssistantMessageView({
         <ErrorNotice
           id={`error-${m.key}`}
           raw={text}
+          who={named(s.catalog.providers, s.settings.provider) || undefined}
+          kept={keptLine(keptBefore(s.rows.items, m.rowId))}
           // Only the thread's latest outcome offers Try Again.
           {...(latest ? { retry: () => send({ type: "retry", id: m.rowId }) } : {})}
           retryDisabled={working}
@@ -3662,6 +3681,7 @@ function Conversation({
   starting,
   retryLocal,
   resend,
+  resume,
 }: {
   s: Snapshot;
   send: Send;
@@ -3671,6 +3691,9 @@ function Conversation({
   /** Send a direction the run refused again, as a message of its own
    * (queued while a turn runs); absent while the composer holds a draft. */
   resend?: (from: string, text: string) => void;
+  /** Send words of the person's own as the next message (an empty
+   * composer only); absent while the composer holds a draft. */
+  resume?: (text: string) => void;
 }) {
   const list = entries(s);
   // An error card after a failed send tells its failure (with Try Again),
@@ -3685,6 +3708,7 @@ function Conversation({
     if (m.role === "user" && next?.role === "assistant" && next.value.error === true)
       told.add(m.rowId);
   });
+  const lastWork = list.filter((e) => e.kind === "work").at(-1)?.key;
   const render = (e: Entry): ComponentChildren => {
     if (e.kind === "working") {
       if (starting === "waiting") return null;
@@ -3821,6 +3845,17 @@ function Conversation({
           ) : (
             // Folded, the work goes; what the person said stays, in order.
             e.said.map((m) => item(m))
+          )}
+          {e.stopped && e.key === lastWork && s.runId === null && resume && (
+            // The turn the person stopped picks up where it stopped, in
+            // their own words; what Up next holds waits for its Send Now.
+            <div style={{ ...row, paddingLeft: t("metrics.hit"), gap: t("space.xs") }}>
+              <QueueAction
+                label="Resume"
+                title="Ask the agent to carry on from where it stopped"
+                onClick={() => resume("Carry on from where you stopped.")}
+              />
+            </div>
           )}
         </div>
       );
@@ -5453,6 +5488,16 @@ export function AgentView({
                             from,
                             text,
                             ...(published.runId === null ? {} : { queue: true }),
+                            ...(published.draft.sent === undefined ? {} : { composerEpoch: published.draft.sent }),
+                          })
+                      : undefined
+                  }
+                  resume={
+                    published.draft.text.trim() === "" && published.attachments.length === 0
+                      ? (text) =>
+                          submit({
+                            type: "submit",
+                            text,
                             ...(published.draft.sent === undefined ? {} : { composerEpoch: published.draft.sent }),
                           })
                       : undefined

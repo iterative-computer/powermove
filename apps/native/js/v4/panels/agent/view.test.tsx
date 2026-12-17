@@ -2004,7 +2004,8 @@ test("a real provider timeout keeps the failure card and its details", async () 
         .nodes.some(
           (n) =>
             n.props.role === "alert" &&
-            String(n.props.label).startsWith("The request timed out"),
+            // It names who failed (PMV-11).
+            String(n.props.label).startsWith("ChatGPT took too long to answer"),
         ),
     ).toBe(true);
     expect(has(root, "Try Again")).toBe(true);
