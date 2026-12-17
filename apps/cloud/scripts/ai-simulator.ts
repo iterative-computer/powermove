@@ -65,6 +65,10 @@ function openaiTokens(body: Record<string, any>) {
   return tokens([body.instructions, input, body.tools]) + audio;
 }
 
+/** A JPEG's header alone: its SOF0 says the pixel size (for tests that only read dimensions). */
+export function jpegHeader(width: number, height: number): Uint8Array {
+  return new Uint8Array([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, height >> 8, height & 0xff, width >> 8, width & 0xff, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9]);
+}
 export const tokens = (value: unknown) => Math.max(1, Math.ceil(JSON.stringify(value ?? '').length / 4));
 
 function lastUserText(messages: any[]): string {
