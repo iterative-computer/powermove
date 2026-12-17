@@ -2052,6 +2052,7 @@ impl Controller {
         };
         if let Some(session) = session {
             let project = session.project.clone();
+            drop(crate::new_from_media::take(&project));
             let kernel = self.kernel.clone();
             let profile = self.profile.clone();
             let closing = kernel.shell(ShellCall::Close(session));
@@ -6031,6 +6032,7 @@ impl Controller {
                 };
                 self.expression_sheet(input, cx);
             }
+            "importNewProjectMedia" => self.import_new_project_media(cx),
             "import" => self.pick_media(None, true, cx),
             "importFolder" => self.pick_media_folder(None, cx),
             "importSequence" => self.pick_sequence(cx),
@@ -6075,7 +6077,15 @@ impl Controller {
                 let rx = platform::paths(&self.host.borrow().window, false);
                 cx.spawn(async move |this, cx| {
                     if let Ok(Some(path)) = rx.recv().await {
-                        let _ = this.update(cx, |v, cx| v.open_file(path, cx));
+                        let _ = this.update(cx, |v, cx| {
+                            // The panel takes any file: media starts a new
+                            // project instead of failing as a project.
+                            if crate::new_from_media::is_media(&path) {
+                                v.new_project_from(vec![path], cx);
+                            } else {
+                                v.open_file(path, cx);
+                            }
+                        });
                     }
                 })
                 .detach();
@@ -6238,16 +6248,6 @@ impl Controller {
             // v1: Return (and the row menu's Rename…) opens the selected
             // layer's name field in the timeline; a text layer's Return edits
             // its text first (text.editSelected steps aside otherwise).
-            "saveAnimationPreset" => {
-                if let Some(runtime) = self.builtins.runtime.clone() {
-                    let _ = runtime
-                        .preset_sheet(cmd.args.first().cloned().unwrap_or(serde_json::json!({})));
-                    self.host
-                        .borrow()
-                        .send_command("panel:show:fxbrowser", vec![]);
-                    self.drain_builtins(cx);
-                }
-            }
             "renameLayer" => {
                 let Some(runtime) = self.builtins.runtime.clone() else {
                     return false;

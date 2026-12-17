@@ -320,8 +320,12 @@ impl Controller {
         }
     }
 
-    /// Files dropped on the window: projects open, media lands at the playhead.
+    /// Files dropped on the window: projects open, media lands at the
+    /// playhead. On Home there is no playhead: media starts a new project.
     pub(crate) fn import_dropped(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.home_shown() {
+            return self.drop_on_home(paths, cx);
+        }
         let place = self.places_imports().then(|| (self.time(), None));
         self.import_drop(paths, false, place, None, SvgPlacement::default(), cx);
     }
@@ -353,6 +357,10 @@ impl Controller {
             occupied,
             preferred_lane,
         })
+    }
+    /// Whether several files imported at once lie one after another.
+    pub(crate) fn lays_imports_end_to_end(&self, cx: &App) -> bool {
+        self.places_imports() && self.track_run(None, cx).is_some()
     }
     /// Files dropped on the viewer: placed at the playhead, on top.
     pub(crate) fn drop_on_viewer(
@@ -947,12 +955,9 @@ impl Controller {
         paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Vec<PathBuf> {
-        let (projects, media): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| {
-            matches!(
-                path.extension().and_then(|x| x.to_str()),
-                Some("pmv" | "json")
-            )
-        });
+        let (projects, media): (Vec<_>, Vec<_>) = paths
+            .into_iter()
+            .partition(|path| crate::new_from_media::is_project(path));
         match projects.into_iter().next() {
             Some(path) => {
                 self.open_file(path, cx);

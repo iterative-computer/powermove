@@ -334,6 +334,20 @@ impl<P: LibraryPort> LibraryController<P> {
         self.effects.push_back(HostEffect::ShowNewProject);
         Ok(())
     }
+    /// A project with no sheet (made from dropped files), its name made unique.
+    pub fn create_named(&mut self, mut values: NewProject) -> Result<(), Failure> {
+        if self.form.is_some() || self.rename.is_some() {
+            return Err(Failure::Busy);
+        }
+        let names = self
+            .snapshot
+            .rows
+            .iter()
+            .map(|r| r.name.clone())
+            .collect::<Vec<_>>();
+        values.name = unique(values.name.trim(), &names);
+        self.send(Command::Create(values))
+    }
     pub fn create(&mut self) -> Result<(), Failure> {
         let form = self.form.as_ref().ok_or(Failure::Stale)?;
         if !form.can_create() {

@@ -1031,7 +1031,6 @@ pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bo
         row("Copy", "copyLayers", json!([pressed]), true),
         row("Paste", "pasteLayers", json!([]), can_paste),
         serde_json::Value::Null,
-        plain("Save Animation Preset…", "saveAnimationPreset"),
         plain("Duplicate", "duplicate"),
         plain("Group Layers", "groupLayers"),
     ]);

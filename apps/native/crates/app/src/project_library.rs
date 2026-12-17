@@ -210,6 +210,8 @@ pub struct ProjectLibrary {
     /// A failure Home reports in its header (the editor's status line is
     /// hidden under Home), until the next action.
     notice: Option<String>,
+    /// The files the project being created is made from.
+    from_media: Option<crate::new_from_media::Media>,
     /// v1's Home settings (`projectsSection`, `projectsSort`, `projectsView`)
     /// are written through the kernel, the only writer.
     kernel: KernelHandle,
@@ -329,11 +331,35 @@ impl ProjectLibrary {
             announced_open: None,
             columns: 1,
             notice: None,
+            from_media: None,
             kernel,
         }
     }
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
+    }
+    /// Home's status line.
+    pub(crate) fn say(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
+        self.notice = notice;
+        cx.notify();
+    }
+    /// Creates `project` for `media`, which its window imports once it shows.
+    pub(crate) fn create_from(
+        &mut self,
+        project: crate::library_surface::form::NewProject,
+        media: crate::new_from_media::Media,
+        cx: &mut Context<Self>,
+    ) {
+        match self.controller.create_named(project) {
+            Ok(()) => self.from_media = Some(media),
+            Err(Failure::Busy) => {
+                self.notice = Some("Finish what’s under way here, then drop the files again.".into())
+            }
+            Err(_) => self.notice = Some("The project couldn’t be created.".into()),
+        }
+        // The window asking is mid-update, and a pump may call back into it.
+        let this = cx.entity();
+        cx.defer(move |cx| this.update(cx, |v, cx| v.pump(cx)));
     }
     /// Takes finished work and turns the controller's effects into platform calls.
     pub fn pump(&mut self, cx: &mut Context<Self>) {
@@ -380,6 +406,10 @@ impl ProjectLibrary {
         }
         for effect in self.controller.take_effects() {
             self.effect(effect, cx);
+        }
+        // Their project was made, or wasn't.
+        if !self.controller.busy() && self.from_media.take().is_some() {
+            self.notice = None;
         }
         if self.controller.opening().is_none()
             && !self.idle_running
@@ -431,6 +461,13 @@ impl ProjectLibrary {
             } => {
                 if let Some(sheet) = self.sheet.borrow_mut().take() {
                     sheet.close();
+                }
+                if created
+                    && let ShellReply::Opened { session, .. } = &reply
+                    && let Some(media) = self.from_media.take()
+                {
+                    self.notice = None;
+                    crate::new_from_media::wait_for(&session.project, media);
                 }
                 (self.sink)(
                     Outbound::Opened {
@@ -2674,8 +2711,41 @@ impl Render for ProjectLibrary {
         } else {
             body
         };
+        // Files from Finder held over Home: what letting go does.
+        let dropping = cx
+            .active_drag()
+            .and_then(|drag| drag.value.downcast_ref::<ExternalPaths>())
+            .map(|paths| drop_label(paths.paths()))
+            .map(|label| {
+                div()
+                    .debug_selector(|| "home-drop-target".into())
+                    .absolute()
+                    .inset_0()
+                    .corner(&t, m.panel_radius)
+                    .border(px(m.border * 2.))
+                    .border_color(rgb(c.accent))
+                    // Home dims so the label reads over cards and text.
+                    .bg(gpui::rgba(pm_design::settings::with_alpha(c.panel, 0.85)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(t.space.xl))
+                    .child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .px(px(t.space.xl))
+                            .py(px(t.space.lg))
+                            .bg(rgb(c.floating))
+                            .corner(&t, t.radius.lg)
+                            .elevated(&t, Elevation::Menu)
+                            .text_role(&t, Text::Title)
+                            .child(label),
+                    )
+            });
         // One inset sheet on the window ground, as Settings.
         let content = div()
+            .relative()
             .flex_1()
             .min_w(px(0.))
             .mr(px(m.dock_gap))
@@ -2689,7 +2759,8 @@ impl Render for ProjectLibrary {
             .child(header)
             .children(top_slots)
             .child(body)
-            .children(bottom_slots);
+            .children(bottom_slots)
+            .children(dropping);
         div()
             .id("home")
             .relative()
@@ -2961,6 +3032,14 @@ impl ProjectLibrary {
                 })),
             )
             .into_any_element()
+    }
+}
+/// What dropping `paths` on Home does.
+fn drop_label(paths: &[PathBuf]) -> String {
+    use crate::new_from_media::{files_label, is_project};
+    match paths.iter().find(|p| is_project(p)) {
+        Some(project) => format!("Drop to open {}", files_label(std::slice::from_ref(project))),
+        None => format!("Drop to start a project with {}", files_label(paths)),
     }
 }
 /// The defaults of `createNewProjectForm`, for a window with no project.
