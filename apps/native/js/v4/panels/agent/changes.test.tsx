@@ -70,7 +70,12 @@ test("a row says what changed and where", () => {
 test("the whole card plays, compares, undoes and points at its rows' layers", async () => {
   const { root, actions } = await show(states.changes!());
   expect(has(root, "2 changes, one undo step, Warm the opening")).toBe(true);
-  expect(texts(root)).toContain("· one undo step, “Warm the opening”");
+  // At a 310 pt dock every word reads whole: the header says how much
+  // changed (the reply names the step, Undo takes it back), and what each
+  // row changed has its own line under the layer's name.
+  expect(texts(root)).not.toContain("· one undo step, “Warm the opening”");
+  for (const line of ["2 changes", "Warm wash", "0:00–0:03", "Added · Blur", "Added"])
+    expect(texts(root)).toContain(line);
   const strips = nodes(root).filter((n: any) => n.props.style?.borderColor?.token === "colors.accent");
   expect(strips.length).toBe(2);
   const row = byLabel(root, "Warm wash, added · Blur, 0:00–0:03");

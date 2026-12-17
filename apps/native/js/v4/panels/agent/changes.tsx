@@ -216,25 +216,34 @@ function ChangeLine({ card, r, send }: { key?: string; card: ChangeCard; r: Chan
       onPointerLeave={() => send({ type: "hoverChange", runId: card.runId, layerId: null })}
       metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
       style={{
-        ...row,
-        gap: t("metrics.text_padding"),
-        height: t("metrics.hit"),
+        ...column,
+        justifyContent: "center",
+        minHeight: t("metrics.hit"),
+        paddingTop: t("space.xs"),
+        paddingBottom: t("space.xs"),
         paddingLeft: t("space.sm"),
         paddingRight: t("space.sm"),
         borderRadius: t("metrics.inner_radius"),
       }}
     >
-      <Swatch label={r.label} />
-      <text style={{ ...ink, ...shrink, fontWeight: t("typography.medium_weight") }}>
-        {r.name}
-      </text>
-      {/* The layer's name keeps its room; what changed gives way first. */}
-      <text style={{ ...muted, ...shrink, flexShrink: 8 }}>{words}</text>
-      <div style={{ flexGrow: 1, minWidth: t("metrics.gap") }} />
-      <text style={{ ...muted, ...numbers, flexShrink: 0 }}>{range(r)}</text>
+      {/* The layer and when, on one line; what changed reads whole on its
+          own line under the name, so a narrow dock cuts neither. */}
+      <div style={{ ...row, gap: t("metrics.text_padding") }}>
+        <Swatch label={r.label} />
+        <text style={{ ...ink, ...shrink, fontWeight: t("typography.medium_weight") }}>
+          {r.name}
+        </text>
+        <div style={{ flexGrow: 1, minWidth: t("metrics.gap") }} />
+        <text style={{ ...muted, ...numbers, flexShrink: 0 }}>{range(r)}</text>
+      </div>
+      <div style={{ ...row, gap: t("metrics.text_padding") }}>
+        <div role="presentation" style={{ width: t("metrics.symbol_inline"), flexShrink: 0 }} />
+        <text style={{ ...muted, flexShrink: 1 }}>{sentence(words)}</text>
+      </div>
     </div>
   );
 }
+const sentence = (s: string) => s.replace(/^./, (c) => c.toUpperCase());
 
 const MOST_ROWS = 6;
 const control: Style = { borderRadius: t("radius.xs") };
@@ -265,11 +274,8 @@ function WholeCard({ card, send }: { card: ChangeCard; send: Send }) {
         <text style={{ ...ink, flexShrink: 0, fontWeight: t("typography.semibold_weight") }}>
           {counted(card.rows.length)}
         </text>
-        {card.label && (
-          <text style={{ ...muted, ...shrink }}>{`· one undo step, “${card.label}”`}</text>
-        )}
-        {/* Undo stands with the undo step it takes back, as on an earlier
-            turn's line, so the review buttons keep their row in a narrow dock. */}
+        {/* The reply names the undo step and Undo takes it back whole: the
+            header says only how much changed, so it reads in a narrow dock. */}
         <div style={{ flexGrow: 1, minWidth: t("metrics.gap") }} />
         {card.canUndo && (
           <UI.PushButton

@@ -47335,11 +47335,11 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     44,
     48,
     58,
-    69,
-    112,
-    114,
-    117,
-    134,
+    67,
+    116,
+    118,
+    121,
+    138,
   ],
   "nodes": {
     "0": {
@@ -47358,7 +47358,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "children": [
         2,
         8,
-        116,
+        120,
       ],
       "id": 1,
       "input": null,
@@ -47419,23 +47419,40 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "type": "div",
     },
     "100": {
-      "children": [
-        101,
-      ],
+      "children": [],
       "id": 100,
       "input": null,
       "listeners": {},
-      "parent": 93,
+      "parent": 99,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "flexShrink": 0,
+          "width": {
+            "token": "metrics.symbol_inline",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "101": {
+      "children": [
+        102,
+      ],
+      "id": 101,
+      "input": null,
+      "listeners": {},
+      "parent": 99,
       "props": {
         "style": {
           "color": {
             "token": "colors.muted",
           },
-          "flexShrink": 0,
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
-          "fontVariantNumeric": "tabular-nums",
           "lineHeight": {
             "token": "typography.reading_leading",
           },
@@ -47444,25 +47461,22 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "text",
     },
-    "101": {
+    "102": {
       "children": [],
-      "id": 101,
+      "id": 102,
       "input": null,
       "listeners": {},
-      "parent": 100,
+      "parent": 101,
       "props": {},
-      "text": "0:00–0:03",
+      "text": "Added · Blur",
       "type": "text",
     },
-    "102": {
+    "103": {
       "children": [
-        103,
         104,
-        106,
-        108,
-        109,
+        111,
       ],
-      "id": 102,
+      "id": 103,
       "input": null,
       "listeners": {
         "pointerenter": {
@@ -47478,7 +47492,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": false,
         },
       },
-      "parent": 92,
+      "parent": 90,
       "props": {
         "label": "Charge anywhere., added, 0:20–0:23",
         "metadata": {
@@ -47491,17 +47505,17 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
         },
         "role": "listitem",
         "style": {
-          "alignItems": "center",
           "borderRadius": {
             "token": "metrics.inner_radius",
           },
           "display": "flex",
-          "flexDirection": "row",
-          "gap": {
-            "token": "metrics.text_padding",
-          },
-          "height": {
+          "flexDirection": "column",
+          "justifyContent": "center",
+          "minHeight": {
             "token": "metrics.hit",
+          },
+          "paddingBottom": {
+            "token": "space.xs",
           },
           "paddingLeft": {
             "token": "space.sm",
@@ -47509,17 +47523,44 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "paddingRight": {
             "token": "space.sm",
           },
+          "paddingTop": {
+            "token": "space.xs",
+          },
         },
       },
       "text": "",
       "type": "div",
     },
-    "103": {
-      "children": [],
-      "id": 103,
+    "104": {
+      "children": [
+        105,
+        106,
+        108,
+        109,
+      ],
+      "id": 104,
       "input": null,
       "listeners": {},
-      "parent": 102,
+      "parent": 103,
+      "props": {
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "gap": {
+            "token": "metrics.text_padding",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "105": {
+      "children": [],
+      "id": 105,
+      "input": null,
+      "listeners": {},
+      "parent": 104,
       "props": {
         "role": "presentation",
         "style": {
@@ -47541,14 +47582,14 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "104": {
+    "106": {
       "children": [
-        105,
+        107,
       ],
-      "id": 104,
+      "id": 106,
       "input": null,
       "listeners": {},
-      "parent": 102,
+      "parent": 104,
       "props": {
         "style": {
           "color": {
@@ -47572,44 +47613,6 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "text",
     },
-    "105": {
-      "children": [],
-      "id": 105,
-      "input": null,
-      "listeners": {},
-      "parent": 104,
-      "props": {},
-      "text": "Charge anywhere.",
-      "type": "text",
-    },
-    "106": {
-      "children": [
-        107,
-      ],
-      "id": 106,
-      "input": null,
-      "listeners": {},
-      "parent": 102,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.muted",
-          },
-          "flexShrink": 8,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "lineHeight": {
-            "token": "typography.reading_leading",
-          },
-          "overflow": "hidden",
-          "textOverflow": "ellipsis",
-          "whiteSpace": "nowrap",
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
     "107": {
       "children": [],
       "id": 107,
@@ -47617,7 +47620,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "listeners": {},
       "parent": 106,
       "props": {},
-      "text": "added",
+      "text": "Charge anywhere.",
       "type": "text",
     },
     "108": {
@@ -47625,7 +47628,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "id": 108,
       "input": null,
       "listeners": {},
-      "parent": 102,
+      "parent": 104,
       "props": {
         "style": {
           "flexGrow": 1,
@@ -47644,7 +47647,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "id": 109,
       "input": null,
       "listeners": {},
-      "parent": 102,
+      "parent": 104,
       "props": {
         "style": {
           "color": {
@@ -47703,9 +47706,84 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "111": {
       "children": [
         112,
-        114,
+        113,
       ],
       "id": 111,
+      "input": null,
+      "listeners": {},
+      "parent": 103,
+      "props": {
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "gap": {
+            "token": "metrics.text_padding",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "112": {
+      "children": [],
+      "id": 112,
+      "input": null,
+      "listeners": {},
+      "parent": 111,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "flexShrink": 0,
+          "width": {
+            "token": "metrics.symbol_inline",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "113": {
+      "children": [
+        114,
+      ],
+      "id": 113,
+      "input": null,
+      "listeners": {},
+      "parent": 111,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "114": {
+      "children": [],
+      "id": 114,
+      "input": null,
+      "listeners": {},
+      "parent": 113,
+      "props": {},
+      "text": "Added",
+      "type": "text",
+    },
+    "115": {
+      "children": [
+        116,
+        118,
+      ],
+      "id": 115,
       "input": null,
       "listeners": {},
       "parent": 61,
@@ -47723,11 +47801,11 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "112": {
+    "116": {
       "children": [
-        113,
+        117,
       ],
-      "id": 112,
+      "id": 116,
       "input": null,
       "listeners": {
         "click": {
@@ -47737,7 +47815,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": false,
         },
       },
-      "parent": 111,
+      "parent": 115,
       "props": {
         "data-pm-component": "push-button",
         "label": "Play Changes",
@@ -47770,21 +47848,21 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "button",
     },
-    "113": {
+    "117": {
       "children": [],
-      "id": 113,
+      "id": 117,
       "input": null,
       "listeners": {},
-      "parent": 112,
+      "parent": 116,
       "props": {},
       "text": "Play Changes",
       "type": "text",
     },
-    "114": {
+    "118": {
       "children": [
-        115,
+        119,
       ],
-      "id": 114,
+      "id": 118,
       "input": null,
       "listeners": {
         "click": {
@@ -47794,7 +47872,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": false,
         },
       },
-      "parent": 111,
+      "parent": 115,
       "props": {
         "data-pm-component": "push-button",
         "label": "Before / After",
@@ -47827,22 +47905,45 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "button",
     },
-    "115": {
+    "119": {
       "children": [],
-      "id": 115,
+      "id": 119,
       "input": null,
       "listeners": {},
-      "parent": 114,
+      "parent": 118,
       "props": {},
       "text": "Before / After",
       "type": "text",
     },
-    "116": {
+    "12": {
       "children": [
-        117,
-        118,
+        13,
       ],
-      "id": 116,
+      "id": 12,
+      "input": null,
+      "listeners": {},
+      "parent": 11,
+      "props": {
+        "style": {
+          "alignItems": "end",
+          "display": "flex",
+          "flexDirection": "column",
+          "flexShrink": 1,
+          "gap": {
+            "token": "metrics.gap",
+          },
+          "overflow": "hidden",
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "120": {
+      "children": [
+        121,
+        122,
+      ],
+      "id": 120,
       "input": null,
       "listeners": {
         "dragleave": {
@@ -47906,9 +48007,9 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "117": {
+    "121": {
       "children": [],
-      "id": 117,
+      "id": 121,
       "input": {
         "composing": false,
         "composition": null,
@@ -47940,7 +48041,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": false,
         },
       },
-      "parent": 116,
+      "parent": 120,
       "props": {
         "control": "text",
         "data-pm-component": "text-field",
@@ -47986,19 +48087,19 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "textarea",
     },
-    "118": {
+    "122": {
       "children": [
-        119,
-        120,
-        130,
+        123,
+        124,
         134,
-        135,
-        136,
+        138,
+        139,
+        140,
       ],
-      "id": 118,
+      "id": 122,
       "input": null,
       "listeners": {},
-      "parent": 116,
+      "parent": 120,
       "props": {
         "id": "agent-options",
         "style": {
@@ -48028,9 +48129,9 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "119": {
+    "123": {
       "children": [],
-      "id": 119,
+      "id": 123,
       "input": null,
       "listeners": {
         "click": {
@@ -48049,7 +48150,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": true,
         },
       },
-      "parent": 118,
+      "parent": 122,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -48102,38 +48203,15 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "button",
     },
-    "12": {
+    "124": {
       "children": [
-        13,
+        125,
+        130,
       ],
-      "id": 12,
+      "id": 124,
       "input": null,
       "listeners": {},
-      "parent": 11,
-      "props": {
-        "style": {
-          "alignItems": "end",
-          "display": "flex",
-          "flexDirection": "column",
-          "flexShrink": 1,
-          "gap": {
-            "token": "metrics.gap",
-          },
-          "overflow": "hidden",
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "120": {
-      "children": [
-        121,
-        126,
-      ],
-      "id": 120,
-      "input": null,
-      "listeners": {},
-      "parent": 118,
+      "parent": 122,
       "props": {
         "id": "agent-chooser",
         "metadata": {
@@ -48150,13 +48228,13 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "121": {
+    "125": {
       "children": [
-        122,
-        123,
-        125,
+        126,
+        127,
+        129,
       ],
-      "id": 121,
+      "id": 125,
       "input": null,
       "listeners": {
         "click": {
@@ -48175,7 +48253,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": true,
         },
       },
-      "parent": 120,
+      "parent": 124,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -48224,12 +48302,12 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "button",
     },
-    "122": {
+    "126": {
       "children": [],
-      "id": 122,
+      "id": 126,
       "input": null,
       "listeners": {},
-      "parent": 121,
+      "parent": 125,
       "props": {
         "metadata": {
           "symbol": "provider.chatgpt",
@@ -48256,148 +48334,6 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "123": {
-      "children": [
-        124,
-      ],
-      "id": 123,
-      "input": null,
-      "listeners": {},
-      "parent": 121,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.faint",
-          },
-          "flexShrink": 1,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "overflow": "hidden",
-          "textOverflow": "ellipsis",
-          "whiteSpace": "nowrap",
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
-    "124": {
-      "children": [],
-      "id": 124,
-      "input": null,
-      "listeners": {},
-      "parent": 123,
-      "props": {},
-      "text": "GPT-6.1",
-      "type": "text",
-    },
-    "125": {
-      "children": [],
-      "id": 125,
-      "input": null,
-      "listeners": {},
-      "parent": 121,
-      "props": {
-        "metadata": {
-          "pill": "reveal",
-          "symbol": "composer.chevron",
-          "turn": false,
-        },
-        "style": {
-          "color": {
-            "token": "colors.faint",
-          },
-          "flexShrink": 0,
-          "height": {
-            "token": "metrics.composer_symbol",
-          },
-          "marginLeft": {
-            "token": "space.xs",
-          },
-          "symbolSize": {
-            "token": "metrics.composer_symbol",
-          },
-          "width": {
-            "token": "metrics.composer_symbol",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "126": {
-      "children": [
-        127,
-        129,
-      ],
-      "id": 126,
-      "input": null,
-      "listeners": {
-        "click": {
-          "bubble": true,
-          "capture": false,
-          "keys": [],
-          "preventDefault": false,
-        },
-        "keydown": {
-          "bubble": true,
-          "capture": false,
-          "keys": [
-            "Enter",
-            " ",
-          ],
-          "preventDefault": true,
-        },
-      },
-      "parent": 120,
-      "props": {
-        "aria-expanded": false,
-        "aria-haspopup": "menu",
-        "disabled": true,
-        "id": "agent-effort",
-        "label": "Reasoning effort, High",
-        "metadata": {
-          "menuAnchor": true,
-          "pill": "part",
-        },
-        "open": false,
-        "preventDefault": {
-          "keydown": [
-            "Enter",
-            " ",
-          ],
-        },
-        "role": "button",
-        "style": {
-          "alignItems": "center",
-          "borderRadius": {
-            "token": "metrics.inner_radius",
-          },
-          "display": "flex",
-          "flexDirection": "row",
-          "flexShrink": 1,
-          "height": {
-            "token": "metrics.hit",
-          },
-          "minHeight": {
-            "token": "metrics.hit",
-          },
-          "minWidth": {
-            "token": "metrics.hit",
-          },
-          "overflow": "hidden",
-          "paddingLeft": {
-            "token": "space.sm",
-          },
-          "paddingRight": {
-            "token": "space.sm",
-          },
-        },
-        "tabIndex": 0,
-      },
-      "text": "",
-      "type": "button",
-    },
     "127": {
       "children": [
         128,
@@ -48405,7 +48341,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "id": 127,
       "input": null,
       "listeners": {},
-      "parent": 126,
+      "parent": 125,
       "props": {
         "style": {
           "color": {
@@ -48430,7 +48366,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "listeners": {},
       "parent": 127,
       "props": {},
-      "text": "High",
+      "text": "GPT-6.1",
       "type": "text",
     },
     "129": {
@@ -48438,9 +48374,10 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "id": 129,
       "input": null,
       "listeners": {},
-      "parent": 126,
+      "parent": 125,
       "props": {
         "metadata": {
+          "pill": "reveal",
           "symbol": "composer.chevron",
           "turn": false,
         },
@@ -48530,7 +48467,148 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": true,
         },
       },
-      "parent": 118,
+      "parent": 124,
+      "props": {
+        "aria-expanded": false,
+        "aria-haspopup": "menu",
+        "disabled": true,
+        "id": "agent-effort",
+        "label": "Reasoning effort, High",
+        "metadata": {
+          "menuAnchor": true,
+          "pill": "part",
+        },
+        "open": false,
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.inner_radius",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 1,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "overflow": "hidden",
+          "paddingLeft": {
+            "token": "space.sm",
+          },
+          "paddingRight": {
+            "token": "space.sm",
+          },
+        },
+        "tabIndex": 0,
+      },
+      "text": "",
+      "type": "button",
+    },
+    "131": {
+      "children": [
+        132,
+      ],
+      "id": 131,
+      "input": null,
+      "listeners": {},
+      "parent": 130,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.faint",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "132": {
+      "children": [],
+      "id": 132,
+      "input": null,
+      "listeners": {},
+      "parent": 131,
+      "props": {},
+      "text": "High",
+      "type": "text",
+    },
+    "133": {
+      "children": [],
+      "id": 133,
+      "input": null,
+      "listeners": {},
+      "parent": 130,
+      "props": {
+        "metadata": {
+          "symbol": "composer.chevron",
+          "turn": false,
+        },
+        "style": {
+          "color": {
+            "token": "colors.faint",
+          },
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.composer_symbol",
+          },
+          "marginLeft": {
+            "token": "space.xs",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.composer_symbol",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "134": {
+      "children": [
+        135,
+        137,
+      ],
+      "id": 134,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 122,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -48579,14 +48657,14 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "button",
     },
-    "131": {
+    "135": {
       "children": [
-        132,
+        136,
       ],
-      "id": 131,
+      "id": 135,
       "input": null,
       "listeners": {},
-      "parent": 130,
+      "parent": 134,
       "props": {
         "style": {
           "color": {
@@ -48604,22 +48682,22 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "text",
     },
-    "132": {
+    "136": {
       "children": [],
-      "id": 132,
+      "id": 136,
       "input": null,
       "listeners": {},
-      "parent": 131,
+      "parent": 135,
       "props": {},
       "text": "Composition only",
       "type": "text",
     },
-    "133": {
+    "137": {
       "children": [],
-      "id": 133,
+      "id": 137,
       "input": null,
       "listeners": {},
-      "parent": 130,
+      "parent": 134,
       "props": {
         "metadata": {
           "symbol": "composer.chevron",
@@ -48647,9 +48725,9 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "134": {
+    "138": {
       "children": [],
-      "id": 134,
+      "id": 138,
       "input": null,
       "listeners": {
         "click": {
@@ -48668,7 +48746,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": true,
         },
       },
-      "parent": 118,
+      "parent": 122,
       "props": {
         "disabled": false,
         "id": "agent-capture",
@@ -48718,103 +48796,17 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "button",
     },
-    "135": {
+    "139": {
       "children": [],
-      "id": 135,
+      "id": 139,
       "input": null,
       "listeners": {},
-      "parent": 118,
+      "parent": 122,
       "props": {
         "style": {
           "flexGrow": 1,
           "minWidth": {
             "token": "space.xs",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "136": {
-      "children": [
-        137,
-      ],
-      "id": 136,
-      "input": null,
-      "listeners": {
-        "click": {
-          "bubble": true,
-          "capture": false,
-          "keys": [],
-          "preventDefault": false,
-        },
-      },
-      "parent": 118,
-      "props": {
-        "disabled": true,
-        "id": "agent-send",
-        "label": "Send",
-        "role": "button",
-        "style": {
-          "alignItems": "center",
-          "borderRadius": {
-            "token": "metrics.hit",
-          },
-          "display": "flex",
-          "flexDirection": "row",
-          "flexShrink": 0,
-          "height": {
-            "token": "metrics.hit",
-          },
-          "justifyContent": "center",
-          "minHeight": {
-            "token": "metrics.hit",
-          },
-          "minWidth": {
-            "token": "metrics.hit",
-          },
-          "width": {
-            "token": "metrics.hit",
-          },
-        },
-        "tabIndex": 0,
-        "title": "Send",
-      },
-      "text": "",
-      "type": "button",
-    },
-    "137": {
-      "children": [],
-      "id": 137,
-      "input": null,
-      "listeners": {},
-      "parent": 136,
-      "props": {
-        "metadata": {
-          "symbol": "composer.send",
-        },
-        "style": {
-          "alignItems": "center",
-          "background": {
-            "token": "colors.composer_send_idle",
-          },
-          "borderRadius": {
-            "token": "metrics.inner_radius",
-          },
-          "color": {
-            "token": "colors.muted",
-          },
-          "display": "flex",
-          "flexDirection": "row",
-          "height": {
-            "token": "metrics.hit",
-          },
-          "justifyContent": "center",
-          "symbolSize": {
-            "token": "metrics.composer_symbol",
-          },
-          "width": {
-            "token": "metrics.hit",
           },
         },
       },
@@ -48866,6 +48858,92 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "position": "relative",
         },
         "tabIndex": 0,
+      },
+      "text": "",
+      "type": "div",
+    },
+    "140": {
+      "children": [
+        141,
+      ],
+      "id": 140,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 122,
+      "props": {
+        "disabled": true,
+        "id": "agent-send",
+        "label": "Send",
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Send",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "141": {
+      "children": [],
+      "id": 141,
+      "input": null,
+      "listeners": {},
+      "parent": 140,
+      "props": {
+        "metadata": {
+          "symbol": "composer.send",
+        },
+        "style": {
+          "alignItems": "center",
+          "background": {
+            "token": "colors.composer_send_idle",
+          },
+          "borderRadius": {
+            "token": "metrics.inner_radius",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
       },
       "text": "",
       "type": "div",
@@ -50172,9 +50250,9 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "61": {
       "children": [
         62,
-        71,
-        92,
-        111,
+        69,
+        90,
+        115,
       ],
       "id": 61,
       "input": null,
@@ -50214,8 +50292,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
         63,
         64,
         66,
-        68,
-        69,
+        67,
       ],
       "id": 62,
       "input": null,
@@ -50299,46 +50376,8 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "type": "text",
     },
     "66": {
-      "children": [
-        67,
-      ],
+      "children": [],
       "id": 66,
-      "input": null,
-      "listeners": {},
-      "parent": 62,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.muted",
-          },
-          "flexShrink": 1,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "lineHeight": {
-            "token": "typography.reading_leading",
-          },
-          "overflow": "hidden",
-          "textOverflow": "ellipsis",
-          "whiteSpace": "nowrap",
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
-    "67": {
-      "children": [],
-      "id": 67,
-      "input": null,
-      "listeners": {},
-      "parent": 66,
-      "props": {},
-      "text": "· one undo step, “Warm the opening”",
-      "type": "text",
-    },
-    "68": {
-      "children": [],
-      "id": 68,
       "input": null,
       "listeners": {},
       "parent": 62,
@@ -50353,11 +50392,11 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "69": {
+    "67": {
       "children": [
-        70,
+        68,
       ],
-      "id": 69,
+      "id": 67,
       "input": null,
       "listeners": {
         "click": {
@@ -50401,6 +50440,51 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "button",
     },
+    "68": {
+      "children": [],
+      "id": 68,
+      "input": null,
+      "listeners": {},
+      "parent": 67,
+      "props": {},
+      "text": "Undo",
+      "type": "text",
+    },
+    "69": {
+      "children": [
+        70,
+        73,
+        76,
+        80,
+        83,
+      ],
+      "id": 69,
+      "input": null,
+      "listeners": {},
+      "parent": 61,
+      "props": {
+        "label": "Where the changes landed, of 0:23",
+        "role": "img",
+        "style": {
+          "background": {
+            "token": "colors.field",
+          },
+          "borderRadius": {
+            "token": "metrics.inner_radius",
+          },
+          "display": "flex",
+          "flexDirection": "column",
+          "gap": {
+            "token": "space.hair",
+          },
+          "padding": {
+            "token": "space.xs",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
     "7": {
       "children": [],
       "id": 7,
@@ -50443,59 +50527,14 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "type": "button",
     },
     "70": {
-      "children": [],
+      "children": [
+        71,
+        72,
+      ],
       "id": 70,
       "input": null,
       "listeners": {},
       "parent": 69,
-      "props": {},
-      "text": "Undo",
-      "type": "text",
-    },
-    "71": {
-      "children": [
-        72,
-        75,
-        78,
-        82,
-        85,
-      ],
-      "id": 71,
-      "input": null,
-      "listeners": {},
-      "parent": 61,
-      "props": {
-        "label": "Where the changes landed, of 0:23",
-        "role": "img",
-        "style": {
-          "background": {
-            "token": "colors.field",
-          },
-          "borderRadius": {
-            "token": "metrics.inner_radius",
-          },
-          "display": "flex",
-          "flexDirection": "column",
-          "gap": {
-            "token": "space.hair",
-          },
-          "padding": {
-            "token": "space.xs",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "72": {
-      "children": [
-        73,
-        74,
-      ],
-      "id": 72,
-      "input": null,
-      "listeners": {},
-      "parent": 71,
       "props": {
         "role": "presentation",
         "style": {
@@ -50513,12 +50552,12 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "73": {
+    "71": {
       "children": [],
-      "id": 73,
+      "id": 71,
       "input": null,
       "listeners": {},
-      "parent": 72,
+      "parent": 70,
       "props": {
         "role": "presentation",
         "style": {
@@ -50530,12 +50569,12 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "74": {
+    "72": {
       "children": [],
-      "id": 74,
+      "id": 72,
       "input": null,
       "listeners": {},
-      "parent": 72,
+      "parent": 70,
       "props": {
         "role": "presentation",
         "style": {
@@ -50562,15 +50601,15 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "75": {
+    "73": {
       "children": [
-        76,
-        77,
+        74,
+        75,
       ],
-      "id": 75,
+      "id": 73,
       "input": null,
       "listeners": {},
-      "parent": 71,
+      "parent": 69,
       "props": {
         "role": "presentation",
         "style": {
@@ -50588,12 +50627,12 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "76": {
+    "74": {
       "children": [],
-      "id": 76,
+      "id": 74,
       "input": null,
       "listeners": {},
-      "parent": 75,
+      "parent": 73,
       "props": {
         "role": "presentation",
         "style": {
@@ -50620,12 +50659,12 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "77": {
+    "75": {
       "children": [],
-      "id": 77,
+      "id": 75,
       "input": null,
       "listeners": {},
-      "parent": 75,
+      "parent": 73,
       "props": {
         "role": "presentation",
         "style": {
@@ -50637,16 +50676,16 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "78": {
+    "76": {
       "children": [
+        77,
+        78,
         79,
-        80,
-        81,
       ],
-      "id": 78,
+      "id": 76,
       "input": null,
       "listeners": {},
-      "parent": 71,
+      "parent": 69,
       "props": {
         "role": "presentation",
         "style": {
@@ -50664,12 +50703,64 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
+    "77": {
+      "children": [],
+      "id": 77,
+      "input": null,
+      "listeners": {},
+      "parent": 76,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "background": {
+            "token": "colors.labels.teal",
+          },
+          "borderRadius": {
+            "token": "radius.xs",
+          },
+          "flexGrow": 9,
+          "flexShrink": 1,
+          "height": {
+            "token": "space.hair",
+          },
+          "minWidth": 0,
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "78": {
+      "children": [],
+      "id": 78,
+      "input": null,
+      "listeners": {},
+      "parent": 76,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "background": {
+            "token": "colors.labels.teal",
+          },
+          "borderRadius": {
+            "token": "radius.xs",
+          },
+          "flexGrow": 5,
+          "flexShrink": 1,
+          "height": {
+            "token": "space.hair",
+          },
+          "minWidth": 0,
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
     "79": {
       "children": [],
       "id": 79,
       "input": null,
       "listeners": {},
-      "parent": 78,
+      "parent": 76,
       "props": {
         "role": "presentation",
         "style": {
@@ -50712,66 +50803,14 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "type": "div",
     },
     "80": {
-      "children": [],
+      "children": [
+        81,
+        82,
+      ],
       "id": 80,
       "input": null,
       "listeners": {},
-      "parent": 78,
-      "props": {
-        "role": "presentation",
-        "style": {
-          "background": {
-            "token": "colors.labels.teal",
-          },
-          "borderRadius": {
-            "token": "radius.xs",
-          },
-          "flexGrow": 5,
-          "flexShrink": 1,
-          "height": {
-            "token": "space.hair",
-          },
-          "minWidth": 0,
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "81": {
-      "children": [],
-      "id": 81,
-      "input": null,
-      "listeners": {},
-      "parent": 78,
-      "props": {
-        "role": "presentation",
-        "style": {
-          "background": {
-            "token": "colors.labels.teal",
-          },
-          "borderRadius": {
-            "token": "radius.xs",
-          },
-          "flexGrow": 9,
-          "flexShrink": 1,
-          "height": {
-            "token": "space.hair",
-          },
-          "minWidth": 0,
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "82": {
-      "children": [
-        83,
-        84,
-      ],
-      "id": 82,
-      "input": null,
-      "listeners": {},
-      "parent": 71,
+      "parent": 69,
       "props": {
         "role": "presentation",
         "style": {
@@ -50789,12 +50828,12 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "83": {
+    "81": {
       "children": [],
-      "id": 83,
+      "id": 81,
       "input": null,
       "listeners": {},
-      "parent": 82,
+      "parent": 80,
       "props": {
         "role": "presentation",
         "style": {
@@ -50815,12 +50854,12 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "84": {
+    "82": {
       "children": [],
-      "id": 84,
+      "id": 82,
       "input": null,
       "listeners": {},
-      "parent": 82,
+      "parent": 80,
       "props": {
         "role": "presentation",
         "style": {
@@ -50832,16 +50871,16 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "85": {
+    "83": {
       "children": [
+        84,
         86,
         88,
-        90,
       ],
-      "id": 85,
+      "id": 83,
       "input": null,
       "listeners": {},
-      "parent": 71,
+      "parent": 69,
       "props": {
         "style": {
           "alignItems": "center",
@@ -50853,6 +50892,42 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
+    "84": {
+      "children": [
+        85,
+      ],
+      "id": 84,
+      "input": null,
+      "listeners": {},
+      "parent": 83,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 0,
+          "fontSize": {
+            "token": "typography.minimum",
+          },
+          "fontVariantNumeric": "tabular-nums",
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "85": {
+      "children": [],
+      "id": 85,
+      "input": null,
+      "listeners": {},
+      "parent": 84,
+      "props": {},
+      "text": "0:00",
+      "type": "text",
+    },
     "86": {
       "children": [
         87,
@@ -50860,7 +50935,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "id": 86,
       "input": null,
       "listeners": {},
-      "parent": 85,
+      "parent": 83,
       "props": {
         "style": {
           "color": {
@@ -50886,7 +50961,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "listeners": {},
       "parent": 86,
       "props": {},
-      "text": "0:00",
+      "text": "0:11",
       "type": "text",
     },
     "88": {
@@ -50896,7 +50971,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "id": 88,
       "input": null,
       "listeners": {},
-      "parent": 85,
+      "parent": 83,
       "props": {
         "style": {
           "color": {
@@ -50922,7 +50997,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "listeners": {},
       "parent": 88,
       "props": {},
-      "text": "0:11",
+      "text": "0:23",
       "type": "text",
     },
     "9": {
@@ -50982,45 +51057,9 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "90": {
       "children": [
         91,
+        103,
       ],
       "id": 90,
-      "input": null,
-      "listeners": {},
-      "parent": 85,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.muted",
-          },
-          "flexShrink": 0,
-          "fontSize": {
-            "token": "typography.minimum",
-          },
-          "fontVariantNumeric": "tabular-nums",
-          "lineHeight": {
-            "token": "typography.reading_leading",
-          },
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
-    "91": {
-      "children": [],
-      "id": 91,
-      "input": null,
-      "listeners": {},
-      "parent": 90,
-      "props": {},
-      "text": "0:23",
-      "type": "text",
-    },
-    "92": {
-      "children": [
-        93,
-        102,
-      ],
-      "id": 92,
       "input": null,
       "listeners": {},
       "parent": 61,
@@ -51038,15 +51077,12 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "93": {
+    "91": {
       "children": [
-        94,
-        95,
-        97,
+        92,
         99,
-        100,
       ],
-      "id": 93,
+      "id": 91,
       "input": null,
       "listeners": {
         "pointerenter": {
@@ -51062,7 +51098,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": false,
         },
       },
-      "parent": 92,
+      "parent": 90,
       "props": {
         "label": "Warm wash, added · Blur, 0:00–0:03",
         "metadata": {
@@ -51075,17 +51111,17 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
         },
         "role": "listitem",
         "style": {
-          "alignItems": "center",
           "borderRadius": {
             "token": "metrics.inner_radius",
           },
           "display": "flex",
-          "flexDirection": "row",
-          "gap": {
-            "token": "metrics.text_padding",
-          },
-          "height": {
+          "flexDirection": "column",
+          "justifyContent": "center",
+          "minHeight": {
             "token": "metrics.hit",
+          },
+          "paddingBottom": {
+            "token": "space.xs",
           },
           "paddingLeft": {
             "token": "space.sm",
@@ -51093,17 +51129,44 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "paddingRight": {
             "token": "space.sm",
           },
+          "paddingTop": {
+            "token": "space.xs",
+          },
         },
       },
       "text": "",
       "type": "div",
     },
-    "94": {
-      "children": [],
-      "id": 94,
+    "92": {
+      "children": [
+        93,
+        94,
+        96,
+        97,
+      ],
+      "id": 92,
       "input": null,
       "listeners": {},
-      "parent": 93,
+      "parent": 91,
+      "props": {
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "gap": {
+            "token": "metrics.text_padding",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "93": {
+      "children": [],
+      "id": 93,
+      "input": null,
+      "listeners": {},
+      "parent": 92,
       "props": {
         "role": "presentation",
         "style": {
@@ -51125,14 +51188,14 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "95": {
+    "94": {
       "children": [
-        96,
+        95,
       ],
-      "id": 95,
+      "id": 94,
       "input": null,
       "listeners": {},
-      "parent": 93,
+      "parent": 92,
       "props": {
         "style": {
           "color": {
@@ -51156,15 +51219,32 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "text",
     },
+    "95": {
+      "children": [],
+      "id": 95,
+      "input": null,
+      "listeners": {},
+      "parent": 94,
+      "props": {},
+      "text": "Warm wash",
+      "type": "text",
+    },
     "96": {
       "children": [],
       "id": 96,
       "input": null,
       "listeners": {},
-      "parent": 95,
-      "props": {},
-      "text": "Warm wash",
-      "type": "text",
+      "parent": 92,
+      "props": {
+        "style": {
+          "flexGrow": 1,
+          "minWidth": {
+            "token": "metrics.gap",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
     },
     "97": {
       "children": [
@@ -51173,22 +51253,20 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "id": 97,
       "input": null,
       "listeners": {},
-      "parent": 93,
+      "parent": 92,
       "props": {
         "style": {
           "color": {
             "token": "colors.muted",
           },
-          "flexShrink": 8,
+          "flexShrink": 0,
           "fontSize": {
             "token": "typography.body",
           },
+          "fontVariantNumeric": "tabular-nums",
           "lineHeight": {
             "token": "typography.reading_leading",
           },
-          "overflow": "hidden",
-          "textOverflow": "ellipsis",
-          "whiteSpace": "nowrap",
         },
       },
       "text": "",
@@ -51201,20 +51279,25 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "listeners": {},
       "parent": 97,
       "props": {},
-      "text": "added · Blur",
+      "text": "0:00–0:03",
       "type": "text",
     },
     "99": {
-      "children": [],
+      "children": [
+        100,
+        101,
+      ],
       "id": 99,
       "input": null,
       "listeners": {},
-      "parent": 93,
+      "parent": 91,
       "props": {
         "style": {
-          "flexGrow": 1,
-          "minWidth": {
-            "token": "metrics.gap",
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "gap": {
+            "token": "metrics.text_padding",
           },
         },
       },
@@ -51509,12 +51592,6 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "insertBefore",
     "create",
     "setProps",
-    "create",
-    "setText",
-    "insertBefore",
-    "insertBefore",
-    "create",
-    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -51618,13 +51695,9 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "setProps",
     "create",
     "setProps",
-    "setProps",
-    "insertBefore",
     "create",
     "setProps",
-    "create",
-    "setText",
-    "insertBefore",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -51639,6 +51712,20 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "setProps",
     "create",
     "setText",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
     "insertBefore",
     "insertBefore",
     "insertBefore",
@@ -51651,13 +51738,9 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "setProps",
     "create",
     "setProps",
-    "setProps",
-    "insertBefore",
     "create",
     "setProps",
-    "create",
-    "setText",
-    "insertBefore",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -51672,6 +51755,20 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "setProps",
     "create",
     "setText",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
     "insertBefore",
     "insertBefore",
     "insertBefore",
