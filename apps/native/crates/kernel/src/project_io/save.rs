@@ -1049,7 +1049,8 @@ impl SavePlan {
         let mut records = reused;
         for entry in required {
             let offset = out.offset;
-            let (length, sha256) = write_media(entry, &mut out, &mut buf, &temp.path)?;
+            let (length, sha256) =
+                write_media(entry, |bytes| out.write_all(bytes), &mut buf, &temp.path)?;
             written_records.push(records.len());
             records.push(Record {
                 id: entry.id.clone(),
@@ -1332,10 +1333,54 @@ impl Lap {
     }
 }
 
-/// Streams one media item into `out`, verifying any known checksum.
-fn write_media(
+/// Locate a PMV4 range for reading only. The caller hashes the bytes as
+/// copied and must reject a mismatch, even after a successful lookup here.
+/// Never adopt the other document or change the guard for an in-place save.
+fn media_range(
+    version: &FileVersion,
+    offset: u64,
+    length: u64,
+    hash: &str,
+    buf: &mut [u8],
+) -> Option<(Arc<durable::HeldFile>, u64)> {
+    if let Some(held) = &version.held {
+        let file = held.file();
+        // A rename or replacement leaves the open descriptor usable. Even
+        // an in-place rewrite can leave this item's bytes where they were.
+        if file
+            .metadata()
+            .is_ok_and(|m| version.stat.same_file(&durable::stat_of(&m)))
+            || sha_of_range(file, offset, length, buf).is_ok_and(|actual| actual == hash)
+        {
+            return Some((held.clone(), offset));
+        }
+    }
+    // A compacted file can move the range or store it under a retained
+    // version ID instead of its active asset ID. Both indexes are covered by
+    // the footer checksum. Only the open document's byte identity counts.
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&version.path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let record = read_index(&file, meta.len())
+        .ok()?
+        .into_iter()
+        .find(|record| record.length == length && record.sha256 == hash)?;
+    Some((durable::HeldFile::new(file), record.offset))
+}
+
+/// Streams one media item, verifying any known checksum before success.
+pub(super) fn write_media(
     entry: &MediaEntry,
-    out: &mut Out<'_>,
+    mut write: impl FnMut(&[u8]) -> io::Result<()>,
     buf: &mut [u8],
     temp: &Path,
 ) -> Result<(u64, String), ProjectIoError> {
@@ -1348,7 +1393,7 @@ fn write_media(
     let (length, expected) = match &entry.source {
         MediaSource::Memory(bytes) => {
             hasher.update(bytes);
-            out.write_all(bytes).map_err(tmp_err)?;
+            write(bytes).map_err(tmp_err)?;
             (bytes.len() as u64, None)
         }
         MediaSource::Embedded {
@@ -1363,19 +1408,30 @@ fn write_media(
                     version.path.display()
                 ))
             };
-            if !version.is_unchanged()? {
-                // The path no longer names the file (renamed, moved or
-                // deleted while open). The descriptor held since the version
-                // was read is still that file: copy from it while its bytes
-                // are proven the version's, before and after.
-                let Some(src) = version.held_unchanged()? else {
-                    return Err(changed());
-                };
+            if let Some(hash) = sha256 {
+                // The open document owns these bytes by digest, independently
+                // of whether it still has permission to replace the file.
+                let (src, start) =
+                    media_range(version, *offset, *length, hash, buf).ok_or_else(changed)?;
+                copy_range(
+                    src.file(),
+                    start,
+                    *length,
+                    &mut write,
+                    &mut hasher,
+                    buf,
+                    &media_err,
+                    temp,
+                )?;
+            } else if !version.is_unchanged()? {
+                // PMV3 has no range digest. Require the original container
+                // both before and after copying through its held descriptor.
+                let src = version.held_unchanged()?.ok_or_else(changed)?;
                 copy_range(
                     src,
                     *offset,
                     *length,
-                    out,
+                    &mut write,
                     &mut hasher,
                     buf,
                     &media_err,
@@ -1384,41 +1440,35 @@ fn write_media(
                 if version.held_unchanged()?.is_none() {
                     return Err(changed());
                 }
-                let digest = hex(&hasher.finalize());
-                if sha256.as_deref().is_some_and(|want| want != digest) {
-                    return Err(media_err(
-                        "The project media checksum does not match.".into(),
-                    ));
+            } else {
+                #[cfg(test)]
+                source_hooks::hit(&source_hooks::BEFORE_OPEN);
+                let src = File::open(&version.path).map_err(|e| io_err(&version.path, e))?;
+                // The handle copied from must be the file as verified, and stay it
+                // until the copy ends: an item without a checksum (PMV3) has
+                // nothing else to prove its bytes.
+                let held = |src: &File| -> Result<bool, ProjectIoError> {
+                    let meta = src.metadata().map_err(|e| io_err(&version.path, e))?;
+                    Ok(durable::stat_of(&meta).same_file(&version.stat))
+                };
+                if !held(&src)? {
+                    return Err(changed());
                 }
-                return Ok((*length, digest));
-            }
-            #[cfg(test)]
-            source_hooks::hit(&source_hooks::BEFORE_OPEN);
-            let src = File::open(&version.path).map_err(|e| io_err(&version.path, e))?;
-            // The handle copied from must be the file as verified, and stay it
-            // until the copy ends: an item without a checksum (PMV3) has
-            // nothing else to prove its bytes.
-            let held = |src: &File| -> Result<bool, ProjectIoError> {
-                let meta = src.metadata().map_err(|e| io_err(&version.path, e))?;
-                Ok(durable::stat_of(&meta).same_file(&version.stat))
-            };
-            if !held(&src)? {
-                return Err(changed());
-            }
-            copy_range(
-                &src,
-                *offset,
-                *length,
-                out,
-                &mut hasher,
-                buf,
-                &media_err,
-                temp,
-            )?;
-            #[cfg(test)]
-            source_hooks::hit(&source_hooks::AFTER_COPY);
-            if !held(&src)? || !version.is_unchanged()? {
-                return Err(changed());
+                copy_range(
+                    &src,
+                    *offset,
+                    *length,
+                    &mut write,
+                    &mut hasher,
+                    buf,
+                    &media_err,
+                    temp,
+                )?;
+                #[cfg(test)]
+                source_hooks::hit(&source_hooks::AFTER_COPY);
+                if !held(&src)? || !version.is_unchanged()? {
+                    return Err(changed());
+                }
             }
             (*length, sha256.as_deref())
         }
@@ -1436,7 +1486,16 @@ fn write_media(
                     path.display()
                 )));
             }
-            copy_range(&src, 0, *length, out, &mut hasher, buf, &media_err, temp)?;
+            copy_range(
+                &src,
+                0,
+                *length,
+                &mut write,
+                &mut hasher,
+                buf,
+                &media_err,
+                temp,
+            )?;
             (*length, sha256.as_deref())
         }
     };
@@ -1454,7 +1513,7 @@ fn copy_range(
     src: &File,
     offset: u64,
     length: u64,
-    out: &mut Out<'_>,
+    write: &mut impl FnMut(&[u8]) -> io::Result<()>,
     hasher: &mut Sha256,
     buf: &mut [u8],
     media_err: &dyn Fn(String) -> ProjectIoError,
@@ -1466,7 +1525,7 @@ fn copy_range(
         read_at(src, offset + done, &mut buf[..n])
             .map_err(|e| media_err(format!("could not read it ({e})")))?;
         hasher.update(&buf[..n]);
-        out.write_all(&buf[..n]).map_err(|e| io_err(temp, e))?;
+        write(&buf[..n]).map_err(|e| io_err(temp, e))?;
         done += n as u64;
     }
     Ok(())
@@ -1561,7 +1620,7 @@ mod embedded_source_tests {
             limit: None,
         };
         let mut buf = vec![0; 1 << 16];
-        let result = write_media(&entry, &mut out, &mut buf, &temp);
+        let result = write_media(&entry, |bytes| out.write_all(bytes), &mut buf, &temp);
         drop(out);
         result.map(|_| fs::read(&temp).unwrap())
     }

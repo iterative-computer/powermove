@@ -237,6 +237,20 @@ impl Archive {
             original.observed = Some(source.clone());
             return Ok(original);
         }
+        // Saving rebinds imported originals to embedded ranges. The profile
+        // can still hold the exact original even after an in-place rewrite
+        // destroyed that range. Recheck its full digest before trusting it.
+        if let MediaSource::Embedded {
+            length,
+            sha256: Some(hash),
+            ..
+        } = &source.source
+            && let Some(mime) = source.media_type.as_str()
+            && let Ok(mut original) = self.recover(hash, *length, mime)
+        {
+            original.observed = Some(source.clone());
+            return Ok(original);
+        }
         // copy_to owns exclusive destination creation and its streaming fsync.
         let path = self.root.join(crate::new_id("pending-original"));
         source.copy_to(&path)?;

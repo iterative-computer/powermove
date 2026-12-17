@@ -664,6 +664,78 @@ fn live_app_named_mcp_save_is_in_place_and_stale_document_saves_are_refused() {
 }
 
 #[test]
+fn live_mcp_script_replaces_media_even_when_the_working_file_cannot_be_saved() {
+    let f = Fixture::new();
+    let _jobs =
+        crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+            .unwrap();
+    let image = |name: &str, red| {
+        let path = f._root.path().join(name);
+        let bytes = crate::mcp_services::png(&[red, 40, 60, 255], 1, 1).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        (path, bytes)
+    };
+    let (first, old) = image("first.png", 20);
+    let (next, new) = image("next.png", 200);
+    let mut setup = f.connection();
+    start(&mut setup);
+    let imported = setup
+        .dispatch("import_media", &json!({"path":first}))
+        .unwrap();
+    let asset = imported["assetId"].as_str().unwrap();
+    setup
+        .dispatch("finish_session", &json!({"commit":true}))
+        .unwrap();
+    let path = f._root.path().join("working.pmv");
+    f.host
+        .save(f.host.current().unwrap(), Some(path.clone()))
+        .unwrap();
+    std::fs::remove_file(first).unwrap();
+    let incoming = f._root.path().join("incoming.pmv");
+    std::fs::write(&incoming, b"outside version").unwrap();
+    std::fs::rename(incoming, &path).unwrap();
+    let published = || f.host.kernel.published("test").unwrap();
+    assert!(!published().dirty);
+    let doc = published().snapshot.doc_id;
+    f.add_ui();
+    let before = document(&published())["name"].clone();
+    assert!(before.as_str().unwrap().starts_with("UI rename"));
+
+    let mut c = f.connection();
+    start(&mut c);
+    let script = format!(
+        "const [item] = await pm.media.list(); await pm.media.replace(item.id, {});",
+        json!(next)
+    );
+    let reply = c.invoke("run_script", json!({"script":script})).unwrap();
+    assert_eq!(reply["isError"], false, "{reply}");
+    assert!(c.dispatch("save_project", &json!({})).is_err());
+    c.dispatch("finish_session", &json!({"commit":true}))
+        .unwrap();
+    let check = |name: &str, expected: &[u8]| {
+        let current = published();
+        assert_eq!(current.snapshot.doc_id, doc);
+        assert_eq!(document(&current)["name"], before);
+        assert!(current.dirty);
+        let dest = f._root.path().join(name);
+        current.media.get(asset).unwrap().copy_to(&dest).unwrap();
+        assert_eq!(std::fs::read(dest).unwrap(), expected);
+    };
+    check("edited", &new);
+    f.ui(HistoryCall::Undo);
+    check("undone", &old);
+    f.ui(HistoryCall::Redo);
+    check("redone", &new);
+    let copy = f._root.path().join("copy.pmv");
+    f.host
+        .save(f.host.current().unwrap(), Some(copy.clone()))
+        .unwrap();
+    assert!(!published().dirty);
+    assert!(pm_kernel::open_project(&copy, Default::default()).is_ok());
+    assert_eq!(std::fs::read(path).unwrap(), b"outside version");
+}
+
+#[test]
 fn app_memory_uses_durable_metadata_and_survives_agent_rollback_and_reopen() {
     let f = Fixture::new();
     let before = f.host.kernel.published("test").unwrap();
