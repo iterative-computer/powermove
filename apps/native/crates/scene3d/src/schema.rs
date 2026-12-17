@@ -600,6 +600,7 @@ pub fn object(mut v: Value) -> Result<Value> {
             "name",
             "parent",
             "source",
+            "modeling",
             "p",
             "material",
             "useSourceMaterials",
@@ -625,6 +626,28 @@ pub fn object(mut v: Value) -> Result<Value> {
     }
     crate::contract::normalize_object(&mut v)?;
     source(&v["source"])?;
+    // Optional authoring metadata. Rendering only consumes the baked mesh.
+    // Never evaluate project data as a script, including when opening a file.
+    if let Some(recipe) = v.get("modeling") {
+        strict(recipe, &["version", "solid", "at", "on", "floor"])?;
+        if recipe["version"] != 1 || !recipe["solid"].is_object()
+            || !v["source"]["mesh"].is_object()
+            || recipe.to_string().len() > 32768
+        {
+            return fail("Expected a version 1 model recipe and baked mesh");
+        }
+        if let Some(base) = recipe.get("on") { id(base)?; }
+        if let Some(at) = recipe.get("at") {
+            let xyz = at.as_array().filter(|a| a.len() == 3)
+                .ok_or_else(|| Error("Expected a 3D offset".into()))?;
+            for value in xyz { number(value, -100000., 100000., false)?; }
+        }
+        if recipe.get("floor").is_some_and(|v| !v.is_boolean())
+            || recipe["floor"] == true && recipe.get("on").is_some()
+        {
+            return fail("Choose floor or a support model");
+        }
+    }
     v["p"] = properties("object", v.get("p"))?;
     let raw = v.get_mut("material").map(Value::take).unwrap_or_else(|| json!({}));
     v["material"] = material(raw)?;
@@ -638,7 +661,7 @@ pub fn object(mut v: Value) -> Result<Value> {
     Ok(v)
 }
 pub fn light(mut v: Value) -> Result<Value> {
-    strict(&v, &["id", "name", "type", "p", "castShadow", "world"])?;
+    strict(&v, &["id", "name", "type", "p", "castShadow", "world", "studioSlot"])?;
     id(&v["id"])?;
     default(&mut v, "name", json!("Light"));
     text(&v["name"], 1, 160)?;
@@ -657,6 +680,9 @@ pub fn light(mut v: Value) -> Result<Value> {
     )?;
     if let Some(world) = v.get("world").cloned() {
         v["world"] = crate::contract::node("world", world)?;
+    }
+    if let Some(slot) = v.get("studioSlot") {
+        choice(slot, &["key", "fill", "rim"])?;
     }
     v["p"] = properties("light", v.get("p"))?;
     flag(&mut v, "castShadow", true)?;
@@ -819,6 +845,7 @@ pub fn layer_data(r: Role, raw: Value) -> Result<Value> {
                 &raw["object"],
                 &[
                     "source",
+                    "modeling",
                     "material",
                     "useSourceMaterials",
                     "castShadow",
@@ -844,7 +871,7 @@ pub fn layer_data(r: Role, raw: Value) -> Result<Value> {
         }
         Role::Light => {
             strict(&raw, &["light"])?;
-            strict(&raw["light"], &["type", "p", "castShadow", "world"])?;
+            strict(&raw["light"], &["type", "p", "castShadow", "world", "studioSlot"])?;
             for k in ["x", "y", "z", "visible"] {
                 if raw["light"]["p"].get(k).is_some() {
                     return fail("Use the light layer transform for position and visibility");

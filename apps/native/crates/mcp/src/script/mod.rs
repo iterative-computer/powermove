@@ -72,6 +72,7 @@ pub fn script_tools(allowed: impl Fn(&str) -> bool) -> Vec<String> {
     tools.push(crate::control_plane::CONTROL.to_owned());
     tools.push(crate::session::SCRIPT_SKILLS.to_owned());
     tools.push(crate::session::SCRIPT_CARD.to_owned());
+    tools.push(crate::session::SCRIPT_MODEL.to_owned());
     tools.push(crate::session::SCRIPT_PROGRESS.to_owned());
     tools.push(crate::session::SCRIPT_WATCH.to_owned());
     tools
@@ -240,7 +241,7 @@ return { removed: t.summary, findings: review.findings.map((f) => f.message), lo
 pub fn namespace_index() -> Value {
     json!({
         "drillIn": "run_script({ types: [\"compact\"|\"overview\"|\"control\"|\"<namespace>\"|\"effect:<id>\"] })",
-        "edit": ["project", "compositions", "layers", "properties", "keyframes", "effects", "transitions", "timeline", "color", "audio", "captions", "text", "media", "review", "look", "markers", "scene3d", "exports", "commands", "extensions", "change", "context"],
+        "edit": ["project", "compositions", "layers", "properties", "keyframes", "effects", "transitions", "timeline", "color", "audio", "captions", "text", "media", "review", "look", "markers", "model", "scene", "scene3d", "exports", "commands", "extensions", "change", "context"],
         "control": ["tools", "layout", "workspace", "theme", "chrome", "keymap", "viewport", "timelineUi", "fonts", "panels", "controls", "ui"],
     })
 }
@@ -252,7 +253,7 @@ pub fn compact_overview(registry: &Registry) -> String {
     let lt_count = registry.data["layerTypes"].as_array().map_or(0, Vec::len);
     format!(
         "Powermove `pm` compact index (strict TS; 1 Undo step/script; atomic rollback unless keepPartial:true).\n\
-Edit: project, compositions, layers, properties, keyframes, effects ({fx_count}), transitions ({tr_count}), layerTypes ({lt_count}), timeline(+ripple/roll/slide/link/unlink), color, audio, captions, text, media(+wait), review, watch, look, markers, scene3d, exports(video/status/project), commands, extensions(+staging), change, context.\n\
+Edit: project, compositions, layers, properties, keyframes, effects ({fx_count}), transitions ({tr_count}), layerTypes ({lt_count}), timeline(+ripple/roll/slide/link/unlink), color, audio, captions, text, media(+wait), review, watch, look, markers, model, scene, scene3d, exports(video/status/project), commands, extensions(+staging), change, context.\n\
 Control: tools(get/set/list/Defaults), layout(get/set/movePanel/tabWith/setSizes/collapse/maximize/open/close/popout/dockFloating), workspace(list/get/activate/create/update/rename/duplicate/delete/reset/export/import/exportJson/importJson/applyPreset), theme(get/setMode/patch/applyCss/reset), chrome(toolbar/home/projectTitle/projectMenu/settingsButton/panelHeaders/statusBar/timeline), keymap(get/presets/setPreset/bind/unbind/conflicts/set), viewport, timelineUi, fonts(list/measure), panels(+slots/listRegistered/replace/restore), controls(inventory/get/set/setMany/preset/mount/unmount/reset; chrome.* rails/timeline:mode), ui.\n\
 Drill in: run_script({{ types: [\"overview\"|\"control\"|\"effects\"|\"effect:<id>\"|\"<ns>\"] }}) or pm.help(topic). Verify UI: capture_panel(\"window\"|\"toolbar\")."
     )
@@ -337,11 +338,19 @@ pub fn overview(registry: &Registry) -> String {
     let mut namespace = String::new();
     let mut in_const_ns = false;
     let mut in_control = false;
+    let mut in_modeling = false;
     for line in API_DTS.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("// #topic results") {
             break;
         }
+        if trimmed.starts_with("// #topic ") {
+            in_modeling = matches!(trimmed, "// #topic model" | "// #topic scene");
+            if trimmed == "// #topic model" {
+                out.push_str("pm.model: box, cylinder, sphere, revolve, loft, sweep, tube + modifiers\npm.scene: parts, inspect, preview, build, studio, measure, pick (types [\"model\",\"scene\"])\n");
+            }
+        }
+        if in_modeling { continue; }
         if trimmed == "// #topic extensions" {
             out.push_str(
                 "pm.extensions: staging, validateEffect, updateSvg, publish, fork, rebase, store.*\n\
@@ -820,7 +829,7 @@ pub fn spec_for(registry: &Registry) -> Value {
             "additionalProperties": false,
             "properties": {
                 "script": {"type": "string", "minLength": 1, "maxLength": 65536, "description": "TypeScript: the body of an async function (top-level await and return work)."},
-                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 32, "description": "Instead of running: the declarations of these topics: overview, all, roadmap, a namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, markers, scene3d, exports, commands, extensions, panels, controls, ui, results, commands-raw, registry, toolargs), effect:<id>, transition:<id>, or any pm function or type by name (TightenOptions, CaptionStyle, PropertyPath). A name not found is listed in `missing`; the others still come back."},
+                "types": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}, "minItems": 1, "maxItems": 32, "description": "Instead of running: the declarations of these topics: overview, all, roadmap, a namespace (project, compositions, layers, timeline, properties, keyframes, effects, color, transitions, presets, text, captions, media, audio, markers, model, scene, scene3d, exports, commands, extensions, panels, controls, ui, results, commands-raw, registry, toolargs), effect:<id>, transition:<id>, or any pm function or type by name (TightenOptions, CaptionStyle, PropertyPath). A name not found is listed in `missing`; the others still come back."},
                 "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS, "description": format!("Wall time limit; default {DEFAULT_SECONDS}.")},
                 "label": {"type": "string", "maxLength": 80, "description": "The Undo step's name."},
                 "keepPartial": {"type": "boolean", "default": false, "description": "Keep changes applied before an error instead of rolling back atomically."}
