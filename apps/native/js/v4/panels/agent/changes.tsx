@@ -244,7 +244,8 @@ function ChangeLine({ card, r, send }: { key?: string; card: ChangeCard; r: Chan
     </div>
   );
 }
-const sentence = (s: string) => s.replace(/^./, (c) => c.toUpperCase());
+/** Sentence case; a wrap falls after a "·", never before it. */
+const sentence = (s: string) => s.replace(/^./, (c) => c.toUpperCase()).replace(/ · /g, "\u00a0· ");
 
 const MOST_ROWS = 6;
 const control: Style = { borderRadius: t("radius.xs") };
