@@ -2045,9 +2045,6 @@ fn launch_request(
                 |_| settings.model.clone(),
                 |s| s.catalog.resolve(&settings.model).to_owned(),
             )
-        } else if settings.provider == Provider::Chatgpt && let Ok(session) = state.panel.session(thread)
-            && pm_agents::media::supported(Some(session.catalog.resolve(&settings.model))) {
-            session.catalog.resolve(&settings.model).to_owned()
         } else {
             settings.model.clone()
         })

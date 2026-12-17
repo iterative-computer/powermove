@@ -26,11 +26,10 @@ pub(crate) fn spawn_project(
     spec: ProcessSpec,
     run: codex::Run,
     before_spawn: Option<BeforeSpawn>,
-    media: Option<crate::media::Reader>,
     launch_turn: impl FnMut(Option<String>, Vec<Direction>) -> Result<Handle, String> + Send + 'static,
 ) -> Result<Handle, String> {
     let run_id = run.id.clone();
-    let mut client = codex::Client::with_media(media);
+    let mut client = codex::Client::default();
     let initial = client.run(run, 0)?;
     let fallback = StartupFallback {
         run_id,

@@ -55,7 +55,10 @@ fn hearing_in(
         // carries it (AERO_SOUND).
         Provider::Aero => match named {
             Some(id) if model_hears(id) && AERO_SOUND => Ok(format!("{} hears it", label(id))),
-            Some(id) if model_hears(id) => Err("Aero doesn't pass sound to its models yet".into()),
+            Some(id) if model_hears(id) => Err(format!(
+                "Aero hands {} a watch's words, not its sound; it hears source footage with video_read",
+                label(id)
+            )),
             Some(id) => Err(not_heard(id)),
             None => Err("Aero's model takes no sound".into()),
         },
@@ -69,9 +72,10 @@ fn hearing_in(
 pub const CODEX_PASSES: &str =
     "Codex hands it to this run's model when the model hears, and leaves it out when it doesn't";
 
-/// Aero carries a tool result's sound to the model (through the Powermove
-/// cloud's Responses translation). Off until the cloud's GPT-6.3 Astra route
-/// is deployed.
+/// Aero carries a watch's sound to the model. Off: the Powermove cloud
+/// carries sound only in GPT-6.3 Astra's own media reads (`read_media`,
+/// `video_read`, `crate::media`), so on Aero Astra hears the source there and
+/// a watch of the edit hands it what was said.
 pub const AERO_SOUND: bool = false;
 
 /// GPT Astra from 6.3 on (`gpt-6.3-astra`, `openai/gpt-6.3-astra`, a dated
