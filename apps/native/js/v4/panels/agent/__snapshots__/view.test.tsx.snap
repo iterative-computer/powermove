@@ -1,5 +1,4551 @@
 // Bun Snapshot v1, https://bun.sh/docs/test/snapshots
 
+exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validator 1`] = `
+{
+  "focusOrder": [
+    7,
+    9,
+    14,
+    18,
+    28,
+    38,
+    44,
+    48,
+    58,
+    109,
+    111,
+    114,
+    117,
+    134,
+  ],
+  "nodes": {
+    "0": {
+      "children": [
+        1,
+      ],
+      "id": 0,
+      "input": null,
+      "listeners": {},
+      "parent": null,
+      "props": {},
+      "text": "",
+      "type": "root",
+    },
+    "1": {
+      "children": [
+        2,
+        8,
+        116,
+      ],
+      "id": 1,
+      "input": null,
+      "listeners": {},
+      "parent": 0,
+      "props": {
+        "id": "agent-panel",
+        "label": "Powermove agent",
+        "metadata": {
+          "presentation": "docked",
+        },
+        "role": "group",
+        "style": {
+          "background": {
+            "token": "colors.panel",
+          },
+          "display": "flex",
+          "flexDirection": "column",
+          "flexGrow": 1,
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "10": {
+      "children": [
+        11,
+        17,
+        25,
+        31,
+        41,
+        47,
+        55,
+        61,
+      ],
+      "id": 10,
+      "input": null,
+      "listeners": {},
+      "parent": 9,
+      "props": {
+        "id": "agent-conversation-content",
+        "style": {
+          "display": "flex",
+          "flexDirection": "column",
+          "flexShrink": 0,
+          "gap": {
+            "token": "metrics.agent_gap",
+          },
+          "paddingBottom": {
+            "token": "metrics.inset",
+          },
+          "paddingTop": {
+            "token": "metrics.gap",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "100": {
+      "children": [],
+      "id": 100,
+      "input": null,
+      "listeners": {},
+      "parent": 99,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "background": {
+            "token": "colors.labels.blue",
+          },
+          "borderRadius": {
+            "token": "radius.xs",
+          },
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.symbol_inline",
+          },
+          "width": {
+            "token": "metrics.symbol_inline",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "101": {
+      "children": [
+        102,
+      ],
+      "id": 101,
+      "input": null,
+      "listeners": {},
+      "parent": 99,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.text",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "fontWeight": {
+            "token": "typography.medium_weight",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "102": {
+      "children": [],
+      "id": 102,
+      "input": null,
+      "listeners": {},
+      "parent": 101,
+      "props": {},
+      "text": "Charge anywhere.",
+      "type": "text",
+    },
+    "103": {
+      "children": [
+        104,
+      ],
+      "id": 103,
+      "input": null,
+      "listeners": {},
+      "parent": 99,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "104": {
+      "children": [],
+      "id": 104,
+      "input": null,
+      "listeners": {},
+      "parent": 103,
+      "props": {},
+      "text": "added",
+      "type": "text",
+    },
+    "105": {
+      "children": [],
+      "id": 105,
+      "input": null,
+      "listeners": {},
+      "parent": 99,
+      "props": {
+        "style": {
+          "flexGrow": 1,
+          "minWidth": {
+            "token": "metrics.gap",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "106": {
+      "children": [
+        107,
+      ],
+      "id": 106,
+      "input": null,
+      "listeners": {},
+      "parent": 99,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 0,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "fontVariantNumeric": "tabular-nums",
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "107": {
+      "children": [],
+      "id": 107,
+      "input": null,
+      "listeners": {},
+      "parent": 106,
+      "props": {},
+      "text": "0:20–0:23",
+      "type": "text",
+    },
+    "108": {
+      "children": [
+        109,
+        111,
+        113,
+        114,
+      ],
+      "id": 108,
+      "input": null,
+      "listeners": {},
+      "parent": 61,
+      "props": {
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "gap": {
+            "token": "metrics.text_padding",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "109": {
+      "children": [
+        110,
+      ],
+      "id": 109,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 108,
+      "props": {
+        "data-pm-component": "push-button",
+        "label": "Play Changes",
+        "metadata": {
+          "pmKit": {
+            "buttonRole": "normal",
+          },
+        },
+        "style": {
+          "borderRadius": {
+            "token": "radius.xs",
+          },
+          "color": {
+            "token": "colors.text",
+          },
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "height": {
+            "token": "metrics.control",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+        },
+      },
+      "text": "",
+      "type": "button",
+    },
+    "11": {
+      "children": [
+        12,
+      ],
+      "id": 11,
+      "input": null,
+      "listeners": {},
+      "parent": 10,
+      "props": {
+        "label": "You said: tighten the middle",
+        "metadata": {
+          "rowId": "history:m1",
+        },
+        "role": "listitem",
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "justifyContent": "end",
+          "paddingLeft": {
+            "token": "metrics.section_gap",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "110": {
+      "children": [],
+      "id": 110,
+      "input": null,
+      "listeners": {},
+      "parent": 109,
+      "props": {},
+      "text": "Play Changes",
+      "type": "text",
+    },
+    "111": {
+      "children": [
+        112,
+      ],
+      "id": 111,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 108,
+      "props": {
+        "data-pm-component": "push-button",
+        "label": "Before / After",
+        "metadata": {
+          "pmKit": {
+            "buttonRole": "normal",
+          },
+        },
+        "style": {
+          "borderRadius": {
+            "token": "radius.xs",
+          },
+          "color": {
+            "token": "colors.text",
+          },
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "height": {
+            "token": "metrics.control",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+        },
+      },
+      "text": "",
+      "type": "button",
+    },
+    "112": {
+      "children": [],
+      "id": 112,
+      "input": null,
+      "listeners": {},
+      "parent": 111,
+      "props": {},
+      "text": "Before / After",
+      "type": "text",
+    },
+    "113": {
+      "children": [],
+      "id": 113,
+      "input": null,
+      "listeners": {},
+      "parent": 108,
+      "props": {
+        "style": {
+          "flexGrow": 1,
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "114": {
+      "children": [
+        115,
+      ],
+      "id": 114,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 108,
+      "props": {
+        "data-pm-component": "push-button",
+        "label": "Undo",
+        "metadata": {
+          "pmKit": {
+            "buttonRole": "normal",
+          },
+        },
+        "style": {
+          "borderRadius": {
+            "token": "radius.xs",
+          },
+          "color": {
+            "token": "colors.text",
+          },
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "height": {
+            "token": "metrics.control",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+        },
+      },
+      "text": "",
+      "type": "button",
+    },
+    "115": {
+      "children": [],
+      "id": 115,
+      "input": null,
+      "listeners": {},
+      "parent": 114,
+      "props": {},
+      "text": "Undo",
+      "type": "text",
+    },
+    "116": {
+      "children": [
+        117,
+        118,
+      ],
+      "id": 116,
+      "input": null,
+      "listeners": {
+        "dragleave": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "dragover": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "drop": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 1,
+      "props": {
+        "data-pm-drop": "files",
+        "id": "agent-composer",
+        "label": "Message composer",
+        "metadata": {
+          "menuAnchor": true,
+        },
+        "role": "group",
+        "state": {
+          "dropTarget": false,
+        },
+        "style": {
+          "background": {
+            "token": "colors.floating",
+          },
+          "borderColor": {
+            "token": "colors.hairline",
+          },
+          "borderRadius": {
+            "token": "metrics.composer_radius",
+          },
+          "borderWidth": {
+            "token": "metrics.border",
+          },
+          "display": "flex",
+          "flexDirection": "column",
+          "flexShrink": 0,
+          "marginBottom": {
+            "token": "metrics.text_padding",
+          },
+          "marginLeft": {
+            "token": "metrics.text_padding",
+          },
+          "marginRight": {
+            "token": "metrics.text_padding",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "117": {
+      "children": [],
+      "id": 117,
+      "input": {
+        "composing": false,
+        "composition": null,
+        "displayed": "",
+        "observed": "",
+        "selection": [
+          0,
+          0,
+        ],
+        "writes": 0,
+      },
+      "listeners": {
+        "change": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "input": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 116,
+      "props": {
+        "control": "text",
+        "data-pm-component": "text-field",
+        "disabled": false,
+        "id": "agent-composer-text",
+        "label": "Message Powermove agent",
+        "metadata": {
+          "attachmentProject": "synthetic-project",
+          "attachmentThread": "thread",
+          "placeholder": "Ask, edit, build anything.",
+          "submitOnReturn": true,
+        },
+        "state": {
+          "keyboardFocus": true,
+        },
+        "style": {
+          "background": {
+            "token": "colors.floating",
+          },
+          "borderRadius": {
+            "token": "metrics.control_radius",
+          },
+          "color": {
+            "token": "colors.text",
+          },
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "height": {
+            "token": "metrics.field",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Return to send · Shift-Return for a new line · / for shortcuts",
+        "value": "",
+      },
+      "text": "",
+      "type": "textarea",
+    },
+    "118": {
+      "children": [
+        119,
+        120,
+        130,
+        134,
+        135,
+        136,
+      ],
+      "id": 118,
+      "input": null,
+      "listeners": {},
+      "parent": 116,
+      "props": {
+        "id": "agent-options",
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "gap": {
+            "token": "space.xs",
+          },
+          "height": {
+            "token": "metrics.hit",
+          },
+          "marginBottom": {
+            "token": "space.md",
+          },
+          "marginTop": {
+            "token": "space.xl",
+          },
+          "paddingLeft": {
+            "token": "space.sm",
+          },
+          "paddingRight": {
+            "token": "space.md",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "119": {
+      "children": [],
+      "id": 119,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 118,
+      "props": {
+        "aria-expanded": false,
+        "aria-haspopup": "menu",
+        "disabled": true,
+        "id": "agent-add",
+        "label": "Add",
+        "metadata": {
+          "menuAnchor": true,
+          "symbol": "composer.add",
+        },
+        "open": false,
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.secondary",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_add_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Add files",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "12": {
+      "children": [
+        13,
+      ],
+      "id": 12,
+      "input": null,
+      "listeners": {},
+      "parent": 11,
+      "props": {
+        "style": {
+          "alignItems": "end",
+          "display": "flex",
+          "flexDirection": "column",
+          "flexShrink": 1,
+          "gap": {
+            "token": "metrics.gap",
+          },
+          "overflow": "hidden",
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "120": {
+      "children": [
+        121,
+        126,
+      ],
+      "id": 120,
+      "input": null,
+      "listeners": {},
+      "parent": 118,
+      "props": {
+        "id": "agent-chooser",
+        "metadata": {
+          "pill": "group",
+        },
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 1,
+          "overflow": "hidden",
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "121": {
+      "children": [
+        122,
+        123,
+        125,
+      ],
+      "id": 121,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 120,
+      "props": {
+        "aria-expanded": false,
+        "aria-haspopup": "menu",
+        "disabled": true,
+        "id": "agent-model",
+        "label": "Model, GPT-6.1",
+        "metadata": {
+          "menuAnchor": true,
+          "pill": "part",
+        },
+        "open": false,
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.inner_radius",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "paddingLeft": {
+            "token": "space.sm",
+          },
+          "paddingRight": {
+            "token": "space.sm",
+          },
+        },
+        "tabIndex": 0,
+      },
+      "text": "",
+      "type": "button",
+    },
+    "122": {
+      "children": [],
+      "id": 122,
+      "input": null,
+      "listeners": {},
+      "parent": 121,
+      "props": {
+        "metadata": {
+          "symbol": "provider.chatgpt",
+        },
+        "style": {
+          "color": {
+            "token": "colors.faint",
+          },
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.symbol_panel",
+          },
+          "marginRight": {
+            "token": "space.sm",
+          },
+          "symbolSize": {
+            "token": "metrics.symbol_panel",
+          },
+          "width": {
+            "token": "metrics.symbol_panel",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "123": {
+      "children": [
+        124,
+      ],
+      "id": 123,
+      "input": null,
+      "listeners": {},
+      "parent": 121,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.faint",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "124": {
+      "children": [],
+      "id": 124,
+      "input": null,
+      "listeners": {},
+      "parent": 123,
+      "props": {},
+      "text": "GPT-6.1",
+      "type": "text",
+    },
+    "125": {
+      "children": [],
+      "id": 125,
+      "input": null,
+      "listeners": {},
+      "parent": 121,
+      "props": {
+        "metadata": {
+          "pill": "reveal",
+          "symbol": "composer.chevron",
+          "turn": false,
+        },
+        "style": {
+          "color": {
+            "token": "colors.faint",
+          },
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.composer_symbol",
+          },
+          "marginLeft": {
+            "token": "space.xs",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.composer_symbol",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "126": {
+      "children": [
+        127,
+        129,
+      ],
+      "id": 126,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 120,
+      "props": {
+        "aria-expanded": false,
+        "aria-haspopup": "menu",
+        "disabled": true,
+        "id": "agent-effort",
+        "label": "Reasoning effort, High",
+        "metadata": {
+          "menuAnchor": true,
+          "pill": "part",
+        },
+        "open": false,
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.inner_radius",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 1,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "overflow": "hidden",
+          "paddingLeft": {
+            "token": "space.sm",
+          },
+          "paddingRight": {
+            "token": "space.sm",
+          },
+        },
+        "tabIndex": 0,
+      },
+      "text": "",
+      "type": "button",
+    },
+    "127": {
+      "children": [
+        128,
+      ],
+      "id": 127,
+      "input": null,
+      "listeners": {},
+      "parent": 126,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.faint",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "128": {
+      "children": [],
+      "id": 128,
+      "input": null,
+      "listeners": {},
+      "parent": 127,
+      "props": {},
+      "text": "High",
+      "type": "text",
+    },
+    "129": {
+      "children": [],
+      "id": 129,
+      "input": null,
+      "listeners": {},
+      "parent": 126,
+      "props": {
+        "metadata": {
+          "symbol": "composer.chevron",
+          "turn": false,
+        },
+        "style": {
+          "color": {
+            "token": "colors.faint",
+          },
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.composer_symbol",
+          },
+          "marginLeft": {
+            "token": "space.xs",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.composer_symbol",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "13": {
+      "children": [
+        14,
+      ],
+      "id": 13,
+      "input": null,
+      "listeners": {},
+      "parent": 12,
+      "props": {
+        "style": {
+          "background": {
+            "token": "colors.field",
+          },
+          "borderRadius": {
+            "token": "metrics.panel_radius",
+          },
+          "display": "flex",
+          "flexDirection": "column",
+          "flexShrink": 1,
+          "gap": {
+            "token": "metrics.gap",
+          },
+          "overflow": "hidden",
+          "paddingBottom": {
+            "token": "metrics.text_padding",
+          },
+          "paddingLeft": {
+            "token": "metrics.inset",
+          },
+          "paddingRight": {
+            "token": "metrics.inset",
+          },
+          "paddingTop": {
+            "token": "metrics.text_padding",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "130": {
+      "children": [
+        131,
+        133,
+      ],
+      "id": 130,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 118,
+      "props": {
+        "aria-expanded": false,
+        "aria-haspopup": "menu",
+        "disabled": true,
+        "id": "agent-access",
+        "label": "Approvals, Composition only",
+        "metadata": {
+          "menuAnchor": true,
+        },
+        "open": false,
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.inner_radius",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 8,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "overflow": "hidden",
+          "paddingLeft": {
+            "token": "space.sm",
+          },
+          "paddingRight": {
+            "token": "space.sm",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Approvals",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "131": {
+      "children": [
+        132,
+      ],
+      "id": 131,
+      "input": null,
+      "listeners": {},
+      "parent": 130,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.faint",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "132": {
+      "children": [],
+      "id": 132,
+      "input": null,
+      "listeners": {},
+      "parent": 131,
+      "props": {},
+      "text": "Composition only",
+      "type": "text",
+    },
+    "133": {
+      "children": [],
+      "id": 133,
+      "input": null,
+      "listeners": {},
+      "parent": 130,
+      "props": {
+        "metadata": {
+          "symbol": "composer.chevron",
+          "turn": false,
+        },
+        "style": {
+          "color": {
+            "token": "colors.faint",
+          },
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.composer_symbol",
+          },
+          "marginLeft": {
+            "token": "space.xs",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.composer_symbol",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "134": {
+      "children": [],
+      "id": 134,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 118,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "135": {
+      "children": [],
+      "id": 135,
+      "input": null,
+      "listeners": {},
+      "parent": 118,
+      "props": {
+        "style": {
+          "flexGrow": 1,
+          "minWidth": {
+            "token": "space.xs",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "136": {
+      "children": [
+        137,
+      ],
+      "id": 136,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 118,
+      "props": {
+        "disabled": true,
+        "id": "agent-send",
+        "label": "Send",
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Send",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "137": {
+      "children": [],
+      "id": 137,
+      "input": null,
+      "listeners": {},
+      "parent": 136,
+      "props": {
+        "metadata": {
+          "symbol": "composer.send",
+        },
+        "style": {
+          "alignItems": "center",
+          "background": {
+            "token": "colors.composer_send_idle",
+          },
+          "borderRadius": {
+            "token": "metrics.inner_radius",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "14": {
+      "children": [
+        15,
+      ],
+      "id": 14,
+      "input": null,
+      "listeners": {
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "select": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 13,
+      "props": {
+        "id": "quote-source-history:m1",
+        "label": "Transcript text",
+        "metadata": {
+          "quoteSource": "thread:history:m1",
+          "userMessage": true,
+        },
+        "style": {
+          "display": "flex",
+          "flexDirection": "column",
+          "flexShrink": 1,
+          "gap": {
+            "token": "metrics.inset",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "overflow": "hidden",
+          "position": "relative",
+        },
+        "tabIndex": 0,
+      },
+      "text": "",
+      "type": "div",
+    },
+    "15": {
+      "children": [
+        16,
+      ],
+      "id": 15,
+      "input": null,
+      "listeners": {},
+      "parent": 14,
+      "props": {
+        "metadata": {
+          "quoteText": "tighten the middle",
+        },
+        "style": {
+          "color": {
+            "token": "colors.text",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.reading",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "16": {
+      "children": [],
+      "id": 16,
+      "input": null,
+      "listeners": {},
+      "parent": 15,
+      "props": {},
+      "text": "tighten the middle",
+      "type": "text",
+    },
+    "17": {
+      "children": [
+        18,
+      ],
+      "id": 17,
+      "input": null,
+      "listeners": {},
+      "parent": 10,
+      "props": {
+        "style": {
+          "display": "flex",
+          "flexDirection": "column",
+          "gap": {
+            "token": "metrics.agent_gap",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "18": {
+      "children": [
+        19,
+        21,
+        23,
+      ],
+      "id": 18,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 17,
+      "props": {
+        "aria-expanded": false,
+        "id": "work-history:m1",
+        "label": "Worked for 48s, Edited the composition",
+        "metadata": {
+          "hoverGroup": true,
+          "hoverStyle": {
+            "background": {
+              "token": "colors.hover",
+            },
+          },
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.inner_radius",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "height": {
+            "token": "metrics.hit",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "paddingRight": {
+            "token": "metrics.gap",
+          },
+        },
+        "tabIndex": 0,
+      },
+      "text": "",
+      "type": "button",
+    },
+    "19": {
+      "children": [
+        20,
+      ],
+      "id": 19,
+      "input": null,
+      "listeners": {},
+      "parent": 18,
+      "props": {
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "2": {
+      "children": [
+        3,
+        7,
+      ],
+      "id": 2,
+      "input": null,
+      "listeners": {},
+      "parent": 1,
+      "props": {
+        "data-pm-slot": "header",
+        "id": "agent-header",
+        "label": "Agent threads",
+        "role": "group",
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "gap": {
+            "token": "metrics.pill_inset",
+          },
+          "height": {
+            "token": "metrics.header",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "20": {
+      "children": [],
+      "id": 20,
+      "input": null,
+      "listeners": {},
+      "parent": 19,
+      "props": {
+        "metadata": {
+          "disclose": false,
+          "symbol": "chevron.right",
+        },
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 0,
+          "symbolSize": {
+            "token": "metrics.symbol_inline",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "21": {
+      "children": [
+        22,
+      ],
+      "id": 21,
+      "input": null,
+      "listeners": {},
+      "parent": 18,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.secondary",
+          },
+          "flexShrink": 0,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "fontVariantNumeric": "tabular-nums",
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "22": {
+      "children": [],
+      "id": 22,
+      "input": null,
+      "listeners": {},
+      "parent": 21,
+      "props": {},
+      "text": "Worked for 48s",
+      "type": "text",
+    },
+    "23": {
+      "children": [
+        24,
+      ],
+      "id": 23,
+      "input": null,
+      "listeners": {},
+      "parent": 18,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+          "paddingLeft": {
+            "token": "metrics.gap",
+          },
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "24": {
+      "children": [],
+      "id": 24,
+      "input": null,
+      "listeners": {},
+      "parent": 23,
+      "props": {},
+      "text": "Edited the composition",
+      "type": "text",
+    },
+    "25": {
+      "children": [
+        26,
+      ],
+      "id": 25,
+      "input": null,
+      "listeners": {},
+      "parent": 10,
+      "props": {
+        "style": {
+          "display": "flex",
+          "flexDirection": "column",
+          "gap": {
+            "token": "metrics.inset",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "26": {
+      "children": [
+        27,
+      ],
+      "id": 26,
+      "input": null,
+      "listeners": {},
+      "parent": 25,
+      "props": {
+        "label": "Agent: Tightened the middle by 2.4 s.",
+        "metadata": {
+          "rowId": "history:t1/1",
+        },
+        "role": "listitem",
+      },
+      "text": "",
+      "type": "div",
+    },
+    "27": {
+      "children": [
+        28,
+      ],
+      "id": 27,
+      "input": null,
+      "listeners": {},
+      "parent": 26,
+      "props": {
+        "style": {
+          "display": "flex",
+          "flexDirection": "column",
+          "gap": {
+            "token": "metrics.text_padding",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "28": {
+      "children": [
+        29,
+      ],
+      "id": 28,
+      "input": null,
+      "listeners": {
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "select": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 27,
+      "props": {
+        "id": "quote-source-history:t1/1",
+        "label": "Transcript text",
+        "metadata": {
+          "quoteSource": "thread:history:t1/1",
+        },
+        "style": {
+          "display": "flex",
+          "flexDirection": "column",
+          "flexShrink": 1,
+          "gap": {
+            "token": "metrics.inset",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "overflow": "hidden",
+          "position": "relative",
+        },
+        "tabIndex": 0,
+      },
+      "text": "",
+      "type": "div",
+    },
+    "29": {
+      "children": [
+        30,
+      ],
+      "id": 29,
+      "input": null,
+      "listeners": {},
+      "parent": 28,
+      "props": {
+        "metadata": {
+          "quoteText": "Tightened the middle by 2.4 s.",
+        },
+        "style": {
+          "color": {
+            "token": "colors.text",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.reading",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "3": {
+      "children": [
+        4,
+        6,
+      ],
+      "id": 3,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 2,
+      "props": {
+        "aria-haspopup": "menu",
+        "data-pm-component": "toolbar-item",
+        "disabled": true,
+        "id": "agent-threads",
+        "label": "Switch thread, New thread",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.inner_radius",
+          },
+          "color": {
+            "token": "colors.text",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "gap": {
+            "token": "metrics.pill_inset",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "paddingLeft": {
+            "token": "metrics.pill_inset",
+          },
+          "paddingRight": {
+            "token": "metrics.pill_inset",
+          },
+          "symbolSize": {
+            "token": "metrics.symbol_toolbar",
+          },
+        },
+      },
+      "text": "",
+      "type": "button",
+    },
+    "30": {
+      "children": [],
+      "id": 30,
+      "input": null,
+      "listeners": {},
+      "parent": 29,
+      "props": {},
+      "text": "Tightened the middle by 2.4 s.",
+      "type": "text",
+    },
+    "31": {
+      "children": [
+        32,
+        33,
+        35,
+        37,
+        38,
+      ],
+      "id": 31,
+      "input": null,
+      "listeners": {},
+      "parent": 10,
+      "props": {
+        "label": "Tighter middle, undone",
+        "role": "group",
+        "style": {
+          "alignItems": "center",
+          "background": {
+            "token": "colors.panel_secondary",
+          },
+          "borderRadius": {
+            "token": "metrics.inner_radius",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "gap": {
+            "token": "metrics.text_padding",
+          },
+          "height": {
+            "token": "metrics.hit",
+          },
+          "paddingLeft": {
+            "token": "space.sm",
+          },
+          "paddingRight": {
+            "token": "space.xs",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "32": {
+      "children": [],
+      "id": 32,
+      "input": null,
+      "listeners": {},
+      "parent": 31,
+      "props": {
+        "metadata": {
+          "symbol": "square.3.layers.3d",
+        },
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 0,
+          "symbolSize": {
+            "token": "metrics.symbol_inline",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "33": {
+      "children": [
+        34,
+      ],
+      "id": 33,
+      "input": null,
+      "listeners": {},
+      "parent": 31,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "fontWeight": {
+            "token": "typography.medium_weight",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "34": {
+      "children": [],
+      "id": 34,
+      "input": null,
+      "listeners": {},
+      "parent": 33,
+      "props": {},
+      "text": "Tighter middle",
+      "type": "text",
+    },
+    "35": {
+      "children": [
+        36,
+      ],
+      "id": 35,
+      "input": null,
+      "listeners": {},
+      "parent": 31,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "36": {
+      "children": [],
+      "id": 36,
+      "input": null,
+      "listeners": {},
+      "parent": 35,
+      "props": {},
+      "text": "undone",
+      "type": "text",
+    },
+    "37": {
+      "children": [],
+      "id": 37,
+      "input": null,
+      "listeners": {},
+      "parent": 31,
+      "props": {
+        "style": {
+          "flexGrow": 1,
+          "minWidth": {
+            "token": "metrics.gap",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "38": {
+      "children": [
+        39,
+      ],
+      "id": 38,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 31,
+      "props": {
+        "id": "changes-redo-run-1",
+        "label": "Redo Tighter middle",
+        "metadata": {
+          "hoverGroup": true,
+          "hoverStyle": {
+            "background": {
+              "token": "colors.hover",
+            },
+          },
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "radius.xs",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "paddingLeft": {
+            "token": "space.sm",
+          },
+          "paddingRight": {
+            "token": "space.sm",
+          },
+        },
+        "tabIndex": 0,
+      },
+      "text": "",
+      "type": "button",
+    },
+    "39": {
+      "children": [
+        40,
+      ],
+      "id": 39,
+      "input": null,
+      "listeners": {},
+      "parent": 38,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.secondary",
+          },
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "4": {
+      "children": [
+        5,
+      ],
+      "id": 4,
+      "input": null,
+      "listeners": {},
+      "parent": 3,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.text",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "40": {
+      "children": [],
+      "id": 40,
+      "input": null,
+      "listeners": {},
+      "parent": 39,
+      "props": {},
+      "text": "Redo",
+      "type": "text",
+    },
+    "41": {
+      "children": [
+        42,
+      ],
+      "id": 41,
+      "input": null,
+      "listeners": {},
+      "parent": 10,
+      "props": {
+        "label": "You said: warm up the opening and add an end card that says Charge anywhere",
+        "metadata": {
+          "rowId": "history:m2",
+        },
+        "role": "listitem",
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "justifyContent": "end",
+          "paddingLeft": {
+            "token": "metrics.section_gap",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "42": {
+      "children": [
+        43,
+      ],
+      "id": 42,
+      "input": null,
+      "listeners": {},
+      "parent": 41,
+      "props": {
+        "style": {
+          "alignItems": "end",
+          "display": "flex",
+          "flexDirection": "column",
+          "flexShrink": 1,
+          "gap": {
+            "token": "metrics.gap",
+          },
+          "overflow": "hidden",
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "43": {
+      "children": [
+        44,
+      ],
+      "id": 43,
+      "input": null,
+      "listeners": {},
+      "parent": 42,
+      "props": {
+        "style": {
+          "background": {
+            "token": "colors.field",
+          },
+          "borderRadius": {
+            "token": "metrics.panel_radius",
+          },
+          "display": "flex",
+          "flexDirection": "column",
+          "flexShrink": 1,
+          "gap": {
+            "token": "metrics.gap",
+          },
+          "overflow": "hidden",
+          "paddingBottom": {
+            "token": "metrics.text_padding",
+          },
+          "paddingLeft": {
+            "token": "metrics.inset",
+          },
+          "paddingRight": {
+            "token": "metrics.inset",
+          },
+          "paddingTop": {
+            "token": "metrics.text_padding",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "44": {
+      "children": [
+        45,
+      ],
+      "id": 44,
+      "input": null,
+      "listeners": {
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "select": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 43,
+      "props": {
+        "id": "quote-source-history:m2",
+        "label": "Transcript text",
+        "metadata": {
+          "quoteSource": "thread:history:m2",
+          "userMessage": true,
+        },
+        "style": {
+          "display": "flex",
+          "flexDirection": "column",
+          "flexShrink": 1,
+          "gap": {
+            "token": "metrics.inset",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "overflow": "hidden",
+          "position": "relative",
+        },
+        "tabIndex": 0,
+      },
+      "text": "",
+      "type": "div",
+    },
+    "45": {
+      "children": [
+        46,
+      ],
+      "id": 45,
+      "input": null,
+      "listeners": {},
+      "parent": 44,
+      "props": {
+        "metadata": {
+          "quoteText": "warm up the opening and add an end card that says Charge anywhere",
+        },
+        "style": {
+          "color": {
+            "token": "colors.text",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.reading",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "46": {
+      "children": [],
+      "id": 46,
+      "input": null,
+      "listeners": {},
+      "parent": 45,
+      "props": {},
+      "text": "warm up the opening and add an end card that says Charge anywhere",
+      "type": "text",
+    },
+    "47": {
+      "children": [
+        48,
+      ],
+      "id": 47,
+      "input": null,
+      "listeners": {},
+      "parent": 10,
+      "props": {
+        "style": {
+          "display": "flex",
+          "flexDirection": "column",
+          "gap": {
+            "token": "metrics.agent_gap",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "48": {
+      "children": [
+        49,
+        51,
+        53,
+      ],
+      "id": 48,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 47,
+      "props": {
+        "aria-expanded": false,
+        "id": "work-history:m2",
+        "label": "Worked for 48s, Edited the composition",
+        "metadata": {
+          "hoverGroup": true,
+          "hoverStyle": {
+            "background": {
+              "token": "colors.hover",
+            },
+          },
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.inner_radius",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "height": {
+            "token": "metrics.hit",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "paddingRight": {
+            "token": "metrics.gap",
+          },
+        },
+        "tabIndex": 0,
+      },
+      "text": "",
+      "type": "button",
+    },
+    "49": {
+      "children": [
+        50,
+      ],
+      "id": 49,
+      "input": null,
+      "listeners": {},
+      "parent": 48,
+      "props": {
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "5": {
+      "children": [],
+      "id": 5,
+      "input": null,
+      "listeners": {},
+      "parent": 4,
+      "props": {},
+      "text": "Threads",
+      "type": "text",
+    },
+    "50": {
+      "children": [],
+      "id": 50,
+      "input": null,
+      "listeners": {},
+      "parent": 49,
+      "props": {
+        "metadata": {
+          "disclose": false,
+          "symbol": "chevron.right",
+        },
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 0,
+          "symbolSize": {
+            "token": "metrics.symbol_inline",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "51": {
+      "children": [
+        52,
+      ],
+      "id": 51,
+      "input": null,
+      "listeners": {},
+      "parent": 48,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.secondary",
+          },
+          "flexShrink": 0,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "fontVariantNumeric": "tabular-nums",
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "52": {
+      "children": [],
+      "id": 52,
+      "input": null,
+      "listeners": {},
+      "parent": 51,
+      "props": {},
+      "text": "Worked for 48s",
+      "type": "text",
+    },
+    "53": {
+      "children": [
+        54,
+      ],
+      "id": 53,
+      "input": null,
+      "listeners": {},
+      "parent": 48,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+          "paddingLeft": {
+            "token": "metrics.gap",
+          },
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "54": {
+      "children": [],
+      "id": 54,
+      "input": null,
+      "listeners": {},
+      "parent": 53,
+      "props": {},
+      "text": "Edited the composition",
+      "type": "text",
+    },
+    "55": {
+      "children": [
+        56,
+      ],
+      "id": 55,
+      "input": null,
+      "listeners": {},
+      "parent": 10,
+      "props": {
+        "style": {
+          "display": "flex",
+          "flexDirection": "column",
+          "gap": {
+            "token": "metrics.inset",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "56": {
+      "children": [
+        57,
+      ],
+      "id": 56,
+      "input": null,
+      "listeners": {},
+      "parent": 55,
+      "props": {
+        "label": "Agent: Warmed the first three seconds and put the line on the end card.",
+        "metadata": {
+          "rowId": "history:t2/1",
+        },
+        "role": "listitem",
+      },
+      "text": "",
+      "type": "div",
+    },
+    "57": {
+      "children": [
+        58,
+      ],
+      "id": 57,
+      "input": null,
+      "listeners": {},
+      "parent": 56,
+      "props": {
+        "style": {
+          "display": "flex",
+          "flexDirection": "column",
+          "gap": {
+            "token": "metrics.text_padding",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "58": {
+      "children": [
+        59,
+      ],
+      "id": 58,
+      "input": null,
+      "listeners": {
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "select": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 57,
+      "props": {
+        "id": "quote-source-history:t2/1",
+        "label": "Transcript text",
+        "metadata": {
+          "quoteSource": "thread:history:t2/1",
+        },
+        "style": {
+          "display": "flex",
+          "flexDirection": "column",
+          "flexShrink": 1,
+          "gap": {
+            "token": "metrics.inset",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "overflow": "hidden",
+          "position": "relative",
+        },
+        "tabIndex": 0,
+      },
+      "text": "",
+      "type": "div",
+    },
+    "59": {
+      "children": [
+        60,
+      ],
+      "id": 59,
+      "input": null,
+      "listeners": {},
+      "parent": 58,
+      "props": {
+        "metadata": {
+          "quoteText": "Warmed the first three seconds and put the line on the end card.",
+        },
+        "style": {
+          "color": {
+            "token": "colors.text",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.reading",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "6": {
+      "children": [],
+      "id": 6,
+      "input": null,
+      "listeners": {},
+      "parent": 3,
+      "props": {
+        "metadata": {
+          "symbol": "chevron.up.chevron.down",
+        },
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 0,
+          "symbolSize": {
+            "token": "metrics.symbol_inline",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "60": {
+      "children": [],
+      "id": 60,
+      "input": null,
+      "listeners": {},
+      "parent": 59,
+      "props": {},
+      "text": "Warmed the first three seconds and put the line on the end card.",
+      "type": "text",
+    },
+    "61": {
+      "children": [
+        62,
+        68,
+        89,
+        108,
+      ],
+      "id": 61,
+      "input": null,
+      "listeners": {},
+      "parent": 10,
+      "props": {
+        "label": "2 changes, one undo step, Warm the opening",
+        "role": "group",
+        "style": {
+          "background": {
+            "token": "colors.panel_secondary",
+          },
+          "borderColor": {
+            "token": "colors.hairline",
+          },
+          "borderRadius": {
+            "token": "metrics.panel_radius",
+          },
+          "borderWidth": {
+            "token": "metrics.border",
+          },
+          "display": "flex",
+          "flexDirection": "column",
+          "gap": {
+            "token": "metrics.text_padding",
+          },
+          "padding": {
+            "token": "metrics.inset",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "62": {
+      "children": [
+        63,
+        64,
+        66,
+      ],
+      "id": 62,
+      "input": null,
+      "listeners": {},
+      "parent": 61,
+      "props": {
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "gap": {
+            "token": "metrics.text_padding",
+          },
+          "paddingLeft": {
+            "token": "space.xs",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "63": {
+      "children": [],
+      "id": 63,
+      "input": null,
+      "listeners": {},
+      "parent": 62,
+      "props": {
+        "metadata": {
+          "symbol": "square.3.layers.3d",
+        },
+        "style": {
+          "color": {
+            "token": "colors.secondary",
+          },
+          "flexShrink": 0,
+          "symbolSize": {
+            "token": "metrics.symbol_inline",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "64": {
+      "children": [
+        65,
+      ],
+      "id": 64,
+      "input": null,
+      "listeners": {},
+      "parent": 62,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.text",
+          },
+          "flexShrink": 0,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "fontWeight": {
+            "token": "typography.semibold_weight",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "65": {
+      "children": [],
+      "id": 65,
+      "input": null,
+      "listeners": {},
+      "parent": 64,
+      "props": {},
+      "text": "2 changes",
+      "type": "text",
+    },
+    "66": {
+      "children": [
+        67,
+      ],
+      "id": 66,
+      "input": null,
+      "listeners": {},
+      "parent": 62,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "67": {
+      "children": [],
+      "id": 67,
+      "input": null,
+      "listeners": {},
+      "parent": 66,
+      "props": {},
+      "text": "· one undo step, “Warm the opening”",
+      "type": "text",
+    },
+    "68": {
+      "children": [
+        69,
+        72,
+        75,
+        79,
+        82,
+      ],
+      "id": 68,
+      "input": null,
+      "listeners": {},
+      "parent": 61,
+      "props": {
+        "label": "Where the changes landed, of 0:23",
+        "role": "img",
+        "style": {
+          "background": {
+            "token": "colors.field",
+          },
+          "borderRadius": {
+            "token": "metrics.inner_radius",
+          },
+          "display": "flex",
+          "flexDirection": "column",
+          "gap": {
+            "token": "space.hair",
+          },
+          "padding": {
+            "token": "space.xs",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "69": {
+      "children": [
+        70,
+        71,
+      ],
+      "id": 69,
+      "input": null,
+      "listeners": {},
+      "parent": 68,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "gap": {
+            "token": "metrics.border",
+          },
+          "height": {
+            "token": "space.sm",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "7": {
+      "children": [],
+      "id": 7,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 2,
+      "props": {
+        "data-pm-component": "toolbar-item",
+        "disabled": false,
+        "id": "agent-new",
+        "label": "New Thread",
+        "metadata": {
+          "symbol": "plus",
+        },
+        "style": {
+          "color": {
+            "token": "colors.secondary",
+          },
+          "flexShrink": 0,
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.symbol_panel",
+          },
+        },
+        "title": "New Thread",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "70": {
+      "children": [],
+      "id": 70,
+      "input": null,
+      "listeners": {},
+      "parent": 69,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "flexGrow": 20,
+          "flexShrink": 1,
+          "minWidth": 0,
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "71": {
+      "children": [],
+      "id": 71,
+      "input": null,
+      "listeners": {},
+      "parent": 69,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "background": {
+            "token": "colors.labels.blue",
+          },
+          "borderColor": {
+            "token": "colors.accent",
+          },
+          "borderRadius": {
+            "token": "radius.xs",
+          },
+          "borderWidth": {
+            "token": "metrics.border",
+          },
+          "flexGrow": 3,
+          "flexShrink": 1,
+          "height": {
+            "token": "space.sm",
+          },
+          "minWidth": 0,
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "72": {
+      "children": [
+        73,
+        74,
+      ],
+      "id": 72,
+      "input": null,
+      "listeners": {},
+      "parent": 68,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "gap": {
+            "token": "metrics.border",
+          },
+          "height": {
+            "token": "space.sm",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "73": {
+      "children": [],
+      "id": 73,
+      "input": null,
+      "listeners": {},
+      "parent": 72,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "background": {
+            "token": "colors.labels.violet",
+          },
+          "borderColor": {
+            "token": "colors.accent",
+          },
+          "borderRadius": {
+            "token": "radius.xs",
+          },
+          "borderWidth": {
+            "token": "metrics.border",
+          },
+          "flexGrow": 3,
+          "flexShrink": 1,
+          "height": {
+            "token": "space.sm",
+          },
+          "minWidth": 0,
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "74": {
+      "children": [],
+      "id": 74,
+      "input": null,
+      "listeners": {},
+      "parent": 72,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "flexGrow": 20,
+          "flexShrink": 1,
+          "minWidth": 0,
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "75": {
+      "children": [
+        76,
+        77,
+        78,
+      ],
+      "id": 75,
+      "input": null,
+      "listeners": {},
+      "parent": 68,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "gap": {
+            "token": "metrics.border",
+          },
+          "height": {
+            "token": "space.sm",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "76": {
+      "children": [],
+      "id": 76,
+      "input": null,
+      "listeners": {},
+      "parent": 75,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "background": {
+            "token": "colors.labels.teal",
+          },
+          "borderRadius": {
+            "token": "radius.xs",
+          },
+          "flexGrow": 9,
+          "flexShrink": 1,
+          "height": {
+            "token": "space.hair",
+          },
+          "minWidth": 0,
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "77": {
+      "children": [],
+      "id": 77,
+      "input": null,
+      "listeners": {},
+      "parent": 75,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "background": {
+            "token": "colors.labels.teal",
+          },
+          "borderRadius": {
+            "token": "radius.xs",
+          },
+          "flexGrow": 5,
+          "flexShrink": 1,
+          "height": {
+            "token": "space.hair",
+          },
+          "minWidth": 0,
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "78": {
+      "children": [],
+      "id": 78,
+      "input": null,
+      "listeners": {},
+      "parent": 75,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "background": {
+            "token": "colors.labels.teal",
+          },
+          "borderRadius": {
+            "token": "radius.xs",
+          },
+          "flexGrow": 9,
+          "flexShrink": 1,
+          "height": {
+            "token": "space.hair",
+          },
+          "minWidth": 0,
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "79": {
+      "children": [
+        80,
+        81,
+      ],
+      "id": 79,
+      "input": null,
+      "listeners": {},
+      "parent": 68,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "gap": {
+            "token": "metrics.border",
+          },
+          "height": {
+            "token": "space.sm",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "8": {
+      "children": [
+        9,
+      ],
+      "id": 8,
+      "input": null,
+      "listeners": {},
+      "parent": 1,
+      "props": {
+        "style": {
+          "display": "flex",
+          "flexDirection": "column",
+          "flexGrow": 1,
+          "flexShrink": 1,
+          "overflow": "hidden",
+          "position": "relative",
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "80": {
+      "children": [],
+      "id": 80,
+      "input": null,
+      "listeners": {},
+      "parent": 79,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "background": {
+            "token": "colors.labels.green",
+          },
+          "borderRadius": {
+            "token": "radius.xs",
+          },
+          "flexGrow": 22.5,
+          "flexShrink": 1,
+          "height": {
+            "token": "space.hair",
+          },
+          "minWidth": 0,
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "81": {
+      "children": [],
+      "id": 81,
+      "input": null,
+      "listeners": {},
+      "parent": 79,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "flexGrow": 0.5,
+          "flexShrink": 1,
+          "minWidth": 0,
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "82": {
+      "children": [
+        83,
+        85,
+        87,
+      ],
+      "id": 82,
+      "input": null,
+      "listeners": {},
+      "parent": 68,
+      "props": {
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "justifyContent": "space-between",
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "83": {
+      "children": [
+        84,
+      ],
+      "id": 83,
+      "input": null,
+      "listeners": {},
+      "parent": 82,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 0,
+          "fontSize": {
+            "token": "typography.minimum",
+          },
+          "fontVariantNumeric": "tabular-nums",
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "84": {
+      "children": [],
+      "id": 84,
+      "input": null,
+      "listeners": {},
+      "parent": 83,
+      "props": {},
+      "text": "0:00",
+      "type": "text",
+    },
+    "85": {
+      "children": [
+        86,
+      ],
+      "id": 85,
+      "input": null,
+      "listeners": {},
+      "parent": 82,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 0,
+          "fontSize": {
+            "token": "typography.minimum",
+          },
+          "fontVariantNumeric": "tabular-nums",
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "86": {
+      "children": [],
+      "id": 86,
+      "input": null,
+      "listeners": {},
+      "parent": 85,
+      "props": {},
+      "text": "0:11",
+      "type": "text",
+    },
+    "87": {
+      "children": [
+        88,
+      ],
+      "id": 87,
+      "input": null,
+      "listeners": {},
+      "parent": 82,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 0,
+          "fontSize": {
+            "token": "typography.minimum",
+          },
+          "fontVariantNumeric": "tabular-nums",
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "88": {
+      "children": [],
+      "id": 88,
+      "input": null,
+      "listeners": {},
+      "parent": 87,
+      "props": {},
+      "text": "0:23",
+      "type": "text",
+    },
+    "89": {
+      "children": [
+        90,
+        99,
+      ],
+      "id": 89,
+      "input": null,
+      "listeners": {},
+      "parent": 61,
+      "props": {
+        "label": "Changes",
+        "role": "list",
+        "style": {
+          "display": "flex",
+          "flexDirection": "column",
+          "gap": {
+            "token": "space.hair",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "9": {
+      "children": [
+        10,
+      ],
+      "id": 9,
+      "input": null,
+      "listeners": {
+        "scroll": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 8,
+      "props": {
+        "id": "agent-conversation",
+        "label": "Agent conversation",
+        "metadata": {
+          "count": 6,
+          "range": [
+            0,
+            6,
+          ],
+          "scrollAnchor": "end",
+          "scrollToken": "thread:0",
+        },
+        "role": "group",
+        "style": {
+          "display": "flex",
+          "flexDirection": "column",
+          "gap": {
+            "token": "metrics.agent_gap",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "overflow": "scroll",
+          "paddingLeft": {
+            "token": "metrics.agent_gap",
+          },
+          "paddingRight": {
+            "token": "metrics.agent_gap",
+          },
+        },
+        "tabIndex": 0,
+      },
+      "text": "",
+      "type": "div",
+    },
+    "90": {
+      "children": [
+        91,
+        92,
+        94,
+        96,
+        97,
+      ],
+      "id": 90,
+      "input": null,
+      "listeners": {
+        "pointerenter": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "pointerleave": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 89,
+      "props": {
+        "label": "Warm wash, added · Blur, 0:00–0:03",
+        "metadata": {
+          "hoverGroup": true,
+          "hoverStyle": {
+            "background": {
+              "token": "colors.hover",
+            },
+          },
+        },
+        "role": "listitem",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.inner_radius",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "gap": {
+            "token": "metrics.text_padding",
+          },
+          "height": {
+            "token": "metrics.hit",
+          },
+          "paddingLeft": {
+            "token": "space.sm",
+          },
+          "paddingRight": {
+            "token": "space.sm",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "91": {
+      "children": [],
+      "id": 91,
+      "input": null,
+      "listeners": {},
+      "parent": 90,
+      "props": {
+        "role": "presentation",
+        "style": {
+          "background": {
+            "token": "colors.labels.violet",
+          },
+          "borderRadius": {
+            "token": "radius.xs",
+          },
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.symbol_inline",
+          },
+          "width": {
+            "token": "metrics.symbol_inline",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "92": {
+      "children": [
+        93,
+      ],
+      "id": 92,
+      "input": null,
+      "listeners": {},
+      "parent": 90,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.text",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "fontWeight": {
+            "token": "typography.medium_weight",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "93": {
+      "children": [],
+      "id": 93,
+      "input": null,
+      "listeners": {},
+      "parent": 92,
+      "props": {},
+      "text": "Warm wash",
+      "type": "text",
+    },
+    "94": {
+      "children": [
+        95,
+      ],
+      "id": 94,
+      "input": null,
+      "listeners": {},
+      "parent": 90,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "95": {
+      "children": [],
+      "id": 95,
+      "input": null,
+      "listeners": {},
+      "parent": 94,
+      "props": {},
+      "text": "added · Blur",
+      "type": "text",
+    },
+    "96": {
+      "children": [],
+      "id": 96,
+      "input": null,
+      "listeners": {},
+      "parent": 90,
+      "props": {
+        "style": {
+          "flexGrow": 1,
+          "minWidth": {
+            "token": "metrics.gap",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "97": {
+      "children": [
+        98,
+      ],
+      "id": 97,
+      "input": null,
+      "listeners": {},
+      "parent": 90,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 0,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "fontVariantNumeric": "tabular-nums",
+          "lineHeight": {
+            "token": "typography.reading_leading",
+          },
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "98": {
+      "children": [],
+      "id": 98,
+      "input": null,
+      "listeners": {},
+      "parent": 97,
+      "props": {},
+      "text": "0:00–0:03",
+      "type": "text",
+    },
+    "99": {
+      "children": [
+        100,
+        101,
+        103,
+        105,
+        106,
+      ],
+      "id": 99,
+      "input": null,
+      "listeners": {
+        "pointerenter": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "pointerleave": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 89,
+      "props": {
+        "label": "Charge anywhere., added, 0:20–0:23",
+        "metadata": {
+          "hoverGroup": true,
+          "hoverStyle": {
+            "background": {
+              "token": "colors.hover",
+            },
+          },
+        },
+        "role": "listitem",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.inner_radius",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "gap": {
+            "token": "metrics.text_padding",
+          },
+          "height": {
+            "token": "metrics.hit",
+          },
+          "paddingLeft": {
+            "token": "space.sm",
+          },
+          "paddingRight": {
+            "token": "space.sm",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+  },
+  "ops": [
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setProps",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+  ],
+}
+`;
+
 exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 1`] = `
 {
   "focusOrder": [

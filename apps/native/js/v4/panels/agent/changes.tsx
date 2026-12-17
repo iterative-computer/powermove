@@ -8,7 +8,7 @@
  * and "undone · Redo" once it is taken back.
  */
 import * as UI from "../../src/components";
-import type { Action, ChangeCard, ChangeRow, Snapshot } from "./contract";
+import type { Action, ChangeCard, ChangeRow, ChangeSpan, Snapshot } from "./contract";
 import type { Entry, Message } from "./present";
 
 const t = UI.token;
@@ -128,10 +128,24 @@ function Swatch({ label }: { label: string }) {
   );
 }
 
-/** The composition's lanes, each strip where it sits, the turn's ringed. */
+/** A lane as proportional pieces: the gaps and strips along it, each as
+ * long as its seconds (flex factors, so no point size is invented). */
+export function laneParts(lane: ChangeSpan[], duration: number) {
+  const parts: { span: ChangeSpan | null; seconds: number }[] = [];
+  let at = 0;
+  for (const span of [...lane].sort((a, b) => a.from - b.from)) {
+    const from = Math.min(Math.max(span.from, at), duration);
+    const to = Math.min(Math.max(span.to, from), duration);
+    if (from > at) parts.push({ span: null, seconds: from - at });
+    if (to > from) parts.push({ span, seconds: to - from });
+    at = to;
+  }
+  if (duration > at) parts.push({ span: null, seconds: duration - at });
+  return parts;
+}
+/** The composition's lanes, each strip where it sits in its swatch: the
+ * turn's full height and ringed in accent, the rest a quiet line. */
 function MiniTimeline({ card }: { card: ChangeCard }) {
-  const length = Math.max(card.duration, 1e-3);
-  const pct = (s: number) => `${Math.min(100, Math.max(0, (s / length) * 100))}%`;
   return (
     <div
       role="img"
@@ -145,22 +159,24 @@ function MiniTimeline({ card }: { card: ChangeCard }) {
       }}
     >
       {card.lanes.map((lane, i) => (
-        <div key={i} role="presentation" style={{ position: "relative", height: t("space.sm") }}>
-          {lane.map((span) => (
+        <div key={i} role="presentation" style={{ ...row, gap: t("metrics.border"), height: t("space.sm") }}>
+          {laneParts(lane, card.duration).map(({ span, seconds }, j) => (
             <div
-              key={span.layerId}
+              key={span ? span.layerId : `gap-${j}`}
               role="presentation"
               style={{
-                position: "absolute",
-                left: pct(span.from),
-                width: pct(span.to - span.from),
-                top: span.changed ? "0%" : "17%",
-                height: span.changed ? "100%" : "66%",
-                borderRadius: t("radius.xs"),
-                background: t(`colors.labels.${span.label}`),
-                opacity: span.changed ? 1 : 0.45,
-                ...(span.changed
-                  ? { borderWidth: t("metrics.border"), borderColor: t("colors.accent") }
+                flexGrow: seconds,
+                flexShrink: 1,
+                minWidth: 0,
+                ...(span
+                  ? {
+                      height: span.changed ? t("space.sm") : t("space.hair"),
+                      borderRadius: t("radius.xs"),
+                      background: t(`colors.labels.${span.label}`),
+                      ...(span.changed
+                        ? { borderWidth: t("metrics.border"), borderColor: t("colors.accent") }
+                        : {}),
+                    }
                   : {}),
               }}
             />
@@ -197,7 +213,7 @@ function ChangeLine({ card, r, send }: { key?: string; card: ChangeCard; r: Chan
       }}
     >
       <Swatch label={r.label} />
-      <text style={{ ...ink, ...shrink, flexShrink: 0, maxWidth: "50%", fontWeight: t("typography.medium_weight") }}>
+      <text style={{ ...ink, ...shrink, fontWeight: t("typography.medium_weight") }}>
         {r.name}
       </text>
       <text style={{ ...muted, ...shrink }}>{words}</text>
@@ -296,7 +312,7 @@ function CardLine({ card, send }: { card: ChangeCard; send: Send }) {
         metadata={{ symbol: "square.3.layers.3d" }}
         style={{ color: t("colors.muted"), symbolSize: t("metrics.symbol_inline"), flexShrink: 0 }}
       />
-      <text style={{ ...(undone ? muted : ink), flexShrink: 0, maxWidth: "55%", ...shrink, fontWeight: t("typography.medium_weight") }}>
+      <text style={{ ...(undone ? muted : ink), ...shrink, fontWeight: t("typography.medium_weight") }}>
         {card.label || "Agent edits"}
       </text>
       <text style={{ ...muted, ...shrink }}>{detail}</text>

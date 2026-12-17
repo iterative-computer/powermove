@@ -7,6 +7,7 @@
 import { Component, createContext, type ComponentChildren } from "preact";
 import { useContext, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { citationLabel, quoteSelection, type Citation } from "./citations";
+import { ChangesCard, placeChanges } from "./changes";
 import * as UI from "../../src/components";
 import { json, type Json, type SurfaceEvent } from "../../src/protocol";
 import type {
@@ -3857,7 +3858,10 @@ function Conversation({
     ) : (
       <Trail key={m.key} m={m} s={s} send={send} local={local} />
     );
-  return <>{list.map(render)}</>;
+  // Each turn that changed the project ends with its Changes card.
+  const changes = placeChanges(list, s);
+  return <>{list.map((e) => [render(e), ...(changes.get(e.key) ?? []).map((placed) =>
+    <ChangesCard key={`changes-${placed.card.runId}`} placed={placed} send={send} />)])}</>;
 }
 
 // ── Queue ────────────────────────────────────────────────────────────────

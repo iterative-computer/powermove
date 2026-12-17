@@ -775,7 +775,14 @@ mod tests {
         let marked: Vec<Vec<bool>> = card.lanes.iter().map(|l| l.iter().map(|s| s.changed).collect()).collect();
         assert_eq!(marked, [vec![true], vec![true], vec![true, false]]);
         assert_eq!((card.state, card.can_undo, card.can_redo), (Shown::Applied, true, false));
-        assert!(super::card("run-1", "x", &layers[3..], &Before::default(), &lanes()).is_none());
+        let untouched = Before {
+            layers: [("c2".to_owned(), layers[3].clone())].into_iter().collect(),
+            touched: ["c2".to_owned()].into_iter().collect(),
+        };
+        assert!(
+            super::card("run-1", "x", &layers[3..], &untouched, &lanes()).is_none(),
+            "a turn that changed nothing here has no card"
+        );
     }
 
     #[test]
