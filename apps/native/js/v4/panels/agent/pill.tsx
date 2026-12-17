@@ -78,8 +78,8 @@ function who(s: Snapshot): string {
 
 /** The pill for this moment, or none: `shown` is whether the turn has
  * worked long enough to show it, `away` whether the person scrolled up,
- * `turnMs` the turn's age since it was sent (the run's own clock when
- * absent, which only starts once the provider takes the run). */
+ * `turnMs` the turn's age since it was sent (the run's own clock, which
+ * also counts from the send, when absent). */
 export function pillState(
   s: Snapshot,
   n: NativeFacts,
@@ -91,10 +91,13 @@ export function pillState(
   }: { starting: boolean; shown: boolean; away: boolean; turnMs?: number | null },
 ): Pill | null {
   const running = s.runId !== null || starting;
+  const age = turnMs ?? s.elapsedMs;
   if (running && s.stalled) {
+    // The card keeps the turn's one clock where the pill had it; how long
+    // the provider has been quiet is its own sentence, never a second timer.
     return {
-      label: `No reply from ${who(s)} for ${workDuration(s.stalled.silentMs)}`,
-      detail: "The connection may have dropped. Your edits so far are safe.",
+      label: `${who(s)} went quiet${age === null ? "" : ` · ${workDuration(age)}`}`,
+      detail: `No reply for ${workDuration(s.stalled.silentMs)}. The connection may have dropped. Your edits so far are safe.`,
       tone: "warning",
       lead: "clock",
       stacked: true,
@@ -116,7 +119,6 @@ export function pillState(
     // A phase still opening ("Starting…") takes the clock too once it has
     // taken a few seconds, so a slow start never reads as a frozen one.
     const opening = phase.endsWith("…");
-    const age = turnMs ?? s.elapsedMs;
     const clock =
       age === null || s.stopping || (opening && age < 3000) ? "" : ` · ${workDuration(age)}`;
     return {

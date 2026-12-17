@@ -1848,11 +1848,13 @@ impl Panel {
         self.track_live_direction(effect)
     }
 
-    pub(crate) fn provider_started(&mut self, effect: &Effect, now: u64) -> Result<()> {
+    /// The provider took the run. Its clock keeps counting from the send: the
+    /// pill, "Worked for" and "You stopped after" all read the one turn clock
+    /// the person started when they pressed Send, slow start included.
+    pub(crate) fn provider_started(&mut self, effect: &Effect, _now: u64) -> Result<()> {
         let session = self.session_mut(&effect.target.thread)?;
         if session.starting {
-            let run = session.run.as_mut().ok_or(Error::Stale)?;
-            run.started_at = now;
+            session.run.as_ref().ok_or(Error::Stale)?;
             session.starting = false;
         }
         Ok(())

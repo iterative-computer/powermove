@@ -1673,19 +1673,40 @@ mod admission_tests {
         assert!(matches!(retried.kind, EffectKind::Send { text, .. } if text == "Keep this"));
     }
     #[test]
-    fn composer_timer_starts_when_the_provider_worker_accepts_the_run() {
+    fn the_turn_clock_counts_from_the_send_through_a_slow_start() {
+        // PMV-11: one origin, the send, for the pill's clock and for what the
+        // turn's row says afterwards ("Worked for", "You stopped after").
         let mut panel = Panel::load(&mut Empty, "p", "t", 0).unwrap();
         let submit = json!({"sequence":1,"target":{"project":"p","thread":"t","run":null},
             "action":{"type":"submit","text":"Start a run","composerEpoch":0}});
         let effect = dispatch_at(&mut panel, 1, &submit, context())
             .unwrap()
             .unwrap();
+        let run = effect.target.run.clone().unwrap();
         let window = Window::new(&panel, "t").unwrap();
-        assert_eq!(window.snapshot(&panel, 0..1, 301).unwrap()["starting"], true);
+        let starting = window.snapshot(&panel, 0..1, 301).unwrap();
+        assert_eq!(starting["starting"], true);
+        let sent_at = 301 - starting["elapsedMs"].as_u64().expect("a slow start already has the turn's clock");
         panel.provider_started(&effect, 301).unwrap();
         let active = window.snapshot(&panel, 0..1, 301).unwrap();
         assert_eq!(active["starting"], false);
-        assert_eq!(active["elapsedMs"], 0);
+        assert_eq!(active["elapsedMs"], starting["elapsedMs"], "the provider taking the run doesn't restart the clock");
+        panel
+            .receive("t", &run, 1, crate::model::Update::Trace(json!({"kind":"tool-start","itemId":"call","toolName":"get_project_state","label":"Get project state"})), 400)
+            .unwrap();
+        panel
+            .receive("t", &run, 2, crate::model::Update::Complete { text: "Done.".into(), error: false, cancelled: false }, 5_001)
+            .unwrap();
+        let window = Window::new(&panel, "t").unwrap();
+        let count = window.snapshot(&panel, 0..1, 5_001).unwrap()["rows"]["count"].as_u64().unwrap() as usize;
+        let done = window.snapshot(&panel, 0..count, 5_001).unwrap();
+        let step = done["rows"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["value"]["kind"] == "tool")
+            .unwrap();
+        assert_eq!(step["trace"]["durationMs"], 5_001 - sent_at, "Worked for counts from the send too");
     }
     #[test]
     fn a_provider_worker_that_cannot_start_restores_the_composer_draft() {

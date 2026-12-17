@@ -109,8 +109,8 @@ test("a stall grows the pill into an amber card whose buttons keep waiting or re
   p.snapshot.activity = "Still waiting on ChatGPT…";
   await root.render(<AgentView publication={p} send={(a) => { actions.push(a); }} />);
   expect(glass(root)).toEqual({
-    label: "No reply from ChatGPT for 32s",
-    detail: "The connection may have dropped. Your edits so far are safe.",
+    label: "ChatGPT went quiet · 52s",
+    detail: "No reply for 32s. The connection may have dropped. Your edits so far are safe.",
     tone: "warning",
     lead: "clock",
     stacked: true,
@@ -190,12 +190,13 @@ test("the clock counts from the send, before the provider takes the run (PMV-11)
     "Starting · 16s",
   );
 });
-test("a stall names the provider as a failed turn does, by the catalogue's name (PMV-11)", () => {
+test("a stall names the provider as a failed turn does and keeps the turn's one clock (PMV-11)", () => {
   const p = fixture();
   p.snapshot.runId = "run";
+  p.snapshot.elapsedMs = 41_000;
   p.snapshot.stalled = { silentMs: 23_000 };
   p.snapshot.catalog.providers = [["chatgpt", "Codex"]];
   expect(pillState(p.snapshot, p.native, { starting: false, shown: true, away: false })?.label).toBe(
-    "No reply from Codex for 23s",
+    "Codex went quiet · 41s",
   );
 });
