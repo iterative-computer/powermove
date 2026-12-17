@@ -29,23 +29,17 @@ interface CloudflareBindings {
   STRIPE_PRICE_EXTRA_USAGE?: string;
   /** Development only: the local fake Stripe (loopback hosts only). */
   STRIPE_API_BASE?: string;
-  /* Aero inference. Secrets: OPENAI_API_KEY, ANTHROPIC_API_KEY, and GEMINI_API_KEY for the Nano Banana image models
-     (without it they are listed unavailable). Base URLs point at the local simulator. */
+  /* Aero inference. Secrets: OPENAI_API_KEY, ANTHROPIC_API_KEY. Base URLs point at the local simulator. */
   OPENAI_API_KEY?: string;
   ANTHROPIC_API_KEY?: string;
-  GEMINI_API_KEY?: string;
   AERO_OPENAI_BASE_URL?: string;
   AERO_ANTHROPIC_BASE_URL?: string;
-  AERO_GEMINI_BASE_URL?: string;
   /* Powermove Cloud transcription (routes/transcribe.ts). Secret: ELEVENLABS_API_KEY. The base URL points at the
      local simulator (development only, loopback hosts only). */
   ELEVENLABS_API_KEY?: string;
   ELEVENLABS_BASE_URL?: string;
   /** One Durable Object per Aero call (src/aero/call.ts): it owns the provider stream and settles the call. */
   AERO_CALLS?: DurableObjectNamespace;
-  /** One Durable Object per Aero image request (src/aero/image-call.ts): it runs and settles the call, and keeps its
-      answer for the request's repeats. */
-  AERO_IMAGES?: DurableObjectNamespace;
   /** Per-IP edge limit for Aero and billing (Workers Rate Limiting). */
   RL_AERO?: RateLimit;
   /** The most Aero may spend across all accounts in a UTC day, in USD (default 50). */
