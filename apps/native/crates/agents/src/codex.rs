@@ -1167,7 +1167,7 @@ pub(crate) fn tool_trace(item: &Value, end: bool) -> Option<Value> {
             (
                 trace::truncate(&name, 120),
                 trace::label(tool),
-                trace::detail(tool, &json!({"tool":tool})),
+                trace::detail(tool, &item["arguments"]),
             )
         }
         _ => return None,
@@ -1363,6 +1363,23 @@ fn another_servers_tool_is_never_read_as_powermoves() {
             .is_none()
     );
     assert!(tool_trace(&own, true).unwrap()["effects"]["memory"].is_array());
+}
+
+/// PMV-11: a Codex script's row read "Editing the composition…" because its
+/// own label never reached the trace.
+#[cfg(test)]
+#[test]
+fn a_scripts_own_label_names_its_row() {
+    let item = json!({"id":"c1","type":"mcpToolCall","server":"powermove","tool":"run_script",
+        "status":"inProgress","arguments":{"label":"Trim the second attempt",
+        "script":"await pm.timeline.trim('c2', 4.2);"}});
+    assert_eq!(tool_trace(&item, false).unwrap()["detail"], "Trim the second attempt");
+    let mut bare = item.clone();
+    bare["arguments"] = json!({"script":"await pm.timeline.trim('c2', 4.2);"});
+    assert!(tool_trace(&bare, false).unwrap().get("detail").is_none());
+    let other = json!({"id":"c2","type":"mcpToolCall","server":"powermove","tool":"probe_media",
+        "status":"inProgress","arguments":{"path":"/tmp/IMG_6476.MOV"}});
+    assert_eq!(tool_trace(&other, false).unwrap()["detail"], "/tmp/IMG_6476.MOV");
 }
 
 #[cfg(test)]
