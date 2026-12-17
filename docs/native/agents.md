@@ -119,9 +119,10 @@ A server that the harness reports as failed to start (Codex's startup status
 or stderr, Claude's `init`) is left out of that harness's later runs until
 Powermove restarts. The run that hit it still warns.
 
-Aero's `mcp` coding tool still lists and calls these servers on demand, with
-the switch off too. It reads them only when the model calls it, never at
-launch. Gating it means changing Aero's tool list.
+Aero and its sub-agents share the registrations loaded at launch. With the
+switch off, `mcp` lists no personal servers and cannot call one by name. On
+Project and Computer access, opting in loads Claude's configuration if present,
+otherwise Codex's. Editor access never allows Aero to use personal servers.
 
 Proof: `agents/tests/user_mcp.rs`
 (`user_servers_stay_out_of_every_launch_until_turned_on`,

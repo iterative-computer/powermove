@@ -246,6 +246,43 @@ fn a_definitive_replay_refusal_retries_the_same_prompt_without_stale_reasoning()
 }
 
 #[test]
+fn a_context_refusal_inside_a_200_is_returned_to_fx_for_compaction() {
+    if !pm_aero_core::available() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("aero-context-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let proxy = Arc::new(Proxy::default());
+    proxy.replies.lock().unwrap().extend([
+        (200, format!("{FIRST}{LAST}")),
+        (
+            200,
+            "data: {\"error\":{\"code\":\"provider_context\"}}\n\n".into(),
+        ),
+        (200, format!("{FIRST}{LAST}")),
+    ]);
+    asked(
+        &proxy,
+        &root,
+        1,
+        "initial",
+        &"Review footage. ".repeat(5000),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&proxy, &root, 2, "after-context").unwrap(),
+        "Hello again."
+    );
+    let seen = proxy.seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[2].body.contains("<compacted_conversation>"));
+    assert!(seen[2].body.contains("Continue the edit"));
+    assert!(seen[2].body.len() < seen[1].body.len());
+    assert!(seen.windows(2).all(|pair| pair[0].id != pair[1].id));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_proven_unsent_admission_can_retry_and_a_busy_resume_keeps_the_cursor() {
     if !pm_aero_core::available() {
         return;

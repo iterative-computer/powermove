@@ -33,6 +33,7 @@ export const aero = new Hono<Env>()
     if (!c.var.session) throw new V2Error(401, 'unauthorized');
     const pricing = pricingOf(c.env);
     return c.json({
+      fxHistory: true,
       data: MODELS.filter(model => priced(pricing, model)).map(model => ({ id: model.id, name: model.name, efforts: model.efforts, defaultEffort: model.defaultEffort, context: model.context, ...(model.default && { default: true }) })),
     });
   })
@@ -63,11 +64,13 @@ export const aero = new Hono<Env>()
     const parsed = ChatRequest.safeParse(await readJsonLimited(c, AERO_BODY_BYTES));
     if (!parsed.success) throw invalidRequest(parsed.error);
     const request = parsed.data;
+    const recover = c.req.header('X-Powermove-Stream') === 'resume-v1';
+    if (!recover && request.messages.length > 2_000) throw new V2Error(400, 'invalid_request', undefined, 'schema');
     const model = modelById(request.model);
     if (!model || !priced(pricingOf(c.env), model)) throw new V2Error(400, 'unknown_model');
     const thread = await cacheKey(c, userId, request);
     // Validated here so a bad request is a 400 before any call starts (the call's object prepares it again).
-    try { prepare(request, model, thread); } catch (error) {
+    try { prepare(request, model, thread, !recover); } catch (error) {
       if (error instanceof UnsupportedRequest) throw invalidRequest(error);
       throw error;
     }
@@ -83,7 +86,7 @@ export const aero = new Hono<Env>()
     const calls = c.env.AERO_CALLS;
     if (!calls) throw new V2Error(503, 'inference_unavailable');
     endpointFor(c.env, model.provider);
-    const start: CallStart = { request, userId, requestId, key, cacheKey: thread, recover: c.req.header('X-Powermove-Stream') === 'resume-v1' };
+    const start: CallStart = { request, userId, requestId, key, cacheKey: thread, recover };
     const response = await calls.get(calls.idFromName(key)).fetch('https://aero-call/start', {
       method: 'POST', headers: { 'content-type': 'application/json', ...(start.recover && { 'X-Powermove-Stream': 'resume-v1' }) },
       body: JSON.stringify(start), signal: c.req.raw.signal,

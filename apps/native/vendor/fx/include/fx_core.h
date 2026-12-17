@@ -522,7 +522,7 @@ typedef struct fx_named_bytes {
  * comes once every append the turn sent is acknowledged (or one failed):
  * FX_STOP_END_TURN means the whole turn is durable.
  *
- * What reopens. fx_session_open loads at most 4 MiB of journal after the
+ * What reopens. fx_session_open loads at most 128 MiB of journal after the
  * checkpoint, so the host stores only heads that fit: it refuses
  * (fx_journal_fail, fenced=false) an append that would make the journal
  * after its stored checkpoint larger, and checkpoints when the session is
@@ -608,7 +608,7 @@ typedef struct fx_session_open_args {
  * Terminal event for *request: FX_EVENT_SESSION_OPENED,
  * FX_EVENT_IMAGES_NEEDED, or FX_EVENT_REQUEST_DONE with an error. FX_E_STATE
  * if a session is open or opening; FX_E_TOO_LARGE if the journal and
- * checkpoint can never fit (each at most 4 MiB, the core's snapshot bound);
+ * checkpoint can never fit (128 MiB of events, 4 MiB for the snapshot);
  * FX_BACKPRESSURE. FX_E_INVALID for a journal, checkpoint or flag on a
  * session that is not journaled. After FX_EVENT_IMAGES_NEEDED or a refused
  * journal, the core still holds the session: open again (same arguments). */

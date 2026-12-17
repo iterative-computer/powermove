@@ -36,7 +36,7 @@ function depth(value: unknown, limit: number, level = 0): number {
   return deepest;
 }
 /** Bounds on what a request may carry. */
-export const LIMITS = { messages: 2_000, tools: 128, schemaBytes: 64 * 1024, toolsBytes: 512 * 1024, schemaDepth: 24 } as const;
+export const LIMITS = { messages: 100_000, tools: 128, schemaBytes: 64 * 1024, toolsBytes: 512 * 1024, schemaDepth: 24 } as const;
 const FunctionTool = z.object({
   type: z.literal('function'),
   function: z.object({
@@ -128,7 +128,7 @@ export function leaveOutOldImages(request: ChatRequest, video: Video | null = nu
   return leftOut;
 }
 
-function userContent(content: z.infer<typeof Content>): UserModelMessage['content'] {
+function userContent(content: z.infer<typeof Content>, provider: Provider): UserModelMessage['content'] {
   if (typeof content === 'string') return content;
   return content.map((part) => {
     if (part.type === 'text') return { type: 'text' as const, text: part.text };
@@ -140,7 +140,10 @@ function userContent(content: z.infer<typeof Content>): UserModelMessage['conten
     // Its own header decides what it is and how big: undecodable or oversized images are refused.
     const problem = imageProblem(match[2]!);
     if (problem) throw new UnsupportedRequest(problem === 'too_large' ? 'image_too_large' : 'image_undecodable');
-    return { type: 'image' as const, image: match[2]!, mediaType: imageInfo(match[2]!)!.type };
+    const info = imageInfo(match[2]!)!;
+    const high = provider === 'openai' && Math.max(info.width, info.height) > 2048;
+    return { type: 'image' as const, image: match[2]!, mediaType: info.type,
+      ...(high && { providerOptions: { openai: { imageDetail: 'high' } } }) };
   });
 }
 
@@ -170,7 +173,7 @@ export interface Prepared {
 }
 
 /** Builds the AI SDK call. `cacheKey` is the thread's stable prompt cache key (OpenAI). */
-export function prepare(request: ChatRequest, model: AeroModel, cacheKey: string): Prepared {
+export function prepare(request: ChatRequest, model: AeroModel, cacheKey: string, legacy = false): Prepared {
   let video: Video | null;
   try { video = prepareVideo(request); } catch { throw new UnsupportedRequest('video'); }
   const anthropic = model.provider === 'anthropic';
@@ -178,7 +181,9 @@ export function prepare(request: ChatRequest, model: AeroModel, cacheKey: string
   const messages: ModelMessage[] = [];
   const audio = new Map<string, string>();
   const toolNames = new Map<string, string>();
-  leaveOutOldImages(request, video);
+  if (legacy) leaveOutOldImages(request, video);
+  let signed = false;
+  let visual = false;
   for (const message of request.messages) {
     switch (message.role) {
       case 'system':
@@ -186,7 +191,8 @@ export function prepare(request: ChatRequest, model: AeroModel, cacheKey: string
         instructions.push({ role: 'system', content: text(message.content) });
         break;
       case 'user':
-        messages.push({ role: 'user', content: userContent(message.content) });
+        visual ||= Array.isArray(message.content) && message.content.some(part => part.type === 'image_url');
+        messages.push({ role: 'user', content: userContent(message.content, model.provider) });
         break;
       case 'assistant': {
         const content: Exclude<AssistantModelMessage['content'], string> = [];
@@ -195,6 +201,7 @@ export function prepare(request: ChatRequest, model: AeroModel, cacheKey: string
           if (item.type !== 'reasoning.aero' || item.provider !== model.provider || typeof item.text !== 'string') continue;
           const metadata = replayMetadata(model.provider, item.metadata as Record<string, unknown> | undefined);
           if (Object.keys(metadata).length === 0) continue;
+          signed ||= !!metadata.signature;
           content.push({ type: 'reasoning', text: item.text, providerOptions: { [model.provider]: metadata } });
         }
         const body = text(message.content);
@@ -245,7 +252,8 @@ export function prepare(request: ChatRequest, model: AeroModel, cacheKey: string
   const effort = request.reasoning_effort ?? model.defaultEffort;
   if (!model.efforts.includes(effort)) throw new UnsupportedRequest('reasoning_effort');
   const providerOptions: Prepared['providerOptions'] = anthropic
-    ? { anthropic: { effort, thinking: { type: 'adaptive', display: 'summarized' }, sendReasoning: true, ...(request.parallel_tool_calls === false && { disableParallelToolUse: true }) } }
+    ? { anthropic: { effort, thinking: { type: 'adaptive', display: 'summarized',
+      ...(signed && visual && { blockBinding: { prefixMismatchBehavior: 'drop_block' } }) }, sendReasoning: true, ...(request.parallel_tool_calls === false && { disableParallelToolUse: true }) } }
     : { openai: { promptCacheKey: cacheKey, reasoningEffort: effort, ...(effort !== 'none' && { reasoningSummary: 'auto' }), store: false, include: ['reasoning.encrypted_content'], ...(request.parallel_tool_calls !== undefined && { parallelToolCalls: request.parallel_tool_calls }) } };
   const choice = request.tool_choice;
   return {
