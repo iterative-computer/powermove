@@ -3024,6 +3024,20 @@ fn side_group_heights(
             }
         })
         .collect();
+    // Beside the Agent, Properties is no taller than what it shows: a saved
+    // share past its content would be blank space the Agent's conversation
+    // could use. Longer fields keep the share and scroll inside it.
+    if groups.iter().any(|g| !g.collapsed && is_agent_panel(g.active())) {
+        for (g, h) in groups.iter().zip(&mut heights) {
+            if !g.collapsed
+                && g.size.is_none()
+                && is_properties(g.active())
+                && let Some(content) = natural.get(g.active()).copied().filter(|c| c.is_finite() && *c > 0.)
+            {
+                *h = h.min(content.max(side_group_resize_floor(g, t, Some(content))));
+            }
+        }
+    }
     // Properties follows its content while another open panel shares the
     // column; its saved splitter height also takes precedence over spare space.
     let fills_column = |g: &Group| !g.collapsed && g.size.is_none() && !is_properties(g.active());
@@ -3247,6 +3261,36 @@ fn the_agents_composer_stays_in_a_short_windows_column() {
         assert!(h.iter().sum::<f32>() + t.metrics.dock_gap <= viewport + 0.5, "{window}: {h:?}");
         assert!(h[1] >= agent + 60. - 0.5, "{window}: {h:?}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn properties_beside_the_agent_is_no_taller_than_its_fields() {
+    let t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+    let group = |tabs: &[&str], size: Option<f32>| Group {
+        tabs: tabs.iter().map(|id| (*id).to_owned()).collect(),
+        active: 0,
+        collapsed: false,
+        size,
+    };
+    // Design's saved right column: a Properties share and a sized Agent.
+    let groups = [group(&["inspector", "fxbrowser", "easing"], None), group(&["agent"], Some(344.6))];
+    let bases = BTreeMap::from([("inspector".to_owned(), 512.4)]);
+    let viewport = 816.;
+    let agent = t.agent_panel_minimum_height();
+    // No layer selected: the composition's few fields, and the Agent takes
+    // the rest of the column.
+    let idle = BTreeMap::from([("inspector".to_owned(), 240.), ("agent".to_owned(), agent)]);
+    let h = side_group_heights(&groups, viewport, 900., &t, &idle, &bases);
+    assert_eq!(h[0], 240., "{h:?}");
+    assert!((h.iter().sum::<f32>() + t.metrics.dock_gap - viewport).abs() < 0.5, "{h:?}");
+    // A layer's long fields keep the share, scroll inside it, and the
+    // Agent keeps its room.
+    let long = BTreeMap::from([("inspector".to_owned(), 1400.), ("agent".to_owned(), agent)]);
+    let h = side_group_heights(&groups, viewport, 900., &t, &long, &bases);
+    assert!(h[0] <= 512.4 && h[0] >= 150., "{h:?}");
+    assert!(h[1] >= 344.6 - 0.5, "{h:?}");
+    assert!(h.iter().sum::<f32>() + t.metrics.dock_gap <= viewport + 0.5, "{h:?}");
 }
 
 #[cfg(test)]
