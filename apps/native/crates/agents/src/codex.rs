@@ -194,6 +194,11 @@ struct Turn {
     reply_streams: BTreeMap<String, ReplyStream>,
     last_answer_item: Option<String>,
     answer_ended: bool,
+    /// What the reply has said since its last boundary.
+    answer: String,
+    resume: Option<Resume>,
+    /// A message that continues the cut-off reply, and what that reply said.
+    carry: Option<(String, String)>,
     unscoped: bool,
     question_messages: BTreeSet<String>,
     asked_question_in_turn: bool,
@@ -233,9 +238,75 @@ impl Turn {
         self.streamed.clear();
         self.reply_streams.clear();
         self.last_answer_item = None;
+        self.aside();
         self.unscoped = false;
         self.tools.clear();
     }
+    /// Work between two messages (a tool, a thought) separates them.
+    fn aside(&mut self) {
+        self.answer.clear();
+        self.resume = None;
+        self.carry = None;
+    }
+    /// A reconnect cuts the reply off; what streams next resumes it.
+    fn retry(&mut self) {
+        if let Some(r) = &mut self.resume {
+            r.heard.clear();
+        } else if !self.answer.is_empty() {
+            self.resume = Some(Resume {
+                item: self.last_answer_item.clone().unwrap_or_default(),
+                said: self.answer.clone(),
+                finished: self.answer_ended,
+                heard: String::new(),
+            });
+        }
+    }
+    /// Whether this answer piece starts a new message, and what of it to
+    /// show; `None` holds it while it may still repeat the cut-off reply.
+    fn answer(&mut self, item: &str, prose: &str) -> Option<(bool, String)> {
+        let Some(mut r) = self.resume.take().filter(|r| r.item != item) else {
+            let other = self.answer_ended
+                || (!item.is_empty()
+                    && self
+                        .last_answer_item
+                        .as_ref()
+                        .is_some_and(|prev| !prev.is_empty() && prev != item));
+            return Some((other, prose.to_owned()));
+        };
+        r.heard.push_str(prose);
+        if r.said.starts_with(r.heard.as_str()) {
+            self.resume = Some(r);
+            return None;
+        }
+        let shared: usize = r
+            .said
+            .chars()
+            .zip(r.heard.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(a, _)| a.len_utf8())
+            .sum();
+        if shared == r.said.len() {
+            return Some((false, r.heard.split_off(shared)));
+        }
+        let cut = !r.finished
+            || r.said
+                .trim_end_matches([' ', '\t'])
+                .ends_with(|c: char| c.is_alphanumeric() || ",;(—–-".contains(c));
+        if shared == 0 && cut {
+            self.carry = Some((item.to_owned(), r.said));
+            return Some((false, r.heard));
+        }
+        Some((true, r.heard))
+    }
+}
+/// The reply a reconnect cut off, and what the retried stream said since:
+/// Codex either continues it or says it again from the start.
+#[derive(Clone)]
+struct Resume {
+    item: String,
+    said: String,
+    finished: bool,
+    heard: String,
 }
 /// A sandbox-escape request held for the user's decision.
 #[derive(Clone)]
@@ -336,6 +407,9 @@ impl Client {
                 reply_streams: BTreeMap::new(),
                 last_answer_item: None,
                 answer_ended: false,
+                answer: String::new(),
+                resume: None,
+                carry: None,
                 unscoped: false,
                 question_messages: BTreeSet::new(),
                 asked_question_in_turn: false,
@@ -958,6 +1032,7 @@ impl Client {
                             e.progress(id, "Connection interrupted. Reconnecting…");
                         }
                         t.reconnecting = true;
+                        t.retry();
                     } else {
                         e.progress(id, message.clone());
                     }
@@ -1016,6 +1091,7 @@ impl Client {
                     e.progress(&id, "Connection interrupted. Reconnecting…");
                 }
                 t.reconnecting = true;
+                t.retry();
             }
             return;
         }
@@ -1047,22 +1123,22 @@ impl Client {
             if let Some(delta) = p["delta"].as_str() {
                 let prose = t.reply_streams.entry(item.clone()).or_default().push(delta);
                 if !prose.is_empty() {
-                    if t.answer_ended
-                        || (!item.is_empty()
-                            && t.last_answer_item
-                                .as_ref()
-                                .is_some_and(|prev| !prev.is_empty() && prev != &item))
-                    {
-                        e.trace(&id, json!({"kind":"answer-end"}));
-                        t.answer_ended = false;
-                    }
+                    let shown = t.answer(&item, &prose);
                     if item.is_empty() {
                         t.unscoped = true;
                     } else {
                         t.last_answer_item = Some(item.clone());
                         t.streamed.insert(item);
                     }
-                    e.trace(&id, json!({"kind":"answer","text":prose}));
+                    if let Some((other, prose)) = shown {
+                        if other {
+                            e.trace(&id, json!({"kind":"answer-end"}));
+                            t.answer.clear();
+                        }
+                        t.answer_ended = false;
+                        t.answer.push_str(&prose);
+                        e.trace(&id, json!({"kind":"answer","text":prose}));
+                    }
                 }
             }
             return;
@@ -1070,6 +1146,7 @@ impl Client {
         if method_is(m, "item/reasoning/textDelta")
             || method_is(m, "item/reasoning/summaryTextDelta")
         {
+            t.aside();
             // A delta is a fragment of a thought ("what", "that."): the
             // thought row streams it. Its progress is v1's callback, which the
             // panel never shows as the run's step (`Update::Progress`).
@@ -1096,6 +1173,7 @@ impl Client {
                 let questions = message_questions(&iid, &item["questions"]);
                 if !questions.is_empty() {
                     if t.question_messages.insert(iid.clone()) {
+                        t.aside();
                         t.asked_question_in_turn = true;
                         e.trace(&id,json!({"kind":"question","itemId":iid,"questions":questions,"transport":"message","blocking":false}));
                     }
@@ -1103,29 +1181,37 @@ impl Client {
                 }
                 if method_is(m, "item/completed") && item["text"].is_string() {
                     t.reply_streams.remove(&iid);
-                    if item["delivery"] != "async" {
-                        t.final_text = text(item, "text");
-                    }
                     if !t.unscoped && !t.streamed.contains(&iid) {
                         let prose = crate::launch::reply_text(&text(item, "text"));
                         if !prose.is_empty() {
-                            if t.answer_ended
-                                || (!iid.is_empty()
-                                    && t.last_answer_item
-                                        .as_ref()
-                                        .is_some_and(|prev| !prev.is_empty() && prev != &iid))
-                            {
-                                e.trace(&id, json!({"kind":"answer-end"}));
-                            }
+                            let shown = t.answer(&iid, &prose);
                             if !iid.is_empty() {
                                 t.last_answer_item = Some(iid.clone());
                             }
-                            e.trace(&id, json!({"kind":"answer","text":prose}));
+                            if let Some((other, prose)) = shown {
+                                if other {
+                                    e.trace(&id, json!({"kind":"answer-end"}));
+                                    t.answer.clear();
+                                }
+                                t.answer.push_str(&prose);
+                                e.trace(&id, json!({"kind":"answer","text":prose}));
+                            }
                         }
+                    }
+                    if t.resume.as_ref().is_some_and(|r| !r.heard.is_empty()) {
+                        t.resume = None;
+                    }
+                    if item["delivery"] != "async" {
+                        let said = t
+                            .carry
+                            .take_if(|(item, _)| item == &iid)
+                            .map(|(_, said)| said);
+                        t.final_text = said.unwrap_or_default() + &text(item, "text");
                     }
                     t.answer_ended = true;
                 }
             } else {
+                t.aside();
                 if method_is(m, "item/completed") {
                     match continuation_guard::classify_codex_item(item) {
                         ToolEffect::ReadOnly => {}
@@ -1603,6 +1689,201 @@ fn distinct_agent_messages_emit_answer_end_boundary() {
             json!({"kind":"answer","text":"I'll check now."}),
         ]
     );
+}
+
+#[cfg(test)]
+mod stream_boundary_tests {
+    use super::*;
+
+    const BEFORE: &str = "I'll trim the second attempt and then check the";
+    const AFTER: &str = " handoff.\n\nTrimmed 1.6 s from the second attempt.";
+    const WHOLE: &str = "I'll trim the second attempt and then check the handoff.\n\nTrimmed 1.6 s from the second attempt.";
+
+    struct Stream {
+        c: Client,
+        at: u64,
+        rows: Vec<String>,
+        result: Option<RunResult>,
+    }
+
+    impl Stream {
+        fn new() -> Self {
+            let mut c = Client::default();
+            let _ = c.run(
+                Run {
+                    id: "r1".into(),
+                    cwd: "/tmp".into(),
+                    prompt: "stall: trim the second attempt".into(),
+                    model: None,
+                    reasoning_effort: None,
+                    schema: None,
+                    image_paths: vec![],
+                    config: empty_config(),
+                    resume_thread: None,
+                    fresh_prompt: None,
+                    project: None,
+                    automated: false,
+                },
+                0,
+            );
+            let _ = c.receive(json!({"id": 1, "result": {}}), 1);
+            let _ = c.receive(json!({"id": 2, "result": {"thread": {"id": "t1"}}}), 2);
+            let _ = c.receive(json!({"id": 3, "result": {"turn": {"id": "u1"}}}), 3);
+            Self {
+                c,
+                at: 3,
+                rows: vec![],
+                result: None,
+            }
+        }
+        fn take(&mut self, e: Effects) {
+            for ev in e.events {
+                match ev {
+                    Event::Trace { value, .. } if value["kind"] == "answer-end" => {
+                        self.rows.push(String::new())
+                    }
+                    Event::Trace { value, .. } if value["kind"] == "answer" => {
+                        if self.rows.is_empty() {
+                            self.rows.push(String::new());
+                        }
+                        let text = value["text"].as_str().unwrap();
+                        self.rows.last_mut().unwrap().push_str(text);
+                    }
+                    Event::Completed { result, .. } => self.result = Some(result),
+                    _ => {}
+                }
+            }
+        }
+        fn send(&mut self, method: &str, params: Value) {
+            self.at += 30;
+            let mut p = json!({"threadId":"t1","turnId":"u1"});
+            p.as_object_mut()
+                .unwrap()
+                .extend(params.as_object().unwrap().clone());
+            let e = self
+                .c
+                .receive(json!({"method": method, "params": p}), self.at);
+            self.take(e);
+        }
+        /// Streams a message in the fake's chunk sizes.
+        fn say(&mut self, item: &str, text: &str, complete: bool) {
+            let chars: Vec<char> = text.chars().collect();
+            let mut i = 0;
+            for size in [3, 7, 2, 11, 5, 1, 9, 4].into_iter().cycle() {
+                if i >= chars.len() {
+                    break;
+                }
+                let delta: String = chars[i..(i + size).min(chars.len())].iter().collect();
+                self.send(
+                    "item/agentMessage/delta",
+                    json!({"itemId": item, "delta": delta}),
+                );
+                i += size;
+            }
+            if complete {
+                self.send(
+                    "item/completed",
+                    json!({"item":{"id": item, "type":"agentMessage","text": text}}),
+                );
+            }
+        }
+        /// A long silence that the panel notices, then Codex reconnects.
+        fn stall(&mut self) {
+            for wait in [40_000, STALL_NOTICE_MS] {
+                self.at += wait;
+                let e = self.c.tick(self.at);
+                self.take(e);
+            }
+            self.send(
+                "error",
+                json!({"willRetry": true, "error": {"message": "stream disconnected before completion"}}),
+            );
+            self.at += 3_000;
+        }
+        fn finish(&mut self) -> String {
+            self.at += 30;
+            let e = self.c.receive(
+                json!({"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","status":"completed"}}}),
+                self.at,
+            );
+            self.take(e);
+            match self.result.take() {
+                Some(RunResult::Success { text, .. }) => text,
+                _ => panic!("the turn succeeds"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_reconnect_after_a_completed_half_sentence_continues_the_reply() {
+        let mut s = Stream::new();
+        s.say("answer-u1-1", BEFORE, true);
+        s.stall();
+        s.say("answer-u1-2", AFTER, true);
+        assert_eq!(s.finish(), WHOLE);
+        assert_eq!(s.rows, [WHOLE]);
+    }
+
+    #[test]
+    fn a_reconnect_within_one_message_continues_it() {
+        let mut s = Stream::new();
+        s.say("m1", BEFORE, false);
+        s.stall();
+        s.say("m1", AFTER, false);
+        s.send(
+            "item/completed",
+            json!({"item":{"id":"m1","type":"agentMessage","text": WHOLE}}),
+        );
+        assert_eq!(s.finish(), WHOLE);
+        assert_eq!(s.rows, [WHOLE]);
+    }
+
+    #[test]
+    fn a_retry_on_a_new_message_continues_the_cut_off_one() {
+        let mut s = Stream::new();
+        s.say("m1", BEFORE, false);
+        s.stall();
+        s.say("m2", AFTER, true);
+        assert_eq!(s.finish(), WHOLE);
+        assert_eq!(s.rows, [WHOLE]);
+    }
+
+    #[test]
+    fn a_retry_that_says_the_reply_again_shows_it_once() {
+        let mut s = Stream::new();
+        s.say("m1", BEFORE, false);
+        s.stall();
+        s.say("m2", WHOLE, true);
+        assert_eq!(s.finish(), WHOLE);
+        assert_eq!(s.rows, [WHOLE]);
+
+        let mut s = Stream::new();
+        s.say("m1", "Trimmed 1.6 s from", false);
+        s.stall();
+        s.say("m2", "Trimmed 1.6 s.", true);
+        assert_eq!(s.finish(), "Trimmed 1.6 s.");
+        assert_eq!(s.rows, ["Trimmed 1.6 s from", "Trimmed 1.6 s."]);
+    }
+
+    #[test]
+    fn separate_messages_stay_separate_across_a_reconnect() {
+        let mut s = Stream::new();
+        s.say("m1", "Applied the change.", true);
+        s.stall();
+        s.say("m2", "I'll check now.", true);
+        assert_eq!(s.finish(), "I'll check now.");
+        assert_eq!(s.rows, ["Applied the change.", "I'll check now."]);
+
+        let mut s = Stream::new();
+        s.say("m1", BEFORE, true);
+        let call = json!({"id":"c1","type":"commandExecution","command":"ls","status":"completed"});
+        s.send("item/started", json!({"item": call}));
+        s.send("item/completed", json!({"item": call}));
+        s.stall();
+        s.say("m2", AFTER, true);
+        assert_eq!(s.finish(), AFTER);
+        assert_eq!(s.rows, [BEFORE, AFTER]);
+    }
 }
 
 #[cfg(test)]
