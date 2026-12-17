@@ -12,6 +12,28 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const CONTEXT_EXHAUSTED: &str = "This conversation is too long for the model, even after compacting it. Start a new thread to continue.";
+/// How long a live turn may hear nothing from ChatGPT before the panel says
+/// so, and before the turn is interrupted and continued once.
+pub const STALL_NOTICE_MS: u64 = 60_000;
+pub const STALL_RESTART_MS: u64 = 180_000;
+pub const STILL_WAITING: &str = "Still waiting on ChatGPT…";
+pub const STALL_RESTARTING: &str =
+    "ChatGPT sent nothing for 3 minutes. Asking it to pick up where it stopped…";
+pub const STALL_NOTE: &str = "Your previous attempt stalled: nothing arrived from the model for 3 minutes, so Powermove interrupted it. Continue the request from where you stopped, without repeating work that already finished.";
+pub const STALLED: &str = "ChatGPT sent nothing for 3 minutes, twice, so Powermove stopped this reply. Try again in a moment.";
+#[derive(Clone, Copy)]
+struct Watchdog {
+    notice: u64,
+    restart: u64,
+}
+impl Default for Watchdog {
+    fn default() -> Self {
+        Self {
+            notice: STALL_NOTICE_MS,
+            restart: STALL_RESTART_MS,
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Run {
@@ -177,6 +199,28 @@ struct Turn {
     delegated_in_turn: bool,
     unverified_ui_mod: bool,
     deadline: u64,
+    /// When anything last arrived for this run, or it last waited on
+    /// something other than the model (the person, a tool, a turn id).
+    heard: u64,
+    /// Tool items started and not yet completed.
+    tools: BTreeSet<String>,
+    quiet: bool,
+    stalled: bool,
+    restarting: bool,
+}
+impl Turn {
+    /// Forget the last turn's reply stream before the next turn starts.
+    fn next_turn(&mut self) {
+        self.turn = None;
+        self.answer_ended =
+            self.answer_ended || !self.streamed.is_empty() || self.last_answer_item.is_some();
+        self.final_text.clear();
+        self.streamed.clear();
+        self.reply_streams.clear();
+        self.last_answer_item = None;
+        self.unscoped = false;
+        self.tools.clear();
+    }
 }
 /// A sandbox-escape request held for the user's decision.
 #[derive(Clone)]
@@ -212,6 +256,7 @@ pub struct Client {
     steering: u64,
     awaited: Option<u64>,
     steered: Vec<(u64, bool)>,
+    watchdog: Watchdog,
 }
 impl Client {
     pub(crate) fn is_idle(&self) -> bool {
@@ -293,6 +338,11 @@ impl Client {
                 delegated_in_turn: false,
                 unverified_ui_mod: false,
                 deadline: now.saturating_add(3_600_000),
+                heard: now,
+                tools: BTreeSet::new(),
+                quiet: false,
+                stalled: false,
+                restarting: false,
             },
         );
         self.admission.push_back(id.clone());
@@ -532,8 +582,58 @@ impl Client {
         e.events.push(Event::Stopped(reason.into()));
         e
     }
+    /// Events wait unread behind a slow panel, so no turn is silent.
+    pub(crate) fn unread(&mut self, now: u64) {
+        for t in self.turns.values_mut() {
+            t.heard = now;
+        }
+    }
+    /// A live turn that hears nothing is noticed, then interrupted and
+    /// continued once; a second stall ends the run. Waiting on the person, a
+    /// tool or a turn id is not silence.
+    fn watch(&mut self, now: u64, e: &mut Effects) {
+        let watchdog = self.watchdog;
+        let mut stalled = Vec::new();
+        for (id, t) in &mut self.turns {
+            if t.turn.is_none()
+                || t.cancelled
+                || t.reported
+                || !t.questions.is_empty()
+                || !t.approvals.is_empty()
+                || !t.tools.is_empty()
+            {
+                t.heard = now;
+                continue;
+            }
+            let silent = now.saturating_sub(t.heard);
+            if silent >= watchdog.restart {
+                stalled.push(id.clone());
+            } else if silent >= watchdog.notice && !t.quiet {
+                t.quiet = true;
+                e.progress(id, STILL_WAITING);
+            }
+        }
+        for id in stalled {
+            let Some(t) = self.turns.get_mut(&id) else {
+                continue;
+            };
+            let p = json!({"threadId":t.thread,"turnId":t.turn});
+            let again = t.stalled;
+            t.stalled = true;
+            t.restarting = true;
+            t.quiet = true;
+            t.heard = now;
+            self.request("turn/interrupt", p, Purpose::Other, now, e);
+            if again {
+                self.finish(&id, RunResult::failure(STALLED, false), e);
+            } else {
+                e.progress(&id, STALL_RESTARTING);
+            }
+        }
+    }
     pub fn tick(&mut self, now: u64) -> Effects {
         let mut e = Effects::default();
+        self.watch(now, &mut e);
         let expired: Vec<_> = self
             .pending
             .iter()
@@ -660,6 +760,7 @@ impl Client {
                     {
                         if let Some(t) = self.turns.get_mut(&r) {
                             t.turn = Some(turn.into());
+                            t.heard = now;
                             if t.cancelled {
                                 let p = json!({"threadId":t.thread,"turnId":turn});
                                 self.request(
@@ -799,6 +900,7 @@ impl Client {
                     .as_str()
                     .is_none_or(|th| t.thread.as_deref() == Some(th))
                 {
+                    t.heard = now;
                     if connection_retry(&message) {
                         if !t.reconnecting {
                             e.progress(id, "Connection interrupted. Reconnecting…");
@@ -816,6 +918,7 @@ impl Client {
             return;
         };
         let t = self.turns.get_mut(&id).unwrap();
+        t.heard = now;
         if method_is(m, "serverRequest/resolved") {
             let items = t
                 .question_order
@@ -875,7 +978,11 @@ impl Client {
                 && p["delta"].as_str().is_some_and(|s| !s.is_empty());
         if t.reconnecting && resumed {
             t.reconnecting = false;
+            t.quiet = false;
             e.progress(&id, "Connected. Continuing…");
+        } else if t.quiet && resumed {
+            t.quiet = false;
+            e.progress(&id, "Continuing…");
         }
         if method_is(m, "item/agentMessage/delta") {
             let item = text(p, "itemId");
@@ -985,6 +1092,11 @@ impl Client {
                     }
                 }
                 if let Some(trace) = tool_trace(item, method_is(m, "item/completed")) {
+                    if method_is(m, "item/completed") {
+                        t.tools.remove(&iid);
+                    } else if ty != "contextcompaction" {
+                        t.tools.insert(iid.clone());
+                    }
                     e.trace(&id, trace);
                 }
             }
@@ -992,6 +1104,12 @@ impl Client {
         }
         if method_is(m, "turn/completed") {
             crate::stats::turn_completed(&id);
+            if t.restarting && p["turn"]["status"].as_str() == Some("interrupted") {
+                t.restarting = false;
+                t.next_turn();
+                self.start_turn_with(&id, STALL_NOTE, &[], now, e);
+                return;
+            }
             if p["turn"]["status"].as_str() == Some("completed") {
                 let brief = continuation_guard::user_brief(&t.run.prompt);
                 if let Some(cont) = continuation_guard::evaluate(&TurnGuardInput {
@@ -1017,14 +1135,7 @@ impl Client {
                     t.wrote_in_turn = false;
                     t.delegated_in_turn = false;
                     t.asked_question_in_turn = false;
-                    t.turn = None;
-                    t.answer_ended =
-                        t.answer_ended || !t.streamed.is_empty() || t.last_answer_item.is_some();
-                    t.final_text.clear();
-                    t.streamed.clear();
-                    t.reply_streams.clear();
-                    t.last_answer_item = None;
-                    t.unscoped = false;
+                    t.next_turn();
                     e.progress(&id, cont.progress());
                     self.start_turn_with(&id, cont.prompt(false), &[], now, e);
                     return;
@@ -1868,4 +1979,221 @@ fn a_kept_thread_resumes_and_a_lost_one_starts_fresh_with_the_whole_request() {
             .unwrap()
             .contains("THREAD CONTEXT\nEarlier turns")
     );
+}
+
+/// PMV-3: a turn that hears nothing from ChatGPT says so, is interrupted and
+/// continued once, and fails on a second stall. Only silence counts.
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+
+    const LIVE: u64 = 3;
+
+    fn live(project: Option<Project>) -> Client {
+        let mut c = Client::default();
+        let _ = c.run(
+            Run {
+                id: "r1".into(),
+                cwd: "/tmp".into(),
+                prompt: "Polish the cut".into(),
+                model: None,
+                reasoning_effort: None,
+                schema: None,
+                image_paths: vec![],
+                config: empty_config(),
+                resume_thread: None,
+                fresh_prompt: None,
+                project,
+                automated: false,
+            },
+            0,
+        );
+        let _ = c.receive(json!({"id": 1, "result": {}}), 1);
+        let _ = c.receive(json!({"id": 2, "result": {"thread": {"id": "t1"}}}), 2);
+        let _ = c.receive(json!({"id": 3, "result": {"turn": {"id": "u1"}}}), LIVE);
+        c
+    }
+
+    fn progress(e: &Effects) -> Vec<&str> {
+        e.events
+            .iter()
+            .filter_map(|ev| match ev {
+                Event::Progress { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn sent<'a>(e: &'a Effects, method: &str) -> Option<&'a Value> {
+        e.outgoing.iter().find(|m| m["method"] == method)
+    }
+
+    fn result(e: &Effects) -> Option<&RunResult> {
+        e.events.iter().find_map(|ev| match ev {
+            Event::Completed { result, .. } => Some(result),
+            _ => None,
+        })
+    }
+
+    fn quiet(e: &Effects) -> bool {
+        e.events.is_empty() && e.outgoing.is_empty()
+    }
+
+    fn delta(c: &mut Client, turn: &str, text: &str, now: u64) -> Effects {
+        c.receive(
+            json!({"method":"item/agentMessage/delta","params":{"threadId":"t1","turnId":turn,"itemId":format!("m-{turn}"),"delta":text}}),
+            now,
+        )
+    }
+
+    /// Interrupts the stalled turn `u1` and returns the continuation's turn/start.
+    fn restart(c: &mut Client, at: u64) -> Value {
+        let e = c.tick(at);
+        let interrupt = sent(&e, "turn/interrupt").expect("the stalled turn is interrupted");
+        assert_eq!(interrupt["params"], json!({"threadId":"t1","turnId":"u1"}));
+        assert_eq!(progress(&e), [STALL_RESTARTING]);
+        assert!(result(&e).is_none());
+        let _ = c.receive(json!({"id": interrupt["id"], "result": {}}), at + 1);
+        let e = c.receive(
+            json!({"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","status":"interrupted","error":null}}}),
+            at + 2,
+        );
+        assert!(result(&e).is_none());
+        sent(&e, "turn/start")
+            .expect("the same thread continues")
+            .clone()
+    }
+
+    #[test]
+    fn a_minute_of_silence_says_so_once_and_the_next_event_clears_it() {
+        let mut c = live(None);
+        assert!(quiet(&c.tick(LIVE + STALL_NOTICE_MS - 1)));
+        let e = c.tick(LIVE + STALL_NOTICE_MS);
+        assert_eq!(progress(&e), [STILL_WAITING]);
+        assert!(e.outgoing.is_empty());
+        assert!(quiet(&c.tick(LIVE + STALL_NOTICE_MS + 30_000)));
+        let at = LIVE + STALL_NOTICE_MS + 40_000;
+        assert_eq!(
+            progress(&delta(&mut c, "u1", "Trimmed", at)),
+            ["Continuing…"]
+        );
+        assert!(quiet(&c.tick(at + STALL_NOTICE_MS - 1)));
+        assert_eq!(progress(&c.tick(at + STALL_NOTICE_MS)), [STILL_WAITING]);
+    }
+
+    #[test]
+    fn three_minutes_of_silence_interrupts_once_and_continues_the_same_thread() {
+        let mut c = live(None);
+        let _ = delta(&mut c, "u1", "Half a reply", 10);
+        assert!(sent(&c.tick(10 + STALL_RESTART_MS - 1), "turn/interrupt").is_none());
+        let start = restart(&mut c, 10 + STALL_RESTART_MS);
+        assert_eq!(start["params"]["threadId"], "t1");
+        assert_eq!(start["params"]["input"][0]["text"], STALL_NOTE);
+        let at = 10 + STALL_RESTART_MS + 3;
+        let _ = c.receive(
+            json!({"id": start["id"], "result": {"turn": {"id": "u2"}}}),
+            at,
+        );
+        assert_eq!(
+            progress(&delta(&mut c, "u2", "Done.", at + 1)),
+            ["Continuing…"]
+        );
+        let _ = c.receive(
+            json!({"method":"item/completed","params":{"threadId":"t1","turnId":"u2","item":{"id":"m-u2","type":"agentMessage","text":"Done."}}}),
+            at + 2,
+        );
+        let e = c.receive(
+            json!({"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u2","status":"completed"}}}),
+            at + 3,
+        );
+        assert!(matches!(result(&e), Some(RunResult::Success { text, .. }) if text == "Done."));
+    }
+
+    #[test]
+    fn a_second_stall_fails_with_why_instead_of_looping() {
+        let mut c = live(None);
+        c.watchdog = Watchdog {
+            notice: 1_000,
+            restart: 3_000,
+        };
+        let start = restart(&mut c, LIVE + 3_000);
+        let _ = c.receive(
+            json!({"id": start["id"], "result": {"turn": {"id": "u2"}}}),
+            4_000,
+        );
+        let e = c.tick(4_000 + 3_000);
+        assert_eq!(
+            sent(&e, "turn/interrupt").unwrap()["params"],
+            json!({"threadId":"t1","turnId":"u2"})
+        );
+        assert!(
+            matches!(result(&e), Some(RunResult::Failure { error, cancelled: false, .. }) if error == STALLED)
+        );
+        assert!(c.turns.is_empty());
+
+        // An interruption that never settles is the second stall too.
+        let mut c = live(None);
+        let _ = c.tick(LIVE + STALL_RESTART_MS);
+        let e = c.tick(LIVE + 2 * STALL_RESTART_MS);
+        assert!(matches!(result(&e), Some(RunResult::Failure { error, .. }) if error == STALLED));
+    }
+
+    #[test]
+    fn waiting_on_the_persons_approval_or_answer_is_not_a_stall() {
+        let mut c = live(Some(Project {
+            access: Access::Project,
+            supervised: true,
+        }));
+        let _ = c.receive(
+            json!({"id":"a1","method":"item/commandExecution/requestApproval","params":{"threadId":"t1","turnId":"u1","itemId":"c1","command":"rm -rf ~/x"}}),
+            10,
+        );
+        assert!(!c.turns["r1"].approvals.is_empty());
+        for at in [STALL_NOTICE_MS, STALL_RESTART_MS, 30 * 60_000] {
+            assert!(quiet(&c.tick(10 + at)));
+        }
+        let item = c.turns["r1"].approvals.keys().next().unwrap().clone();
+        let answers = BTreeMap::from([("decision".into(), vec!["Allow once".into()])]);
+        let _ = c.answer("r1", &item, &answers).unwrap();
+        let at = 10 + 30 * 60_000;
+        assert!(quiet(&c.tick(at + STALL_NOTICE_MS - 1)));
+        assert_eq!(progress(&c.tick(at + STALL_NOTICE_MS)), [STILL_WAITING]);
+
+        let mut c = live(None);
+        let _ = c.receive(
+            json!({"id":"q1","method":"item/tool/requestUserInput","params":{"threadId":"t1","turnId":"u1","itemId":"q","questions":[{"id":"pick","question":"Which take?"}]}}),
+            10,
+        );
+        for at in [STALL_NOTICE_MS, STALL_RESTART_MS, 30 * 60_000] {
+            assert!(quiet(&c.tick(10 + at)));
+        }
+    }
+
+    #[test]
+    fn a_tool_still_running_is_not_a_stall() {
+        let mut c = live(Some(Project {
+            access: Access::Project,
+            supervised: false,
+        }));
+        let call = json!({"id":"w1","type":"mcpToolCall","server":"powermove","tool":"run_script",
+            "arguments":{"script":"return await pm.watch({ clip: 'c1' });"}});
+        let _ = c.receive(
+            json!({"method":"item/started","params":{"threadId":"t1","turnId":"u1","item":call}}),
+            10,
+        );
+        for at in [STALL_NOTICE_MS, STALL_RESTART_MS, 20 * 60_000] {
+            let e = c.tick(10 + at);
+            assert!(progress(&e).is_empty() && e.outgoing.is_empty());
+        }
+        let mut done = call.clone();
+        done["status"] = json!("completed");
+        let at = 10 + 20 * 60_000 + 1;
+        let _ = c.receive(
+            json!({"method":"item/completed","params":{"threadId":"t1","turnId":"u1","item":done}}),
+            at,
+        );
+        assert!(quiet(&c.tick(at + STALL_NOTICE_MS - 1)));
+        assert_eq!(progress(&c.tick(at + STALL_NOTICE_MS)), [STILL_WAITING]);
+        assert!(sent(&c.tick(at + STALL_RESTART_MS), "turn/interrupt").is_some());
+    }
 }

@@ -445,6 +445,9 @@ fn spawn_process(
             let input = if out.waiting() && awaiting.is_empty() {
                 // Keep servicing actions and provider deadlines. A slow reader
                 // has no deadline of its own and cannot erase a pending result.
+                if let Machine::Codex(c) = &mut machine {
+                    c.unread(now());
+                }
                 thread::sleep(Duration::from_millis(10));
                 Err(mpsc::RecvTimeoutError::Timeout)
             } else {
