@@ -85,7 +85,7 @@ impl Projection {
 }
 
 const FRAME_RING_SLOTS: usize = 4;
-const INPUT_FORMATS: [wgpu::TextureFormat; 11] = [
+const INPUT_FORMATS: [wgpu::TextureFormat; 13] = [
     wgpu::TextureFormat::Rgba16Float, // 0: color
     wgpu::TextureFormat::R32Float,    // 1: depth
     wgpu::TextureFormat::Rg32Float,   // 2: motion
@@ -97,6 +97,8 @@ const INPUT_FORMATS: [wgpu::TextureFormat; 11] = [
     wgpu::TextureFormat::R32Float,    // 8: specular hit distance
     wgpu::TextureFormat::R32Float,    // 9: reactive mask
     wgpu::TextureFormat::R32Float,    // 10: denoise strength mask
+    wgpu::TextureFormat::Rg32Float,   // 11: filtered motion (invalidated on moving light/shadow shifts)
+    wgpu::TextureFormat::Rgba16Float, // 12: firefly-clamped color (native export only)
 ];
 
 pub(super) struct MetalFX {
@@ -107,10 +109,17 @@ pub(super) struct MetalFX {
     input_size: (u32, u32),
     guide_module: wgpu::ShaderModule,
     guide_pl: wgpu::PipelineLayout,
-    guides_specialized: std::collections::HashMap<(u32, u32), wgpu::ComputePipeline>,
+    guides_specialized: std::collections::HashMap<(u32, u32), (wgpu::ComputePipeline, Option<wgpu::ComputePipeline>)>,
     guide_group: Option<wgpu::BindGroup>,
     distance_pipeline: wgpu::ComputePipeline,
     distance_group: Option<wgpu::BindGroup>,
+    stabilize_pipeline: wgpu::ComputePipeline,
+    stabilize_layout: wgpu::BindGroupLayout,
+    stable: [Option<wgpu::Texture>; 2],
+    stabilize_groups: [Option<wgpu::BindGroup>; 2],
+    stable_pack_groups: [[Option<wgpu::BindGroup>; FRAME_RING_SLOTS]; 2],
+    stable_slot: usize,
+    stable_valid: bool,
     guide_layout: wgpu::BindGroupLayout,
     guide_params: wgpu::Buffer,
     motion_deltas: wgpu::Buffer,
@@ -279,6 +288,7 @@ impl MetalFX {
             usage: wgpu::TextureUsages::STORAGE_BINDING
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
@@ -377,24 +387,177 @@ impl MetalFX {
                 rw_tex(3, wgpu::TextureFormat::R32Float),
                 rw_tex(4, wgpu::TextureFormat::R32Float),
                 rw_tex(5, wgpu::TextureFormat::R32Float),
+                tex_entry(6),
+                tex_entry(7),
+                tex_entry(8),
+                tex_entry(9),
+                uniform(10),
+                rw_tex(11, wgpu::TextureFormat::Rg32Float),
+                rw_tex(12, wgpu::TextureFormat::Rgba16Float),
             ],
         });
         let distance_source = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("MetalFX aux unpack"),
             source: wgpu::ShaderSource::Wgsl(r#"
+struct AuxFX {
+  previous_pos: vec4f,
+  previous_fwd: vec4f,
+  previous_right: vec4f,
+  previous_up: vec4f,
+  misc: vec4f,
+  flags: vec4u,
+  backdrop: vec4f,
+}
 @group(0) @binding(0) var normal: texture_2d<f32>;
 @group(0) @binding(1) var diffuse: texture_2d<f32>;
 @group(0) @binding(2) var specular: texture_2d<f32>;
 @group(0) @binding(3) var distance_out: texture_storage_2d<r32float, write>;
 @group(0) @binding(4) var reactive_out: texture_storage_2d<r32float, write>;
 @group(0) @binding(5) var strength_out: texture_storage_2d<r32float, write>;
+@group(0) @binding(6) var color_in: texture_2d<f32>;
+@group(0) @binding(7) var depth_in: texture_2d<f32>;
+@group(0) @binding(8) var motion_in: texture_2d<f32>;
+@group(0) @binding(9) var prev_out: texture_2d<f32>;
+@group(0) @binding(10) var<uniform> F: AuxFX;
+@group(0) @binding(11) var motion_out: texture_storage_2d<rg32float, write>;
+@group(0) @binding(12) var color_out: texture_storage_2d<rgba16float, write>;
 @compute @workgroup_size(8, 8)
 fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
-  if (any(g.xy >= textureDimensions(normal))) { return; }
+  let dims = textureDimensions(normal);
+  if (any(g.xy >= dims)) { return; }
   let p = vec2i(g.xy);
-  textureStore(distance_out, p, vec4f(textureLoad(normal, p, 0).w));
-  textureStore(reactive_out, p, vec4f(clamp(textureLoad(diffuse, p, 0).w, 0.0, 1.0)));
-  textureStore(strength_out, p, vec4f(clamp(textureLoad(specular, p, 0).w, 0.0, 1.0)));
+  let norm_tex = textureLoad(normal, p, 0);
+  let diff_tex = textureLoad(diffuse, p, 0);
+  let spec_tex = textureLoad(specular, p, 0);
+  var reactive = clamp(diff_tex.w, 0.0, 1.0);
+  // On Instant Neural exports (F.previous_fwd.w > 0.5, i.e. preserve_highlights):
+  // 1) Clamp extreme isolated 1-pixel indirect firefly sparks on diffuse/matte
+  //    surfaces in color_in -> color_out before MetalFX sees them. Glossy/wet
+  //    specular surfaces (spec_l >= 0.08) are left 100% untouched so real GGX
+  //    highlight glints never lose energy.
+  // 2) Detect moving shadows, moving car headlights, and dynamic reflection shifts
+  //    via a fast two-stage depth+normal-gated comparison against reprojected
+  //    previous output, emitting IGN-feathered motion invalidation.
+  // Live playback (F.previous_fwd.w <= 0.5) bypasses both color_out and motion_out.
+  if (F.flags.y != 0u && F.previous_fwd.w > 0.5) {
+    let luma_w = vec3f(0.2126, 0.7152, 0.0722);
+    let max_in = vec2i(dims) - vec2i(1);
+    let center_depth = textureLoad(depth_in, p, 0).x;
+    let center_n = norm_tex.xyz;
+    let depth_tol = max(center_depth * 0.06, 1e-4);
+    let c0_raw = textureLoad(color_in, p, 0);
+    var c0_clean = c0_raw.rgb;
+    let l0 = dot(max(c0_clean, vec3f(0.0)), luma_w);
+    let spec_l = dot(max(spec_tex.rgb, vec3f(0.0)), luma_w);
+    if (center_depth > 1e-5 && spec_l < 0.08 && l0 > 0.6) {
+      let nb4 = array<vec2i, 4>(vec2i(-1, 0), vec2i(1, 0), vec2i(0, -1), vec2i(0, 1));
+      var nb_max = 0.0;
+      var nb_sum = 0.0;
+      var nb_cnt = 0.0;
+      for (var k = 0u; k < 4u; k++) {
+        let q = clamp(p + nb4[k], vec2i(0), max_in);
+        let qd = textureLoad(depth_in, q, 0).x;
+        let qn = textureLoad(normal, q, 0).xyz;
+        if (abs(qd - center_depth) <= depth_tol && dot(qn, center_n) > 0.75) {
+          let ql = dot(max(textureLoad(color_in, q, 0).rgb, vec3f(0.0)), luma_w);
+          nb_max = max(nb_max, ql);
+          nb_sum += ql;
+          nb_cnt += 1.0;
+        }
+      }
+      if (nb_cnt >= 3.0) {
+        let nb_mean = nb_sum / nb_cnt;
+        let spark_thresh = max(nb_max * 6.0, nb_mean * 9.0);
+        if (l0 > spark_thresh) {
+          let target_l = max(nb_max * 4.0, nb_mean * 5.0);
+          c0_clean *= target_l / max(l0, 1e-6);
+        }
+      }
+    }
+    textureStore(color_out, p, vec4f(c0_clean, c0_raw.a));
+
+    let mv = textureLoad(motion_in, p, 0).xy;
+    var out_mv = mv;
+    if (any(F.previous_fwd.xyz != vec3f(0.0)) && center_depth > 1e-5) {
+      let in_dims = vec2f(dims);
+      let prev_uv = (vec2f(g.xy) + 0.5 + mv) / in_dims;
+      if (all(prev_uv >= vec2f(0.0)) && all(prev_uv < vec2f(1.0))) {
+        let out_dims = vec2i(textureDimensions(prev_out));
+        let max_out = vec2f(out_dims - vec2i(1));
+        let prev_pos = prev_uv * vec2f(out_dims) - vec2f(0.5);
+        let out_step = vec2f(out_dims) / in_dims;
+        var cur_rgb = clamp(c0_clean, vec3f(0.0), vec3f(4.0));
+        let pq0 = vec2i(clamp(round(prev_pos), vec2f(0.0), max_out));
+        var prev_rgb = clamp(textureLoad(prev_out, pq0, 0).rgb, vec3f(0.0), vec3f(4.0));
+        var cur_w = 1.0;
+        let cardinals = array<vec2i, 4>(vec2i(-2, 0), vec2i(2, 0), vec2i(0, -2), vec2i(0, 2));
+        for (var k = 0u; k < 4u; k++) {
+          let off = cardinals[k];
+          let q = clamp(p + off, vec2i(0), max_in);
+          let qd = textureLoad(depth_in, q, 0).x;
+          let qn = textureLoad(normal, q, 0).xyz;
+          if (abs(qd - center_depth) <= depth_tol && dot(qn, center_n) > 0.65) {
+            cur_rgb += clamp(textureLoad(color_in, q, 0).rgb, vec3f(0.0), vec3f(4.0));
+            let pq = vec2i(clamp(round(prev_pos + vec2f(off) * out_step), vec2f(0.0), max_out));
+            prev_rgb += clamp(textureLoad(prev_out, pq, 0).rgb, vec3f(0.0), vec3f(4.0));
+            cur_w += 1.0;
+          }
+        }
+        let c5 = cur_rgb / cur_w;
+        let p5 = prev_rgb / cur_w;
+        let tm_c5 = c5 / (vec3f(1.0) + c5);
+        let tm_p5 = p5 / (vec3f(1.0) + p5);
+        let l_c5 = dot(tm_c5, luma_w);
+        let l_p5 = dot(tm_p5, luma_w);
+        let d5 = max(abs(l_c5 - l_p5), length(tm_c5 - tm_p5) * 0.65);
+        let r5 = d5 / max(max(l_c5, l_p5), 0.06);
+        if (d5 > 0.020 && r5 > 0.16) {
+          let extras = array<vec2i, 8>(
+            vec2i(-1, -1), vec2i(1, -1), vec2i(-1, 1), vec2i(1, 1),
+            vec2i(-2, -2), vec2i(2, -2), vec2i(-2, 2), vec2i(2, 2)
+          );
+          for (var k = 0u; k < 8u; k++) {
+            let off = extras[k];
+            let q = clamp(p + off, vec2i(0), max_in);
+            let qd = textureLoad(depth_in, q, 0).x;
+            let qn = textureLoad(normal, q, 0).xyz;
+            if (abs(qd - center_depth) <= depth_tol && dot(qn, center_n) > 0.65) {
+              cur_rgb += clamp(textureLoad(color_in, q, 0).rgb, vec3f(0.0), vec3f(4.0));
+              let pq = vec2i(clamp(round(prev_pos + vec2f(off) * out_step), vec2f(0.0), max_out));
+              prev_rgb += clamp(textureLoad(prev_out, pq, 0).rgb, vec3f(0.0), vec3f(4.0));
+              cur_w += 1.0;
+            }
+          }
+          if (cur_w >= 4.0) {
+            let c_avg = cur_rgb / cur_w;
+            let p_avg = prev_rgb / cur_w;
+            let tm_c = c_avg / (vec3f(1.0) + c_avg);
+            let tm_p = p_avg / (vec3f(1.0) + p_avg);
+            let tm_c_l = dot(tm_c, luma_w);
+            let tm_p_l = dot(tm_p, luma_w);
+            let tm_delta = max(abs(tm_c_l - tm_p_l), length(tm_c - tm_p) * 0.65);
+            let tm_rel = tm_delta / max(max(tm_c_l, tm_p_l), 0.06);
+            let fading = tm_p_l > tm_c_l;
+            let d_lo = select(0.085, 0.024, fading);
+            let d_hi = select(0.18, 0.068, fading);
+            let r_lo = select(0.50, 0.22, fading);
+            let r_hi = select(0.80, 0.44, fading);
+            let shift_prob = smoothstep(d_lo, d_hi, tm_delta) * smoothstep(r_lo, r_hi, tm_rel);
+            if (shift_prob > 0.0) {
+              // Drive MetalFX's native continuous reactive mask (0..1) without
+              // corrupting motion vectors with binary -1e4 cliffs or random IGN
+              // dithering, eliminating both crusty blotch cutouts and speckles.
+              reactive = max(reactive, shift_prob);
+            }
+          }
+        }
+      }
+    }
+    textureStore(motion_out, p, vec4f(out_mv, 0.0, 0.0));
+  }
+  textureStore(distance_out, p, vec4f(norm_tex.w));
+  textureStore(reactive_out, p, vec4f(reactive));
+  textureStore(strength_out, p, vec4f(clamp(spec_tex.w, 0.0, 1.0)));
 }"#.into()),
         });
         let distance_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -402,6 +565,183 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
             layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&distance_layout)], immediate_size: 0 })),
             module: &distance_source, entry_point: Some("unpack_distance"), compilation_options: Default::default(), cache: None,
         });
+        let stabilize_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("MetalFX temporal stabilize"),
+            entries: &[
+                tex_entry(0),
+                tex_entry(1),
+                tex_entry(2),
+                rw_tex(3, wgpu::TextureFormat::Rgba16Float),
+                tex_entry(4),
+                uniform(5),
+            ],
+        });
+        let stabilize_source = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("MetalFX temporal stabilize"),
+            source: wgpu::ShaderSource::Wgsl(r#"
+struct Pack { mask_offset: vec4f, dims: vec4u, mask: vec4u, backdrop: vec4f }
+@group(0) @binding(0) var cur_color: texture_2d<f32>;
+@group(0) @binding(1) var prev_stable: texture_2d<f32>;
+@group(0) @binding(2) var motion_in: texture_2d<f32>;
+@group(0) @binding(3) var stable_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(4) var masks: texture_2d<f32>;
+@group(0) @binding(5) var<uniform> Q: Pack;
+fn tm(c: vec3f) -> vec3f { let p = max(c, vec3f(0.0)); return p / (vec3f(1.0) + p); }
+fn inv_tm(y: vec3f) -> vec3f { let c = clamp(y, vec3f(0.0), vec3f(0.9999)); return c / max(vec3f(1.0) - c, vec3f(1e-4)); }
+fn stroke_weights(f: f32, pitch: f32, softness: f32) -> vec4f {
+  let width = clamp(pitch, 0.0001, 1.0);
+  let blur = min(width, 1.0 - width) * softness;
+  let d = f - vec3f(0.0, 0.5, 1.0);
+  let u = max(vec3f(0.0), 0.5 * (width + blur) - abs(d));
+  let tail = (u - 0.5 * min(u, vec3f(blur))) * min(u / max(blur, 1e-8), vec3f(1.0)) / width;
+  let cdf = select(1.0 - tail, tail, d < vec3f(0.0));
+  return vec4f(1.0 - cdf.x, cdf.x - cdf.y, cdf.y - cdf.z, cdf.z);
+}
+fn stroke_tap(m: vec4f, wx: vec2f, wy: vec2f) -> vec3f {
+  if (m.y == 0.0) { return vec3f(0.0); }
+  if (m.w < 0.0) {
+    let packet = bitcast<vec2u>(m.yw) - vec2u(0x00800000u, 0x80800000u);
+    let rgb = unpack4x8unorm(packet.x).rgb * exp2(f32(packet.x >> 24u) - 31.0);
+    let index = (vec3u(packet.y) >> vec3u(0u, 10u, 20u)) & vec3u(1023u);
+    let right = vec3f(index & vec3u(31u)) / 28.0;
+    let lower = vec3f(index >> vec3u(5u)) / 28.0;
+    let x = wx.x + (wx.y - wx.x) * right;
+    let y = wy.x + (wy.y - wy.x) * lower;
+    return rgb * (4.0 * x * y);
+  }
+  let words = bitcast<vec2u>(m.yw) - 0x01000000u;
+  let rgb = vec3f(unpack2x16float(words.x), unpack2x16float(words.y).y);
+  let taps = vec4f((vec4u(words.y) >> vec4u(0u, 4u, 8u, 12u)) & vec4u(15u)) * 0.25;
+  return rgb * dot(taps, wx.xyxy * wy.xxyy);
+}
+fn sample_emission(p: vec2i) -> vec3f {
+  let uv = (vec2f(p) + 0.5) * vec2f(Q.dims.zw) / vec2f(Q.dims.xy) - 0.5 + Q.mask_offset.xy;
+  let lo = vec2i(floor(uv));
+  let f = fract(uv);
+  let mx = vec2i(Q.dims.zw) - vec2i(1);
+  let m00 = textureLoad(masks, clamp(lo, vec2i(0), mx), 0);
+  let m10 = textureLoad(masks, clamp(lo + vec2i(1, 0), vec2i(0), mx), 0);
+  let m01 = textureLoad(masks, clamp(lo + vec2i(0, 1), vec2i(0), mx), 0);
+  let m11 = textureLoad(masks, clamp(lo + vec2i(1, 1), vec2i(0), mx), 0);
+  if (all(vec4f(m00.y, m01.y, m10.y, m11.y) <= vec4f(0.0))) { return vec3f(0.0); }
+  let pitch = vec2f(Q.dims.zw) / vec2f(Q.dims.xy);
+  let mixed = any(vec4f(m00.w, m01.w, m10.w, m11.w) < vec4f(0.0));
+  let softness = select(Q.mask_offset.z, 1.0, mixed);
+  let wx = stroke_weights(f.x, pitch.x, softness);
+  let wy = stroke_weights(f.y, pitch.y, softness);
+  return stroke_tap(m00, wx.xy, wy.xy) + stroke_tap(m10, wx.zw, wy.xy)
+       + stroke_tap(m01, wx.xy, wy.zw) + stroke_tap(m11, wx.zw, wy.zw);
+}
+fn load_total(p: vec2i) -> vec3f {
+  return max(textureLoad(cur_color, p, 0).rgb, vec3f(0.0)) + sample_emission(p);
+}
+@compute @workgroup_size(8, 8)
+fn stabilize(@builtin(global_invocation_id) g: vec3u) {
+  let dims = textureDimensions(cur_color);
+  if (any(g.xy >= dims)) { return; }
+  let p = vec2i(g.xy);
+  let max_p = vec2i(dims) - vec2i(1);
+  let cur4 = textureLoad(cur_color, p, 0);
+  let cur = max(cur4.rgb, vec3f(0.0)) + sample_emission(p);
+  if (Q.mask_offset.w < 0.5) {
+    textureStore(stable_out, p, vec4f(cur, cur4.a));
+    return;
+  }
+  let peak = max(cur.r, max(cur.g, cur.b));
+  let in_dims = vec2f(textureDimensions(motion_in));
+  let fdims = vec2f(dims);
+  let mv_p = vec2i(clamp(floor((vec2f(g.xy) + 0.5) * in_dims / fdims), vec2f(0.0), in_dims - vec2f(1.0)));
+  let mv = textureLoad(motion_in, mv_p, 0).xy * (fdims / in_dims);
+  let mv_len = length(mv);
+  let prev_pos = vec2f(g.xy) + mv;
+  // Bypass fast-moving cars and foreground road scroll (mv_len >= 3.5 px)
+  // so moving reflections and silhouettes stay 100% trail-free.
+  if (mv_len >= 3.5 || any(prev_pos < vec2f(0.0)) || any(prev_pos > fdims - vec2f(1.0))) {
+    textureStore(stable_out, p, vec4f(cur, cur4.a));
+    return;
+  }
+  // 3x3 Reinhard neighborhood statistics over the complete pre-tonemap image
+  // (including direct emissive strokes from glow_resolve).
+  var m1 = vec3f(0.0);
+  var m2 = vec3f(0.0);
+  var mn = vec3f(1.0);
+  var mx = vec3f(0.0);
+  for (var dy = -1; dy <= 1; dy++) {
+    for (var dx = -1; dx <= 1; dx++) {
+      let t = tm(load_total(clamp(p + vec2i(dx, dy), vec2i(0), max_p)));
+      m1 += t;
+      m2 += t * t;
+      mn = min(mn, t);
+      mx = max(mx, t);
+    }
+  }
+  let mu = m1 / 9.0;
+  let sigma = sqrt(max(m2 / 9.0 - mu * mu, vec3f(0.0)));
+  // Manual bilinear fetch from previous stabilized linear history.
+  let lo_p = vec2i(floor(prev_pos));
+  let fr = fract(prev_pos);
+  let p00 = clamp(lo_p, vec2i(0), max_p);
+  let p10 = clamp(lo_p + vec2i(1, 0), vec2i(0), max_p);
+  let p01 = clamp(lo_p + vec2i(0, 1), vec2i(0), max_p);
+  let p11 = clamp(lo_p + vec2i(1, 1), vec2i(0), max_p);
+  let h00 = textureLoad(prev_stable, p00, 0).rgb;
+  let h10 = textureLoad(prev_stable, p10, 0).rgb;
+  let h01 = textureLoad(prev_stable, p01, 0).rgb;
+  let h11 = textureLoad(prev_stable, p11, 0).rgb;
+  let hist = mix(mix(h00, h10, fr.x), mix(h01, h11, fr.x), fr.y);
+  let tm_cur = tm(cur);
+  let tm_hist = tm(hist);
+  // Regime 1: Flat/shadowed surface grain suppression (mv_len < 3.5 px).
+  let lo_g = max(mn, mu - sigma * 0.85);
+  let hi_g = min(mx, mu + sigma * 0.85);
+  let tm_clamped_g = clamp(tm_hist, lo_g, hi_g);
+  let clip_err = length(tm_hist - tm_clamped_g);
+  let speed_w = 1.0 - smoothstep(0.6, 3.5, mv_len);
+  let sub = abs(fr - vec2f(0.5)) * 2.0;
+  let sub_w = mix(0.65, 1.0, min(sub.x, sub.y));
+  let hdr_w = 1.0 - smoothstep(1.5, 4.0, peak);
+  let edge_move = smoothstep(0.15, 0.65, mv_len);
+  let abs_contrast = length(mx - mn);
+  let rel_contrast = abs_contrast / max(length(mu), 0.12);
+  let edge_metric = max(abs_contrast, rel_contrast * 0.35);
+  let edge_w = mix(1.0, 1.0 - smoothstep(0.08, 0.22, edge_metric), edge_move);
+  let alpha_grain = 0.65 * speed_w * sub_w * hdr_w * edge_w * smoothstep(0.028, 0.006, clip_err);
+
+  // Regime 2: Near-static / vanishing-point sub-pixel strobing suppression
+  // (tiny distant taillights, headlights, streetlamps, signs, and tree edges
+  // with mv_len < 1.8 px that pop ON/OFF from single-frame sub-pixel aliasing).
+  let slow_w = 1.0 - smoothstep(0.5, 1.8, mv_len);
+  let jump = length(tm_cur - tm_hist);
+  let strobe_w = smoothstep(0.055, 0.18, jump);
+  let pad = 0.14 * slow_w;
+  let lo_s = max(vec3f(0.0), mn - vec3f(pad));
+  let hi_s = min(vec3f(0.9999), mx + vec3f(pad));
+  let tm_clamped_s = clamp(tm_hist, lo_s, hi_s);
+  let alpha_strobe = 0.68 * slow_w * sub_w * strobe_w;
+
+  var out_rgb = cur;
+  if (alpha_strobe > alpha_grain && alpha_strobe > 0.005) {
+    out_rgb = inv_tm(mix(tm_cur, tm_clamped_s, alpha_strobe));
+  } else if (alpha_grain > 0.005) {
+    out_rgb = inv_tm(mix(tm_cur, tm_clamped_g, alpha_grain));
+  }
+  textureStore(stable_out, p, vec4f(out_rgb, cur4.a));
+}"#.into()),
+        });
+        let stabilize_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("MetalFX temporal stabilize"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&stabilize_layout)], immediate_size: 0 })),
+            module: &stabilize_source, entry_point: Some("stabilize"), compilation_options: Default::default(), cache: None,
+        });
+        let uniform_buf = |size| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("MetalFX params"),
+                size,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let guide_params = uniform_buf(std::mem::size_of::<Guides>() as u64);
         let distance_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("MetalFX aux unpack"), layout: &distance_layout,
             entries: &[
@@ -411,6 +751,13 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&inputs[8].create_view(&Default::default())) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&inputs[9].create_view(&Default::default())) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&inputs[10].create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&inputs[0].create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&inputs[1].create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&inputs[2].create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&output.create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 10, resource: guide_params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&inputs[11].create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&inputs[12].create_view(&Default::default())) },
             ],
         });
         let pack_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -450,14 +797,7 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
             compilation_options: Default::default(),
             cache: None,
         });
-        let uniform_buf = |size| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("MetalFX params"),
-                size,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
+        let pack_params = uniform_buf(std::mem::size_of::<Pack>() as u64);
         let motion_deltas_cap = 64usize;
         let motion_deltas = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("MetalFX instance motion deltas"),
@@ -465,7 +805,6 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let pack_params = uniform_buf(std::mem::size_of::<Pack>() as u64);
         let packed = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("MetalFX frame"),
             size: 64,
@@ -484,8 +823,15 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
             guide_group: None,
             distance_pipeline,
             distance_group: Some(distance_group),
+            stabilize_pipeline,
+            stabilize_layout,
+            stable: [None, None],
+            stabilize_groups: [None, None],
+            stable_pack_groups: std::array::from_fn(|_| std::array::from_fn(|_| None)),
+            stable_slot: 0,
+            stable_valid: false,
             guide_layout,
-            guide_params: uniform_buf(std::mem::size_of::<Guides>() as u64),
+            guide_params,
             motion_deltas,
             motion_deltas_cap,
             inputs,
@@ -520,6 +866,7 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
     }
     fn invalidate_pack_groups(&mut self) {
         self.pack_groups = std::array::from_fn(|_| None);
+        self.stable_pack_groups = std::array::from_fn(|_| std::array::from_fn(|_| None));
     }
     fn ensure_pack_slot(&mut self, device: &wgpu::Device, slot: usize) {
         if self.frame_images[slot].is_none() {
@@ -541,6 +888,8 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
                 view_formats: &[],
             }));
             self.pack_groups[slot] = None;
+            self.stable_pack_groups[0][slot] = None;
+            self.stable_pack_groups[1][slot] = None;
         }
         if self.pack_groups[slot].is_none() {
             let out_view = self.output.as_ref().unwrap().create_view(&Default::default());
@@ -572,24 +921,26 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
                 ("cap_mask", f64::from(cap_mask)),
                 ("trace_mode", f64::from(mode_opt)),
             ];
-            let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let make = |entry| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("MetalFX guides specialized"),
                 layout: Some(&self.guide_pl),
                 module: &self.guide_module,
-                entry_point: Some("fx_guides"),
+                entry_point: Some(entry),
                 compilation_options: if cap_mask == u32::MAX && mode_opt == 255 {
                     Default::default()
                 } else {
                     wgpu::PipelineCompilationOptions {
                         constants: &constants,
-                        ..Default::default()
+                        // fx_resolve sets what it reads.
+                        zero_initialize_workgroup_memory: false,
                     }
                 },
                 cache: None,
             });
-            self.guides_specialized.insert(key, pipe);
+            let resolve = cap_mask != u32::MAX && cap_mask & super::SPEC_MAPPED_EMISSION != 0;
+            self.guides_specialized.insert(key, (make("fx_guides"), resolve.then(|| make("fx_resolve"))));
         }
-        &self.guides_specialized[&key]
+        &self.guides_specialized[&key].0
     }
     fn ensure_guide_group(&mut self, device: &wgpu::Device) {
         if self.guide_group.is_some() {
@@ -627,6 +978,9 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
         self.valid = false;
         self.guide_group = None;
         self.distance_group = None;
+        self.stable = [None, None];
+        self.stabilize_groups = [None, None];
+        self.stable_valid = false;
         self.frame_images = std::array::from_fn(|_| None);
         self.invalidate_pack_groups();
         if !self.context.is_null() {
@@ -654,6 +1008,31 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
         let _ = device.poll(wgpu::PollType::Poll);
     }
     fn ensure_io_textures(&mut self, device: &wgpu::Device) {
+        let mut rebuild_distance = false;
+        if self.output.is_none() {
+            let (ow, oh) = self.output_size;
+            self.output = Some(device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("MetalFX output"),
+                size: wgpu::Extent3d {
+                    width: ow,
+                    height: oh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            }));
+            self.needs_output_clear = true;
+            self.invalidate_pack_groups();
+            rebuild_distance = true;
+        }
         if self.inputs.is_empty() {
             let (iw, ih) = self.input_size;
             let usage = wgpu::TextureUsages::STORAGE_BINDING
@@ -678,6 +1057,12 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
                     })
                 })
                 .collect();
+            self.guide_group = None;
+            self.invalidate_pack_groups();
+            rebuild_distance = true;
+        }
+        if (rebuild_distance || self.distance_group.is_none()) && !self.inputs.is_empty() && self.output.is_some() {
+            let out_tex = self.output.as_ref().unwrap();
             self.distance_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("MetalFX aux unpack"),
                 layout: &self.distance_pipeline.get_bind_group_layout(0),
@@ -688,32 +1073,96 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.inputs[8].create_view(&Default::default())) },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.inputs[9].create_view(&Default::default())) },
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.inputs[10].create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.inputs[0].create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.inputs[1].create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&self.inputs[2].create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&out_tex.create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 10, resource: self.guide_params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&self.inputs[11].create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.inputs[12].create_view(&Default::default())) },
                 ],
             }));
-            self.guide_group = None;
-            self.invalidate_pack_groups();
+            self.stabilize_groups = [None, None];
+            self.stable_valid = false;
         }
-        if self.output.is_none() {
-            let (ow, oh) = self.output_size;
-            self.output = Some(device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("MetalFX output"),
-                size: wgpu::Extent3d {
-                    width: ow,
-                    height: oh,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
+    }
+    fn ensure_stable(&mut self, device: &wgpu::Device) {
+        let (ow, oh) = self.output_size;
+        let mut rebuilt = false;
+        for slot in 0..2 {
+            if self.stable[slot].is_none() {
+                self.stable[slot] = Some(device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("MetalFX stable history"),
+                    size: wgpu::Extent3d { width: ow, height: oh, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                }));
+                rebuilt = true;
+            }
+        }
+        if rebuilt {
+            self.stabilize_groups = [None, None];
+            self.stable_pack_groups = std::array::from_fn(|_| std::array::from_fn(|_| None));
+            self.stable_valid = false;
+        }
+        if self.stabilize_groups[0].is_none() && !self.inputs.is_empty() && self.output.is_some() {
+            let out_view = self.output.as_ref().unwrap().create_view(&Default::default());
+            let mv_view = self.inputs[2].create_view(&Default::default());
+            let mask_view = self.inputs[7].create_view(&Default::default());
+            let v0 = self.stable[0].as_ref().unwrap().create_view(&Default::default());
+            let v1 = self.stable[1].as_ref().unwrap().create_view(&Default::default());
+            // group[0]: reads prev=stable[1], writes cur=stable[0]
+            self.stabilize_groups[0] = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("MetalFX stabilize 0"),
+                layout: &self.stabilize_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&out_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&v1) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&mv_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&v0) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&mask_view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: self.pack_params.as_entire_binding() },
+                ],
             }));
-            self.needs_output_clear = true;
-            self.invalidate_pack_groups();
+            // group[1]: reads prev=stable[0], writes cur=stable[1]
+            self.stabilize_groups[1] = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("MetalFX stabilize 1"),
+                layout: &self.stabilize_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&out_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&v0) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&mv_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&v1) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&mask_view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: self.pack_params.as_entire_binding() },
+                ],
+            }));
+        }
+    }
+    fn ensure_stable_pack_slot(&mut self, device: &wgpu::Device, stable_slot: usize, slot: usize) {
+        self.ensure_pack_slot(device, slot);
+        if self.stable_pack_groups[stable_slot][slot].is_none() {
+            let color_view = self.stable[stable_slot].as_ref().unwrap().create_view(&Default::default());
+            let mask_view = self.inputs[7].create_view(&Default::default());
+            let img_view = self.frame_images[slot].as_ref().unwrap().create_view(&Default::default());
+            self.stable_pack_groups[stable_slot][slot] = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("MetalFX pack stable"),
+                layout: &self.pack_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.pack_params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&color_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&mask_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.packed.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&img_view) },
+                ],
+            }));
         }
     }
     /// Keep the guide/pack pipelines and output textures when only Live's
@@ -724,6 +1173,8 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
         self.valid=false;
         self.guide_group=None;
         self.distance_group=None;
+        self.stabilize_groups = [None, None];
+        self.stable_valid = false;
         self.invalidate_pack_groups();
         let previous=std::mem::replace(&mut self.context,std::ptr::null_mut());
         if !previous.is_null() {
@@ -752,18 +1203,27 @@ fn unpack_distance(@builtin(global_invocation_id) g: vec3u) {
         })).collect();
         // Bind groups retain their textures. The aux unpack and pack passes
         // must follow the new inputs too.
-        self.distance_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("MetalFX aux unpack"),
-            layout: &self.distance_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&inputs[5].create_view(&Default::default())) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&inputs[3].create_view(&Default::default())) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&inputs[4].create_view(&Default::default())) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&inputs[8].create_view(&Default::default())) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&inputs[9].create_view(&Default::default())) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&inputs[10].create_view(&Default::default())) },
-            ],
-        }));
+        self.distance_group = self.output.as_ref().map(|out_tex| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("MetalFX aux unpack"),
+                layout: &self.distance_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&inputs[5].create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&inputs[3].create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&inputs[4].create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&inputs[8].create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&inputs[9].create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&inputs[10].create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&inputs[0].create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&inputs[1].create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&inputs[2].create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&out_tex.create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 10, resource: self.guide_params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&inputs[11].create_view(&Default::default())) },
+                    wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&inputs[12].create_view(&Default::default())) },
+                ],
+            })
+        });
         self.context=context;
         self.inputs=inputs;self.input_size=(iw,ih);
         Ok(())
@@ -1225,6 +1685,7 @@ impl Renderer {
         if reset_history {
             self.frame = self.seed_salt.wrapping_mul(4099);
             self.history_valid = false;
+            self.glow.forget = true;
         }
         let mut last = Ok((Vec::new(), 0.0));
         for pass in 0..passes {
@@ -1267,6 +1728,11 @@ impl Renderer {
         flip_y: bool,
     ) -> Result<(wgpu::Texture, f64), String> {
         let start = Instant::now();
+        // Release export OIDN scratch heaps when switching back to interactive playback.
+        #[cfg(all(feature = "oidn", target_os = "macos"))]
+        if self.oidn_zc.is_some() {
+            self.oidn_zc = None;
+        }
         let prev_instant = self.instant_neural;
         let prev_live = self.live;
         self.live = false;
@@ -1283,6 +1749,7 @@ impl Renderer {
         if reset_history {
             self.frame = self.seed_salt.wrapping_mul(4099);
             self.history_valid = false;
+            self.glow.forget = true;
         }
         let sync = std::env::var_os("STUDIO_SYNC_METALFX").is_some();
         self.begin_caustic_watch(reset_history);
@@ -1349,13 +1816,15 @@ impl Renderer {
             // resize outside the pair evicts the spare before allocation.
             let fits = |(iw, ih): (u32, u32), (w, h): (u32, u32)| {
                 u64::from(iw) * u64::from(ih) <= 1280 * 720
-                    && u64::from(w) * u64::from(h) <= 1920 * 1080
+                    && u64::from(w) * u64::from(h) <= 2560 * 1440
             };
             let parked = self.parked_fx.take().filter(|f| texture_only && matches(f));
-            if texture_only && fits(input, (ow, oh)) && self.metalfx.as_ref().is_some_and(|f| {
+            if texture_only && self.metalfx.as_ref().is_some_and(|f| {
                 f.ray_queries == rt && fits(f.input_size, f.output_size)
-                    && (parked.is_some() || (f.input_size.0 * f.input_size.1 <= 520_000
-                        && f.input_size.0 * f.input_size.1 < input.0 * input.1))
+                    && (parked.is_some()
+                        || !fits(input, (ow, oh))
+                        || (f.input_size.0 * f.input_size.1 <= 520_000
+                            && f.input_size.0 * f.input_size.1 < input.0 * input.1))
             }) {
                 let mut fx = self.metalfx.take().unwrap();
                 // Retain only the compiled scaler and pipelines while parked;
@@ -1407,6 +1876,7 @@ impl Renderer {
         // waste depth precision in the first 10 microns in front of the lens.
         let near = guide_near_plane(self.base.cam_pos, self.bounds);
         let far = (self.bounds[3] * 1000. + self.base.cam_fwd[3] * 10.).max(10000.);
+        let mut stable_enc: Option<wgpu::CommandEncoder> = None;
         if !reuse || !self.metalfx.as_ref().unwrap().valid {
             let guide_start = Instant::now();
             // The guide only needs the change in placement. Avoid both the
@@ -1475,8 +1945,21 @@ impl Renderer {
             // A native-size input pixel has the same footprint as an output pixel.
             // When scaling, MetalFX needs the jittered guide for subpixel detail.
             let guide_mode = if !neural { 0 } else if (ow, oh) == (self.width, self.height) { 2 } else { 1 };
+            let export_filter = neural && self.preserve_highlights;
+            let history_ok = self.history_valid && fx.valid && !needs_output_clear;
+            // Precompute camera displacement (cam_pos - previous_pos) on the CPU
+            // so Metal's fast-math optimizer can never reassociate
+            // (cam_pos - previous_pos) + relative_hit into (cam_pos + relative_hit) - previous_pos,
+            // which loses subpixel precision at large world coordinates.
+            let mut previous = if history_ok { self.previous_camera } else { [[0.; 4]; 4] };
+            if history_ok {
+                for axis in 0..3 {
+                    previous[0][axis] = self.base.cam_pos[axis] - self.previous_camera[0][axis];
+                }
+            }
+            previous[1][3] = if export_filter { 1.0 } else { 0.0 };
             let params = Guides {
-                previous: if self.history_valid { self.previous_camera } else { [[0.; 4]; 4] },
+                previous,
                 misc: [near, far, j[0], j[1]],
                 flags: [prev_count as u32, guide_mode, sin.to_bits(), cos.to_bits()],
                 backdrop: self.backdrop,
@@ -1505,8 +1988,9 @@ impl Renderer {
                 });
             }
             {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&fx.guides_specialized[&(spec_mask, mode_opt)]);
+                let (guides, resolve) = &fx.guides_specialized[&(spec_mask, mode_opt)];
+                let mut pass = enc.begin_compute_pass(&super::named_pass("studio metalfx guides"));
+                pass.set_pipeline(guides);
                 pass.set_bind_group(0, self.trace_group.as_ref().unwrap(), &[]);
                 if fx.ray_queries {
                     pass.set_bind_group(1, self.rt.as_ref().unwrap().group.as_ref(), &[]);
@@ -1514,10 +1998,15 @@ impl Renderer {
                     pass.set_bind_group(1, &fx.empty_group, &[]);
                 }
                 pass.set_bind_group(2, fx.guide_group.as_ref().unwrap(), &[]);
+                if let Some(resolve) = resolve {
+                    pass.set_pipeline(resolve);
+                    pass.dispatch_workgroups(self.width.div_ceil(16), self.height.div_ceil(16), 1);
+                    pass.set_pipeline(guides);
+                }
                 pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
             }
             {
-                let mut pass = enc.begin_compute_pass(&Default::default());
+                let mut pass = enc.begin_compute_pass(&super::named_pass("studio metalfx aux"));
                 pass.set_pipeline(&fx.distance_pipeline);
                 pass.set_bind_group(0, fx.distance_group.as_ref().unwrap(), &[]);
                 pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
@@ -1529,6 +2018,10 @@ impl Renderer {
             let mut textures = Vec::with_capacity(11);
             for input in fx.inputs.iter().take(7) {
                 textures.push(raw_texture(input)?);
+            }
+            if export_filter {
+                textures[0] = raw_texture(&fx.inputs[12])?;
+                textures[2] = raw_texture(&fx.inputs[11])?;
             }
             textures.push(raw_texture(fx.output.as_ref().unwrap())?);
             textures.push(raw_texture(&fx.inputs[8])?);
@@ -1620,8 +2113,51 @@ impl Renderer {
             fx.resolved_stroke_softness = stroke_softness;
             fx.resolved_env_rotation = self.env_rotation;
             fx.resolved_projection = camera_projection;
+            if export_filter {
+                fx.ensure_stable(&self.device);
+                let next_slot = 1 - fx.stable_slot;
+                let has_prev = use_history && fx.stable_valid;
+                let offset = if self.backdrop[3] < 0.5 && (neural || (mode_opt == 1 && self.samples == 1)) {
+                    j
+                } else {
+                    [0.; 2]
+                };
+                let mask_x = if self.output_all_objects {
+                    if self.output_include_void { 0 } else { u32::MAX }
+                } else {
+                    self.output_layer.map_or(0, |l| l + 1)
+                };
+                let params = Pack {
+                    mask_offset: [offset[0], offset[1], fx.resolved_stroke_softness, if has_prev { 1.0 } else { 0.0 }],
+                    dims: [ow, oh, self.width, self.height],
+                    mask: [
+                        mask_x,
+                        u32::from(self.output_include_void),
+                        u32::from(flip_y),
+                        u32::from(neural)
+                            | (u32::from(texture_only) << 1)
+                            | (u32::from(neural && self.samples > 2 && self.output_all_objects) << 2)
+                            | (1u32 << 3),
+                    ],
+                    backdrop: self.backdrop,
+                };
+                self.queue.write_buffer(&fx.pack_params, 0, bytemuck::bytes_of(&params));
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&super::named_pass("studio metalfx stabilize"));
+                    pass.set_pipeline(&fx.stabilize_pipeline);
+                    pass.set_bind_group(0, fx.stabilize_groups[next_slot].as_ref().unwrap(), &[]);
+                    pass.dispatch_workgroups(ow.div_ceil(8), oh.div_ceil(8), 1);
+                }
+                fx.stable_slot = next_slot;
+                fx.stable_valid = true;
+                stable_enc = Some(enc);
+            }
         }
         if skip_pack {
+            if let Some(enc) = stable_enc {
+                self.queue.submit([enc.finish()]);
+            }
             self.complete_metalfx_frame(reuse);
             return Ok((Vec::new(), start.elapsed().as_secs_f64() * 1000.));
         }
@@ -1636,6 +2172,7 @@ impl Renderer {
             });
             fx_mut.invalidate_pack_groups();
         }
+        let use_stable_pack = neural && self.preserve_highlights && self.metalfx.as_ref().unwrap().stable_valid;
         let slot = {
             let fx_mut = self.metalfx.as_mut().unwrap();
             if reuse {
@@ -1644,42 +2181,55 @@ impl Renderer {
             let ring_len = if fx_mut.multi_layer_ring { FRAME_RING_SLOTS } else { 3 };
             fx_mut.frame_slot = (fx_mut.frame_slot + 1) % ring_len;
             let s = fx_mut.frame_slot;
-            fx_mut.ensure_pack_slot(&self.device, s);
+            if use_stable_pack {
+                let st_slot = fx_mut.stable_slot;
+                fx_mut.ensure_stable_pack_slot(&self.device, st_slot, s);
+            } else {
+                fx_mut.ensure_pack_slot(&self.device, s);
+            }
             s
         };
         let fx = self.metalfx.as_ref().unwrap();
         let pack_start = Instant::now();
-        let mask_x = if self.output_all_objects {
-            if self.output_include_void { 0 } else { u32::MAX }
-        } else {
-            self.output_layer.map_or(0, |l| l + 1)
-        };
-        // Only the neural and one-ray Live paths use the Halton camera
-        // displacement. The other paths already center their pixel footprints.
-        let offset = if self.backdrop[3] < 0.5 && (neural || (mode_opt == 1 && self.samples == 1)) {
-            j
-        } else {
-            [0.; 2]
-        };
-        let params = Pack {
-            mask_offset: [offset[0], offset[1], fx.resolved_stroke_softness, 0.],
-            dims: [ow, oh, self.width, self.height],
-            mask: [
-                mask_x,
-                u32::from(self.output_include_void),
-                u32::from(flip_y),
-                u32::from(neural) | (u32::from(texture_only) << 1)
-                    | (u32::from(neural && self.samples > 2 && self.output_all_objects) << 2),
-            ],
-            backdrop: self.backdrop,
-        };
-        self.queue
-            .write_buffer(&fx.pack_params, 0, bytemuck::bytes_of(&params));
-        let mut enc = self.device.create_command_encoder(&Default::default());
+        if !use_stable_pack || reuse {
+            let mask_x = if self.output_all_objects {
+                if self.output_include_void { 0 } else { u32::MAX }
+            } else {
+                self.output_layer.map_or(0, |l| l + 1)
+            };
+            // Only the neural and one-ray Live paths use the Halton camera
+            // displacement. The other paths already center their pixel footprints.
+            let offset = if self.backdrop[3] < 0.5 && (neural || (mode_opt == 1 && self.samples == 1)) {
+                j
+            } else {
+                [0.; 2]
+            };
+            let params = Pack {
+                mask_offset: [offset[0], offset[1], fx.resolved_stroke_softness, 0.],
+                dims: [ow, oh, self.width, self.height],
+                mask: [
+                    mask_x,
+                    u32::from(self.output_include_void),
+                    u32::from(flip_y),
+                    u32::from(neural) | (u32::from(texture_only) << 1)
+                        | (u32::from(neural && self.samples > 2 && self.output_all_objects) << 2)
+                        | (u32::from(use_stable_pack) << 3),
+                ],
+                backdrop: self.backdrop,
+            };
+            self.queue
+                .write_buffer(&fx.pack_params, 0, bytemuck::bytes_of(&params));
+        }
+        let mut enc = stable_enc.unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
         {
-            let mut pass = enc.begin_compute_pass(&Default::default());
+            let mut pass = enc.begin_compute_pass(&super::named_pass("studio metalfx pack"));
             pass.set_pipeline(&fx.pack);
-            pass.set_bind_group(0, fx.pack_groups[slot].as_ref().unwrap(), &[]);
+            let bg = if use_stable_pack {
+                fx.stable_pack_groups[fx.stable_slot][slot].as_ref().unwrap()
+            } else {
+                fx.pack_groups[slot].as_ref().unwrap()
+            };
+            pass.set_bind_group(0, bg, &[]);
             pass.dispatch_workgroups(ow.div_ceil(8), oh.div_ceil(8), 1);
         }
         if texture_only {

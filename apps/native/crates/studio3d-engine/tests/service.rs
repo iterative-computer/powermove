@@ -1940,8 +1940,8 @@ fn quality_live_keeps_history_across_camera_revisions_and_resets_on_edits() {
         )
         .unwrap();
     assert!(
-        !live_half.timings.reused_history,
-        "changed interactive trace grid must reset history across Playback -> Live"
+        live_half.timings.reused_history,
+        "unified interactive trace grid should reuse history across Playback -> Live"
     );
 
     // Material edit at the same tick with a bumped revision must reset history.
@@ -2008,8 +2008,10 @@ fn export_reprojects_smooth_softbox_motion_but_relights_every_frame() {
     let tier = Tier::Final { samples: 32, salt: 1, denoise: Denoise::Oidn };
     let mut last = None;
     for (frame, reuse) in [false, true, true, false, true, false, false].into_iter().enumerate() {
+        // Non-16-aligned width exercises the MetalFX temporal motion export
+        // path even when Metal zero-copy OIDN is installed for combined scenes.
         let req = SceneRequest {
-            width: 640, height: 360, ticks: frame as i64 * FRAME_30, ..request()
+            width: 648, height: 360, ticks: frame as i64 * FRAME_30, ..request()
         };
         let result = service.render_bottom_up_combined(&source, req, tier, &["left", "right"]).unwrap();
         assert_eq!(result.timings.reused_history, reuse, "frame {frame}");

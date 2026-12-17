@@ -3,7 +3,7 @@
 // Supports exact per-object + camera motion vectors, specular/refraction guide
 // propagation, reactive mask (diffuse.w), and denoise-strength mask (specular.w).
 struct FX {
-  previous_pos: vec4f,
+  cam_delta: vec4f, // P.cam_pos.xyz - previous_pos.xyz (precomputed on CPU to avoid fast-math reassociation)
   previous_fwd: vec4f,
   previous_right: vec4f,
   previous_up: vec4f,
@@ -136,21 +136,6 @@ fn stroke_coverage(pixel: vec2u, center: vec3f, n: vec3f, radius: f32, guide: pt
   return vec2f(select(0., words.x, hits != 0u), words.y);
 }
 
-// A foreground occluder may cover the jittered ray but leave the
-// emitter visible within this pixel. Include the adjacent light samples.
-fn nearby_light(g: vec2u) -> bool {
-  let stride = P.dims.x;
-  let x0 = max(1u,g.x) - 1u;
-  let x1 = min(stride - 1u,g.x + 1u);
-  let y0 = (max(1u,g.y) - 1u) * stride;
-  let y1 = min(P.dims.y - 1u,g.y + 1u) * stride;
-  let y = g.y * stride;
-  let top = max(ebuf[y0+x0].xyz,max(ebuf[y0+g.x].xyz,ebuf[y0+x1].xyz));
-  let bottom = max(ebuf[y1+x0].xyz,max(ebuf[y1+g.x].xyz,ebuf[y1+x1].xyz));
-  let side = max(ebuf[y+x0].xyz,ebuf[y+x1].xyz);
-  return any(max(side,max(top,bottom)) > vec3f(0.));
-}
-
 // Stratify both axes into 16 equal steps. Consecutive columns alternate
 // between upper and lower halves, and rows alternate between left and right.
 // This keeps narrow vertical and horizontal edges balanced after upscaling.
@@ -215,27 +200,241 @@ fn visible_emission(ro: vec3f, rd: vec3f) -> vec3f {
   return vec3f(-1.);
 }
 
+// The tracer noted which triangle each pixel sees. Together, the triangles
+// around a pixel nearly always fill it, and telling which of them a tap hits
+// takes no ray. Seen from a pinhole, the weights of a triangle's three corners
+// change linearly over the image, and their sum is one over the depth.
+struct Cover { origin: vec3f, x: vec3f, y: vec3f, tri: u32, inst: u32, kind: u32 }
+// What a tap on a triangle needs to know: it may have holes; it glows.
+const COVER_CUT: u32 = 1u;
+const COVER_GLOWS: u32 = 2u;
+const COVER_NEW: u32 = 4u;
+const COVERS: u32 = 8u;
+var<private> covers: array<Cover, 8>;
+var<private> cover_count: u32;
+// Whether the gaps between the triangles show the sky.
+var<private> cover_sky: bool;
+
+fn cover_of(g: vec2u, tri: u32, inst: u32) -> Cover {
+  var c = Cover(vec3f(-1.), vec3f(0.), vec3f(0.), tri, inst, COVER_NEW);
+  let o = inst_base(inst);
+  let shift = vec3f(sdata[o].w, sdata[o + 1u].w, sdata[o + 2u].w);
+  let rows = mat3x3f(sdata[o + 6u].xyz, sdata[o + 7u].xyz, sdata[o + 8u].xyz);
+  let p0 = pos[3u * tri].xyz;
+  let a = (p0 - shift) * rows - P.cam_pos.xyz;
+  let b = a + (pos[3u * tri + 1u].xyz - p0) * rows;
+  let d = a + (pos[3u * tri + 2u].xyz - p0) * rows;
+  let inverse_rows = mat3x3f(cross(b, d), cross(d, a), cross(a, b));
+  let size = dot(a, inverse_rows[0]);
+  if (size == 0.) { return c; }
+  let right = P.cam_right.xyz * (2. * P.cam_right.w / f32(P.dims.x));
+  let down = P.cam_up.xyz * (-2. * P.cam_up.w / f32(P.dims.y));
+  let corner = P.cam_fwd.xyz + right * (f32(g.x) - .5 * f32(P.dims.x)) + down * (f32(g.y) - .5 * f32(P.dims.y));
+  c.x = (right * inverse_rows) / size;
+  c.y = (down * inverse_rows) / size;
+  c.origin = (corner * inverse_rows) / size;
+  return c;
+}
+
+fn add_cover(g: vec2u, seen: vec2u) {
+  for (var j = 0u; j < cover_count; j++) {
+    if (covers[j].tri == seen.x && covers[j].inst == seen.y) { return; }
+  }
+  covers[cover_count] = cover_of(g, seen.x, seen.y);
+  cover_count++;
+}
+// Five stratified taps spanning [0.03, 0.97] with max 0.24 px gap on both axes,
+// catching thin wires, mullions and posts even when straddling a pixel edge.
+const SCOUT = array<vec2f, 5>(vec2f(.03, .50), vec2f(.27, .03), vec2f(.50, .97), vec2f(.73, .27), vec2f(.97, .73));
+const SCOUTS: u32 = 5u;
+const CROWD: u32 = 8u;
+
+// False where only rays can tell: for cameras other than a pinhole.
+fn gather_covers(g: vec2u) -> bool {
+  cover_count = 0u;
+  cover_sky = false;
+  if ((P.opts.w & 1u) != 0u) { return false; }
+  // The pixel itself first, then its sides, then its corners.
+  var order = array<vec2i, 9>(vec2i(0), vec2i(1, 0), vec2i(-1, 0), vec2i(0, 1), vec2i(0, -1),
+                              vec2i(1), vec2i(-1), vec2i(1, -1), vec2i(-1, 1));
+  for (var k = 0u; k < 9u && cover_count < COVERS; k++) {
+    let at = vec2i(g) + order[k];
+    if (any(at < vec2i(0)) || any(at >= vec2i(P.dims.xy))) { continue; }
+    let seen = glow_seen_at(u32(at.y) * P.dims.x + u32(at.x));
+    if (seen.x == GLOW_NONE) { cover_sky = true; continue; }
+    add_cover(g, seen);
+  }
+  // In a crowd of them, rays are quicker.
+  if (cover_count >= CROWD) { return false; }
+  // When a non-emitting occluder sits next to a glowing surface, its partner
+  // triangles (e.g., the other half of a thin subpixel quad post) can fall
+  // between the 3x3 jitter taps; use exact ray resolution on silhouette edges.
+  for (var j = 0u; j < cover_count; j++) {
+    if (!can_resolve_emitter(u32(tris[covers[j].tri].uv2m.z))) { return false; }
+  }
+  // Wires, mullions and far road markings are thinner than a pixel, and
+  // stacked translucent veils can hide layers behind the front sheet.
+  // If a scout discovers a triangle unseen by the 3x3 neighborhood (such as
+  // one half of a subpixel quad post), fall back to exact ray resolution so
+  // its partner triangles are never dropped.
+  let neighbor_covers = cover_count;
+  for (var k = 0u; k < SCOUTS && cover_count < COVERS; k++) {
+    let turn = vec2f(vec2u(P.dims.z & 1u, (P.dims.z >> 1u) & 1u));
+    let ray = project_camera(vec2f(g) + mix(SCOUT[k], 1. - SCOUT[k], turn), vec2f(0.), false);
+    var origin = ray[0];
+    var min_t = ray_epsilon();
+    for (var layer = 0u; layer < 4u && cover_count < COVERS; layer++) {
+      let limit = min(camera_limit(origin, ray[1]), floor_t(origin, ray[1]));
+      let h = primary_intersect_from(origin, ray[1], min_t, limit);
+      if (h.tri < 0 || h.t >= limit) { cover_sky = true; break; }
+      add_cover(g, vec2u(u32(h.tri), h.inst));
+      if (cover_count > neighbor_covers) { return false; }
+      let mi = u32(tris[u32(h.tri)].uv2m.z);
+      if (!spec_on(67108864u) || !may_be_cut(mi)) { break; }
+      origin += h.t * ray[1];
+      min_t = coverage_minimum(origin, h.t);
+    }
+  }
+  return cover_count > 0u;
+}
+
+// Whether hit_coverage() can be below one anywhere on a material.
+fn may_be_cut(mi: u32) -> bool {
+  let m = materials[mi].base;
+  if (m.extra.z < .999 || (u32(m.policy.y) & 16u) != 0u) { return true; }
+  let p3 = materials[mi].imported.physical3;
+  if (p3.w > .5) { return (u32(p3.z) & 1u) != 0u; }
+  return m.maps.x >= 0.;
+}
+
+// The light a tap sees, or -1 in a gap too small for any pixel to have hit.
+// Like visible_emission(), but among the gathered triangles.
+fn covered_emission(tap: vec2f) -> vec3f {
+  var weight = 1.;
+  var beyond = 1e30;
+  if (camera_clip_on()) { beyond = 1. / max(camera_near(), 1e-30); }
+  for (var layer = 0u; layer < 4u; layer++) {
+    var nearest = 0.;
+    var found = GLOW_NONE;
+    var at = vec3f(0.);
+    for (var k = 0u; k < cover_count; k++) {
+      let w = covers[k].origin + covers[k].x * tap.x + covers[k].y * tap.y;
+      let sum = w.x + w.y + w.z;
+      if (all(w >= vec3f(0.)) && sum > nearest && sum < beyond) { nearest = sum; found = k; at = w; }
+    }
+    if (found == GLOW_NONE) { return vec3f(select(-1., 0., cover_sky || weight < 1.)); }
+    var kind = covers[found].kind;
+    if (kind == 0u) { return vec3f(0.); }
+    let tri = covers[found].tri;
+    let mi = u32(tris[tri].uv2m.z);
+    if (kind == COVER_NEW) {
+      kind = select(0u, COVER_CUT, spec_on(67108864u) && may_be_cut(mi)) | select(0u, COVER_GLOWS, can_resolve_emitter(mi));
+      covers[found].kind = kind;
+      if (kind == 0u) { return vec3f(0.); }
+    }
+    let b = at.yz / nearest;
+    if ((kind & COVER_CUT) != 0u) {
+      let alpha = hit_coverage(Hit(0., i32(tri), b, covers[found].inst), mi, materials[mi].base);
+      if (alpha < .999) {
+        weight *= 1. - alpha;
+        beyond = nearest;
+        continue;
+      }
+    }
+    if ((kind & COVER_GLOWS) == 0u) { return vec3f(0.); }
+    return weight * emitter_light(tri, mi, b);
+  }
+  return vec3f(0.);
+}
+
+// Sixteen taps settle the edge of a lamp or the print of a sign. Light that
+// is even around a pixel, or too dim to see, needs none.
+fn emission_varies(g: vec2u) -> bool {
+  var low = vec3f(1e30);
+  var high = vec3f(0.);
+  let center_idx = g.y * P.dims.x + g.x;
+  let note = glow_note_at(center_idx);
+  if ((note.y & GLOW_VEILED) != 0u) { return true; }
+  for (var k = 0u; k < 9u; k++) {
+    let x = min(max(g.x + k % 3u, 1u) - 1u, P.dims.x - 1u);
+    let y = min(max(g.y + k / 3u, 1u) - 1u, P.dims.y - 1u);
+    let light = ebuf[y * P.dims.x + x].xyz;
+    low = min(low, light);
+    high = max(high, light);
+  }
+  let thresh = vec3f(FAINT_STEP / P.env_zenith.w);
+  if (any(high - low > max(.1 * high, thresh))) { return true; }
+  // A thin subpixel wire or post in front of a uniform emitter can fall between
+  // the shared frame jitter of all 9 neighbors. Probe with closest-hit scout
+  // rays and trigger only when a scout hits a different material than the
+  // center emitter (never false-triggering on oblique parts of the same card).
+  let center_light = ebuf[center_idx].xyz;
+  if (any(center_light > thresh) && (P.opts.w & 1u) == 0u) {
+    let seen = note & vec2u(GLOW_NONE, ~GLOW_MARKS);
+    if (seen.x != GLOW_NONE) {
+      let center_mi = u32(tris[seen.x].uv2m.z);
+      if (can_resolve_emitter(center_mi)) {
+        let turn = vec2f(vec2u(P.dims.z & 1u, (P.dims.z >> 1u) & 1u));
+        for (var k = 0u; k < SCOUTS; k++) {
+          let ray = project_camera(vec2f(g) + mix(SCOUT[k], 1. - SCOUT[k], turn), vec2f(0.), false);
+          let limit = min(camera_limit(ray[0], ray[1]), floor_t(ray[0], ray[1]));
+          let h = primary_intersect_from(ray[0], ray[1], ray_epsilon(), limit);
+          if (h.tri >= 0 && u32(tris[u32(h.tri)].uv2m.z) != center_mi) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+const FAINT_STEP: f32 = .01;
+
+// The packed form of light that fills all four quadrants alike.
+fn even_emission(average: vec3f) -> vec2f {
+  if (all(average == vec3f(0.))) { return vec2f(0., 1.); }
+  let light = clamp(average, vec3f(0.), vec3f(60000.));
+  let rg = pack2x16float(light.xy);
+  let blue = pack2x16float(vec2f(0., light.z)) | 0x4444u;
+  return bitcast<vec2f>(vec2u(rg, blue) + 0x01000000u);
+}
+
 // Only primary emission is replaced. Reflections and indirect light
 // still use the path estimator. The host excludes glass and backfaces.
-fn resolve_emission(g: vec2u) -> vec2f {
+fn resolve_emission(g: vec2u, covered: bool) -> vec2f {
   var rgb = vec3f(0.);
   var color = array<vec3f, 4>();
+  var counts = vec4f(0.);
   for (var j = 0u; j < 16u; j++) {
-    let px = vec2f(g) + (vec2f(f32(j), WINDOW_ROWS[j]) + 0.5) / 16.;
-    let ray = project_camera(px, vec2f(0.), false);
-    let light = visible_emission(ray[0], ray[1]);
-    if (light.x < 0.) { return vec2f(0.); }
-    rgb += light;
+    let tap = (vec2f(f32(j), WINDOW_ROWS[j]) + .5) / 16.;
+    var light: vec3f;
+    if (covered) {
+      light = covered_emission(tap);
+      if (light.x < 0.) { continue; }
+    } else {
+      let ray = project_camera(vec2f(g) + tap, vec2f(0.), false);
+      light = visible_emission(ray[0], ray[1]);
+      if (light.x < 0.) { return vec2f(0.); }
+    }
     let q = select(0u, 1u, j >= 8u) + select(0u, 2u, WINDOW_ROWS[j] >= 8.);
     color[q] += light;
+    counts[q] += 1.;
+    rgb += light;
+  }
+  let taps = dot(counts, vec4f(1.));
+  if (taps < 1.) { return vec2f(0.); }
+  if (taps < 16.) {
+    // A gap shows what the rest of its quarter does, or of the pixel.
+    let mean = rgb / taps;
+    rgb = vec3f(0.);
+    for (var q = 0u; q < 4u; q++) {
+      if (counts[q] > 0.) { color[q] *= 4. / counts[q]; } else { color[q] = 4. * mean; }
+      rgb += color[q];
+    }
   }
   let average = clamp(rgb * (P.env_zenith.w / 16.), vec3f(0.), vec3f(60000.));
   if (all(average == vec3f(0.))) { return vec2f(0., 1.); }
-  if (F.flags.y == 2u) {
-    let rg = pack2x16float(average.xy);
-    let blue = pack2x16float(vec2f(0., average.z)) | 0x4444u;
-    return bitcast<vec2f>(vec2u(rg, blue) + 0x01000000u);
-  }
+  if (F.flags.y == 2u) { return even_emission(average); }
   // Single-hue edges have a shared 2x2 footprint. Keep their diagonal
   // detail. Only use separate colour centroids when the channels disagree.
   let total = max(dot(rgb, vec3f(1.)), 1e-15);
@@ -268,6 +467,38 @@ fn resolve_emission(g: vec2u) -> vec2f {
   let k = clamp(ceil(log2(peak)), -30., 30.);
   let amplitude = pack4x8unorm(vec4f(average * exp2(-k), 0.)) | (u32(k + 31.) << 24u);
   return bitcast<vec2f>(vec2u(amplitude + 0x00800000u, mass + 0x80800000u));
+}
+
+// Resolving a pixel takes as long as tracing a few, and the pixels that need
+// it lie scattered along edges. Collect those of a block first, so that no
+// part of the GPU waits on pixels with nothing to do.
+// Leaves the packed light in a pixel's third note, and in the fourth 0 where
+// there was nothing to resolve, or whether the traced ray itself sees
+// a way through (1: cannot tell, 2: to no light, 3: to a light).
+var<workgroup> resolve_count: atomic<u32>;
+var<workgroup> resolve_list: array<u32, 256>;
+@compute @workgroup_size(16, 16)
+fn fx_resolve(@builtin(global_invocation_id) g: vec3u, @builtin(local_invocation_index) lid: u32) {
+  if (cap_mask == 0xffffffffu || !spec_on(536870912u)) { return; }
+  if (lid == 0u) { atomicStore(&resolve_count, 0u); }
+  workgroupBarrier();
+  if (all(g.xy < P.dims.xy)) {
+    if (emission_varies(g.xy)) { resolve_list[atomicAdd(&resolve_count, 1u)] = g.x | (g.y << 16u); }
+    else { glow_write_resolved(g.y * P.dims.x + g.x, 0u); }
+  }
+  workgroupBarrier();
+  if (lid >= atomicLoad(&resolve_count)) { return; }
+  let pixel = vec2u(resolve_list[lid] & 0xffffu, resolve_list[lid] >> 16u);
+  let covered = gather_covers(pixel);
+  let pixel_idx = pixel.y * P.dims.x + pixel.x;
+  let seen = metalfx_jitter(P.dims.z);
+  var through: vec3f;
+  if (covered) { through = covered_emission(seen); } else {
+    let ray = project_camera(vec2f(pixel) + seen, vec2f(0.), false);
+    through = visible_emission(ray[0], ray[1]);
+  }
+  glow_write_stroke(pixel_idx, bitcast<vec2u>(resolve_emission(pixel, covered)));
+  glow_write_resolved(pixel_idx, select(select(2u, 3u, any(through > vec3f(0.))), 1u, through.x < 0.));
 }
 
 @compute @workgroup_size(8, 8)
@@ -308,8 +539,19 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
   var hit = Hit(BIG, -1, vec2f(0.0), 0u);
   var sf_hit: Surface;
   var found_hit = false;
+  var seen = vec2u(0u);
+  if (glow_notes_on()) { seen = glow_note_at(i); }
+  let noted = glow_notes_on() && (seen.y & GLOW_CHANCE) == 0u;
+  if (noted && seen.x != GLOW_NONE) { stochastic_coverage = (seen.y & GLOW_VEILED) != 0u; }
   for (var step = 0u; step < 16u; step++) {
-    let h = primary_intersect_from(ro_g, ray1, min_g, rem_g);
+    var h: Hit;
+    if (step == 0u && noted) {
+      // The tracer found it along this very ray.
+      if (seen.x == GLOW_NONE) { break; }
+      h = noted_hit(ro_g, ray1, seen & vec2u(GLOW_NONE, ~GLOW_MARKS));
+    } else {
+      h = primary_intersect_from(ro_g, ray1, min_g, rem_g);
+    }
     if (h.tri < 0 || h.t >= rem_g) { break; }
     let sf = surface(ro_g, ray1, h);
     let front = dot(ray1, sf.ng) < 0.0;
@@ -427,7 +669,7 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
     } else if (m.base.w > 0.5 && m.spec.x < 0.15) {
       reactive_kind = 3u;
     }
-    if (specular_distance == 0.0 && (roughness < 0.55 || tr > 0.5 || m.spec.y > 0.1)) {
+    if (specular_distance == 0.0 && (roughness < select(0.55, 0.1, F.flags.y != 0u) || tr > 0.5 || m.spec.y > 0.1)) {
       let ng_front = select(sf.ng, -sf.ng, dot(sf.ng, ray1) > 0.0);
       let origin = point + select(ng_front, direction, tr > 0.5) * ray_epsilon();
       let secondary = secondary_intersect(origin, direction, BIG);
@@ -444,7 +686,6 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
     is_flat_backdrop = true;
   }
   if (dot(normal, ray1) > 0.0) { normal = -normal; }
-
   // Retain the camera-relative ray for depth and reprojection. Adding the
   // city origin and subtracting it again loses subpixel motion.
   let relative_hit = relative_origin + ray1 * travel;
@@ -457,10 +698,11 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
   let ortho_z = (far - viewz) / (far - near);
   depth = select(clamp(select(persp_z, ortho_z, ortho), 0.0, 1.0), 0.0, is_flat_backdrop);
 
+  var obj_disp = vec3f(0.0);
   var motion = vec2f(0.0);
   if (!is_flat_backdrop) {
-    var v = (P.cam_pos.xyz - F.previous_pos.xyz) + relative_hit;
-    if (found_hit) { v += previous_displacement(hit.inst, relative_hit); }
+    if (found_hit) { obj_disp = previous_displacement(hit.inst, relative_hit); }
+    var v = F.cam_delta.xyz + relative_hit + obj_disp;
     if (!found_hit && tf >= BIG && !ortho) {
       // A visible panorama follows direction only, never camera translation.
       let sc = bitcast<vec2f>(F.flags.zw);
@@ -476,9 +718,41 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
       motion = (ndc * 0.5 + 0.5) * vec2f(P.dims.xy) - px;
     }
   }
+  if (glow_on() && found_hit && (reactive_kind == 0u || reactive_kind == 3u) && denoise_ignore == 0.) {
+    var level = smooth_normal(hit);
+    if (dot(level, ray1) > 0.) { level = -level; }
+    if (dot(level, normal) < .99999) {
+      let want_lamp_motion = F.flags.y != 0u && !ortho && roughness < 0.36
+          && dot(motion, motion) > 2.25 && dot(obj_disp, obj_disp) < 1e-10;
+      let gd = glow_detail(point, normal, level, -ray1, sf_hit.m, g.xy, want_lamp_motion);
+      // Keep static wet-road albedo modulation bounded so per-8x8-tile learned
+      // emissive shares never strobe MetalFX's specular demodulation, while
+      // leaving moving car bodies at full detail.
+      let gd_gain = select(gd.x, clamp(gd.x, 0.25, 3.0), dot(obj_disp, obj_disp) < 1e-10);
+      specular *= gd_gain;
+      diffuse *= gd_gain;
+      if (want_lamp_motion && gd.y > 0.0) {
+        let v_refl = F.cam_delta.xyz + relative_origin + ray1 * (travel + gd.y);
+        let z_refl = dot(v_refl, F.previous_fwd.xyz);
+        if (z_refl > 1e-4) {
+          let ndc_refl = vec2f(
+            dot(v_refl, F.previous_right.xyz) / (z_refl * F.previous_right.w),
+            -dot(v_refl, F.previous_up.xyz) / (z_refl * F.previous_up.w),
+          );
+          let motion_refl = (ndc_refl * 0.5 + 0.5) * vec2f(P.dims.xy) - px;
+          let parallax = length(motion - motion_refl);
+          let glossy = smoothstep(0.36, 0.14, roughness);
+          let diff_guard = 1.0 - smoothstep(0.10, 0.30, dot(base_diffuse, vec3f(0.2126, 0.7152, 0.0722)));
+          let blend = clamp(glossy * diff_guard * smoothstep(1.0, 5.0, parallax) * smoothstep(0.14, 0.55, gd.z) * 0.90, 0.0, 0.90);
+          motion = mix(motion, motion_refl, blend);
+        }
+      }
+    }
+  }
   // Keep reactive subtle on surfaces with exact per-object/camera motion vectors
   // so MetalFX accumulates full temporal history instead of passing through raw
-  // single-frame noise; reserve stronger reactivity for emissives and caustics.
+  // single-frame noise; reserve stronger reactivity for emissives, caustics,
+  // and dynamic moving reflections over static wet surfaces.
   // Legacy Live mode (F.flags.y == 0u) keeps neutral zero masks so MetalFX's
   // async pipeline optimization matches waited/queued invariance gates.
   let motion_mag = length(motion);
@@ -495,6 +769,9 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
     } else if (reactive_kind == 5u) {
       let base_floor = select(0.02, 0.06, P.caustic.z > 0.5);
       reactive = clamp(base_floor + motion_mag * 0.015, base_floor, 0.18);
+    }
+    if (found_hit && dot(obj_disp, obj_disp) > 1e-4 && (roughness < 0.35 || sf_hit.m.spec.y > 0.1)) {
+      reactive = max(reactive, clamp(0.08 + length(obj_disp) * 0.06, 0.08, 0.25));
     }
   } else {
     denoise_ignore = 0.0;
@@ -538,22 +815,34 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
   if (cap_mask != 0xffffffffu && spec_on(536870912u) && P.counts.z == 1u && F.backdrop.w >= 0.5
       && (!spec_on(67108864u) || traversed == 0. || found_hit)) {
     var on_emitter = found_hit && can_resolve_emitter(u32(tris[u32(hit.tri)].uv2m.z));
-    // The jittered guide uses a hard threshold. If a path can see
-    // through its foreground, verify the entire ray before replacing
-    // the stochastic emission, including when that path sampled zero.
-    var eligible = true;
-    if (stochastic_coverage || traversed > 0.) {
-      let through = visible_emission(ray0, ray1);
-      eligible = through.x >= 0.;
-      on_emitter = any(through > vec3f(0.));
+    let resolved = glow_resolved_at(i);
+    if (resolved != 0u) {
+      // The jittered guide uses a hard threshold. If a path can see
+      // through its foreground, verify the entire ray before replacing
+      // the stochastic emission, including when that path sampled zero.
+      var eligible = true;
+      if (stochastic_coverage || traversed > 0.) {
+        eligible = resolved != 1u;
+        on_emitter = resolved == 3u;
+      }
+      if (eligible) { stroke = bitcast<vec2f>(glow_stroke_at(i)); }
+    } else if (on_emitter) {
+      stroke = even_emission(ebuf[i].xyz * (P.env_zenith.w / max(accum[i].w, 1.)));
     }
-    if (eligible && (on_emitter || nearby_light(g.xy))) { stroke = resolve_emission(g.xy); }
     if (on_emitter && any(stroke != vec2f(0.))) {
       denoise_ignore = 0.;
       reactive = 0.;
       diffuse = base_diffuse;
       skip_direct = true;
     }
+  }
+  // Demodulate sharp direct-shadow edges (sun, spots, small lamps) through
+  // MetalFX's diffuse albedo guide on multi-sample exports (n_s >= 4) so
+  // crisp foliage/architectural shadows survive spatial denoising without
+  // leaking Monte Carlo noise.
+  if (mode() == 2u && F.flags.y != 0u && found_hit && !skip_direct && n_s >= 3.5 && roughness >= 0.35 && ebuf[i].w >= 0.0) {
+    let shadow_vis = clamp(ebuf[i].w / n_s, 0.0, 1.0);
+    diffuse *= mix(0.38, 1.0, shadow_vis);
   }
   let emission = select(ebuf[i].xyz, vec3f(0.), skip_direct);
   let color = (a.xyz + emission) / n_s * P.env_zenith.w + bg_linear * (1.0 - coverage);
@@ -563,7 +852,20 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
   textureStore(fx_motion, pixel, vec4f(motion, 0.0, 0.0));
   textureStore(fx_diffuse, pixel, vec4f(diffuse, reactive));
   textureStore(fx_specular, pixel, vec4f(specular, denoise_ignore));
-  textureStore(fx_normal, pixel, vec4f(normal, specular_distance));
+  // Preserve fine metallic normal-map micro-detail (e.g. bead-blasted aluminum)
+  // in MetalFX's bilateral normal guide without blowing up normal-mapped wet
+  // asphalt/dielectrics (which keep their true unboosted shading normal).
+  var guide_normal = normal;
+  if (found_hit && F.flags.y != 0u && sf_hit.m.base.w > 0.5) {
+    var base_n = smooth_normal(hit);
+    if (dot(base_n, ray1) > 0.) { base_n = -base_n; }
+    let dn = normal - base_n;
+    let dn2 = dot(dn, dn);
+    if (dn2 > 1e-6 && dn2 < 0.02) {
+      guide_normal = safe_normalize(base_n + dn * 3.0);
+    }
+  }
+  textureStore(fx_normal, pixel, vec4f(guide_normal, specular_distance));
   textureStore(fx_roughness, pixel, vec4f(roughness));
   textureStore(fx_mask, pixel, vec4f(coverage, stroke.x, gbuf[i].z, stroke.y));
 }

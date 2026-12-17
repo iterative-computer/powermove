@@ -290,6 +290,8 @@ fn catcher_responds_to_analytic_sky_intensity() {
     // Only light from the rest of the hemisphere can fill this shadow.
     let mut s = world_scene();
     s.world = World::default();
+    // Black occluder isolates direct analytic sky fill from real floor-to-sphere bounce.
+    s.materials[0].base = Vec3::ZERO;
     s.shadow_catcher = true;
     s.backdrop = Vec3::splat(0.8);
     s.camera = Camera::lens(v3(0., 2., 5.), Vec3::ZERO, 60., 0.);

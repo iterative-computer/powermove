@@ -528,7 +528,7 @@ impl<'c> Gpu<'c> {
         for step in steps {
             let scissor = bounds.and_then(|input| {
                 let definition = self.effects.get(DefinitionKind::Effect, &step.definition)?;
-                super::bounds::scissors(step, definition, input, size)
+                super::bounds::scissors(step, definition, input, size, coordinates.1)
             });
             bounds = scissor.as_ref().map(|s| s.output);
             let from = current.as_ref().unwrap_or(&input).clone();

@@ -7331,7 +7331,9 @@ impl crate::gizmo::Host for ControllerDelegate {
     fn focus_canvas(&self, window: &mut Window, cx: &mut App) {
         let shell = self.0.upgrade().and_then(|c| c.read(cx).shell.clone());
         if let Some(shell) = shell {
-            let _ = shell.update(cx, |shell, cx| shell.focus_canvas(window, cx));
+            window.defer(cx, move |window, cx| {
+                let _ = shell.update(cx, |shell, cx| shell.focus_canvas(window, cx));
+            });
         }
     }
     fn effect_visible(&self, layer: &str, effect: &str, cx: &App) -> Option<bool> {

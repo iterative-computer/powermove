@@ -555,13 +555,28 @@ fn gi_finalize(rad: ptr<function, vec3f>) {
 // ── Native Live / many-light direct-light reservoirs (ReSTIR DI) ────────────
 struct DirectCandidate { sample: LightSample, f: vec3f, importance: f32 }
 fn direct_candidate(li: u32, pmf: f32, sample_seed: u32, p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit: bool) -> DirectCandidate {
+  let surface_group = select(shading.light_group, 0u, floor_hit);
+  if (!light_links_surface(li, surface_group)) {
+    return DirectCandidate(LightSample(vec3f(0.0), 0.0, vec3f(0.0), 0.0), vec3f(0.0), 0.0);
+  }
   let saved_seed = seed; seed = sample_seed;
   let light = light_at(li);
   let s = sample_light(light, p); seed = saved_seed;
   var f = vec3f(0.0); var pb = 0.0;
   if (s.pdf > 0.0) {
-    if (floor_hit) { let nl = max(dot(n, s.dir), 0.0); f = vec3f(P.env_horizon.w * nl / PI); pb = nl / PI; }
-    else { f = eval_reflect(m, n, v, s.dir); pb = pdf_reflect(m, w, n, v, s.dir); }
+    if (floor_hit) {
+      let nl = max(dot(n, s.dir), 0.0);
+      f = vec3f(P.env_horizon.w * nl / PI);
+      pb = nl / PI;
+    } else if (glass_exit_nee && dot(n, s.dir) < 0.0) {
+      let tp_tr = eval_transmit_pdf(m, w, n, v, s.dir);
+      f = tp_tr.total;
+      pb = tp_tr.pdf;
+    } else {
+      let rp = eval_reflect_pdf(m, w, n, v, s.dir);
+      f = select(rp.total, rp.residual, photon_lighting);
+      pb = rp.pdf;
+    }
     let pl = s.pdf * pmf;
     let mis = select(1., pl * pl / max(pl * pl + pb * pb, 1e-20), !shadowless(light));
     f *= s.radiance * mis / max(s.pdf, 1e-20);
@@ -586,6 +601,11 @@ fn sample_lights(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit:
     total_weight += weight; candidates++;
     if (weight > 0.0 && rnd() * total_weight < weight) { chosen_light = li; chosen_seed = rs; chosen_target = c.importance; }
   }
+  let recv_sig = bitcast<f32>(
+    (select(shading.light_group, 0u, floor_hit) & 0x00ffffffu)
+      | select(0u, 0x01000000u, floor_hit)
+      | select(0u, 0x02000000u, glass_exit_nee)
+  );
   if (R.dims.z != 0u) {
     let reproj = gi_reproject_center(p);
     if (reproj.z != 0) {
@@ -599,24 +619,29 @@ fn sample_lights(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit:
         let pixel = center + offset;
         if (any(pixel < vec2i(0)) || any(pixel >= vec2i(R.dims.xy))) { continue; }
         let h = reservoirs_in[u32(pixel.y) * R.dims.x + u32(pixel.x)];
-        if (h.key.w == 0u || h.key.x >= P.counts.x || dot(h.normal.xyz, n) < 0.95 || distance(h.surface.xyz, p) > max(0.02 * length(p - P.cam_pos.xyz), ray_epsilon() * 4.0)) { continue; }
-        let c = direct_candidate(h.key.x, light_selection_pdf(h.key.x, p), h.key.y, p, n, v, m, w, floor_hit);
-        let count = min(h.key.z, 16u); let weight = c.importance * h.weights.x * f32(count);
-        total_weight += weight; candidates += count;
-        if (weight > 0.0 && rnd() * total_weight < weight) { chosen_light = h.key.x; chosen_seed = h.key.y; chosen_target = c.importance; }
+        if (h.key.z == 0u || h.normal.w != recv_sig || dot(h.normal.xyz, n) < 0.95 || distance(h.surface.xyz, p) > max(0.02 * length(p - P.cam_pos.xyz), ray_epsilon() * 4.0)) { continue; }
+        let count = min(h.key.z, 16u);
+        candidates += count;
+        if (h.key.w != 0u && h.key.x < P.counts.x) {
+          let c = direct_candidate(h.key.x, light_selection_pdf(h.key.x, p), h.key.y, p, n, v, m, w, floor_hit);
+          let weight = c.importance * h.weights.x * f32(count);
+          total_weight += weight;
+          if (weight > 0.0 && rnd() * total_weight < weight) { chosen_light = h.key.x; chosen_seed = h.key.y; chosen_target = c.importance; }
+        }
       }
     }
   }
   let normalization = total_weight / max(f32(candidates) * chosen_target, 1e-20);
   let valid = u32(chosen_target > 0.0 && normalization > 0.0 && normalization < 1e15);
-  reservoirs_out[reservoir_pixel] = Reservoir(vec4u(chosen_light, chosen_seed, candidates, valid), vec4f(normalization, chosen_target, 0.0, 0.0), vec4f(p, 1.0), vec4f(n, 0.0));
+  reservoirs_out[reservoir_pixel] = Reservoir(vec4u(chosen_light, chosen_seed, candidates, valid), vec4f(normalization, chosen_target, 0.0, 0.0), vec4f(p, 1.0), vec4f(n, recv_sig));
   if (valid == 0u) { return vec3f(0.0); }
   let c = direct_candidate(chosen_light, light_selection_pdf(chosen_light, p), chosen_seed, p, n, v, m, w, floor_hit);
   var visibility = vec3f(1.0); let light = light_at(chosen_light);
+  let shadow_origin = select(p, glass_exit_p, !floor_hit && glass_exit_nee && dot(n, c.sample.dir) < 0.0);
   if (shadowless(light)) {
-    visibility = vec3f(medium_transmittance(p, c.sample.dir, c.sample.dist));
+    visibility = vec3f(medium_transmittance(shadow_origin, c.sample.dir, c.sample.dist));
   } else if ((P.opts.y & 1u) == 0u && (floor_hit || (u32(m.policy.y) & 2u) != 0u)) {
-    visibility = transmittance(p - select(vec3f(0.0), n * ray_epsilon() * 2.0, thin_leaf(m) && dot(n, c.sample.dir) < 0.0), c.sample.dir, c.sample.dist);
+    visibility = transmittance(shadow_origin - select(vec3f(0.0), n * ray_epsilon() * 2.0, (thin_leaf(m) || is_hair(m)) && dot(n, c.sample.dir) < 0.0), c.sample.dir, c.sample.dist);
   }
   return c.f * visibility * normalization;
 }

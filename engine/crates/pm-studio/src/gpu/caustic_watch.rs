@@ -34,6 +34,12 @@ impl Cadence {
     }
 }
 
+/// Looking again with every photon stalls one frame in sixteen for longer than
+/// three others take. This fraction of them finds a focus just as well: grain
+/// can only raise the measured change. The whole map returns before the light
+/// counts as visible.
+pub(super) const GLANCE: u32 = 8;
+
 /// An exported frame may still be on the GPU when the next one begins.
 const ANSWER_DELAY: u32 = 2;
 
@@ -73,6 +79,10 @@ pub(super) struct Watch {
 impl Watch {
     pub(super) fn muted(&self) -> bool {
         self.active && self.invisible && !self.probing
+    }
+    /// Looking again at a shot whose map was invisible so far.
+    pub(super) fn glancing(&self) -> bool {
+        self.active && self.invisible && self.probing
     }
     /// The trace writes its measurements while this lane is positive.
     pub(super) fn probe_flag(&self) -> f32 {
@@ -145,9 +155,16 @@ impl Renderer {
         }
         if state == READY { pass.readback.unmap(); }
         watch.pending = None;
+        let returns = watch.invisible && change >= INVISIBLE;
         watch.invisible = change < INVISIBLE;
         #[cfg(test)]
         { watch.last = change; }
+        if std::env::var_os("STUDIO_TIMINGS").is_some() {
+            eprintln!("STUDIO_CAUSTIC_WATCH change={change:.2}");
+        }
+        if returns {
+            self.photons_emitted = 0.;
+        }
     }
 
     pub(super) fn finish_caustic_watch(&mut self) {
@@ -174,7 +191,7 @@ impl Renderer {
         let mut enc = device.create_command_encoder(&Default::default());
         enc.clear_buffer(&pass.answer, 0, None);
         {
-            let mut compute = enc.begin_compute_pass(&Default::default());
+            let mut compute = enc.begin_compute_pass(&super::named_pass("studio caustic watch"));
             compute.set_pipeline(&pass.pipeline);
             compute.set_bind_group(0, &group, &[]);
             compute.dispatch_workgroups(self.width.div_ceil(128), self.height.div_ceil(128), 1);

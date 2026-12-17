@@ -47,7 +47,14 @@ fn droplets(n: vec3f, uv: vec2f, amount: f32) -> vec3f {
 // Keep the historical upper bound and support hosts without bounds.
 fn ray_epsilon() -> f32 {
   let magnitude = max(P.bounds.w, max(max(abs(P.bounds.x), abs(P.bounds.y)), abs(P.bounds.z)));
-  return select(LEGACY_EPS, clamp(magnitude * 1e-6, 1e-6, LEGACY_EPS), P.bounds.w > 0.);
+  let scene = select(LEGACY_EPS, clamp(magnitude * 1e-6, 1e-6, LEGACY_EPS), P.bounds.w > 0.);
+  return min(scene, near_epsilon);
+}
+// A tolerance for a whole city is as wide as a hand. Rays that leave a surface
+// only need the rounding error of that point, see surface().
+var<private> near_epsilon: f32 = 1e30;
+fn note_epsilon(p: vec3f, distance: f32, span: f32) {
+  near_epsilon = max(max(max(abs(p.x), abs(p.y)), max(abs(p.z), max(distance, span))) * 4e-6, 1e-6);
 }
 
 fn blur_radius_pixels(depth: f32) -> f32 {

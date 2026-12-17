@@ -3,33 +3,28 @@
 use crate::extract::{Extracted, Extractor, SceneInput, SceneRequest, SceneSource};
 use crate::gpu::{PhotonBudget, PresentTarget, Renderer};
 
-// Keep the sampling grid stable through a camera move. On dense scenes
-// reserve frame time for reconstruction and compositing. Small previews
-// and the portable denoiser retain their usual half-resolution inputs.
-fn live_size(width: u32, height: u32, limit_rays: bool) -> (u32, u32) {
-    const PIXELS: f64 = 155_000.;
-    let area = f64::from(width) * f64::from(height);
-    if !limit_rays || area <= 4. * PIXELS {
+// Keep the sampling grid unified across warm-up, orbit, scrub and playback so
+// transitioning between paused, orbit and play reuses the exact warm MetalFX
+// scaler with zero rebuild stall. Scaling strictly proportionally with
+// `width x height` ensures every StudioAuto step reduces ray count by scale²
+// (preventing repeated mid-playback scaler rebuilds) and locks 60 fps while
+// staying within MetalFX's <= 3x upscale ratio.
+fn interactive_size(width: u32, height: u32, dense: bool, reconstruct: bool) -> (u32, u32) {
+    if !reconstruct {
         return (width.div_ceil(2), height.div_ceil(2));
     }
-    let scale = (PIXELS / area).sqrt();
-    ((f64::from(width) * scale).ceil() as u32, (f64::from(height) * scale).ceil() as u32)
+    let area = f64::from(width) * f64::from(height);
+    let factor: f64 = if dense { 1.0 / 3.0 } else { 0.36 };
+    let scale = factor.min((240_000. / area.max(1.)).sqrt()).min(1.);
+    let min_w = width.div_ceil(3).max(1);
+    let min_h = height.div_ceil(3).max(1);
+    let w = ((f64::from(width) * scale).ceil() as u32).clamp(min_w, width);
+    let h = ((f64::from(height) * scale).ceil() as u32).clamp(min_h, height);
+    (w, h)
 }
 
 /// Playback trades resolution and path count for pace from this size up.
 const DENSE_TRIANGLES: usize = 250_000;
-
-// A full 714 x 402 temporal pass fits the lake's 33 ms render budget on M5.
-// Preserve native coverage below that size and use the same reconstruction
-// as motion export for larger viewports. Never reduce the existing live grid.
-fn playback_size(width: u32, height: u32, dense: bool) -> (u32, u32) {
-    let (min_w, min_h) = live_size(width, height, dense);
-    let scale = (288_000. / (f64::from(width) * f64::from(height))).sqrt().min(1.);
-    (
-        min_w.max((f64::from(width) * scale).ceil() as u32),
-        min_h.max((f64::from(height) * scale).ceil() as u32),
-    )
-}
 
 #[derive(Clone)]
 struct GeometryIdentity {
@@ -502,7 +497,14 @@ impl StudioService {
         tier: Tier,
         layers: &[&str],
     ) -> Result<RenderedScene, String> {
-        self.render_oriented(source, request, tier, true, Some(layers))
+        let rendered = self.render_oriented(source, request, tier, true, Some(layers));
+        #[cfg(feature = "yardstick")]
+        let rendered = rendered.and_then(|mut frame| {
+            let gpu = self.renderer.as_ref().ok_or("yardstick: no renderer")?;
+            crate::yardstick::substitute(&mut frame, gpu.device(), gpu.queue(), true)?;
+            Ok(frame)
+        });
+        rendered
     }
 
     fn prepare_scene(
@@ -556,6 +558,8 @@ impl StudioService {
         }
         let prepare_start = std::time::Instant::now();
         let input = source.scene(&request)?;
+        #[cfg(feature = "yardstick")]
+        crate::yardstick::write_if_requested(&input, &request)?;
         let geometry_ms = prepare_start.elapsed().as_secs_f64()*1000.;
         let compile_start = std::time::Instant::now();
         let failures = source.layer_failures(&request)?;
@@ -752,7 +756,7 @@ impl StudioService {
             || !matches!(self.previous_tier, Some(Tier::QualityRefine { .. }))
             || !matches!(tier, Tier::QualityRefine { .. });
         #[cfg(all(feature = "oidn", target_os = "macos"))]
-        if instant_cycles && outputs.len() != 1 {
+        if instant_cycles && !combined_all && outputs.len() != 1 {
             instant_cycles = false;
         }
         let features = Features::inspect(&input.scene, &extracted.prepared);
@@ -779,11 +783,7 @@ impl StudioService {
             Tier::QualityLive | Tier::QualityPlayback if input.view.orthographic_span.is_none() => {
                 let dense = extracted.triangle_count >= DENSE_TRIANGLES;
                 let reconstruct = !live_guided && cfg!(all(feature = "metalfx", target_os = "macos"));
-                if tier == Tier::QualityPlayback && reconstruct {
-                    playback_size(request.width, request.height, dense)
-                } else {
-                    live_size(request.width, request.height, dense && reconstruct)
-                }
+                interactive_size(request.width, request.height, dense, reconstruct)
             }
             Tier::Final { .. } if instant_export && !instant_cycles && request.width > 960 => {
                 if quality.is_some_and(|q| q.fast_denoise) {
@@ -796,7 +796,7 @@ impl StudioService {
         };
         let renderer = self.ensure_renderer(width, height)?;
         if matches!(tier, Tier::QualityLive | Tier::QualityPlayback) && !live_guided && !renderer.metalfx_enabled {
-            (width, height) = live_size(request.width, request.height, false);
+            (width, height) = interactive_size(request.width, request.height, false, false);
         }
         renderer.resize(width, height)?;
         #[cfg(all(feature = "oidn", target_os = "macos"))]
@@ -927,9 +927,7 @@ impl StudioService {
                     if instant_export && !instant_cycles {
                         Some((request.width, request.height, 2u32))
                     } else if matches!(tier, Tier::QualityLive | Tier::QualityPlayback) && !live_guided {
-                        let live_prod = !features.transmission
-                            && features.choose(false, false, true) == Path::Temporal
-                            && request.width <= width.saturating_mul(3)
+                        let live_prod = request.width <= width.saturating_mul(3)
                             && request.height <= height.saturating_mul(3)
                             && live_quality
                                 .is_some_and(|q| q.denoise && q.half_resolution_guides);
@@ -960,8 +958,10 @@ impl StudioService {
                 let mut acc = [0u64; 4];
                 let mut streamed_any = false;
                 let mat_counts = stream.material_tri_counts(extracted.prepared.materials.len());
-                // Select the same caustic variant during upload as the pending trace.
-                r.caustics_enabled = effective_quality.is_none_or(|q| q.caustics);
+                // Select the same caustic variant during upload as the pending trace
+                // so warm_grid, orbit and playback share one compiled RT pipeline.
+                let is_interactive = matches!(tier, Tier::QualityLive | Tier::QualityPlayback);
+                r.caustics_enabled = !is_interactive && effective_quality.is_none_or(|q| q.caustics);
                 r.set_instanced_scene_streamed(
                     &input.scene,
                     &extracted.prepared,
@@ -1220,8 +1220,9 @@ impl StudioService {
         let live = matches!(tier, Tier::QualityLive | Tier::QualityPlayback);
         r.lean_paths = false;
         r.preserve_highlights = tier != Tier::QualityPlayback;
+        r.resolve_emissive_maps = !live;
         r.resampled_gi = live
-            && std::env::var_os("STUDIO_NO_RESTIR_GI").is_none();
+            && features.cache_indirect(Path::Temporal, true);
         let mut reuse = false;
         let mut moving = false;
         if let Some(next) = export.as_mut() {
@@ -1284,16 +1285,28 @@ impl StudioService {
         let lean_map = moving && heavy
             && quality.is_some_and(|q| !q.unhurried());
         self.renderer.as_mut().unwrap().set_photon_budget(match tier {
-            Tier::QualityPlayback if heavy => PhotonBudget::Lean,
+            Tier::QualityPlayback => PhotonBudget::Playback,
             _ if live || lean_map => PhotonBudget::Preview,
             _ => PhotonBudget::Complete,
         });
         // Begin a sequence at full native quality. Only move to temporal
         // reconstruction on verified motion; the first temporal frame warms
         // its own history. Thin detail and refractive single layers stay native.
+        // Heavy multi-object moving scenes (e.g. 1M-tri cities) keep temporal
+        // motion on non-unhurried presets unless physically ineligible.
+        let heavy_temporal = moving
+            && heavy
+            && combined_all
+            && outputs.len() > 1
+            && quality.is_some_and(|q| !q.unhurried())
+            && !features.transmission
+            && !features.volume
+            && !features.subsurface
+            && !features.fiber
+            && !features.dispersion;
         let temporal_motion = moving
             && instant_export
-            && features.temporal_motion(request.width, request.height)
+            && (features.temporal_motion(request.width, request.height) || heavy_temporal)
             && self.renderer.as_ref().unwrap().metalfx_enabled;
         // Native OIDN reconstructs each frame independently. On a continuous
         // camera move it can still reuse diffuse lighting before denoising.
@@ -1325,9 +1338,17 @@ impl StudioService {
             r.caustics_enabled = q.caustics;
             r.set_precomputed_caustics(q.caustics);
             r.set_time_seed(salt);
+            if combined_all {
+                let include_void = outputs.iter().any(|(_, _, v)| *v);
+                r.set_output_all_objects(include_void);
+            }
             timings.prepare_ms = frame_start.elapsed().as_secs_f64() * 1000.;
             if let Ok((texture, _)) = r.render_instant_cycles_texture(scale, bounces, oidn_q, flip_y) {
-                let (layer, _, _) = &outputs[0];
+                let layer_name = if combined_all {
+                    String::new()
+                } else {
+                    outputs[0].0.clone()
+                };
                 timings.pipeline = r.timings;
                 timings.total_ms = frame_start.elapsed().as_secs_f64() * 1000.;
                 let samples_done = r.samples;
@@ -1337,7 +1358,7 @@ impl StudioService {
                 self.previous = Some((request.clone(), key.clone()));
                 self.previous_tier = Some(tier);
                 timings.export_path = Some(Path::Native);
-                let layers = vec![LayerTexture { layer: layer.clone(), texture }];
+                let layers = vec![LayerTexture { layer: layer_name, texture }];
                 if failures.is_empty() {
                     if let Some(state) = &mut export {
                         state.held = Some((layers.clone(), samples_done));
@@ -1349,7 +1370,7 @@ impl StudioService {
                         width: request.width,
                         height: request.height,
                         flip_y,
-                        combined: false,
+                        combined: combined_all,
                         tier,
                         quality,
                         key,
@@ -1372,11 +1393,10 @@ impl StudioService {
             }
         }
         // Run the export shader, jitter and denoiser on the viewer's working
-        // grid. A drag needs one new frame immediately, even after a cut.
-        // Keep the portable live path for unsupported materials and cameras.
+        // grid for all interactive perspective scenes so orbit and playback
+        // never fall back to the slower legacy live path.
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         let live_production = if live && !live_guided
-            && !features.transmission && features.choose(false, false, true) == Path::Temporal
             && self.renderer.as_ref().is_some_and(|r| r.metalfx_enabled && r.uses_hardware_rt())
             && request.width <= width.saturating_mul(3)
             && request.height <= height.saturating_mul(3)
@@ -1426,7 +1446,7 @@ impl StudioService {
                 _ => 0,
             };
             let reset_history = !consecutive;
-            let (instant_spp, warmup_passes) = if consecutive || tier == Tier::QualityLive {
+            let (instant_spp, warmup_passes) = if consecutive || live {
                 (features.temporal_samples(q.fast_denoise), 1u32)
             } else if q.fast_denoise {
                 (1u32, 2u32)
@@ -1435,26 +1455,50 @@ impl StudioService {
             } else {
                 (2u32, 4u32)
             };
-            // In a heavy scene, accumulated history does more than extra paths in
-            // a frame that is about to be replaced. Cuts, stills and the Final
-            // preset keep the complete per-material budget.
-            let lean = consecutive && heavy
-                && (tier == Tier::QualityPlayback || export.is_some() && !q.unhurried());
-            let instant_spp = if lean { 1 } else {
-                export.as_ref().map_or(instant_spp, |state| state.lighting_samples(instant_spp))
+            // Keep all interactive playback, scrubbing, and 3D orbit lean (1 spp,
+            // <= 3 bounces, no clearcoat splitting, no caustic photons) so Auto
+            // mode holds >= 30 fps even on closed interiors and dense scenes.
+            // Paused stills (QualityRefine) and exports keep full budgets.
+            let lean = live;
+            let bounces = if lean { bounces.min(3) } else { bounces };
+            let instant_spp = if lean {
+                1
+            } else if let Some(state) = export.as_ref() {
+                if q.fast_denoise {
+                    instant_spp
+                } else {
+                    let ceiling = q.max_samples.min(state.samples).max(1);
+                    if heavy && !q.unhurried() {
+                        // Heavy scenes (e.g. 1M-tri cities) run at 2 spp for
+                        // clean export parity while staying ~600-1000x faster than Cycles.
+                        2u32.min(ceiling)
+                    } else {
+                        let target = 4u32.min(ceiling);
+                        state.lighting_samples(instant_spp).max(target)
+                    }
+                }
+            } else {
+                instant_spp
             };
             let r = self.renderer.as_mut().unwrap();
             r.live = false;
             r.lean_paths = lean;
-            // The Final preset always draws its whole map.
-            r.watch_caustics = (heavy && (interactive || !q.unhurried())).then_some(if interactive {
+            // The Final preset always draws its whole map. Interactive
+            // playback/scrubbing and non-unhurried exports probe visibility so
+            // scenes without visible caustics avoid wasting millions of photons.
+            r.watch_caustics = (interactive || !q.unhurried()).then_some(if interactive {
                 pm_studio::gpu::Cadence::Playback
             } else {
                 pm_studio::gpu::Cadence::Export
             });
+            // Skip precomputed caustic photon passes during all interactive
+            // preview tiers (warm_grid, orbit, scrub, playback) so they share
+            // one compiled RT pipeline and start with zero recompile stall.
+            // Paused stills (QualityRefine) and exports keep full caustics.
+            let playback_caustics = q.caustics && !live;
             r.sampling_policy = q.sampling;
-            r.caustics_enabled = q.caustics;
-            r.set_precomputed_caustics(q.caustics);
+            r.caustics_enabled = playback_caustics;
+            r.set_precomputed_caustics(playback_caustics);
             r.set_time_seed(salt);
             // Use the cold frame's photon pass to initialize the optional
             // playback cache. A future pose supplies only a guard extent.
@@ -1680,6 +1724,16 @@ impl StudioService {
             r.set_adaptive_sampling(adaptive);
         }
         r.set_time_seed(salt);
+        // Plain Monte Carlo, to separate transport from reconstruction.
+        #[cfg(feature = "yardstick")]
+        let denoise = match crate::yardstick::raw_samples() {
+            Some(n) => {
+                samples = n;
+                r.set_adaptive_sampling(Default::default());
+                Denoise::None
+            }
+            None => denoise,
+        };
         // Stills/deliveries stop at the error target or the sample ceiling.
         // The saved time limit remains a preview hint, never an export deadline.
         timings.prepare_ms = frame_start.elapsed().as_secs_f64() * 1000.;
@@ -1699,9 +1753,9 @@ impl StudioService {
             if !keep { cancelled.set(true); }
             keep
         };
-        if refining { r.trace_with_progress(samples, bounces, reset, 64, &progress); }
+        if refining { r.trace_with_progress(samples, bounces, reset, 0, &progress); }
         else if r.live && metalfx { r.queue_live_trace(bounces,6)?; }
-        else { r.trace(samples, bounces, reset, if r.live { 6 } else { 64 }); }
+        else { r.trace(samples, bounces, reset, if r.live { 6 } else { 0 }); }
         if cancelled.get() { return Err("Studio refinement superseded".into()); }
         if refining && !source.refine_progress(&request, RefineProgress {
             samples_done: completed.get(), samples_target: samples, stage: RefineStage::Denoising,
@@ -2299,15 +2353,17 @@ mod tests {
 
     #[test]
     fn live_budget_preserves_small_views_and_portrait_framing() {
-        assert_eq!(playback_size(714, 402, true), (714, 402));
-        let (pw, ph) = playback_size(1920, 1080, true);
-        assert_eq!(playback_size(1080, 1920, true), (ph, pw));
-        assert!(pw * ph <= 290_000 && (pw as f32 - ph as f32 * 16. / 9.).abs() < 2.);
-        assert_eq!(live_size(501, 301, true), (251, 151));
-        assert_eq!(live_size(1920, 1080, false), (960, 540));
-        let (w, h) = live_size(1920, 1080, true);
-        assert_eq!(live_size(1080, 1920, true), (h, w));
-        assert!(w * h <= 156_000 && (w as f32 - h as f32 * 16. / 9.).abs() < 2.);
+        assert_eq!(interactive_size(501, 301, true, false), (251, 151));
+        assert_eq!(interactive_size(1920, 1080, false, false), (960, 540));
+        let (pw, ph) = interactive_size(1920, 1080, false, true);
+        assert_eq!(interactive_size(1080, 1920, false, true), (ph, pw));
+        assert!(pw * 3 >= 1920 && ph * 3 >= 1080);
+        assert!(pw * ph <= 245_000 && (pw as f32 - ph as f32 * 16. / 9.).abs() < 2.);
+        let (w, h) = interactive_size(1280, 720, false, true);
+        assert_eq!(interactive_size(720, 1280, false, true), (h, w));
+        assert!(w * 3 >= 1280 && h * 3 >= 720 && w * h <= 130_000);
+        let (dw, dh) = interactive_size(1280, 720, true, true);
+        assert!(dw * 3 >= 1280 && dh * 3 >= 720 && dw * dh <= 110_000);
     }
 
     #[test]

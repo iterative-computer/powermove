@@ -34,7 +34,9 @@ pub struct Material {
     pub anisotropy: f32,
     /// Subsurface mean free path in scene units (0: opaque).
     pub subsurface: f32,
-    /// Procedural surface: 0 plain, 1 ground, 2 stone, 3 bark, 4 thin leaf, 5 grass, 6 birch bark.
+    /// Procedural surface: 0 plain, 1 ground, 2 stone, 3 bark, 4 thin leaf,
+    /// 5 grass, 6 birch bark, 7 Principled Hair (Chiang 2016),
+    /// 8 bead-blasted anodized aluminum micro-grain.
     #[serde(default)]
     pub procedural: u32,
 }
@@ -49,6 +51,21 @@ impl Material {
     /// Anodised aluminium: a slightly rough metal (bead-blasted finish).
     pub fn anodized(hex: &str) -> Self {
         Self::metal(srgb_hex(hex), 0.34)
+    }
+    /// Bead-blasted anodized aluminum with band-limited micro-bead normal,
+    /// roughness, and albedo variation that resolves cleanly in macro close-ups
+    /// and prefilters to GGX roughness at distance without shimmering.
+    pub fn anodized_bead_blasted(hex: &str) -> Self {
+        Material { procedural: 8, ..Self::anodized(hex) }
+    }
+    /// Physically based Principled Hair BSDF (Chiang et al. 2016: R, TT, TRT,
+    /// and TRRT+ multiple-scattering lobes with keratin IOR 1.55).
+    pub fn hair(color: Vec3, roughness: f32) -> Self {
+        Material {
+            ior: 1.55,
+            procedural: 7,
+            ..Self::dielectric(color, roughness.clamp(0.05, 1.0))
+        }
     }
     /// Cover glass over a black display: a dark dielectric with a mirror coat.
     pub fn cover_glass() -> Self {
@@ -391,7 +408,7 @@ impl Scene {
                 policy: [1.0, if self.objects.iter().any(|o| !o.mesh.colors.is_empty() &&
                     (o.material==index || o.mesh.triangle_materials.contains(&index))) {23.0} else {7.0}, 0.0, m.procedural as f32],
                 maps2: [-1.0, -1.0, -1.0, 1.0],
-                imported:[[0.;4];6],
+                imported: [[0.; 4]; 6],
                 physical_maps:[GpuTextureMap::default();18],
             })
             .collect();

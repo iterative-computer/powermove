@@ -574,8 +574,10 @@ impl DocumentSource {
             .ok_or("Invalid model resource path")?;
         let resource =
             pm_scene3d::render::Resource::load(name, &bytes).map_err(|e| e.to_string())?;
-        let prewarmed_images = imported::prewarm_images(&resource);
+        // Only prewarm decoded images when a shared cache can retain strong refs;
+        // otherwise Weak entries expire immediately and force a second decode.
         if let (Some(cache), Some(stamp)) = (&self.shared_resources, stamp) {
+            let prewarmed_images = imported::prewarm_images(&resource);
             cache.put_resource(stamp, resource.clone());
             if !prewarmed_images.is_empty() {
                 cache.retain_warmed(Vec::new(), prewarmed_images);
@@ -878,6 +880,36 @@ impl pm_studio3d_engine::compositor::Source for DocumentSource {
             let Some(asset) = object["source"]["assetId"].as_str() else {
                 continue;
             };
+            // Only point-cloud / Gaussian splat formats can decode as Model::Splats.
+            // Skip ordinary mesh formats (.glb/.gltf/.obj/.fbx/.stl/.usdz) so
+            // querying splat layers never reads, hashes, or parses mesh files.
+            if let Some(asset_node) = self
+                .snapshot
+                .document
+                .root()
+                .and_then(|root| root.get("assets"))
+                .and_then(|assets| assets.get(asset))
+            {
+                let ext = asset_node
+                    .get("format")
+                    .and_then(|v| v.to_value().as_str().map(str::to_ascii_lowercase))
+                    .or_else(|| {
+                        asset_node
+                            .get("name")
+                            .and_then(|v| v.to_value().as_str().map(str::to_owned))
+                            .and_then(|n| {
+                                std::path::Path::new(&n)
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(str::to_ascii_lowercase)
+                            })
+                    });
+                if let Some(ext) = ext.as_deref()
+                    && !matches!(ext, "ply" | "splat" | "spz" | "ksplat" | "sog")
+                {
+                    continue;
+                }
+            }
             let Ok(resource) = self.resource(asset) else {
                 continue;
             };
@@ -1067,7 +1099,7 @@ impl SceneSource for DocumentSource {
                 caustics: q["caustics"].as_bool().unwrap(),
                 denoise: q["denoise"].as_bool().unwrap(),
                 fast_denoise: q["preset"] == "draft",
-                half_resolution_guides: q["preset"] != "final",
+                half_resolution_guides: !matches!(q["preset"].as_str(), Some("final" | "cinema")),
             }
             .validate()?,
         ))
@@ -1325,12 +1357,20 @@ impl SceneSource for DocumentSource {
                                 let index = if let Some(index) = map_indices.get(&key) {
                                     *index
                                 } else {
-                                    if map_layers.len() >= 256 {
-                                        return Err("Studio map array exceeds 256 layers".into());
-                                    }
                                     let pixels = imported::image(&resource, texture_index)?;
-                                    let index = map_layers.len();
-                                    map_layers.push(pixels);
+                                    let index = if let Some(existing) = map_layers
+                                        .iter()
+                                        .position(|layer| Arc::ptr_eq(layer, &pixels))
+                                    {
+                                        existing
+                                    } else {
+                                        if map_layers.len() >= 256 {
+                                            return Err("Studio map array exceeds 256 layers".into());
+                                        }
+                                        let index = map_layers.len();
+                                        map_layers.push(pixels);
+                                        index
+                                    };
                                     map_indices.insert(key, index);
                                     index
                                 };

@@ -128,6 +128,7 @@ pub(super) struct ZeroCopyOidn {
     bound_ptrs: [*mut c_void; 3],
     bound_size: (u32, u32),
     bound_quality: i32,
+    bound_clean_aux: Option<bool>,
     horizontal: wgpu::ComputePipeline,
     pack: wgpu::ComputePipeline,
     pack_layout: wgpu::BindGroupLayout,
@@ -194,7 +195,7 @@ impl ZeroCopyOidn {
         }
         let filter = unsafe { oidnNewFilter(device, cname("RT").as_ptr()) };
         if filter.is_null() {
-            unsafe { oidnReleaseDevice(device) };
+            unsafe { oidnReleaseDevice(device); }
             return Err("OIDN RT filter unavailable on Metal".into());
         }
         if let Err(e) = Self::check_device(device) {
@@ -265,6 +266,7 @@ impl ZeroCopyOidn {
             bound_ptrs: [std::ptr::null_mut(); 3],
             bound_size: (0, 0),
             bound_quality: -1,
+            bound_clean_aux: None,
             horizontal,
             pack,
             pack_layout,
@@ -315,6 +317,7 @@ impl ZeroCopyOidn {
         self.bound_ptrs = [std::ptr::null_mut(); 3];
         self.output = None;
         self.bound_size = (0, 0);
+        self.bound_clean_aux = None;
         self.release_transient();
     }
 
@@ -327,6 +330,7 @@ impl ZeroCopyOidn {
         w: u32,
         h: u32,
         quality: i32,
+        clean_aux: bool,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         shared: &[Option<SharedMetalBuffer>; 3],
@@ -360,9 +364,10 @@ impl ZeroCopyOidn {
             }
             self.bound_ptrs = ptrs;
         }
-        if bufs_changed || self.bound_quality != quality {
-            let stride = 16usize;
-            let row = (w as usize) * stride;
+        let config_changed = self.bound_quality != quality || self.bound_clean_aux != Some(clean_aux);
+        let stride = 16usize;
+        let row = (w as usize) * stride;
+        if bufs_changed || config_changed {
             let bindings = [
                 ("color", self.oidn_buffers[0]),
                 ("albedo", self.oidn_buffers[1]),
@@ -385,9 +390,18 @@ impl ZeroCopyOidn {
                 }
             }
             unsafe {
+                // When the separate 64-128 spp guides_native pass ran, guides
+                // are noise-free so cleanAux=true gives the sharpest High U-Net
+                // (256 MB cap avoids multi-tile overhead at 1080p). For inline
+                // guides (imported PBR maps / DoF), cleanAux=false tells OIDN's
+                // single noisy-aux U-Net to denoise guide noise natively without
+                // allocating two extra full-res aux prefilter U-Nets (saving
+                // ~2.5 GB GPU RAM and ~220 ms/frame at 1080p).
+                let max_mem = if clean_aux { 256 } else { 128 };
                 oidnSetFilterBool(self.filter, cname("hdr").as_ptr(), true);
-                oidnSetFilterBool(self.filter, cname("cleanAux").as_ptr(), true);
+                oidnSetFilterBool(self.filter, cname("cleanAux").as_ptr(), clean_aux);
                 oidnSetFilterInt(self.filter, cname("quality").as_ptr(), quality);
+                oidnSetFilterInt(self.filter, cname("maxMemoryMB").as_ptr(), max_mem);
                 oidnCommitFilter(self.filter);
             }
             if let Err(error) = Self::check_device(self.device) {
@@ -398,6 +412,7 @@ impl ZeroCopyOidn {
             }
             self.bound_size = (w, h);
             self.bound_quality = quality;
+            self.bound_clean_aux = Some(clean_aux);
         }
         Ok(())
     }
@@ -520,6 +535,15 @@ impl Renderer {
         if let Some(fx) = &mut self.metalfx {
             fx.park(&self.device);
         }
+        // Release live ReSTIR reservoir buffers (up to ~530 MB at 1080p) when
+        // exporting without temporal GI reuse so they never stack on OIDN.
+        if !self.resampled_gi
+            && let Some(r) = self.resampling.as_mut()
+        {
+            r.shrink(&self.device);
+        }
+        let ic_timings = std::env::var_os("STUDIO_IC_TIMINGS").is_some();
+        let gpu_before_oidn = ic_timings.then(|| self.allocated_gpu_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0));
         if self.oidn_zc.is_none() {
             self.oidn_zc = Some(ZeroCopyOidn::new(self)?);
         }
@@ -530,7 +554,6 @@ impl Renderer {
         self.live = false;
         self.instant_neural = false;
         self.instant_cycles = true;
-        let ic_timings = std::env::var_os("STUDIO_IC_TIMINGS").is_some();
         let t_trace = Instant::now();
         self.trace_impl(sample_scale.max(1), bounces, true, 64, 0, 0, &|| false, ic_timings, None);
         let trace_gpu_ms = t_trace.elapsed().as_secs_f64() * 1000.0;
@@ -559,7 +582,7 @@ impl Renderer {
             && !use_guides
             && self.pixel_filter == crate::film::PixelFilter::default();
         self.oidn_zc.as_mut().unwrap().ensure_bound(
-            w, h, q_int, &self.device, &self.queue, &self.oidn_mtl,
+            w, h, q_int, use_guides, &self.device, &self.queue, &self.oidn_mtl,
         )?;
 
         let t_guides = Instant::now();
@@ -581,6 +604,13 @@ impl Renderer {
 
         if ic_timings { unsafe { oidnSyncDevice(zc.device) }; }
         let oidn_gpu_ms = t_oidn.elapsed().as_secs_f64() * 1000.0;
+        if ic_timings {
+            let gpu_after_oidn = self.allocated_gpu_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0);
+            eprintln!(
+                "  [IC_TIMINGS] opaque={opaque_native} clean_aux={use_guides} q={q_int} trace={trace_gpu_ms:.1}ms guides={guides_gpu_ms:.1}ms oidn={oidn_gpu_ms:.1}ms gpu_mb={:.1}->{gpu_after_oidn:.1}",
+                gpu_before_oidn.unwrap_or(0.0),
+            );
+        }
         let t_pack = Instant::now();
 
         // 4. GPU tone-map + pack into rgba8unorm texture & packed buffer.

@@ -70,7 +70,7 @@ impl Material {
             || !(0. ..=100_000.).contains(&self.film_nm)
             || !self.subsurface.is_finite()
             || !(0. ..=1e8).contains(&self.subsurface)
-            || self.procedural > 6
+            || self.procedural > 8
         {
             return Err("invalid material: use finite colors and supported physical ranges".into());
         }
@@ -122,7 +122,7 @@ impl GpuMaterial {
             || (self.policy[1] as u32 & !191) != 0
             || self.policy[1].fract() != 0.
             || !unit(self.policy[2])
-            || !(0. ..=6.).contains(&self.policy[3])
+            || !(0. ..=8.).contains(&self.policy[3])
             || self.policy[3].fract() != 0.
             || self.physical_maps.iter().any(|m| {
                 !map(m.info[0])

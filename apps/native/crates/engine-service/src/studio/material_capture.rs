@@ -16,12 +16,19 @@ struct Clock {
     composition: String,
     duration: f64,
     fixed: bool,
+    /// Composition-time intervals `[start, end]` where keyframed channels vary.
+    /// Outside these intervals (when `fixed` is true) the frame is piecewise constant.
+    dynamic_ranges: Vec<(f64, f64)>,
     edges: Vec<f64>,
     children: Vec<Child>,
 }
 impl Clock {
     fn key(&self, document: &pm_model::Document, time: f64) -> Result<String, String> {
-        let mut key = if !self.fixed || (time - self.duration).abs() <= 1e-6 {
+        let in_dynamic = self
+            .dynamic_ranges
+            .iter()
+            .any(|&(start, end)| time >= start && time <= end);
+        let mut key = if !self.fixed || in_dynamic || (time - self.duration).abs() <= 1e-6 {
             format!("frame:{:x}", time.to_bits())
         } else {
             format!(
@@ -157,17 +164,45 @@ fn subtree(layers: &[Value], root: &str) -> Result<HashSet<String>, String> {
     }
     Ok(ids)
 }
-fn constant(value: &Value) -> bool {
+/// Collect composition-time intervals where keyframed channels vary, returning
+/// `false` if any expression or malformed keyframe requires per-frame capture.
+fn collect_dynamic_spans(
+    value: &Value,
+    layer_from: f64,
+    ranges: &mut Vec<(f64, f64)>,
+    edges: &mut Vec<f64>,
+) -> bool {
     match value {
         Value::Object(m) => {
-            !m.get("expr")
+            if m.get("expr")
                 .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()))
-                && !m
-                    .get("kf")
-                    .is_some_and(|v| v.as_array().is_some_and(|a| a.len() > 1))
-                && m.values().all(constant)
+            {
+                return false;
+            }
+            if let Some(kf) = m.get("kf").and_then(Value::as_array)
+                && kf.len() > 1
+            {
+                let mut lo = f64::INFINITY;
+                let mut hi = f64::NEG_INFINITY;
+                for frame in kf {
+                    let Some(t) = frame.get("t").and_then(Value::as_f64).filter(|t| t.is_finite())
+                    else {
+                        return false;
+                    };
+                    lo = lo.min(t);
+                    hi = hi.max(t);
+                }
+                let start = layer_from + lo - 1e-6;
+                let end = layer_from + hi + 1e-6;
+                ranges.push((start, end));
+                edges.extend([start, end]);
+            }
+            m.values()
+                .all(|v| collect_dynamic_spans(v, layer_from, ranges, edges))
         }
-        Value::Array(a) => a.iter().all(constant),
+        Value::Array(a) => a
+            .iter()
+            .all(|v| collect_dynamic_spans(v, layer_from, ranges, edges)),
         _ => true,
     }
 }
@@ -300,6 +335,7 @@ impl Planner<'_> {
             .filter(|l| l["id"].as_str().is_some_and(|id| included.contains(id)))
             .collect();
         let mut fixed = true;
+        let mut dynamic_ranges = vec![];
         let mut edges = vec![];
         let mut children = vec![];
         let mut child_keys = vec![];
@@ -315,7 +351,9 @@ impl Planner<'_> {
                     }
                 }
             }
-            fixed &= constant(&candidate)
+            let from = layer["from"].as_f64().unwrap_or(0.);
+            let duration = layer["dur"].as_f64().unwrap_or(0.);
+            fixed &= collect_dynamic_spans(&candidate, from, &mut dynamic_ranges, &mut edges)
                 && matches!(
                     layer["type"].as_str(),
                     Some("solid" | "shape" | "text" | "null" | "group" | "image" | "precomp")
@@ -324,8 +362,6 @@ impl Planner<'_> {
                 && layer["transitionOut"].is_null()
                 && layer["fx"].as_array().is_none_or(Vec::is_empty)
                 && layer["d"]["animators"].as_array().is_none_or(Vec::is_empty);
-            let from = layer["from"].as_f64().unwrap_or(0.);
-            let duration = layer["dur"].as_f64().unwrap_or(0.);
             edges.extend([from - 1e-6, from + duration - 1e-6]);
             if let Some(asset) = layer["d"]["asset"].as_str() {
                 files.insert(asset.to_string());
@@ -411,6 +447,7 @@ impl Planner<'_> {
                 composition: composition.into(),
                 duration: resolved.duration(),
                 fixed,
+                dynamic_ranges,
                 edges,
                 children,
             },
@@ -664,11 +701,7 @@ impl DocumentSource {
                     height: size,
                     source_key: key,
                     frame_key: plan.clock.key(&self.snapshot.document, at)?,
-                    cache_bytes: if playback {
-                        16 * 1024 * 1024
-                    } else {
-                        32 * 1024 * 1024
-                    },
+                    cache_bytes: 64 * 1024 * 1024,
                     final_output: matches!(tier, Tier::Final { .. }),
                 };
                 let result = if playback {
@@ -761,4 +794,80 @@ fn expand_playback_map(pixels: &[u8], size: usize) -> Vec<u8> {
         second.copy_from_slice(first);
     }
     expanded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_caches_still_segments_around_keyframed_fade() {
+        let mut ranges = vec![];
+        let mut edges = vec![];
+        let solid = json!({
+            "from": 0.0,
+            "dur": 2.733,
+            "p": {
+                "opacity": {
+                    "expr": null,
+                    "v": 100.0,
+                    "kf": [
+                        {"t": 2.483, "v": 100.0},
+                        {"t": 2.733, "v": 0.0}
+                    ]
+                }
+            }
+        });
+        assert!(collect_dynamic_spans(&solid, 0.0, &mut ranges, &mut edges));
+        edges.extend([0.0 - 1e-6, 2.733 - 1e-6]);
+        edges.sort_by(f64::total_cmp);
+        let clock = Clock {
+            composition: "c".into(),
+            duration: 10.0,
+            fixed: true,
+            dynamic_ranges: ranges,
+            edges,
+            children: vec![],
+        };
+        let doc = pm_kernel::DocumentStore::new_untitled(
+            pm_model::json::parse(&json!({"id":"p","compId":"c","comps":{"c":{"id":"c","name":"c","w":16,"h":16,"fps":60,"dur":10,"layers":[]}}}).to_string()).unwrap(),
+        )
+        .snapshot()
+        .document;
+        let before_a = clock.key(&doc, 0.1).unwrap();
+        let before_b = clock.key(&doc, 2.0).unwrap();
+        let during_a = clock.key(&doc, 2.5).unwrap();
+        let during_b = clock.key(&doc, 2.6).unwrap();
+        let after_a = clock.key(&doc, 3.0).unwrap();
+        let after_b = clock.key(&doc, 9.0).unwrap();
+        assert!(before_a.starts_with("still:"));
+        assert_eq!(before_a, before_b);
+        assert!(during_a.starts_with("frame:"));
+        assert_ne!(during_a, during_b);
+        assert!(after_a.starts_with("still:"));
+        assert_eq!(after_a, after_b);
+        assert_ne!(before_a, after_a);
+    }
+
+    #[test]
+    fn clock_offsets_keyframe_span_by_layer_from_and_rejects_expressions() {
+        let mut ranges = vec![];
+        let mut edges = vec![];
+        let shifted = json!({
+            "p": {
+                "x": {
+                    "expr": null,
+                    "v": 0.0,
+                    "kf": [{"t": 0.5, "v": 0.0}, {"t": 1.0, "v": 10.0}]
+                }
+            }
+        });
+        assert!(collect_dynamic_spans(&shifted, 2.0, &mut ranges, &mut edges));
+        assert_eq!(ranges.len(), 1);
+        assert!((ranges[0].0 - (2.5 - 1e-6)).abs() < 1e-9);
+        assert!((ranges[0].1 - (3.0 + 1e-6)).abs() < 1e-9);
+
+        let with_expr = json!({"p": {"x": {"expr": "time * 10", "v": 0.0, "kf": []}}});
+        assert!(!collect_dynamic_spans(&with_expr, 0.0, &mut ranges, &mut edges));
+    }
 }

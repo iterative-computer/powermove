@@ -28,7 +28,7 @@ pub(super) struct Compaction {
     pixels: wgpu::ComputePipeline,
     finalize: wgpu::ComputePipeline,
     rt_src: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
-    rt_trace: std::collections::HashMap<Option<u32>, wgpu::ComputePipeline>,
+    rt_trace: std::collections::HashMap<(Option<u32>, u32), wgpu::ComputePipeline>,
     sw_trace: Option<wgpu::ComputePipeline>,
     active_pixels: wgpu::Buffer,
     pub(super) indirect: wgpu::Buffer,
@@ -155,6 +155,7 @@ impl Compaction {
         trace_layout: &wgpu::BindGroupLayout,
         rt_layout: &wgpu::BindGroupLayout,
         cap_mask: Option<u32>,
+        cap_mask2: u32,
     ) -> &wgpu::ComputePipeline {
         let (module, pl) = self.rt_src.get_or_insert_with(|| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -170,11 +171,16 @@ impl Compaction {
             });
             (module, pl)
         });
-        if !self.rt_trace.contains_key(&cap_mask) {
+        let key = (cap_mask, cap_mask2);
+        if !self.rt_trace.contains_key(&key) {
             if self.rt_trace.len() >= 16 {
                 self.rt_trace.clear();
             }
-            let constants = cap_mask.map(|mask| [("cap_mask", f64::from(mask)), ("trace_mode", 0.0)]);
+            let constants = cap_mask.map(|mask| [
+                ("cap_mask", f64::from(mask)),
+                ("cap_mask2", f64::from(cap_mask2)),
+                ("trace_mode", 0.0),
+            ]);
             let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("trace rt compact"),
                 layout: Some(pl),
@@ -189,9 +195,9 @@ impl Compaction {
                 },
                 cache: None,
             });
-            self.rt_trace.insert(cap_mask, pipe);
+            self.rt_trace.insert(key, pipe);
         }
-        &self.rt_trace[&cap_mask]
+        &self.rt_trace[&key]
     }
 
     fn ensure_sw_trace(
@@ -233,6 +239,7 @@ impl Renderer {
         trace_group: &wgpu::BindGroup,
         run_compact: bool,
         specialize_mask: Option<u32>,
+        cap_mask2: u32,
     ) {
         let (w, h) = (self.width, self.height);
         let use_rt = self.uses_hardware_rt();
@@ -299,7 +306,7 @@ impl Renderer {
         }
         if use_rt {
             let rt = self.rt.as_ref().unwrap();
-            let pipe = compact.ensure_rt_trace(&self.device, &self.trace_layout, &rt.layout, specialize_mask);
+            let pipe = compact.ensure_rt_trace(&self.device, &self.trace_layout, &rt.layout, specialize_mask, cap_mask2);
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, trace_group, &[]);

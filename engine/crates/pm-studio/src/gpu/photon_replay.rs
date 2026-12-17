@@ -445,7 +445,7 @@ impl Renderer {
             }
             self.queue
                 .write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
-            let mut pass = enc.begin_compute_pass(&Default::default());
+            let mut pass = enc.begin_compute_pass(&super::named_pass("studio photon replay"));
             pass.set_pipeline(&rt.photons[&Some(mask)]);
             pass.set_bind_group(0, &group, &[]);
             pass.set_bind_group(1, rt.group.as_ref(), &[]);

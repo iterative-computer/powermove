@@ -14,6 +14,16 @@ pub struct World {
     pub hdri: Option<EnvironmentMap>,
     pub atmosphere: Atmosphere,
     pub volumes: Vec<Volume>,
+    /// Optional per-volume procedural 3D noise / soft falloff / emission overrides
+    /// indexed in parallel with [`Self::volumes`]. Missing entries default to
+    /// homogeneous non-emissive media.
+    pub volume_noise: Vec<VolumeNoise>,
+    /// Optional per-light bitmask (24-bit) restricting each light to surfaces
+    /// whose group mask shares a bit. Zero (or empty vec) illuminates all surfaces.
+    pub light_link_masks: Vec<u32>,
+    /// Optional per-material light-linking group bitmask (24-bit) indexed by
+    /// `Scene::materials` index.
+    pub material_light_groups: Vec<u32>,
     pub adaptive: AdaptiveSampling,
 }
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -567,6 +577,19 @@ pub struct Volume {
     pub color: Vec3,
     pub anisotropy: f32,
 }
+/// Optional heterogeneous density & emission parameters for a local [`Volume`].
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct VolumeNoise {
+    /// World-space frequency of 3-octave 3D fBm density modulation (`0` = homogeneous).
+    pub noise_scale: f32,
+    /// Modulation depth in `[0, 1]`. Peak density remains bounded by `Volume::density`.
+    pub noise_amp: f32,
+    /// Smooth radial/box boundary feathering in `[0, 1]` (`0` = hard bounds).
+    pub edge_softness: f32,
+    /// Volumetric blackbody/glow emission multiplier scaled by local density and `color`.
+    pub emission: f32,
+}
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct AdaptiveSampling {
@@ -655,7 +678,7 @@ impl World {
         {
             return Err("invalid atmosphere (maximum 32 local volumes)".into());
         }
-        for v in &self.volumes {
+        for (i, v) in self.volumes.iter().enumerate() {
             if !v.density.is_finite()
                 || v.density < 0.
                 || !v.anisotropy.is_finite()
@@ -665,6 +688,19 @@ impl World {
                 || v.center.to_array().iter().any(|x| !x.is_finite())
             {
                 return Err("invalid fog volume".into());
+            }
+            if let Some(n) = self.volume_noise.get(i) {
+                if !n.noise_scale.is_finite()
+                    || n.noise_scale < 0.
+                    || !n.noise_amp.is_finite()
+                    || !(0. ..=1.).contains(&n.noise_amp)
+                    || !n.edge_softness.is_finite()
+                    || !(0. ..=1.).contains(&n.edge_softness)
+                    || !n.emission.is_finite()
+                    || n.emission < 0.
+                {
+                    return Err("invalid volume noise parameters".into());
+                }
             }
         }
         if self.adaptive.min_samples < 4
@@ -723,13 +759,21 @@ impl World {
             s.absolute_error,
         ];
         let tail_base = 6 + map_len;
-        let tail_cap = map_len + self.volumes.len() * 3 + light_distribution_rows(lights.len());
+        let has_links = !lights.is_empty() && self.light_link_masks.iter().any(|&m| (m & 0x00ff_ffff) != 0);
+        let mat_group_count = if has_links { self.material_light_groups.len() } else { 0 };
+        let link_rows = if has_links {
+            1 + lights.len().div_ceil(4) + mat_group_count.div_ceil(4)
+        } else {
+            0
+        };
+        let tail_cap = map_len + self.volumes.len() * 4 + link_rows + light_distribution_rows(lights.len());
         let mut tail = Vec::with_capacity(tail_cap);
         if let Some(m) = map {
             m.append_distribution_into(&mut tail);
         }
         header[4] = [(tail_base + tail.len()) as f32, self.volumes.len() as f32, 0., 0.];
-        for v in &self.volumes {
+        for (i, v) in self.volumes.iter().enumerate() {
+            let n = self.volume_noise.get(i).copied().unwrap_or_default();
             tail.extend([
                 v.center.to4(match v.shape {
                     VolumeShape::Box => 0.,
@@ -737,7 +781,32 @@ impl World {
                 }),
                 v.size.to4(v.density),
                 v.color.to4(v.anisotropy),
+                [n.noise_scale, n.noise_amp, n.edge_softness, n.emission],
             ]);
+        }
+        if has_links {
+            header[0][1] = (1 + tail_base + tail.len()) as f32;
+            tail.push([lights.len() as f32, mat_group_count as f32, 0., 0.]);
+            for chunk in (0..lights.len()).step_by(4) {
+                let mut row = [0.; 4];
+                for lane in 0..4 {
+                    let li = chunk + lane;
+                    if li < lights.len() {
+                        row[lane] = (self.light_link_masks.get(li).copied().unwrap_or(0) & 0x00ff_ffff) as f32;
+                    }
+                }
+                tail.push(row);
+            }
+            for chunk in (0..mat_group_count).step_by(4) {
+                let mut row = [0.; 4];
+                for lane in 0..4 {
+                    let mi = chunk + lane;
+                    if mi < mat_group_count {
+                        row[lane] = (self.material_light_groups[mi] & 0x00ff_ffff) as f32;
+                    }
+                }
+                tail.push(row);
+            }
         }
         let cdf_tail_idx = tail.len();
         header[4][2] = (tail_base + cdf_tail_idx) as f32;
@@ -1125,7 +1194,12 @@ pub fn validate_packed(data: &[[f32; 4]], light_count: usize) -> Result<(), Stri
     if data.is_empty() {
         return Ok(());
     }
-    if data.len() < 6 || data[0][0] != 735031. || data[0][1] != 1. {
+    if data.len() < 6
+        || data[0][0] != 735031.
+        || !data[0][1].is_finite()
+        || data[0][1].fract() != 0.
+        || data[0][1] < 1.
+    {
         return Err("invalid environment trailer header".into());
     }
     let integer = |v: f32, max: usize| -> Result<usize, String> {
@@ -1142,12 +1216,29 @@ pub fn validate_packed(data: &[[f32; 4]], light_count: usize) -> Result<(), Stri
     }
     let pixels = w * h;
     let volumes = integer(data[4][1], 32)?;
+    let volumes_end = 6 + pixels * 2 + volumes * 4;
+    let link_rows = if data[0][1] > 1. {
+        if light_count == 0
+            || data[0][1] != (1 + volumes_end) as f32
+            || volumes_end >= data.len()
+        {
+            return Err("invalid light link offset".into());
+        }
+        let ctrl = data[volumes_end];
+        if ctrl[0] != light_count as f32 {
+            return Err("invalid light link count".into());
+        }
+        let mat_groups = integer(ctrl[1], 1_048_576)?;
+        1 + light_count.div_ceil(4) + mat_groups.div_ceil(4)
+    } else {
+        0
+    };
+    let cdf_base = volumes_end + link_rows;
     if data[1][3] != 6.
         || data[4][0] != (6 + pixels * 2) as f32
-        || data[4][2] != (6 + pixels * 2 + volumes * 3) as f32
+        || data[4][2] != cdf_base as f32
         || data.len()
-            != 6 + pixels * 2
-                + volumes * 3
+            != cdf_base
                 + light_count
                 + if data[4][3] > 0. {
                     3 * (2 * light_count).saturating_sub(1)
@@ -1180,7 +1271,7 @@ pub fn validate_packed(data: &[[f32; 4]], light_count: usize) -> Result<(), Stri
         }
     }
     if data[4][3] > 0. {
-        if light_count <= 8 || data[4][3] != (6 + pixels * 2 + volumes * 3 + light_count) as f32 {
+        if light_count <= 8 || data[4][3] != (cdf_base + light_count) as f32 {
             return Err("invalid light tree offset".into());
         }
         let base = data[4][3] as usize;
@@ -1208,11 +1299,15 @@ pub fn validate_packed(data: &[[f32; 4]], light_count: usize) -> Result<(), Stri
         }
     }
     for i in 0..volumes {
-        let at = data[4][0] as usize + i * 3;
+        let at = data[4][0] as usize + i * 4;
         if data[at + 1][3] < 0.
             || data[at + 1][..3].iter().any(|x| *x <= 0.)
             || data[at + 2][3].abs() > 0.95
             || !color_valid(v3(data[at + 2][0], data[at + 2][1], data[at + 2][2]))
+            || data[at + 3][0] < 0.
+            || !(0. ..=1.).contains(&data[at + 3][1])
+            || !(0. ..=1.).contains(&data[at + 3][2])
+            || data[at + 3][3] < 0.
         {
             return Err("invalid packed volume".into());
         }

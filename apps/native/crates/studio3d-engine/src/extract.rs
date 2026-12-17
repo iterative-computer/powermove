@@ -953,8 +953,14 @@ impl Extractor {
     ) -> (Vec<u8>, Option<&'a Arc<[Vec3]>>, &'a [u8]) {
         let world = &input.scene.world;
         let mut key = format!(
-            "{:?}{:?}{:?}{:?}",
-            world.sky, world.atmosphere, world.volumes, world.adaptive
+            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
+            world.sky,
+            world.atmosphere,
+            world.volumes,
+            world.volume_noise,
+            world.light_link_masks,
+            world.material_light_groups,
+            world.adaptive
         )
         .into_bytes();
         if let Some(map) = &world.hdri {

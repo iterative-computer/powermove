@@ -5981,7 +5981,9 @@ impl Controller {
                 ) else { return false };
                 let hint = gizmos.update(cx, |g, cx| g.toggle_focus_pick(layer, cx));
                 if let Some(shell) = self.shell.clone() {
-                    let _ = shell.update(cx, |shell, cx| shell.focus_canvas(window, cx));
+                    window.defer(cx, move |window, cx| {
+                        let _ = shell.update(cx, |shell, cx| shell.focus_canvas(window, cx));
+                    });
                 }
                 self.note(hint.into(), cx);
             }

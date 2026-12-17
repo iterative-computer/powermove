@@ -180,9 +180,9 @@ fn main() {
     if args.iter().any(|a| a == "--no-caustics") {
         r.caustics = false;
     }
-    // Final transport, eight bounces, no denoising. Keep the usual Final clamp
-    // unless explicitly measuring an unclamped estimator.
-    let clamp = arg(&args, "--clamp", "64").parse().unwrap();
+    // Final transport, eight bounces, no denoising. Unclamped to match Cycles
+    // and shipped Final/Cinema exports.
+    let clamp = arg(&args, "--clamp", "0").parse().unwrap();
     let root = out;
     #[cfg(all(feature = "oidn", feature = "metalfx", target_os = "macos"))]
     let features = pm_studio::strategy::Features::inspect(&s, &prepared);

@@ -72,7 +72,7 @@ impl Emitters {
         accum: &wgpu::Buffer,
     ) {
         enc.clear_buffer(accum, 0, None);
-        let mut pass = enc.begin_compute_pass(&Default::default());
+        let mut pass = enc.begin_compute_pass(&super::named_pass("studio emitter bounds"));
         pass.set_pipeline(self.pipeline.as_ref().unwrap());
         pass.set_bind_group(0, group, &[]);
         pass.dispatch_workgroups(self.blocks.len() as u32, 1, 1);

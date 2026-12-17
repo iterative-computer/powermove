@@ -125,18 +125,27 @@ impl DocumentSource {
             let index = if let Some(index) = indices.get(&key) {
                 *index
             } else {
-                if layers.len() >= 256 {
-                    if captured.is_some() {
-                        continue;
-                    }
-                    return Err("Studio map array exceeds 256 layers".into());
-                }
+                let is_captured = captured.is_some();
                 let pixels = match captured {
                     Some(pixels) => pixels,
                     None => self.material_image(source)?,
                 };
-                let index = layers.len();
-                layers.push(pixels);
+                let index = if let Some(existing) = layers
+                    .iter()
+                    .position(|layer| Arc::ptr_eq(layer, &pixels))
+                {
+                    existing
+                } else {
+                    if layers.len() >= 256 {
+                        if is_captured {
+                            continue;
+                        }
+                        return Err("Studio map array exceeds 256 layers".into());
+                    }
+                    let index = layers.len();
+                    layers.push(pixels);
+                    index
+                };
                 indices.insert(key, index);
                 index
             } as f32;

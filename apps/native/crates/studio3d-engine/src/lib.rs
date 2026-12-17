@@ -13,6 +13,8 @@ pub mod fast;
 pub mod splats;
 pub mod status;
 pub mod swatch;
+#[cfg(feature = "yardstick")]
+mod yardstick;
 
 pub mod packing;
 pub use packing::{MaterialExt, SceneExt};

@@ -145,10 +145,12 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
   let m = sample_mask_coverage(g.xy);
   var linear = max(textureLoad(color, pixel, 0).xyz, vec3f(0.0));
   let cov = clamp(m.coverage, 0.0, 1.0);
-  if ((Q.mask.w & 4u) != 0u && cov >= 0.999) {
+  if ((Q.mask.w & 4u) != 0u && cov >= 0.999 && all(m.emission <= vec3f(0.0))) {
     linear = clean_residual(pixel, linear);
   }
-  linear += m.emission;
+  if ((Q.mask.w & 8u) == 0u) {
+    linear += m.emission;
+  }
   var c = vec4f(0.0);
   if (Q.backdrop.w < 0.5) {
     if (cov > 0.001) {
