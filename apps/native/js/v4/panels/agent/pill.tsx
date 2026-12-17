@@ -190,10 +190,13 @@ function PillAction({ b, onPress }: { key?: string; b: PillButton; onPress: () =
 
 /** Reserved at the transcript's end while a turn runs, so the pill never
  * covers its last line (reserved from the turn's start: nothing jumps when
- * the pill shows). A stall's card takes four hit rows. */
+ * the pill shows). A stall's card takes four hit rows. One row more stands
+ * for the composer's footer (Return's hint, an Up next row) coming and
+ * going under the pill: the newest line stays clear of it while the
+ * transcript settles at its end. */
 export function PillRoom({ s, starting }: { s: Snapshot; starting: boolean }) {
   if (s.runId === null && !starting) return null;
-  const rows = s.stalled ? 4 : 1;
+  const rows = (s.stalled ? 4 : 1) + 1;
   return (
     <div id="agent-pill-room" style={{ display: "flex", flexDirection: "column", flexShrink: 0 }}>
       {Array.from({ length: rows }, (_, i) => (

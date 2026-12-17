@@ -69,8 +69,9 @@ test("the pill shows after 400 ms of work, ticks in place and is gone the moment
   const render = () => root.render(<AgentView publication={p} send={() => {}} />);
   await render();
   expect(pill(root)).toBeUndefined();
-  // Room is kept from the turn's start, so nothing in the transcript jumps.
-  expect(byId(root, "agent-pill-room")).toBeDefined();
+  // Room is kept from the turn's start, so nothing in the transcript jumps:
+  // the pill's row and one for the composer's hint row under it.
+  expect(byId(root, "agent-pill-room").children).toHaveLength(2);
   await new Promise((resolve) => setTimeout(resolve, SHOW_AFTER_MS + 30));
   await root.flush();
   expect(pill(root)?.props.label).toBe("Thinking · 0s");
