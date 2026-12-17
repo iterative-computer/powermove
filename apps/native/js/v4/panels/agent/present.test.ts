@@ -18,6 +18,7 @@ import {
   slashCopy,
   workDuration,
   workSummary,
+  lookedAt,
   threadName,
   nestedThreads,
   threadPath,
@@ -1112,7 +1113,18 @@ test("an error names who failed, and what the turn left in the project (PMV-11)"
   expect(keptBefore(rows, "err")).toEqual({ edits: 1, steps: 2, label: "Trimmed the second attempt" });
   expect(keptBefore(rows.slice(0, 4).concat(rows.slice(5)), "err")).toEqual({ edits: 0, steps: 1, label: "" });
   // The receipt says the edit in its own words.
-  expect(workSummary(rows.slice(3, 5).map((r) => r.value))).toBe("Inspected the project · trimmed the second attempt");
+  expect(workSummary(rows.slice(3, 5).map((r) => r.value))).toBe("Read the timeline · trimmed the second attempt");
+});
+test("a fold of read-only scripts says what they looked at, in their own words (PMV-11)", () => {
+  const look = (detail: string) => ({ kind: "tool", toolName: "run_script", label: "Run script", detail, status: "done", effects: { ok: true, changed: false, trace: [] } });
+  const clips = [1, 2, 3, 4].map((n) => look(`Check clip ${n} of 12`));
+  expect(workSummary(clips)).toBe("Check clip 1–4 of 12");
+  expect(workSummary([look("Check clip 5 of 12"), look("Check clip 8 of 12")])).toBe("Check clip 5, 8 of 12");
+  expect(workSummary([look("Read the timeline"), look("Find the handoff")])).toBe("Read the timeline · find the handoff");
+  expect(workSummary([look("Read the timeline"), look("Find the handoff"), look("Measure the music")])).toBe("Read the timeline and 2 more");
+  // An unlabelled look still says it inspected the project.
+  expect(workSummary([look("")])).toBe("Inspected the project");
+  expect(lookedAt(["Check clip 1 of 12", "Check clip 1 of 12"])).toBe("Check clip 1 of 12");
 });
 test("a provider under high demand reads as busy, by name (PMV-11)", () => {
   const p = presentError("We’re currently experiencing high demand, which may cause temporary errors. (request id req_7f3a91)", "ChatGPT");

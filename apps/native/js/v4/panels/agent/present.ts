@@ -397,6 +397,8 @@ export function workSummary(
   let failed = 0;
   let untouchedFailures = 0;
   const scriptEdits: string[] = [];
+  // Scripts that only looked, in their own words ("Check clip 3 of 12").
+  const looks: string[] = [];
   // Each note's net change over the turn: kept, then dropped again, is
   // nothing; changed without being kept here is an update.
   const notes = new Map<string, { added: boolean; updated: boolean; removed: boolean }>();
@@ -444,6 +446,12 @@ export function workSummary(
       Array.isArray(effects.trace) &&
       effects.trace.some((s) => obj(s).op === "script.watch" && obj(s).ok !== false);
     const said = [...(memory.length ? ["memory"] : []), ...(watched ? ["watched footage"] : [])];
+    // A look the script named says what it looked at, not "inspected".
+    if (quiet && !said.length && isScriptTool(v.toolName) && own && !looksLikeScript(own)) {
+      if (!looks.length) counts.set("looks", 0);
+      looks.push(own);
+      continue;
+    }
     const keys = !quiet
       ? []
       : said.length
@@ -480,6 +488,8 @@ export function workSummary(
         const f = files.size || n;
         return f === 1 ? "edited 1 file" : `edited ${f} files`;
       }
+      case "looks":
+        return lookedAt(looks).replace(/^./, (c) => c.toLowerCase());
       case "script edits":
         return scriptEdits.length === 1
           ? scriptEdits[0]!.replace(/^./, (c) => c.toLowerCase())
@@ -520,6 +530,26 @@ export function workSummary(
   if (!parts.some(Boolean) && untouchedFailures) parts.push("changed nothing");
   if (failed && failures) parts.push(`${failed} didn’t finish`);
   return capital(parts.filter(Boolean).join(" · "));
+}
+
+/**
+ * What a run of read-only scripts looked at, in their own words: one says
+ * itself; a series that differs only in one number reads as its range
+ * ("Check clip 1–4 of 12"); others read as the first and how many more.
+ */
+export function lookedAt(labels: string[]): string {
+  const unique = [...new Set(labels)];
+  if (unique.length <= 1) return unique[0] ?? "";
+  const NUMBER = /\d+/;
+  const shape = (l: string) => l.replace(NUMBER, "#");
+  const numbers = unique.map((l) => Number(l.match(NUMBER)?.[0]));
+  if (unique.every((l) => NUMBER.test(l) && shape(l) === shape(unique[0]!))) {
+    const lo = Math.min(...numbers);
+    const hi = Math.max(...numbers);
+    const run = hi - lo + 1 === numbers.length;
+    return shape(unique[0]!).replace("#", run ? `${lo}–${hi}` : numbers.join(", "));
+  }
+  return unique.length === 2 ? `${unique[0]} · ${unique[1]!.replace(/^./, (c) => c.toLowerCase())}` : `${unique[0]} and ${unique.length - 1} more`;
 }
 
 /** A script's reply, or what its call kept whole, says it changed nothing. */
