@@ -2419,12 +2419,17 @@ impl Controller {
         let undo_document = self.session.as_ref()
             .and_then(|s| self.kernel.published(&s.project))
             .map(|view| view.snapshot.doc_id);
+        let ended = if working || was_working || self.agent_runs_watched() {
+            self.agent_runs_seen(runtime.agent_running_runs(), cx)
+        } else {
+            vec![]
+        };
         if was_working && !working {
             self.close_agent_steer(cx);
             if let Some((session, document)) = self.session.as_ref().zip(undo_document) {
                 self.mcp.finish_builtin_turn(&session.project, document);
             }
-            self.agent_turn_ended(cx);
+            self.agent_turn_ended(&ended, cx);
         }
         if working && !was_working {
             self.end_changes_pass();

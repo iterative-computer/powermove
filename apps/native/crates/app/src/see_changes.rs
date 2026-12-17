@@ -22,6 +22,8 @@ use std::sync::Arc;
 pub struct Before {
     pub(crate) layers: HashMap<String, Value>,
     pub(crate) touched: HashSet<String>,
+    /// Layers other runs added while the turn ran ([`others_added`]).
+    pub(crate) others: HashSet<String>,
 }
 
 /// The Controller's review state.
@@ -106,7 +108,37 @@ pub fn read_before(kernel: &KernelHandle, project: &str, comp: &str, writers: &[
         .flat_map(|p| p.as_array().cloned().unwrap_or_default())
         .filter_map(|s| s.as_str().map(str::to_owned))
         .collect();
-    Some(Before { layers, touched })
+    Some(Before { layers, touched, others: HashSet::new() })
+}
+
+/// The layers of composition `comp` (`now`) that other runs added while a
+/// turn ran. `writers`: every run's writers from the turn's first on, in
+/// the order each first wrote, and whether it is the turn's. A writer is
+/// credited with what came in from its first step to the next writer's.
+pub fn others_added(
+    kernel: &KernelHandle,
+    project: &str,
+    comp: &str,
+    now: &[Value],
+    writers: &[(Writer, bool)],
+) -> HashSet<String> {
+    let ids = |layers: &mut dyn Iterator<Item = String>| layers.collect::<HashSet<String>>();
+    let now = ids(&mut now.iter().filter_map(|l| l["id"].as_str().map(str::to_owned)));
+    let befores: Vec<(bool, HashSet<String>)> = writers
+        .iter()
+        .filter_map(|(writer, own)| {
+            let before = read_before(kernel, project, comp, &[*writer])?;
+            Some((*own, ids(&mut before.layers.into_keys())))
+        })
+        .collect();
+    let mut others = HashSet::new();
+    for (i, (own, at)) in befores.iter().enumerate() {
+        if !own {
+            let next = befores.get(i + 1).map_or(&now, |(_, next)| next);
+            others.extend(next.difference(at).cloned());
+        }
+    }
+    others
 }
 
 /// The review of `layers` (the open composition), with the turn's
@@ -574,6 +606,7 @@ mod tests {
             .into_iter()
             .collect(),
             touched: ["A".to_owned()].into_iter().collect(),
+            others: HashSet::new(),
         };
         let layers = vec![
             json!({"id": "A", "type": "video", "from": 0, "dur": 4, "d": {"asset": "m1", "gain": 0.708},
