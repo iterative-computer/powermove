@@ -1984,15 +1984,19 @@ fn replace_aside(
 /// file with exactly the bytes the session read holds nothing it did not
 /// read.
 fn judged(displaced: &Path, expected: &FileVersion, same_file: bool) -> bool {
-    FileVersion::read(displaced)
-        .ok()
-        .flatten()
-        .is_some_and(|d| {
-            d.hash == expected.hash
-                && (!same_file
-                    || (d.stat.same_identity(&expected.stat)
-                        && d.stat.same_permissions(&expected.stat)))
-        })
+    // A sync client can change ctime (e.g. by setting an extended attribute)
+    // while we hash the displaced file. Discard that unstable read and try
+    // once more. Only a stable, complete read can retire the previous copy.
+    let version = match FileVersion::read(displaced) {
+        Err(ProjectIoError::ChangedOnDisk) => FileVersion::read(displaced),
+        result => result,
+    };
+    version.ok().flatten().is_some_and(|d| {
+        d.hash == expected.hash
+            && (!same_file
+                || (d.stat.same_identity(&expected.stat)
+                    && d.stat.same_permissions(&expected.stat)))
+    })
 }
 
 /// What a publication left on disk besides the published file.
