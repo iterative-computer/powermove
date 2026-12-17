@@ -543,11 +543,17 @@ const LOOKED: Record<string, string> = {
  * What a run of read-only scripts looked at, in their own words: one says
  * itself; a series that differs only in one number reads as what was done
  * across its range ("Check clip 1 of 12" … "Check clip 4 of 12": "Checked
- * clips 1–4 of 12"); others read as the first and how many more.
+ * clips 1–4 of 12"); others read as the first and how many more. The work
+ * is done, so a known verb always reads in the past ("Checked clip 3 of 12").
  */
 export function lookedAt(labels: string[]): string {
   const unique = [...new Set(labels)];
-  if (unique.length <= 1) return unique[0] ?? "";
+  const done = (label: string) =>
+    label.replace(/^([A-Za-z]+)/, (verb) => {
+      const past = LOOKED[verb.toLowerCase()];
+      return past ? (verb[0] === verb[0]!.toUpperCase() ? past[0]!.toUpperCase() + past.slice(1) : past) : verb;
+    });
+  if (unique.length <= 1) return done(unique[0] ?? "");
   const NUMBER = /\d+/;
   const shape = (l: string) => l.replace(NUMBER, "#");
   const numbers = unique.map((l) => Number(l.match(NUMBER)?.[0]));
@@ -555,18 +561,14 @@ export function lookedAt(labels: string[]): string {
     const lo = Math.min(...numbers);
     const hi = Math.max(...numbers);
     const run = hi - lo + 1 === numbers.length;
-    const many = shape(unique[0]!)
-      // The thing counted, many of it: "clip #" reads "clips #".
-      .replace(/\b([A-Za-z]+) #/, (_, noun: string) =>
-        `${/s$/i.test(noun) ? noun : /[^aeiou]y$/i.test(noun) ? `${noun.slice(0, -1)}ies` : `${noun}s`} #`)
-      // Done, not doing: a known verb reads in the past.
-      .replace(/^([A-Za-z]+)/, (verb) => {
-        const past = LOOKED[verb.toLowerCase()];
-        return past ? (verb[0] === verb[0]!.toUpperCase() ? past[0]!.toUpperCase() + past.slice(1) : past) : verb;
-      });
+    // The thing counted, many of it: "clip #" reads "clips #".
+    const many = done(shape(unique[0]!)).replace(/\b([A-Za-z]+) #/, (_, noun: string) =>
+      `${/s$/i.test(noun) ? noun : /[^aeiou]y$/i.test(noun) ? `${noun.slice(0, -1)}ies` : `${noun}s`} #`);
     return many.replace("#", run ? `${lo}–${hi}` : numbers.join(", "));
   }
-  return unique.length === 2 ? `${unique[0]} · ${unique[1]!.replace(/^./, (c) => c.toLowerCase())}` : `${unique[0]} and ${unique.length - 1} more`;
+  return unique.length === 2
+    ? `${done(unique[0]!)} · ${done(unique[1]!).replace(/^./, (c) => c.toLowerCase())}`
+    : `${done(unique[0]!)} and ${unique.length - 1} more`;
 }
 
 /** A script's reply, or what its call kept whole, says it changed nothing. */

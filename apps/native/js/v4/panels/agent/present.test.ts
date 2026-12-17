@@ -1122,11 +1122,14 @@ test("a fold of read-only scripts says what they looked at, in their own words (
   expect(workSummary([look("Check clip 5 of 12"), look("Check clip 8 of 12")])).toBe("Checked clips 5, 8 of 12");
   expect(lookedAt(["Sample frame 3", "Sample frame 4"])).toBe("Sampled frames 3–4");
   expect(lookedAt(["Clip 1 of 3", "Clip 2 of 3"])).toBe("Clips 1–2 of 3");
-  expect(workSummary([look("Read the timeline"), look("Find the handoff")])).toBe("Read the timeline · find the handoff");
+  expect(workSummary([look("Read the timeline"), look("Find the handoff")])).toBe("Read the timeline · found the handoff");
   expect(workSummary([look("Read the timeline"), look("Find the handoff"), look("Measure the music")])).toBe("Read the timeline and 2 more");
   // An unlabelled look still says it inspected the project.
   expect(workSummary([look("")])).toBe("Inspected the project");
-  expect(lookedAt(["Check clip 1 of 12", "Check clip 1 of 12"])).toBe("Check clip 1 of 12");
+  // Done is done: one look, or a mixed few, read in the past as well.
+  expect(lookedAt(["Check clip 1 of 12", "Check clip 1 of 12"])).toBe("Checked clip 1 of 12");
+  expect(workSummary([look("Check clip 3 of 12")])).toBe("Checked clip 3 of 12");
+  expect(lookedAt(["Check clip 1 of 12", "Measure the music", "Sample frame 4"])).toBe("Checked clip 1 of 12 and 2 more");
 });
 test("a provider under high demand reads as busy, by name (PMV-11)", () => {
   const p = presentError("We’re currently experiencing high demand, which may cause temporary errors. (request id req_7f3a91)", "ChatGPT");
