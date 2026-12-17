@@ -242,7 +242,7 @@ test("a direction sent mid-turn keeps the live line working, on the turn's clock
   expect(line(root)?.props.label).toBe("Check clip 7 of 12, 15s");
   // The host takes the direction in: the work so far is archived under the
   // turn's trace, the direction waits, and the provider picks up again.
-  const trace = { id: "t", steering: false };
+  const trace = { id: "t", durationMs: null, steering: false };
   p.snapshot.rows.items = [
     p.snapshot.rows.items[0]!,
     { id: "history:t/0:c", commandId: "c", chosen: {}, open: false, trace,
@@ -256,5 +256,14 @@ test("a direction sent mid-turn keeps the live line working, on the turn's clock
   p.sequence++;
   await root.render(<AgentView publication={p} send={() => {}} />);
   expect(line(root)?.props.label).toBe("Working, 16s");
+  root.dispose();
+});
+
+test("a running command says what it runs on the live line", async () => {
+  const { root } = mount();
+  await root.render(
+    <AgentView publication={running([live("tool", { status: "running", toolName: "bash", label: "Run", detail: "ls -la" })], 3_000)} send={() => {}} />,
+  );
+  expect(String(line(root)?.props.label)).toContain("ls -la");
   root.dispose();
 });

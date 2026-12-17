@@ -3229,7 +3229,7 @@ function ToolLine({
       >
         {d.verb}
       </text>
-      {d.target && code && !(open && thought) && (
+      {d.target && !(open && thought) && (
         <text
           {...(code ? { "data-pm-variant": "code" } : {})}
           style={{
@@ -3890,7 +3890,7 @@ function Conversation({
         </div>
       );
     }
-    return item(e.message, e.pending === true, e.key !== firstPrompt);
+    return e.kind === "message" ? item(e.message, e.pending === true, e.key !== firstPrompt) : null;
   };
   const item = (m: Message, pending = false, divided = false) =>
     m.role === "user" && m.steering ? (
@@ -3939,7 +3939,11 @@ function liveLabel(s: Snapshot, n: NativeFacts, starting: boolean, underway: boo
   const step = last?.kind === "tools"
     ? last.details.filter((d) => d.status === "running" && !d.task).at(-1)
     : undefined;
-  if (step && !starting && !s.stopping && !n.needsAnswer) return step.verb;
+  if (step && !starting && !s.stopping && !n.needsAnswer)
+    // A command or file the step works on is what it is doing: "Running ls -la".
+    return step.target && !step.task && ["run", "read", "edit", "search"].includes(step.family)
+      ? `${step.verb} ${step.target}`
+      : step.verb;
   const phase = turnPhase(s, n, starting);
   // A turn that has already worked, picking up again after a direction,
   // is working, not starting.
@@ -3950,7 +3954,8 @@ function liveLabel(s: Snapshot, n: NativeFacts, starting: boolean, underway: boo
  * a direction sent mid-turn starts nothing new. */
 function turnUnderway(s: Snapshot): boolean {
   const list = messages(s);
-  const asked = list.findLastIndex((m) => m.role === "user" && !m.steering);
+  let asked = list.length - 1;
+  while (asked >= 0 && !(list[asked]!.role === "user" && !list[asked]!.steering)) asked--;
   return list.slice(asked + 1).some((m) => m.role === "trace" && m.steps.length > 0);
 }
 
