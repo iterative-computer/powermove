@@ -35602,7 +35602,7 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 0,
+          "flexShrink": 1,
           "height": {
             "token": "metrics.hit",
           },
@@ -35832,7 +35832,7 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
           },
           "display": "flex",
           "flexDirection": "row",
-          "flexShrink": 1,
+          "flexShrink": 8,
           "height": {
             "token": "metrics.hit",
           },

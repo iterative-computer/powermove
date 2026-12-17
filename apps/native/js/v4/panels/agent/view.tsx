@@ -1116,6 +1116,7 @@ function ModelChooser({
   openModels,
   openEffort,
   signedOut = false,
+  narrowest = false,
 }: {
   /** The provider mark before the name; none while signed out. */
   mark: string | null;
@@ -1132,6 +1133,9 @@ function ModelChooser({
    * Powermove" (or "Connect a provider") and its menu leads to Settings ›
    * Providers. */
   signedOut?: boolean;
+  /** The narrowest dock: past the effort's room the name ends in an
+   * ellipsis instead of being cut. */
+  narrowest?: boolean;
 }) {
   const ink = t(disabled ? "colors.faint" : "colors.secondary");
   const quietInk = t(disabled ? "colors.faint" : "colors.muted");
@@ -1180,8 +1184,11 @@ function ModelChooser({
         ...target,
         ...row,
         // A part that keeps its width still clips: the hidden chevron
-        // folds into it rather than showing past the name.
-        ...(flexible ? shrink : { flexShrink: 0, overflow: "hidden" }),
+        // folds into it rather than showing past the name. At the
+        // narrowest dock the effort gives way before the model's name does.
+        ...(flexible
+          ? { ...shrink, ...(narrowest && which === "effort" ? { flexShrink: 8 } : {}) }
+          : { flexShrink: 0, overflow: "hidden" }),
         height: t("metrics.hit"),
         paddingLeft: t("space.sm"),
         paddingRight: t("space.sm"),
@@ -1197,8 +1204,9 @@ function ModelChooser({
         "model",
         signedOut ? model : `Model, ${model}`,
         openModels,
-        // The model's name never gives way: effort, then Approvals, do.
-        false,
+        // The model's name gives way last: Approvals, then the effort, do;
+        // at the narrowest dock it ends in an ellipsis rather than a cut.
+        narrowest,
         <>
           {mark !== null && (
             <div
@@ -5003,6 +5011,7 @@ function Composer({
           openModels={openModels}
           openEffort={openEffort}
           signedOut={signedOut}
+          narrowest={fit === "narrowest"}
         />
         {/* Approvals can't change while a turn runs: it steps out of the
             row then, so the model's name and the send slot keep their room. */}
