@@ -3342,3 +3342,23 @@ test("a Remembered row says it opens Project Settings and holds its notes whole 
   assertWire(commits);
   await root.dispose();
 });
+test("opening a fold holds the transcript where the reader is (PMV-11)", async () => {
+  const { root, commits } = mount();
+  const trace = { id: "t", durationMs: 9_000, steering: false };
+  const p = withRows([
+    { id: "history:u", commandId: "", chosen: {}, open: false, value: { role: "user", text: "Go" } },
+    { id: "history:t/step-0:c", commandId: "c", chosen: {}, open: false, trace,
+      value: { kind: "tool", toolName: "bash", label: "Run", detail: "ls", status: "done" } },
+    { id: "history:t/step-1:a", commandId: "a", chosen: {}, open: false, trace, value: { kind: "text", text: "Done." } },
+  ]);
+  await root.render(<AgentView publication={p} send={() => {}} />);
+  const hold = () => (byId(root, "agent-conversation").props.metadata as any).scrollHold;
+  expect(hold()).toBeUndefined();
+  await root.drive(byLabel(root, "Worked for 9s, Ran 1 command").id, "click");
+  expect(hold()).toBe(1);
+  // Closing it never pulls the reader anywhere.
+  await root.drive(byLabel(root, "Worked for 9s, Ran 1 command").id, "click");
+  expect(hold()).toBe(1);
+  assertWire(commits);
+  root.dispose();
+});

@@ -5148,6 +5148,7 @@ export function AgentView({
 }) {
   const pending = useRef(false);
   const hintTurns = useRef(new Set<string>());
+  const [holds, setHolds] = useState(0);
   const requestedStop = useRef<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submission, setSubmission] = useState<LocalSend>();
@@ -5339,7 +5340,12 @@ export function AgentView({
   if (!n.visible) return null;
   const local: Local = {
     open,
-    toggle: (key, value) => setOpen({ ...open, [key]: value }),
+    toggle: (key, value) => {
+      // Opening something to read holds the transcript where it is: the
+      // end no longer pulls it down as the opened rows grow it.
+      if (value) setHolds((n) => n + 1);
+      setOpen({ ...open, [key]: value });
+    },
     typed,
     type: (key, text) => setTyped({ ...typed, [key]: text }),
   };
@@ -5407,7 +5413,11 @@ export function AgentView({
                   // needs about this much; below it, the compact welcome.
                   scrollCompactBelow: 240,
                 }
-              : { scrollAnchor: "end", scrollToken: `${s.threadId}:${jumps + (s.draft.sent === undefined ? followed.current.sends : s.draft.sent + Number(optimistic))}` }),
+              : {
+                  scrollAnchor: "end",
+                  scrollToken: `${s.threadId}:${jumps + (s.draft.sent === undefined ? followed.current.sends : s.draft.sent + Number(optimistic))}`,
+                  ...(holds ? { scrollHold: holds } : {}),
+                }),
           }}
           style={{
             ...column,

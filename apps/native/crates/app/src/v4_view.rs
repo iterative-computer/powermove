@@ -491,6 +491,10 @@ struct Capture {
 struct Follow {
     token: Value,
     range: Value,
+    /// `metadata.scrollHold`: a new value holds the scroller where the
+    /// reader is (they opened something to read), as if they'd scrolled
+    /// away; scrolling back to the end or a new token follows again.
+    hold: Value,
     anchor_start: bool,
     compact: Option<bool>,
     away: bool,
@@ -5624,6 +5628,18 @@ impl SurfaceView {
             let anchor = metadata.and_then(|m| m["scrollAnchor"].as_str());
             let follows = anchor == Some("end");
             let starts = anchor == Some("start");
+            if follows {
+                let hold = metadata.map_or(Value::Null, |m| m["scrollHold"].clone());
+                let mut follow = self.follow.borrow_mut();
+                if let Some(f) = follow.get_mut(&id)
+                    && f.hold != hold
+                {
+                    if !hold.is_null() {
+                        f.away = true;
+                    }
+                    f.hold = hold;
+                }
+            }
             let user_away = self
                 .follow
                 .borrow()
@@ -5651,6 +5667,7 @@ impl SurfaceView {
                 let f = follow.entry(id).or_insert_with(|| Follow {
                     token: token.clone(),
                     range: range.clone(),
+                    hold: metadata.map_or(Value::Null, |m| m["scrollHold"].clone()),
                     ..Follow::default()
                 });
                 if f.range != range {
