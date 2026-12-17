@@ -27,20 +27,37 @@ pub(crate) async fn take_fence(host: &Host, executor: &gpui::BackgroundExecutor)
 /// selects (the composer's Select part of the screen).
 static STILLS: std::sync::OnceLock<Arc<Mutex<Automation>>> = std::sync::OnceLock::new();
 static COMPLETION_HOST: std::sync::OnceLock<Arc<Host>> = std::sync::OnceLock::new();
-/// A PNG of `project`'s composition at `time`, at most `width` pixels wide,
-/// rendered as the agent's render_frames renders. Off the main thread.
-pub fn still(project: &str, time: f64, width: u32) -> std::result::Result<Vec<u8>, String> {
+/// PNGs of `project`'s composition at each of `times`, in order, at most
+/// `width` pixels wide, rendered as the agent's render_frames renders, off
+/// the main thread. One render serves them all: the engine freezes the
+/// project and opens each source once. Times the renderer would fold
+/// together (the same frame) render one by one.
+pub fn stills(project: &str, times: &[f64], width: u32) -> std::result::Result<Vec<Vec<u8>>, String> {
     use base64::Engine;
     let automation = STILLS.get().ok_or("Frame capture isn't ready yet.")?;
-    let out = automation
-        .lock()
-        .map_err(|_| "Frame capture is unavailable.".to_owned())?
-        .render(project, &serde_json::json!({"times": [time], "width": width}))
-        .map_err(|e| e.to_string())?;
-    let image = out.images.first().ok_or("The frame couldn't be rendered.")?;
-    base64::engine::general_purpose::STANDARD
-        .decode(&image.data)
-        .map_err(|e| e.to_string())
+    let render = |times: &[f64]| {
+        automation
+            .lock()
+            .map_err(|_| "Frame capture is unavailable.".to_owned())?
+            .render(project, &serde_json::json!({"times": times, "width": width}))
+            .map_err(|e| e.to_string())
+    };
+    let decode = |data: &str| {
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|e| e.to_string())
+    };
+    let out = render(times)?;
+    if out.images.len() == times.len() {
+        return out.images.iter().map(|image| decode(&image.data)).collect();
+    }
+    times
+        .iter()
+        .map(|t| {
+            let out = render(std::slice::from_ref(t))?;
+            decode(&out.images.first().ok_or("The frame couldn't be rendered.")?.data)
+        })
+        .collect()
 }
 
 pub(crate) fn aero_launcher() -> pm_agents::aero::Launcher {

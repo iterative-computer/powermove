@@ -3024,6 +3024,20 @@ fn side_group_heights(
             }
         })
         .collect();
+    // Beside the Agent, Properties is no taller than what it shows: a saved
+    // share past its content would be blank space the Agent's conversation
+    // could use. Longer fields keep the share and scroll inside it.
+    if groups.iter().any(|g| !g.collapsed && is_agent_panel(g.active())) {
+        for (g, h) in groups.iter().zip(&mut heights) {
+            if !g.collapsed
+                && g.size.is_none()
+                && is_properties(g.active())
+                && let Some(content) = natural.get(g.active()).copied().filter(|c| c.is_finite() && *c > 0.)
+            {
+                *h = h.min(content.max(side_group_resize_floor(g, t, Some(content))));
+            }
+        }
+    }
     // Properties follows its content while another open panel shares the
     // column; its saved splitter height also takes precedence over spare space.
     let fills_column = |g: &Group| !g.collapsed && g.size.is_none() && !is_properties(g.active());
@@ -3075,6 +3089,34 @@ fn side_group_heights(
             over -= take;
         }
         let _ = over;
+    }
+    // A column holding the Agent keeps its composer in view: what still
+    // overflows comes out of Properties (which scrolls its own fields) and
+    // of splitter shares, down to the heights they can be resized to, before
+    // the column scrolls. A fixed size, and a finite panel's controls, stay.
+    if let Some(agent) = groups.iter().position(|g| !g.collapsed && is_agent_panel(g.active())) {
+        let over = heights.iter().sum::<f32>() - available;
+        if over > 0. {
+            let slacks: Vec<f32> = groups
+                .iter()
+                .zip(&heights)
+                .enumerate()
+                .map(|(i, (g, &h))| {
+                    let soft = is_properties(g.active()) || bases.contains_key(&g.tabs[0]);
+                    if i == agent || g.collapsed || g.size.is_some() || !soft {
+                        return 0.;
+                    }
+                    (h - side_group_resize_floor(g, t, natural.get(g.active()).copied())).max(0.)
+                })
+                .collect();
+            let total: f32 = slacks.iter().sum();
+            if total > 0. {
+                let take = over.min(total);
+                for (h, slack) in heights.iter_mut().zip(&slacks) {
+                    *h -= *slack * take / total;
+                }
+            }
+        }
     }
 
     let mut extra = (available - heights.iter().sum::<f32>()).max(0.);
@@ -3188,6 +3230,67 @@ fn a_column_showing_the_agent_scrolls_instead_of_crushing_panels() {
     assert_eq!(h[2], 220.);
     assert_eq!(h[3], 240.);
     assert_eq!(h[4], 330.);
+}
+
+#[cfg(test)]
+#[test]
+fn the_agents_composer_stays_in_a_short_windows_column() {
+    let t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+    let group = |tabs: &[&str], size: Option<f32>| Group {
+        tabs: tabs.iter().map(|id| (*id).to_owned()).collect(),
+        active: 0,
+        collapsed: false,
+        size,
+    };
+    // Design's right column in a 900 pt window, and a 13" screen's
+    // shorter one: Properties above the Agent and its draft.
+    let groups = [group(&["inspector", "fxbrowser", "easing"], None), group(&["agent"], Some(280.))];
+    for (window, viewport) in [(900., 568.), (800., 468.)] {
+        let agent = t.agent_panel_minimum_height() + 40.;
+        let natural = BTreeMap::from([("inspector".to_owned(), 355.), ("agent".to_owned(), agent)]);
+        let h = side_group_heights(&groups, viewport, window, &t, &natural, &BTreeMap::new());
+        assert!(h.iter().sum::<f32>() + t.metrics.dock_gap <= viewport + 0.5, "{window}: {h:?}");
+        assert!(h[1] >= agent.max(280.) - 0.5, "{window}: {h:?}");
+        assert!(h[0] >= 150. - 0.5, "{window}: {h:?}");
+        // Splitter shares are soft too: a dragged Properties gives way as
+        // the draft grows.
+        let bases = BTreeMap::from([("inspector".to_owned(), 300.), ("agent".to_owned(), 260.)]);
+        let tall = BTreeMap::from([("inspector".to_owned(), 355.), ("agent".to_owned(), agent + 60.)]);
+        let groups = [group(&["inspector", "fxbrowser", "easing"], None), group(&["agent"], None)];
+        let h = side_group_heights(&groups, viewport, window, &t, &tall, &bases);
+        assert!(h.iter().sum::<f32>() + t.metrics.dock_gap <= viewport + 0.5, "{window}: {h:?}");
+        assert!(h[1] >= agent + 60. - 0.5, "{window}: {h:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn properties_beside_the_agent_is_no_taller_than_its_fields() {
+    let t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+    let group = |tabs: &[&str], size: Option<f32>| Group {
+        tabs: tabs.iter().map(|id| (*id).to_owned()).collect(),
+        active: 0,
+        collapsed: false,
+        size,
+    };
+    // Design's saved right column: a Properties share and a sized Agent.
+    let groups = [group(&["inspector", "fxbrowser", "easing"], None), group(&["agent"], Some(344.6))];
+    let bases = BTreeMap::from([("inspector".to_owned(), 512.4)]);
+    let viewport = 816.;
+    let agent = t.agent_panel_minimum_height();
+    // No layer selected: the composition's few fields, and the Agent takes
+    // the rest of the column.
+    let idle = BTreeMap::from([("inspector".to_owned(), 240.), ("agent".to_owned(), agent)]);
+    let h = side_group_heights(&groups, viewport, 900., &t, &idle, &bases);
+    assert_eq!(h[0], 240., "{h:?}");
+    assert!((h.iter().sum::<f32>() + t.metrics.dock_gap - viewport).abs() < 0.5, "{h:?}");
+    // A layer's long fields keep the share, scroll inside it, and the
+    // Agent keeps its room.
+    let long = BTreeMap::from([("inspector".to_owned(), 1400.), ("agent".to_owned(), agent)]);
+    let h = side_group_heights(&groups, viewport, 900., &t, &long, &bases);
+    assert!(h[0] <= 512.4 && h[0] >= 150., "{h:?}");
+    assert!(h[1] >= 344.6 - 0.5, "{h:?}");
+    assert!(h.iter().sum::<f32>() + t.metrics.dock_gap <= viewport + 0.5, "{h:?}");
 }
 
 #[cfg(test)]

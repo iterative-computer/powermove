@@ -1170,13 +1170,17 @@ fn missing_runtime_reports_no_connection_and_keeps_the_draft() {
     let mut environment = environment(root.path(), "reply");
     environment.resources = None;
     let mut panel = Agent::mount(&actor, environment);
-    let accounts = panel.panels.broker.agent.clone();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while accounts.connection(Provider::Chatgpt).0 == "checking" {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert!(panel.text().contains("Connect ChatGPT"));
+    panel.account_checks_finished();
+    // With Codex's runtime missing the composer starts on the signed-in
+    // fake Claude Code (`default_provider`); ChatGPT is chosen to see it.
+    panel.text();
+    panel.type_text("Keep this");
+    panel.choose("agent-model", "provider:chatgpt");
+    let text = panel.text();
+    assert!(text.contains("Connect ChatGPT"), "{text}");
+    let agent = panel.agent();
+    let thread = thread_id(&agent);
+    assert_eq!(agent.lock().unwrap().panel.session(&thread).unwrap().draft.text(), "Keep this");
     panel.panels.close();
 }
 #[test]
@@ -1597,8 +1601,13 @@ fn a_quiet_run_still_republishes_its_working_time() {
     panel.choose("agent-access", "editor");
     panel.send("Make the headline");
     panel.wait(|s| !s.runs.is_empty());
-    // The original's timer copy: "Working for 0s".
-    assert!(panel.text().contains("Working for 0s"));
+    // The turn's one clock is the status pill's (PMV-11): a run that has
+    // said nothing yet is still starting, and takes the clock after 3s.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !panel.text().contains("Starting · 3s") {
+        assert!(Instant::now() < deadline, "{}", panel.text());
+        thread::sleep(Duration::from_millis(50));
+    }
     // The held run sends nothing; only the clock moves.
     let before = panel.revision();
     thread::sleep(Duration::from_millis(2300));
@@ -1610,6 +1619,34 @@ fn a_quiet_run_still_republishes_its_working_time() {
     );
     panel.click("agent-stop");
     panel.wait(idle);
+    panel.panels.close();
+}
+#[test]
+fn a_docked_panel_at_its_minimum_width_republishes_its_narrowest_composer() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    panel.text();
+    let has_approvals = |panel: &mut Agent| {
+        panel
+            .surface()
+            .surface
+            .nodes()
+            .values()
+            .any(|n| n.props.get("id").and_then(Value::as_str) == Some("agent-access"))
+    };
+    assert!(has_approvals(&mut panel), "a wide dock shows Approvals");
+    // The app's fact once the dock is narrower than the composer's full row.
+    panel.panels.update_facts(json!({"agentAtMinimumDockWidth": true}));
+    panel.text();
+    assert!(!has_approvals(&mut panel), "at its minimum width Approvals steps out");
+    // A popover keeps its own width whatever the dock's.
+    panel.panels.update_facts(json!({"agentAtMinimumDockWidth": true, "agentPopover": true}));
+    panel.text();
+    assert!(has_approvals(&mut panel), "the popover is never at the dock's minimum");
+    panel.panels.update_facts(json!({"agentAtMinimumDockWidth": false, "agentPopover": false}));
+    panel.text();
+    assert!(has_approvals(&mut panel), "wide again");
     panel.panels.close();
 }
 #[test]
@@ -2994,7 +3031,16 @@ fn send_latency_status_never_waits_for_provider_or_storage_locks() {
         worst.as_secs_f64() * 1000.
     );
     assert!(worst < Duration::from_millis(8));
-    panel.click("agent-stop");
+    // With words in the composer the send slot steers; ⌘. still stops.
+    panel.press(
+        "agent-composer-text",
+        "keydown",
+        EventDetail {
+            key: Some(".".into()),
+            meta_key: Some(true),
+            ..Default::default()
+        },
+    );
     panel.wait(idle);
 }
 

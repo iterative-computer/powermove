@@ -911,8 +911,15 @@ impl Backend {
             if !review.is_null() {
                 snapshot["cutReview"] = review;
             }
+            snapshot["context"] = crate::agent_context::composer_context(&published);
         }
         let session = panel.session(active).map_err(|e| format!("{e:?}"))?;
+        // What each of this thread's turns changed: its Changes card.
+        snapshot["changes"] = json!(pm_panel_agentpanel::changes::publish(
+            &self.native.facts["agentChanges"],
+            panel.project(),
+            session.conversation.values(),
+        ));
         let (connection, reason) = self.native.agent_link.connection(provider);
         let signed_out = connection == "unavailable" && self.native.agent_link.signed_out(provider);
         // A sign-in waiting on the browser offers its page again; one that
@@ -993,7 +1000,7 @@ impl Backend {
             "docked"
         };
         Ok(
-            json!({"generation":self.identity.generation,"sequence":sequence,"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"signInPage":sign_in_page,"signInFailure":sign_in_failure,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":false,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
+            json!({"generation":self.identity.generation,"sequence":sequence,"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"signInPage":sign_in_page,"signInFailure":sign_in_failure,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":presentation == "docked" && self.native.facts["agentAtMinimumDockWidth"] == true,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
         )
     }
     pub(crate) fn settings_snapshot(&mut self) -> Result<Value, String> {
@@ -2871,6 +2878,29 @@ impl Backend {
                             .push(("agent.cut".into(), action.clone()));
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
+                    if pm_panel_agentpanel::changes::Action::is_change(
+                        action["type"].as_str().unwrap_or_default(),
+                    ) {
+                        // A Changes card: the window plays, compares, undoes
+                        // or points at what the card it was shown lists.
+                        let cards = pm_panel_agentpanel::changes::publish(
+                            &self.native.facts["agentChanges"],
+                            state.panel.project(),
+                            state
+                                .panel
+                                .session(&thread)
+                                .map_err(|e| format!("{e:?}"))?
+                                .conversation
+                                .values(),
+                        );
+                        let change = pm_panel_agentpanel::changes::Action::read(action, &cards)
+                            .map_err(|e| format!("{e:?}"))?;
+                        drop(state);
+                        self.native
+                            .platform
+                            .push(("agent.changes".into(), change.to_json()));
+                        return Ok(NativeCommand::Value(self.agent_snapshot()?));
+                    }
                     if action["type"] == "openMedia" {
                         // Only a file or address one of this thread's replies
                         // (archived conversation or live active-run trace) names.
@@ -3066,6 +3096,14 @@ impl Backend {
                         && let Some(text) = action["text"].as_str()
                     {
                         link.typed(&thread, text);
+                        // Aero's session looks with its own tool: nothing to take ahead.
+                        if state
+                            .panel
+                            .session(&thread)
+                            .is_ok_and(|s| s.settings.provider != pm_agents::Provider::Aero)
+                        {
+                            link.look_ahead(&self.kernel, state.panel.project(), text);
+                        }
                     }
                     if sending {
                         link.reset_rows(&thread);

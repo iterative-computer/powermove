@@ -46,6 +46,10 @@ pub struct Host {
 pub struct RecentTurn {
     pub writers: Vec<(pm_kernel::Writer, String)>,
 }
+/// How many finished built-in runs keep their writers for a Changes card.
+const KEPT_RUNS: usize = 16;
+/// How many Undo and Redo steps of one run's card are followed.
+const KEPT_FRAMES: usize = 32;
 #[derive(Default)]
 struct ProjectTurns {
     document: u64,
@@ -54,6 +58,41 @@ struct ProjectTurns {
     external: RecentTurn,
     show_builtin: bool,
     builtin_working: bool,
+    /// Finished built-in runs, oldest first, with the writers whose steps
+    /// still hold their edits.
+    runs: Vec<(String, RecentTurn)>,
+    /// Runs taken back by Undo: the writer of the Undo step and its label.
+    undone: Vec<(String, pm_kernel::Writer, String)>,
+    /// Each run its Changes card took back or redid, oldest first: the
+    /// steps that decide how it stands ([`Frame`]).
+    frames: Vec<(String, Vec<Frame>)>,
+    /// How deep history was when each run ended (`HistorySummary::applied`).
+    depths: Vec<(String, usize)>,
+    /// Every run's writers in the order each first changed the document.
+    order: Vec<(String, pm_kernel::Writer)>,
+}
+/// One step deciding how a run stands while that step holds in history:
+/// the run's own edits (applied), the Undo that took them back (not
+/// applied), or the Redo that undid that Undo (applied). Ordinary Undo and
+/// Redo move which of them holds.
+#[derive(Clone, Debug)]
+struct Frame {
+    writers: Vec<(pm_kernel::Writer, String)>,
+    applied: bool,
+    /// How deep history was with this step applied: ordinary Undo and Redo
+    /// move history's depth past it. `None`: not known.
+    depth: Option<usize>,
+    /// Its step's label in history (empty for the run's own edits).
+    step: String,
+}
+/// One of a run's frames ([`Host::run_frames`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunFrame {
+    pub writers: Vec<pm_kernel::Writer>,
+    pub applied: bool,
+    pub depth: Option<usize>,
+    /// Its step's label in history (a card's Undo or Redo step).
+    pub label: String,
 }
 #[derive(Clone, Default)]
 pub struct ProjectExtensions {
@@ -70,10 +109,59 @@ impl ProjectTurns {
     }
 
     fn begin_builtin(&mut self, run: &str) {
+        if let Some(previous) = self.builtin_run.take()
+            && !self.builtin.writers.is_empty()
+        {
+            self.runs.retain(|(id, _)| *id != previous);
+            self.runs.push((previous, std::mem::take(&mut self.builtin)));
+            let over = self.runs.len().saturating_sub(KEPT_RUNS);
+            self.runs.drain(..over);
+        }
         self.builtin_run = Some(run.into());
         self.builtin = RecentTurn::default();
         self.builtin_working = true;
         self.show_builtin = true;
+    }
+
+    /// The writers whose steps hold run `run`'s edits now.
+    fn writers_of(&self, run: &str) -> Vec<(pm_kernel::Writer, String)> {
+        if self.builtin_run.as_deref() == Some(run) {
+            return self.builtin.writers.clone();
+        }
+        self.runs
+            .iter()
+            .find(|(id, _)| id == run)
+            .map(|(_, turn)| turn.writers.clone())
+            .unwrap_or_default()
+    }
+
+    /// Adds `frame` on top of run `run`'s frames; its first frame is its
+    /// own edits (`own`).
+    fn push_frame(&mut self, run: &str, own: Vec<(pm_kernel::Writer, String)>, frame: Frame) {
+        let at = match self.frames.iter().position(|(id, _)| id == run) {
+            Some(at) => at,
+            None => {
+                let depth = self.depths.iter().find(|(id, _)| id == run).map(|(_, d)| *d);
+                self.frames.push((run.into(), vec![Frame { writers: own, applied: true, depth, step: String::new() }]));
+                let over = self.frames.len().saturating_sub(KEPT_RUNS);
+                self.frames.drain(..over);
+                self.frames.len() - 1
+            }
+        };
+        let frames = &mut self.frames[at].1;
+        frames.push(frame);
+        let over = frames.len().saturating_sub(KEPT_FRAMES);
+        frames.drain(1..1 + over);
+    }
+
+    fn set_writers(&mut self, run: &str, writers: Vec<(pm_kernel::Writer, String)>) {
+        if self.builtin_run.as_deref() == Some(run) {
+            self.builtin.writers = writers;
+        } else if let Some((_, turn)) = self.runs.iter_mut().find(|(id, _)| id == run) {
+            turn.writers = writers;
+        } else if !writers.is_empty() {
+            self.runs.push((run.into(), RecentTurn { writers }));
+        }
     }
 }
 
@@ -233,12 +321,27 @@ impl Host {
                 // An app-wide run can open its project after it starts.
                 turns.begin_builtin(run);
             }
-            if turns.builtin_run.as_deref() == Some(run) {
-                if let Some((_, title)) = turns.builtin.writers.iter_mut().find(|(w, _)| *w == writer) {
-                    *title = label.into();
-                } else {
-                    turns.builtin.writers.push((writer, label.into()));
-                }
+            // A run still writing after a later one began (a background
+            // thread's) keeps its own writers.
+            let turn = if turns.builtin_run.as_deref() == Some(run) {
+                &mut turns.builtin
+            } else if let Some(at) = turns.runs.iter().position(|(id, _)| id == run) {
+                &mut turns.runs[at].1
+            } else {
+                turns.runs.push((run.into(), RecentTurn::default()));
+                let over = turns.runs.len().saturating_sub(KEPT_RUNS);
+                turns.runs.drain(..over);
+                &mut turns.runs.last_mut().expect("just pushed").1
+            };
+            if let Some((_, title)) = turn.writers.iter_mut().find(|(w, _)| *w == writer) {
+                *title = label.into();
+            } else {
+                turn.writers.push((writer, label.into()));
+            }
+            if !turns.order.iter().any(|(_, w)| *w == writer) {
+                turns.order.push((run.into(), writer));
+                let over = turns.order.len().saturating_sub(KEPT_RUNS * 8);
+                turns.order.drain(..over);
             }
         } else {
             turns.external.writers = vec![(writer, label.into())];
@@ -263,6 +366,185 @@ impl Host {
         {
             turns.builtin.writers.retain(|(owner, _)| *owner != writer);
             turns.external.writers.retain(|(owner, _)| *owner != writer);
+            for (_, turn) in &mut turns.runs {
+                turn.writers.retain(|(owner, _)| *owner != writer);
+            }
+        }
+    }
+
+    /// Every built-in run's writers on `document`, in the order each first
+    /// changed it.
+    pub fn writer_order(&self, project: &str, document: u64) -> Vec<(String, pm_kernel::Writer)> {
+        let recent = self.recent_turn.lock().unwrap();
+        recent
+            .get(project)
+            .filter(|turns| turns.document == document)
+            .map(|turns| turns.order.clone())
+            .unwrap_or_default()
+    }
+
+    /// The built-in run the latest turn is, when the latest turn is one.
+    pub fn latest_builtin_run(&self, project: &str, document: u64) -> Option<String> {
+        let recent = self.recent_turn.lock().unwrap();
+        let turns = recent.get(project).filter(|turns| turns.document == document)?;
+        turns.show_builtin.then(|| turns.builtin_run.clone()).flatten()
+    }
+
+    /// The writers whose steps still hold built-in run `run`'s edits on
+    /// `document`, with their labels: the running or latest run, or one of
+    /// the last finished ones.
+    pub fn run_turn(&self, project: &str, document: u64, run: &str) -> Option<RecentTurn> {
+        let recent = self.recent_turn.lock().unwrap();
+        let turns = recent.get(project).filter(|turns| turns.document == document)?;
+        let turn = if turns.builtin_run.as_deref() == Some(run) {
+            Some(&turns.builtin)
+        } else {
+            turns.runs.iter().find(|(id, _)| id == run).map(|(_, turn)| turn)
+        };
+        turn.filter(|turn| !turn.writers.is_empty()).cloned()
+    }
+
+    /// Run `run` was undone by `writer`'s step (`label`): its own writers
+    /// are retired and its Redo undoes that step.
+    pub fn turn_undone(
+        &self,
+        project: &str,
+        document: u64,
+        run: &str,
+        writer: pm_kernel::Writer,
+        label: &str,
+    ) {
+        let mut recent = self.recent_turn.lock().unwrap();
+        let Some(turns) = recent.get_mut(project).filter(|t| t.document == document) else {
+            return;
+        };
+        let own = turns.writers_of(run);
+        let depth = self.kernel.published(project).map(|p| p.history.applied);
+        let step = format!("Undo Agent · {label}");
+        turns.push_frame(run, own, Frame { writers: vec![(writer, label.into())], applied: false, depth, step });
+        if turns.builtin_run.as_deref() == Some(run) {
+            turns.builtin.writers.clear();
+        }
+        for (id, turn) in &mut turns.runs {
+            if id == run {
+                turn.writers.clear();
+            }
+        }
+        turns.undone.retain(|(id, _, _)| id != run);
+        turns.undone.push((run.into(), writer, label.into()));
+        let over = turns.undone.len().saturating_sub(KEPT_RUNS);
+        turns.undone.drain(..over);
+    }
+
+    /// The Undo step that took run `run` back, while its Redo can undo it.
+    pub fn run_undone(
+        &self,
+        project: &str,
+        document: u64,
+        run: &str,
+    ) -> Option<(pm_kernel::Writer, String)> {
+        let recent = self.recent_turn.lock().unwrap();
+        let turns = recent.get(project).filter(|turns| turns.document == document)?;
+        turns
+            .undone
+            .iter()
+            .find(|(id, _, _)| id == run)
+            .map(|(_, writer, label)| (*writer, label.clone()))
+    }
+
+    /// The steps that decide how run `run` stands, newest first: each
+    /// step's writers and whether the run's edits are in the project while
+    /// it holds. A run its card never took back has one, its own edits.
+    pub fn run_frames(&self, project: &str, document: u64, run: &str) -> Vec<RunFrame> {
+        let recent = self.recent_turn.lock().unwrap();
+        let Some(turns) = recent.get(project).filter(|turns| turns.document == document) else {
+            return vec![];
+        };
+        let view = |frame: &Frame| RunFrame {
+            writers: frame.writers.iter().map(|(w, _)| *w).collect(),
+            applied: frame.applied,
+            depth: frame.depth,
+            label: frame.step.clone(),
+        };
+        match turns.frames.iter().find(|(id, _)| id == run) {
+            Some((_, frames)) => frames.iter().rev().map(view).collect(),
+            None => {
+                let own = turns.writers_of(run);
+                if own.is_empty() {
+                    return vec![];
+                }
+                let depth = turns.depths.iter().find(|(id, _)| id == run).map(|(_, d)| *d);
+                vec![view(&Frame { writers: own, applied: true, depth, step: String::new() })]
+            }
+        }
+    }
+
+    /// How deep history was when run `run` ended, for its card to follow
+    /// ordinary Undo and Redo past its steps.
+    pub fn note_run_depth(&self, project: &str, document: u64, run: &str, depth: usize) {
+        let mut recent = self.recent_turn.lock().unwrap();
+        let Some(turns) = recent.get_mut(project).filter(|t| t.document == document) else {
+            return;
+        };
+        turns.depths.retain(|(id, _)| id != run);
+        turns.depths.push((run.into(), depth));
+        let over = turns.depths.len().saturating_sub(KEPT_RUNS);
+        turns.depths.drain(..over);
+    }
+
+    /// Run `run` stands as its frame `at` (newest first, from
+    /// [`Self::run_frames`]) says, the newest whose step still holds: its
+    /// card's Undo then takes that frame's step back, or its Redo undoes it.
+    /// `None`: no step of it holds (ordinary Undo took its edits back),
+    /// and nothing changes.
+    pub fn settle_run(&self, project: &str, document: u64, run: &str, at: Option<usize>) {
+        let Some(at) = at else { return };
+        let mut recent = self.recent_turn.lock().unwrap();
+        let Some(turns) = recent.get_mut(project).filter(|t| t.document == document) else {
+            return;
+        };
+        let frame = match turns.frames.iter().find(|(id, _)| id == run) {
+            Some((_, frames)) => frames.iter().rev().nth(at).cloned(),
+            None => None,
+        };
+        let Some(frame) = frame else { return };
+        turns.undone.retain(|(id, _, _)| id != run);
+        if frame.applied {
+            turns.set_writers(run, frame.writers);
+        } else {
+            turns.set_writers(run, vec![]);
+            if let Some((writer, label)) = frame.writers.first().cloned() {
+                turns.undone.push((run.into(), writer, label));
+            }
+        }
+    }
+
+    /// Run `run` was redone by `writer`'s step: that writer now holds its
+    /// edits (the run's next Undo takes them back) and its Undo step is retired.
+    pub fn turn_redone(
+        &self,
+        project: &str,
+        document: u64,
+        run: &str,
+        writer: pm_kernel::Writer,
+        label: &str,
+    ) {
+        let mut recent = self.recent_turn.lock().unwrap();
+        let Some(turns) = recent.get_mut(project).filter(|t| t.document == document) else {
+            return;
+        };
+        let own = turns.writers_of(run);
+        let depth = self.kernel.published(project).map(|p| p.history.applied);
+        let step = format!("Redo Agent · {label}");
+        turns.push_frame(run, own, Frame { writers: vec![(writer, label.into())], applied: true, depth, step });
+        turns.undone.retain(|(id, _, _)| id != run);
+        let entry = (writer, label.to_owned());
+        if turns.builtin_run.as_deref() == Some(run) {
+            turns.builtin.writers = vec![entry];
+        } else if let Some((_, turn)) = turns.runs.iter_mut().find(|(id, _)| id == run) {
+            turn.writers = vec![entry];
+        } else {
+            turns.runs.push((run.into(), RecentTurn { writers: vec![entry] }));
         }
     }
     /// Pause gates the next tool admission on the MCP worker, never a

@@ -495,11 +495,13 @@ pub fn markers<'a>(frame: &Frame, review: &'a Review, looking: &Looking) -> Vec<
 }
 
 /// What the pointer has open: the ghost under it and the one a press opened
-/// (the frame is [`fold_at`] it).
+/// (the frame is [`fold_at`] it), and the layer a Changes card row points
+/// at from the Agent panel.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Looking {
     pub hover: Option<String>,
     pub open: Option<String>,
+    pub focus: Option<String>,
 }
 
 /// The review's ops over a prepared (joined, perhaps folded) frame: seams,
@@ -570,6 +572,20 @@ pub fn ops(
             dot.decorative = true;
             out.push(dot);
         }
+    }
+    // The layer a Changes card row points at: an accent ring on its strip.
+    if let Some(op) = looking.focus.as_deref().and_then(|id| clips.get(id)) {
+        let mut ring = Op::new(
+            format!("focus:{}", looking.focus.as_deref().unwrap_or_default()),
+            "ring",
+            op.bounds,
+            t.colors.accent,
+        );
+        ring.stroke = 2.;
+        ring.radius = op.radius;
+        ring.clip = op.clip;
+        ring.decorative = true;
+        out.push(ring);
     }
     // An open ghost: the room the frame was folded open by, with the removed
     // clip standing in it.
@@ -907,6 +923,29 @@ mod tests {
     }
 
     #[test]
+    fn a_changes_row_points_at_its_layer_with_an_accent_ring_and_nothing_else_moves() {
+        let (f, t) = frame();
+        let at_rest = ops(&f, &Review::default(), &Looking::default(), true, &t);
+        assert!(!at_rest.iter().any(|o| o.id.starts_with("focus:")));
+        let looking = Looking {
+            focus: Some("B".into()),
+            ..Default::default()
+        };
+        let ops = ops(&f, &Review::default(), &looking, true, &t);
+        let ring = ops.iter().find(|o| o.id == "focus:B").expect("ringed");
+        assert_eq!(ring.shape, "ring");
+        assert_eq!(ring.color, t.colors.accent);
+        assert_eq!(ring.bounds, bounds(&f, "B"), "on its strip, which stays where it was");
+        let gone = Looking {
+            focus: Some("gone".into()),
+            ..Default::default()
+        };
+        assert!(!super::ops(&f, &Review::default(), &gone, true, &t)
+            .iter()
+            .any(|o| o.id.starts_with("focus:")));
+    }
+
+    #[test]
     fn a_marker_stands_over_the_cut_and_opening_it_makes_room_for_the_removed_clip() {
         let (mut f, t) = frame();
         let mut r = review();
@@ -960,6 +999,7 @@ mod tests {
         let open = Looking {
             hover: None,
             open: Some("cut1".into()),
+            ..Default::default()
         };
         let ops = super::ops(&f, &r, &open, true, &t);
         let half = f.strip_gap / 2.;
@@ -1050,6 +1090,7 @@ mod tests {
             let looking = Looking {
                 hover: None,
                 open: Some(open.into()),
+                ..Default::default()
             };
             let ms = markers(&f, &r, &looking);
             assert_eq!(ms.len(), 2, "never splits when one of its cuts opens");
@@ -1111,7 +1152,7 @@ mod tests {
         let piece = f.ops.iter().find(|o| o.id == "clip:A").unwrap().clone();
         clear_names(&mut f, &r, &Looking::default());
         fold_at(&mut f, &r.ghosts[0]);
-        let open = Looking { hover: None, open: Some("short".into()) };
+        let open = Looking { hover: None, open: Some("short".into()), ..Default::default() };
         let ops = ops(&f, &r, &open, true, &t);
         let half = f.strip_gap / 2.;
         let slab = ops.iter().find(|o| o.id == "ghost-body:short").unwrap();

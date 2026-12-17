@@ -1274,6 +1274,7 @@ impl Controller {
     }
     pub fn request_close(&mut self, intent: Intent, cx: &mut Context<Self>) {
         crate::diag::line(serde_json::json!({"quit":"request_close", "intent":format!("{intent:?}"), "pending":self.close_pending}));
+        self.end_before_preview();
         if intent == Intent::Quit && cx.global::<QuitCoordinator>().terminating {
             // A quit signal (logout, shutdown, a script) never waits and never
             // asks: not for a sheet or question on screen, a save, an open,

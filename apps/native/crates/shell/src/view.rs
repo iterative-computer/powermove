@@ -7167,6 +7167,11 @@ impl Editor {
                 .filter(|id| !self.folded(id))
                 .collect();
             integration.shown_panels(&shown, cx);
+            let widths: Vec<(&str, f32)> = shown
+                .iter()
+                .filter_map(|id| self.panel_rect(id).map(|r| (*id, r.w)))
+                .collect();
+            integration.shown_widths(&widths, cx);
         }
         self.native_body_rects = native_panels.bodies.clone();
         #[cfg(test)]

@@ -11,12 +11,14 @@ import {
   inline,
   markdown,
   presentError,
+  keptBefore,
   modelDisplayName,
   rememberedNoteIds,
   scriptFailure,
   slashCopy,
   workDuration,
   workSummary,
+  lookedAt,
   threadName,
   nestedThreads,
   threadPath,
@@ -741,7 +743,7 @@ test("a script whose output was cut reads as what it did: a watch, its steps, it
     calls: 2,
   });
 });
-test("a stopped turn folds whole behind “Stopped after”", () => {
+test("a stopped turn folds whole behind “You stopped after”", () => {
   const trace = { id: "t", durationMs: 8_000, steering: false, stopped: true };
   const rows = [
     step("history:u", { role: "user", text: "Go" }),
@@ -751,13 +753,13 @@ test("a stopped turn folds whole behind “Stopped after”", () => {
   expect(list.map((e) => e.kind)).toEqual(["message", "work"]);
   const work = list[1]!;
   if (work.kind !== "work") throw new Error("work");
-  expect(work.label).toBe("Stopped after 8s");
+  expect(work.label).toBe("You stopped after 8s");
   expect(work.summary).toBe("Ran 1 command");
   // An error after it (a later send that failed) doesn't unsay the stop.
   const after = entries(
     withRows([...rows, step("history:e", { role: "assistant", error: true, text: "Overloaded" })]).snapshot,
   );
-  expect(after.find((e) => e.kind === "work")).toMatchObject({ label: "Stopped after 8s" });
+  expect(after.find((e) => e.kind === "work")).toMatchObject({ label: "You stopped after 8s", stopped: true });
 });
 test("folded, a turn keeps the person's steers in view, in order", () => {
   const trace = (id: string) => ({ id, durationMs: 9_000, steering: id !== "t3" });
@@ -1070,5 +1072,66 @@ test("a script still running reads as what it does: a watch watches, a note is k
   expect(keeping.title).toBe("Keeping a note");
   const editing = running();
   if (editing.kind !== "tools") throw new Error("tools");
-  expect(editing.title).toBe("Editing the composition");
+  // A script with no label and nothing to read says only that it works.
+  expect(editing.title).toBe("Working in the project");
+  const labelled = activity([step("s", { kind: "tool", toolName: "run_script", label: "Run script", detail: "Duck the guitar bed", status: "running" })])[0]!;
+  if (labelled.kind !== "tools") throw new Error("tools");
+  expect(labelled.title).toBe("Duck the guitar bed");
+});
+test("a script that changed nothing never reads as an edit, done or failed (PMV-11)", () => {
+  const looked = activity([step("s", { kind: "tool", toolName: "run_script", label: "Run script", status: "done", effects: { ok: true, changed: false, trace: [] } })])[0]!;
+  if (looked.kind !== "tools") throw new Error("tools");
+  expect(looked.details[0]!.verb).toBe("Inspected the project");
+  const failed = { kind: "tool", toolName: "run_script", label: "Run script", status: "error", output: FAILED_SCRIPT };
+  const row = activity([step("f", failed)])[0]!;
+  if (row.kind !== "tools") throw new Error("tools");
+  expect(row.details[0]!.verb).toBe("Couldn’t sample source frames");
+  expect(row.summary).toBe("Changed nothing");
+  expect(workSummary([failed])).toBe("Changed nothing · 1 didn’t finish");
+  expect(workSummary([{ kind: "tool", toolName: "apply_commands", status: "done", output: JSON.stringify({ changedLayerIds: ["a"] }) }, failed])).toBe("Edited 1 layer · 1 didn’t finish");
+});
+test("a list marker still waiting for its words is never an empty item (PMV-11)", () => {
+  expect(markdown("1. **Trim** it\n2. ").map((b) => b.kind)).toEqual(["li"]);
+  expect(markdown("Here:\n\n- one\n-").map((b) => b.kind)).toEqual(["p", "li"]);
+  expect(markdown("1. one\n2. two").length).toBe(2);
+});
+test("an error names who failed, and what the turn left in the project (PMV-11)", () => {
+  expect(presentError("stream disconnected before completion", "ChatGPT").title).toBe("ChatGPT stopped responding");
+  expect(presentError("stream disconnected before completion").title).toBe("Connection interrupted");
+  const tool = (id: string, detail: string, changed: boolean) => ({
+    id, commandId: id, chosen: {}, open: false,
+    value: { kind: "tool", toolName: "run_script", label: "Run script", detail, status: "done", effects: { ok: true, changed, trace: [] } },
+  }) as Row;
+  const rows: Row[] = [
+    { id: "u0", commandId: "", chosen: {}, open: false, value: { role: "user", text: "Earlier" } },
+    tool("old", "Graded the intro", true),
+    { id: "u1", commandId: "", chosen: {}, open: false, value: { role: "user", text: "Tighten it" } },
+    tool("a", "Read the timeline", false),
+    tool("b", "Trimmed the second attempt", true),
+    { id: "err", commandId: "", chosen: {}, open: false, value: { role: "assistant", error: true, text: "x" } },
+  ];
+  expect(keptBefore(rows, "err")).toEqual({ edits: 1, steps: 2, label: "Trimmed the second attempt" });
+  expect(keptBefore(rows.slice(0, 4).concat(rows.slice(5)), "err")).toEqual({ edits: 0, steps: 1, label: "" });
+  // The receipt says the edit in its own words.
+  expect(workSummary(rows.slice(3, 5).map((r) => r.value))).toBe("Read the timeline · trimmed the second attempt");
+});
+test("a fold of read-only scripts says what they looked at, in their own words (PMV-11)", () => {
+  const look = (detail: string) => ({ kind: "tool", toolName: "run_script", label: "Run script", detail, status: "done", effects: { ok: true, changed: false, trace: [] } });
+  const clips = [1, 2, 3, 4].map((n) => look(`Check clip ${n} of 12`));
+  expect(workSummary(clips)).toBe("Checked clips 1–4 of 12");
+  expect(workSummary([look("Check clip 5 of 12"), look("Check clip 8 of 12")])).toBe("Checked clips 5, 8 of 12");
+  expect(lookedAt(["Sample frame 3", "Sample frame 4"])).toBe("Sampled frames 3–4");
+  expect(lookedAt(["Clip 1 of 3", "Clip 2 of 3"])).toBe("Clips 1–2 of 3");
+  expect(workSummary([look("Read the timeline"), look("Find the handoff")])).toBe("Read the timeline · found the handoff");
+  expect(workSummary([look("Read the timeline"), look("Find the handoff"), look("Measure the music")])).toBe("Read the timeline and 2 more");
+  // An unlabelled look still says it inspected the project.
+  expect(workSummary([look("")])).toBe("Inspected the project");
+  // Done is done: one look, or a mixed few, read in the past as well.
+  expect(lookedAt(["Check clip 1 of 12", "Check clip 1 of 12"])).toBe("Checked clip 1 of 12");
+  expect(workSummary([look("Check clip 3 of 12")])).toBe("Checked clip 3 of 12");
+  expect(lookedAt(["Check clip 1 of 12", "Measure the music", "Sample frame 4"])).toBe("Checked clip 1 of 12 and 2 more");
+});
+test("a provider under high demand reads as busy, by name (PMV-11)", () => {
+  const p = presentError("We’re currently experiencing high demand, which may cause temporary errors. (request id req_7f3a91)", "ChatGPT");
+  expect(p.title).toBe("ChatGPT is busy right now");
 });

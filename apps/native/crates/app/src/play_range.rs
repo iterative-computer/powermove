@@ -274,6 +274,7 @@ impl Controller {
         sample: &pm_engine_service::PlaybackTick,
     ) -> bool {
         self.watch_cut_preview();
+        self.watch_changes_pass(sample.running);
         if !sample.running {
             if self.playback.armed || self.playback.stop.is_some() {
                 self.end_run();
@@ -294,6 +295,7 @@ impl Controller {
         {
             self.transport(TransportCommand::Pause);
             self.seek(stop);
+            self.changes_passage_done();
             return self.playing();
         }
         sample.playing

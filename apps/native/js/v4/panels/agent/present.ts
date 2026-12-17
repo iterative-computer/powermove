@@ -226,7 +226,7 @@ const isScriptTool = (toolName: unknown) =>
 function runningScript(intent: unknown): string {
   if (intent === "watch") return "Watching footage";
   if (intent === "note") return "Keeping a note";
-  return "Editing the composition";
+  return "Working in the project";
 }
 /** Powermove's own tool, by its own name: Codex and Aero name it bare,
  * Claude Code and compatible clients `mcp__powermove__<name>`, exactly. A
@@ -395,6 +395,10 @@ export function workSummary(
   const layers = new Set<string>();
   const recovered = recoveredToolIndices(steps);
   let failed = 0;
+  let untouchedFailures = 0;
+  const scriptEdits: string[] = [];
+  // Scripts that only looked, in their own words ("Check clip 3 of 12").
+  const looks: string[] = [];
   // Each note's net change over the turn: kept, then dropped again, is
   // nothing; changed without being kept here is an update.
   const notes = new Map<string, { added: boolean; updated: boolean; removed: boolean }>();
@@ -409,6 +413,21 @@ export function workSummary(
     // looked, and a memory call names the note it kept or dropped.
     const effects = callEffects(v);
     const memory = Array.isArray(effects.memory) ? effects.memory.map(obj) : [];
+    // A script that failed before it changed anything did nothing but fail.
+    if (v.status === "error" && isScriptTool(v.toolName) && untouched(v)) {
+      untouchedFailures++;
+      continue;
+    }
+    // A script that edited the project in its own words says them.
+    const own = str(v.detail).trim();
+    if (
+      v.status !== "error" && isScriptTool(v.toolName) && effects.changed === true &&
+      !memory.length && own && !looksLikeScript(own)
+    ) {
+      if (!scriptEdits.length) counts.set("script edits", 0);
+      scriptEdits.push(own);
+      continue;
+    }
     const quiet =
       v.status !== "error" &&
       (isScriptTool(v.toolName)
@@ -427,6 +446,12 @@ export function workSummary(
       Array.isArray(effects.trace) &&
       effects.trace.some((s) => obj(s).op === "script.watch" && obj(s).ok !== false);
     const said = [...(memory.length ? ["memory"] : []), ...(watched ? ["watched footage"] : [])];
+    // A look the script named says what it looked at, not "inspected".
+    if (quiet && !said.length && isScriptTool(v.toolName) && own && !looksLikeScript(own)) {
+      if (!looks.length) counts.set("looks", 0);
+      looks.push(own);
+      continue;
+    }
     const keys = !quiet
       ? []
       : said.length
@@ -463,6 +488,12 @@ export function workSummary(
         const f = files.size || n;
         return f === 1 ? "edited 1 file" : `edited ${f} files`;
       }
+      case "looks":
+        return lookedAt(looks).replace(/^./, (c) => c.toLowerCase());
+      case "script edits":
+        return scriptEdits.length === 1
+          ? scriptEdits[0]!.replace(/^./, (c) => c.toLowerCase())
+          : `made ${scriptEdits.length} edits`;
       case "composition":
         return layers.size === 0
           ? "edited the composition"
@@ -496,10 +527,54 @@ export function workSummary(
         return key;
     }
   });
+  if (!parts.some(Boolean) && untouchedFailures) parts.push("changed nothing");
   if (failed && failures) parts.push(`${failed} didn’t finish`);
   return capital(parts.filter(Boolean).join(" · "));
 }
 
+/** Verbs a look's label starts with, as the finished group says them. */
+const LOOKED: Record<string, string> = {
+  check: "checked", inspect: "inspected", read: "read", review: "reviewed", scan: "scanned",
+  measure: "measured", compare: "compared", render: "rendered", sample: "sampled", find: "found",
+  list: "listed", preview: "previewed", verify: "verified", probe: "probed", view: "viewed",
+  look: "looked", count: "counted", analyze: "analyzed", test: "tested", load: "loaded", open: "opened",
+};
+/**
+ * What a run of read-only scripts looked at, in their own words: one says
+ * itself; a series that differs only in one number reads as what was done
+ * across its range ("Check clip 1 of 12" … "Check clip 4 of 12": "Checked
+ * clips 1–4 of 12"); others read as the first and how many more. The work
+ * is done, so a known verb always reads in the past ("Checked clip 3 of 12").
+ */
+export function lookedAt(labels: string[]): string {
+  const unique = [...new Set(labels)];
+  const done = (label: string) =>
+    label.replace(/^([A-Za-z]+)/, (verb) => {
+      const past = LOOKED[verb.toLowerCase()];
+      return past ? (verb[0] === verb[0]!.toUpperCase() ? past[0]!.toUpperCase() + past.slice(1) : past) : verb;
+    });
+  if (unique.length <= 1) return done(unique[0] ?? "");
+  const NUMBER = /\d+/;
+  const shape = (l: string) => l.replace(NUMBER, "#");
+  const numbers = unique.map((l) => Number(l.match(NUMBER)?.[0]));
+  if (unique.every((l) => NUMBER.test(l) && shape(l) === shape(unique[0]!))) {
+    const lo = Math.min(...numbers);
+    const hi = Math.max(...numbers);
+    const run = hi - lo + 1 === numbers.length;
+    // The thing counted, many of it: "clip #" reads "clips #".
+    const many = done(shape(unique[0]!)).replace(/\b([A-Za-z]+) #/, (_, noun: string) =>
+      `${/s$/i.test(noun) ? noun : /[^aeiou]y$/i.test(noun) ? `${noun.slice(0, -1)}ies` : `${noun}s`} #`);
+    return many.replace("#", run ? `${lo}–${hi}` : numbers.join(", "));
+  }
+  return unique.length === 2
+    ? `${done(unique[0]!)} · ${done(unique[1]!).replace(/^./, (c) => c.toLowerCase())}`
+    : `${done(unique[0]!)} and ${unique.length - 1} more`;
+}
+
+/** A script's reply, or what its call kept whole, says it changed nothing. */
+function untouched(step: Obj): boolean {
+  return callEffects(step).changed === false || replyObject(str(step.output))?.changed === false;
+}
 /** What a call did (`trace::effects`); a Powermove script's row from
  * before reads its own reply. */
 function callEffects(step: Obj): Obj {
@@ -526,6 +601,35 @@ function onlyNotes(effects: Obj, memory: Obj[]): boolean {
     calls.length >= (num(effects.count) ?? calls.length) &&
     calls.every((call) => call.ok === false || NOTES_OR_READS.test(str(call.op) || str(call.tool)))
   );
+}
+/**
+ * What a turn that ended in an error left in the project: the edits it made
+ * before the error row (since the person's request), and the last one's
+ * own words. `steps` is 0 when the turn did no work at all.
+ */
+export function keptBefore(
+  rows: Row[],
+  errorRow: string,
+): { edits: number; steps: number; label: string } {
+  const at = rows.findIndex((r) => r.id === errorRow || (r.commandId && r.commandId === errorRow));
+  let edits = 0;
+  let steps = 0;
+  let label = "";
+  for (let i = (at < 0 ? rows.length : at) - 1; i >= 0; i--) {
+    const v = rows[i]!.value as Obj;
+    if (v.role === "user" && v.steering !== true) break;
+    if (v.kind !== "tool") continue;
+    steps++;
+    const script = isScriptTool(v.toolName);
+    const changed = script
+      ? callEffects(v).changed === true
+      : COMPOSITION_EDITS.test(short(v.toolName)) && v.status !== "error";
+    if (!changed) continue;
+    edits++;
+    const own = str(v.detail).trim();
+    if (!label && own && !looksLikeScript(own)) label = own;
+  }
+  return { edits, steps, label };
 }
 /** Powermove's edits of the composition, worded as layers, not files. */
 const COMPOSITION_EDITS = /^(apply_commands|edit_layer_strips|edit_3d)$/;
@@ -831,11 +935,15 @@ function groupedToolRow(work: Step[]): ToolsRow {
           rowVerb =
             v.status === "running"
               ? runningScript(v.scriptIntent)
-              : effects.lookup === true
-                ? "Read the pm API"
-                : effects.changed === false
-                  ? "Inspected the project"
-                  : "Edited the composition";
+              : v.status === "error"
+                ? failure?.call
+                  ? `Couldn’t ${failure.call.replace(/^./, (c) => c.toLowerCase())}`
+                  : "The script stopped"
+                : effects.lookup === true
+                  ? "Read the pm API"
+                  : untouched(v) || trace?.changed === false
+                    ? "Inspected the project"
+                    : "Edited the composition";
           rowLabel = rowVerb;
         } else if (!looksLikeScript(rowVerb)) {
           scriptIntents.push(rowVerb);
@@ -1009,6 +1117,8 @@ export type Entry =
       items: Message[];
       /** The person's own words during the turn (steers): shown while folded. */
       said: Message[];
+      /** The person stopped it. */
+      stopped?: boolean;
     }
   | { kind: "working"; key: string; label: string }
   /** What a finished turn kept in project memory, under its reply. */
@@ -1317,13 +1427,14 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
       label: grouped.stopped
         ? grouped.durationMs === undefined
           ? "Stopped"
-          : `Stopped after ${workDuration(grouped.durationMs)}`
+          : `You stopped after ${workDuration(grouped.durationMs)}`
         : grouped.durationMs === undefined
           ? "Work"
           : `Worked for ${workDuration(grouped.durationMs)}`,
       summary: workSummary(work, true, notes.length > 0),
       items: grouped.work,
       said: grouped.work.filter((m) => m.role === "user"),
+      ...(grouped.stopped ? { stopped: true } : {}),
     });
     grouped.reply.forEach(plain);
     if (notes.length) out.push({ kind: "kept", key: `kept-${list[start]!.key}`, notes, ids });
@@ -1414,7 +1525,11 @@ export function nameModels(text: string): string {
 /** The title of every sign-in failure; the card then offers a sign-in. */
 export const SIGN_IN_TITLE = "Sign-in needs attention";
 /** Diagnostics stay available; nobody has to decipher a transport log. */
-export function presentError(raw: string): ErrorPresentation {
+export function presentError(
+  raw: string,
+  /** Who answered (the provider's name), so the title says who failed. */
+  who?: string,
+): ErrorPresentation {
   const details = raw.trim();
   const text = nameModels(unwrap(details));
   const result = (title: string, message: string) => ({
@@ -1456,9 +1571,9 @@ export function presentError(raw: string): ErrorPresentation {
       "Couldn’t reopen the conversation",
       "Send your request again. If this continues, start a new conversation.",
     );
-  if (/rate.?limit|\b429\b|overloaded|usage limit/i.test(text))
+  if (/rate.?limit|\b429\b|\b503\b|overloaded|usage limit|high demand|over capacity/i.test(text))
     return result(
-      "Agent is temporarily unavailable",
+      who ? `${who} is busy right now` : "Agent is temporarily unavailable",
       "Wait a moment, then send your request again. Check your account if you’ve reached a usage limit.",
     );
   if (
@@ -1475,7 +1590,7 @@ export function presentError(raw: string): ErrorPresentation {
     );
   if (/too long|timed? out|timeout/i.test(text))
     return result(
-      "The request timed out",
+      who ? `${who} took too long to answer` : "The request timed out",
       "Check the current result before trying again; the agent may have completed part of the work.",
     );
   if (/ENOSPC|disk.{0,10}full|no space left/i.test(text))
@@ -1494,7 +1609,11 @@ export function presentError(raw: string): ErrorPresentation {
     )
   )
     return result(
-      "Connection interrupted",
+      who && /stream disconnected|ECONNRESET|connection.{0,30}closed/i.test(text)
+        ? `${who} stopped responding`
+        : who
+          ? `The connection to ${who} was interrupted`
+          : "Connection interrupted",
       "Check your internet connection, then try again.",
     );
   if (
@@ -1877,6 +1996,10 @@ export function markdown(source: string): Block[] {
     }
     lines.push(line);
   }
+  // A list marker with nothing after it yet (a reply still arriving) is
+  // never drawn as an empty item.
+  while (lines.length && !lines.at(-1)!.trim()) lines.pop();
+  if (lines.length && /^\s*([-*+]|\d{1,3}[.)])\s*$/.test(lines.at(-1)!)) lines.pop();
   const runInline = (s: string) => inline(s, refs.size > 0 ? refs : undefined);
   let para: string[] = [];
   const flush = () => {
@@ -2080,6 +2203,11 @@ export const EFFORT: Record<string, string> = {
 };
 export function effortLabel(id: string) {
   return EFFORT[id] ?? id.charAt(0).toUpperCase() + id.slice(1);
+}
+/** An effort's name where the dock is at its narrowest ("Med"). */
+const EFFORT_SHORT: Record<string, string> = { minimal: "Min", medium: "Med", xhigh: "X-High" };
+export function effortShort(id: string) {
+  return EFFORT_SHORT[id] ?? effortLabel(id);
 }
 export function suggestions(
   access: string,

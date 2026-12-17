@@ -2013,8 +2013,10 @@ fn apply(mut e: StyleRefinement, style: &pm_surface::Props, table: &TokenTable) 
             "maxHeight" => e = with(e, len, |e, v| e.max_h(Length::from(v))),
             "maxWidth" => e = with(e, len, |e, v| e.max_w(Length::from(v))),
             "flexGrow" => {
-                if n.is_some_and(|n| n > 0.) {
-                    e = e.flex_1();
+                if let Some(n) = n.filter(|n| *n > 0.) {
+                    // Spare room in proportion to the factor (a Changes
+                    // card's lane: each strip as long as its seconds).
+                    e = e.flex_1().flex_grow(n);
                 } else if n == Some(0.) {
                     // Takes no spare room (over a kit recipe's `flex_1`).
                     e = e.flex_grow(0.);

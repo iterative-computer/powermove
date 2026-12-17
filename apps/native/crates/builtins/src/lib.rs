@@ -1506,6 +1506,32 @@ impl Builtins {
         )
     }
 
+    /// The agent runs running now, across this project's threads: a run
+    /// leaving it has ended, whatever other run goes on or starts after it.
+    /// `None` while the Agent panel's state is busy; never waits.
+    pub fn agent_running_runs(&self) -> Option<std::collections::BTreeSet<String>> {
+        let entries = self.broker.entries.try_lock().ok()?;
+        let Some(entry) = entries.get("agent").cloned() else {
+            return Some(Default::default());
+        };
+        drop(entries);
+        let backend = entry.try_lock().ok()?.backend.clone();
+        let backend = backend.try_lock().ok()?;
+        let Some(agent) = backend.native.agent.clone() else {
+            return Some(Default::default());
+        };
+        drop(backend);
+        let state = agent.try_lock().ok()?;
+        let panel = &state.panel;
+        Some(
+            panel
+                .summaries()
+                .into_iter()
+                .filter_map(|thread| Some(panel.session(&thread.id).ok()?.run.as_ref()?.id.clone()))
+                .collect(),
+        )
+    }
+
     /// Live facts across every thread, independent of panel visibility.
     pub fn agent_launcher_tasks(&self) -> LauncherFacts {
         self.agent_status();

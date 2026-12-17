@@ -328,6 +328,7 @@ pub struct Controller {
     pub cut_preview: crate::cut_review::Preview,
     /// What the latest agent turn changed, shown on the timeline.
     pub review: crate::see_changes::State,
+    pub agent_changes: crate::agent_changes::State,
     pub transcript: crate::transcript_panel::State,
     pub shader: crate::shader_panel::State,
     pub takes: crate::takes_panel::State,
@@ -1000,6 +1001,22 @@ impl pm_shell::integration::Integration for Bridge {
             if layout_changed && let Some(runtime) = &v.builtins.runtime {
                 let open_list: Vec<String> = open.iter().map(|s| (*s).to_owned()).collect();
                 runtime.emit_event("layout", &serde_json::json!({ "open": open_list }));
+            }
+        });
+    }
+    fn shown_widths(&self, widths: &[(&str, f32)], cx: &mut App) {
+        // Below its composer's full row the docked Agent says so in its
+        // facts (`atMinimumDockWidth`), republished only when that changes.
+        let at_minimum = widths
+            .iter()
+            .any(|(id, width)| *id == "agent" && *width < crate::builtins::AGENT_FULL_ROW);
+        self.0.update(cx, |v, cx| {
+            if v.builtins.agent_at_minimum_width != at_minimum {
+                v.builtins.agent_at_minimum_width = at_minimum;
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update(cx, |v, cx| v.update_builtins(cx));
+                })
+                .detach();
             }
         });
     }
@@ -1857,6 +1874,7 @@ impl Controller {
             captions: Default::default(),
             cut_preview: Default::default(),
             review: Default::default(),
+            agent_changes: Default::default(),
             transcript: Default::default(),
             shader: Default::default(),
             takes: Default::default(),
@@ -2638,6 +2656,7 @@ impl Controller {
         }
         if timeline_changed {
             self.refresh_review(cx);
+            self.follow_change_cards(cx);
         }
         if (gizmos_changed || viewer_changed) && let Some(gizmos) = &self.builtins.gizmos {
             gizmos.update(cx, |g, cx| g.refresh(cx));
@@ -2727,6 +2746,9 @@ impl Controller {
     pub fn call_at(&mut self, call: Call, input: Option<f64>, cx: &mut Context<Self>) {
         if self.close_pending {
             return;
+        }
+        if crate::agent_changes::ends_preview(&call) {
+            self.end_before_preview();
         }
         let Some(session) = &self.session else { return };
         if let Some(input) = input
@@ -4710,6 +4732,7 @@ impl Controller {
         .detach();
     }
     pub fn save(&mut self, as_path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.end_before_preview();
         if self.recovery_pending || self.save_pending {
             self.message = "Finish the recovery decision or current save first".into();
             if self.close_after_save.take().is_some() {

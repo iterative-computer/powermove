@@ -190,6 +190,9 @@ pub trait Integration {
     /// maximised one alone): open ones outside it are tabs behind another or
     /// under a maximised panel, drawn by no one.
     fn shown_panels(&self, _shown: &[&str], _cx: &mut App) {}
+    /// The width of each panel on screen this frame, in points: a panel can
+    /// fit its controls to the dock it sits in.
+    fn shown_widths(&self, _widths: &[(&str, f32)], _cx: &mut App) {}
     fn project_id(&self, cx: &App) -> Option<String>;
     fn status(&self, cx: &App) -> String;
     /// The panel's body paints its own ground (the timeline's track material);

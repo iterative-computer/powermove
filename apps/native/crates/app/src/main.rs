@@ -16,6 +16,7 @@ mod access;
 mod native_text_selection;
 mod new_from_media;
 mod after_open;
+mod agent_changes;
 mod agent_coedit;
 mod agent_glow;
 mod agent_clients;

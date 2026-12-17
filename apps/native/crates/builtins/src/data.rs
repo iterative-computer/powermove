@@ -293,6 +293,7 @@ impl Backend {
                 self.native.facts["agentPopover"],
                 self.native.facts["interfaceMods"]["revision"]
             );
+            let stamp = format!("{stamp}:{}", self.native.facts["agentAtMinimumDockWidth"]);
             if self.native.stamp != stamp {
                 self.native.stamp = stamp;
                 self.native.settings_sequence += 1;
@@ -318,8 +319,13 @@ impl Backend {
                 self.native.facts["agentPopover"],
                 self.native.facts["interfaceMods"]["revision"]
             );
-            // A page's own Agent suggestions change with the page.
-            let stamp = format!("{stamp}:{}", self.native.facts["agentStarters"]);
+            // A page's own Agent suggestions change with the page; a turn's
+            // Changes card with what it changed, undid or plays.
+            let stamp = format!(
+                "{stamp}:{}:{}:{}",
+                self.native.facts["agentStarters"], self.native.facts["agentChanges"]["revision"],
+                self.native.facts["agentAtMinimumDockWidth"]
+            );
             // A finished encoder check is news for the Export sheet.
             let stamp = format!(
                 "{stamp}:{}",
