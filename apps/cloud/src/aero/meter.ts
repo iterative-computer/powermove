@@ -25,7 +25,7 @@ import type { Data } from '../db/client';
 import { aeroBlocks, creditLedger } from '../db/schema';
 import { available, exhausted, lockBalance, refusal, repayExtra, spendingPeriod } from '../billing/ledger';
 import { type AeroModel, type Metered, modelById } from './catalogue';
-import { type Pricing, ceilingRates, cost } from './pricing';
+import { type Pricing, ceilingRates, cost, priced } from './pricing';
 import type { Emit } from '../telemetry';
 import type { Fetch } from './providers';
 import { audioAdjustment } from './audio';
@@ -374,7 +374,10 @@ export async function settleStored(store: CallStore, data: Data, pricing: Pricin
   const model = modelById(call.model)!;
   const [stage, final, sdk] = await Promise.all([store.get<Stage>('stage'), store.get<Usage>('final'), store.get<Usage>('sdk')]);
   let settlement: Settlement;
-  if (stage === 'complete' && final) {
+  if (stage === 'complete' && final && !priced(pricing, model)) {
+    // Its price left the pricing while it ran: it is billed its hold, the most it could cost.
+    settlement = { source: 'hold', usage: ZERO, nanoUsd: call.holdNano, fresh: 0, estimated: true };
+  } else if (stage === 'complete' && final) {
     // Complete: the SDK's converted usage when it came (the converters the tests check), else the raw report. The
     // hold bounds the input by its bytes and the output by its cap, so the report can't pass it; a spend that
     // would is still held to it (a period never passes its grant) and logged.

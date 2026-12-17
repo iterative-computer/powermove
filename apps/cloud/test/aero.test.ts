@@ -238,19 +238,45 @@ test('a client that aborts mid-stream: the provider stream is read to its end an
     } finally { await s.stop(); }
   }));
 
-test('AERO_PRICING: every catalogue model priced, whole nano-USD per token, nothing else; anything else is unusable', () => {
+test('AERO_PRICING: whole nano-USD per token, nothing else; anything else is unusable', () => {
   expect(parsePricing(PRICING_JSON)).toEqual(PRICING);
   for (const model of MODELS) expect(PRICING.models[model.id]).toBeDefined();
   const bad = (change: (p: any) => void) => { const p = JSON.parse(PRICING_JSON); change(p); return parsePricing(JSON.stringify(p)); };
   expect(parsePricing(undefined)).toBeNull();
   expect(parsePricing('not json')).toBeNull();
-  expect(bad(p => { delete p.models['openai/gpt-6-luna']; })).toBeNull();
+  expect(bad(p => { delete p.models['openai/gpt-6-luna']; })?.models['openai/gpt-6.2-sol']).toEqual(PRICING.models['openai/gpt-6.2-sol']!);
   expect(bad(p => { p.models['openai/gpt-6-luna'].input = 0.0001; })).toBeNull();
   expect(bad(p => { p.models['openai/gpt-6-luna'].input = -1; })).toBeNull();
   expect(bad(p => { p.creditNanoUsd = 0.5; })).toBeNull();
   expect(bad(p => { delete p.version; })).toBeNull();
   expect(bad(p => { p.models['openai/gpt-6-luna'].typo = 1; })).toBeNull();
 });
+
+test('a catalogue model AERO_PRICING leaves out is only unavailable itself: the rest list, run and bill', async () =>
+  withData(async data => {
+    const s = await stack(data);
+    try {
+      await subscribe(s);
+      const pricing = JSON.parse(PRICING_JSON);
+      delete pricing.models['openai/gpt-6.3-astra'];
+      s.env.AERO_PRICING = JSON.stringify(pricing);
+      const r = await s.request('/v2/aero/models');
+      expect(r.status).toBe(200);
+      const { data: models } = await r.json() as { data: any[] };
+      expect(models.map(m => m.id)).toEqual(MODELS.map(m => m.id).filter(id => id !== 'openai/gpt-6.3-astra'));
+      const messages = [SYSTEM, { role: 'user', content: 'Hello' }];
+      const refused = await chat(s, { model: 'openai/gpt-6.3-astra', messages });
+      expect(refused.status).toBe(400);
+      expect(await refused.json() as unknown).toEqual({ error: { code: 'unknown_model' } });
+      expect(s.ai.requests).toHaveLength(0);
+      const sol = await chat(s, { model: 'openai/gpt-6.2-sol', messages });
+      expect(sol.status).toBe(200);
+      await sol.text();
+      expect(s.ai.requests).toHaveLength(1);
+      const bill = await s.request('/v2/billing');
+      expect((await bill.json() as any).credits.included).toBeGreaterThan(0);
+    } finally { await s.stop(); }
+  }));
 
 test('Astra 6.3 receives bounded audio on the right media tool call through the meter', async () =>
   withData(async data => {

@@ -19,7 +19,7 @@ import { ChunkEncoder } from './sse';
 import { V2Error, v2Body } from '../v2-error';
 import { productionProblems } from '../production';
 import { emitter } from '../telemetry';
-import { pricingOf } from './pricing';
+import { priced, pricingOf } from './pricing';
 import { providerFailure, Replay, streamHeaders } from './recovery';
 
 /** What the Worker hands the object: the client's request, already validated, and who it is for. */
@@ -67,7 +67,7 @@ export class AeroCall {
     const parsed = ChatRequest.safeParse(start.request);
     if (!parsed.success) throw invalidRequest(parsed.error);
     const model = modelById(parsed.data.model);
-    if (!model) throw new V2Error(400, 'unknown_model');
+    if (!model || !priced(pricingOf(this.env), model)) throw new V2Error(400, 'unknown_model');
     let prepared;
     try { prepared = prepare(parsed.data, model, start.cacheKey); } catch (error) {
       if (error instanceof UnsupportedRequest) throw invalidRequest(error);
