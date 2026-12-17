@@ -12158,6 +12158,10 @@ impl Host {
             self.replayed(token);
         }
     }
+    /// The shortcut that dispatched a command, while it awaits resolution.
+    pub(crate) fn shortcut_chord(&self, token: u64) -> Option<String> {
+        self.events.get(&token).map(|event| chord(event))
+    }
     pub fn resolve(&mut self, token: u64, handled: bool) {
         let effects = self.resolver.resolve(token, handled);
         self.effects(effects);

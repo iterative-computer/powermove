@@ -150,6 +150,8 @@ pub struct Editor {
     #[cfg(test)]
     native_ground_holes: Rc<RefCell<Vec<Rect>>>,
     maximized_panel: Option<String>,
+    /// Restore shortcut and the time its fade begins.
+    maximize_hint: Option<(SharedString, std::time::Instant)>,
     /// Tabs of panels whose owner went away for a moment (an extension
     /// reloading), and where they were: the panel returns there.
     /// Parked panels: where each goes back, and the tab that was showing in
@@ -367,6 +369,7 @@ impl Editor {
             #[cfg(test)]
             native_ground_holes: Rc::default(),
             maximized_panel: None,
+            maximize_hint: None,
             parked: HashMap::new(),
             awaiting_panels: true,
             absent: Default::default(),
@@ -797,6 +800,77 @@ impl Editor {
         .detach();
         cx.notify();
     }
+    fn show_maximize_hint(&mut self, token: Option<u64>, cx: &mut Context<Self>) {
+        let chord = token
+            .and_then(|token| self.host.as_ref()?.borrow().shortcut_chord(token))
+            .or_else(|| {
+                crate::keymap::current()
+                    .into_iter()
+                    .find(|b| b.command == "maximizePanel" && b.args.is_empty())
+                    .map(|b| b.chord)
+            });
+        let Some(chord) = chord else { return };
+        let key = match chord.as_str() {
+            "`" => "Backtick (`)".to_owned(),
+            _ => crate::menu::glyphs(&chord),
+        };
+        let message = format!("Press {key} again to return to full view");
+        let hold = Duration::from_secs_f64(self.tokens.motion.note_hold);
+        let fade_at = cx.background_executor().now() + hold;
+        self.maximize_hint = Some((message.into(), fade_at));
+        // Wake once after the hold. Only the fade needs animation frames.
+        let timer = cx.background_executor().timer(hold);
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |v, cx| {
+                if v.maximize_hint.as_ref().is_some_and(|(_, at)| *at == fade_at) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_maximize_hint(
+        &mut self,
+        kit: &crate::kit::Kit,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let (message, fade_at) = self.maximize_hint.as_ref()?;
+        let t = &kit.t;
+        let now = cx.background_executor().now();
+        let fade = if t.accessibility.reduce_motion {
+            t.motion.reduced
+        } else {
+            t.motion.exit
+        };
+        let elapsed = now.saturating_duration_since(*fade_at).as_secs_f64();
+        if self.maximized_panel.is_none() || elapsed >= fade {
+            self.maximize_hint = None;
+            return None;
+        }
+        if now >= *fade_at {
+            window.request_animation_frame();
+        }
+        Some(
+            div()
+                .absolute()
+                .top(px(self.dock_bounds.y + t.metrics.header + t.space.lg))
+                .left_0()
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(
+                    kit.message_toast("maximize-hint", message.clone())
+                        .debug_selector(|| "maximize-hint".into())
+                        .role(Role::Status)
+                        .opacity((1. - elapsed / fade) as f32),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The dragged panel's name, or its stack's names joined (“Effects +
     /// Takes”), as the original app's drag card says it.
     fn moving_name(
@@ -2223,6 +2297,7 @@ impl Editor {
             }
             // Maximize Panel, or Restore Panel Size on the maximized stack.
             ("panel", "maximize") => {
+                self.maximize_hint = None;
                 let in_stack = |m: &str| {
                     self.layout.find(rest).is_some_and(|(d, g, _)| {
                         self.layout.docks[d].groups[g].tabs.iter().any(|t| t == m)
@@ -2712,6 +2787,7 @@ impl Editor {
                 }
             }
             "maximizePanel" => {
+                self.maximize_hint = None;
                 if self.maximized_panel.take().is_none() {
                     // The panel under the pointer as it is now (a key press
                     // right after coming to the app: GPUI has not seen the
@@ -2747,6 +2823,9 @@ impl Editor {
                                 .cloned()
                         });
                     handled = self.maximized_panel.is_some();
+                    if handled {
+                        self.show_maximize_hint(cmd.token, cx);
+                    }
                 }
             }
             "restorePanel" => {
@@ -7905,6 +7984,9 @@ impl Editor {
         if let Some(i) = &self.integration {
             i.publish_panel_header_regions(header_facts, cx);
         }
+        if self.maximize_hint.is_some() && let Some(hint) = self.render_maximize_hint(&kit, w, cx) {
+            root = root.child(hint);
+        }
         if let Some(toast) = self.integration.as_ref().and_then(|i| i.action_toast(cx)) {
             root = root.child(toast);
         }
@@ -10353,6 +10435,59 @@ mod tests {
             assert_ne!(v.layout, before, "drop commits in the release dispatch");
         });
         eprintln!("PANEL_AWAY release-to-observed-commit {:?}", released.elapsed());
+    }
+
+    #[gpui::test]
+    fn maximize_panel_hint_fades_and_resets_on_restore(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
+        let hold = Duration::from_secs_f64(tokens.motion.note_hold);
+        let fade = Duration::from_secs_f64(tokens.motion.exit);
+        let (view, cx) = cx.add_window_view(|_, cx| Editor::new(tokens, None, cx));
+        let toggle = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|w, cx| {
+                view.update(cx, |v, cx| {
+                    let command = crate::Command {
+                        name: "maximizePanel".into(),
+                        args: vec![],
+                        token: None,
+                    };
+                    v.command(command, w, cx);
+                });
+            });
+            cx.run_until_parked();
+        };
+        cx.run_until_parked();
+        toggle(cx);
+        assert!(cx.debug_bounds("maximize-hint").is_some());
+        view.read_with(cx, |v, _| {
+            let (message, _) = v.maximize_hint.as_ref().unwrap();
+            assert_eq!(message.as_ref(), "Press Backtick (`) again to return to full view");
+        });
+        cx.executor().advance_clock(hold / 2);
+        toggle(cx);
+        assert!(cx.debug_bounds("maximize-hint").is_none());
+        let original = crate::keymap::current();
+        let mut remapped = original.clone();
+        let binding = remapped.iter_mut().find(|b| b.command == "maximizePanel").unwrap();
+        binding.chord = "cmd+shift+j".into();
+        crate::keymap::set_current(remapped);
+        toggle(cx);
+        crate::keymap::set_current(original);
+        view.read_with(cx, |v, _| {
+            let (message, _) = v.maximize_hint.as_ref().unwrap();
+            assert_eq!(message.as_ref(), "Press ⇧⌘J again to return to full view");
+        });
+        cx.executor().advance_clock(hold / 2 + fade);
+        cx.simulate_frame();
+        assert!(cx.debug_bounds("maximize-hint").is_some());
+        cx.executor().advance_clock(hold / 2 - fade / 2);
+        cx.simulate_frame();
+        assert!(cx.debug_bounds("maximize-hint").is_some());
+        cx.executor().advance_clock(fade);
+        cx.simulate_frame();
+        assert!(cx.debug_bounds("maximize-hint").is_none());
+        view.read_with(cx, |v, _| assert!(v.maximized_panel.is_some()));
     }
 
     #[gpui::test]
