@@ -1961,6 +1961,7 @@ fn capture_store_redesign() {
             powermove: None,
             secrets: None,
             net: None,
+            media: None,
             keychain_prefix: String::new(),
         },
         Arc::new(|_| Ok(())),

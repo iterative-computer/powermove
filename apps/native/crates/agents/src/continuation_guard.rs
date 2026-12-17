@@ -280,6 +280,8 @@ pub fn classify_tool_call(
         | "publish_visual_reply"
         | "render_effect_lab"
         | "render_frames"
+        | "read_media"
+        | "pm_video"
         | "sample_media_frames"
         | "start_session"
         | "store_extension"

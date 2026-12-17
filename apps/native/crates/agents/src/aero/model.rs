@@ -9,6 +9,9 @@ use url::{Host as UrlHost, Url};
 #[derive(Clone)]
 pub struct Model {
     transport: Transport,
+    pub(super) media: Option<crate::media::Reader>,
+    // Keep samples out of libfx's text history, checkpoint and tool traces.
+    samples: Arc<std::sync::Mutex<VecDeque<(String, Value)>>>,
     /// Why the latest provider request failed, in plain words: the core only
     /// hears that it failed, and would show its own error code instead.
     failure: Arc<std::sync::Mutex<Option<String>>>,
@@ -53,9 +56,120 @@ pub enum Reply {
 }
 
 impl Model {
+    pub(crate) fn with_media(mut self, reader: Option<crate::media::Reader>) -> Self {
+        self.media = reader;
+        self
+    }
+
+    pub(super) fn read_media(&self, id: &str, input: &str) -> Result<ToolResult, String> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let reader = self.media.as_ref().ok_or("Media unavailable.")?;
+        let segment =
+            reader.open(serde_json::from_str(input).map_err(|_| "Invalid media range.")?)?;
+        if !segment.pcm.is_empty() {
+            self.remember(id, json!({"pcm16":STANDARD.encode(segment.pcm)}));
+        }
+        Ok(ToolResult::text(segment.info.to_string()))
+    }
+
+    pub(super) fn read_video(&self, id: &str, input: &str) -> Result<ToolResult, String> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let reader = self.media.as_ref().ok_or("Media unavailable.")?;
+        let call: Value = serde_json::from_str(input).map_err(|_| "Invalid video request.")?;
+        if call["call_id"] != id {
+            return Err("Mismatched video call.".into());
+        }
+        let segment = match reader.video(&call) {
+            Ok(segment) => segment,
+            Err(reason) => {
+                self.remember(id, json!({"video":reason}));
+                return Ok(ToolResult::text(reason));
+            }
+        };
+        let data = if call["type"] == "video_metadata_call" {
+            segment.info.clone()
+        } else {
+            let frames:Vec<_>=segment.frames.iter().enumerate().map(|(i,bytes)|json!({
+                "timestamp_seconds":segment.info["frameTimesSeconds"][i],"jpeg":STANDARD.encode(bytes)
+            })).collect();
+            let mut data = json!({"frames":frames});
+            if !segment.pcm.is_empty() {
+                data["pcm16"] = STANDARD.encode(segment.pcm).into();
+            }
+            data
+        };
+        if data["frames"].as_array().is_some_and(|frames| {
+            frames
+                .iter()
+                .filter_map(|f| f["jpeg"].as_str())
+                .map(str::len)
+                .sum::<usize>()
+                > 12 * 1024 * 1024
+        }) {
+            let reason = "Read fewer frames or request smaller dimensions.";
+            self.remember(id, json!({"video":reason}));
+            return Ok(ToolResult::text(reason));
+        }
+        self.remember(id, json!({"video":data}));
+        Ok(ToolResult::text(segment.info.to_string()))
+    }
+
+    fn remember(&self, id: &str, data: Value) {
+        let mut samples = self.samples.lock().unwrap();
+        samples.push_back((id.to_owned(), data));
+        // Evict whole results so no read silently loses frames or its audio.
+        loop {
+            let mut count = 0;
+            let mut bytes = 0;
+            for (_, entry) in samples.iter() {
+                if let Some(frames) = entry["video"]["frames"].as_array() {
+                    count += frames.len();
+                    bytes += frames
+                        .iter()
+                        .filter_map(|f| f["jpeg"].as_str())
+                        .map(str::len)
+                        .sum::<usize>();
+                }
+            }
+            if samples.len() <= 4 && count <= 20 && bytes <= 12 * 1024 * 1024 {
+                break;
+            }
+            samples.pop_front();
+        }
+    }
+
+    fn attach_media(&self, body: &[u8]) -> Option<Vec<u8>> {
+        let videos = self.media.as_ref()?.videos();
+        let samples = self.samples.lock().unwrap();
+        if samples.is_empty() && videos.is_empty() {
+            return None;
+        }
+        let mut request: Value = serde_json::from_slice(body).ok()?;
+        if request["model"] != "openai/gpt-6.3-astra" {
+            return None;
+        }
+        let mut changed = !videos.is_empty();
+        if changed {
+            request["video_ids"] = json!(videos);
+        }
+        for message in request["messages"].as_array_mut()? {
+            if message["role"] == "tool"
+                && let Some((_, data)) = samples
+                    .iter()
+                    .find(|(id, _)| message["tool_call_id"] == *id)
+            {
+                message.as_object_mut()?.extend(data.as_object()?.clone());
+                changed = true;
+            }
+        }
+        changed.then(|| serde_json::to_vec(&request).unwrap())
+    }
+
     pub fn fake(f: impl Fn(&[u8]) -> Reply + Send + Sync + 'static) -> Self {
         Self {
             transport: Transport::Fake(Arc::new(f)),
+            media: None,
+            samples: Default::default(),
             failure: Default::default(),
         }
     }
@@ -80,6 +194,8 @@ impl Model {
         }
         Ok(Self {
             transport: Transport::Replay(url),
+            media: None,
+            samples: Default::default(),
             failure: Default::default(),
         })
     }
@@ -87,6 +203,8 @@ impl Model {
     pub fn live(live: Live) -> Self {
         Self {
             transport: Transport::Live(Arc::new(live)),
+            media: None,
+            samples: Default::default(),
             failure: Default::default(),
         }
     }
@@ -195,13 +313,14 @@ pub(super) fn deliver_with_progress(
     let result = match &model.transport {
         Transport::Live(live) => {
             *model.failure.lock().unwrap() = None;
+            let enriched = model.attach_media(body);
             let result = deliver_live(
                 live,
                 remote,
                 fetch,
                 url,
                 headers,
-                body,
+                enriched.as_deref().unwrap_or(body),
                 &model.failure,
                 progress,
             );
@@ -1021,4 +1140,26 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn media_audio_stays_out_of_history_and_only_joins_matching_astra_results() {
+    let model = Model::fake(|_| Reply::Hold).with_media(Some(crate::media::Reader::new(|_| {
+        Ok(crate::media::Segment {
+            pcm: vec![0; 400],
+            info: json!({"startSeconds":1}),
+            frames: vec![vec![1, 2, 3]],
+        })
+    })));
+    let out = model.read_media("call_1", r#"{"source":"x"}"#).unwrap();
+    assert_eq!(out.text, r#"{"startSeconds":1}"#);
+    assert!(out.images.is_empty());
+    let mut body = json!({"model":"openai/gpt-6.3-astra","messages":[{"role":"tool","tool_call_id":"other"},{"role":"tool","tool_call_id":"call_1"}]});
+    let wire = model.attach_media(body.to_string().as_bytes()).unwrap();
+    let sent: Value = serde_json::from_slice(&wire).unwrap();
+    assert!(sent["messages"][0]["pcm16"].is_null());
+    assert_eq!(sent["messages"][1]["pcm16"].as_str().unwrap().len(), 536);
+    body["model"] = json!("openai/gpt-6.2-astra");
+    assert!(model.attach_media(body.to_string().as_bytes()).is_none());
 }

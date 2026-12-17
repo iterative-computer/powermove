@@ -6,7 +6,7 @@ import { AERO_BODY_BYTES, readJsonLimited } from '../body';
 import { MODELS, modelById } from '../aero/catalogue';
 import type { CallStart } from '../aero/call';
 import { endpointFor } from '../aero/providers';
-import { pricingOf } from '../aero/pricing';
+import { priced, pricingOf } from '../aero/pricing';
 import { ChatRequest, UnsupportedRequest, invalidRequest, prepare } from '../aero/translate';
 import { V2Error } from '../v2-error';
 
@@ -31,8 +31,9 @@ export const aero = new Hono<Env>()
   .use('*', async (c, next) => { pricingOf(c.env); await next(); })
   .get('/models', (c) => {
     if (!c.var.session) throw new V2Error(401, 'unauthorized');
+    const pricing = pricingOf(c.env);
     return c.json({
-      data: MODELS.map(model => ({ id: model.id, name: model.name, efforts: model.efforts, defaultEffort: model.defaultEffort, context: model.context, ...(model.default && { default: true }) })),
+      data: MODELS.filter(model => priced(pricing, model)).map(model => ({ id: model.id, name: model.name, efforts: model.efforts, defaultEffort: model.defaultEffort, context: model.context, ...(model.default && { default: true }) })),
     });
   })
   .use('/chat/completions', async (c, next) => {
@@ -63,7 +64,7 @@ export const aero = new Hono<Env>()
     if (!parsed.success) throw invalidRequest(parsed.error);
     const request = parsed.data;
     const model = modelById(request.model);
-    if (!model) throw new V2Error(400, 'unknown_model');
+    if (!model || !priced(pricingOf(c.env), model)) throw new V2Error(400, 'unknown_model');
     const thread = await cacheKey(c, userId, request);
     // Validated here so a bad request is a 400 before any call starts (the call's object prepares it again).
     try { prepare(request, model, thread); } catch (error) {

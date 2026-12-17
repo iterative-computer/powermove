@@ -22,10 +22,11 @@ pub(super) struct StartupFallback {
 pub(crate) fn spawn_project(
     spec: ProcessSpec,
     run: codex::Run,
+    media: Option<crate::media::Reader>,
     launch_turn: impl FnMut(Option<String>, Vec<Direction>) -> Result<Handle, String> + Send + 'static,
 ) -> Result<Handle, String> {
     let run_id = run.id.clone();
-    let mut client = codex::Client::default();
+    let mut client = codex::Client::with_media(media);
     let initial = client.run(run, 0)?;
     let fallback = StartupFallback {
         run_id,
