@@ -7,7 +7,7 @@
 import { Component, createContext, type ComponentChildren } from "preact";
 import { useContext, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { citationLabel, quoteSelection, type Citation } from "./citations";
-import { ChangesCard, placeChanges } from "./changes";
+import { ChangesCard, entryRuns, placeChanges, undoTurnAction } from "./changes";
 import * as UI from "../../src/components";
 import { json, type Json, type SurfaceEvent } from "../../src/protocol";
 import type {
@@ -3870,17 +3870,28 @@ function Conversation({
             // Folded, the work goes; what the person said stays, in order.
             e.said.map((m) => item(m))
           )}
-          {e.stopped && e.key === lastWork && s.runId === null && resume && (
+          {e.stopped && e.key === lastWork && s.runId === null && resume && (() => {
             // The turn the person stopped picks up where it stopped, in
             // their own words; what Up next holds waits for its Send Now.
-            <div style={{ ...row, paddingLeft: t("metrics.hit"), gap: t("space.xs") }}>
-              <QueueAction
-                label="Resume"
-                title="Ask the agent to carry on from where it stopped"
-                onClick={() => resume("Carry on from where you stopped.")}
-              />
-            </div>
-          )}
+            // What it changed before the stop can go in one step.
+            const undo = undoTurnAction(s, entryRuns(e).at(-1));
+            return (
+              <div style={{ ...row, paddingLeft: t("metrics.hit"), gap: t("space.xs") }}>
+                <QueueAction
+                  label="Resume"
+                  title="Ask the agent to carry on from where it stopped"
+                  onClick={() => resume("Carry on from where you stopped.")}
+                />
+                {undo && (
+                  <QueueAction
+                    label="Undo It"
+                    title="Take back what the stopped turn changed, in one step"
+                    onClick={() => send(undo)}
+                  />
+                )}
+              </div>
+            );
+          })()}
         </div>
       );
     }
