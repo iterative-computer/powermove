@@ -176,6 +176,12 @@ impl Window {
         value["elapsedMs"] = json!(session.elapsed_ms(now));
         // What the run is doing before its first step lands.
         value["activity"] = json!(session.activity);
+        // The provider has gone quiet: the panel offers Keep Waiting and
+        // Restart Turn (`keepWaiting`, `restartTurn`).
+        value["stalled"] = session.stalled.map_or(
+            Value::Null,
+            |since| json!({"silentMs":now.saturating_sub(since)}),
+        );
         value["stopping"] = json!(session.run.as_ref().is_some_and(|r| r.stopping));
         value["showJump"] = json!(session.follow.show_jump);
         let access = match session.settings.access {
@@ -566,6 +572,8 @@ fn dispatch_composer(
             Some(effect)
         }
         "stop" => Some(panel.stop(thread)?),
+        "keepWaiting" => Some(panel.resolve_stall(thread, false)?),
+        "restartTurn" => Some(panel.resolve_stall(thread, true)?),
         // The queue above the composer: each message can be taken back,
         // edited in the composer (saved in its place) or sent now.
         "queueRemove" => {
@@ -1048,6 +1056,52 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(e.kind, EffectKind::Shell(ShellAction::Close)));
+    }
+    #[test]
+    fn a_quiet_provider_offers_keep_waiting_and_restart_until_it_speaks_or_ends() {
+        let mut p = panel();
+        draft(&mut p);
+        act(&mut p, json!({"type":"submit"})).unwrap();
+        assert_eq!(snapshot(&p)["stalled"], Value::Null);
+        assert!(act(&mut p, json!({"type":"keepWaiting"})).is_err());
+        let stall = |stalled: bool| {
+            Update::Trace(json!({"kind":"stall","stalled":stalled,"silentMs":20_000}))
+        };
+        p.receive("thread", "run", 1, stall(true), 25_000).unwrap();
+        let s = p.session("thread").unwrap();
+        assert_eq!(s.stalled, Some(5_000));
+        assert!(s.trace.rows.is_empty());
+        assert!(snapshot(&p)["stalled"]["silentMs"].is_u64());
+        let e = act(&mut p, json!({"type":"keepWaiting"})).unwrap().unwrap();
+        assert!(matches!(
+            e.kind,
+            EffectKind::ResolveStall { restart: false }
+        ));
+        assert_eq!(snapshot(&p)["stalled"], Value::Null);
+        assert!(act(&mut p, json!({"type":"restartTurn"})).is_err());
+
+        p.receive("thread", "run", 2, stall(true), 60_000).unwrap();
+        let e = act(&mut p, json!({"type":"restartTurn"})).unwrap().unwrap();
+        assert!(matches!(e.kind, EffectKind::ResolveStall { restart: true }));
+
+        p.receive("thread", "run", 3, stall(true), 90_000).unwrap();
+        p.receive("thread", "run", 4, stall(false), 91_000).unwrap();
+        assert_eq!(snapshot(&p)["stalled"], Value::Null);
+        p.receive("thread", "run", 5, stall(true), 120_000).unwrap();
+        p.receive(
+            "thread",
+            "run",
+            6,
+            Update::Complete {
+                text: "Done.".into(),
+                error: false,
+                cancelled: false,
+            },
+            121_000,
+        )
+        .unwrap();
+        assert_eq!(snapshot(&p)["stalled"], Value::Null);
+        assert!(act(&mut p, json!({"type":"restartTurn"})).is_err());
     }
     #[test]
     fn a_reply_returned_only_at_the_end_is_shown_once_after_earlier_notes() {

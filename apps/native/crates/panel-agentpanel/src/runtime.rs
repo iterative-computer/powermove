@@ -162,6 +162,9 @@ pub struct ProviderRuns {
     /// Provider sessions the runs reported (run, session id), for the host
     /// to continue in the thread's next run.
     sessions: Vec<(String, String)>,
+    /// Project notes each run's own tool calls kept, changed or removed
+    /// (run, note ids): its session saw those changes as it made them.
+    memory_writes: Vec<(String, std::collections::BTreeSet<String>)>,
     /// Host direction batches that settled, for the host to keep or take
     /// back what it holds of the run's request.
     settled_directions: Vec<SettledDirections>,
@@ -278,6 +281,10 @@ impl ProviderRuns {
     /// Provider sessions reported since the last call: (run, session id).
     pub fn take_sessions(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.sessions)
+    }
+    /// The notes runs' own tool calls changed since the last call: (run, ids).
+    pub fn take_memory_writes(&mut self) -> Vec<(String, std::collections::BTreeSet<String>)> {
+        std::mem::take(&mut self.memory_writes)
     }
     /// Host direction batches settled since the last call, oldest first.
     pub fn take_settled_directions(&mut self) -> Vec<SettledDirections> {
@@ -758,6 +765,13 @@ impl ProviderRuns {
         }
         let (action, ack) = match &effect.kind {
             EffectKind::Stop => (Action::Cancel(run), true),
+            EffectKind::ResolveStall { restart } => (
+                Action::ResolveStall {
+                    run,
+                    restart: *restart,
+                },
+                false,
+            ),
             EffectKind::Answer {
                 question,
                 answers,
@@ -1001,6 +1015,7 @@ impl ProviderRuns {
                 let thread = running.target.thread.clone();
                 // Told once the event is saved: a failed save delivers it again.
                 let (mut notice, mut settled, mut session) = (None, None, None);
+                let mut memory = None;
                 match event {
                     Event::Completed { result, .. } if !running.finished => {
                         notice = Some(Notice::Finished {
@@ -1020,6 +1035,19 @@ impl ProviderRuns {
                         settled = Some((run, RunResult::failure(reason.clone(), false)));
                     }
                     Event::Session { id, .. } => session = Some((run.clone(), id.clone())),
+                    Event::Trace { value, .. } if value["kind"] == "tool-end" => {
+                        let ids: std::collections::BTreeSet<String> = value["effects"]["memory"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|note| note["id"].as_str())
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        if !ids.is_empty() {
+                            memory = Some((run.clone(), ids));
+                        }
+                    }
                     Event::Trace { value, .. } if value["kind"] == "question" => {
                         let text = value["questions"]
                             .as_array()
@@ -1070,6 +1098,7 @@ impl ProviderRuns {
                 self.notices.extend(notice);
                 self.settled.extend(settled);
                 self.sessions.extend(session);
+                self.memory_writes.extend(memory);
                 if matches!(
                     event,
                     Event::Trace { .. }

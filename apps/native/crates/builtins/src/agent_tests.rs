@@ -64,6 +64,7 @@ fn environment(profile: &Path, mode: &str) -> Environment {
         net: None,
         media: None,
         keychain_prefix: String::new(),
+        user_mcp: Default::default(),
     }
 }
 struct Agent {
@@ -482,6 +483,104 @@ fn a_transient_note_is_not_safe_to_resume_even_when_the_memory_is_empty_again() 
         .is_none()
     );
     panel.panels.close();
+}
+
+/// PMV-7's live session: a Codex turn that kept a project note through its
+/// own tool call lost its session, and the thread's next turn started a new
+/// one that could not say what the previous turn did. The note the turn
+/// kept is one its session saw; a note anyone else changes meanwhile still
+/// starts the next turn fresh.
+fn remember_then_follow_up(other_changes: bool) -> String {
+    use pm_kernel::{Caller, MemoryCall, Request};
+    use pm_model::memory::Operation;
+
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path();
+    let actor = actor_with_config(KernelConfig {
+        journal_root: Some(root.join("journals")),
+        ..Default::default()
+    });
+    let requests = root.join("requests.jsonl");
+    let release = root.join("release");
+    let mut environment = environment(root, "reply");
+    environment.vars.extend([
+        (
+            "PM_FAKE_REQUESTS".into(),
+            requests.to_string_lossy().into_owned(),
+        ),
+        (
+            "PM_FAKE_MEMORY_RELEASE".into(),
+            release.to_string_lossy().into_owned(),
+        ),
+    ]);
+    let mut panel = Agent::mount(&actor, environment);
+    panel.connected(Provider::Chatgpt);
+    panel.choose("agent-access", "auto");
+    panel.send("Remember: The hero colour is electric blue");
+    panel
+        .wait(|_| std::fs::read_to_string(&requests).is_ok_and(|text| text.contains("turn/start")));
+    let kernel = actor.handle();
+    let change = |id: &str, operation| {
+        let p = kernel.published("synthetic").unwrap();
+        let expected = p
+            .snapshot
+            .root()
+            .unwrap()
+            .get("memory")
+            .map(pm_model::Node::to_value);
+        let reply = kernel
+            .call_blocking(
+                "synthetic",
+                Request::new(
+                    Caller::native(),
+                    MemoryCall::Mutate {
+                        expected,
+                        operation,
+                        now: 1000.,
+                        id: id.into(),
+                    },
+                )
+                .with_document(p.snapshot.doc_id),
+            )
+            .unwrap();
+        assert!(matches!(reply.reply, pm_kernel::Reply::Memory { .. }));
+    };
+    let note = |text: &str| Operation::Add {
+        kind: "fact".into(),
+        text: text.into(),
+        why: None,
+        resolved: false,
+    };
+    if other_changes {
+        change("other", note("The person added this meanwhile"));
+    }
+    change("kept", note("The hero colour is electric blue"));
+    std::fs::write(&release, "").unwrap();
+    panel.wait(idle);
+    panel.send("Follow up");
+    panel.wait(idle);
+    panel.panels.close();
+    std::fs::read_to_string(requests).unwrap()
+}
+
+#[test]
+fn a_turn_that_remembers_a_note_keeps_its_session_for_the_next_turn() {
+    let records = remember_then_follow_up(false);
+    let resumed = records
+        .lines()
+        .find(|line| line.contains("thread/resume"))
+        .expect("the follow-up resumes the turn that kept the note");
+    assert!(resumed.contains("\"threadId\": \"thread\""));
+    let last = records.lines().last().unwrap();
+    assert!(last.contains("Follow up") && !last.contains("Remember:"));
+}
+
+#[test]
+fn a_note_someone_else_adds_while_a_turn_remembers_still_starts_fresh() {
+    let records = remember_then_follow_up(true);
+    assert!(!records.contains("thread/resume"));
+    let last = records.lines().last().unwrap();
+    assert!(last.contains("Remember:") && last.contains("Follow up"));
 }
 
 #[test]

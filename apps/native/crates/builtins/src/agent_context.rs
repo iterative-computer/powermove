@@ -113,6 +113,23 @@ pub(crate) fn memory_snapshot(
         })
         .unwrap_or_default()
 }
+/// The marks of the project's notes by id (`context::memory_marks_by_id`),
+/// read from one snapshot with its epoch.
+pub(crate) fn memory_ids(
+    kernel: &KernelHandle,
+    project: &str,
+) -> (std::collections::BTreeMap<String, String>, MemoryEpoch) {
+    kernel
+        .published(project)
+        .and_then(|p| {
+            let document = memory_document(&p)?;
+            Some((
+                context::memory_marks_by_id(&document),
+                Some((p.snapshot.doc_id, p.metadata_revision)),
+            ))
+        })
+        .unwrap_or_default()
+}
 pub(crate) fn fallback_memory(
     kernel: &KernelHandle,
     project: &str,

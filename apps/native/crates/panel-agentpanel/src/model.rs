@@ -115,6 +115,9 @@ pub struct Session {
     pub archiving: bool,
     pub activity: String,
     pub progress: Vec<String>,
+    /// Since when the live turn's provider has been silent, while the panel
+    /// offers Keep Waiting and Restart Turn (a `stall` trace).
+    pub stalled: Option<u64>,
     pub plan: Option<Value>,
     pub result: Option<Value>,
     result_message: Option<String>,
@@ -240,6 +243,7 @@ impl Session {
             archiving: false,
             activity: String::new(),
             progress: vec![],
+            stalled: None,
             plan: None,
             result: None,
             result_message: None,
@@ -549,6 +553,10 @@ pub enum EffectKind {
     },
     Queued,
     Stop,
+    /// The person's answer to a stalled turn: keep waiting, or restart it.
+    ResolveStall {
+        restart: bool,
+    },
     Answer {
         question: String,
         request_id: Option<String>,
@@ -1554,6 +1562,7 @@ impl Panel {
                 stopping: false,
             });
             session.progress.clear();
+            session.stalled = None;
         }
         session.phase = Phase::Running;
         let settings = session.settings.clone();
@@ -1981,6 +1990,10 @@ impl Panel {
             return Err(Error::Invalid("stream sequence gap"));
         }
         match update {
+            Update::Trace(event) if event["kind"] == "stall" => {
+                s.stalled = (event["stalled"] == true)
+                    .then(|| now.saturating_sub(event["silentMs"].as_u64().unwrap_or(0)));
+            }
             Update::Trace(mut event) => {
                 if event["kind"] == "question"
                     && event["transport"] == "reply"
@@ -2114,6 +2127,7 @@ impl Panel {
                 s.run = None;
                 s.starting = false;
                 s.activity.clear();
+                s.stalled = None;
                 s.phase = if s.plan.is_some() {
                     Phase::Preview
                 } else if s.result.is_some() {
@@ -2174,6 +2188,15 @@ impl Panel {
         let effect = self.effect(target.clone(), EffectKind::Stop);
         self.pending.insert(effect.id, Pending::Stop(target));
         Ok(effect)
+    }
+    /// Keep Waiting or Restart Turn on a live turn whose provider went quiet.
+    pub fn resolve_stall(&mut self, id: &str, restart: bool) -> Result<Effect> {
+        let target = self.target(id)?;
+        let s = self.sessions.get_mut(id).expect("validated");
+        if s.run.as_ref().is_none_or(|r| r.stopping) || s.stalled.take().is_none() {
+            return Err(Error::Stale);
+        }
+        Ok(self.effect(target, EffectKind::ResolveStall { restart }))
     }
     pub fn choose_answer(
         &mut self,
