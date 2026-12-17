@@ -284,3 +284,31 @@ mod tests {
         assert!(prompt.contains("panelFocus"));
     }
 }
+
+/// What the next request is handed from the editor, for the composer to
+/// show beside the draft: the playhead and the selected clips by name (the
+/// first three, and how many).
+pub fn composer_context(p: &Published) -> Value {
+    let time = p
+        .ui_state
+        .transport
+        .get("time")
+        .and_then(pm_model::Value::as_f64)
+        .unwrap_or(0.);
+    let selected = p.selection.layers();
+    let clips: Vec<Value> = match p.snapshot.root() {
+        Some(root) if !selected.is_empty() => {
+            let names = pm_kernel::model::layer_names(root, None);
+            selected
+                .iter()
+                .take(3)
+                .filter_map(|id| {
+                    let (_, name) = names.iter().find(|(layer, _)| layer == id)?;
+                    Some(json!({"id": id, "name": name}))
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    json!({"time": time, "clips": clips, "selected": selected.len()})
+}

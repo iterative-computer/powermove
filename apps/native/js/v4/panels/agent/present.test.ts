@@ -11,6 +11,7 @@ import {
   inline,
   markdown,
   presentError,
+  keptBefore,
   modelDisplayName,
   rememberedNoteIds,
   scriptFailure,
@@ -649,6 +650,37 @@ test("a turn that remembered and edited says it edited, and its Remembered row k
   const cut = { ...rows[1]!, value: { ...rows[1]!.value, effects: { ok: true, changed: true, memory: [memory], trace: [calls[1]], count: 2 } } };
   expect(entries(withRows([rows[0]!, cut, rows[2]!]).snapshot)[1]).toMatchObject({ summary: "Edited the composition" });
 });
+test("a read-only watch turn with a types lookup never says it edited (PMV-7's Astra turn)", () => {
+  const trace = { id: "t", durationMs: 60_000, steering: false };
+  const run = (id: string, effects: Record<string, unknown>) =>
+    step(`history:t/step-${id}:${id}`, {
+      id,
+      kind: "tool",
+      toolName: "run_script",
+      label: "Run script",
+      status: "done",
+      output: "{\"declarations\":\"Powermove `pm` API (strict TypeScript; err",
+      effects,
+    }, trace);
+  const lookup = { ok: true, changed: false, memory: [], trace: [], count: 0, lookup: true };
+  const watch = { ok: true, changed: false, memory: [], count: 2, trace: [
+    { op: "get_timeline", tool: "get_timeline", label: "Read timeline", ok: true },
+    { op: "script.watch", tool: "script.watch", label: "Watch the composition", ok: true },
+  ] };
+  const rows = [
+    step("history:u", { role: "user", text: "Watch and listen to the cut. Don't change anything yet." }),
+    run("a", lookup),
+    run("b", watch),
+    step("history:t/step-c:c", { id: "c", kind: "text", text: "Nothing was changed." }, trace),
+  ];
+  const list = entries(withRows(rows).snapshot);
+  expect(list[1]!.summary).not.toMatch(/edited/i);
+  expect(workSummary(rows.map((r) => r.value as Record<string, never>))).not.toMatch(/edited/i);
+  const group = activity(rows.slice(1, 3))[0]!;
+  if (group.kind !== "tools") throw new Error("tools");
+  expect(JSON.stringify(group)).not.toContain("Edited the composition");
+  expect(JSON.stringify(group)).toContain("Read the pm API");
+});
 test("a script whose output was cut reads as what it did: a watch, its steps, its failure", () => {
   // A watch returns frames and sound, so its output is always cut (PMV-7).
   const cut = `{"ok":true,"value":{"frames":"${"x".repeat(580)}…`;
@@ -710,7 +742,7 @@ test("a script whose output was cut reads as what it did: a watch, its steps, it
     calls: 2,
   });
 });
-test("a stopped turn folds whole behind “Stopped after”", () => {
+test("a stopped turn folds whole behind “You stopped after”", () => {
   const trace = { id: "t", durationMs: 8_000, steering: false, stopped: true };
   const rows = [
     step("history:u", { role: "user", text: "Go" }),
@@ -720,13 +752,13 @@ test("a stopped turn folds whole behind “Stopped after”", () => {
   expect(list.map((e) => e.kind)).toEqual(["message", "work"]);
   const work = list[1]!;
   if (work.kind !== "work") throw new Error("work");
-  expect(work.label).toBe("Stopped after 8s");
+  expect(work.label).toBe("You stopped after 8s");
   expect(work.summary).toBe("Ran 1 command");
   // An error after it (a later send that failed) doesn't unsay the stop.
   const after = entries(
     withRows([...rows, step("history:e", { role: "assistant", error: true, text: "Overloaded" })]).snapshot,
   );
-  expect(after.find((e) => e.kind === "work")).toMatchObject({ label: "Stopped after 8s" });
+  expect(after.find((e) => e.kind === "work")).toMatchObject({ label: "You stopped after 8s", stopped: true });
 });
 test("folded, a turn keeps the person's steers in view, in order", () => {
   const trace = (id: string) => ({ id, durationMs: 9_000, steering: id !== "t3" });
@@ -1048,7 +1080,7 @@ test("a script still running reads as what it does: a watch watches, a note is k
 test("a script that changed nothing never reads as an edit, done or failed (PMV-11)", () => {
   const looked = activity([step("s", { kind: "tool", toolName: "run_script", label: "Run script", status: "done", effects: { ok: true, changed: false, trace: [] } })])[0]!;
   if (looked.kind !== "tools") throw new Error("tools");
-  expect(looked.details[0]!.verb).toBe("Looked through the project");
+  expect(looked.details[0]!.verb).toBe("Inspected the project");
   const failed = { kind: "tool", toolName: "run_script", label: "Run script", status: "error", output: FAILED_SCRIPT };
   const row = activity([step("f", failed)])[0]!;
   if (row.kind !== "tools") throw new Error("tools");
@@ -1061,4 +1093,24 @@ test("a list marker still waiting for its words is never an empty item (PMV-11)"
   expect(markdown("1. **Trim** it\n2. ").map((b) => b.kind)).toEqual(["li"]);
   expect(markdown("Here:\n\n- one\n-").map((b) => b.kind)).toEqual(["p", "li"]);
   expect(markdown("1. one\n2. two").length).toBe(2);
+});
+test("an error names who failed, and what the turn left in the project (PMV-11)", () => {
+  expect(presentError("stream disconnected before completion", "ChatGPT").title).toBe("ChatGPT stopped responding");
+  expect(presentError("stream disconnected before completion").title).toBe("Connection interrupted");
+  const tool = (id: string, detail: string, changed: boolean) => ({
+    id, commandId: id, chosen: {}, open: false,
+    value: { kind: "tool", toolName: "run_script", label: "Run script", detail, status: "done", effects: { ok: true, changed, trace: [] } },
+  }) as Row;
+  const rows: Row[] = [
+    { id: "u0", commandId: "", chosen: {}, open: false, value: { role: "user", text: "Earlier" } },
+    tool("old", "Graded the intro", true),
+    { id: "u1", commandId: "", chosen: {}, open: false, value: { role: "user", text: "Tighten it" } },
+    tool("a", "Read the timeline", false),
+    tool("b", "Trimmed the second attempt", true),
+    { id: "err", commandId: "", chosen: {}, open: false, value: { role: "assistant", error: true, text: "x" } },
+  ];
+  expect(keptBefore(rows, "err")).toEqual({ edits: 1, steps: 2, label: "Trimmed the second attempt" });
+  expect(keptBefore(rows.slice(0, 4).concat(rows.slice(5)), "err")).toEqual({ edits: 0, steps: 1, label: "" });
+  // The receipt says the edit in its own words.
+  expect(workSummary(rows.slice(3, 5).map((r) => r.value))).toBe("Inspected the project · trimmed the second attempt");
 });

@@ -396,6 +396,7 @@ export function workSummary(
   const recovered = recoveredToolIndices(steps);
   let failed = 0;
   let untouchedFailures = 0;
+  const scriptEdits: string[] = [];
   // Each note's net change over the turn: kept, then dropped again, is
   // nothing; changed without being kept here is an update.
   const notes = new Map<string, { added: boolean; updated: boolean; removed: boolean }>();
@@ -413,6 +414,16 @@ export function workSummary(
     // A script that failed before it changed anything did nothing but fail.
     if (v.status === "error" && isScriptTool(v.toolName) && untouched(v)) {
       untouchedFailures++;
+      continue;
+    }
+    // A script that edited the project in its own words says them.
+    const own = str(v.detail).trim();
+    if (
+      v.status !== "error" && isScriptTool(v.toolName) && effects.changed === true &&
+      !memory.length && own && !looksLikeScript(own)
+    ) {
+      if (!scriptEdits.length) counts.set("script edits", 0);
+      scriptEdits.push(own);
       continue;
     }
     const quiet =
@@ -469,6 +480,10 @@ export function workSummary(
         const f = files.size || n;
         return f === 1 ? "edited 1 file" : `edited ${f} files`;
       }
+      case "script edits":
+        return scriptEdits.length === 1
+          ? scriptEdits[0]!.replace(/^./, (c) => c.toLowerCase())
+          : `made ${scriptEdits.length} edits`;
       case "composition":
         return layers.size === 0
           ? "edited the composition"
@@ -537,6 +552,35 @@ function onlyNotes(effects: Obj, memory: Obj[]): boolean {
     calls.length >= (num(effects.count) ?? calls.length) &&
     calls.every((call) => call.ok === false || NOTES_OR_READS.test(str(call.op) || str(call.tool)))
   );
+}
+/**
+ * What a turn that ended in an error left in the project: the edits it made
+ * before the error row (since the person's request), and the last one's
+ * own words. `steps` is 0 when the turn did no work at all.
+ */
+export function keptBefore(
+  rows: Row[],
+  errorRow: string,
+): { edits: number; steps: number; label: string } {
+  const at = rows.findIndex((r) => r.id === errorRow || (r.commandId && r.commandId === errorRow));
+  let edits = 0;
+  let steps = 0;
+  let label = "";
+  for (let i = (at < 0 ? rows.length : at) - 1; i >= 0; i--) {
+    const v = rows[i]!.value as Obj;
+    if (v.role === "user" && v.steering !== true) break;
+    if (v.kind !== "tool") continue;
+    steps++;
+    const script = isScriptTool(v.toolName);
+    const changed = script
+      ? callEffects(v).changed === true
+      : COMPOSITION_EDITS.test(short(v.toolName)) && v.status !== "error";
+    if (!changed) continue;
+    edits++;
+    const own = str(v.detail).trim();
+    if (!label && own && !looksLikeScript(own)) label = own;
+  }
+  return { edits, steps, label };
 }
 /** Powermove's edits of the composition, worded as layers, not files. */
 const COMPOSITION_EDITS = /^(apply_commands|edit_layer_strips|edit_3d)$/;
@@ -846,9 +890,11 @@ function groupedToolRow(work: Step[]): ToolsRow {
                 ? failure?.call
                   ? `Couldn’t ${failure.call.replace(/^./, (c) => c.toLowerCase())}`
                   : "The script stopped"
-                : untouched(v) || trace?.changed === false
-                  ? "Looked through the project"
-                  : "Edited the composition";
+                : effects.lookup === true
+                  ? "Read the pm API"
+                  : untouched(v) || trace?.changed === false
+                    ? "Inspected the project"
+                    : "Edited the composition";
           rowLabel = rowVerb;
         } else if (!looksLikeScript(rowVerb)) {
           scriptIntents.push(rowVerb);
@@ -1022,6 +1068,8 @@ export type Entry =
       items: Message[];
       /** The person's own words during the turn (steers): shown while folded. */
       said: Message[];
+      /** The person stopped it. */
+      stopped?: boolean;
     }
   | { kind: "working"; key: string; label: string }
   /** What a finished turn kept in project memory, under its reply. */
@@ -1330,13 +1378,14 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
       label: grouped.stopped
         ? grouped.durationMs === undefined
           ? "Stopped"
-          : `Stopped after ${workDuration(grouped.durationMs)}`
+          : `You stopped after ${workDuration(grouped.durationMs)}`
         : grouped.durationMs === undefined
           ? "Work"
           : `Worked for ${workDuration(grouped.durationMs)}`,
       summary: workSummary(work, true, notes.length > 0),
       items: grouped.work,
       said: grouped.work.filter((m) => m.role === "user"),
+      ...(grouped.stopped ? { stopped: true } : {}),
     });
     grouped.reply.forEach(plain);
     if (notes.length) out.push({ kind: "kept", key: `kept-${list[start]!.key}`, notes, ids });
@@ -1427,7 +1476,11 @@ export function nameModels(text: string): string {
 /** The title of every sign-in failure; the card then offers a sign-in. */
 export const SIGN_IN_TITLE = "Sign-in needs attention";
 /** Diagnostics stay available; nobody has to decipher a transport log. */
-export function presentError(raw: string): ErrorPresentation {
+export function presentError(
+  raw: string,
+  /** Who answered (the provider's name), so the title says who failed. */
+  who?: string,
+): ErrorPresentation {
   const details = raw.trim();
   const text = nameModels(unwrap(details));
   const result = (title: string, message: string) => ({
@@ -1471,7 +1524,7 @@ export function presentError(raw: string): ErrorPresentation {
     );
   if (/rate.?limit|\b429\b|overloaded|usage limit/i.test(text))
     return result(
-      "Agent is temporarily unavailable",
+      who ? `${who} is busy right now` : "Agent is temporarily unavailable",
       "Wait a moment, then send your request again. Check your account if you’ve reached a usage limit.",
     );
   if (
@@ -1488,7 +1541,7 @@ export function presentError(raw: string): ErrorPresentation {
     );
   if (/too long|timed? out|timeout/i.test(text))
     return result(
-      "The request timed out",
+      who ? `${who} took too long to answer` : "The request timed out",
       "Check the current result before trying again; the agent may have completed part of the work.",
     );
   if (/ENOSPC|disk.{0,10}full|no space left/i.test(text))
@@ -1507,7 +1560,11 @@ export function presentError(raw: string): ErrorPresentation {
     )
   )
     return result(
-      "Connection interrupted",
+      who && /stream disconnected|ECONNRESET|connection.{0,30}closed/i.test(text)
+        ? `${who} stopped responding`
+        : who
+          ? `The connection to ${who} was interrupted`
+          : "Connection interrupted",
       "Check your internet connection, then try again.",
     );
   if (

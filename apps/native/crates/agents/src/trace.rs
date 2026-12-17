@@ -217,6 +217,12 @@ pub fn effects(tool: &str, input: &Value, output: &Value) -> Option<Value> {
         _ => return None,
     };
     let reply = reply_of(output)?;
+    if memory_args.is_none() && reply["declarations"].is_string() {
+        return Some(
+            json!({"ok": true, "changed": false, "memory": [], "trace": [],
+            "count": 0, "lookup": true}),
+        );
+    }
     if memory_args.is_none()
         && let Some(calls) = reply["trace"].as_array()
     {
@@ -280,8 +286,24 @@ pub fn effects(tool: &str, input: &Value, output: &Value) -> Option<Value> {
 /// A tool's reply as an object. A script that watched answers in several
 /// blocks (its reply, then what it saw: a line per frame, the frames, the
 /// sound), so the reply is the first block that is one; else the whole
-/// output, or what follows its first `{` ("Error: {…}").
+/// output, or what follows its first `{` ("Error: {…}"). Codex can hand the
+/// result back wrapped as text in a result of its own, more than once, so a
+/// reply that is only such a wrapper is opened.
 fn reply_of(output: &Value) -> Option<Value> {
+    let mut reply = block_reply(output)?;
+    for _ in 0..3 {
+        let wrapper = reply.get("content").is_some_and(Value::is_array)
+            && ["ok", "trace", "declarations", "entry"]
+                .iter()
+                .all(|key| reply.get(key).is_none());
+        match wrapper.then(|| block_reply(&reply)).flatten() {
+            Some(inner) => reply = inner,
+            None => break,
+        }
+    }
+    Some(reply)
+}
+fn block_reply(output: &Value) -> Option<Value> {
     let parse = |text: &str| {
         let text = text.trim();
         serde_json::from_str::<Value>(text)
@@ -489,6 +511,29 @@ mod effects_tests {
         ] {
             assert_eq!(effects(foreign, &json!({}), &output), None, "{foreign}");
         }
+    }
+    /// PMV-7's Astra turn: real Codex handed a watch's reply back wrapped as
+    /// text twice over, and a types lookup answers with declarations only,
+    /// so a turn that changed nothing read "Edited the composition".
+    #[test]
+    fn a_reply_codex_wraps_and_a_types_lookup_still_say_they_changed_nothing() {
+        let reply = json!({"calls": "get_timeline, script.watch", "changed": false, "ok": true,
+            "trace": [{"op": "get_timeline", "tool": "get_timeline", "ok": true},
+                      {"op": "script.watch", "tool": "script.watch", "ok": true}]});
+        let wrap =
+            |inner: String| json!({"content": [{"type": "text", "text": inner}]}).to_string();
+        let output = json!({"content": [{"type": "text", "text": wrap(wrap(reply.to_string()))}],
+            "isError": false});
+        let done = effects("run_script", &json!({}), &output).expect("the reply is read");
+        assert_eq!(done["changed"], false);
+        assert_eq!(done["trace"][1]["op"], "script.watch");
+
+        let lookup = json!([{"type": "text", "text": json!({"declarations": "pm.watch(of…)", "missing": []}).to_string()}]);
+        let done = effects("run_script", &json!({}), &lookup).expect("a lookup is read");
+        assert_eq!(done["changed"], false);
+        assert_eq!(done["lookup"], true);
+        assert_eq!(done["trace"], json!([]));
+        assert_eq!(effects("mcp__other__run_script", &json!({}), &lookup), None);
     }
     /// Subagent 3: the Remembered row needed the whole reply, and the
     /// excerpt cuts any script that returns much (a watch's frames, a long

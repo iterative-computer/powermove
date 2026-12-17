@@ -34,6 +34,7 @@ import {
   markdown,
   plain,
   presentError,
+  keptBefore,
   SIGN_IN_TITLE,
   providerName,
   slashCopy,
@@ -53,6 +54,7 @@ import {
   type ToolsRow,
   modelDisplayName,
 } from "./present";
+import { PillRoom, StatusPill, withoutTurnStatus } from "./pill";
 
 /** Pure view memoization using native Preact. Importing preact/compat installs
  * DOM event normalization globally, which changes native field event plans. */
@@ -1241,6 +1243,22 @@ function ModelChooser({
     </div>
   );
 }
+/** Threads by what they're doing: each top-level thread with its
+ * subthreads, working ones (any of them busy) first, each section in the
+ * list's own order. */
+export function threadSections<T extends { thread: { busy: boolean }; depth: number }>(
+  rows: T[],
+): (T & { working: boolean })[] {
+  const families: T[][] = [];
+  for (const r of rows) {
+    if (r.depth === 0 || !families.length) families.push([r]);
+    else families.at(-1)!.push(r);
+  }
+  const marked = families.map((f) => ({ f, working: f.some((r) => r.thread.busy) }));
+  return [...marked.filter((m) => m.working), ...marked.filter((m) => !m.working)].flatMap(
+    ({ f, working }) => f.map((r) => ({ ...r, working })),
+  );
+}
 function Header({
   s,
   n,
@@ -1296,11 +1314,13 @@ function Header({
             placeholder: "Search threads…",
             options: [
               ...(blocked ? [] : [{ label: "New Thread", value: "new" }]),
-              ...nestedThreads(threads).map(({ thread: t, depth }) => ({
+              // What's working first, then the rest; a thread keeps its
+              // subthreads under it, in its section.
+              ...threadSections(nestedThreads(threads)).map(({ thread: t, depth, working }) => ({
                 label: `${"  ".repeat(depth)}${depth ? "↳ " : ""}${threadName(t.title)}${t.busy ? " · Working…" : ""}`,
                 value: `thread:${t.id}`,
                 checked: t.id === s.threadId,
-                category: "Threads",
+                category: working ? "Working" : "Earlier",
               })),
               // Apart from the list, last: the one destructive row.
               ...(current
@@ -1734,6 +1754,15 @@ function InterruptedNotice({ run, send }: { run: InterruptedRun; send: Send }) {
     </div>
   );
 }
+/** What a failed turn left in the project, in words: the person reads
+ * whether their project changed before deciding to try again. */
+function keptLine({ edits, steps, label }: ReturnType<typeof keptBefore>): string | undefined {
+  if (edits === 1 && label) return `Kept from before it stopped: ${label}.`;
+  if (edits === 1) return "The edit it made before stopping is kept.";
+  if (edits > 1) return `The ${edits} edits it made before stopping are kept.`;
+  if (steps > 0) return "Nothing in the project changed.";
+  return undefined;
+}
 function ErrorNotice({
   raw,
   retry,
@@ -1741,8 +1770,14 @@ function ErrorNotice({
   fallbackTitle,
   signIn,
   id,
+  who,
+  kept,
 }: {
   raw: string;
+  /** The provider that failed, named in the title. */
+  who?: string;
+  /** What the failed turn left in the project, in a line of its own. */
+  kept?: string;
   retry?: () => void;
   retryDisabled?: boolean;
   fallbackTitle?: string;
@@ -1751,7 +1786,7 @@ function ErrorNotice({
   id: string;
 }) {
   const [open, setOpen] = useState(false);
-  const p = presentError(raw);
+  const p = presentError(raw, who);
   const reconnect = p.title === SIGN_IN_TITLE ? signIn : undefined;
   const title =
     fallbackTitle && p.title === "Something needs attention"
@@ -1780,6 +1815,7 @@ function ErrorNotice({
         }}
       >
         <text style={{ ...quiet, ...shrink }}>{p.message}</text>
+        {kept && <text style={{ ...quiet, ...shrink, color: t("colors.text") }}>{kept}</text>}
         {(retry || reconnect || details) && (
           <div style={{ ...row, gap: t("metrics.text_padding") }}>
             {reconnect && (
@@ -2103,6 +2139,8 @@ function AssistantMessageView({
         <ErrorNotice
           id={`error-${m.key}`}
           raw={text}
+          who={named(s.catalog.providers, s.settings.provider) || undefined}
+          kept={keptLine(keptBefore(s.rows.items, m.rowId))}
           // Only the thread's latest outcome offers Try Again.
           {...(latest ? { retry: () => send({ type: "retry", id: m.rowId }) } : {})}
           retryDisabled={working}
@@ -2854,7 +2892,7 @@ function Trail({
 }) {
   const rows = activity(m.steps);
   const running = s.runId !== null && m.live;
-  if (!rows.length && running && s.activity)
+  if (!rows.length && running && s.activity && !s.stalled)
     return (
       <div
         role="status"
@@ -2983,7 +3021,9 @@ function Tools({
     live ||
     r.details.some((d) => (d.task && d.status === "error") || d.needsModel);
   const open = local.open[r.key] ?? auto;
-  const headerless = r.toolCount === 0;
+  // While the turn runs its steps stand flat, one list in the order they
+  // happen (the running one says what's happening); it folds once done.
+  const headerless = r.toolCount === 0 || live;
   const running = r.status === "running";
   const details = (
     <div
@@ -3663,6 +3703,7 @@ function Conversation({
   starting,
   retryLocal,
   resend,
+  resume,
 }: {
   s: Snapshot;
   send: Send;
@@ -3672,8 +3713,11 @@ function Conversation({
   /** Send a direction the run refused again, as a message of its own
    * (queued while a turn runs); absent while the composer holds a draft. */
   resend?: (from: string, text: string) => void;
+  /** Send words of the person's own as the next message (an empty
+   * composer only); absent while the composer holds a draft. */
+  resume?: (text: string) => void;
 }) {
-  const list = entries(s);
+  const list = withoutTurnStatus(entries(s));
   // An error card after a failed send tells its failure (with Try Again),
   // so the bubble doesn't say it again; only the latest outcome retries.
   const said = messages(s).filter((m) => m.value.delivery !== "queued");
@@ -3686,6 +3730,7 @@ function Conversation({
     if (m.role === "user" && next?.role === "assistant" && next.value.error === true)
       told.add(m.rowId);
   });
+  const lastWork = list.filter((e) => e.kind === "work").at(-1)?.key;
   const render = (e: Entry): ComponentChildren => {
     if (e.kind === "working") {
       if (starting === "waiting") return null;
@@ -3822,6 +3867,17 @@ function Conversation({
           ) : (
             // Folded, the work goes; what the person said stays, in order.
             e.said.map((m) => item(m))
+          )}
+          {e.stopped && e.key === lastWork && s.runId === null && resume && (
+            // The turn the person stopped picks up where it stopped, in
+            // their own words; what Up next holds waits for its Send Now.
+            <div style={{ ...row, paddingLeft: t("metrics.hit"), gap: t("space.xs") }}>
+              <QueueAction
+                label="Resume"
+                title="Ask the agent to carry on from where it stopped"
+                onClick={() => resume("Carry on from where you stopped.")}
+              />
+            </div>
           )}
         </div>
       );
@@ -4085,6 +4141,65 @@ function UpNext({ s, n, send }: { s: Snapshot; n: NativeFacts; send: Send }) {
           </div>
         );
       })}
+    </div>
+  );
+}
+/** A time as the editor's clock reads it to a person: m:ss.t. */
+function clock(seconds: number): string {
+  const tenths = Math.max(0, Math.round(seconds * 10));
+  const m = Math.floor(tenths / 600);
+  const sec = Math.floor((tenths % 600) / 10);
+  return `${m}:${String(sec).padStart(2, "0")}.${tenths % 10}`;
+}
+/**
+ * What the next message carries from the editor without being asked: the
+ * playhead and the selected clips, as quiet chips over the draft, so what
+ * the agent will look at is never a guess.
+ */
+function ContextChips({ s }: { s: Snapshot }) {
+  const c = s.context;
+  if (!c) return null;
+  const more = c.selected - c.clips.length;
+  const chip = (key: string, symbol: string, label: string, title: string) => (
+    <div
+      key={key}
+      role="note"
+      label={title}
+      title={title}
+      style={{
+        ...row,
+        flexShrink: 0,
+        gap: t("space.xs"),
+        height: t("metrics.hit"),
+        paddingLeft: t("space.sm"),
+        paddingRight: t("space.sm"),
+        borderRadius: t("metrics.inner_radius"),
+        background: t("colors.hover"),
+      }}
+    >
+      <div metadata={{ symbol }} style={{ color: t("colors.muted"), symbolSize: t("metrics.symbol_inline") }} />
+      <text style={{ ...quiet, whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" }}>{label}</text>
+    </div>
+  );
+  return (
+    <div
+      id="agent-context"
+      role="group"
+      label="Sent with your message"
+      style={{
+        ...row,
+        flexWrap: "wrap",
+        gap: t("space.xs"),
+        paddingTop: t("space.sm"),
+        paddingLeft: t("space.sm"),
+        paddingRight: t("space.sm"),
+      }}
+    >
+      {chip("time", "timeline.selection", clock(c.time), `Playhead at ${clock(c.time)}, sent with your message`)}
+      {c.clips.map((clip) =>
+        chip(`clip-${clip.id}`, "film", clip.name || "Untitled clip", `${clip.name || "Untitled clip"} is selected, sent with your message`),
+      )}
+      {more > 0 && <text style={faint}>{`+${more}`}</text>}
     </div>
   );
 }
@@ -4704,6 +4819,7 @@ function Composer({
       }}
     >
       <UpNext s={s} n={n} send={send} />
+      <ContextChips s={s} />
       {(s.attachments.length > 0 || dropTarget || (s.draft.citations?.length ?? 0) > 0) && (
         <div
           style={{
@@ -5115,6 +5231,7 @@ export function AgentView({
 }) {
   const pending = useRef(false);
   const hintTurns = useRef(new Set<string>());
+  const [holds, setHolds] = useState(0);
   const requestedStop = useRef<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submission, setSubmission] = useState<LocalSend>();
@@ -5306,7 +5423,12 @@ export function AgentView({
   if (!n.visible) return null;
   const local: Local = {
     open,
-    toggle: (key, value) => setOpen({ ...open, [key]: value }),
+    toggle: (key, value) => {
+      // Opening something to read holds the transcript where it is: the
+      // end no longer pulls it down as the opened rows grow it.
+      if (value) setHolds((n) => n + 1);
+      setOpen({ ...open, [key]: value });
+    },
     typed,
     type: (key, text) => setTyped({ ...typed, [key]: text }),
   };
@@ -5374,7 +5496,11 @@ export function AgentView({
                   // needs about this much; below it, the compact welcome.
                   scrollCompactBelow: 240,
                 }
-              : { scrollAnchor: "end", scrollToken: `${s.threadId}:${jumps + (s.draft.sent === undefined ? followed.current.sends : s.draft.sent + Number(optimistic))}` }),
+              : {
+                  scrollAnchor: "end",
+                  scrollToken: `${s.threadId}:${jumps + (s.draft.sent === undefined ? followed.current.sends : s.draft.sent + Number(optimistic))}`,
+                  ...(holds ? { scrollHold: holds } : {}),
+                }),
           }}
           style={{
             ...column,
@@ -5461,6 +5587,16 @@ export function AgentView({
                           })
                       : undefined
                   }
+                  resume={
+                    published.draft.text.trim() === "" && published.attachments.length === 0
+                      ? (text) =>
+                          submit({
+                            type: "submit",
+                            text,
+                            ...(published.draft.sent === undefined ? {} : { composerEpoch: published.draft.sent }),
+                          })
+                      : undefined
+                  }
                   retryLocal={localSend?.failed ? {
                     id: localSend.row.id,
                     run: () => submit({
@@ -5507,37 +5643,23 @@ export function AgentView({
               </div>
             )}
             {!setup && <PlanPreview s={s} send={send} />}
+            {!setup && <PillRoom s={s} starting={waiting} />}
           </div>
         </div>
-        {!empty && !setup && away && (
-          <div
-            style={{
-              ...row,
-              justifyContent: "center",
-              position: "absolute",
-              left: t("metrics.gap"),
-              right: t("metrics.gap"),
-              bottom: t("metrics.gap"),
+        {!setup && (
+          <StatusPill
+            s={s}
+            n={n}
+            send={send}
+            starting={waiting}
+            away={!empty && away}
+            onLatest={() => {
+              if (s.rows.range[1] < s.rows.count)
+                send({ type: "loadRows", direction: "latest" });
+              setAway(false);
+              setJumps(jumps + 1);
             }}
-          >
-            <UI.ToolbarItem
-              id="agent-jump"
-              label="Scroll to latest"
-              title="Scroll to latest"
-              metadata={{ symbol: "chevron.down" }}
-              onClick={() => {
-                if (s.rows.range[1] < s.rows.count)
-                  send({ type: "loadRows", direction: "latest" });
-                setAway(false);
-                setJumps(jumps + 1);
-              }}
-              style={{
-                background: t("colors.fill"),
-                borderRadius: t("metrics.popover_radius"),
-                symbolSize: t("metrics.symbol_inline"),
-              }}
-            />
-          </div>
+          />
         )}
       </div>
       {!setup &&

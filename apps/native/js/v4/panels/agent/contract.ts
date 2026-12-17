@@ -86,6 +86,9 @@ export interface Snapshot {
   saveError: string | null;
   stopError: string | null;
   elapsedMs: number | null;
+  /** What the next request is handed from the editor (the playhead, in
+   * seconds, and the selected clips), shown beside the draft. */
+  context?: { time: number; clips: { id: string; name: string }[]; selected: number } | null;
   /** What the run is doing before its first step lands. */
   activity?: string;
   /** The provider has sent nothing for a while: offer Keep Waiting (`keepWaiting`) and Restart Turn (`restartTurn`). */

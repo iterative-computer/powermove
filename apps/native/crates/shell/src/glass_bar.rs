@@ -5,8 +5,10 @@
 //! type). A surface raises one while something waits
 //! on the person (the timeline's change bar, and the card under an opened
 //! cut, which adds a quieter second line). Text longer than its room fades
-//! out at its end. The system draws, tracks and focuses it; GPUI only places
-//! it (`NativeControlSlot`).
+//! out at its end. A status capsule (the agent's turn) leads its label with a
+//! spinner or a symbol, may take a tone, and grows into a card with its
+//! buttons under its two lines when something needs the person. The system
+//! draws, tracks and focuses it; GPUI only places it (`NativeControlSlot`).
 use gpui::{prelude::*, *};
 use gpui_macos::native_control::NativeControlSlot;
 use objc2::{
@@ -36,11 +38,32 @@ const SYMBOL_SEGMENT: f64 = 34.;
 const FADE: f64 = 20.;
 /// A two-line card's text block inset, top and bottom.
 const BLOCK_INSET: f64 = 7.;
+/// The room between a lead (spinner or symbol) and the label.
+const LEAD_GAP: f64 = 8.;
+/// A stacked card's text inset, and its buttons' inset from its edge (the
+/// card's radius is theirs plus this: concentric).
+const CARD_PAD: f64 = 14.;
+const CARD_INSET: f64 = 8.;
+/// The room between a stacked card's lines and its buttons.
+const CARD_GAP: f64 = 8.;
 
 /// One button: an SF Symbol (or vendored glyph) with its name, or a title.
 pub enum Item<'a> {
     Symbol(&'a str, &'a str),
     Text(&'a str),
+    /// A title led by its symbol ("↓ Latest").
+    Titled(&'a str, &'a str),
+}
+
+/// What leads a status capsule's label.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Lead {
+    #[default]
+    None,
+    /// The system's small spinner: work is under way.
+    Spinner,
+    /// An SF Symbol, in the label's tone.
+    Symbol(String),
 }
 
 struct TargetState {
@@ -72,6 +95,13 @@ pub(crate) struct Capsule {
     /// The quieter second line (hidden while empty).
     detail: Retained<NSTextField>,
     pub(crate) controls: Retained<NSView>,
+    /// The spinner or symbol before the label, and what it is.
+    lead: Option<(Lead, Retained<NSView>)>,
+    /// The label's ink (0xRRGGBB), or the label colour.
+    tone: Option<u32>,
+    /// The buttons stand under the lines, in a card.
+    stacked: bool,
+    body_size: f64,
 }
 
 impl Capsule {
@@ -116,6 +146,28 @@ impl Capsule {
                             mtm,
                         )
                     },
+                    Item::Titled(symbol, title) => {
+                        // In the title's own ink: a toolbar bezel shown at
+                        // rest tints a template symbol with the accent.
+                        let image = crate::native::toolbar_symbol(symbol, title, t);
+                        let ink = NSImageSymbolConfiguration::configurationWithHierarchicalColor(
+                            &NSColor::labelColor(),
+                        );
+                        let image = image.imageWithSymbolConfiguration(&ink).unwrap_or(image);
+                        image.setTemplate(false);
+                        let b = unsafe {
+                            NSButton::buttonWithTitle_image_target_action(
+                                &NSString::from_str(title),
+                                &image,
+                                Some(target),
+                                Some(action),
+                                mtm,
+                            )
+                        };
+                        b.setImagePosition(NSCellImagePosition::ImageLeading);
+                        b.setContentTintColor(Some(&NSColor::labelColor()));
+                        b
+                    }
                 };
                 button.setBezelStyle(NSBezelStyle::Toolbar);
                 button.setShowsBorderOnlyWhileMouseInside(true);
@@ -169,6 +221,85 @@ impl Capsule {
             label,
             detail,
             controls,
+            lead: None,
+            tone: None,
+            stacked: false,
+            body_size: t.typography.body as f64,
+        }
+    }
+
+    /// Makes it a status capsule: `lead` before the label (its digits
+    /// tabular, so a ticking clock never shifts it), the label and lead in
+    /// `tone` (0xRRGGBB) or the label colour, and with `stacked` its buttons
+    /// under its lines in a card. Call [`Capsule::set_lines`] after.
+    pub(crate) fn set_status(&mut self, lead: &Lead, tone: Option<u32>, stacked: bool) {
+        let mtm = MainThreadMarker::new().expect("main thread");
+        self.label.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
+            self.body_size,
+            unsafe { NSFontWeightRegular },
+        )));
+        let ink = tone.map_or_else(NSColor::labelColor, crate::native::native_color);
+        self.label.setTextColor(Some(&ink));
+        if self.lead.as_ref().map(|(l, _)| l) != Some(lead) {
+            if let Some((_, view)) = self.lead.take() {
+                view.removeFromSuperview();
+            }
+            let view: Option<Retained<NSView>> = match lead {
+                Lead::None => None,
+                Lead::Spinner => {
+                    let spinner =
+                        NSProgressIndicator::initWithFrame(NSProgressIndicator::alloc(mtm), NSRect::ZERO);
+                    spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+                    spinner.setControlSize(NSControlSize::Small);
+                    spinner.setIndeterminate(true);
+                    spinner.sizeToFit();
+                    unsafe { spinner.startAnimation(None) };
+                    Some(Retained::into_super(spinner))
+                }
+                Lead::Symbol(name) => {
+                    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                        &NSString::from_str(name),
+                        None,
+                    );
+                    image.map(|image| {
+                        let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(
+                            self.body_size,
+                            unsafe { NSFontWeightRegular },
+                        );
+                        let image = image.imageWithSymbolConfiguration(&config).unwrap_or(image);
+                        let v = NSImageView::imageViewWithImage(&image, mtm);
+                        v.setFrameSize(image.size());
+                        Retained::into_super(Retained::into_super(v))
+                    })
+                }
+            };
+            if let Some(view) = view {
+                crate::native::contents(&self.glass).addSubview(&view);
+                self.lead = Some((lead.clone(), view));
+            }
+        }
+        if let Some((_, view)) = &self.lead
+            && let Some(v) = view.downcast_ref::<NSImageView>()
+        {
+            v.setContentTintColor(Some(&ink));
+        }
+        self.tone = tone;
+        if self.stacked != stacked {
+            self.stacked = stacked;
+            self.detail.setLineBreakMode(if stacked {
+                NSLineBreakMode::ByWordWrapping
+            } else {
+                NSLineBreakMode::ByClipping
+            });
+            self.detail.setMaximumNumberOfLines(if stacked { 3 } else { 1 });
+            if !stacked {
+                self.detail.setPreferredMaxLayoutWidth(0.);
+            }
+            for view in self.controls.subviews().iter() {
+                if let Some(b) = view.downcast_ref::<NSButton>() {
+                    b.setShowsBorderOnlyWhileMouseInside(!stacked);
+                }
+            }
         }
     }
 
@@ -196,6 +327,17 @@ impl Capsule {
     }
 
     fn layout(&self, two_lines: bool, room: f64) -> (f64, f64) {
+        let seg = self.controls.frame().size;
+        let lead = self.lead.as_ref().map(|(_, v)| v.frame().size);
+        let lead_width = lead.map_or(0., |s| s.width.ceil() + LEAD_GAP);
+        let stacked = self.stacked && seg.width > 0.;
+        if stacked && two_lines {
+            // A card's second line wraps under its first, as wide as the
+            // first or its buttons.
+            let first = self.label.fittingSize().width.ceil();
+            let wrap = first.max(seg.width - lead_width).min(room.max(FADE * 3.));
+            self.detail.setPreferredMaxLayoutWidth(wrap);
+        }
         let lines: Vec<&Retained<NSTextField>> = if two_lines {
             vec![&self.label, &self.detail]
         } else {
@@ -205,36 +347,64 @@ impl Capsule {
         let fitted = sizes.iter().map(|s| s.width.ceil()).fold(0., f64::max);
         let room = fitted.min(room.max(FADE * 3.));
         let block: f64 = sizes.iter().map(|s| s.height).sum();
-        let seg = self.controls.frame().size;
-        let height = PILL
-            .max(seg.height + 2. * INSET)
-            .max(block + 2. * BLOCK_INSET);
-        let width = LEAD + room + LEAD / 2. + seg.width + INSET;
+        let pad = if stacked { CARD_PAD } else { LEAD };
+        let text_x = pad + lead_width;
+        let (width, height, radius) = if stacked {
+            let width = (text_x + room + pad).max(seg.width + 2. * CARD_INSET);
+            let height = CARD_PAD + block + CARD_GAP + seg.height + CARD_INSET;
+            (width, height, (seg.height / 2. + CARD_INSET).round())
+        } else {
+            let height = PILL
+                .max(seg.height + 2. * INSET)
+                .max(block + 2. * BLOCK_INSET);
+            let bare = fitted == 0. && lead.is_none() && seg.width > 0.;
+            let width = if bare {
+                seg.width + 2. * INSET
+            } else if seg.width > 0. {
+                text_x + room + LEAD / 2. + seg.width + INSET
+            } else {
+                text_x + room + LEAD
+            };
+            (width, height, height / 2.)
+        };
         let glass = NSRect::new(NSPoint::new(MARGIN, MARGIN), NSSize::new(width, height));
         self.root
             .setFrameSize(NSSize::new(width + 2. * MARGIN, height + 2. * MARGIN));
         self.glass.setFrame(glass);
         if let Some(v) = self.glass.downcast_ref::<NSGlassEffectView>() {
-            v.setCornerRadius(height / 2.);
+            v.setCornerRadius(radius);
         } else if let Some(layer) = self.glass.layer() {
-            layer.setCornerRadius(height / 2.);
+            layer.setCornerRadius(radius);
             layer.setMasksToBounds(true);
         }
         let body = crate::native::contents(&self.glass);
         body.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(width, height)));
-        // The lines stand as one block, centred; the first on top (the body
-        // is not flipped).
-        let mut y = ((height + block) / 2.).round();
-        for (line, size) in lines.iter().zip(&sizes) {
+        // The lines stand as one block, centred (a card's at its top); the
+        // first on top (the body is not flipped).
+        let mut y = if stacked {
+            height - CARD_PAD
+        } else {
+            ((height + block) / 2.).round()
+        };
+        for (i, (line, size)) in lines.iter().zip(&sizes).enumerate() {
             y -= size.height;
             let shown = NSSize::new(size.width.min(room), size.height);
-            line.setFrame(NSRect::new(NSPoint::new(LEAD, y), shown));
+            line.setFrame(NSRect::new(NSPoint::new(text_x, y), shown));
             fade_end(line, size.width > room + 0.5);
+            if i == 0
+                && let (Some((_, view)), Some(own)) = (&self.lead, lead)
+            {
+                view.setFrameOrigin(NSPoint::new(
+                    pad,
+                    (y + (size.height - own.height) / 2.).round(),
+                ));
+            }
         }
-        self.controls.setFrameOrigin(NSPoint::new(
-            width - INSET - seg.width,
-            ((height - seg.height) / 2.).round(),
-        ));
+        self.controls.setFrameOrigin(if stacked {
+            NSPoint::new(width - CARD_INSET - seg.width, CARD_INSET)
+        } else {
+            NSPoint::new(width - INSET - seg.width, ((height - seg.height) / 2.).round())
+        });
         (width, height)
     }
 
@@ -253,6 +423,7 @@ pub struct GlassBar {
     slot: Rc<NativeControlSlot>,
     _target: Retained<Target>,
     text: (String, String, Option<u32>),
+    status: (Lead, Option<u32>, bool),
     /// The widest the text may stand before it fades.
     room: f64,
     size: (f64, f64),
@@ -300,6 +471,7 @@ impl GlassBar {
             slot,
             _target: target,
             text: Default::default(),
+            status: Default::default(),
             room: f64::MAX,
             size: (0., 0.),
         };
@@ -319,6 +491,17 @@ impl GlassBar {
         }
         self.text = text;
         self.size = self.capsule.set_lines(label, detail, color, self.room);
+    }
+    /// A status capsule's lead, tone (0xRRGGBB) and whether its buttons
+    /// stand under its lines in a card; the capsule fits them.
+    pub fn set_status(&mut self, lead: Lead, tone: Option<u32>, stacked: bool) {
+        let status = (lead, tone, stacked);
+        if self.status == status {
+            return;
+        }
+        self.capsule.set_status(&status.0, status.1, status.2);
+        self.status = status;
+        self.size = self.capsule.layout(!self.text.1.is_empty(), self.room);
     }
     /// The widest the text may stand; longer text fades out at its end.
     pub fn set_text_room(&mut self, room: f64) {

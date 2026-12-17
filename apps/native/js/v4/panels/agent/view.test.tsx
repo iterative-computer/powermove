@@ -351,10 +351,11 @@ test("the thread picker lists threads with their state, switches, and offers New
   ).toContain("Ask which title to add");
   await root.drive(picker.id, "click");
   await Promise.resolve();
+  // The working thread leads (PMV-11).
   expect(asked[0]!.options.map((o) => o.label)).toEqual([
     "New Thread",
-    "Ask which title to add",
     "Make the headline · Working…",
+    "Ask which title to add",
     "Delete Thread…",
   ]);
   pick = "delete:thread";
@@ -858,7 +859,7 @@ test("a finished turn folds its work behind “Worked for”, and its tool group
   assertWire(commits);
   root.dispose();
 });
-test("a running turn shows its timer under the request and keeps its live work open", async () => {
+test("a running turn shows its clock in the status pill and keeps its live work open", async () => {
   const { root, commits } = mount();
   const rows: Row[] = [
     turn()[0]!,
@@ -880,8 +881,10 @@ test("a running turn shows its timer under the request and keeps its live work o
   p.snapshot.runId = "run";
   p.snapshot.elapsedMs = 5_400;
   await root.render(<AgentView publication={p} send={() => {}} />);
-  expect(has(root, "Working for 5s")).toBe(true);
-  expect(has(root, "Inspecting the project")).toBe(true);
+  expect(byId(root, "agent-status-pill").props.label).toBe("Working · 5s");
+  expect(has(root, "Working for 5s")).toBe(false);
+  // A running turn's steps stand flat: no group header repeats the step (PMV-11).
+  expect(has(root, "Inspecting the project")).toBe(false);
   // The call in flight keeps its harness's own words, with a spinner.
   expect(root.inspect().nodes.some((n) => n.text === "Get project state")).toBe(true);
   expect(has(root, "Get project state is running")).toBe(true);
@@ -2004,7 +2007,8 @@ test("a real provider timeout keeps the failure card and its details", async () 
         .nodes.some(
           (n) =>
             n.props.role === "alert" &&
-            String(n.props.label).startsWith("The request timed out"),
+            // It names who failed (PMV-11).
+            String(n.props.label).startsWith("ChatGPT took too long to answer"),
         ),
     ).toBe(true);
     expect(has(root, "Try Again")).toBe(true);
@@ -2078,7 +2082,9 @@ test(`${method} paints the user bubble and Stop in the first frame`, async () =>
   await pending;
   await render();
   expect(byLabel(root, "You said: First message").id).toBe(bubble);
-  expect(has(root, "Working for 0s")).toBe(true);
+  // The turn's pill waits out its first 400 ms; no row stands in for it.
+  expect(has(root, "Working for 0s")).toBe(false);
+  expect(root.inspect().nodes.some((n) => n.props.id === "agent-status-pill")).toBe(false);
   await root.dispose();
 });
 }
@@ -2106,7 +2112,7 @@ test("a host refusal keeps the first bubble, restores the draft and offers Retry
   await root.dispose();
 });
 
-test("a slow start keeps one timer row and can be stopped before host acceptance", async () => {
+test("a slow start keeps one status pill and can be stopped before host acceptance", async () => {
   const { root } = mount();
   const p = fixture();
   p.snapshot.draft.text = "Start slowly";
@@ -2120,13 +2126,13 @@ test("a slow start keeps one timer row and can be stopped before host acceptance
   }} />);
   await render();
   await root.drive(byId(root, "agent-send").id, "click");
-  expect(has(root, "Starting…")).toBe(false);
-  expect(has(root, "Working for 0s")).toBe(false);
+  const pill = () => root.inspect().nodes.find((n) => n.props.id === "agent-status-pill");
+  expect(pill()).toBeUndefined();
   await root.drive(byId(root, "agent-stop").id, "click");
   expect(actions).toHaveLength(1);
-  await new Promise((resolve) => setTimeout(resolve, 330));
+  await new Promise((resolve) => setTimeout(resolve, 430));
   await root.flush();
-  expect(has(root, "Starting…")).toBe(true);
+  expect(pill()?.props.label).toBe("Stopping…");
   p.snapshot.draft.text = "";
   p.snapshot.sendable = false;
   p.snapshot.runId = "run";
@@ -2140,10 +2146,13 @@ test("a slow start keeps one timer row and can be stopped before host acceptance
   await render();
   expect(actions.at(-1)).toEqual({ type: "stop" });
   const timer = byLabel(root, "Starting…").id;
+  expect(pill()?.id).toBe(timer);
   p.snapshot.starting = false;
-  p.snapshot.elapsedMs = 0;
+  p.snapshot.elapsedMs = 1_000;
+  p.snapshot.rows.items.push({ id: "live:t", commandId: "t", chosen: {}, open: false, value: { kind: "text", text: "On it" } });
+  p.snapshot.rows.count = p.snapshot.rows.range[1] = 2;
   await render();
-  expect(byLabel(root, "Working for 0s").id).toBe(timer);
+  expect(byLabel(root, "Writing · 1s").id).toBe(timer);
   await root.dispose();
 });
 
@@ -3088,16 +3097,14 @@ test("Direction C quiet inline thread: hairline spine, absorbed retries, hidden 
   p.snapshot.runId = "run";
   try {
     await root.render(<AgentView publication={p} send={() => {}} />);
-    // Recovered retry stays out of the header failure count; intent promotes to title.
-    expect(has(root, "Raise captions, 2s")).toBe(true);
+    // A running turn's steps stand flat, with no header over them (PMV-11).
+    expect(has(root, "Raise captions, 2s")).toBe(false);
     const nodes = root.inspect().nodes;
     const serialized = JSON.stringify(nodes);
     expect(serialized).not.toContain("colors.danger");
     expect(serialized).not.toContain("const ls = await");
-    // Expanded tool list renders on Direction C's 1px hairline spine.
     const list = nodes.find((n) => n.props.label === "Tool activity details")!;
-    expect((list.props.style as any)?.borderLeftWidth).toEqual({ token: "metrics.border" });
-    expect((list.props.style as any)?.borderColor).toEqual({ token: "colors.hairline" });
+    expect((list.props.style as any)?.borderLeftWidth).toBeUndefined();
     // Recovered retry uses hollow circle.dashed shape and calm "Retried" copy.
     expect(nodes.some((n) => (n.props.metadata as any)?.symbol === "circle.dashed")).toBe(true);
     expect(nodes.some((n) => n.text === "Retried")).toBe(true);
@@ -3341,4 +3348,58 @@ test("a Remembered row says it opens Project Settings and holds its notes whole 
   expect(actions.at(-1)).toEqual({ type: "openSettings", section: "memory", keptNotes: ["m1"] });
   assertWire(commits);
   await root.dispose();
+});
+test("opening a fold holds the transcript where the reader is (PMV-11)", async () => {
+  const { root, commits } = mount();
+  const trace = { id: "t", durationMs: 9_000, steering: false };
+  const p = withRows([
+    { id: "history:u", commandId: "", chosen: {}, open: false, value: { role: "user", text: "Go" } },
+    { id: "history:t/step-0:c", commandId: "c", chosen: {}, open: false, trace,
+      value: { kind: "tool", toolName: "bash", label: "Run", detail: "ls", status: "done" } },
+    { id: "history:t/step-1:a", commandId: "a", chosen: {}, open: false, trace, value: { kind: "text", text: "Done." } },
+  ]);
+  await root.render(<AgentView publication={p} send={() => {}} />);
+  const hold = () => (byId(root, "agent-conversation").props.metadata as any).scrollHold;
+  expect(hold()).toBeUndefined();
+  await root.drive(byLabel(root, "Worked for 9s, Ran 1 command").id, "click");
+  expect(hold()).toBe(1);
+  // Closing it never pulls the reader anywhere.
+  await root.drive(byLabel(root, "Worked for 9s, Ran 1 command").id, "click");
+  expect(hold()).toBe(1);
+  assertWire(commits);
+  root.dispose();
+});
+test("the composer shows what the next message carries from the editor: the playhead and the selection (PMV-11)", async () => {
+  const { root, commits } = mount();
+  const p = fixture();
+  p.snapshot.context = { time: 14.24, clips: [{ id: "l1", name: "IMG_6472" }, { id: "l2", name: "" }], selected: 4 };
+  await root.render(<AgentView publication={p} send={() => {}} />);
+  expect(byId(root, "agent-composer").children).toContain(byId(root, "agent-context").id);
+  expect(has(root, "Playhead at 0:14.2, sent with your message")).toBe(true);
+  expect(has(root, "IMG_6472 is selected, sent with your message")).toBe(true);
+  expect(has(root, "Untitled clip is selected, sent with your message")).toBe(true);
+  expect(root.inspect().nodes.some((n) => n.text === "+2")).toBe(true);
+  assertWire(commits);
+  root.dispose();
+});
+test("the thread list puts what's working first, each thread with its subthreads (PMV-11)", async () => {
+  const { root } = mount();
+  const p = fixture();
+  p.snapshot.threads = [
+    { id: "a", title: "Polish the ad", busy: false, updatedAt: 3 },
+    { id: "a1", parentId: "a", title: "Captions", busy: true, updatedAt: 3 },
+    { id: "b", title: "Rough cut", busy: false, updatedAt: 2 },
+    { id: "c", title: "Grade", busy: true, updatedAt: 1 },
+  ];
+  const requests: Parameters<Menu>[0][] = [];
+  await root.render(<AgentView publication={p} menu={(r) => { requests.push(r); return new Promise(() => {}); }} send={() => {}} />);
+  await root.drive(byId(root, "agent-threads").id, "click");
+  const rows = requests[0]!.options.filter((o) => String(o.value).startsWith("thread:"));
+  expect(rows.map((o) => [o.value, o.category])).toEqual([
+    ["thread:a", "Working"],
+    ["thread:a1", "Working"],
+    ["thread:c", "Working"],
+    ["thread:b", "Earlier"],
+  ]);
+  root.dispose();
 });

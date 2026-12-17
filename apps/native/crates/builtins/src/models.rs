@@ -911,6 +911,7 @@ impl Backend {
             if !review.is_null() {
                 snapshot["cutReview"] = review;
             }
+            snapshot["context"] = crate::agent_context::composer_context(&published);
         }
         let session = panel.session(active).map_err(|e| format!("{e:?}"))?;
         // What each of this thread's turns changed: its Changes card.
