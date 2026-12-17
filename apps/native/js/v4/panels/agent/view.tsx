@@ -29,6 +29,7 @@ import {
   breakable,
   activity,
   effortLabel,
+  effortShort,
   entries,
   messages,
   markdown,
@@ -1107,6 +1108,7 @@ function ModelChooser({
   mark,
   model,
   effort,
+  effortText = effort,
   disabled,
   opened,
   openModels,
@@ -1118,6 +1120,8 @@ function ModelChooser({
   model: string;
   /** Null for a model with no effort levels. */
   effort: string | null;
+  /** The effort as shown: its short name at the narrowest dock. */
+  effortText?: string | null;
   disabled: boolean;
   opened: string | null;
   openModels: (anchor: number) => void;
@@ -1237,7 +1241,7 @@ function ModelChooser({
                 textOverflow: "ellipsis",
               }}
             >
-              {effort}
+              {effortText}
             </text>
             {chevron(opened === "effort", false)}
           </>,
@@ -4268,6 +4272,10 @@ function KeyHints({
 }
 
 // ── Composer ─────────────────────────────────────────────────────────────
+/** Below this panel width Approvals steps out of the composer's row. */
+export const NARROW = 400;
+/** Below this the effort takes its short name ("Med"). */
+export const NARROWEST = 340;
 
 /** The catalog's name for a value (the value itself when unlisted). The
  *  model already names the provider's default model for "no choice"; only
@@ -4308,8 +4316,11 @@ function Composer({
   menu,
   shown,
   hintTurns,
+  width = null,
 }: {
   key?: string;
+  /** The panel's measured width (10 pt steps), null until the host says. */
+  width?: number | null;
   s: Snapshot;
   n: NativeFacts;
   send: Send;
@@ -4325,6 +4336,9 @@ function Composer({
 }) {
   const [dragging, setDragging] = useState(false);
   const working = s.runId !== null;
+  // The row fits its real width, never clipping a control part-way:
+  // Approvals steps out first, then the effort takes its short name.
+  const fit = width === null ? "wide" : width < NARROWEST ? "narrowest" : width < NARROW ? "narrow" : "wide";
   const harness = harnessMode(s);
   const available = n.connection === "connected" || working;
   const disabled = !available || s.composerDisabled;
@@ -4981,6 +4995,7 @@ function Composer({
                 : modelName
           }
           effort={!signedOut && efforts.length > 0 ? effortName : null}
+          effortText={!signedOut && efforts.length > 0 ? (fit === "narrowest" && effortNow ? effortShort(effortNow) : effortName) : null}
           disabled={!menu || choicesLocked}
           opened={openPicker}
           openModels={openModels}
@@ -4989,7 +5004,7 @@ function Composer({
         />
         {/* Approvals can't change while a turn runs: it steps out of the
             row then, so the model's name and the send slot keep their room. */}
-        {!working && <button
+        {!working && fit === "wide" && <button
           id="agent-access"
           role="button"
           tabIndex={0}
@@ -5350,6 +5365,7 @@ export function AgentView({
   const [typed, setTyped] = useState<Record<string, string>>({});
   const [away, setAway] = useState(false);
   const [compactWelcome, setCompactWelcome] = useState(false);
+  const [panelWidth, setPanelWidth] = useState<number | null>(null);
   useLayoutEffect(() => setAway(false), [s.threadId]);
   const [jumps, setJumps] = useState(0);
   const newestUser = s.rows.items.reduce<string | undefined>(
@@ -5479,9 +5495,10 @@ export function AgentView({
           label={setup ? "Agent setup" : "Agent conversation"}
           tabIndex={0}
           onScroll={(e) => {
-            const { away, compact, top, bottom } = obj(e.value);
+            const { away, compact, top, bottom, width } = obj(e.value);
             if (typeof away === "boolean") setAway(away);
             if (typeof compact === "boolean") setCompactWelcome(compact);
+            if (typeof width === "number") setPanelWidth(width);
             if (top === true && s.rows.range[0] > 0)
               send({ type: "loadRows", direction: "earlier" });
             if (bottom === true && s.rows.range[1] < s.rows.count)
@@ -5490,6 +5507,9 @@ export function AgentView({
           metadata={{
             count: s.rows.count,
             range: s.rows.range as unknown as Json,
+            // The host reports the panel's real width, so the composer's
+            // row can fit it (`Composer`'s `fit`).
+            scrollReportWidth: true,
             ...(welcome
               ? {
                   scrollAnchor: "start",
@@ -5715,6 +5735,7 @@ export function AgentView({
           optimistic={optimistic && localSend ? str(localSend.row.value.text) : undefined}
           menu={menu}
           shown={presentation.current.count}
+          width={panelWidth}
         />
       )}
     </div>

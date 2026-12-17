@@ -2185,6 +2185,11 @@ export const EFFORT: Record<string, string> = {
 export function effortLabel(id: string) {
   return EFFORT[id] ?? id.charAt(0).toUpperCase() + id.slice(1);
 }
+/** An effort's name where the dock is at its narrowest ("Med"). */
+const EFFORT_SHORT: Record<string, string> = { minimal: "Min", medium: "Med", xhigh: "X-High" };
+export function effortShort(id: string) {
+  return EFFORT_SHORT[id] ?? effortLabel(id);
+}
 export function suggestions(
   access: string,
   app: boolean,

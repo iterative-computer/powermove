@@ -3403,3 +3403,40 @@ test("the thread list puts what's working first, each thread with its subthreads
   ]);
   root.dispose();
 });
+
+test("the composer's row fits the panel's measured width without clipping a control (PMV-11)", async () => {
+  const { root } = mount();
+  await root.render(<AgentView publication={fixture()} send={() => {}} />);
+  const convo = () => byId(root, "agent-conversation");
+  expect(convo().props.metadata.scrollReportWidth).toBe(true);
+  const textIn = (r: ReturnType<typeof mount>["root"], id: string) => {
+    const nodes = r.inspect().nodes as any[];
+    const by = new Map(nodes.map((n) => [n.id, n]));
+    const walk = (n: any): string => (n.text ?? "") + (n.children ?? []).map((c: any) => walk(by.get(c) ?? {})).join("");
+    return walk(byId(r, id));
+  };
+  const effortText = () => textIn(root, "agent-effort");
+  const approvals = () => root.inspect().nodes.some((n: any) => n.props.id === "agent-access");
+  // Until the host measures, and when wide: everything, in full.
+  expect(approvals()).toBe(true);
+  await root.drive(convo().id, "scroll", { value: { width: 420 } });
+  expect(approvals()).toBe(true);
+  // Narrow: Approvals steps out; the effort keeps its whole name.
+  await root.drive(convo().id, "scroll", { value: { width: 370 } });
+  expect(approvals()).toBe(false);
+  expect(effortText()).toBe("High");
+  expect(byId(root, "agent-effort").props.label).toBe("Reasoning effort, High");
+  root.dispose();
+  // Narrowest: the effort takes its short name; VoiceOver keeps the whole.
+  const p = fixture();
+  p.snapshot.settings.effort = "medium";
+  p.snapshot.catalog.efforts = ["low", "medium", "high"];
+  const narrow = mount().root;
+  await narrow.render(<AgentView publication={p} send={() => {}} />);
+  await narrow.drive(byId(narrow, "agent-conversation").id, "scroll", { value: { width: 300 } });
+  const effort = byId(narrow, "agent-effort");
+  expect(textIn(narrow, "agent-effort")).toBe("Med");
+  expect(effort.props.label).toBe("Reasoning effort, Medium");
+  expect(narrow.inspect().nodes.some((n: any) => n.props.id === "agent-access")).toBe(false);
+  narrow.dispose();
+});

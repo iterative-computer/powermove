@@ -500,6 +500,9 @@ struct Follow {
     hold: Value,
     anchor_start: bool,
     compact: Option<bool>,
+    /// `metadata.scrollReportWidth`: the scroller's width last reported, in
+    /// whole 10 pt steps, so a panel can fit its controls to its real width.
+    width: Option<u32>,
     away: bool,
     at_top: bool,
     at_bottom: bool,
@@ -5722,6 +5725,31 @@ impl SurfaceView {
                                     if previous != Some(compact) {
                                         v.send(id, "scroll", EventDetail {
                                             value: Some(json!({ "compact": compact })),
+                                            ..Default::default()
+                                        }, cx);
+                                    }
+                                });
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                ).absolute().inset_0());
+            }
+            if metadata.is_some_and(|m| m["scrollReportWidth"] == true) {
+                let view = cx.entity().downgrade();
+                let known = self.follow.borrow().get(&id).and_then(|f| f.width);
+                element = element.child(canvas(
+                    move |bounds, _, cx| {
+                        let width = (f32::from(bounds.size.width) / 10.).floor().max(0.) as u32 * 10;
+                        if known != Some(width) {
+                            let view = view.clone();
+                            cx.defer(move |cx| {
+                                let _ = view.update(cx, |v, cx| {
+                                    let previous = v.follow.borrow_mut().entry(id).or_default()
+                                        .width.replace(width);
+                                    if previous != Some(width) {
+                                        v.send(id, "scroll", EventDetail {
+                                            value: Some(json!({ "width": width })),
                                             ..Default::default()
                                         }, cx);
                                     }
