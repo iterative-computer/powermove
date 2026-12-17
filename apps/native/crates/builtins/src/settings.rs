@@ -119,6 +119,9 @@ impl Backend {
             rows.extend(provider_rows(&self.native.facts["provider"]));
         }
         rows.extend(agent_client_rows(&self.native.facts["agentClients"]));
+        let on = self.kernel.state().settings.get("agentUserMcpServers")
+            == Some(&pm_model::Value::Bool(true));
+        rows.push(user_mcp_row(on, &self.native.facts["userMcp"]));
         rows
     }
     /// Settings › Providers: three providers, each for its harness (the
@@ -2155,6 +2158,30 @@ pub(crate) fn agent_client_rows(agents: &Value) -> Vec<Value> {
         "detail":"Paste into any app that supports MCP servers, such as Cline, Roo Code or Kiro. It runs on that app’s own plan."}));
     rows
 }
+/// Settings › Agents › Use My MCP Servers: whether Codex and Claude runs also
+/// get the MCP servers set up in those apps (off by default), and how many
+/// each lists.
+pub(crate) fn user_mcp_row(on: bool, found: &Value) -> Value {
+    let from = [("codex", "Codex"), ("claude", "Claude Code")]
+        .into_iter()
+        .filter_map(|(key, app)| {
+            found[key]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .map(|n| format!("{n} from {app}"))
+        })
+        .collect::<Vec<_>>();
+    let found = if !found.is_object() {
+        "The MCP servers you set up in Codex and Claude Code".into()
+    } else if from.is_empty() {
+        "None found in Codex or Claude Code".into()
+    } else {
+        from.join(", ")
+    };
+    json!({"id":"agents.user-mcp","section":"agents","group":"Your MCP Servers",
+        "label":"Use My MCP Servers","control":"switch","value":on,"profileKey":"agentUserMcpServers",
+        "detail":format!("{found}. Agents start them beside Powermove’s tools. One that fails to start is left out until Powermove restarts.")})
+}
 fn number(value: &Value, min: f64, max: f64) -> Result<f64, String> {
     value
         .as_f64()
@@ -2230,9 +2257,11 @@ pub(crate) fn validate_profile(key: &str, value: &Value) -> Result<(), String> {
         "previewMemoryMiB" => value
             .as_f64()
             .is_some_and(|n| [0., 128., 256., 512., 1024., 2048.].contains(&n)),
-        "autoDownloadCloudMedia" | "restoreWindows" | "shareUsageData" | "autoDownloadUpdates" => {
-            value.is_boolean()
-        }
+        "autoDownloadCloudMedia"
+        | "restoreWindows"
+        | "shareUsageData"
+        | "autoDownloadUpdates"
+        | "agentUserMcpServers" => value.is_boolean(),
         _ => false,
     };
     if valid {
@@ -2707,7 +2736,7 @@ mod provider_tests {
 }
 #[cfg(test)]
 mod agent_client_tests {
-    use super::agent_client_rows;
+    use super::{agent_client_rows, user_mcp_row, validate_profile};
     use serde_json::json;
     #[test]
     fn agent_app_rows_offer_add_remove_and_copy_setup() {
@@ -2725,6 +2754,36 @@ mod agent_client_tests {
         assert_eq!(rows[1]["detail"], "Quit and reopen Claude to use it.");
         assert_eq!(rows[2]["value"], "Added");
         assert_eq!(rows[3]["action"], "agents.copy");
+    }
+    #[test]
+    fn your_mcp_servers_row_is_a_profile_switch_naming_what_it_found() {
+        let row = user_mcp_row(false, &json!({"codex":3,"claude":1}));
+        assert_eq!(row["control"], "switch");
+        assert_eq!(row["value"], false);
+        assert_eq!(row["profileKey"], "agentUserMcpServers");
+        assert!(
+            row["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("3 from Codex, 1 from Claude Code. ")
+        );
+        let row = user_mcp_row(true, &json!({"codex":0,"claude":2}));
+        assert_eq!(row["value"], true);
+        assert!(
+            row["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("2 from Claude Code. ")
+        );
+        let row = user_mcp_row(false, &json!({"codex":0,"claude":0}));
+        assert!(
+            row["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("None found in Codex or Claude Code. ")
+        );
+        assert!(validate_profile("agentUserMcpServers", &json!(true)).is_ok());
+        assert!(validate_profile("agentUserMcpServers", &json!("on")).is_err());
     }
     #[test]
     fn agent_app_rows_surface_errors_visibly() {

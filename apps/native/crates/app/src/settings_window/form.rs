@@ -575,7 +575,9 @@ impl Form {
         else {
             return;
         };
-        self.document.stack.layoutSubtreeIfNeeded();
+        // The document's own height, not only its rows: the clip clamps a
+        // scroll to it, and a page just shown still has the last one's.
+        self.scroll.layoutSubtreeIfNeeded();
         let clip = self.scroll.contentView();
         let rect = view.convertRect_toView(view.bounds(), Some(&clip));
         clip.scrollToPoint(NSPoint::new(0., (rect.origin.y - page_top()).max(0.)));

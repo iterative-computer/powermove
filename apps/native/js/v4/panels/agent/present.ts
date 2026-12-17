@@ -4,6 +4,7 @@
  * same (activity-rows.ts, work-groups.ts, errors/presentation.ts,
  * slash-commands.ts and the conversation's copy).
  */
+import { clockDate } from "../../src/clock";
 import type { Json } from "../../src/protocol";
 import type { CutKind, ReviewCut, Row, Snapshot, ThreadSummary } from "./contract";
 
@@ -45,7 +46,7 @@ export function relativeOpened(at: number, now: number): string {
   if (hours < 24) return `${hours}h ago`;
   const days = Math.round(hours / 24);
   if (days < 7) return `${days}d ago`;
-  return new Date(at).toLocaleDateString(undefined, {
+  return clockDate(at, {
     month: "short",
     day: "numeric",
   });
@@ -404,13 +405,15 @@ export function workSummary(
     const family = toolFamily(v.toolName);
     const composition = COMPOSITION_EDITS.test(short(v.toolName));
     // What the call did, when its reply said (`trace::effects`): a script
-    // that changed nothing kept notes, watched footage or only looked, and
-    // a memory call names the note it kept or dropped.
-    const effects = obj(v.effects);
+    // that changed nothing but its notes kept notes, watched footage or only
+    // looked, and a memory call names the note it kept or dropped.
+    const effects = callEffects(v);
     const memory = Array.isArray(effects.memory) ? effects.memory.map(obj) : [];
     const quiet =
       v.status !== "error" &&
-      (isScriptTool(v.toolName) ? effects.changed === false : memory.length > 0);
+      (isScriptTool(v.toolName)
+        ? effects.changed === false || onlyNotes(effects, memory)
+        : memory.length > 0);
     if (quiet)
       for (const m of memory) {
         const id = str(m.id);
@@ -497,6 +500,33 @@ export function workSummary(
   return capital(parts.filter(Boolean).join(" · "));
 }
 
+/** What a call did (`trace::effects`); a Powermove script's row from
+ * before reads its own reply. */
+function callEffects(step: Obj): Obj {
+  const effects = obj(step.effects);
+  if (Array.isArray(effects.trace) || Array.isArray(effects.memory)) return effects;
+  const own = ownTool(step.toolName);
+  const reply = own === "run_script" || own === "script" ? replyObject(str(step.output)) : undefined;
+  if (!reply || !Array.isArray(reply.trace)) return effects;
+  const calls = reply.trace.map(obj);
+  return {
+    ...reply,
+    memory: calls.filter((call) => call.ok !== false && call.memory).map((call) => obj(call.memory)),
+    count: num(reply.count) ?? calls.length,
+  };
+}
+/** Calls that keep notes or only look: project memory lives in the
+ * project, so a script that only kept notes says it changed it. */
+const NOTES_OR_READS = /^(project_memory\.|script\.watch$|(get|list|read|probe|sample|check)_)/;
+function onlyNotes(effects: Obj, memory: Obj[]): boolean {
+  const calls = Array.isArray(effects.trace) ? effects.trace.map(obj) : [];
+  return (
+    memory.length > 0 &&
+    calls.length > 0 &&
+    calls.length >= (num(effects.count) ?? calls.length) &&
+    calls.every((call) => call.ok === false || NOTES_OR_READS.test(str(call.op) || str(call.tool)))
+  );
+}
 /** Powermove's edits of the composition, worded as layers, not files. */
 const COMPOSITION_EDITS = /^(apply_commands|edit_layer_strips|edit_3d)$/;
 /** The layers an edit's reply names as changed or new. */

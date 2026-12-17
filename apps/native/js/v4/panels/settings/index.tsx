@@ -1,6 +1,7 @@
 import { useLayoutEffect, useState } from "preact/hooks";
 import type { ComponentChildren } from "preact";
 import * as UI from "../../src/components";
+import { clockDate, clockTime, daysAgo, hostOffset, type Offset } from "../../src/clock";
 import type { Json, SurfaceEvent } from "../../src/protocol";
 import {
   type ExtensionType,
@@ -1066,13 +1067,11 @@ const memoryGroups = [
 ] as const;
 /** When a note was kept: today's by the time, so the one an agent just kept
  * reads apart from the rest; earlier ones by the date. */
-export function noteDate(updatedAt: unknown, now = Date.now()): string {
+export function noteDate(updatedAt: unknown, now = Date.now(), offset: Offset = hostOffset): string {
   if (typeof updatedAt !== "number" || !Number.isFinite(updatedAt)) return "";
-  const at = new Date(updatedAt);
-  const today = new Date(now);
-  return at.toDateString() === today.toDateString()
-    ? `Today, ${at.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`
-    : at.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+  return daysAgo(updatedAt, now, offset) === 0
+    ? `Today, ${clockTime(updatedAt, { hour: "numeric", minute: "2-digit" }, offset)}`
+    : clockDate(updatedAt, { month: "short", day: "numeric", year: "numeric" }, offset);
 }
 /** A note's quiet line: who kept it and when, resolved, and whether the
  * turn whose Remembered row opened Settings kept it. */

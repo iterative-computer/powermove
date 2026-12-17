@@ -12,6 +12,7 @@ import * as protocol from "../src/protocol";
 import * as hostApi from "../src/host-api";
 import * as components from "../src/components";
 import * as memo from "../src/memo";
+import * as clock from "../src/clock";
 import * as renderer from "../src/renderer";
 import * as builtin from "../src/builtin";
 import {
@@ -206,6 +207,7 @@ const RUNTIME: Record<string, any> = {
   "powermove/host-api": hostApi,
   "powermove/components": components,
   "powermove/memo": memo,
+  "powermove/clock": clock,
   "powermove/renderer": renderer,
   // The same module namespace the shipped panels import. The linker exposes
   // every runtime export automatically, including helpers added in the future.
