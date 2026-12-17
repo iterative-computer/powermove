@@ -9,7 +9,7 @@
  * shown where glass can't be (Reduce Transparency, headless captures).
  */
 import * as UI from "../../src/components";
-import { useLayoutEffect, useState } from "preact/hooks";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { Json } from "../../src/protocol";
 import type { Action, NativeFacts, Snapshot } from "./contract";
 import { messages, providerName, workDuration, type Entry } from "./present";
@@ -71,11 +71,18 @@ export function turnPhase(s: Snapshot, n: NativeFacts, starting: boolean): strin
 }
 
 /** The pill for this moment, or none: `shown` is whether the turn has
- * worked long enough to show it, `away` whether the person scrolled up. */
+ * worked long enough to show it, `away` whether the person scrolled up,
+ * `turnMs` the turn's age since it was sent (the run's own clock when
+ * absent, which only starts once the provider takes the run). */
 export function pillState(
   s: Snapshot,
   n: NativeFacts,
-  { starting, shown, away }: { starting: boolean; shown: boolean; away: boolean },
+  {
+    starting,
+    shown,
+    away,
+    turnMs = null,
+  }: { starting: boolean; shown: boolean; away: boolean; turnMs?: number | null },
 ): Pill | null {
   const running = s.runId !== null || starting;
   if (running && s.stalled) {
@@ -103,10 +110,9 @@ export function pillState(
     // A phase still opening ("Starting…") takes the clock too once it has
     // taken a few seconds, so a slow start never reads as a frozen one.
     const opening = phase.endsWith("…");
+    const age = turnMs ?? s.elapsedMs;
     const clock =
-      s.elapsedMs === null || s.stopping || (opening && s.elapsedMs < 3000)
-        ? ""
-        : ` · ${workDuration(s.elapsedMs)}`;
+      age === null || s.stopping || (opening && age < 3000) ? "" : ` · ${workDuration(age)}`;
     return {
       label: (clock && opening ? phase.slice(0, -1) : phase) + clock,
       detail: "",
@@ -215,8 +221,29 @@ export function StatusPill({
     const timer = setTimeout(() => setArmed(key), SHOW_AFTER_MS);
     return () => clearTimeout(timer);
   }, [key]);
-  const shown = key !== null && (armed === key || (s.elapsedMs ?? 0) >= SHOW_AFTER_MS);
-  const pill = pillState(s, n, { starting, shown, away });
+  // The turn's clock runs from the send, not from when the provider took
+  // the run: a slow start counts up, and the clock never jumps back to 0s
+  // when the run begins. A run that follows another one (a queued message)
+  // starts its own clock; a panel opened mid-turn trusts the run's.
+  const origin = useRef<{ thread: string; run: string | null; at: number } | null>(null);
+  const now = Date.now();
+  const o = origin.current;
+  const fresh = () => ({ thread: s.threadId, run: s.runId, at: now - (s.elapsedMs ?? 0) });
+  if (key === null) origin.current = null;
+  else if (!o || o.thread !== s.threadId || (o.run !== null && o.run !== s.runId)) origin.current = fresh();
+  else if (o.run === null && s.runId !== null) origin.current = { ...o, run: s.runId };
+  const since = origin.current;
+  const turnMs = since === null ? null : Math.max(s.elapsedMs ?? 0, now - since.at);
+  // Before the run publishes its clock nothing else redraws the pill.
+  const [, tick] = useState(0);
+  const waitingForRun = key !== null && s.runId === null;
+  useLayoutEffect(() => {
+    if (!waitingForRun) return;
+    const timer = setTimeout(() => tick((i) => i + 1), 1000);
+    return () => clearTimeout(timer);
+  });
+  const shown = key !== null && (armed === key || (turnMs ?? 0) >= SHOW_AFTER_MS);
+  const pill = pillState(s, n, { starting, shown, away, turnMs });
   if (!pill) return null;
   const press = (b: PillButton) => () => {
     if (b.action === "latest") onLatest();

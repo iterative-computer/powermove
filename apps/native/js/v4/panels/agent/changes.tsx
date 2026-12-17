@@ -228,9 +228,10 @@ function ChangeLine({ card, r, send }: { key?: string; card: ChangeCard; r: Chan
       <text style={{ ...ink, ...shrink, fontWeight: t("typography.medium_weight") }}>
         {r.name}
       </text>
-      <text style={{ ...muted, ...shrink }}>{words}</text>
+      {/* The layer's name keeps its room; what changed gives way first. */}
+      <text style={{ ...muted, ...shrink, flexShrink: 8 }}>{words}</text>
       <div style={{ flexGrow: 1, minWidth: t("metrics.gap") }} />
-      <text style={{ ...muted, ...numbers }}>{range(r)}</text>
+      <text style={{ ...muted, ...numbers, flexShrink: 0 }}>{range(r)}</text>
     </div>
   );
 }
@@ -267,6 +268,16 @@ function WholeCard({ card, send }: { card: ChangeCard; send: Send }) {
         {card.label && (
           <text style={{ ...muted, ...shrink }}>{`· one undo step, “${card.label}”`}</text>
         )}
+        {/* Undo stands with the undo step it takes back, as on an earlier
+            turn's line, so the review buttons keep their row in a narrow dock. */}
+        <div style={{ flexGrow: 1, minWidth: t("metrics.gap") }} />
+        {card.canUndo && (
+          <UI.PushButton
+            label="Undo"
+            style={{ ...control, flexShrink: 0 }}
+            onClick={() => send({ type: "undoTurn", runId: card.runId })}
+          />
+        )}
       </div>
       <MiniTimeline card={card} />
       <div role="list" label="Changes" style={{ ...column, gap: t("space.hair") }}>
@@ -277,7 +288,7 @@ function WholeCard({ card, send }: { card: ChangeCard; send: Send }) {
           <text style={{ ...muted, paddingLeft: t("space.sm") }}>{`${more} more`}</text>
         )}
       </div>
-      <div style={{ ...row, gap: t("metrics.text_padding") }}>
+      <div style={{ ...row, flexWrap: "wrap", gap: t("metrics.text_padding") }}>
         <UI.PushButton
           label={card.review === "playing" ? "Stop" : "Play Changes"}
           style={control}
@@ -288,14 +299,6 @@ function WholeCard({ card, send }: { card: ChangeCard; send: Send }) {
           style={control}
           onClick={() => send({ type: "compareChanges", runId: card.runId })}
         />
-        <div style={{ flexGrow: 1 }} />
-        {card.canUndo && (
-          <UI.PushButton
-            label="Undo"
-            style={control}
-            onClick={() => send({ type: "undoTurn", runId: card.runId })}
-          />
-        )}
       </div>
     </div>
   );

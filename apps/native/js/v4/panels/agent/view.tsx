@@ -1173,7 +1173,9 @@ function ModelChooser({
       style={{
         ...target,
         ...row,
-        ...(flexible ? shrink : { flexShrink: 0 }),
+        // A part that keeps its width still clips: the hidden chevron
+        // folds into it rather than showing past the name.
+        ...(flexible ? shrink : { flexShrink: 0, overflow: "hidden" }),
         height: t("metrics.hit"),
         paddingLeft: t("space.sm"),
         paddingRight: t("space.sm"),

@@ -176,3 +176,17 @@ test("a slow start takes the turn's clock after a few seconds (PMV-11)", () => {
   p.snapshot.elapsedMs = 12_000;
   expect(pillState(p.snapshot, p.native, { starting: false, shown: true, away: false })?.label).toBe("Starting · 12s");
 });
+test("the clock counts from the send, before the provider takes the run (PMV-11)", () => {
+  const p = fixture();
+  p.snapshot.runId = null;
+  p.snapshot.elapsedMs = null;
+  const at = (turnMs: number) =>
+    pillState(p.snapshot, p.native, { starting: true, shown: true, away: false, turnMs })?.label;
+  expect(at(1_000)).toBe("Starting…");
+  expect(at(15_000)).toBe("Starting · 15s");
+  p.snapshot.runId = "run";
+  p.snapshot.elapsedMs = 0;
+  expect(pillState(p.snapshot, p.native, { starting: false, shown: true, away: false, turnMs: 16_000 })?.label).toBe(
+    "Starting · 16s",
+  );
+});
