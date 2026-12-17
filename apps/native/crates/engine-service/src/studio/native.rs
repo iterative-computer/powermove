@@ -174,6 +174,7 @@ fn remember_identity<K, V>(cache: &mut IdentityCache<K, V>, key: &Arc<K>, value:
 
 pub struct DocumentSource {
     refine_observer: Option<super::RefineObserver>,
+    preview_cancel: Option<super::PreviewCancel>,
     shared_resources: Option<StudioResourceCache>,
     text: Mutex<pm_render::text::TextContext>,
     capture_id: u64,
@@ -249,6 +250,7 @@ impl DocumentSource {
         text.set_weight(pm_render::text::TextWeight::Exact);
         Self {
             refine_observer: None,
+            preview_cancel: None,
             shared_resources: None,
             capture_id: NEXT_CAPTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             capture_fonts: None,
@@ -290,6 +292,10 @@ impl DocumentSource {
     }
     pub fn with_refine_observer(mut self, observer: Option<super::RefineObserver>) -> Self {
         self.refine_observer = observer;
+        self
+    }
+    pub fn with_preview_cancel(mut self, cancel: Option<super::PreviewCancel>) -> Self {
+        self.preview_cancel = cancel;
         self
     }
     pub fn with_resource_cache(mut self, cache: StudioResourceCache) -> Self {
@@ -979,6 +985,12 @@ impl SceneSource for DocumentSource {
     fn refine_progress(&self, request: &SceneRequest, progress: super::RefineProgress) -> bool {
         self.refine_observer.as_ref().is_none_or(|f| f(request,progress))
     }
+    fn is_interactive_preview(&self) -> bool {
+        self.preview_cancel.as_ref().is_some_and(|f| f().is_some())
+    }
+    fn preview_cancelled(&self, _request: &SceneRequest) -> bool {
+        self.preview_cancel.as_ref().is_some_and(|f| f() == Some(true))
+    }
     fn layer_failures(
         &self,
         request: &SceneRequest,
@@ -1087,10 +1099,7 @@ impl SceneSource for DocumentSource {
         let max_samples = q["maxSamples"].as_u64().unwrap() as u32;
         let noise_threshold = q["noiseThreshold"].as_f64().unwrap() as f32;
         let fast_denoise = q["preset"] == "draft";
-        let explicit_full = matches!(q["preset"].as_str(), Some("final" | "cinema"))
-            || (!fast_denoise
-                && (min_samples >= 32
-                    || (max_samples >= 256 && noise_threshold <= 0.03)));
+        let explicit_full = matches!(q["preset"].as_str(), Some("final" | "cinema"));
         Ok(Some(
             pm_studio3d_engine::extract::FinalQuality {
                 sampling: pm_studio3d_engine::sampling::SamplingPolicy {

@@ -1727,7 +1727,40 @@ impl Renderer {
         reuse: bool,
         flip_y: bool,
     ) -> Result<(wgpu::Texture, f64), String> {
+        self.render_instant_metalfx_texture_interruptible(
+            ow,
+            oh,
+            spp,
+            bounces,
+            warmup_passes,
+            reset_history,
+            reuse,
+            flip_y,
+            None,
+        )
+    }
+
+    /// Interruptible variant of [`Self::render_instant_metalfx_texture`] for
+    /// paused viewport previews. When `cancelled` is provided, intermediate
+    /// warmup passes synchronize and check cancellation before queuing more GPU
+    /// work so new orbit/scrub/play input never stalls behind multi-pass bursts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_instant_metalfx_texture_interruptible(
+        &mut self,
+        ow: u32,
+        oh: u32,
+        spp: u32,
+        bounces: u32,
+        warmup_passes: u32,
+        reset_history: bool,
+        reuse: bool,
+        flip_y: bool,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(wgpu::Texture, f64), String> {
         let start = Instant::now();
+        if cancelled.is_some_and(|c| c()) {
+            return Err("Studio refinement superseded".into());
+        }
         // Release export OIDN scratch heaps when switching back to interactive playback.
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         if self.oidn_zc.is_some() {
@@ -1754,6 +1787,12 @@ impl Renderer {
         let sync = std::env::var_os("STUDIO_SYNC_METALFX").is_some();
         self.begin_caustic_watch(reset_history);
         for pass in 0..passes {
+            if cancelled.is_some_and(|c| c()) {
+                self.end_caustic_watch();
+                self.live = prev_live;
+                self.instant_neural = prev_instant;
+                return Err("Studio refinement superseded".into());
+            }
             let is_last = pass + 1 == passes;
             let mut enc = self.device.create_command_encoder(&Default::default());
             let merged = self.encode_single_trace_pass(&mut enc, spp.max(1), bounces, 64);
@@ -1761,10 +1800,21 @@ impl Renderer {
                 Some(enc)
             } else {
                 drop(enc);
-                self.trace_impl(spp.max(1), bounces, true, 64, 0, 0, &|| false, false, None);
+                let stop = || cancelled.is_some_and(|c| c());
+                self.trace_impl(spp.max(1), bounces, true, 64, 0, 0, &stop, false, None);
                 None
             };
-            let res = self.finish_metalfx_impl(ow, oh, false, None, true, flip_y, !(is_last && sync), pending_enc, !is_last);
+            if cancelled.is_some_and(|c| c()) {
+                drop(pending_enc);
+                self.end_caustic_watch();
+                self.live = prev_live;
+                self.instant_neural = prev_instant;
+                return Err("Studio refinement superseded".into());
+            }
+            // For interruptible multi-pass previews, wait between warmup passes
+            // so at most one short pass sits on the GPU queue at a time.
+            let sync_pass = (is_last && sync) || (!is_last && cancelled.is_some());
+            let res = self.finish_metalfx_impl(ow, oh, false, None, true, flip_y, !sync_pass, pending_enc, !is_last);
             if let Some((mode_opt, di_on, gi_on)) = merged
                 && (di_on || gi_on)
             {

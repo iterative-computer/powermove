@@ -15,6 +15,9 @@ pub use pm_studio3d_engine::service::{
 pub use pm_studio3d_engine::status::{Failure, LightKind, Progress, RefineProgress, RefineStage};
 /// Called on the engine worker; must not perform UI work or wait for the worker.
 pub type RefineObserver = std::sync::Arc<dyn Fn(&SceneRequest, RefineProgress) -> bool + Send + Sync>;
+/// Interactive viewport preview cancellation probe: `None` for captures/exports,
+/// `Some(false)` while active, `Some(true)` once newer input supersedes the frame.
+pub type PreviewCancel = std::sync::Arc<dyn Fn() -> Option<bool> + Send + Sync>;
 
 mod views;
 pub use views::{Axis, Pane, ViewCamera, ViewCommand, Views};
@@ -322,6 +325,7 @@ impl ViewerSource {
         camera: ViewCamera,
         fonts: Option<&pm_render::text::host::RenderFonts>,
         observer: Option<RefineObserver>,
+        preview_cancel: Option<PreviewCancel>,
         cache: StudioResourceCache,
     ) -> Result<Option<std::sync::Arc<Self>>, String> {
         if pm_eval::node::is_str(pm_eval::node::member(doc.root(), "render3d"), "electron") {
@@ -332,6 +336,7 @@ impl ViewerSource {
             .with_native_fonts(fonts)
             .with_camera_for(&request.composition, camera)
             .with_refine_observer(observer)
+            .with_preview_cancel(preview_cancel)
             .with_resource_cache(cache)
             .with_capture_definitions(renderer.definitions());
         let tier = preview_tier(&document, request, preview)?;
@@ -401,6 +406,14 @@ impl SceneSource for ViewerSource {
     fn refine_progress(&self, request: &SceneRequest, progress: RefineProgress) -> bool {
         self.read(|s| Ok(s.refine_progress(request, progress)))
             .unwrap_or(false)
+    }
+
+    fn is_interactive_preview(&self) -> bool {
+        self.read(|s| Ok(s.is_interactive_preview())).unwrap_or(false)
+    }
+
+    fn preview_cancelled(&self, request: &SceneRequest) -> bool {
+        self.read(|s| Ok(s.preview_cancelled(request))).unwrap_or(true)
     }
 
     fn layer_failures(

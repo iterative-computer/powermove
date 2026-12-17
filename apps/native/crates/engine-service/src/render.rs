@@ -678,6 +678,7 @@ pub struct Engine {
     #[cfg(test)]
     effects_registered: u64,
     pub(crate) studio_progress: Option<crate::studio::RefineObserver>,
+    pub(crate) studio_cancel: Option<crate::studio::PreviewCancel>,
     studio_preview: crate::studio::Preview,
     studio_view: crate::studio::ViewCamera,
     focus_group: Option<String>,
@@ -1277,6 +1278,7 @@ impl Engine {
         next.cache_enabled = self.cache_enabled;
         next.studio_preview = self.studio_preview;
         next.studio_progress = self.studio_progress.clone();
+        next.studio_cancel = self.studio_cancel.clone();
         next.studio_view = self.studio_view.clone();
         next.focus_group = self.focus_group.clone();
         next.point_edit_layer = self.point_edit_layer.clone();
@@ -1481,6 +1483,7 @@ impl Engine {
             #[cfg(test)]
             effects_registered: 0,
             studio_progress: None,
+            studio_cancel: None,
             studio_preview: crate::studio::Preview::debug_default().map_err(anyhow::Error::msg)?,
             studio_view: crate::studio::ViewCamera::Active,
             focus_group: None,
@@ -2138,6 +2141,7 @@ impl Engine {
                         self.studio_view.clone(),
                         self.fonts.as_ref(),
                         self.studio_progress.clone(),
+                        self.studio_cancel.clone(),
                         self.studio_resources.clone(),
                     )
                     .map_err(anyhow::Error::msg)?;

@@ -1360,7 +1360,7 @@ impl Viewer {
                     v.retry_now = true;
                 }
                 v.camera_rest_at =
-                    interactive.then(|| trace::now() + policy::SETTLE_IDLE_SECONDS);
+                    interactive.then(|| trace::now() + policy::CAMERA_SETTLE_IDLE_SECONDS);
                 v.studio_view = camera;
                 v.stamp.sequence += 1;
                 if interactive {
@@ -3043,11 +3043,11 @@ impl Drop for LoopPool {
 fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc::Receiver<()>) {
     // A stable observer survives cached sources; its work identity changes per frame.
     let mut studio_render_id = 0u64;
-    let progress_work = Arc::new(Mutex::new(None::<(u64, Stamp)>));
+    let progress_work = Arc::new(Mutex::new(None::<(u64, Stamp, bool)>));
     let progress_context = progress_work.clone();
     let weak = Arc::downgrade(&shared);
     engine.studio_progress = Some(Arc::new(move |_request, progress| {
-        let Some((id, stamp)) = *progress_context.lock().unwrap() else { return true; };
+        let Some((id, stamp, _)) = *progress_context.lock().unwrap() else { return true; };
         let Some(shared) = weak.upgrade() else { return false; };
         let mut state = shared.state.lock().unwrap();
         if state.stop || state.halted.is_some() { return false; }
@@ -3059,6 +3059,21 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             state.notify();
         }
         true
+    }));
+    let cancel_context = progress_work.clone();
+    let cancel_weak = Arc::downgrade(&shared);
+    engine.studio_cancel = Some(Arc::new(move || {
+        let Some((id, stamp, is_preview)) = *cancel_context.lock().unwrap() else { return None; };
+        if !is_preview {
+            return None;
+        }
+        let Some(shared) = cancel_weak.upgrade() else { return Some(true); };
+        let state = shared.state.lock().unwrap();
+        if state.stop || state.halted.is_some() {
+            return Some(true);
+        }
+        let Some(v) = state.views.get(&id) else { return Some(true); };
+        Some(v.stamp != stamp || !v.commands.is_empty())
     }));
     engine.set_waker(Some(shared.wake.clone()));
     engine.disk = Some(shared.disk.clone());
@@ -3323,6 +3338,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         r.studio_auto.completed(epoch, t.worker_start, t.completed);
                     }
                 } else if t.gpu_ok && !t.cache_hit && f.spec.moment != Moment::Playing {
+                    r.studio_auto.note_busy_until(t.completed);
                     let cost = (t.completed - t.worker_start) * 1000.;
                     #[cfg(test)]
                     let cost = if shared
@@ -4733,8 +4749,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 panic!("injected frame failure");
             }
             let picture_only = trace_pictures && spec.moment == Moment::Playing && !capture;
-            // Whose frame a 3D refinement's progress belongs to.
-            *progress_work.lock().unwrap() = Some((id, stamp));
+            // Whose frame a 3D refinement's progress and preview cancellation belong to.
+            *progress_work.lock().unwrap() = Some((id, stamp, !capture));
             let result = if !drag_commit && interrupted() {
                 Err(pm_render::RenderError::Abandoned.into())
             } else {

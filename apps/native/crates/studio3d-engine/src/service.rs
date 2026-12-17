@@ -613,12 +613,20 @@ impl StudioService {
         // filtering. Everything else, including vertex-colored terrain, shares
         // the export shader and denoiser, so it keeps its exposure at rest.
         let live_guided = input.view.orthographic_span.is_some();
+        // High-sample / low-noise custom stills (e.g. minSamples >= 32 or
+        // maxSamples >= 256 with noiseThreshold <= 0.03) may use full-resolution
+        // zero-copy Metal OIDN (`instant_cycles`), but must never silently
+        // downgrade to 2/3-resolution MetalFX (`instant_export`).
+        let high_sample_custom = quality.is_some_and(|q| {
+            !q.fast_denoise
+                && (q.min_samples >= 32
+                    || (q.max_samples >= 256 && q.noise_threshold <= 0.03))
+        });
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         let mut instant_cycles = matches!(tier, Tier::Final { .. })
             && denoise == Denoise::Oidn
             && quality.is_some_and(|q| q.denoise && !q.fast_denoise && q.half_resolution_guides && !q.unhurried())
             && input.view.orthographic_span.is_none()
-            && request.width % 16 == 0
             && request.width >= 128
             && request.height >= 72
             && std::env::var_os("STUDIO_FORCE_OIDN").is_none();
@@ -627,6 +635,7 @@ impl StudioService {
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         let mut instant_export = matches!(tier, Tier::Final { .. })
             && quality.is_some_and(|q| q.denoise && q.half_resolution_guides && !q.unhurried())
+            && !high_sample_custom
             && input.view.orthographic_span.is_none()
             && request.width >= 128
             && request.height >= 72
@@ -1219,9 +1228,14 @@ impl StudioService {
         } = prepared;
         let r = self.renderer.as_mut().unwrap();
         let live = matches!(tier, Tier::QualityLive | Tier::QualityPlayback);
+        let interactive_preview = source.is_interactive_preview();
+        let preview_final = interactive_preview && !live;
+        if preview_final && source.preview_cancelled(&request) {
+            return Err("Studio refinement superseded".into());
+        }
         r.lean_paths = false;
         r.preserve_highlights = tier != Tier::QualityPlayback;
-        r.export_filter = export.is_some();
+        r.export_filter = export.is_some() && !interactive_preview;
         r.resolve_emissive_maps = !live;
         r.resampled_gi = live
             && features.cache_indirect(Path::Temporal, true);
@@ -1327,71 +1341,87 @@ impl StudioService {
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         if instant_cycles && !temporal_motion {
             let q = quality.unwrap();
-            let bounces = q.max_bounces.min(8);
+            let bounces = if preview_final {
+                q.max_bounces.min(if heavy { 5 } else { 6 })
+            } else {
+                q.max_bounces.min(8)
+            };
             let salt = match tier {
                 Tier::Final { salt, .. } => salt,
                 _ => 0,
             };
             let oidn_q = pm_studio::oidn::Quality::High;
-            let scale = features.native_scale(q.max_samples);
+            let scale = if preview_final {
+                1
+            } else {
+                features.native_scale(q.max_samples)
+            };
             let r = self.renderer.as_mut().unwrap();
             r.live = false;
             r.sampling_policy = q.sampling;
-            r.caustics_enabled = q.caustics;
-            r.set_precomputed_caustics(q.caustics);
+            r.caustics_enabled = q.caustics && !(preview_final && heavy);
+            r.set_precomputed_caustics(q.caustics && !(preview_final && heavy));
             r.set_time_seed(salt);
             if combined_all {
                 let include_void = outputs.iter().any(|(_, _, v)| *v);
                 r.set_output_all_objects(include_void);
             }
             timings.prepare_ms = frame_start.elapsed().as_secs_f64() * 1000.;
-            if let Ok((texture, _)) = r.render_instant_cycles_texture(scale, bounces, oidn_q, flip_y) {
-                let layer_name = if combined_all {
-                    String::new()
-                } else {
-                    outputs[0].0.clone()
-                };
-                timings.pipeline = r.timings;
-                timings.total_ms = frame_start.elapsed().as_secs_f64() * 1000.;
-                let samples_done = r.samples;
-                let adapter = r.adapter.clone();
-                let hardware_rt = r.uses_hardware_rt();
-                self.resource_start = resource_start;
-                self.previous = Some((request.clone(), key.clone()));
-                self.previous_tier = Some(tier);
-                timings.export_path = Some(Path::Native);
-                let layers = vec![LayerTexture { layer: layer_name, texture }];
-                if failures.is_empty() {
-                    if let Some(state) = &mut export {
-                        state.held = Some((layers.clone(), samples_done));
+            let cancel_check = || source.preview_cancelled(&request);
+            let cancel_opt = preview_final.then_some(&cancel_check as &dyn Fn() -> bool);
+            match r.render_instant_cycles_texture_interruptible(scale, bounces, oidn_q, flip_y, cancel_opt) {
+                Ok((texture, _)) => {
+                    let layer_name = if combined_all {
+                        String::new()
+                    } else {
+                        outputs[0].0.clone()
+                    };
+                    timings.pipeline = r.timings;
+                    timings.total_ms = frame_start.elapsed().as_secs_f64() * 1000.;
+                    let samples_done = r.samples;
+                    let adapter = r.adapter.clone();
+                    let hardware_rt = r.uses_hardware_rt();
+                    self.resource_start = resource_start;
+                    self.previous = Some((request.clone(), key.clone()));
+                    self.previous_tier = Some(tier);
+                    timings.export_path = Some(Path::Native);
+                    let layers = vec![LayerTexture { layer: layer_name, texture }];
+                    if failures.is_empty() {
+                        if let Some(state) = &mut export {
+                            state.held = Some((layers.clone(), samples_done));
+                        }
+                        self.held_frame = Some(HeldFrame {
+                            last_served_ticks: request.ticks,
+                            composition: request.composition.clone(),
+                            revision: request.revision,
+                            width: request.width,
+                            height: request.height,
+                            flip_y,
+                            combined: combined_all,
+                            tier,
+                            quality,
+                            key,
+                            layers: layers.clone(),
+                            samples: samples_done,
+                            export_path: Some(Path::Native),
+                            preview_camera: None,
+                        });
                     }
-                    self.held_frame = Some(HeldFrame {
-                        last_served_ticks: request.ticks,
-                        composition: request.composition.clone(),
-                        revision: request.revision,
-                        width: request.width,
-                        height: request.height,
-                        flip_y,
-                        combined: combined_all,
-                        tier,
-                        quality,
-                        key,
-                        layers: layers.clone(),
+                    self.last_instant_export = export;
+                    return Ok(RenderedScene {
+                        request,
+                        layers,
                         samples: samples_done,
-                        export_path: Some(Path::Native),
-                        preview_camera: None,
+                        adapter,
+                        hardware_rt,
+                        timings,
+                        failures,
                     });
                 }
-                self.last_instant_export = export;
-                return Ok(RenderedScene {
-                    request,
-                    layers,
-                    samples: samples_done,
-                    adapter,
-                    hardware_rt,
-                    timings,
-                    failures,
-                });
+                Err(error) if error == "Studio refinement superseded" => {
+                    return Err(error);
+                }
+                Err(_) => {}
             }
         }
         // Run the export shader, jitter and denoiser on the viewer's working
@@ -1450,6 +1480,10 @@ impl StudioService {
             let reset_history = !consecutive;
             let (instant_spp, warmup_passes) = if consecutive || live {
                 (features.temporal_samples(q.fast_denoise), 1u32)
+            } else if preview_final {
+                // Paused viewport previews stay crisp while keeping each GPU
+                // pass short and interruptible so orbiting never stalls.
+                (1u32, 2u32)
             } else if q.fast_denoise {
                 (1u32, 2u32)
             } else if q.max_samples <= 64 {
@@ -1460,10 +1494,17 @@ impl StudioService {
             // Keep all interactive playback, scrubbing, and 3D orbit lean (1 spp,
             // <= 3 bounces, no clearcoat splitting, no caustic photons) so Auto
             // mode holds >= 30 fps even on closed interiors and dense scenes.
-            // Paused stills (QualityRefine) and exports keep full budgets.
+            // Paused viewport previews keep short interruptible passes; exports
+            // and captures keep full budgets.
             let lean = live;
-            let bounces = if lean { bounces.min(3) } else { bounces };
-            let instant_spp = if lean {
+            let bounces = if lean {
+                bounces.min(3)
+            } else if preview_final {
+                bounces.min(if heavy { 4 } else { 5 })
+            } else {
+                bounces
+            };
+            let instant_spp = if lean || preview_final {
                 1
             } else if let Some(state) = export.as_ref() {
                 if q.fast_denoise {
@@ -1494,10 +1535,10 @@ impl StudioService {
                 pm_studio::gpu::Cadence::Export
             });
             // Skip precomputed caustic photon passes during all interactive
-            // preview tiers (warm_grid, orbit, scrub, playback) so they share
-            // one compiled RT pipeline and start with zero recompile stall.
-            // Paused stills (QualityRefine) and exports keep full caustics.
-            let playback_caustics = q.caustics && !live;
+            // preview tiers (warm_grid, orbit, scrub, playback) and dense
+            // viewport rests so they share one compiled RT pipeline with zero
+            // recompile stall. Exports, captures, and light scenes keep full caustics.
+            let playback_caustics = q.caustics && !live && !(preview_final && heavy);
             r.sampling_policy = q.sampling;
             r.caustics_enabled = playback_caustics;
             r.set_precomputed_caustics(playback_caustics);
@@ -1540,10 +1581,12 @@ impl StudioService {
             timings.prepare_ms = frame_start.elapsed().as_secs_f64() * 1000.;
             let mut layers = Vec::with_capacity(if combined_all { 1 } else { outputs.len() });
             let mut metalfx_ok = true;
+            let cancel_check = || source.preview_cancelled(&request);
+            let cancel_opt = preview_final.then_some(&cancel_check as &dyn Fn() -> bool);
             if combined_all {
                 let include_void = outputs.iter().any(|(_, _, v)| *v);
                 r.set_output_all_objects(include_void);
-                match r.render_instant_metalfx_texture(
+                match r.render_instant_metalfx_texture_interruptible(
                     request.width,
                     request.height,
                     instant_spp,
@@ -1552,12 +1595,16 @@ impl StudioService {
                     reset_history,
                     false,
                     flip_y,
+                    cancel_opt,
                 ) {
                     Ok((source_tex, _)) => {
                         layers.push(LayerTexture {
                             layer: String::new(),
                             texture: source_tex,
                         });
+                    }
+                    Err(error) if error == "Studio refinement superseded" => {
+                        return Err(error);
                     }
                     Err(error) => {
                         eprintln!(
@@ -1582,7 +1629,7 @@ impl StudioService {
                     } else {
                         r.set_temporal_layer_mask(*mask, *include_void, outputs.len());
                     }
-                    match r.render_instant_metalfx_texture(
+                    match r.render_instant_metalfx_texture_interruptible(
                         request.width,
                         request.height,
                         instant_spp,
@@ -1591,6 +1638,7 @@ impl StudioService {
                         reset_history,
                         index > 0,
                         flip_y,
+                        cancel_opt,
                     ) {
                         Ok((source_tex, _)) => {
                             let texture = if direct_ring {
@@ -1621,6 +1669,9 @@ impl StudioService {
                                 layer: layer.clone(),
                                 texture,
                             });
+                        }
+                        Err(error) if error == "Studio refinement superseded" => {
+                            return Err(error);
                         }
                         Err(error) => {
                             eprintln!(
@@ -1756,9 +1807,16 @@ impl StudioService {
             keep
         };
         if refining { r.trace_with_progress(samples, bounces, reset, 0, &progress); }
+        else if preview_final {
+            let stop = || source.preview_cancelled(&request);
+            r.trace_interruptible(samples, bounces, reset, 0, &stop);
+            if stop() { cancelled.set(true); }
+        }
         else if r.live && metalfx { r.queue_live_trace(bounces,6)?; }
         else { r.trace(samples, bounces, reset, if r.live { 6 } else { 0 }); }
-        if cancelled.get() { return Err("Studio refinement superseded".into()); }
+        if cancelled.get() || (preview_final && source.preview_cancelled(&request)) {
+            return Err("Studio refinement superseded".into());
+        }
         if refining && !source.refine_progress(&request, RefineProgress {
             samples_done: completed.get(), samples_target: samples, stage: RefineStage::Denoising,
         }) { return Err("Studio refinement superseded".into()); }

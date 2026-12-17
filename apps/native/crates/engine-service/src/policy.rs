@@ -252,6 +252,14 @@ impl StudioAuto {
         let upgrade = self.cheap >= 24 && self.step > 0;
         self.change(self.step - usize::from(upgrade));
     }
+
+    /// Record when a non-interactive high-res preview flight retired on the GPU
+    /// so interactive frames queued behind it do not count its wait as theirs.
+    pub fn note_busy_until(&mut self, end: f64) {
+        if end.is_finite() && end > self.last_completed {
+            self.last_completed = end;
+        }
+    }
 }
 
 /// The resolution Auto drags at when an exact frame is slower than a refresh.
@@ -274,6 +282,9 @@ pub const SCRUB_SETTLE_SECONDS: f64 = 0.1;
 /// (`FrameSpec::final_picture`, drawn by `crate::settle`): a click through
 /// the timeline or a held arrow key never starts one.
 pub const SETTLE_IDLE_SECONDS: f64 = 0.3;
+/// Pause after 3D camera orbit/zoom before launching a high-res preview pass,
+/// long enough to re-position fingers on a trackpad between swipes.
+pub const CAMERA_SETTLE_IDLE_SECONDS: f64 = 0.5;
 /// The GPU time a slice of a settled picture is sized to: how many units
 /// (layers, effect passes) share a slice. Not a bound: a single unit takes
 /// what it takes (see `pm_render::slices`).
@@ -779,6 +790,26 @@ mod tests {
         assert_eq!(Quality::Half.scale(&auto, Moment::Playing), 0.5);
         assert_eq!(Quality::Quarter.scale(&auto, Moment::Playing), 0.25);
         assert_eq!(Quality::Full.scale(&auto, Moment::Scrub), 1.);
+    }
+
+    #[test]
+    fn studio_auto_ignores_gpu_wait_behind_a_retiring_high_res_preview() {
+        let mut auto = StudioAuto::default();
+        let (scale0, epoch) = auto.motion(1, "Scenes", (1526, 927));
+        // Warm up with one fast interactive frame.
+        auto.completed(epoch, 1.000, 1.015);
+        // Simulate a retiring high-res preview occupying the GPU until t=2.000,
+        // while subsequent live frames started queueing on CPU at t=1.600.
+        auto.note_busy_until(2.000);
+        auto.completed(epoch, 1.600, 2.016);
+        auto.completed(epoch, 1.620, 2.032);
+        auto.completed(epoch, 1.640, 2.048);
+        auto.completed(epoch, 1.660, 2.064);
+        let (scale1, _) = auto.motion(1, "Scenes", (1526, 927));
+        assert_eq!(
+            scale1, scale0,
+            "interactive scale must not drop because a retiring high-res preview occupied the GPU"
+        );
     }
 
     #[test]

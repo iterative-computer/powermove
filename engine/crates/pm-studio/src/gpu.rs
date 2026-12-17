@@ -4209,7 +4209,7 @@ impl Renderer {
         if self.base.cam_pos[3] > 0. {
             return caps & !CAP_DROPLETS == CAP_VALID;
         }
-        caps == CAP_VALID && self.base.backdrop[3] == 0. && self.base.opts[3] == 0
+        caps == CAP_VALID && !self.has_shadow_catcher() && (self.base.opts[3] & 1) == 0
             && self.light_count >= 3
     }
 

@@ -17,6 +17,10 @@ pub use pm_render::scene3d::provider::SceneRequest;
 pub trait SceneSource: Send + Sync {
     /// False cancels a superseded viewer refinement between GPU submissions.
     fn refine_progress(&self, _request: &SceneRequest, _progress: crate::status::RefineProgress) -> bool { true }
+    /// Interactive viewport preview (never exports, captures, or offline stills).
+    fn is_interactive_preview(&self) -> bool { false }
+    /// True cancels a superseded interactive preview without emitting refine_progress.
+    fn preview_cancelled(&self, _request: &SceneRequest) -> bool { false }
     fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String>;
     /// Optional layer transforms before rounding for the GPU. They only hint
     /// which layers to guard when capturing light paths for moving objects.
@@ -58,14 +62,9 @@ pub struct FinalQuality {
     pub half_resolution_guides: bool,
 }
 impl FinalQuality {
-    /// Full-resolution adaptive path tracing (Final/Cinema presets, or custom
-    /// high-sample / low-noise still settings). Default Production/Preview/Draft
-    /// presets may trade extra paths for speed via accelerated denoisers.
+    /// Explicit Final/Cinema preset: retains full adaptive path tracing.
     pub fn unhurried(&self) -> bool {
-        !self.fast_denoise
-            && (!self.half_resolution_guides
-                || self.min_samples >= 32
-                || (self.max_samples >= 256 && self.noise_threshold <= 0.03))
+        !self.fast_denoise && !self.half_resolution_guides
     }
 
     pub fn validate(self) -> Result<Self, String> {

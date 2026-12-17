@@ -506,7 +506,7 @@ impl Renderer {
         bounces: u32,
         quality: crate::oidn::Quality,
     ) -> Result<(Vec<u8>, f64), String> {
-        let (bytes, _, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, false, false)?;
+        let (bytes, _, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, false, false, None)?;
         Ok((bytes, ms))
     }
 
@@ -518,7 +518,22 @@ impl Renderer {
         quality: crate::oidn::Quality,
         flip_y: bool,
     ) -> Result<(wgpu::Texture, f64), String> {
-        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y)?;
+        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, None)?;
+        Ok((tex.unwrap(), ms))
+    }
+
+    /// Interruptible variant of [`Self::render_instant_cycles_texture`] for
+    /// paused viewport previews. Yields between trace completion and OIDN
+    /// neural denoising so new user input never queues a full OIDN pass.
+    pub fn render_instant_cycles_texture_interruptible(
+        &mut self,
+        sample_scale: u32,
+        bounces: u32,
+        quality: crate::oidn::Quality,
+        flip_y: bool,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(wgpu::Texture, f64), String> {
+        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, cancelled)?;
         Ok((tex.unwrap(), ms))
     }
 
@@ -529,8 +544,12 @@ impl Renderer {
         quality: crate::oidn::Quality,
         texture_only: bool,
         flip_y: bool,
+        cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<(Vec<u8>, Option<wgpu::Texture>, f64), String> {
         let start = Instant::now();
+        if cancelled.is_some_and(|c| c()) {
+            return Err("Studio refinement superseded".into());
+        }
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         if let Some(fx) = &mut self.metalfx {
             fx.park(&self.device);
@@ -547,6 +566,9 @@ impl Renderer {
         if self.oidn_zc.is_none() {
             self.oidn_zc = Some(ZeroCopyOidn::new(self)?);
         }
+        if cancelled.is_some_and(|c| c()) {
+            return Err("Studio refinement superseded".into());
+        }
         // 1. Native-resolution adaptive QMC trace + inline AA guides (opts.x == 3).
         let prev_live = self.live;
         let prev_instant = self.instant_neural;
@@ -555,11 +577,15 @@ impl Renderer {
         self.instant_neural = false;
         self.instant_cycles = true;
         let t_trace = Instant::now();
-        self.trace_impl(sample_scale.max(1), bounces, true, 64, 0, 0, &|| false, ic_timings, None);
+        let stop = || cancelled.is_some_and(|c| c());
+        self.trace_impl(sample_scale.max(1), bounces, true, 64, 0, 0, &stop, ic_timings || cancelled.is_some(), None);
         let trace_gpu_ms = t_trace.elapsed().as_secs_f64() * 1000.0;
         self.live = prev_live;
         self.instant_neural = prev_instant;
         self.instant_cycles = prev_cycles;
+        if cancelled.is_some_and(|c| c()) {
+            return Err("Studio refinement superseded".into());
+        }
 
         // 2. Bind shared accum/bgsum/gbuf MTLBuffers directly (zero copies/blits).
         let oidn_start = Instant::now();
@@ -594,6 +620,9 @@ impl Renderer {
             self.queue.submit([enc.finish()]);
         }
         if ic_timings { self.wait(); }
+        if cancelled.is_some_and(|c| c()) {
+            return Err("Studio refinement superseded".into());
+        }
         let guides_gpu_ms = t_guides.elapsed().as_secs_f64() * 1000.0;
         let t_oidn = Instant::now();
 
@@ -632,7 +661,7 @@ impl Renderer {
             flip_y: u32::from(flip_y),
             // 0 = ordinary filter, 1 = directional emitter footprint,
             // 2 = residual lens sampling noise on opaque interiors.
-            film_mode: if use_guides && self.base.backdrop[3] == 0.0 && self.base.cam_pos[3] > 0.0 {
+            film_mode: if use_guides && !self.has_shadow_catcher() && self.base.cam_pos[3] > 0.0 {
                 2
             } else {
                 u32::from(directional_film)
