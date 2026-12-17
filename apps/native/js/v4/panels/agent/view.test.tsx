@@ -127,29 +127,36 @@ test("a direction going in reads Steering once, however both say so", async () =
   await root.render(<AgentView publication={p} send={() => {}} />);
   // It joins the work as a direction, waiting to be read, said once.
   const said = JSON.stringify(root.inspect().nodes);
-  expect(said.split("Waiting for the agent to read this between steps").length - 1).toBe(2);
+  expect(said.split("Not read yet").length - 1).toBe(2);
   expect(has(root, "You said: Make the headline (Steering)")).toBe(true);
   root.dispose();
 });
-test("the user message keeps a fill and radius without a border while working and after finishing", async () => {
+test("what the person asked heads its turn: no bubble, the reading column, a hairline over each later turn", async () => {
   const { root } = mount();
   const p = states.selected();
-  p.snapshot.rows.items = p.snapshot.rows.items.slice(0, 1);
-  p.snapshot.rows.count = 1;
-  p.snapshot.rows.range = [0, 1];
+  const first = p.snapshot.rows.items[0]!;
+  p.snapshot.rows.items = [first, { ...first, id: "history:again", commandId: "history:again", value: { ...(first.value as object), text: "Then the subtitle" } }];
+  p.snapshot.rows.count = 2;
+  p.snapshot.rows.range = [0, 2];
   for (const runId of [null, "run", null]) {
     p.snapshot.runId = runId;
     p.snapshot.elapsedMs = runId ? 11_000 : null;
+    p.sequence++;
     await root.render(<AgentView publication={p} send={() => {}} />);
-    const message = byLabel(root, "You said: Make the headline");
-    const content = node(root, (n) => n.id === message.children[0]);
-    const bubble = node(root, (n) => n.id === content.children[0]);
-    expect(bubble.props.style).toMatchObject({
-      background: { token: "colors.field" },
-      borderRadius: { token: "metrics.panel_radius" },
+    const outer = (label: string) => byLabel(root, label).props.style as Record<string, unknown>;
+    for (const label of ["You said: Make the headline", "You said: Then the subtitle"]) {
+      const message = byLabel(root, label);
+      const content = node(root, (n) => n.id === message.children[0]);
+      const words = node(root, (n) => n.id === content.children[0]);
+      expect(outer(label)).not.toHaveProperty("justifyContent");
+      expect(words.props.style).not.toHaveProperty("background");
+      expect(words.props.style).not.toHaveProperty("borderRadius");
+    }
+    expect(outer("You said: Make the headline")).not.toHaveProperty("borderTopWidth");
+    expect(outer("You said: Then the subtitle")).toMatchObject({
+      borderTopWidth: { token: "metrics.border" },
+      borderColor: { token: "colors.hairline" },
     });
-    expect(bubble.props.style).not.toHaveProperty("borderWidth");
-    expect(bubble.props.style).not.toHaveProperty("borderColor");
   }
   root.dispose();
 });
@@ -739,7 +746,7 @@ test("model menu groups discovered choices by provider and switches directly to 
   expect(requests).toHaveLength(2);
   root.dispose();
 });
-test("suggestions read as buttons: a raised fill with a hairline edge, the label in body text", async () => {
+test("suggestions are quiet rows: the panel's ground, washed under the pointer, the label in body text", async () => {
   const { root } = mount();
   await root.render(
     <AgentView
@@ -757,17 +764,18 @@ test("suggestions read as buttons: a raised fill with a hairline edge, the label
     const b = byLabel(root, label);
     const style = b.props.style as Record<string, unknown>;
     expect(b.props.role).toBe("button");
-    expect(tokens(style.background)).toContain("colors.raised");
-    expect(tokens(style.borderColor)).toContain("colors.hairline");
-    expect(tokens(style.minHeight)).toContain("metrics.control");
+    expect(style.background).toBeUndefined();
+    expect(style.borderWidth).toBeUndefined();
+    expect(tokens(style.minHeight)).toContain("metrics.hit");
+    expect(tokens(style.borderRadius)).toContain("metrics.inner_radius");
+    expect((b.props.metadata as any).hoverStyle).toEqual({ background: { token: "colors.hover" } });
     const parts = root
       .inspect()
       .nodes.filter((n: any) => b.children?.includes(n.id) ?? false);
     const styles = tokens(parts.map((n: any) => n.props.style));
-    // Body-text label, secondary chevron: not the quiet faint pair.
+    // Body-text label; the chevron, which only says it fills the composer, muted.
     expect(styles).toContain("colors.text");
-    expect(styles).toContain("colors.secondary");
-    expect(styles).not.toContain("colors.muted");
+    expect(styles).toContain("colors.muted");
   }
   root.dispose();
 });
@@ -833,17 +841,19 @@ test("a finished turn folds its work behind “Worked for”, and its tool group
   expect(
     has(root, "Agent: The project is blank: 10 seconds, 1920 × 1080."),
   ).toBe(true);
-  expect(has(root, "Inspected the project, <1s")).toBe(false);
+  expect(has(root, "Inspected the project")).toBe(false);
   // "Worked for" says what the work did, and opens it in place.
   const fold = byLabel(root, "Worked for 20s, Inspected the project");
   expect((fold.props.metadata as any).hoverGroup).toBe(true);
   await root.drive(fold.id, "click");
-  expect(has(root, "Inspected the project, <1s")).toBe(true);
+  // One clock: the turn's, on "Worked for"; a step keeps no time of its own.
+  expect(has(root, "Inspected the project")).toBe(true);
+  expect(has(root, "Inspected the project, <1s")).toBe(false);
   const said = () =>
     root.inspect().nodes.filter((n) => n.text === "Inspected the project").length;
   // The fold's summary and the group's.
   expect(said()).toBe(2);
-  await root.drive(byLabel(root, "Inspected the project, <1s").id, "click");
+  await root.drive(byLabel(root, "Inspected the project").id, "click");
   // Open, the group lists each call by what it did, never the tool's id.
   expect(said()).toBe(3);
   expect(has(root, "get_project_state")).toBe(false);
@@ -861,7 +871,7 @@ test("a finished turn folds its work behind “Worked for”, and its tool group
   assertWire(commits);
   root.dispose();
 });
-test("a running turn shows its clock in the status pill and keeps its live work open", async () => {
+test("a running turn says what it is doing and its clock at the end of its work", async () => {
   const { root, commits } = mount();
   const rows: Row[] = [
     turn()[0]!,
@@ -883,13 +893,14 @@ test("a running turn shows its clock in the status pill and keeps its live work 
   p.snapshot.runId = "run";
   p.snapshot.elapsedMs = 5_400;
   await root.render(<AgentView publication={p} send={() => {}} />);
-  expect(byId(root, "agent-status-pill").props.label).toBe("Working · 5s");
+  expect(byId(root, "agent-live").props.label).toBe("Get project state, 5s");
+  expect(root.inspect().nodes.some((n) => n.props.id === "agent-status-pill")).toBe(false);
   expect(has(root, "Working for 5s")).toBe(false);
   // A running turn's steps stand flat: no group header repeats the step (PMV-11).
   expect(has(root, "Inspecting the project")).toBe(false);
-  // The call in flight keeps its harness's own words, with a spinner.
-  expect(root.inspect().nodes.some((n) => n.text === "Get project state")).toBe(true);
-  expect(has(root, "Get project state is running")).toBe(true);
+  // The call in flight keeps its harness's own words, said once: on the live line.
+  expect(root.inspect().nodes.filter((n) => n.text === "Get project state")).toHaveLength(1);
+  expect(has(root, "Get project state is running")).toBe(false);
   assertWire(commits);
   root.dispose();
 });
@@ -1472,7 +1483,7 @@ test("region chips and floating sent thumbnails open from their images", async (
   const withText = byNodeId(byLabel(root, "You said: Use this").children[0]!);
   expect(withText.children).toHaveLength(2);
   expect(style(byNodeId(withText.children[0]!)).background).toBeUndefined();
-  expect(style(byNodeId(withText.children[1]!)).background).toEqual({ token: "colors.field" });
+  expect(style(byNodeId(withText.children[1]!)).background).toBeUndefined();
   root.dispose();
 });
 
@@ -2114,7 +2125,7 @@ test("a host refusal keeps the first bubble, restores the draft and offers Retry
   await root.dispose();
 });
 
-test("a slow start keeps one status pill and can be stopped before host acceptance", async () => {
+test("a slow start keeps one live line and can be stopped before host acceptance", async () => {
   const { root } = mount();
   const p = fixture();
   p.snapshot.draft.text = "Start slowly";
@@ -2128,13 +2139,13 @@ test("a slow start keeps one status pill and can be stopped before host acceptan
   }} />);
   await render();
   await root.drive(byId(root, "agent-send").id, "click");
-  const pill = () => root.inspect().nodes.find((n) => n.props.id === "agent-status-pill");
-  expect(pill()).toBeUndefined();
+  const line = () => root.inspect().nodes.find((n) => n.props.id === "agent-live");
+  expect(line()).toBeUndefined();
   await root.drive(byId(root, "agent-stop").id, "click");
   expect(actions).toHaveLength(1);
   await new Promise((resolve) => setTimeout(resolve, 430));
   await root.flush();
-  expect(pill()?.props.label).toBe("Stopping…");
+  expect(line()?.props.label).toBe("Stopping…");
   p.snapshot.draft.text = "";
   p.snapshot.sendable = false;
   p.snapshot.runId = "run";
@@ -2148,13 +2159,13 @@ test("a slow start keeps one status pill and can be stopped before host acceptan
   await render();
   expect(actions.at(-1)).toEqual({ type: "stop" });
   const timer = byLabel(root, "Starting…").id;
-  expect(pill()?.id).toBe(timer);
+  expect(line()?.id).toBe(timer);
   p.snapshot.starting = false;
   p.snapshot.elapsedMs = 1_000;
   p.snapshot.rows.items.push({ id: "live:t", commandId: "t", chosen: {}, open: false, value: { kind: "text", text: "On it" } });
   p.snapshot.rows.count = p.snapshot.rows.range[1] = 2;
   await render();
-  expect(byLabel(root, "Writing · 1s").id).toBe(timer);
+  expect(byLabel(root, "Writing, 1s").id).toBe(timer);
   await root.dispose();
 });
 
@@ -3028,7 +3039,7 @@ test("a failed script opens to its error, the failing call and its argument shap
     const texts = () => JSON.stringify(root.inspect().nodes.map((n) => [n.text, (n.props.metadata as any)?.quoteText]));
     await click((l) => l.startsWith("Worked for"));
     // A script that failed before changing anything never reads as an edit (PMV-11).
-    await click((l) => l === "Changed nothing, Didn’t finish · <1s");
+    await click((l) => l === "Changed nothing, Didn’t finish");
     expect(texts()).not.toContain("Supply assetId or layerId.");
     await click((l) => l === "Couldn’t sample source frames");
     // Plain words: the error, the call (line, label, op) and its arguments, with no danger colour.

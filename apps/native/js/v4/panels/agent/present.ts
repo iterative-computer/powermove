@@ -1522,6 +1522,14 @@ export function modelDisplayName(id: string): string {
 export function nameModels(text: string): string {
   return text.replace(/\bpm\/[a-z0-9-]+\/[A-Za-z0-9._-]*[A-Za-z0-9]/g, (id) => modelDisplayName(id));
 }
+/** An error's words without the provider's request id ("(request id
+ * req_7f3a91)", "Request ID: abc-123"), which Details keeps. */
+export function withoutRequestId(text: string): string {
+  return text
+    .replace(/\s*[([]\s*(?:x-)?request[ _-]?id\s*[:=]?\s*[\w.-]+\s*[)\]]/gi, "")
+    .replace(/[\s.;,]*(?:x-)?request[ _-]?id\s*[:=]?\s*[\w.-]*\d[\w.-]*\.?/gi, "")
+    .trim();
+}
 /** The title of every sign-in failure; the card then offers a sign-in. */
 export const SIGN_IN_TITLE = "Sign-in needs attention";
 /** Diagnostics stay available; nobody has to decipher a transport log. */
@@ -1625,7 +1633,8 @@ export function presentError(
       "The agent couldn’t finish the result",
       "Review any changes already made, then send your request again.",
     );
-  const readable = text.replace(/^(?:The agent failed:\s*|Error:\s*)+/i, "");
+  // A request id is for support, not for reading: it stays in Details.
+  const readable = withoutRequestId(text.replace(/^(?:The agent failed:\s*|Error:\s*)+/i, ""));
   const technical =
     /(?:\b(?:TypeError|ReferenceError|SyntaxError)\b|\bat \S+ \(|thread\/|code -\d+|\b[A-Z_]{4,}:|^[[{])/.test(
       readable,

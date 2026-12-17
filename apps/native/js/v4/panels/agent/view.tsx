@@ -32,6 +32,7 @@ import {
   effortShort,
   entries,
   messages,
+  workDuration,
   markdown,
   plain,
   presentError,
@@ -55,7 +56,7 @@ import {
   type ToolsRow,
   modelDisplayName,
 } from "./present";
-import { PillRoom, StatusPill, withoutTurnStatus } from "./pill";
+import { SHOW_AFTER_MS, StatusPill, quietProvider, turnPhase, useTurnClock, withoutTurnStatus } from "./pill";
 
 /** Pure view memoization using native Preact. Importing preact/compat installs
  * DOM event normalization globally, which changes native field event plans. */
@@ -125,6 +126,11 @@ const strong: Style = {
   color: t("colors.text"),
   fontSize: t("typography.title"),
   fontWeight: t("typography.semibold_weight"),
+};
+/** What the person asked, as its turn's heading. */
+const heading: Style = {
+  ...reading,
+  fontWeight: t("typography.display_weight"),
 };
 const citationChip: Style = {
   fontSize: t("typography.minimum"),
@@ -1316,11 +1322,11 @@ function Header({
             ? "Finish applying the current change to switch threads"
             : `Switch thread, ${title}`
         }
-        // Docked, the trigger names the list and the tab keeps its name.
-        text={popover ? title : "Threads"}
+        // The trigger names the thread it shows; docked, the tab keeps the
+        // panel's name beside it.
+        text={title}
         compact={!popover}
-        fixed={!popover}
-        tone="colors.text"
+        tone={popover ? "colors.text" : "colors.secondary"}
         disabled={!menu || blocked}
         open={(anchor) => {
           const threads = s.threads ?? [];
@@ -1355,7 +1361,7 @@ function Header({
           });
         }}
       />
-      {popover && <div style={{ flexGrow: 1 }} />}
+      <div style={{ flexGrow: 1 }} />
       <UI.ToolbarItem
         id="agent-new"
         label="New Thread"
@@ -1455,7 +1461,8 @@ function Welcome({
         gap: t(compact ? "space.hair" : "metrics.inset"),
       }}
     >
-      <div style={{ ...column, gap: t("metrics.gap") }}>
+      {/* The heading's words start where the rows' words do. */}
+      <div style={{ ...column, gap: t("metrics.gap"), paddingLeft: t("metrics.text_padding") }}>
         <text
           id="agent-welcome-title"
           style={{
@@ -1513,24 +1520,18 @@ function Welcome({
                   base: s.draft.text,
                 })
               }
-              // A raised neutral button with a hairline edge, legible on
-              // the popover's floating fill and on the docked panel alike;
-              // the label in body text, the chevron in secondary. Hover
-              // and press wash it (the host's control washes).
+              // A quiet row: the words on the panel's own ground, washed
+              // under the pointer; the chevron says it fills the composer.
+              metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
               style={{
                 ...target,
                 ...row,
                 gap: t("metrics.gap"),
                 flexShrink: 0,
-                minHeight: t(compact ? "metrics.hit" : "metrics.control"),
-                paddingTop: t(compact ? "space.hair" : "metrics.gap"),
-                paddingBottom: t(compact ? "space.hair" : "metrics.gap"),
+                minHeight: t("metrics.hit"),
                 paddingLeft: t("metrics.text_padding"),
                 paddingRight: t("metrics.text_padding"),
-                background: t("colors.raised"),
-                borderWidth: t("metrics.border"),
-                borderColor: t("colors.hairline"),
-                borderRadius: t("metrics.control_radius"),
+                borderRadius: t("metrics.inner_radius"),
               }}
             >
               <text
@@ -1547,7 +1548,7 @@ function Welcome({
                 metadata={{ symbol: "chevron.right" }}
                 style={{
                   flexShrink: 0,
-                  color: t("colors.secondary"),
+                  color: t("colors.muted"),
                   symbolSize: t("metrics.symbol_inline"),
                 }}
               />
@@ -1805,17 +1806,19 @@ function ErrorNotice({
   // When nothing was translated the message already is the raw text.
   const details = p.details !== p.message ? p.details : "";
   return (
-    <div id={id} role="alert" label={`${title}. ${p.message}`} style={card}>
-      <div style={{ ...row, gap: t("metrics.text_padding") }}>
-        <div
-          metadata={{ symbol: "exclamationmark.circle.fill" }}
-          style={{
-            color: t("colors.danger"),
-            symbolSize: t("metrics.symbol_panel"),
-            flexShrink: 0,
-          }}
-        />
-        <text style={{ ...strong, ...shrink }}>{title}</text>
+    <div id={id} role="alert" label={`${title}. ${p.message}`} style={{ ...column, gap: t("space.xs") }}>
+      <div style={row}>
+        <div style={glyphColumn}>
+          <div
+            metadata={{ symbol: "exclamationmark.triangle" }}
+            style={{
+              color: t("colors.danger"),
+              symbolSize: t("metrics.symbol_inline"),
+              flexShrink: 0,
+            }}
+          />
+        </div>
+        <text style={{ ...strong, ...shrink, fontSize: t("typography.body") }}>{title}</text>
       </div>
       <div
         style={{
@@ -1917,6 +1920,7 @@ function UserMessageView({
   pending,
   retry,
   told,
+  divided,
 }: {
   key?: string | number;
   m: Message;
@@ -1925,6 +1929,8 @@ function UserMessageView({
   retry?: () => void;
   /** Its failure is the error card right after it, which has Try Again. */
   told?: boolean;
+  /** A hairline over it: an earlier turn stands above. */
+  divided?: boolean;
 }) {
   const text = str(m.value.text);
   const files = Array.isArray(m.value.attachments) ? m.value.attachments : [];
@@ -1949,21 +1955,24 @@ function UserMessageView({
       role="listitem"
       label={status ? `You said: ${shown} (${status})` : `You said: ${shown}`}
       metadata={{ rowId: m.rowId }}
-      // The bubble keeps a reply's width of room on its leading side.
+      // What the person asked heads its turn: the turn's title, in the
+      // reading column, set apart from the turn before by a hairline.
       style={{
-        ...row,
-        justifyContent: "end",
-        paddingLeft: t("metrics.section_gap"),
+        ...column,
+        ...(divided
+          ? {
+              borderTopWidth: t("metrics.border"),
+              borderColor: t("colors.hairline"),
+              paddingTop: t("metrics.agent_gap"),
+            }
+          : {}),
       }}
     >
-      <div
-        style={{ ...column, ...shrink, alignItems: "end", gap: t("metrics.gap") }}
-      >
+      <div style={{ ...column, ...shrink, gap: t("metrics.gap") }}>
         {files.length > 0 && (
           <div
             style={{
               ...row,
-              justifyContent: "end",
               flexWrap: "wrap",
               gap: t("metrics.gap"),
             }}
@@ -1974,19 +1983,7 @@ function UserMessageView({
           </div>
         )}
         {(citations.length > 0 || text || steering || delivery) && (
-          <div
-            style={{
-              ...column,
-              ...shrink,
-              gap: t("metrics.gap"),
-              background: t("colors.field"),
-              borderRadius: t("metrics.panel_radius"),
-              paddingTop: t("metrics.text_padding"),
-              paddingBottom: t("metrics.text_padding"),
-              paddingLeft: t("metrics.inset"),
-              paddingRight: t("metrics.inset"),
-            }}
-          >
+          <div style={{ ...column, ...shrink, gap: t("space.xs") }}>
             {citations.map((value, i) => {
               const q = obj(value);
               return (
@@ -2003,7 +2000,7 @@ function UserMessageView({
                 </div>
               );
             })}
-            {text && <QuoteSource id={m.rowId} text={text} userMessage />}
+            {text && <QuoteSource id={m.rowId} text={text} style={heading} userMessage />}
             {steering && !delivery && (
               <text role="status" label="Steering" style={faint}>
                 Steering
@@ -2048,7 +2045,7 @@ function DirectionView({
   const status = failed
     ? "Couldn’t send"
     : waiting
-      ? "Waiting for the agent to read this between steps"
+      ? "Not read yet"
       : m.value.delivery === "resent"
         ? "Sent again"
         : null;
@@ -2078,7 +2075,7 @@ function DirectionView({
                 label={status}
                 style={{ ...faint, whiteSpace: "nowrap" }}
               >
-                {waiting ? `\u2022\u2022\u2022  ${status}` : status}
+                {status}
               </text>
               {failed && retry && (
                 <QueueAction label="Send Again" title="Send it again" onClick={retry} />
@@ -2930,6 +2927,7 @@ function Trail({
           send={send}
           local={local}
           live={running && i === rows.length - 1}
+          aside={r.kind === "text" && rows.slice(i + 1).some((later) => later.kind === "tools")}
         />
       ))}
     </div>
@@ -2941,6 +2939,7 @@ function Step({
   send,
   local,
   live,
+  aside = false,
 }: {
   key?: string | number;
   r: Activity;
@@ -2948,6 +2947,9 @@ function Step({
   send: Send;
   local: Local;
   live: boolean;
+  /** Words between the turn's steps ("Clip 4 is fine; moving on."): a note
+   * in the steps' voice, quieter than the reply. */
+  aside?: boolean;
 }) {
   switch (r.kind) {
     case "text":
@@ -2958,7 +2960,7 @@ function Step({
           metadata={{ rowId: r.key }}
         >
           <div style={{ ...column, gap: t("metrics.text_padding") }}>
-            <QuoteSource id={r.row.id} text={r.text} />
+            <QuoteSource id={r.row.id} text={r.text} {...(aside ? { style: quiet } : {})} />
             <ReplyCards
               value={r.row.value as Obj}
               rowId={r.row.id}
@@ -3032,9 +3034,11 @@ function Tools({
     r.details.some((d) => (d.task && d.status === "error") || d.needsModel);
   const open = local.open[r.key] ?? auto;
   // While the turn runs its steps stand flat, one list in the order they
-  // happen (the running one says what's happening); it folds once done.
+  // happen; the running one is the live line's at the transcript's end
+  // (`LiveLine`), so it isn't said twice. The group folds once done.
   const headerless = r.toolCount === 0 || live;
   const running = r.status === "running";
+  const shown = live ? r.details.filter((d) => d.status !== "running" || !!d.task) : r.details;
   const details = (
     <div
       role="list"
@@ -3053,7 +3057,7 @@ function Tools({
             }
       }
     >
-      {r.details.map((d, i) => (
+      {shown.map((d, i) => (
         <ToolLine
           key={`${d.id}-${i}`}
           d={d}
@@ -3064,8 +3068,14 @@ function Tools({
       ))}
     </div>
   );
-  if (headerless) return details;
-  const word = r.meta;
+  if (headerless) return shown.length ? details : null;
+  // What a folded group says on the right: only what went wrong.
+  const word =
+    r.status === "error"
+      ? "Didn’t finish"
+      : r.status === "partial"
+        ? `${r.failedCount} didn’t finish`
+        : "";
   const heading = running && r.toolCount ? `${r.title}…` : r.title;
   return (
     <div role="group" label={r.label} style={column}>
@@ -3095,7 +3105,7 @@ function Tools({
             ...shrink,
             whiteSpace: "nowrap",
             textOverflow: "ellipsis",
-            color: t(running ? "colors.text" : "colors.secondary"),
+            color: t("colors.secondary"),
           }}
         >
           {heading}
@@ -3164,9 +3174,13 @@ function ToolLine({
         : failed
           ? "circle.dashed"
           : "checkmark"
-      : failed
+      : recovered
         ? "circle.dashed"
-        : FAMILY_SYMBOL[d.family];
+        : failed
+          ? "exclamationmark.circle"
+          : thought
+            ? FAMILY_SYMBOL[d.family]
+            : "checkmark";
   const exit = failed && !recovered && d.exitCode !== undefined && d.exitCode !== 0
     ? `exit ${d.exitCode}`
     : "";
@@ -3177,9 +3191,7 @@ function ToolLine({
         ? "Stopped"
         : d.task?.status === "waiting"
           ? "Waiting"
-          : running
-            ? ""
-            : d.span);
+          : "");
   const status = [word, exit].filter(Boolean).join(" · ");
   const code = !thought && !d.task && !failed && ["run", "read", "edit", "search"].includes(d.family);
   const line = (
@@ -3207,9 +3219,9 @@ function ToolLine({
               ? "colors.faint"
               : failed
                 ? "colors.muted"
-                : thought
-                  ? "colors.secondary"
-                  : "colors.text",
+                : running
+                  ? "colors.text"
+                  : "colors.secondary",
           ),
           flexShrink: 0,
           paddingRight: t("space.xs"),
@@ -3217,7 +3229,7 @@ function ToolLine({
       >
         {d.verb}
       </text>
-      {d.target && !(open && thought) && (
+      {d.target && code && !(open && thought) && (
         <text
           {...(code ? { "data-pm-variant": "code" } : {})}
           style={{
@@ -3708,6 +3720,7 @@ function Question({
 
 function Conversation({
   s,
+  n,
   send,
   local,
   starting,
@@ -3716,6 +3729,7 @@ function Conversation({
   resume,
 }: {
   s: Snapshot;
+  n: NativeFacts;
   send: Send;
   local: Local;
   starting: "waiting" | "delayed" | null;
@@ -3741,27 +3755,11 @@ function Conversation({
       told.add(m.rowId);
   });
   const lastWork = list.filter((e) => e.kind === "work").at(-1)?.key;
+  // Every turn after the first stands under a hairline.
+  const firstPrompt = list.find(
+    (e) => e.kind === "message" && e.message.role === "user" && !e.message.steering,
+  )?.key;
   const render = (e: Entry): ComponentChildren => {
-    if (e.kind === "working") {
-      if (starting === "waiting") return null;
-      const label = starting === "delayed" ? "Starting…" : e.label;
-      return (
-        // Where the turn's "Worked for" will stand once it's done.
-        <div
-          key={e.key}
-          role="status"
-          label={label}
-          style={{ ...row, height: t("metrics.hit") }}
-        >
-          <div style={glyphColumn}>
-            <UI.ProgressRow label={label}>{[]}</UI.ProgressRow>
-          </div>
-          <text style={{ ...quiet, fontVariantNumeric: "tabular-nums" }}>
-            {label}
-          </text>
-        </div>
-      );
-    }
     if (e.kind === "kept")
       // What the turn kept in project memory, quietly under its reply, in
       // the work row's shape; pressed, Settings opens at the project's notes.
@@ -3892,9 +3890,9 @@ function Conversation({
         </div>
       );
     }
-    return item(e.message, e.pending === true);
+    return item(e.message, e.pending === true, e.key !== firstPrompt);
   };
-  const item = (m: Message, pending = false) =>
+  const item = (m: Message, pending = false, divided = false) =>
     m.role === "user" && m.steering ? (
       <Direction key={m.key} m={m} pending={pending}
         retry={m.value.delivery === "failed" && resend &&
@@ -3904,7 +3902,7 @@ function Conversation({
       />
     ) : m.role === "user" ? (
       <UserMessage key={m.key} m={m} send={send} pending={pending}
-        told={told.has(m.rowId)}
+        told={told.has(m.rowId)} divided={divided}
         retry={m.value.delivery !== "failed" || told.has(m.rowId)
           ? undefined
           : m.steering
@@ -3926,8 +3924,157 @@ function Conversation({
     );
   // Each turn that changed the project ends with its Changes card.
   const changes = placeChanges(list, s);
-  return <>{list.map((e) => [render(e), ...(changes.get(e.key) ?? []).map((placed) =>
-    <ChangesCard key={`changes-${placed.card.runId}`} placed={placed} send={send} />)])}</>;
+  return <>
+    {list.map((e) => [render(e), ...(changes.get(e.key) ?? []).map((placed) =>
+      <ChangesCard key={`changes-${placed.card.runId}`} placed={placed} send={send} />)])}
+    <LiveLine s={s} n={n} send={send} starting={starting} />
+  </>;
+}
+
+/** What the running turn is doing, in a few words: the step in flight (the
+ * agent's own label, "Checking clip 5 of 12"), else its phase. */
+function liveLabel(s: Snapshot, n: NativeFacts, starting: boolean, underway: boolean): string {
+  const live = messages(s).filter((m) => m.live).at(-1);
+  const last = live ? activity(live.steps).at(-1) : undefined;
+  const step = last?.kind === "tools"
+    ? last.details.filter((d) => d.status === "running" && !d.task).at(-1)
+    : undefined;
+  if (step && !starting && !s.stopping && !n.needsAnswer) return step.verb;
+  const phase = turnPhase(s, n, starting);
+  // A turn that has already worked, picking up again after a direction,
+  // is working, not starting.
+  return underway && phase === "Starting…" ? "Working" : phase;
+}
+
+/** Whether the turn since the person's last request has already worked:
+ * a direction sent mid-turn starts nothing new. */
+function turnUnderway(s: Snapshot): boolean {
+  const list = messages(s);
+  const asked = list.findLastIndex((m) => m.role === "user" && !m.steering);
+  return list.slice(asked + 1).some((m) => m.role === "trace" && m.steps.length > 0);
+}
+
+/**
+ * The running turn, at the end of its work: what it is doing and the turn's
+ * one clock, from the send. Shown after a moment, so a quick turn never
+ * flashes it. A provider gone quiet turns it into a notice that says so,
+ * with Keep Waiting and Restart Turn.
+ */
+function LiveLine({
+  s,
+  n,
+  send,
+  starting,
+}: {
+  s: Snapshot;
+  n: NativeFacts;
+  send: Send;
+  starting: "waiting" | "delayed" | null;
+}) {
+  // A direction sent mid-turn starts nothing: the turn already under way
+  // keeps its words and its clock.
+  const underway = turnUnderway(s);
+  const opening = starting !== null && !underway;
+  const running = s.runId !== null || opening;
+  const turnMs = useTurnClock(s, opening);
+  const key = running ? s.threadId : null;
+  const [armed, setArmed] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    if (key === null) {
+      setArmed(null);
+      return;
+    }
+    const timer = setTimeout(() => setArmed(key), SHOW_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, [key]);
+  if (!running) return null;
+  if (s.stalled) {
+    const title = `No reply from ${quietProvider(s)} for ${workDuration(s.stalled.silentMs)}`;
+    return (
+      <div
+        id="agent-stalled"
+        role="alert"
+        label={`${title}. The connection may have dropped. Your edits so far are safe.`}
+        style={{ ...column, gap: t("space.xs") }}
+      >
+        <div style={row}>
+          <div style={glyphColumn}>
+            <div
+              metadata={{ symbol: "clock" }}
+              style={{ color: t("colors.warning"), symbolSize: t("metrics.symbol_inline"), flexShrink: 0 }}
+            />
+          </div>
+          <text
+            style={{
+              ...quiet,
+              ...shrink,
+              color: t("colors.warning"),
+              fontWeight: t("typography.semibold_weight"),
+              fontVariantNumeric: "tabular-nums",
+            }}
+          >
+            {title}
+          </text>
+        </div>
+        <div style={{ ...column, gap: t("metrics.text_padding"), paddingLeft: t("metrics.hit") }}>
+          <text style={{ ...quiet, ...shrink }}>
+            The connection may have dropped. Your edits so far are safe.
+          </text>
+          <div style={{ ...row, gap: t("metrics.text_padding") }}>
+            <UI.PushButton
+              id="agent-keep-waiting"
+              style={cardControl}
+              label="Keep Waiting"
+              onClick={() => send({ type: "keepWaiting" })}
+            />
+            <UI.PushButton
+              id="agent-restart-turn"
+              style={cardControl}
+              label="Restart Turn"
+              onClick={() => send({ type: "restartTurn" })}
+            />
+          </div>
+        </div>
+      </div>
+    );
+  }
+  if (opening && starting === "waiting") return null;
+  if (armed !== key && (turnMs ?? 0) < SHOW_AFTER_MS) return null;
+  const label = liveLabel(s, n, opening, underway);
+  const phrase = label.endsWith("…");
+  // A phase still opening ("Starting…") takes the clock too once it has
+  // taken a few seconds, so a slow start never reads as a frozen one.
+  const clock =
+    turnMs === null || s.stopping || (phrase && turnMs < 3000) ? "" : workDuration(turnMs);
+  const said = clock && phrase ? label.slice(0, -1) : label;
+  return (
+    <div
+      id="agent-live"
+      role="status"
+      label={clock ? `${said}, ${clock}` : said}
+      style={{ ...row, minHeight: t("metrics.hit"), paddingRight: t("metrics.gap") }}
+    >
+      <div style={glyphColumn}>
+        <UI.ProgressRow label={label}>{[]}</UI.ProgressRow>
+      </div>
+      <text
+        style={{
+          ...quiet,
+          ...shrink,
+          color: t("colors.text"),
+          fontWeight: t("typography.medium_weight"),
+          whiteSpace: "nowrap",
+          textOverflow: "ellipsis",
+        }}
+      >
+        {said}
+      </text>
+      <div style={{ flexGrow: 1, minWidth: t("metrics.gap") }} />
+      {clock && (
+        <text style={{ ...faint, flexShrink: 0, fontVariantNumeric: "tabular-nums" }}>{clock}</text>
+      )}
+    </div>
+  );
 }
 
 // ── Queue ────────────────────────────────────────────────────────────────
@@ -5621,6 +5768,7 @@ export function AgentView({
               ) : (
                 <Conversation
                   s={s}
+                  n={n}
                   send={send}
                   local={local}
                   starting={waiting ? delayed ? "delayed" : "waiting" : null}
@@ -5692,15 +5840,10 @@ export function AgentView({
               </div>
             )}
             {!setup && <PlanPreview s={s} send={send} />}
-            {!setup && <PillRoom s={s} starting={waiting} />}
           </div>
         </div>
         {!setup && (
           <StatusPill
-            s={s}
-            n={n}
-            send={send}
-            starting={waiting}
             away={!empty && away}
             onLatest={() => {
               if (s.rows.range[1] < s.rows.count)
