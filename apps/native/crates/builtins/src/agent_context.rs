@@ -3,7 +3,10 @@ use pm_agents::context;
 use pm_kernel::{KernelHandle, Published};
 use serde_json::{Value, json};
 use std::path::Path;
-pub type FrameCapture = dyn Fn(&str, u64, u64, f64) -> Result<Vec<u8>, String> + Send + Sync;
+/// Renders a project's frames at `times` in one pass (the engine opens each
+/// source once for all of them), as PNGs in the same order.
+pub type FrameCapture =
+    dyn Fn(&str, u64, u64, &[f64]) -> Result<Vec<Vec<u8>>, String> + Send + Sync;
 fn json_value(v: &pm_model::Value) -> Value {
     serde_json::from_str(&pm_model::json::to_canonical_string(v)).unwrap_or(Value::Null)
 }
@@ -60,31 +63,47 @@ pub fn append(
         comp["fps"].as_f64().unwrap_or(30.),
     );
     let mut reports = vec![];
-    for (i, t) in times.into_iter().enumerate() {
-        let outcome = capture
-            .ok_or_else(|| {
-                "Frame capture is unavailable; use render_frames before visual edits.".to_owned()
-            })
-            .and_then(|capture| capture(project, p.snapshot.doc_id, p.revision(), t))
-            .and_then(|bytes| {
-                if !same_document(kernel, &p) {
-                    return Err(
-                        "Document changed during capture; inspect current state and render_frames."
-                            .into(),
-                    );
+    // One render for every representative time: opening each source once
+    // instead of once a frame is most of a slow start's wait.
+    let frames = capture
+        .ok_or_else(|| {
+            "Frame capture is unavailable; use render_frames before visual edits.".to_owned()
+        })
+        .and_then(|capture| capture(project, p.snapshot.doc_id, p.revision(), &times))
+        .and_then(|frames| {
+            if !same_document(kernel, &p) {
+                return Err(
+                    "Document changed during capture; inspect current state and render_frames."
+                        .into(),
+                );
+            }
+            Ok(frames)
+        });
+    match frames {
+        Ok(frames) => {
+            for (i, (t, bytes)) in times.iter().zip(frames).enumerate() {
+                let written = std::fs::create_dir_all(directory)
+                    .and_then(|()| {
+                        let file = directory.join(format!("observation-{i}.png"));
+                        std::fs::write(&file, bytes).map(|()| file)
+                    })
+                    .map_err(|e| e.to_string());
+                match written {
+                    Ok(file) => {
+                        let path = file.to_string_lossy().into_owned();
+                        images.push(path.clone());
+                        reports.push(json!({"time":t,"image":path}));
+                    }
+                    Err(error) => {
+                        reports.push(json!({"time":t,"unavailable":error}));
+                        break;
+                    }
                 }
-                std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
-                let file = directory.join(format!("observation-{i}.png"));
-                std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
-                let path = file.to_string_lossy().into_owned();
-                images.push(path.clone());
-                Ok(path)
-            });
-        match outcome {
-            Ok(path) => reports.push(json!({"time":t,"image":path})),
-            Err(error) => {
+            }
+        }
+        Err(error) => {
+            if let Some(t) = times.first() {
                 reports.push(json!({"time":t,"unavailable":error}));
-                break;
             }
         }
     }
@@ -184,6 +203,8 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let mut prompt = "Move selected layer left".into();
         let mut images = vec!["user-reference.png".into()];
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<f64>>::new()));
+        let seen = calls.clone();
         append(
             &actor.handle(),
             "context-fixture",
@@ -192,9 +213,16 @@ mod tests {
             &mut images,
             &[],
             folder.path(),
-            Some(&|_, _, _, _| Ok(vec![1, 2, 3])),
+            Some(&move |_, _, _, times: &[f64]| {
+                seen.lock().unwrap().push(times.to_vec());
+                Ok(times.iter().map(|_| vec![1, 2, 3]).collect())
+            }),
             &json!({"panelId":"viewer"}),
         );
+        // One render for every representative time: a cold engine opens
+        // the project's sources once, not once a frame.
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(calls.lock().unwrap()[0].len(), 3);
         for section in [
             "LIVE COMPOSITION",
             "EDITABLE SOURCE CATALOG",

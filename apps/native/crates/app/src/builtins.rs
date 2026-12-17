@@ -737,7 +737,7 @@ impl Controller {
         runtime.set_agent_environment(environment, open);
         let observation_kernel = self.kernel.clone();
         runtime.set_agent_media_preview(Arc::new(crate::media_thumbs::reply_preview));
-        runtime.set_agent_capture(Arc::new(move |project, document, revision, time| {
+        runtime.set_agent_capture(Arc::new(move |project, document, revision, times| {
             let matches = || {
                 observation_kernel
                     .published(project)
@@ -746,11 +746,11 @@ impl Controller {
             if !matches() {
                 return Err("Document changed before frame capture".into());
             }
-            let png = crate::mcp::still(project, time, 960)?;
+            let pngs = crate::mcp::stills(project, times, 960)?;
             if !matches() {
                 return Err("Document changed during frame capture".into());
             }
-            Ok(png)
+            Ok(pngs)
         }));
         let coedit_host = self.mcp.clone();
         runtime.set_agent_completion(Arc::new(move |operation, project, run, payload| {
