@@ -3456,6 +3456,20 @@ test("the composer's row fits the panel's measured width without clipping a cont
   expect(byId(minimum, "agent-effort").props.style).toMatchObject({ flexShrink: 8, overflow: "hidden" });
   expect(byId(minimum, "agent-model").props.style).toMatchObject({ flexShrink: 1, overflow: "hidden" });
   // Near the dock's 200 pt floor the effort steps out; the model stays.
+  // While a worded Steer slot takes the arrow's place it steps out sooner,
+  // so it never shows as a lone "…".
+  const working = fixture();
+  working.snapshot.settings.effort = "medium";
+  working.snapshot.catalog.efforts = ["low", "medium", "high"];
+  working.snapshot.runId = "run-1";
+  working.snapshot.draft.text = "Keep the music under the voice";
+  const steering = mount().root;
+  await steering.render(<AgentView publication={working} send={() => {}} />);
+  await steering.drive(byId(steering, "agent-conversation").id, "scroll", { value: { width: 310 } });
+  expect(steering.inspect().nodes.some((n: any) => n.props.id === "agent-effort")).toBe(false);
+  await steering.drive(byId(steering, "agent-conversation").id, "scroll", { value: { width: 360 } });
+  expect(textIn(steering, "agent-effort")).toBe("Medium");
+  steering.dispose();
   await minimum.drive(byId(minimum, "agent-conversation").id, "scroll", { value: { width: 220 } });
   expect(minimum.inspect().nodes.some((n: any) => n.props.id === "agent-effort")).toBe(false);
   expect(byId(minimum, "agent-model").props.label).toBe("Model, GPT-6.1");

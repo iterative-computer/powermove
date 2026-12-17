@@ -4284,6 +4284,9 @@ export const NARROWEST = 340;
 /** Below this (the dock goes to 200 pt) the effort steps out too, so the
  *  model's name keeps its room. */
 export const TIGHTEST = 260;
+/** The room a worded send slot ("Steer", "Up next") takes over the bare
+ *  arrow: the effort steps out that much sooner, never showing a lone "…". */
+export const SLOT_WORDS = 80;
 
 /** The catalog's name for a value (the value itself when unlisted). The
  *  model already names the provider's default model for "no choice"; only
@@ -5008,7 +5011,16 @@ function Composer({
                   )
                 : modelName
           }
-          effort={!signedOut && efforts.length > 0 && !(width !== null && width < TIGHTEST) ? effortName : null}
+          effort={
+            !signedOut &&
+            efforts.length > 0 &&
+            !(
+              width !== null &&
+              width < TIGHTEST + (working && hasDraft && !editingQueue ? SLOT_WORDS : 0)
+            )
+              ? effortName
+              : null
+          }
           effortText={!signedOut && efforts.length > 0 ? (fit === "narrowest" && effortNow ? effortShort(effortNow) : effortName) : null}
           disabled={!menu || choicesLocked}
           opened={openPicker}
