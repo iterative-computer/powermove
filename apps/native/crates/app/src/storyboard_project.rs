@@ -243,7 +243,10 @@ impl Controller {
             return;
         };
         window.activate();
-        self.show_builtin("agent", window, cx);
+        // The docked Agent comes forward where it is; only an Agent the
+        // workspace doesn't hold opens its popover (a window opened and
+        // closed again stalls the main thread for a few hundred ms).
+        self.open_agent_from_launcher(window, cx);
         let Some(runtime) = self.builtins.runtime.clone() else {
             return;
         };
