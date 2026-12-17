@@ -147,8 +147,14 @@ impl Capsule {
                         )
                     },
                     Item::Titled(symbol, title) => {
+                        // In the title's own ink: a toolbar bezel shown at
+                        // rest tints a template symbol with the accent.
                         let image = crate::native::toolbar_symbol(symbol, title, t);
-                        image.setTemplate(true);
+                        let ink = NSImageSymbolConfiguration::configurationWithHierarchicalColor(
+                            &NSColor::labelColor(),
+                        );
+                        let image = image.imageWithSymbolConfiguration(&ink).unwrap_or(image);
+                        image.setTemplate(false);
                         let b = unsafe {
                             NSButton::buttonWithTitle_image_target_action(
                                 &NSString::from_str(title),
@@ -159,6 +165,7 @@ impl Capsule {
                             )
                         };
                         b.setImagePosition(NSCellImagePosition::ImageLeading);
+                        b.setContentTintColor(Some(&NSColor::labelColor()));
                         b
                     }
                 };
@@ -279,6 +286,15 @@ impl Capsule {
         self.tone = tone;
         if self.stacked != stacked {
             self.stacked = stacked;
+            self.detail.setLineBreakMode(if stacked {
+                NSLineBreakMode::ByWordWrapping
+            } else {
+                NSLineBreakMode::ByClipping
+            });
+            self.detail.setMaximumNumberOfLines(if stacked { 3 } else { 1 });
+            if !stacked {
+                self.detail.setPreferredMaxLayoutWidth(0.);
+            }
             for view in self.controls.subviews().iter() {
                 if let Some(b) = view.downcast_ref::<NSButton>() {
                     b.setShowsBorderOnlyWhileMouseInside(!stacked);
@@ -311,6 +327,17 @@ impl Capsule {
     }
 
     fn layout(&self, two_lines: bool, room: f64) -> (f64, f64) {
+        let seg = self.controls.frame().size;
+        let lead = self.lead.as_ref().map(|(_, v)| v.frame().size);
+        let lead_width = lead.map_or(0., |s| s.width.ceil() + LEAD_GAP);
+        let stacked = self.stacked && seg.width > 0.;
+        if stacked && two_lines {
+            // A card's second line wraps under its first, as wide as the
+            // first or its buttons.
+            let first = self.label.fittingSize().width.ceil();
+            let wrap = first.max(seg.width - lead_width).min(room.max(FADE * 3.));
+            self.detail.setPreferredMaxLayoutWidth(wrap);
+        }
         let lines: Vec<&Retained<NSTextField>> = if two_lines {
             vec![&self.label, &self.detail]
         } else {
@@ -320,10 +347,6 @@ impl Capsule {
         let fitted = sizes.iter().map(|s| s.width.ceil()).fold(0., f64::max);
         let room = fitted.min(room.max(FADE * 3.));
         let block: f64 = sizes.iter().map(|s| s.height).sum();
-        let seg = self.controls.frame().size;
-        let lead = self.lead.as_ref().map(|(_, v)| v.frame().size);
-        let lead_width = lead.map_or(0., |s| s.width.ceil() + LEAD_GAP);
-        let stacked = self.stacked && seg.width > 0.;
         let pad = if stacked { CARD_PAD } else { LEAD };
         let text_x = pad + lead_width;
         let (width, height, radius) = if stacked {
