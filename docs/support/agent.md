@@ -24,6 +24,14 @@ Aero lets you pick a model and an effort level. The model picker lists the model
 
 Note: the plan is called Aerolite, and the agent is called Aero. There is no separate "Aero" plan for sale.
 
+## Can the agent listen to audio and watch clips?
+
+On Mac, choose **GPT-6.3 Astra** in Aero or Codex. Codex shows the models your OpenAI account offers. Attach a recording or name an imported clip, then ask something like “Find the first drum hit after the speaker stops and check whether the picture cuts on it.”
+
+Aero uses OpenAI’s native video reader. It can choose a time range, frame rate, crop and resolution, with up to 16 frames per read. Codex uses Powermove’s reader with up to eight frames per read. Both can listen to 30 seconds of source audio at a time and request more ranges for longer clips.
+
+A brief visual event can fall between frames, so ask for a closer look around a specific time when precision matters. The reader uses the original clip’s first audio track. It doesn’t hear the finished timeline mix.
+
 ## How do I connect Claude Code or Codex?
 
 Open Settings › Providers. There are three groups:

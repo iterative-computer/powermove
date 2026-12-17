@@ -62,6 +62,36 @@ before the page loads.
 Ids look like `openai/<model>` or `anthropic/<model>`; send the id back as
 `model`.
 
+Before deploying a Worker with GPT-6.3 Astra, add `openai/gpt-6.3-astra`
+and its long-context tier to the production `AERO_PRICING` secret. The Worker
+validates the entire catalogue. An incomplete price table blocks all Aero
+models. The test and local development prices are fixtures.
+
+## Client-side video and audio on Mac
+
+For GPT-6.3 Astra the app sends `video_ids` for attached videos. The
+`read_media` function also opens a project asset by ID. When the source is
+video, the next request includes its ID. The Worker sends
+`input_video_reference` and OpenAI’s [native video_read tool](https://developers.openai.com/api/docs/guides/tools-video-understanding)
+with `execution: "client"`. The original file stays on the Mac.
+
+The SDK exposes native metadata and read calls in raw stream events. The
+Worker carries each completed item through the desktop’s Chat Completions
+loop as `pm_video`. This internal function is removed before provider
+dispatch. The Worker restores the native call, including compression, and
+pairs its output by call ID. The desktop returns source metadata or the
+requested timestamped frames and audio. It crops before resizing, stops at
+the end of the source and returns a diagnostic for unsupported reads.
+Each read allows 30 seconds, 16 frames and 2048 pixels per side. Ask for
+shorter ranges or smaller frames when a read exceeds the limits.
+
+Aero keeps the four most recent media results in memory for that run.
+Only text enters the tool journal. Expired video reads replay as diagnostics.
+Video frames share the request’s image budget. For audio the desktop sends
+mono PCM16 at 16 kHz. The Worker builds WAV for video reads and inline
+`input_audio` for standalone audio. The meter reserves credits based on
+image dimensions and audio duration before dispatch and settles from usage.
+
 ## Chat completions
 
 `POST /v2/aero/chat/completions`: OpenAI Chat Completions with `stream: true`, the

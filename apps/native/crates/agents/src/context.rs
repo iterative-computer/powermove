@@ -344,7 +344,8 @@ impl Told {
         let files: Vec<&Value> = self.files.iter().filter(|file| file.is_object()).collect();
         if !files.is_empty() {
             prompt.push_str("\n\nATTACHED FILES\n");
-            prompt.push_str(&serde_json::to_string(&files).unwrap_or_default());
+            let files: Vec<Value> = files.into_iter().cloned().collect();
+            prompt.push_str(&crate::media::prompt_files(&files).to_string());
         }
         prompt.push_str(&self.targets);
         prompt

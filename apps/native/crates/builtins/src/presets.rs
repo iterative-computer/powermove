@@ -132,7 +132,7 @@ mod wiring_tests {
     use super::*;
     use crate::tests::{actor, finish};
     #[test]
-    fn animation_preset_sheet_and_library_use_live_v8_surface() {
+    fn saved_animation_presets_show_in_the_live_effects_panel() {
         let actor = actor();
         let mut panels = crate::Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -153,15 +153,6 @@ mod wiring_tests {
                 .nodes()
                 .values()
                 .any(|n| n.text == "Soft Glow")
-        );
-        finish(panels.preset_sheet(json!({"layer":"a"})).unwrap());
-        let publication = panels.take_publications().pop().unwrap();
-        assert!(
-            publication
-                .surface
-                .nodes()
-                .values()
-                .any(|n| n.text == "Save Animation Preset")
         );
         assert!(panels.take_errors().is_empty());
     }

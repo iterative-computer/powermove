@@ -740,7 +740,7 @@ pub const CHANGED: &str = "The Powermove account changed during this turn. Send 
 /// The core's connection to Aero's Chat Completions: the picked level as
 /// `reasoning_effort` (none sent for no level). Tool choice is left to the
 /// model: the catalogue's Claude models refuse a forced one.
-fn configured(base: &str, model: &str, effort: &str) -> String {
+pub(crate) fn configured(base: &str, model: &str, effort: &str) -> String {
     let mut entry = json!({"supports_tool_use": true, "supports_vision": true});
     if !effort.is_empty() {
         entry["reasoning_efforts"] = json!({effort: {"reasoning_effort": effort}});

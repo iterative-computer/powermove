@@ -62,6 +62,7 @@ fn environment(profile: &Path, mode: &str) -> Environment {
         powermove: None,
         secrets: None,
         net: None,
+        media: None,
         keychain_prefix: String::new(),
     }
 }

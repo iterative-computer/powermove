@@ -1,6 +1,4 @@
-import { PresetSheet } from "./preset-sheet";
 import { createEffectsExtension } from "./index";
-import { EffectsPanel } from "./panel";
 import type { Registry, Target } from "./model";
 import type { BuiltinEnv, Mounted } from "../../src/builtin";
 
@@ -49,58 +47,6 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
   });
   const refresh = () =>
     registryPublish?.(native("effects.registry") as Registry);
-  let sheetOpen = false;
-  const showSheet = async (hint: any) => {
-    const choices = native("presets.choices", hint);
-    if (!hint.layer)
-      hint.layer = (native("effects.target") as Target | null)?.id;
-    sheetOpen = true;
-    await mounted.root.render(
-      <>
-        <EffectsPanel
-          model={mounted.model}
-          bindings={fields(["search", "scope"])}
-        />
-        <PresetSheet
-          choices={choices}
-          bindings={fields([
-            "name",
-            "animated",
-            ...choices.effects.map((f: any) => `fx.${f.id}`),
-            ...choices.effects.flatMap((f: any) =>
-              f.parameters.map((p: any) => `parameter.${f.id}.${p.key}`),
-            ),
-            ...choices.properties.map((p: any) => `property.${p.path}`),
-          ])}
-          hint={hint}
-          cancel={() => {
-            sheetOpen = false;
-            void mounted.root.render(
-              <EffectsPanel
-                model={mounted.model}
-                bindings={fields(["search", "scope"])}
-              />,
-            );
-          }}
-          save={(value) => {
-            try {
-              native("presets.save", { ...value, layer: hint.layer });
-              sheetOpen = false;
-              refresh();
-              void mounted.root.render(
-                <EffectsPanel
-                  model={mounted.model}
-                  bindings={fields(["search", "scope"])}
-                />,
-              );
-            } catch (e) {
-              report(e);
-            }
-          }}
-        />
-      </>,
-    );
-  };
   mounted.model.presetRenameBinding = fields(["rename"]).rename;
   mounted.model.presetMenu = async (id) => {
     const choice = await env.platform("contextMenu", [
@@ -124,12 +70,8 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
     refresh();
   };
   (mounted as Mounted).publish = () => {
-    const hint = native("presets.takeSheet");
     refresh();
-    if (hint && !sheetOpen) return showSheet(hint);
     return Promise.resolve();
   };
-  const pending = native("presets.takeSheet");
-  if (pending) await showSheet(pending);
   return mounted;
 }

@@ -77,6 +77,9 @@ impl Project {
         config
     }
 }
+fn media_error(reason: &str) -> Value {
+    json!({"success":false,"contentItems":[{"type":"inputText","text":reason}]})
+}
 fn empty_config() -> Value {
     json!({"mcp_servers":{}})
 }
@@ -202,6 +205,8 @@ struct Pending {
 }
 #[derive(Default)]
 pub struct Client {
+    media: Option<crate::media::Reader>,
+    reads: Vec<(String, std::sync::mpsc::Receiver<Value>)>,
     ready: bool,
     started: bool,
     next: u64,
@@ -214,6 +219,15 @@ pub struct Client {
     steered: Vec<(u64, bool)>,
 }
 impl Client {
+    pub(crate) fn with_media(media: Option<crate::media::Reader>) -> Self {
+        Self {
+            media,
+            ..Self::default()
+        }
+    }
+    fn can_read(&self, run: &Run) -> bool {
+        self.media.is_some() && crate::media::supported(run.model.as_deref())
+    }
     pub(crate) fn is_idle(&self) -> bool {
         self.ready && self.turns.is_empty()
     }
@@ -320,6 +334,13 @@ impl Client {
         }
         if let Some(m) = &run.model {
             p["model"] = json!(m);
+        }
+        if self.can_read(run) && run.resume_thread.is_none() {
+            p["dynamicTools"] = json!([{
+                "type":"function", "name":crate::media::NAME, "description":crate::media::DESCRIPTION,
+                "inputSchema":serde_json::from_str::<Value>(crate::media::SCHEMA).unwrap(),
+                "deferLoading":false
+            }]);
         }
         let method = if let Some(thread) = &run.resume_thread {
             p["threadId"] = json!(thread);
@@ -534,6 +555,19 @@ impl Client {
     }
     pub fn tick(&mut self, now: u64) -> Effects {
         let mut e = Effects::default();
+        self.reads.retain(|(run, rx)| {
+            if !self.turns.get(run).is_some_and(|t| !t.cancelled) {
+                return false;
+            }
+            match rx.try_recv() {
+                Ok(reply) => {
+                    e.outgoing.push(reply);
+                    false
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => true,
+                Err(_) => false,
+            }
+        });
         let expired: Vec<_> = self
             .pending
             .iter()
@@ -710,7 +744,30 @@ impl Client {
         let m = msg["method"].as_str().unwrap_or("");
         let p = &msg["params"];
         let rpc = &msg["id"];
-        if method_is(m, "item/tool/requestUserInput") {
+        if method_is(m, "item/tool/call") && p["tool"] == crate::media::NAME {
+            let Some(run) = self.find(p).filter(|id| self.can_read(&self.turns[id].run)) else {
+                e.outgoing.push(
+                    json!({"id":rpc,"result":media_error("Media unavailable for this turn.")}),
+                );
+                return;
+            };
+            if self.reads.len() >= 3 {
+                e.outgoing.push(json!({"id":rpc,"result":media_error("Wait for in-flight media reads before retrying.")}));
+                return;
+            }
+            let reader = self.media.clone().unwrap();
+            let args = p["arguments"].clone();
+            let id = rpc.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.reads.push((run, rx));
+            std::thread::spawn(move || {
+                let result = reader
+                    .read(args)
+                    .map(|s| s.codex())
+                    .unwrap_or_else(|why| media_error(&why));
+                let _ = tx.send(json!({"id":id,"result":result}));
+            });
+        } else if method_is(m, "item/tool/requestUserInput") {
             let questions = reply_questions(&p["questions"]);
             let item = text(p, "itemId");
             if let Some(r) = self
@@ -1868,4 +1925,52 @@ fn a_kept_thread_resumes_and_a_lost_one_starts_fresh_with_the_whole_request() {
             .unwrap()
             .contains("THREAD CONTEXT\nEarlier turns")
     );
+}
+
+#[cfg(test)]
+#[test]
+fn media_tool_scoped_to_astra_and_live_turn() {
+    let reader = crate::media::Reader::new(|_| {
+        Ok(crate::media::Segment {
+            pcm: vec![4; 400],
+            ..Default::default()
+        })
+    });
+    for model in ["gpt-6.2-astra", "gpt-6.3-astra"] {
+        let mut client = Client::with_media(Some(reader.clone()));
+        let run: Run =
+            serde_json::from_value(json!({"id":"r1","model":model,"prompt":"listen","cwd":"/tmp"}))
+                .unwrap();
+        client.run(run, 0).unwrap();
+        let effects = client.receive(json!({"id":1,"result":{}}), 1);
+        let start = effects
+            .outgoing
+            .iter()
+            .find(|v| v["method"] == "thread/start")
+            .unwrap();
+        assert_eq!(
+            start["params"]["dynamicTools"][0]["name"] == "read_media",
+            model == "gpt-6.3-astra"
+        );
+        client.receive(json!({"id":2,"result":{"thread":{"id":"t"}}}), 2);
+        client.receive(json!({"id":3,"result":{"turn":{"id":"u"}}}), 3);
+        let call = |turn| json!({"id":4,"method":"item/tool/call","params":{"threadId":"t","turnId":turn,"tool":"read_media","arguments":{"source":"x"}}});
+        assert_eq!(
+            client.receive(call("stale"), 4).outgoing[0]["result"]["success"],
+            false
+        );
+        let reply = client.receive(call("u"), 5);
+        if model == "gpt-6.2-astra" {
+            assert_eq!(reply.outgoing[0]["result"]["success"], false);
+            continue;
+        }
+        let response = (0..200)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                client.tick(6).outgoing.into_iter().next()
+            })
+            .unwrap();
+        assert_eq!(response["id"], 4);
+        assert_eq!(response["result"]["contentItems"][1]["type"], "inputAudio");
+    }
 }

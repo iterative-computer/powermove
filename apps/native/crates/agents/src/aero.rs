@@ -942,7 +942,25 @@ fn drive(
     session.halt(halt.clone());
     let context = session.context()?;
     let instructions = instructions(options.skip_topics);
-    let registry = tools(request.access);
+    let mut registry = tools(request.access);
+    if options.model.media.is_some() && crate::media::supported(request.model.as_deref()) {
+        registry.push(Tool {
+            name: crate::media::NAME,
+            description: crate::media::AERO_DESCRIPTION,
+            input_schema_json: crate::media::AERO_SCHEMA,
+            idempotent: true,
+            writes: false,
+        });
+        // Internal envelope for the Responses items carried over libfx. The
+        // gateway replaces this declaration with the native client tool.
+        registry.push(Tool {
+            name: crate::media::VIDEO_TOOL,
+            description: "Client video request",
+            input_schema_json: r#"{"type":"object","additionalProperties":true}"#,
+            idempotent: true,
+            writes: false,
+        });
+    }
     let (tx, callbacks) = mpsc::channel();
     let model_name = options
         .model
@@ -1170,6 +1188,10 @@ fn drive(
                         )
                     }
                 })
+            } else if name == crate::media::NAME {
+                model.read_media(tool.model_call_id(), input)
+            } else if name == crate::media::VIDEO_TOOL {
+                model.read_video(tool.model_call_id(), input)
             } else if name == "review" {
                 if skip_review {
                     Err("Independent review is disabled for this run.".into())
@@ -2578,6 +2600,140 @@ mod limits_tests {
             RunResult::Success { text, .. } => assert_eq!(text, "Done again."),
             RunResult::Failure { error, .. } => panic!("Try Again failed: {error}"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_tool_round_trips_through_the_live_aero_protocol() {
+        use crate::edge::{Chunk, Net, NetRequest};
+        if !pm_aero_core::available() {
+            return;
+        }
+        #[derive(Debug, Default)]
+        struct Mock(std::sync::Mutex<Vec<Value>>);
+        impl Net for Mock {
+            fn stream(
+                &self,
+                req: &NetRequest<'_>,
+                _: &AtomicBool,
+                on: &mut dyn FnMut(Chunk<'_>) -> Result<(), String>,
+            ) -> Result<(), String> {
+                let mut calls = self.0.lock().unwrap();
+                calls.push(serde_json::from_slice(req.body).unwrap());
+                let (delta, reason) = if calls.len() == 1 {
+                    (
+                        json!({"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_media","arguments":r#"{"source":"clip"}"#}}]}),
+                        "tool_calls",
+                    )
+                } else if calls.len() == 2 {
+                    let args = json!({"type":"video_read_call","id":"vr_1","call_id":"call_2","execution":"client","status":"completed","video_id":"movie","start_seconds":1,"end_seconds":2,"modalities":["frames","audio"],"frames":{"fps":1},"compression":0.05});
+                    (
+                        json!({"role":"assistant","tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"pm_video","arguments":args.to_string()}}]}),
+                        "tool_calls",
+                    )
+                } else {
+                    (json!({"role":"assistant","content":"Done."}), "stop")
+                };
+                let frame = |delta: Value, reason: Value| json!({"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+                on(Chunk::Status(200))?;
+                on(Chunk::Data(
+                    format!(
+                        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        frame(delta, Value::Null),
+                        frame(json!({}), json!(reason))
+                    )
+                    .as_bytes(),
+                ))
+            }
+        }
+        let calls = Arc::new(Mock::default());
+        let model = Model::live(Live {
+            provider: "aero".into(),
+            configured: crate::inference::configured(
+                "https://cloud.test/v2/aero",
+                "openai/gpt-6.3-astra",
+                "max",
+            ),
+            model: "openai/gpt-6.3-astra".into(),
+            net: calls.clone(),
+            current: Arc::new(|| true),
+            credentials: Arc::new(|_| Ok(("https://cloud.test".into(), vec![]))),
+        })
+        .with_media(Some(crate::media::Reader::new(|range| {
+            if range.source == "movie" {
+                assert_eq!(range.start, 1.);
+                assert_eq!(range.frames, 1);
+                return Ok(crate::media::Segment {
+                    pcm: vec![6; 32000],
+                    info: json!({"frameTimesSeconds":[1]}),
+                    frames: vec![vec![1, 2, 3]],
+                });
+            }
+            Ok(crate::media::Segment {
+                pcm: vec![5; 32000],
+                info: json!({"audioSeconds":1}),
+                frames: vec![],
+            })
+        })));
+        model.media.as_ref().unwrap().register_video("movie");
+        let dir = std::env::temp_dir().join(format!("pm-astra-media-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut request = aero_request("run-audio", "Listen", dir.clone());
+        request.model = Some("pm/openai/gpt-6.3-astra".into());
+        request.effort = Some("max".into());
+        let result = finish_run(start(
+            request,
+            "media-test".into(),
+            dir.join("session"),
+            Options {
+                skip_gate: true,
+                ..Options::live(model)
+            },
+            |_| {
+                Ok(Box::new(Frames {
+                    produced: Default::default(),
+                }))
+            },
+        ));
+        if let RunResult::Failure { error, .. } = result {
+            panic!("{error}");
+        }
+        let calls = calls.0.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0]["video_ids"], json!(["movie"]));
+        let video = calls[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tool_call_id"] == "call_2")
+            .unwrap();
+        assert_eq!(
+            video["video"]["frames"][0],
+            json!({"timestamp_seconds":1,"jpeg":"AQID"})
+        );
+        assert_eq!(video["video"]["pcm16"].as_str().unwrap().len(), 42668);
+        assert!(!video["content"].to_string().contains("AQID"));
+        assert_eq!(calls[0]["reasoning_effort"], "max");
+        assert!(
+            calls[0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == "read_media")
+        );
+        let tool = calls[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .unwrap();
+        assert_eq!(
+            tool["pcm16"].as_str().map(str::len),
+            Some(42668),
+            "{}",
+            tool["content"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

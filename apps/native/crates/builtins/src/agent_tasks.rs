@@ -94,6 +94,12 @@ pub(crate) struct Tasks {
     /// after its tasks) were sent, until the run's checks take them
     /// (`take_exposure`) for the session it keeps.
     exposed: BTreeMap<String, BTreeSet<String>>,
+    /// The media reader each launch is given (`agent_reader`): the runs'
+    /// attachments and the project's originals (the panel's).
+    media: Option<(
+        crate::agent_reader::Runs,
+        Option<std::sync::Arc<crate::agent_reader::Original>>,
+    )>,
     /// Handed-over deliveries whose outbox acknowledgement failed: (root,
     /// run, delivery, leases), retried until saved.
     acks: Vec<(String, String, String, Vec<Watch>)>,
@@ -545,12 +551,31 @@ impl Tasks {
         request: Request,
         live: Vec<(String, Vec<String>)>,
     ) -> Result<Handle, String> {
-        let (request, context) = self.remembering(root, request, live)?;
-        let environment = self
+        let (mut request, context) = self.remembering(root, request, live)?;
+        let environment = self.launch_environment(&mut request, root)?;
+        launch::launch_prepared(&environment, request, None, context)
+    }
+    /// The environment a root's continuation or a subagent of `root`
+    /// launches with: the panel's, with the media reader its own launches
+    /// get. A subagent also reads the attachments it inherited from its root.
+    fn launch_environment(
+        &self,
+        request: &mut Request,
+        root: &str,
+    ) -> Result<launch::Environment, String> {
+        let mut environment = self
             .environment
-            .as_ref()
+            .clone()
             .ok_or("Agent provider or native action service is unavailable")?;
-        launch::launch_prepared(environment, request, None, context)
+        if let Some((runs, original)) = &self.media {
+            let parent = self
+                .launched
+                .get(root)
+                .filter(|_| request.run != root)
+                .map(|r| r.workspace.as_path());
+            runs.configure(&mut environment, request, original.clone(), parent);
+        }
+        Ok(environment)
     }
     /// Every process starts from what the project remembers now; the request
     /// kept for later turns never holds it. What a panel run's process is
@@ -605,19 +630,16 @@ impl Tasks {
         request: Value,
         role: Option<String>,
     ) -> Result<(), String> {
-        let environment = self
+        let profile = self
             .environment
-            .clone()
+            .as_ref()
+            .map(|e| e.profile.clone())
             .ok_or("Agent provider or native action service is unavailable")?;
         let base = &self.launched[root];
         let run = request["id"].as_str().unwrap_or_default().to_owned();
         let thread = request["threadId"].as_str().unwrap_or_default();
         let project = self.roots[root].project.clone();
-        let workspace = workspace(
-            &environment.profile,
-            &project,
-            &format!("subagent-{thread}"),
-        )
+        let workspace = workspace(&profile, &project, &format!("subagent-{thread}"))
         .map_err(|e| format!("The subagent's workspace could not be created: {e}"))?;
         let child = Request {
             run: run.clone(),
@@ -961,6 +983,7 @@ impl Tasks {
         } = state;
         tasks.environment = link.environment();
         tasks.kernel.get_or_insert_with(|| kernel.clone());
+        tasks.media = Some((state.media.clone(), link.original.shared().clone()));
         let Some(profile) = tasks.environment.as_ref().map(|e| e.profile.clone()) else {
             return false;
         };
@@ -1395,6 +1418,7 @@ pub(crate) fn call(
     let state = &mut *guard;
     state.tasks.environment = Some(environment);
     state.tasks.kernel.get_or_insert_with(|| kernel.clone());
+    state.tasks.media = Some((state.media.clone(), link.original.shared().clone()));
     let AgentState {
         tasks, runs, panel, ..
     } = state;
@@ -2141,4 +2165,77 @@ fn report_run(
         input_tokens: counts.input_tokens,
         output_tokens: counts.output_tokens,
     }));
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+
+    /// A subagent of a run that reads media gets a reader too, and reads the
+    /// recordings its root was given by the ids its root was shown, while a
+    /// file outside both runs' attachments stays unread.
+    #[test]
+    fn a_subagent_reads_the_recordings_its_root_was_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = dir.path().join("ffmpeg");
+        std::fs::create_dir_all(ffmpeg.join("bin")).unwrap();
+        for tool in ["ffmpeg", "ffprobe"] {
+            std::fs::write(ffmpeg.join("bin").join(tool), "").unwrap();
+        }
+        let root_workspace = dir.path().join("root");
+        let child_workspace = dir.path().join("subagent");
+        for workspace in [&root_workspace, &child_workspace] {
+            std::fs::create_dir_all(workspace.join("attachments")).unwrap();
+        }
+        let recording = root_workspace.join("attachments").join("take.mov");
+        let elsewhere = dir.path().join("elsewhere.wav");
+        std::fs::write(&recording, b"not a movie").unwrap();
+        std::fs::write(&elsewhere, b"not a sound").unwrap();
+        let request = |run: &str, workspace: &Path, files: Value| -> Request {
+            serde_json::from_value(json!({
+                "run":run,"prompt":"Find the first drum hit","provider":"aero",
+                "model":"pm/openai/gpt-6.3-astra","access":"editor","approval":"auto",
+                "computer_consent":false,"workspace":workspace,"images":[],"files":files,
+                "project":"example"
+            }))
+            .unwrap()
+        };
+        let mut environment = launch::Environment::default();
+        environment.vars.insert(
+            "PM_FFMPEG_DIR".into(),
+            ffmpeg.to_string_lossy().into_owned(),
+        );
+        let runs = crate::agent_reader::Runs::default();
+        let mut root = request(
+            "root-run",
+            &root_workspace,
+            json!([{"type":"video/quicktime","path":recording}]),
+        );
+        let mut root_environment = environment.clone();
+        runs.configure(&mut root_environment, &mut root, None, None);
+        let id = root.files[0]["mediaId"].clone();
+        assert!(id.is_string());
+        let mut tasks = Tasks {
+            environment: Some(environment),
+            media: Some((runs, None)),
+            ..Default::default()
+        };
+        tasks.launched.insert("root-run".into(), root.clone());
+
+        let mut child = request(
+            "subagent-run",
+            &child_workspace,
+            json!([root.files[0], {"type":"audio/wav","path":elsewhere}]),
+        );
+        let reader = tasks
+            .launch_environment(&mut child, "root-run")
+            .unwrap()
+            .media
+            .expect("a subagent of an Astra run reads media");
+        assert_eq!(child.files[0]["mediaId"], id, "the id its root was shown");
+        let error = |source: &Value| reader.read(json!({"source":source})).err().unwrap();
+        let inherited = error(&id);
+        assert!(inherited.starts_with("Could not decode"), "{inherited}");
+        assert_eq!(error(&child.files[1]["mediaId"]), "Attachment unavailable.");
+    }
 }
