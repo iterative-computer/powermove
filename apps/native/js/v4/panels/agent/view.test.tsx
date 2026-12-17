@@ -125,8 +125,9 @@ test("a direction going in reads Steering once, however both say so", async () =
   p.snapshot.runId = "run";
   p.snapshot.elapsedMs = 1_000;
   await root.render(<AgentView publication={p} send={() => {}} />);
+  // It joins the work as a direction, waiting to be read, said once.
   const said = JSON.stringify(root.inspect().nodes);
-  expect(said.split('"Steering"').length - 1).toBe(2);
+  expect(said.split("Waiting for the agent to read this between steps").length - 1).toBe(2);
   expect(has(root, "You said: Make the headline (Steering)")).toBe(true);
   root.dispose();
 });
@@ -185,7 +186,7 @@ test("focus order follows the thread bar, conversation and the composer's one ro
   );
   root.dispose();
 });
-test("the model's name gives way in the docked composer's one row; effort keeps its width", async () => {
+test("the model's name never gives way in the docked composer's one row; effort, then Approvals, do (PMV-11)", async () => {
   const { root } = mount();
   const p = states.selected();
   p.native.presentation = "docked";
@@ -196,11 +197,11 @@ test("the model's name gives way in the docked composer's one row; effort keeps 
   const label = (picker: ReturnType<typeof byId>) =>
     nodes.find((n) => picker.children.includes(n.id) && n.type === "text");
   const model = byId(root, "agent-model");
-  expect(model.props.style).toMatchObject({ flexShrink: 1, minWidth: { token: "metrics.hit" } });
-  expect(label(model)?.props.style).toMatchObject({ flexShrink: 1, textOverflow: "ellipsis" });
+  expect(model.props.style).toMatchObject({ flexShrink: 0 });
   const effort = byId(root, "agent-effort");
-  expect(effort.props.style).toMatchObject({ flexShrink: 0 });
-  expect(label(effort)?.props.style).toMatchObject({ flexShrink: 0 });
+  expect(effort.props.style).toMatchObject({ flexShrink: 1 });
+  expect(label(effort)?.props.style).toMatchObject({ flexShrink: 1, textOverflow: "ellipsis" });
+  expect(byId(root, "agent-access").props.style).toMatchObject({ flexShrink: 8 });
   expect(label(effort)?.props.metadata).toBeUndefined();
   // Every control sits in the composer's one row, on its one surface: "+",
   // the model chooser (model and effort), and Approvals.
@@ -1342,12 +1343,18 @@ test("composer sends direction with a draft during a run", async () => {
   await root.render(<AgentView publication={p} send={(a) => actions.push(a)} />);
   expect(byId(root, "agent-composer-text").props.disabled).not.toBe(true);
   expect(byId(root, "agent-send").props.disabled).toBe(false);
-  // Stop steps back beside Send: a dim disc, and Send is the lit one.
-  const disc = (id: string) => root.inspect().nodes.find((n) => byId(root, id).children.includes(n.id))!;
-  expect(disc("agent-stop").props.style).toMatchObject({ background: { token: "colors.composer_send_idle" } });
-  expect(disc("agent-send").props.style).toMatchObject({ background: { token: "colors.text" } });
+  // One slot (PMV-11): with words written mid-turn, Send is what Return
+  // does now and Stop steps out (⌘. still stops).
+  expect(has(root, "Stop current run")).toBe(false);
+  expect(byId(root, "agent-send").props.label).toBe("Up next");
+  expect(byId(root, "agent-send").props.style).toMatchObject({ background: { token: "colors.text" } });
   await root.drive(byId(root, "agent-send").id, "click");
-  expect(actions).toEqual([{ type: "submit" }]);
+  expect(actions).toEqual([{ type: "submit", queue: true }]);
+  p.native.steering = "live";
+  await root.render(<AgentView publication={{ ...p }} send={(a) => actions.push(a)} />);
+  expect(byId(root, "agent-send").props.label).toBe("Steer");
+  await root.drive(byId(root, "agent-send").id, "click");
+  expect(actions.at(-1)).toEqual({ type: "submit" });
 });
 
 test("each attachment kind has its tile, and file drops route to native attachment input", async () => {
@@ -1587,8 +1594,10 @@ test("composer pop-up triggers stay pressed and open while their menu is up", as
   expect(turns()).toEqual([false, false, false]);
   p.snapshot.runId = "busy";
   await root.render(<AgentView publication={p} menu={menu} send={() => {}} />);
-  for (const id of ["agent-model", "agent-effort", "agent-access"])
+  for (const id of ["agent-model", "agent-effort"])
     expect(byId(root, id).props.disabled).toBe(true);
+  // Approvals can't change mid-turn: it steps out of the row (PMV-11).
+  expect(byId(root, "agent-access")).toBeUndefined();
   // During a run "+" still adds files; Approvals wait for the run to end.
   expect(byId(root, "agent-add").props.disabled).toBe(false);
   await root.drive(byId(root, "agent-add").id, "click");
@@ -2162,7 +2171,7 @@ test("a new user message jumps to the end but streaming updates retain position"
   await root.dispose();
 });
 
-test("queued messages wait above the composer, each with Steer, Edit and Remove", async () => {
+test("Up next waits as the composer's top band, each with Steer, Edit and Remove", async () => {
   const { root, commits } = mount();
   const actions: Action[] = [];
   const p = fixture();
@@ -2179,8 +2188,10 @@ test("queued messages wait above the composer, each with Steer, Edit and Remove"
   await root.render(<AgentView publication={p} send={(a) => void actions.push(a)} />);
   // Not in the thread: in the queue, in order, by their first line.
   expect(has(root, "You said: Keep the logo.")).toBe(false);
-  expect(has(root, "Queued 1: Keep the logo.")).toBe(true);
-  expect(has(root, "Queued 2: Then export., 2 files")).toBe(true);
+  expect(has(root, "Up next 1: Keep the logo.")).toBe(true);
+  expect(has(root, "Up next 2: Then export., 2 files")).toBe(true);
+  // One unit with the composer: its band sits inside it (PMV-11).
+  expect(byId(root, "agent-composer").children).toContain(byId(root, "agent-queue").id);
   const press = (label: string, i = 0) =>
     root.drive(root.inspect().nodes.filter((n) => n.props.label === label)[i]!.id, "click");
   await press("Steer", 1);
@@ -2195,7 +2206,7 @@ test("queued messages wait above the composer, each with Steer, Edit and Remove"
   p.native.steering = "restart";
   await root.render(<AgentView publication={{ ...p }} send={(a) => void actions.push(a)} />);
   expect(has(root, "Steer")).toBe(false);
-  expect(has(root, "Send now")).toBe(true);
+  expect(has(root, "Send Now")).toBe(true);
   // Editing: the row says so, Save and Cancel; Return saves (no new turn).
   p.snapshot.queue = [{ ...p.snapshot.queue[0]!, editing: true }, p.snapshot.queue[1]!];
   p.snapshot.draft = { ...p.snapshot.draft, text: "Keep the logo still." };
@@ -2218,11 +2229,11 @@ test("while a turn runs, a line over the composer says what Return will do", () 
   n.steering = "live";
   expect(returnHint(s, n)).toBe("Return steers this turn");
   n.steering = "restart";
-  expect(returnHint(s, n)).toBe("Return queues it for after this turn");
+  expect(returnHint(s, n)).toBe("Return adds it to Up next");
   n.steering = "live";
   s.queue = [{ id: "m", text: "Next", attachments: 0, editing: false }];
   // Behind a queue, Return keeps the order.
-  expect(returnHint(s, n)).toBe("Return queues it for after this turn");
+  expect(returnHint(s, n)).toBe("Return adds it to Up next");
 });
 const harnessCatalog = (models: [string, string][], efforts: string[] = []) => ({
   models,
@@ -2916,7 +2927,7 @@ test("scrolling to the top or bottom of a windowed thread requests earlier or la
   assertWire(commits);
   root.dispose();
 });
-test("mid-turn, Queue beside “Return steers this turn” sends the words after the turn", async () => {
+test("mid-turn, Up next beside “Return steers this turn” sends the words after the turn; ⌘Return does too", async () => {
   const { root, commits } = mount();
   const actions: Action[] = [];
   const p = fixture();
@@ -2925,13 +2936,18 @@ test("mid-turn, Queue beside “Return steers this turn” sends the words after
   p.snapshot.draft = { ...p.snapshot.draft, text: "Then export." };
   await root.render(<AgentView publication={p} send={(a) => void actions.push(a)} />);
   expect(root.inspect().nodes.some((n) => n.text === "Return steers this turn")).toBe(true);
-  await root.drive(byLabel(root, "Queue").id, "click");
+  await root.drive(byLabel(root, "Up next").id, "click");
   expect(actions.at(-1)).toMatchObject({ type: "submit", text: "Then export.", queue: true });
+  actions.length = 0;
+  await root.drive(byId(root, "agent-composer-text").id, "keydown", { key: "Enter", metaKey: true, value: "Then export." });
+  expect(actions).toEqual([{ type: "submit", text: "Then export.", queue: true }]);
+  await root.drive(byId(root, "agent-composer-text").id, "keydown", { key: ".", metaKey: true });
+  expect(actions.at(-1)).toMatchObject({ type: "stop" });
   // A harness that can't take a word mid-turn: Return already queues.
   p.native.steering = "restart";
   await root.render(<AgentView publication={{ ...p }} send={(a) => void actions.push(a)} />);
-  expect(has(root, "Queue")).toBe(false);
-  expect(root.inspect().nodes.some((n) => n.text === "Return queues it for after this turn")).toBe(true);
+  expect(byId(root, "agent-keys").children.length).toBeGreaterThan(0);
+  expect(root.inspect().nodes.some((n) => n.text === "Return adds it to Up next")).toBe(true);
   assertWire(commits);
   await root.dispose();
 });
@@ -3000,9 +3016,10 @@ test("a failed script opens to its error, the failing call and its argument shap
     };
     const texts = () => JSON.stringify(root.inspect().nodes.map((n) => [n.text, (n.props.metadata as any)?.quoteText]));
     await click((l) => l.startsWith("Worked for"));
-    await click((l) => l === "Edited the composition, Didn’t finish · <1s");
+    // A script that failed before changing anything never reads as an edit (PMV-11).
+    await click((l) => l === "Changed nothing, Didn’t finish · <1s");
     expect(texts()).not.toContain("Supply assetId or layerId.");
-    await click((l) => l === "Edited the composition");
+    await click((l) => l === "Couldn’t sample source frames");
     // Plain words: the error, the call (line, label, op) and its arguments, with no danger colour.
     expect(JSON.stringify(root.inspect().nodes)).not.toContain("colors.danger");
     expect(texts()).toContain("Supply assetId or layerId.");

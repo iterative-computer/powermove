@@ -187,6 +187,7 @@ mod transcription;
 mod dialogue;
 mod transcripts;
 mod updates;
+mod user_mcp;
 mod whats_new_sheet;
 mod v4_compile;
 mod v4_control;

@@ -3135,6 +3135,7 @@ impl Backend {
                                 effect.kind,
                                 EffectKind::Send { .. }
                                     | EffectKind::Stop
+                                    | EffectKind::ResolveStall { .. }
                                     | EffectKind::Answer { .. }
                             ) =>
                         {
@@ -3544,6 +3545,7 @@ fn profile_key(key: &str) -> bool {
             | "openProjectsIn"
             | "shareUsageData"
             | "autoDownloadUpdates"
+            | "agentUserMcpServers"
     )
 }
 

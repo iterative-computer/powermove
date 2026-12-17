@@ -20,6 +20,7 @@ const MODULES: Record<string, string> = {
   "src/host-api.ts": "powermove/host-api",
   "src/components/index.ts": "powermove/components",
   "src/memo.ts": "powermove/memo",
+  "src/clock.ts": "powermove/clock",
   "src/renderer.ts": "powermove/renderer",
   "src/jsx-runtime.ts": "powermove/jsx-runtime",
   "src/builtin.ts": "powermove/builtin",

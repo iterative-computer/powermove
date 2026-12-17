@@ -1516,7 +1516,12 @@ pub(crate) fn dispatch_effect(
                             recovery,
                             sign_in,
                         );
-                        state.completion.observe_memory(&kept.run, memory_epoch);
+                        state.completion.observe_memory(
+                            &kept.run,
+                            memory_epoch,
+                            kernel,
+                            &effect.target.project,
+                        );
                     }
                     let retry_of = effect.message_id().and_then(|message| {
                         state
@@ -2237,6 +2242,9 @@ fn deliver(shared: SharedAgent, link: Arc<AgentLink>, kernel: KernelHandle, appl
                 // A run's session is kept for the thread once the run settles.
                 for (run, session) in state.runs.take_sessions() {
                     state.completion.session(&run, &session);
+                }
+                for (run, notes) in state.runs.take_memory_writes() {
+                    state.completion.wrote_memory(&run, &notes, &kernel);
                 }
                 settle_directions(state);
                 let tasks = crate::agent_tasks::Tasks::poll(state, &link, &kernel, now());

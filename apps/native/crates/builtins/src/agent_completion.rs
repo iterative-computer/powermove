@@ -60,7 +60,14 @@ impl Run {
 #[derive(Default)]
 pub(crate) struct Coordinator {
     runs: BTreeMap<String, Run>,
-    memory_epochs: BTreeMap<String, crate::agent_context::MemoryEpoch>,
+    memory_epochs: BTreeMap<String, MemoryBaseline>,
+}
+/// The project's memory as a run last saw it whole: when it launched, or
+/// right after its own tool calls changed notes.
+struct MemoryBaseline {
+    epoch: crate::agent_context::MemoryEpoch,
+    /// Note marks by id at `epoch`; unknown when they were read apart from it.
+    notes: Option<BTreeMap<String, String>>,
 }
 impl Coordinator {
     #[cfg(test)]
@@ -114,8 +121,54 @@ impl Coordinator {
             },
         );
     }
-    pub fn observe_memory(&mut self, run: &str, epoch: crate::agent_context::MemoryEpoch) {
-        self.memory_epochs.insert(run.to_owned(), epoch);
+    pub fn observe_memory(
+        &mut self,
+        run: &str,
+        epoch: crate::agent_context::MemoryEpoch,
+        kernel: &pm_kernel::KernelHandle,
+        project: &str,
+    ) {
+        let (notes, read) = crate::agent_context::memory_ids(kernel, project);
+        let notes = (read == epoch).then_some(notes);
+        self.memory_epochs
+            .insert(run.to_owned(), MemoryBaseline { epoch, notes });
+    }
+    /// The run's own tool calls kept, changed or removed the notes `ids`: its
+    /// session saw that. When every other note is still as the run last saw
+    /// it, the memory as it is now is what its session knows, so a later
+    /// change by anyone else is still told apart.
+    pub fn wrote_memory(
+        &mut self,
+        run: &str,
+        ids: &BTreeSet<String>,
+        kernel: &pm_kernel::KernelHandle,
+    ) {
+        let (Some(entry), Some(baseline)) =
+            (self.runs.get_mut(run), self.memory_epochs.get_mut(run))
+        else {
+            return;
+        };
+        let Some(before) = &baseline.notes else {
+            return;
+        };
+        let (now, epoch) = crate::agent_context::memory_ids(kernel, &entry.project);
+        let others = |notes: &BTreeMap<String, String>| {
+            notes
+                .iter()
+                .filter(|(id, _)| !ids.contains(*id))
+                .map(|(id, mark)| (id.clone(), mark.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        if epoch.is_none() || others(before) != others(&now) {
+            return;
+        }
+        entry
+            .notes
+            .retain(|mark| !ids.iter().any(|id| before.get(id) == Some(mark)));
+        *baseline = MemoryBaseline {
+            epoch,
+            notes: Some(now),
+        };
     }
     /// A run reported its provider session: its repairs continue it.
     pub fn session(&mut self, run: &str, id: &str) {
@@ -387,7 +440,7 @@ pub(crate) fn poll(
                 .completion
                 .memory_epochs
                 .get(&id)
-                .is_some_and(|started| *started != epoch)
+                .is_some_and(|started| started.epoch != epoch)
                 && !run.ready_to_settle
             {
                 run.session = None;
@@ -530,10 +583,13 @@ pub(crate) fn poll(
                             })
                     };
                     run.repairs += 1;
+                    let project = run.project.clone();
                     match resumed {
                         Ok(handle) => {
                             if state.runs.resume(&id, handle).is_ok() {
-                                state.completion.observe_memory(&id, epoch);
+                                state
+                                    .completion
+                                    .observe_memory(&id, epoch, kernel, &project);
                                 continue;
                             }
                         }

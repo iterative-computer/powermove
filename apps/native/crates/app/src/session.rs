@@ -1695,9 +1695,11 @@ impl Controller {
             }
         })
         .detach();
-        // The profile's Appearance and Download Updates Automatically, from launch on.
+        // The profile's Appearance, Download Updates Automatically and Use My
+        // MCP Servers, from launch on.
         crate::appearance::follow(&kernel.state());
         crate::updates::follow(&kernel.state(), cx);
+        crate::user_mcp::follow(&kernel.state(), cx);
         let events = kernel.subscribe();
         let (tx, rx) = async_channel::unbounded();
         let drag_feed = DragFeed::default();
@@ -1755,6 +1757,7 @@ impl Controller {
                                         force_panels = true;
                                         crate::appearance::follow(&v.kernel.state());
                                         crate::updates::follow(&v.kernel.state(), cx);
+                                        crate::user_mcp::follow(&v.kernel.state(), cx);
                                     }
                                 }
                                 _ => {}

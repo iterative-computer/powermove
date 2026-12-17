@@ -579,6 +579,76 @@ test("a turn's notes fold by id from what each call committed, past a cut output
   expect(list2[1]).toMatchObject({ summary: "Edited the composition" });
   expect(list2[3]).toMatchObject({ notes: ["Warm grade"] });
 });
+test("a turn that only remembered never says it edited, though memory changed the project", () => {
+  // Project memory lives in the project, so a script that only kept a note
+  // replies changed:true with an Undo line (Codex, PMV-7 live session).
+  const trace = { id: "t", durationMs: 15_000, steering: false };
+  const note = "The ad's hero colour is electric blue (#1F4BFF)";
+  const remember = { op: "project_memory.add", tool: "project_memory", label: `Remember: ${note}`, ok: true };
+  const memory = { operation: "add", id: "m1", text: note };
+  const reply = (calls: Record<string, unknown>[]) =>
+    JSON.stringify({ ok: true, changed: true, undo: "One Undo step: Agent · Remember the hero colour.", trace: calls });
+  const turn = (output: string, effects?: Record<string, unknown>) => [
+    step("history:u", { role: "user", text: "Remember the hero colour" }),
+    step("history:t/step-0:a", { id: "a", kind: "tool", toolName: "run_script", label: "Run script", status: "done", output, ...(effects ? { effects } : {}) }, trace),
+    step("history:t/step-1:b", { id: "b", kind: "text", text: "Noted. No edits made." }, trace),
+  ];
+  const only = turn(reply([{ ...remember, memory }]), {
+    ok: true,
+    changed: true,
+    memory: [memory],
+    trace: [remember],
+    count: 1,
+    undo: "One Undo step: Agent · Remember the hero colour.",
+  });
+  const list = entries(withRows(only).snapshot);
+  expect(list.map((e) => e.kind)).toEqual(["message", "work", "message", "kept"]);
+  // The Remembered row says what it kept; the header claims no edit.
+  expect(list[1]).toMatchObject({ label: "Worked for 15s", summary: "" });
+  expect(list[3]).toMatchObject({ notes: [note], ids: ["m1"] });
+  const steps = only.map((r) => r.value as Record<string, never>);
+  expect(workSummary(steps)).toBe("Kept a note");
+  const group = activity(only.slice(1, 2))[0]!;
+  if (group.kind !== "tools") throw new Error("tools");
+  expect(group.summary).toBe("Kept a note");
+  // A row saved before calls said what they did reads its own reply.
+  const before = turn(reply([{ ...remember, memory }]));
+  expect(entries(withRows(before).snapshot)[1]).toMatchObject({ summary: "" });
+  expect(workSummary(before.map((r) => r.value as Record<string, never>))).toBe("Kept a note");
+  // Reading the project as well is still only a note.
+  const read = { op: "get_timeline", tool: "get_timeline", label: "Read timeline", ok: true };
+  const looked = turn(reply([read, { ...remember, memory }]), { ok: true, changed: true, memory: [memory], trace: [read, remember], count: 2 });
+  expect(entries(withRows(looked).snapshot)[1]).toMatchObject({ summary: "" });
+});
+test("a turn that remembered and edited says it edited, and its Remembered row keeps the note", () => {
+  const trace = { id: "t", durationMs: 15_000, steering: false };
+  const note = "Keep the grade warm";
+  const memory = { operation: "add", id: "m1", text: note };
+  const calls = [
+    { op: "apply_commands(set_property)", tool: "apply_commands", label: "Set Grade intensity", ok: true },
+    { op: "project_memory.add", tool: "project_memory", label: `Remember: ${note}`, ok: true },
+  ];
+  const rows = [
+    step("history:u", { role: "user", text: "Warm it and remember that" }),
+    step("history:t/step-0:a", {
+      id: "a",
+      kind: "tool",
+      toolName: "run_script",
+      label: "Run script",
+      status: "done",
+      output: "{}",
+      effects: { ok: true, changed: true, memory: [memory], trace: calls, count: 2 },
+    }, trace),
+    step("history:t/step-1:b", { id: "b", kind: "text", text: "Warmer, and noted." }, trace),
+  ];
+  const list = entries(withRows(rows).snapshot);
+  expect(list[1]).toMatchObject({ label: "Worked for 15s", summary: "Edited the composition" });
+  expect(list[3]).toMatchObject({ kind: "kept", notes: [note], ids: ["m1"] });
+  expect(workSummary(rows.map((r) => r.value as Record<string, never>))).toBe("Edited the composition");
+  // A script whose trace was cut short might have edited past it.
+  const cut = { ...rows[1]!, value: { ...rows[1]!.value, effects: { ok: true, changed: true, memory: [memory], trace: [calls[1]], count: 2 } } };
+  expect(entries(withRows([rows[0]!, cut, rows[2]!]).snapshot)[1]).toMatchObject({ summary: "Edited the composition" });
+});
 test("a script whose output was cut reads as what it did: a watch, its steps, its failure", () => {
   // A watch returns frames and sound, so its output is always cut (PMV-7).
   const cut = `{"ok":true,"value":{"frames":"${"x".repeat(580)}…`;
@@ -969,5 +1039,26 @@ test("a script still running reads as what it does: a watch watches, a note is k
   expect(keeping.title).toBe("Keeping a note");
   const editing = running();
   if (editing.kind !== "tools") throw new Error("tools");
-  expect(editing.title).toBe("Editing the composition");
+  // A script with no label and nothing to read says only that it works.
+  expect(editing.title).toBe("Working in the project");
+  const labelled = activity([step("s", { kind: "tool", toolName: "run_script", label: "Run script", detail: "Duck the guitar bed", status: "running" })])[0]!;
+  if (labelled.kind !== "tools") throw new Error("tools");
+  expect(labelled.title).toBe("Duck the guitar bed");
+});
+test("a script that changed nothing never reads as an edit, done or failed (PMV-11)", () => {
+  const looked = activity([step("s", { kind: "tool", toolName: "run_script", label: "Run script", status: "done", effects: { ok: true, changed: false, trace: [] } })])[0]!;
+  if (looked.kind !== "tools") throw new Error("tools");
+  expect(looked.details[0]!.verb).toBe("Looked through the project");
+  const failed = { kind: "tool", toolName: "run_script", label: "Run script", status: "error", output: FAILED_SCRIPT };
+  const row = activity([step("f", failed)])[0]!;
+  if (row.kind !== "tools") throw new Error("tools");
+  expect(row.details[0]!.verb).toBe("Couldn’t sample source frames");
+  expect(row.summary).toBe("Changed nothing");
+  expect(workSummary([failed])).toBe("Changed nothing · 1 didn’t finish");
+  expect(workSummary([{ kind: "tool", toolName: "apply_commands", status: "done", output: JSON.stringify({ changedLayerIds: ["a"] }) }, failed])).toBe("Edited 1 layer · 1 didn’t finish");
+});
+test("a list marker still waiting for its words is never an empty item (PMV-11)", () => {
+  expect(markdown("1. **Trim** it\n2. ").map((b) => b.kind)).toEqual(["li"]);
+  expect(markdown("Here:\n\n- one\n-").map((b) => b.kind)).toEqual(["p", "li"]);
+  expect(markdown("1. one\n2. two").length).toBe(2);
 });
