@@ -44,9 +44,6 @@ const billingVars: Record<string, string> = {
   ANTHROPIC_API_KEY: 'local-simulator',
   AERO_OPENAI_BASE_URL: `${ai.url}/openai/v1`,
   AERO_ANTHROPIC_BASE_URL: `${ai.url}/anthropic/v1`,
-  // Image generation: GPT Image on the OpenAI stand-in, Nano Banana on the Gemini one.
-  GEMINI_API_KEY: 'local-simulator',
-  AERO_GEMINI_BASE_URL: `${ai.url}/google/v1`,
   // Powermove Cloud transcription against the simulator's Scribe stand-in.
   ELEVENLABS_API_KEY: 'local-simulator',
   ELEVENLABS_BASE_URL: `${ai.url}/elevenlabs`,

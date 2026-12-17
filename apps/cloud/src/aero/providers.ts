@@ -1,8 +1,8 @@
-/* Where Aero's provider calls go: chat (OpenAI, Anthropic) and image generation (OpenAI, Google). */
+/* Where Aero's provider calls go. */
 import type { LanguageModel } from 'ai';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createOpenAI } from '@ai-sdk/openai';
-import type { AeroModel, ImageProvider, Provider } from './catalogue';
+import type { AeroModel, Provider } from './catalogue';
 import { V2Error } from '../v2-error';
 
 export type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -25,14 +25,6 @@ export function endpointFor(env: CloudflareBindings, provider: Provider): Endpoi
   }
   if (!env.ANTHROPIC_API_KEY) throw new V2Error(503, 'inference_unavailable');
   return { base: localBase(env.AERO_ANTHROPIC_BASE_URL) ?? 'https://api.anthropic.com/v1', headers: { 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' } };
-}
-
-/** Where an image model's calls go and the headers they carry, or null without the provider's key (its models are
-    then unavailable). */
-export function imageEndpoint(env: CloudflareBindings, provider: ImageProvider): Endpoint | null {
-  if (provider === 'openai') return env.OPENAI_API_KEY ? endpointFor(env, 'openai') : null;
-  if (!env.GEMINI_API_KEY) return null;
-  return { base: localBase(env.AERO_GEMINI_BASE_URL) ?? 'https://generativelanguage.googleapis.com/v1', headers: { 'x-goog-api-key': env.GEMINI_API_KEY, 'content-type': 'application/json' } };
 }
 
 /** The provider model, every call through `fetch` (the meter's: it reserves, caps and records the request). */
