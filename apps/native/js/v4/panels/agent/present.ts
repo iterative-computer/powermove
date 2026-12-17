@@ -890,9 +890,11 @@ function groupedToolRow(work: Step[]): ToolsRow {
                 ? failure?.call
                   ? `Couldn’t ${failure.call.replace(/^./, (c) => c.toLowerCase())}`
                   : "The script stopped"
-                : untouched(v) || trace?.changed === false
-                  ? "Looked through the project"
-                  : "Edited the composition";
+                : effects.lookup === true
+                  ? "Read the pm API"
+                  : untouched(v) || trace?.changed === false
+                    ? "Inspected the project"
+                    : "Edited the composition";
           rowLabel = rowVerb;
         } else if (!looksLikeScript(rowVerb)) {
           scriptIntents.push(rowVerb);
