@@ -120,7 +120,7 @@ test('the models list: image models with bare ids and one default, available whe
     try {
       const listed = async () => await (await s.request('/v2/aero/models')).json() as { data: any[]; images: any[] };
       const { data: chat, images } = await listed();
-      expect(chat.map(m => m.id)).toEqual(['openai/gpt-6.2-sol', 'openai/gpt-6.2-astra', 'openai/gpt-6-luna', 'anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5']);
+      expect(chat.map(m => m.id)).toEqual(['openai/gpt-6.2-sol', 'openai/gpt-6.3-astra', 'openai/gpt-6.2-astra', 'openai/gpt-6-luna', 'anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5']);
       // A typical image (16:9, before its prompt): GPT Image at medium is 1,212 image tokens at $30/M (36.4 fixture
       // credits); Nano Banana 3 1,120 at $30/M; Nano Banana Pro 1,120 at $120/M.
       expect(images).toEqual([

@@ -28,6 +28,7 @@ import { type AeroModel, type Metered, modelById } from './catalogue';
 import { type Pricing, ceilingRates, cost } from './pricing';
 import type { Emit } from '../telemetry';
 import type { Fetch } from './providers';
+import { audioAdjustment } from './audio';
 import { imageTokens } from './images';
 import { V2Error } from '../v2-error';
 
@@ -48,10 +49,9 @@ export type Source = 'reported' | 'hold' | 'none';
 type Usage = Metered & { reasoning: number };
 
 /** An upper bound on the provider request's input tokens: one token per UTF-8 byte of the whole request as sent
-    (every token of a byte-level tokenizer covers at least one byte), plus the provider's prompt overhead. The one
-    exception is a real image part of a message (where the provider reads pixels, not bytes): its base64 counts at
-    a bound from its pixel size instead. Anything image-shaped elsewhere (a tool schema, say) is text and counts
-    byte for byte. Documents are refused before they get here. */
+    (every token of a byte-level tokenizer covers at least one byte), plus the provider's prompt overhead. For media parts,
+    bound images by their pixel size and inline PCM by its duration. Media-shaped text elsewhere in the request
+    (such as a tool schema) counts byte for byte. Documents are refused before they get here. */
 export function inputBound(provider: 'openai' | 'anthropic', body: Record<string, any>): number {
   let bound = new TextEncoder().encode(JSON.stringify(body)).length + promptOverhead(provider, body);
   const image = (part: any) => {
@@ -67,6 +67,18 @@ export function inputBound(provider: 'openai' | 'anthropic', body: Record<string
   };
   const messages: any[] = provider === 'anthropic' ? (Array.isArray(body.messages) ? body.messages : []) : (Array.isArray(body.input) ? body.input : []);
   for (const message of messages) {
+    if (provider === 'openai' && message?.type === 'function_call_output' && Array.isArray(message.output)) {
+      for (const part of message.output) bound += audioAdjustment(part);
+    }
+    if (provider === 'openai' && message?.type === 'video_read_call_output' && typeof message.output === 'object') {
+      for (const frame of message.output?.frames ?? []) image({ type: 'input_image', image_url: frame.image_url });
+      // The adapter alone builds these mono 16 kHz WAVs from validated PCM.
+      const url = message.output?.audio?.audio_url;
+      if (typeof url === 'string' && url.startsWith('data:audio/wav;base64,')) {
+        const chars = url.length - 'data:audio/wav;base64,'.length;
+        bound += 20 * (1 + Math.ceil(chars * 0.75 / 32000)) - chars;
+      }
+    }
     if (!Array.isArray(message?.content)) continue;
     for (const part of message.content) {
       image(part);

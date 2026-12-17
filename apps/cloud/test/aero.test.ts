@@ -22,11 +22,12 @@ test('the catalogue: v1 shape, provider ids, efforts, one default', async () =>
       const r = await s.request('/v2/aero/models');
       expect(r.status).toBe(200);
       const { data: models } = await r.json() as { data: any[] };
-      expect(models.map(m => m.id)).toEqual(['openai/gpt-6.2-sol', 'openai/gpt-6.2-astra', 'openai/gpt-6-luna', 'anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5']);
+      expect(models.map(m => m.id)).toEqual(['openai/gpt-6.2-sol', 'openai/gpt-6.3-astra', 'openai/gpt-6.2-astra', 'openai/gpt-6-luna', 'anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5']);
       expect(models.filter(m => m.default)).toHaveLength(1);
       for (const m of models) { expect(m.id).toMatch(/^(openai|anthropic)\/[A-Za-z0-9._-]+$/); expect(m.efforts).toContain(m.defaultEffort); }
       expect(Object.fromEntries(models.map(m => [m.id, m.defaultEffort]))).toEqual({
         'openai/gpt-6.2-sol': 'medium',
+        'openai/gpt-6.3-astra': 'medium',
         'openai/gpt-6.2-astra': 'medium',
         'openai/gpt-6-luna': 'low',
         'anthropic/claude-opus-5-5': 'medium',
@@ -250,3 +251,95 @@ test('AERO_PRICING: every catalogue model priced, whole nano-USD per token, noth
   expect(bad(p => { delete p.version; })).toBeNull();
   expect(bad(p => { p.models['openai/gpt-6-luna'].typo = 1; })).toBeNull();
 });
+
+test('Astra 6.3 receives bounded audio on the right media tool call through the meter', async () =>
+  withData(async data => {
+    const s = await stack(data);
+    try {
+      await subscribe(s);
+      const model = 'openai/gpt-6.3-astra';
+      const pcm16 = Buffer.alloc(960_000).toString('base64');
+      const messages = [
+        { role: 'user', content: 'Listen' },
+        { role: 'assistant', tool_calls: [{ id: 'call_audio', function: { name: 'read_media', arguments: '{}' } }] },
+        { role: 'tool', tool_call_id: 'call_audio', content: 'Audio at 1s', pcm16 },
+      ];
+      const response = await chat(s, { model, messages, reasoning_effort: 'max' });
+      expect(response.status).toBe(200);
+      await response.text();
+      const body = s.ai.requests[0]!.body;
+      const [spent] = await spends(s, data);
+      expect(spent!.inputTokens).toBeGreaterThanOrEqual(600);
+      expect(spent!.inputTokens).toBeLessThan(2000);
+      expect(body.model).toBe('gpt-6.3-astra');
+      expect(body.reasoning.effort).toBe('max');
+      expect(body.input.at(-1)).toMatchObject({ type: 'function_call_output', call_id: 'call_audio', output: [
+        { type: 'input_text', text: 'Audio at 1s' },
+        { type: 'input_audio', audio_url: 'data:audio/pcm;base64,' + pcm16, format: { type: 'audio/pcm', sample_rate: 16000 } },
+      ] });
+      expect((await chat(s, { model: 'openai/gpt-6.2-astra', messages })).status).toBe(400);
+      for (const bad of ['https://example.org/audio', 'AAAA', 'A'.repeat(1_280_004)]) {
+        expect((await chat(s, { model, messages: [...messages.slice(0,2), { ...messages[2], pcm16: bad }] })).status).toBe(400);
+      }
+      expect(s.ai.requests).toHaveLength(1);
+    } finally { await s.stop(); }
+  }));
+
+test('Astra client video round trip preserves native calls and meters local JPEG and WAV results', async () =>
+  withData(async data => {
+    const s = await stack(data);
+    try {
+      await subscribe(s);
+      const { jpegHeader } = await import('../scripts/ai-simulator');
+      const { inputBound } = await import('../src/aero/meter');
+      const model = 'openai/gpt-6.3-astra';
+      const tools = [{ type: 'function', function: { name: 'pm_video', parameters: { type: 'object' } } }];
+      const base = { execution: 'client', video_id: 'clip' };
+      const meta = { ...base, type: 'video_metadata_call', id: 'vm_1', call_id: 'call_1' };
+      const read = { ...base, type: 'video_read_call', id: 'vr_2', call_id: 'call_2', status: 'completed',
+        compression: 0.05, modalities: ['frames', 'audio'], start_seconds: 1, end_seconds: 2,
+        frames: { fps: 1, size: { width: 320, height: 180 }, crop: { x: 5, y: 10, width: 640, height: 360 } } };
+      s.ai.queue.push({ videoCalls: [meta, read] });
+      const user = { role: 'user', content: 'Watch this.' };
+      const first = await chat(s, { model, tools, video_ids: ['clip'], messages: [user] });
+      expect(first.status).toBe(200);
+      const reply = fxReduce(await frames(first));
+      expect(reply.finish).toBe('tool_calls');
+      expect(reply.tools.map(t => JSON.parse(t.arguments))).toEqual([meta, read]);
+      const sent = s.ai.requests[0]!.body;
+      expect(sent.tools).toEqual([{ type: 'video_read', execution: 'client' }]);
+      expect(sent.input[0].content).toEqual([{ ...base, type: 'input_video_reference' }]);
+      const assistant = { role: 'assistant', reasoning_details: reply.details, tool_calls: reply.tools.map(t => ({
+        id: t.id, function: { name: t.name, arguments: t.arguments },
+      })) };
+      const facts = { duration_seconds: 15, width: 1280, height: 720, source_fps: 30, has_audio: true };
+      const results = [user, assistant, { role: 'tool', tool_call_id: 'call_1', content: 'Metadata', video: facts }];
+      const jpeg = Buffer.from(jpegHeader(320, 180)).toString('base64');
+      const pcm16 = Buffer.alloc(32000, 7).toString('base64');
+      const result = { frames: [{ jpeg, timestamp_seconds: 1 }], pcm16 };
+      const replay = (video: any) => [...results, { role: 'tool', tool_call_id: 'call_2', content: 'Read', video }];
+      const second = await chat(s, { model, tools, messages: replay(result) });
+      expect(second.status).toBe(200);
+      await second.text();
+      const body = s.ai.requests[1]!.body;
+      const items = body.input.slice(-4);
+      expect(items.slice(0, 2)).toEqual([meta, read]);
+      expect(items[2]).toEqual({ type: 'video_metadata_call_output', execution: 'client', call_id: 'call_1', output: facts });
+      expect(items[3]).toMatchObject({ type: 'video_read_call_output', execution: 'client', call_id: 'call_2', status: 'completed',
+        output: { frames: [{ timestamp_seconds: 1, image_url: 'data:image/jpeg;base64,' + jpeg }], audio: { start_seconds: 1 } } });
+      const wav = Buffer.from(items[3].output.audio.audio_url.split(',')[1], 'base64');
+      expect(wav.subarray(0, 4).toString()).toBe('RIFF');
+      expect(wav.subarray(44).toString('base64')).toBe(pcm16);
+      expect(inputBound('openai', body)).toBeLessThan(10_000);
+      expect(JSON.stringify(body)).not.toContain('pm_video');
+      for (const bad of [{ frames: [{ jpeg, timestamp_seconds: 2 }] }, { frames: [{ jpeg: 'https://x', timestamp_seconds: 1 }] }, { frames: [], pcm16: 'AAAA' }]) {
+        expect((await chat(s, { model, tools, messages: replay(bad) })).status).toBe(400);
+      }
+      expect((await chat(s, { model: 'openai/gpt-6.2-sol', messages: [user], video_ids: ['clip'] })).status).toBe(400);
+      expect(s.ai.requests).toHaveLength(2);
+      const expired = await chat(s, { model, tools, messages: replay(undefined) });
+      expect(expired.status).toBe(200);
+      await expired.text();
+      expect(s.ai.requests[2]!.body.input.at(-1).output).toContain('expired');
+    } finally { await s.stop(); }
+  }));

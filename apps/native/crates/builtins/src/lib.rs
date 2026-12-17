@@ -5,6 +5,7 @@ mod agent_context;
 pub mod agent_completion;
 mod agent_host;
 mod agent_media;
+mod agent_reader;
 mod presets;
 mod panel_header;
 pub use panel_header::HeaderPlans;
@@ -2165,6 +2166,9 @@ impl Builtins {
     }
     pub fn set_agent_capture(&self, capture: std::sync::Arc<agent_context::FrameCapture>) {
         self.broker.agent.set_capture(capture);
+    }
+    pub fn set_agent_original(&self, original: std::sync::Arc<agent_reader::Original>) {
+        *self.broker.agent.original.shared() = Some(original);
     }
     pub fn set_agent_focus(&self, focus: Value) {
         self.broker.agent.set_focus(focus);

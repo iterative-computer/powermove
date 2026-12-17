@@ -6,6 +6,8 @@
    to DEADLINES.totalMs, then stops the drain), and if the object died mid-call (an eviction, a deploy) it settles from
    storage, retrying with backoff until the spend is written. Pending provider I/O keeps the object alive
    (wrangler.jsonc: durable_object_io_tasks_prevent_eviction). */
+import { VIDEO_TOOL } from './video';
+import { withMedia } from './media';
 import { streamText } from 'ai';
 import type { Data } from '../db/client';
 import { dataFor } from '../db/client';
@@ -83,7 +85,7 @@ export class AeroCall {
     const replay = start.recover ? new Replay() : undefined;
     let failure: string | undefined;
     const result = streamText({
-      model: languageModel(this.env, model, meter.fetch),
+      model: languageModel(this.env, model, withMedia(meter.fetch, prepared.audio, prepared.video, model.provider === 'openai' && !!prepared.tools?.[VIDEO_TOOL])),
       instructions: prepared.instructions,
       messages: prepared.messages,
       tools: prepared.tools,

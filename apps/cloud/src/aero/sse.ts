@@ -3,6 +3,7 @@
    and tool_calls deltas; a finish_reason chunk that agrees with the tool calls; then a chunk with no choices
    and the usage; then `data: [DONE]`. */
 import type { LanguageModelUsage, TextStreamPart, ToolSet } from 'ai';
+import { VIDEO_TOOL, VideoCall } from './video';
 import type { Provider } from './catalogue';
 import { type ReasoningDetailItem, replayMetadata } from './translate';
 
@@ -35,6 +36,18 @@ export class ChunkEncoder {
   /** The SSE frames one stream part becomes (often none). */
   accept(part: TextStreamPart<ToolSet>): string[] {
     switch (part.type) {
+      case 'raw': {
+        const event = part.rawValue as Record<string, any> | null;
+        if (this.model !== 'openai/gpt-6.3-astra' || event?.type !== 'response.output_item.done' ||
+            !['video_metadata_call', 'video_read_call'].includes(event.item?.type)) return [];
+        const parsed = VideoCall.safeParse(event.item);
+        if (!parsed.success) { this.failed = true; return []; }
+        const id = parsed.data.call_id;
+        if (this.tools.has(id)) return [];
+        const index = this.tools.size, args = JSON.stringify(parsed.data);
+        this.tools.set(id, { index, arguments: args });
+        return [this.chunk({ tool_calls: [{ index, id, type: 'function', function: { name: VIDEO_TOOL, arguments: args } }] })];
+      }
       case 'text-delta':
         if (!part.text) return [];
         return [this.chunk({ content: part.text })];

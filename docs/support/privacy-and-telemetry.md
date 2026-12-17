@@ -49,6 +49,8 @@ They are sent to PostHog in the US. While you're offline, Powermove keeps them o
 
 ## What happens when I use an agent?
 
+With GPT-6.3 Astra, Aero and Codex can request excerpts of attached recordings and imported clips. Powermove decodes the requested range on your Mac and sends the audio and sampled frames through the selected agent’s connection.
+
 - **Aero:** your messages and what Aero reads to do the task (which can include frames it renders to check its work) go through Powermove's service to the AI provider of the model you picked (OpenAI or Anthropic). To charge credits, Powermove records which model ran and how many tokens it used.
 - **Claude Code and Codex:** these talk to Anthropic or OpenAI with your own sign-in or key. They don't go through Powermove's AI service.
 

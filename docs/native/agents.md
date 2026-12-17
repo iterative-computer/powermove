@@ -126,7 +126,12 @@ No Electron code is pruned: its consumers still exist.
   ephemeral read-only editor thread, starts/steers/interrupts turns, multiplexes
   request IDs and scopes notifications to thread/turn IDs. Explicit thread resume
   is separate from normal editor runs: the latter already carry bounded history.
-  Client RPC timeouts are 30 seconds; turn timeouts are one hour.
+  Client RPC timeouts are 30 seconds. Turn timeouts are one hour.
+  On GPT-6.3 Astra the app server also receives a dynamic `read_media` tool.
+  The host resolves a project asset id or a run-scoped attachment id, then
+  decodes the requested interval off the transport thread. The result carries
+  source times, JPEG frames and mono WAV audio. The legacy CLI fallback has
+  no dynamic tools.
 - `claude::Client` handles stream-json, structured results, streamed-tool updates,
   stream/full-message deduplication, retry and compaction housekeeping, stdio
   `can_use_tool`, `AskUserQuestion`, control cancellation and held approvals.
@@ -172,8 +177,8 @@ No Electron code is pruned: its consumers still exist.
   `Agent State/<safe-project>/threads/<thread>/session-v2[-provider]-<authority>.txt`
   spelling (ChatGPT omits the provider suffix). Replaced handles are archived.
 - `runtime` installs reviewed exact npm packages, never a mutable `latest` tag.
-  `bundled_pin` uses reviewed public npm archives: Codex 0.169.0 and Claude
-  2.1.280, both macOS architectures. The HTTPS adapter uses system curl, disables
+  `bundled_pin` uses reviewed public npm archives: Codex 0.178.0 and Claude
+  2.1.334, both macOS architectures. The HTTPS adapter uses system curl, disables
   curl configuration, supplies no auth and streams downloads. SHA-512 SRI,
   metadata/version and tar header/path checks precede native executable probing.
   The native vendor tree retains code-mode/voice helpers, the search
