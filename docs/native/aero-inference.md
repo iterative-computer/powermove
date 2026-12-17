@@ -62,10 +62,15 @@ before the page loads.
 Ids look like `openai/<model>` or `anthropic/<model>`; send the id back as
 `model`.
 
-Before deploying a Worker with GPT-6.3 Astra, add `openai/gpt-6.3-astra`
-and its long-context tier to the production `AERO_PRICING` secret. The Worker
-validates the entire catalogue. An incomplete price table blocks all Aero
-models. The test and local development prices are fixtures.
+Deploy order for GPT-6.3 Astra: add `openai/gpt-6.3-astra` and its
+long-context tier to the production `AERO_PRICING` secret, then deploy the
+Worker, then ship the Mac app. A catalogue model the secret doesn't price is
+unavailable by itself: `/v2/aero/models` leaves it out and a request for it
+answers 400 `unknown_model`, while the other models, billing and
+transcription keep working (the Worker logs the unpriced ids). So a Worker
+deployed before the price only hides Astra. A Mac app released before the
+Worker never lists Astra in Aero, since the picker reads `/v2/aero/models`.
+The test and local development prices are fixtures.
 
 ## Client-side video and audio on Mac
 
