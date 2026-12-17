@@ -3106,6 +3106,7 @@ impl Backend {
                                 effect.kind,
                                 EffectKind::Send { .. }
                                     | EffectKind::Stop
+                                    | EffectKind::ResolveStall { .. }
                                     | EffectKind::Answer { .. }
                             ) =>
                         {

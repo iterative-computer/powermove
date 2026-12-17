@@ -81,6 +81,8 @@ export interface Snapshot {
   elapsedMs: number | null;
   /** What the run is doing before its first step lands. */
   activity?: string;
+  /** The provider has sent nothing for a while: offer Keep Waiting (`keepWaiting`) and Restart Turn (`restartTurn`). */
+  stalled?: { silentMs: number } | null;
   showJump: boolean;
   draft: {
     citations?: Citation[];
@@ -231,6 +233,8 @@ export type Action =
         | "attach"
         | "pickRegion"
         | "stop"
+        | "keepWaiting"
+        | "restartTurn"
         | "newThread"
         | "subscribe"
         | "applyPlan"
