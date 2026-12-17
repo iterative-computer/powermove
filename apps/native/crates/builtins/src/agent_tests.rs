@@ -1170,13 +1170,17 @@ fn missing_runtime_reports_no_connection_and_keeps_the_draft() {
     let mut environment = environment(root.path(), "reply");
     environment.resources = None;
     let mut panel = Agent::mount(&actor, environment);
-    let accounts = panel.panels.broker.agent.clone();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while accounts.connection(Provider::Chatgpt).0 == "checking" {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert!(panel.text().contains("Connect ChatGPT"));
+    panel.account_checks_finished();
+    // With Codex's runtime missing the composer starts on the signed-in
+    // fake Claude Code (`default_provider`); ChatGPT is chosen to see it.
+    panel.text();
+    panel.type_text("Keep this");
+    panel.choose("agent-model", "provider:chatgpt");
+    let text = panel.text();
+    assert!(text.contains("Connect ChatGPT"), "{text}");
+    let agent = panel.agent();
+    let thread = thread_id(&agent);
+    assert_eq!(agent.lock().unwrap().panel.session(&thread).unwrap().draft.text(), "Keep this");
     panel.panels.close();
 }
 #[test]
