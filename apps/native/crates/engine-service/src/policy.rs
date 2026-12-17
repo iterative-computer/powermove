@@ -190,11 +190,10 @@ impl StudioAuto {
             self.doc = doc;
             self.comp = comp.to_owned();
             self.size = size;
-            // Start interactive 3D motion within a 1280 × 720 (921K px) output
-            // budget so MetalFX + tracing hold 60 fps from frame 1 without
-            // mid-drag scaler rebuilds. Measured headroom can still step up.
+            // Initial budget from 1600 × 900 playback. Measured headroom
+            // can bring even a large viewer back to native resolution.
             let pixels = f64::from(size.0) * f64::from(size.1);
-            self.change(Self::SCALES.iter().position(|s| pixels * s * s <= 921_601.)
+            self.change(Self::SCALES.iter().position(|s| pixels * s * s <= 1_440_001.)
                 .unwrap_or(Self::SCALES.len() - 1));
         }
         (Self::SCALES[self.step], self.epoch)
@@ -225,9 +224,7 @@ impl StudioAuto {
         let mut ordered = self.recent_ms;
         ordered.sort_unstable_by(f64::total_cmp);
         let sustained = ordered[1];
-        // Leave headroom for 2D compositing and display presentation so Auto
-        // holds a stutter-free 60 fps (16.67 ms interval).
-        let budget = 14.5;
+        let budget = 1000. / 30.;
         if sustained > budget && self.step + 1 < Self::SCALES.len() {
             // When even the next grid is likely to miss, avoid paying for
             // several scaler rebuilds and history resets in the same drag.
@@ -243,9 +240,8 @@ impl StudioAuto {
             self.change(target);
         } else if self.step > 0 {
             let ratio = Self::SCALES[self.step - 1] / Self::SCALES[self.step];
-            // Only upgrade at rest when the larger grid will still clear 60 fps
-            // with comfortable presentation margin.
-            self.cheap = if ms * ratio * ratio < 11.5 { self.cheap.saturating_add(1) } else { 0 };
+            // Allow margin for presentation and non-linear tracing costs.
+            self.cheap = if ms * ratio * ratio < 28. { self.cheap.saturating_add(1) } else { 0 };
         }
     }
 
@@ -476,17 +472,17 @@ mod tests {
         let mut auto = StudioAuto::default();
         let motion = |a: &mut StudioAuto| a.motion(1, "main", (1920, 1080));
         let (initial, epoch) = motion(&mut auto);
-        assert_eq!(initial, 2. / 3.);
-        for ms in [600., 50., 13., 13., 13., 13., 16., 12., 16.] {
+        assert_eq!(initial, 5. / 6.);
+        for ms in [600., 50., 32., 32., 32., 32., 34., 28., 34.] {
             auto.record(ms);
             assert_eq!(motion(&mut auto).0, initial);
         }
-        auto.record(17.);
-        assert_eq!(motion(&mut auto).0, 0.5);
+        auto.record(35.);
+        assert_eq!(motion(&mut auto).0, 0.75);
         for _ in 0..40 {
             auto.completed(epoch, 1., 1.1);
         }
-        assert_eq!(motion(&mut auto).0, 0.5);
+        assert_eq!(motion(&mut auto).0, 0.75);
         assert_eq!(auto.motion(1, "other", (1920, 1080)).0, initial);
         assert_eq!(auto.motion(1, "other", (714, 402)).0, 1.);
     }
@@ -496,17 +492,18 @@ mod tests {
         let mut auto = StudioAuto::default();
         let motion = |a: &mut StudioAuto| a.motion(1, "main", (1920, 1080));
         let (_, epoch) = motion(&mut auto);
-        for ms in [600., 45., 12., 48., 44.] {
+        for ms in [600., 92., 26., 95., 90.] {
             auto.record(ms);
         }
-        // At 44ms for 1280×720, 960×540 would still cost ~25ms; 720×405 (~14ms) fits 60fps.
-        assert_eq!(motion(&mut auto), (0.375, epoch + 1));
+        // At 90ms for 1600×900, 1280×720 would still cost about 58ms.
+        // 960×540 fits. Skip directly there with just one history reset.
+        assert_eq!(motion(&mut auto), (0.5, epoch + 1));
         auto.record(900.);
-        for _ in 0..30 { auto.record(13.); }
-        assert_eq!(motion(&mut auto), (0.375, epoch + 1));
+        for _ in 0..30 { auto.record(32.); }
+        assert_eq!(motion(&mut auto), (0.5, epoch + 1));
         auto.motion(2, "second", (1920, 1080));
-        for ms in [900., 500., 400., 17.] { auto.record(ms); }
-        assert_eq!(auto.motion(2, "second", (1920, 1080)).0, 0.5);
+        for ms in [900., 500., 400., 34.] { auto.record(ms); }
+        assert_eq!(auto.motion(2, "second", (1920, 1080)).0, 0.75);
     }
 
     #[test]
@@ -515,21 +512,21 @@ mod tests {
         let motion = |a: &mut StudioAuto| a.motion(1, "main", (1920, 1080));
         let (initial, epoch) = motion(&mut auto);
         for i in 0..40 {
-            let end = 1. + f64::from(i) * 0.012;
-            auto.completed(epoch, end - 0.036, end);
+            let end = 1. + f64::from(i) * 0.026;
+            auto.completed(epoch, end - 0.078, end);
         }
         assert_eq!(motion(&mut auto).0, initial);
         // Idle gaps, stale completions and invalid samples can't force a change.
         for i in 0..10 {
             let end = 4. + f64::from(i);
-            auto.completed(epoch, end - 0.012, end);
+            auto.completed(epoch, end - 0.026, end);
             auto.completed(epoch, end - 0.09, end - 0.01);
             auto.completed(epoch, end, f64::NAN);
         }
         assert_eq!(motion(&mut auto).0, initial);
         for i in 0..4 {
-            let end = 16. + f64::from(i) * 0.02;
-            auto.completed(epoch, end - 0.06, end);
+            let end = 16. + f64::from(i) * 0.04;
+            auto.completed(epoch, end - 0.12, end);
         }
         assert!(motion(&mut auto).0 < initial);
     }
@@ -545,18 +542,18 @@ mod tests {
         let (floor, _) = motion(&mut auto);
         assert_eq!(floor, 0.25);
         for _ in 0..23 {
-            auto.record(4.);
+            auto.record(10.);
         }
         assert_eq!(motion(&mut auto).0, floor);
         for _ in 0..300 {
-            auto.record(4.);
+            auto.record(10.);
         }
         assert_eq!(motion(&mut auto).0, floor, "never resize upwards mid-shot");
         auto.rest();
         assert_eq!(motion(&mut auto).0, 0.375);
         for _ in 0..5 {
             for _ in 0..25 {
-                auto.record(4.);
+                auto.record(10.);
             }
             auto.rest();
         }

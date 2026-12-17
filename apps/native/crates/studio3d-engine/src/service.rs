@@ -14,8 +14,9 @@ fn interactive_size(width: u32, height: u32, dense: bool, reconstruct: bool) -> 
         return (width.div_ceil(2), height.div_ceil(2));
     }
     let area = f64::from(width) * f64::from(height);
-    let factor: f64 = if dense { 1.0 / 3.0 } else { 0.36 };
-    let scale = factor.min((240_000. / area.max(1.)).sqrt()).min(1.);
+    let max_pixels = if dense { 235_000. } else { 288_000. };
+    let factor: f64 = if dense { 0.45 } else { 0.50 };
+    let scale = factor.min((max_pixels / area.max(1.)).sqrt()).min(1.);
     let min_w = width.div_ceil(3).max(1);
     let min_h = height.div_ceil(3).max(1);
     let w = ((f64::from(width) * scale).ceil() as u32).clamp(min_w, width);
@@ -1220,6 +1221,7 @@ impl StudioService {
         let live = matches!(tier, Tier::QualityLive | Tier::QualityPlayback);
         r.lean_paths = false;
         r.preserve_highlights = tier != Tier::QualityPlayback;
+        r.export_filter = export.is_some();
         r.resolve_emissive_maps = !live;
         r.resampled_gi = live
             && features.cache_indirect(Path::Temporal, true);
@@ -2358,12 +2360,13 @@ mod tests {
         let (pw, ph) = interactive_size(1920, 1080, false, true);
         assert_eq!(interactive_size(1080, 1920, false, true), (ph, pw));
         assert!(pw * 3 >= 1920 && ph * 3 >= 1080);
-        assert!(pw * ph <= 245_000 && (pw as f32 - ph as f32 * 16. / 9.).abs() < 2.);
+        assert!(pw * ph <= 292_000 && (pw as f32 - ph as f32 * 16. / 9.).abs() < 2.);
         let (w, h) = interactive_size(1280, 720, false, true);
         assert_eq!(interactive_size(720, 1280, false, true), (h, w));
-        assert!(w * 3 >= 1280 && h * 3 >= 720 && w * h <= 130_000);
+        assert_eq!((w, h), (640, 360));
         let (dw, dh) = interactive_size(1280, 720, true, true);
-        assert!(dw * 3 >= 1280 && dh * 3 >= 720 && dw * dh <= 110_000);
+        assert_eq!(interactive_size(720, 1280, true, true), (dh, dw));
+        assert!(dw * 3 >= 1280 && dh * 3 >= 720 && dw * dh <= 190_000);
     }
 
     #[test]

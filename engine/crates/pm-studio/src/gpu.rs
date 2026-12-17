@@ -1826,6 +1826,10 @@ pub struct Renderer {
     /// denoiser. Rare bright reflections keep more of their energy. They
     /// also fade more slowly, so moving lights in playback leave it off.
     pub preserve_highlights: bool,
+    /// Enable export-only pre-MetalFX firefly clamping, continuous reactive
+    /// shift detection, and post-MetalFX temporal stabilization. Disabled on
+    /// all interactive viewport tiers (orbit, scrub, playback, still refine).
+    pub export_filter: bool,
     /// Trace fewer caustic paths into a map that lasts one preview frame.
     pub(crate) photon_budget: PhotonBudget,
     /// The current map holds a preview share of its launches.
@@ -2176,6 +2180,7 @@ impl Renderer {
             light_motion: None,
             lean_paths: false,
             preserve_highlights: false,
+            export_filter: false,
             photon_budget: PhotonBudget::Complete,
             coarse_photons: false,
             grid: buf("photon grid", 64, rw),

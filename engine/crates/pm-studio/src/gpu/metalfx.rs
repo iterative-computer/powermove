@@ -1945,7 +1945,10 @@ impl Renderer {
             // A native-size input pixel has the same footprint as an output pixel.
             // When scaling, MetalFX needs the jittered guide for subpixel detail.
             let guide_mode = if !neural { 0 } else if (ow, oh) == (self.width, self.height) { 2 } else { 1 };
-            let export_filter = neural && self.preserve_highlights;
+            let export_filter = neural && self.export_filter;
+            if !export_filter {
+                fx.stable_valid = false;
+            }
             let history_ok = self.history_valid && fx.valid && !needs_output_clear;
             // Precompute camera displacement (cam_pos - previous_pos) on the CPU
             // so Metal's fast-math optimizer can never reassociate
@@ -2172,7 +2175,7 @@ impl Renderer {
             });
             fx_mut.invalidate_pack_groups();
         }
-        let use_stable_pack = neural && self.preserve_highlights && self.metalfx.as_ref().unwrap().stable_valid;
+        let use_stable_pack = neural && self.export_filter && self.metalfx.as_ref().unwrap().stable_valid;
         let slot = {
             let fx_mut = self.metalfx.as_mut().unwrap();
             if reuse {
