@@ -532,10 +532,18 @@ export function workSummary(
   return capital(parts.filter(Boolean).join(" · "));
 }
 
+/** Verbs a look's label starts with, as the finished group says them. */
+const LOOKED: Record<string, string> = {
+  check: "checked", inspect: "inspected", read: "read", review: "reviewed", scan: "scanned",
+  measure: "measured", compare: "compared", render: "rendered", sample: "sampled", find: "found",
+  list: "listed", preview: "previewed", verify: "verified", probe: "probed", view: "viewed",
+  look: "looked", count: "counted", analyze: "analyzed", test: "tested", load: "loaded", open: "opened",
+};
 /**
  * What a run of read-only scripts looked at, in their own words: one says
- * itself; a series that differs only in one number reads as its range
- * ("Check clip 1–4 of 12"); others read as the first and how many more.
+ * itself; a series that differs only in one number reads as what was done
+ * across its range ("Check clip 1 of 12" … "Check clip 4 of 12": "Checked
+ * clips 1–4 of 12"); others read as the first and how many more.
  */
 export function lookedAt(labels: string[]): string {
   const unique = [...new Set(labels)];
@@ -547,7 +555,16 @@ export function lookedAt(labels: string[]): string {
     const lo = Math.min(...numbers);
     const hi = Math.max(...numbers);
     const run = hi - lo + 1 === numbers.length;
-    return shape(unique[0]!).replace("#", run ? `${lo}–${hi}` : numbers.join(", "));
+    const many = shape(unique[0]!)
+      // The thing counted, many of it: "clip #" reads "clips #".
+      .replace(/\b([A-Za-z]+) #/, (_, noun: string) =>
+        `${/s$/i.test(noun) ? noun : /[^aeiou]y$/i.test(noun) ? `${noun.slice(0, -1)}ies` : `${noun}s`} #`)
+      // Done, not doing: a known verb reads in the past.
+      .replace(/^([A-Za-z]+)/, (verb) => {
+        const past = LOOKED[verb.toLowerCase()];
+        return past ? (verb[0] === verb[0]!.toUpperCase() ? past[0]!.toUpperCase() + past.slice(1) : past) : verb;
+      });
+    return many.replace("#", run ? `${lo}–${hi}` : numbers.join(", "));
   }
   return unique.length === 2 ? `${unique[0]} · ${unique[1]!.replace(/^./, (c) => c.toLowerCase())}` : `${unique[0]} and ${unique.length - 1} more`;
 }

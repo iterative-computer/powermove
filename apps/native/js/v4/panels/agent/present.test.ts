@@ -1118,8 +1118,10 @@ test("an error names who failed, and what the turn left in the project (PMV-11)"
 test("a fold of read-only scripts says what they looked at, in their own words (PMV-11)", () => {
   const look = (detail: string) => ({ kind: "tool", toolName: "run_script", label: "Run script", detail, status: "done", effects: { ok: true, changed: false, trace: [] } });
   const clips = [1, 2, 3, 4].map((n) => look(`Check clip ${n} of 12`));
-  expect(workSummary(clips)).toBe("Check clip 1–4 of 12");
-  expect(workSummary([look("Check clip 5 of 12"), look("Check clip 8 of 12")])).toBe("Check clip 5, 8 of 12");
+  expect(workSummary(clips)).toBe("Checked clips 1–4 of 12");
+  expect(workSummary([look("Check clip 5 of 12"), look("Check clip 8 of 12")])).toBe("Checked clips 5, 8 of 12");
+  expect(lookedAt(["Sample frame 3", "Sample frame 4"])).toBe("Sampled frames 3–4");
+  expect(lookedAt(["Clip 1 of 3", "Clip 2 of 3"])).toBe("Clips 1–2 of 3");
   expect(workSummary([look("Read the timeline"), look("Find the handoff")])).toBe("Read the timeline · find the handoff");
   expect(workSummary([look("Read the timeline"), look("Find the handoff"), look("Measure the music")])).toBe("Read the timeline and 2 more");
   // An unlabelled look still says it inspected the project.
