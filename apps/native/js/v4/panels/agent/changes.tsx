@@ -1,14 +1,14 @@
 /**
- * The Changes card: every agent turn that changed the project ends with
- * one (pm-panel-agentpanel `changes`). Where the edits landed on a mini
- * timeline of the composition (the turn's strips ringed in accent), one row
- * per changed layer, and Play Changes, Before / After and the turn's own
- * Undo. A row under the pointer rings its layer on the timeline too. In
- * history a card is one line, "<undo step> · <clip> · N changes · Undo",
- * and "undone · Redo" once it is taken back.
+ * The Changes list: every agent turn that changed the project ends with
+ * one (pm-panel-agentpanel `changes`), in the reading column under its
+ * reply. One row per changed layer (its name and range, what changed under
+ * it), then Play Changes, Before / After and the turn's own Undo. A row under the
+ * pointer rings its layer on the real timeline. In history a list is one
+ * line, "<undo step> · <clip> · N changes · Undo", and "undone · Redo"
+ * once it is taken back.
  */
 import * as UI from "../../src/components";
-import type { Action, ChangeCard, ChangeRow, ChangeSpan, Snapshot } from "./contract";
+import type { Action, ChangeCard, ChangeRow, Snapshot } from "./contract";
 import type { Entry, Message } from "./present";
 
 const t = UI.token;
@@ -31,7 +31,9 @@ export function timecode(seconds: number) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 export function range(r: { from: number; to: number }) {
-  return `${timecode(r.from)}–${timecode(Math.max(r.to, r.from))}`;
+  // A cut is a moment: one timecode, not "0:06–0:06".
+  if (timecode(r.to) === timecode(r.from) || r.to < r.from) return timecode(r.from);
+  return `${timecode(r.from)}–${timecode(r.to)}`;
 }
 /** "3 changes" */
 export function counted(n: number) {
@@ -125,88 +127,7 @@ export function placeChanges(list: Entry[], s: Snapshot): Map<string, Placed[]> 
   return out;
 }
 
-function Swatch({ label }: { label: string }) {
-  return (
-    <div
-      role="presentation"
-      style={{
-        width: t("metrics.symbol_inline"),
-        height: t("metrics.symbol_inline"),
-        flexShrink: 0,
-        borderRadius: t("radius.xs"),
-        background: t(`colors.labels.${label}`),
-      }}
-    />
-  );
-}
-
-/** A lane as proportional pieces: the gaps and strips along it, each as
- * long as its seconds (flex factors, so no point size is invented). */
-export function laneParts(lane: ChangeSpan[], duration: number) {
-  const parts: { span: ChangeSpan | null; seconds: number }[] = [];
-  let at = 0;
-  for (const span of [...lane].sort((a, b) => a.from - b.from)) {
-    const from = Math.min(Math.max(span.from, at), duration);
-    const to = Math.min(Math.max(span.to, from), duration);
-    if (from > at) parts.push({ span: null, seconds: from - at });
-    if (to > from) parts.push({ span, seconds: to - from });
-    at = to;
-  }
-  if (duration > at) parts.push({ span: null, seconds: duration - at });
-  return parts;
-}
-/** The composition's lanes, each strip where it sits in its swatch: the
- * turn's full height and ringed in accent, the rest a quiet line. */
-function MiniTimeline({ card }: { card: ChangeCard }) {
-  return (
-    <div
-      role="img"
-      label={`Where the changes landed, of ${timecode(card.duration)}`}
-      style={{
-        ...column,
-        gap: t("space.hair"),
-        padding: t("space.xs"),
-        background: t("colors.field"),
-        borderRadius: t("metrics.inner_radius"),
-      }}
-    >
-      {card.lanes.map((lane, i) => (
-        <div key={i} role="presentation" style={{ ...row, gap: t("metrics.border"), height: t("space.sm") }}>
-          {laneParts(lane, card.duration).map(({ span, seconds }, j) => (
-            <div
-              key={span ? span.layerId : `gap-${j}`}
-              role="presentation"
-              style={{
-                flexGrow: seconds,
-                flexShrink: 1,
-                minWidth: 0,
-                ...(span
-                  ? {
-                      height: span.changed ? t("space.sm") : t("space.hair"),
-                      borderRadius: t("radius.xs"),
-                      background: t(`colors.labels.${span.label}`),
-                      ...(span.changed
-                        ? { borderWidth: t("metrics.border"), borderColor: t("colors.accent") }
-                        : {}),
-                    }
-                  : {}),
-              }}
-            />
-          ))}
-        </div>
-      ))}
-      <div style={{ ...row, justifyContent: "space-between" }}>
-        {[0, 0.5, 1].map((f) => (
-          <text key={f} style={{ ...muted, ...numbers, fontSize: t("typography.minimum") }}>
-            {timecode(card.duration * f)}
-          </text>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function ChangeLine({ card, r, send }: { key?: string; card: ChangeCard; r: ChangeRow; send: Send }) {
+function ChangeLine({ card, r, send, first }: { key?: string; card: ChangeCard; r: ChangeRow; send: Send; first: boolean }) {
   const words = changeWords(r);
   return (
     <div
@@ -214,33 +135,25 @@ function ChangeLine({ card, r, send }: { key?: string; card: ChangeCard; r: Chan
       label={`${r.name}, ${words}, ${range(r)}`}
       onPointerEnter={() => send({ type: "hoverChange", runId: card.runId, layerId: r.layerId })}
       onPointerLeave={() => send({ type: "hoverChange", runId: card.runId, layerId: null })}
-      metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
       style={{
         ...column,
         justifyContent: "center",
         minHeight: t("metrics.hit"),
-        paddingTop: t("space.xs"),
-        paddingBottom: t("space.xs"),
-        paddingLeft: t("space.sm"),
-        paddingRight: t("space.sm"),
-        borderRadius: t("metrics.inner_radius"),
+        paddingTop: t("metrics.gap"),
+        paddingBottom: t("metrics.gap"),
+        ...(first ? {} : { borderTopWidth: t("metrics.border"), borderColor: t("colors.hairline") }),
       }}
     >
-      {/* The layer's name has its line to itself; what changed and when
-          read under it, so a narrow dock cuts neither. */}
+      {/* The layer's name and when, then what changed under it, so a
+          narrow dock cuts neither; at its floor the words wrap. */}
       <div style={{ ...row, gap: t("metrics.text_padding") }}>
-        <Swatch label={r.label} />
         <text style={{ ...ink, ...shrink, fontWeight: t("typography.medium_weight") }}>
           {r.name}
         </text>
-      </div>
-      <div style={{ ...row, gap: t("metrics.text_padding") }}>
-        <div role="presentation" style={{ width: t("metrics.symbol_inline"), flexShrink: 0 }} />
-        {/* At the dock's floor what changed wraps rather than cuts. */}
-        <text style={{ ...muted, flexShrink: 1, minWidth: 0 }}>{sentence(words)}</text>
         <div style={{ flexGrow: 1, minWidth: t("metrics.gap") }} />
-        <text style={{ ...muted, ...numbers, flexShrink: 0 }}>{range(r)}</text>
+        <text style={{ ...secondary, ...numbers }}>{range(r)}</text>
       </div>
+      <text style={{ ...muted, flexShrink: 1, minWidth: 0 }}>{sentence(words)}</text>
     </div>
   );
 }
@@ -250,7 +163,7 @@ const sentence = (s: string) => s.replace(/^./, (c) => c.toUpperCase()).replace(
 const MOST_ROWS = 6;
 const control: Style = { borderRadius: t("radius.xs") };
 
-/** The latest turn's card, whole. */
+/** The latest turn's changes, whole. */
 function WholeCard({ card, send }: { card: ChangeCard; send: Send }) {
   const shown = card.rows.slice(0, MOST_ROWS);
   const more = card.rows.length - shown.length;
@@ -258,27 +171,27 @@ function WholeCard({ card, send }: { card: ChangeCard; send: Send }) {
     <div
       role="group"
       label={`${counted(card.rows.length)}, one undo step, ${card.label}`}
-      style={{
-        ...column,
-        gap: t("metrics.text_padding"),
-        padding: t("metrics.inset"),
-        background: t("colors.panel_secondary"),
-        borderRadius: t("metrics.panel_radius"),
-        borderWidth: t("metrics.border"),
-        borderColor: t("colors.hairline"),
-      }}
+      style={{ ...column, gap: t("space.xs") }}
     >
-      <div style={{ ...row, gap: t("metrics.text_padding"), paddingLeft: t("space.xs") }}>
-        <div
-          metadata={{ symbol: "square.3.layers.3d" }}
-          style={{ color: t("colors.secondary"), symbolSize: t("metrics.symbol_inline"), flexShrink: 0 }}
+      <div role="list" label="Changes" style={column}>
+        {shown.map((r, i) => (
+          <ChangeLine key={r.layerId} card={card} r={r} send={send} first={i === 0} />
+        ))}
+        {more > 0 && <text style={muted}>{`${more} more`}</text>}
+      </div>
+      {/* Undo takes the whole turn back, one step; the reply names it. */}
+      <div style={{ ...row, flexWrap: "wrap", gap: t("metrics.text_padding") }}>
+        <UI.PushButton
+          label={card.review === "playing" ? "Stop" : "Play Changes"}
+          style={{ ...control, flexShrink: 0 }}
+          onClick={() => send({ type: "playChanges", runId: card.runId })}
         />
-        <text style={{ ...ink, flexShrink: 0, fontWeight: t("typography.semibold_weight") }}>
-          {counted(card.rows.length)}
-        </text>
-        {/* The reply names the undo step and Undo takes it back whole: the
-            header says only how much changed, so it reads in a narrow dock. */}
-        <div style={{ flexGrow: 1, minWidth: t("metrics.gap") }} />
+        <UI.PushButton
+          label={card.review === "before" ? "Showing Before" : card.review === "after" ? "Showing After" : "Before / After"}
+          style={{ ...control, flexShrink: 0 }}
+          onClick={() => send({ type: "compareChanges", runId: card.runId })}
+        />
+        <div style={{ flexGrow: 1 }} />
         {card.canUndo && (
           <UI.PushButton
             label="Undo"
@@ -286,27 +199,6 @@ function WholeCard({ card, send }: { card: ChangeCard; send: Send }) {
             onClick={() => send({ type: "undoTurn", runId: card.runId })}
           />
         )}
-      </div>
-      <MiniTimeline card={card} />
-      <div role="list" label="Changes" style={{ ...column, gap: t("space.hair") }}>
-        {shown.map((r) => (
-          <ChangeLine key={r.layerId} card={card} r={r} send={send} />
-        ))}
-        {more > 0 && (
-          <text style={{ ...muted, paddingLeft: t("space.sm") }}>{`${more} more`}</text>
-        )}
-      </div>
-      <div style={{ ...row, flexWrap: "wrap", gap: t("metrics.text_padding") }}>
-        <UI.PushButton
-          label={card.review === "playing" ? "Stop" : "Play Changes"}
-          style={control}
-          onClick={() => send({ type: "playChanges", runId: card.runId })}
-        />
-        <UI.PushButton
-          label={card.review === "before" ? "Before…" : card.review === "after" ? "After…" : "Before / After"}
-          style={control}
-          onClick={() => send({ type: "compareChanges", runId: card.runId })}
-        />
       </div>
     </div>
   );
@@ -325,16 +217,8 @@ function CardLine({ card, send }: { card: ChangeCard; send: Send }) {
         ...row,
         gap: t("metrics.text_padding"),
         height: t("metrics.hit"),
-        paddingLeft: t("space.sm"),
-        paddingRight: t("space.xs"),
-        background: t("colors.panel_secondary"),
-        borderRadius: t("metrics.inner_radius"),
       }}
     >
-      <div
-        metadata={{ symbol: "square.3.layers.3d" }}
-        style={{ color: t("colors.muted"), symbolSize: t("metrics.symbol_inline"), flexShrink: 0 }}
-      />
       <text style={{ ...(undone ? muted : ink), ...shrink, fontWeight: t("typography.medium_weight") }}>
         {card.label || "Agent edits"}
       </text>

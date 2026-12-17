@@ -1,12 +1,12 @@
 /**
- * The turn's status pill: the panel's one Liquid Glass element, floating
- * above the composer. While a turn works it says the turn's phase and the
- * turn's own clock ("Working · 34s"), shown after 400 ms of work and gone the
- * moment the turn ends; scrolled up it doubles as "Latest"; when the
- * provider goes quiet it turns amber and grows into a card with Keep Waiting
- * and Restart Turn. The host draws it as the system's glass capsule
- * (`v4_glass`, from `metadata.glassPill`); its children are the flat drawing
- * shown where glass can't be (Reduce Transparency, headless captures).
+ * The turn's clock and phase, and the "Latest" capsule. The running turn
+ * says what it is doing on its own line at the end of the transcript
+ * (`LiveLine` in view.tsx), with the turn's one clock counted from the
+ * send; a provider gone quiet is an in-flow notice there too. Only while
+ * the person has scrolled away does a capsule float above the composer:
+ * "Latest", drawn by the host as the system's glass capsule (`v4_glass`,
+ * from `metadata.glassPill`); its children are the flat drawing shown where
+ * glass can't be (Reduce Transparency, headless captures).
  */
 import * as UI from "../../src/components";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
@@ -18,7 +18,7 @@ const t = UI.token;
 type Style = Record<string, string | number | null | { token: string }>;
 type Send = (action: Action) => unknown;
 
-/** How long a turn works before its pill shows (a quick turn never flashes it). */
+/** How long a turn works before its live line shows (a quick turn never flashes it). */
 export const SHOW_AFTER_MS = 400;
 
 export interface PillButton {
@@ -27,7 +27,7 @@ export interface PillButton {
   /** What VoiceOver says (the title when absent). */
   label?: string;
   symbol?: string;
-  action: "latest" | "keepWaiting" | "restartTurn";
+  action: "latest";
 }
 export interface Pill {
   label: string;
@@ -72,84 +72,22 @@ export function turnPhase(s: Snapshot, n: NativeFacts, starting: boolean): strin
 
 /** Who went quiet, named as a failed turn names it ("Codex"): the
  * catalogue's name for the provider, else the provider's own. */
-function who(s: Snapshot): string {
+export function quietProvider(s: Snapshot): string {
   return s.catalog.providers.find(([id]) => id === s.settings.provider)?.[1] || providerName(s.settings.provider);
 }
 
-/** The pill for this moment, or none: `shown` is whether the turn has
- * worked long enough to show it, `away` whether the person scrolled up,
- * `turnMs` the turn's age since it was sent (the run's own clock, which
- * also counts from the send, when absent). */
-export function pillState(
-  s: Snapshot,
-  n: NativeFacts,
-  {
-    starting,
-    shown,
-    away,
-    turnMs = null,
-  }: { starting: boolean; shown: boolean; away: boolean; turnMs?: number | null },
-): Pill | null {
-  const running = s.runId !== null || starting;
-  const age = turnMs ?? s.elapsedMs;
-  if (running && s.stalled) {
-    // The card keeps the turn's one clock where the pill had it; how long
-    // the provider has been quiet is its own sentence, never a second timer.
-    return {
-      label: `${who(s)} went quiet${age === null ? "" : ` · ${workDuration(age)}`}`,
-      detail: `No reply for ${workDuration(s.stalled.silentMs)}. The connection may have dropped. Your edits so far are safe.`,
-      tone: "warning",
-      lead: "clock",
-      stacked: true,
-      buttons: [
-        { id: "agent-pill-keep-waiting", title: "Keep Waiting", action: "keepWaiting" },
-        {
-          id: "agent-pill-restart",
-          title: "Restart Turn",
-          label: "Restart the turn",
-          symbol: "arrow.clockwise",
-          action: "restartTurn",
-        },
-      ],
-    };
-  }
-  const latest = away ? [LATEST] : [];
-  if (running && shown) {
-    const phase = turnPhase(s, n, starting);
-    // A phase still opening ("Starting…") takes the clock too once it has
-    // taken a few seconds, so a slow start never reads as a frozen one.
-    const opening = phase.endsWith("…");
-    const clock =
-      age === null || s.stopping || (opening && age < 3000) ? "" : ` · ${workDuration(age)}`;
-    return {
-      label: (clock && opening ? phase.slice(0, -1) : phase) + clock,
-      detail: "",
-      tone: null,
-      lead: "spinner",
-      stacked: false,
-      buttons: latest,
-    };
-  }
-  if (away) return { label: "", detail: "", tone: null, lead: null, stacked: false, buttons: latest };
-  return null;
+/** The capsule for this moment, or none: "Latest" while the person has
+ * scrolled away from the end. The turn's own status is in the transcript. */
+export function pillState(away: boolean): Pill | null {
+  return away ? { label: "", detail: "", tone: null, lead: null, stacked: false, buttons: [LATEST] } : null;
 }
 
-/** The transcript without its own "Working for 12s" row: the pill says it. */
+/** The transcript without its own "Working for 12s" row: the live line says it. */
 export function withoutTurnStatus(list: Entry[]): Entry[] {
   return list.filter((e) => e.kind !== "working");
 }
 
 const row: Style = { display: "flex", flexDirection: "row", alignItems: "center" };
-const line: Style = {
-  fontSize: t("typography.body"),
-  lineHeight: t("typography.reading_leading"),
-  fontVariantNumeric: "tabular-nums",
-  whiteSpace: "nowrap",
-  textOverflow: "ellipsis",
-  flexShrink: 1,
-  overflow: "hidden",
-};
-
 function PillAction({ b, onPress }: { key?: string; b: PillButton; onPress: () => void }) {
   return (
     <button
@@ -188,81 +126,40 @@ function PillAction({ b, onPress }: { key?: string; b: PillButton; onPress: () =
   );
 }
 
-/** Reserved at the transcript's end while a turn runs, so the pill never
- * covers its last line (reserved from the turn's start: nothing jumps when
- * the pill shows). A stall's card takes four hit rows. One row more stands
- * for the composer's footer (Return's hint, an Up next row) coming and
- * going under the pill: the newest line stays clear of it while the
- * transcript settles at its end. */
-export function PillRoom({ s, starting }: { s: Snapshot; starting: boolean }) {
-  if (s.runId === null && !starting) return null;
-  const rows = (s.stalled ? 4 : 1) + 1;
-  return (
-    <div id="agent-pill-room" style={{ display: "flex", flexDirection: "column", flexShrink: 0 }}>
-      {Array.from({ length: rows }, (_, i) => (
-        <div key={i} style={{ height: t("metrics.hit"), flexShrink: 0 }} />
-      ))}
-    </div>
-  );
-}
-
-export function StatusPill({
-  s,
-  n,
-  send,
-  starting,
-  away,
-  onLatest,
-}: {
-  s: Snapshot;
-  n: NativeFacts;
-  send: Send;
-  /** A sent request whose run hasn't started yet. */
-  starting: boolean;
-  away: boolean;
-  onLatest: () => void;
-}) {
+/**
+ * The turn's one clock, in ms since the send: a slow start counts up, and
+ * the clock never jumps back to 0s when the run begins. A run that follows
+ * another one (a queued message) starts its own clock; a panel opened
+ * mid-turn trusts the run's. `null` while nothing runs.
+ */
+export function useTurnClock(s: Snapshot, starting: boolean): number | null {
   const key = s.runId !== null || starting ? s.threadId : null;
-  const [armed, setArmed] = useState<string | null>(null);
-  useLayoutEffect(() => {
-    if (key === null) {
-      setArmed(null);
-      return;
-    }
-    const timer = setTimeout(() => setArmed(key), SHOW_AFTER_MS);
-    return () => clearTimeout(timer);
-  }, [key]);
-  // The turn's clock runs from the send, not from when the provider took
-  // the run: a slow start counts up, and the clock never jumps back to 0s
-  // when the run begins. A run that follows another one (a queued message)
-  // starts its own clock; a panel opened mid-turn trusts the run's.
+  // While it starts, the run's id is the sent message's own: no run yet.
+  const run = starting ? null : s.runId;
   const origin = useRef<{ thread: string; run: string | null; at: number } | null>(null);
   const now = Date.now();
   const o = origin.current;
-  const fresh = () => ({ thread: s.threadId, run: s.runId, at: now - (s.elapsedMs ?? 0) });
+  const fresh = () => ({ thread: s.threadId, run, at: now - (s.elapsedMs ?? 0) });
   if (key === null) origin.current = null;
-  else if (!o || o.thread !== s.threadId || (o.run !== null && o.run !== s.runId)) origin.current = fresh();
-  else if (o.run === null && s.runId !== null) origin.current = { ...o, run: s.runId };
+  else if (!o || o.thread !== s.threadId || (o.run !== null && o.run !== run)) origin.current = fresh();
+  else if (o.run === null && run !== null) origin.current = { ...o, run };
   const since = origin.current;
-  const turnMs = since === null ? null : Math.max(s.elapsedMs ?? 0, now - since.at);
-  // Before the run publishes its clock nothing else redraws the pill.
+  // Before the run publishes its clock nothing else redraws the line.
   const [, tick] = useState(0);
-  const waitingForRun = key !== null && s.runId === null;
+  const waitingForRun = key !== null && run === null;
   useLayoutEffect(() => {
     if (!waitingForRun) return;
     const timer = setTimeout(() => tick((i) => i + 1), 1000);
     return () => clearTimeout(timer);
   });
-  const shown = key !== null && (armed === key || (turnMs ?? 0) >= SHOW_AFTER_MS);
-  const pill = pillState(s, n, { starting, shown, away, turnMs });
+  return since === null ? null : Math.max(s.elapsedMs ?? 0, now - since.at);
+}
+
+/** "Latest": while the person has scrolled away from the end, the one
+ * capsule over the transcript takes them back to it. */
+export function StatusPill({ away, onLatest }: { away: boolean; onLatest: () => void }) {
+  const pill = pillState(away);
   if (!pill) return null;
-  const press = (b: PillButton) => () => {
-    if (b.action === "latest") onLatest();
-    else send({ type: b.action });
-  };
-  const ink = t(pill.tone === "warning" ? "colors.warning" : "colors.text");
-  const lines = pill.label || pill.detail;
-  const buttons = pill.buttons.map((b) => <PillAction key={b.id} b={b} onPress={press(b)} />);
   return (
     <div
       style={{
@@ -277,57 +174,27 @@ export function StatusPill({
       <div
         id="agent-status-pill"
         role="status"
-        label={[pill.label, pill.detail].filter(Boolean).join(". ") || LATEST.label!}
+        label={LATEST.label!}
         metadata={{
-          glassPill: {
-            label: pill.label,
-            detail: pill.detail,
-            tone: pill.tone,
-            lead: pill.lead === "clock" ? "clock" : pill.lead,
-            stacked: pill.stacked,
-          } as Json,
+          glassPill: { label: "", detail: "", tone: null, lead: null, stacked: false } as Json,
         }}
         style={{
-          display: "flex",
-          flexDirection: pill.stacked ? "column" : "row",
-          alignItems: pill.stacked ? "stretch" : "center",
+          ...row,
           gap: t("metrics.gap"),
           flexShrink: 1,
           overflow: "hidden",
           minHeight: t("metrics.hit"),
           paddingTop: t("space.xs"),
           paddingBottom: t("space.xs"),
-          paddingLeft: t(lines ? "metrics.inset" : "space.xs"),
+          paddingLeft: t("space.xs"),
           paddingRight: t("space.xs"),
-          ...(pill.stacked ? { padding: t("metrics.inset") } : {}),
           background: t("colors.floating"),
           borderWidth: t("metrics.border"),
           borderColor: t("colors.hairline"),
           borderRadius: t("metrics.popover_radius"),
         }}
       >
-        {lines && (
-          <div style={{ display: "flex", flexDirection: "column", flexShrink: 1, overflow: "hidden" }}>
-            <div style={{ ...row, gap: t("metrics.gap") }}>
-              {pill.lead === "spinner" && <UI.ProgressRow label={pill.label}>{[]}</UI.ProgressRow>}
-              {pill.lead === "clock" && (
-                <div metadata={{ symbol: "clock" }} style={{ color: ink, symbolSize: t("metrics.symbol_inline"), flexShrink: 0 }} />
-              )}
-              <text style={{ ...line, color: ink }}>{pill.label}</text>
-            </div>
-            {pill.detail && (
-              <text style={{ ...line, whiteSpace: "normal", color: t("colors.secondary"), fontSize: t("typography.minimum") }}>
-                {pill.detail}
-              </text>
-            )}
-          </div>
-        )}
-        {buttons.length > 0 &&
-          (pill.stacked ? (
-            <div style={{ ...row, justifyContent: "end", gap: t("metrics.gap") }}>{buttons}</div>
-          ) : (
-            buttons
-          ))}
+        {pill.buttons.map((b) => <PillAction key={b.id} b={b} onPress={onLatest} />)}
       </div>
     </div>
   );

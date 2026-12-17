@@ -1,4 +1,4 @@
-import { test, expect } from "bun:test";
+import { test, expect, setSystemTime } from "bun:test";
 import { createRoot, type Commit } from "../../src";
 import { AgentView } from "./view";
 import { fixture, states, withRows } from "./fixtures";
@@ -29,6 +29,8 @@ function assertWire(commits: Commit[]) {
 type Root = ReturnType<typeof mount>["root"];
 const pill = (root: Root) => root.inspect().nodes.find((n) => n.props.id === "agent-status-pill");
 const glass = (root: Root) => (pill(root)?.props.metadata as any)?.glassPill;
+const line = (root: Root) => root.inspect().nodes.find((n) => n.props.id === "agent-live");
+const stall = (root: Root) => root.inspect().nodes.find((n) => n.props.id === "agent-stalled");
 const byId = (root: Root, id: string) => root.inspect().nodes.find((n) => n.props.id === id)!;
 const user: Row = { id: "history:u", commandId: "history:u", chosen: {}, open: false, value: { role: "user", text: "Trim the second attempt" } };
 const live = (kind: string, extra: Record<string, unknown> = {}): Row => ({
@@ -54,150 +56,214 @@ test("the phase is the turn's: starting, thinking, working, writing, waiting on 
   expect(turnPhase(p.snapshot, p.native, false)).toBe("Stopping…");
 });
 
-test("one clock: the pill says the turn's elapsed time, never a step's", () => {
-  const p = running([live("tool", { status: "running", durationMs: 2_000 })], 34_400);
-  expect(pillState(p.snapshot, p.native, { starting: false, shown: true, away: false })).toEqual({
-    label: "Working · 34s", detail: "", tone: null, lead: "spinner", stacked: false, buttons: [],
-  });
-  expect(pillState(p.snapshot, p.native, { starting: false, shown: false, away: false })).toBeNull();
-  expect(pillState(fixture().snapshot, p.native, { starting: false, shown: true, away: false })).toBeNull();
+test("one clock: the live line says the turn's elapsed time, never a step's", async () => {
+  const { root } = mount();
+  await root.render(
+    <AgentView publication={running([live("tool", { status: "running", label: "Trim clip", durationMs: 2_000 })], 34_400)} send={() => {}} />,
+  );
+  expect(line(root)?.props.label).toBe("Trim clip, 34s");
+  expect(root.inspect().nodes.some((n) => n.text === "2s")).toBe(false);
+  root.dispose();
 });
 
-test("the pill shows after 400 ms of work, ticks in place and is gone the moment the turn ends", async () => {
+test("the live line shows after 400 ms of work, ticks in place and is gone the moment the turn ends", async () => {
   const { root, commits } = mount();
   const p = running([live("thought")], 0);
   const render = () => root.render(<AgentView publication={p} send={() => {}} />);
   await render();
-  expect(pill(root)).toBeUndefined();
-  // Room is kept from the turn's start, so nothing in the transcript jumps:
-  // the pill's row and one for the composer's hint row under it.
-  expect(byId(root, "agent-pill-room").children).toHaveLength(2);
+  expect(line(root)).toBeUndefined();
   await new Promise((resolve) => setTimeout(resolve, SHOW_AFTER_MS + 30));
   await root.flush();
-  expect(pill(root)?.props.label).toBe("Thinking · 0s");
-  const id = pill(root)!.id;
+  expect(line(root)?.props.label).toBe("Thinking, 0s");
+  const id = line(root)!.id;
   p.snapshot.elapsedMs = 18_000;
   p.snapshot.rows.items.push(live("text", { text: "Here’s how I’d tighten it" }));
   p.snapshot.rows.count = p.snapshot.rows.range[1] = p.snapshot.rows.items.length;
   p.sequence++;
   await render();
-  expect(pill(root)?.id).toBe(id);
-  expect(glass(root)).toEqual({ label: "Writing · 18s", detail: "", tone: null, lead: "spinner", stacked: false });
+  expect(line(root)?.id).toBe(id);
+  expect(line(root)?.props.label).toBe("Writing, 18s");
+  // It is the transcript's last line, and no capsule floats over it.
+  const list = byId(root, "agent-conversation");
+  const all = root.inspect().nodes;
+  const last = (n: (typeof all)[number]): number => n.children.length ? last(all.find((c) => c.id === n.children.at(-1))!) : n.id;
+  expect(last(list)).toBe(last(line(root)!));
+  expect(pill(root)).toBeUndefined();
   // The transcript keeps no timer row of its own.
-  expect(root.inspect().nodes.some((n) => String(n.props.label ?? "").startsWith("Working for"))).toBe(false);
+  expect(all.some((n) => String(n.props.label ?? "").startsWith("Working for"))).toBe(false);
   p.snapshot.runId = null;
   p.snapshot.elapsedMs = null;
   p.sequence++;
   await render();
-  expect(pill(root)).toBeUndefined();
-  expect(root.inspect().nodes.some((n) => n.props.id === "agent-pill-room")).toBe(false);
+  expect(line(root)).toBeUndefined();
   assertWire(commits);
   root.dispose();
 });
 
-test("a panel opened mid-turn shows the pill at once", async () => {
+test("a panel opened mid-turn shows the live line at once", async () => {
   const { root } = mount();
-  await root.render(<AgentView publication={running([live("tool", { status: "running" })], 62_000)} send={() => {}} />);
-  expect(pill(root)?.props.label).toBe("Working · 1m 2s");
+  await root.render(<AgentView publication={running([live("tool", { status: "running", label: "Trim clip" })], 62_000)} send={() => {}} />);
+  expect(line(root)?.props.label).toBe("Trim clip, 1m 2s");
   root.dispose();
 });
 
-test("a stall grows the pill into an amber card whose buttons keep waiting or restart the turn", async () => {
+test("a stall becomes an in-flow notice whose buttons keep waiting or restart the turn", async () => {
   const { root, commits } = mount();
   const actions: Action[] = [];
   const p = running([live("text", { text: "I’ll trim the second attempt and then check the" })], 52_000);
   p.snapshot.stalled = { silentMs: 32_400 };
   p.snapshot.activity = "Still waiting on ChatGPT…";
   await root.render(<AgentView publication={p} send={(a) => { actions.push(a); }} />);
-  expect(glass(root)).toEqual({
-    label: "ChatGPT went quiet · 52s",
-    detail: "No reply for 32s. The connection may have dropped. Your edits so far are safe.",
-    tone: "warning",
-    lead: "clock",
-    stacked: true,
-  });
-  const items = root.inspect().nodes.filter((n) => (n.props.metadata as any)?.glassItem);
-  expect(items.map((n) => (n.props.metadata as any).glassItem)).toEqual([
-    { title: "Keep Waiting" },
-    { title: "Restart Turn", symbol: "arrow.clockwise" },
-  ]);
-  await root.drive(byId(root, "agent-pill-keep-waiting").id, "click");
-  await root.drive(byId(root, "agent-pill-restart").id, "click");
+  expect(stall(root)?.props.role).toBe("alert");
+  expect(stall(root)?.props.label).toBe(
+    "No reply from ChatGPT for 32s. The connection may have dropped. Your edits so far are safe.",
+  );
+  expect(line(root)).toBeUndefined();
+  expect(pill(root)).toBeUndefined();
+  await root.drive(byId(root, "agent-keep-waiting").id, "click");
+  await root.drive(byId(root, "agent-restart-turn").id, "click");
   expect(actions).toEqual([{ type: "keepWaiting" }, { type: "restartTurn" }]);
   expect(root.inspect().nodes.some((n) => n.props.label === "Still waiting on ChatGPT…")).toBe(false);
   assertWire(commits);
-  // Cleared, it is the turn's pill again, with no buttons to press on a stale stall.
+  // Cleared, it is the turn's live line again, with no buttons to press on a stale stall.
   p.snapshot.stalled = null;
   p.sequence++;
   await root.render(<AgentView publication={p} send={() => {}} />);
-  expect(glass(root)?.label).toBe("Writing · 52s");
-  expect(root.inspect().nodes.some((n) => (n.props.metadata as any)?.glassItem)).toBe(false);
+  expect(line(root)?.props.label).toBe("Writing, 52s");
+  expect(stall(root)).toBeUndefined();
+  expect(root.inspect().nodes.some((n) => n.props.id === "agent-keep-waiting")).toBe(false);
   root.dispose();
 });
 
-test("scrolled up, the pill doubles as Latest; idle, it is Latest alone", async () => {
+test("scrolled away, the one capsule is Latest, working or idle", async () => {
   const { root, commits } = mount();
   const actions: Action[] = [];
   const p = running([live("tool", { status: "running" })], 6_000);
   p.snapshot.rows.count = 400;
   const render = () => root.render(<AgentView publication={p} send={(a) => { actions.push(a); }} />);
   await render();
-  await root.drive(byId(root, "agent-conversation").id, "scroll", { value: { away: true } });
-  expect(glass(root)?.label).toBe("Working · 6s");
-  const latest = byId(root, "agent-pill-latest");
-  expect((latest.props.metadata as any).glassItem).toEqual({ title: "Latest", symbol: "chevron.down" });
-  await root.drive(latest.id, "click");
-  expect(actions).toEqual([{ type: "loadRows", direction: "latest" }]);
-  expect(pill(root)?.props.label).toBe("Working · 6s");
-  expect(root.inspect().nodes.some((n) => n.props.id === "agent-pill-latest")).toBe(false);
-  p.snapshot.runId = null;
-  p.snapshot.elapsedMs = null;
-  p.sequence++;
-  await render();
   expect(pill(root)).toBeUndefined();
   await root.drive(byId(root, "agent-conversation").id, "scroll", { value: { away: true } });
   expect(glass(root)).toEqual({ label: "", detail: "", tone: null, lead: null, stacked: false });
   expect(pill(root)?.props.label).toBe("Scroll to latest");
+  const latest = byId(root, "agent-pill-latest");
+  expect((latest.props.metadata as any).glassItem).toEqual({ title: "Latest", symbol: "chevron.down" });
+  await root.drive(latest.id, "click");
+  expect(actions).toEqual([{ type: "loadRows", direction: "latest" }]);
+  p.snapshot.runId = null;
+  p.snapshot.elapsedMs = null;
+  p.sequence++;
+  await render();
+  await root.drive(byId(root, "agent-conversation").id, "scroll", { value: { away: true } });
+  expect(pill(root)?.props.label).toBe("Scroll to latest");
+  await root.drive(byId(root, "agent-conversation").id, "scroll", { value: { away: false } });
+  expect(pill(root)).toBeUndefined();
   assertWire(commits);
   root.dispose();
+});
+
+test("the capsule is Latest or nothing", () => {
+  expect(pillState(false)).toBeNull();
+  expect(pillState(true)?.buttons.map((b) => b.action)).toEqual(["latest"]);
 });
 
 test("fixtures: the stalled state renders through the native wire", async () => {
   const { root, commits } = mount();
   await root.render(<AgentView publication={states.stalled!()} send={() => {}} />);
-  expect(glass(root)?.tone).toBe("warning");
+  expect(stall(root)).toBeDefined();
   assertWire(commits);
   root.dispose();
 });
-test("a slow start takes the turn's clock after a few seconds (PMV-11)", () => {
+
+test("a slow start takes the turn's clock after a few seconds (PMV-11)", async () => {
+  const { root } = mount();
   const p = fixture();
   p.snapshot.runId = "run";
   p.snapshot.elapsedMs = 1_000;
-  expect(pillState(p.snapshot, p.native, { starting: false, shown: true, away: false })?.label).toBe("Starting…");
+  await root.render(<AgentView publication={p} send={() => {}} />);
+  expect(line(root)?.props.label).toBe("Starting…");
   p.snapshot.elapsedMs = 12_000;
-  expect(pillState(p.snapshot, p.native, { starting: false, shown: true, away: false })?.label).toBe("Starting · 12s");
+  p.sequence++;
+  await root.render(<AgentView publication={p} send={() => {}} />);
+  expect(line(root)?.props.label).toBe("Starting, 12s");
+  root.dispose();
 });
-test("the clock counts from the send, before the provider takes the run (PMV-11)", () => {
+
+test("the clock counts from the send, before the provider takes the run (PMV-11)", async () => {
+  const { root } = mount();
   const p = fixture();
   p.snapshot.runId = null;
   p.snapshot.elapsedMs = null;
-  const at = (turnMs: number) =>
-    pillState(p.snapshot, p.native, { starting: true, shown: true, away: false, turnMs })?.label;
-  expect(at(1_000)).toBe("Starting…");
-  expect(at(15_000)).toBe("Starting · 15s");
-  p.snapshot.runId = "run";
-  p.snapshot.elapsedMs = 0;
-  expect(pillState(p.snapshot, p.native, { starting: false, shown: true, away: false, turnMs: 16_000 })?.label).toBe(
-    "Starting · 16s",
-  );
+  p.snapshot.draft.text = "Start slowly";
+  p.snapshot.sendable = true;
+  try {
+    const render = () => root.render(<AgentView publication={p} send={() => new Promise<void>(() => {})} />);
+    await render();
+    const before = Date.now();
+    await root.drive(byId(root, "agent-send").id, "click");
+    const start = Date.now();
+    expect(start - before).toBeLessThan(500);
+    await new Promise((resolve) => setTimeout(resolve, SHOW_AFTER_MS + 30));
+    await root.flush();
+    expect(line(root)?.props.label).toBe("Starting…");
+    setSystemTime(new Date(start + 15_000));
+    p.sequence++;
+    await render();
+    expect(line(root)?.props.label).toBe("Starting, 15s");
+    // The run begins: its clock starts at 0, the turn's never jumps back.
+    p.snapshot.runId = "run";
+    p.snapshot.elapsedMs = 0;
+    setSystemTime(new Date(start + 16_000));
+    p.sequence++;
+    await render();
+    expect(line(root)?.props.label).toBe("Starting, 16s");
+  } finally {
+    setSystemTime();
+    root.dispose();
+  }
 });
-test("a stall names the provider as a failed turn does and keeps the turn's one clock (PMV-11)", () => {
+
+test("a stall names the provider as a failed turn does (PMV-11)", async () => {
+  const { root } = mount();
   const p = fixture();
   p.snapshot.runId = "run";
   p.snapshot.elapsedMs = 41_000;
   p.snapshot.stalled = { silentMs: 23_000 };
   p.snapshot.catalog.providers = [["chatgpt", "Codex"]];
-  expect(pillState(p.snapshot, p.native, { starting: false, shown: true, away: false })?.label).toBe(
-    "Codex went quiet · 41s",
+  await root.render(<AgentView publication={p} send={() => {}} />);
+  expect(String(stall(root)?.props.label)).toStartWith("No reply from Codex for 23s.");
+  root.dispose();
+});
+
+test("a direction sent mid-turn keeps the live line working, on the turn's clock", async () => {
+  const { root } = mount();
+  const p = running([live("tool", { status: "running", label: "Check clip 7 of 12" })], 15_000);
+  await root.render(<AgentView publication={p} send={() => {}} />);
+  expect(line(root)?.props.label).toBe("Check clip 7 of 12, 15s");
+  // The host takes the direction in: the work so far is archived under the
+  // turn's trace, the direction waits, and the provider picks up again.
+  const trace = { id: "t", durationMs: null, steering: false };
+  p.snapshot.rows.items = [
+    p.snapshot.rows.items[0]!,
+    { id: "history:t/0:c", commandId: "c", chosen: {}, open: false, trace,
+      value: { id: "c", kind: "tool", label: "Check clip 7 of 12", status: "completed" } } as Row,
+    { id: "history:d", commandId: "d", chosen: {}, open: false,
+      value: { role: "user", text: "Keep the music under the voice", steering: true, delivery: "steering" } } as Row,
+  ];
+  p.snapshot.rows.count = p.snapshot.rows.range[1] = 3;
+  p.snapshot.starting = true;
+  p.snapshot.elapsedMs = 16_000;
+  p.sequence++;
+  await root.render(<AgentView publication={p} send={() => {}} />);
+  expect(line(root)?.props.label).toBe("Working, 16s");
+  root.dispose();
+});
+
+test("a running command says what it runs on the live line", async () => {
+  const { root } = mount();
+  await root.render(
+    <AgentView publication={running([live("tool", { status: "running", toolName: "bash", label: "Run", detail: "ls -la" })], 3_000)} send={() => {}} />,
   );
+  expect(String(line(root)?.props.label)).toContain("ls -la");
+  root.dispose();
 });

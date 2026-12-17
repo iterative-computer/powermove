@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { createRoot, type Commit } from "../../src";
 import { AgentView } from "./view";
 import { changesCards, changesRows, states, withRows } from "./fixtures";
-import { changeWords, laneParts, placeChanges, range, undoTurnAction } from "./changes";
+import { changeWords, placeChanges, range, undoTurnAction } from "./changes";
 import { entries } from "./present";
 import type { Action, Publication } from "./contract";
 
@@ -65,19 +65,24 @@ test("a row says what changed and where", () => {
   expect(changeWords({ ...card!.rows[0]!, kind: "removed" })).toBe("removed");
   expect(range({ from: 20, to: 23 })).toBe("0:20–0:23");
   expect(range({ from: 62.4, to: 75 })).toBe("1:02–1:15");
+  // A cut is a moment, one timecode.
+  expect(range({ from: 6, to: 6 })).toBe("0:06");
+  expect(range({ from: 6.2, to: 6.4 })).toBe("0:06");
 });
 
 test("the whole card plays, compares, undoes and points at its rows' layers", async () => {
   const { root, actions } = await show(states.changes!());
   expect(has(root, "2 changes, one undo step, Warm the opening")).toBe(true);
-  // At a 310 pt dock every word reads whole: the header says how much
-  // changed (the reply names the step, Undo takes it back), and what each
-  // row changed has its own line under the layer's name.
-  expect(texts(root)).not.toContain("· one undo step, “Warm the opening”");
-  for (const line of ["2 changes", "Warm wash", "0:00–0:03", "Added\u00a0· Blur", "Added"])
+  // At a 310 pt dock every word reads whole: each layer's name and range,
+  // what it changed on its own line under it. No header, glyph or picture
+  // of the timeline: the reply names the step, Undo takes it back, and a
+  // row under the pointer rings its layer on the real timeline.
+  for (const line of ["Warm wash", "0:00–0:03", "Added\u00a0· Blur", "Added"])
     expect(texts(root)).toContain(line);
-  const strips = nodes(root).filter((n: any) => n.props.style?.borderColor?.token === "colors.accent");
-  expect(strips.length).toBe(2);
+  expect(texts(root)).not.toContain("2 changes");
+  expect(nodes(root).some((n: any) => n.props.role === "img")).toBe(false);
+  expect(nodes(root).some((n: any) => n.props.metadata?.symbol === "square.3.layers.3d")).toBe(false);
+  expect(nodes(root).some((n: any) => n.props.style?.borderColor?.token === "colors.accent")).toBe(false);
   const row = byLabel(root, "Warm wash, added · Blur, 0:00–0:03");
   await root.drive(row.id, "pointerenter");
   await root.drive(row.id, "pointerleave");
@@ -109,7 +114,7 @@ test("an undone card reads undone with Redo; a card past undoing offers neither"
   const second = await show(q);
   expect(has(second.root, "Redo Tighter middle")).toBe(false);
   expect(has(second.root, "Undo")).toBe(false);
-  expect(has(second.root, "Before…")).toBe(true);
+  expect(has(second.root, "Showing Before")).toBe(true);
   second.root.dispose();
 
   const r = states.changes!();
@@ -138,15 +143,6 @@ test("a turn's row offers Undo only while its card can take the step back", () =
   expect(undoTurnAction(s, "no-such-run")).toBeNull();
   expect(undoTurnAction(s, null)).toBeNull();
   expect(undoTurnAction({ changes: [{ ...applied!, canUndo: false }] }, applied!.runId)).toBeNull();
-});
-
-test("a lane is its gaps and strips in proportion, overlaps clipped to the composition", () => {
-  const span = (layerId: string, from: number, to: number) => ({ layerId, from, to, label: "teal", changed: false });
-  const parts = laneParts([span("b", 10, 14), span("a", 2, 6), span("c", 13, 30)], 20);
-  expect(parts.map((p) => [p.span?.layerId ?? null, p.seconds])).toEqual([
-    [null, 2], ["a", 4], [null, 4], ["b", 4], ["c", 6],
-  ]);
-  expect(parts.reduce((s, p) => s + p.seconds, 0)).toBe(20);
 });
 
 test("a stopped turn whose edits are still in the project offers one Undo, the card's (PMV-11)", async () => {
