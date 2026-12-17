@@ -18,7 +18,7 @@ use pm_kernel::{Call, Caller, GestureCall, HistoryCall, KernelHandle, Published,
 use pm_panel_agentpanel::changes::{Card, Change, Kind, Review, Span, State as Shown};
 use pm_protocol::clock::TransportCommand;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Ranges this close play as one.
 const JOIN: f64 = 0.5;
@@ -40,6 +40,22 @@ pub struct State {
     pass: Option<Pass>,
     /// A pass ended between frames: the panel hears at the next one.
     dirty: bool,
+    /// Before's gesture is being opened (off the main thread).
+    opening: bool,
+    /// Something that would end or seal it came while it was being opened:
+    /// it is cancelled as soon as it opens.
+    abandoned: bool,
+    /// The agent runs seen running at the last look.
+    running: BTreeSet<String>,
+    /// Cards whose Undo or Redo is history's Redo ([`Standing::by_redo`]).
+    by_redo: HashSet<String>,
+}
+
+/// Before's gesture: it holds the project as it was before a turn (or a
+/// cut restored), never to reach history.
+pub(crate) struct Held {
+    project: String,
+    gesture: u64,
 }
 
 /// Play Changes or Before / After, in progress.
@@ -51,7 +67,7 @@ struct Pass {
     /// Before / After: the passages After plays once Before is done.
     after: Vec<[f64; 2]>,
     /// Before's gesture, holding the turn's "before" document.
-    gesture: Option<(String, u64)>,
+    gesture: Option<Held>,
     back_to: f64,
     /// The current passage's run was seen going: a stop now is the person's.
     started: bool,
@@ -176,6 +192,10 @@ pub fn card(run: &str, label: &str, layers: &[Value], before: &Before, lanes: &L
     let mut rows: Vec<Change> = review
         .marks
         .iter()
+        .filter(|mark| {
+            !matches!(mark.treatment, pm_panel_timeline::changes::Treatment::Added)
+                || !before.others.contains(&mark.layer)
+        })
         .filter_map(|mark| {
             let l = by_id.get(mark.layer.as_str())?;
             Some(match mark.treatment {
@@ -279,8 +299,112 @@ pub fn passages(mut spans: Vec<[f64; 2]>, duration: f64) -> Vec<[f64; 2]> {
     out
 }
 
+/// How a card stands, read from its run's frames ([`standing`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Standing {
+    /// The run's edits are in the project.
+    pub applied: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    /// The card's Undo or Redo is history's Redo: ordinary Undo took its
+    /// last step back, and that step is the next Redo.
+    pub by_redo: bool,
+    /// The frame whose writers the card's Undo or Redo takes back.
+    pub settle: Option<usize>,
+}
+
+/// How run `frames` (newest first, [`pm_mcp::app_host::RunFrame`]) stand
+/// in `history` now. The newest frame whose step holds says whether the
+/// run's edits are in. A frame whose step a newer one's took back comes
+/// back unattributed when ordinary Undo takes that newer step back (taking
+/// a turn back leaves history no writer of the steps it took), so it holds
+/// while history is as deep as it was. Its own writers take it back while
+/// their steps hold; otherwise the card's step can only come back by
+/// Redo, which the card offers while it is the next Redo.
+pub(crate) fn standing(
+    frames: &[pm_mcp::app_host::RunFrame],
+    holds: impl Fn(&[Writer]) -> bool,
+    history: &pm_kernel::HistorySummary,
+) -> Standing {
+    let applied_now = history.applied;
+    let mut own = false;
+    let at = frames.iter().enumerate().position(|(i, f)| {
+        own = holds(&f.writers);
+        own || (i > 0 && f.depth.is_some_and(|depth| depth <= applied_now))
+    });
+    let Some(at) = at else { return Standing::default() };
+    let frame = &frames[at];
+    if own {
+        return Standing {
+            applied: frame.applied,
+            can_undo: frame.applied,
+            can_redo: !frame.applied,
+            by_redo: false,
+            settle: Some(at),
+        };
+    }
+    let by_redo = at.checked_sub(1).map(|newer| &frames[newer]).is_some_and(|newer| {
+        newer.depth == Some(applied_now + 1) && history.redo_label.as_deref() == Some(newer.label.as_str())
+    });
+    Standing {
+        applied: frame.applied,
+        can_undo: by_redo && frame.applied,
+        can_redo: by_redo && !frame.applied,
+        by_redo,
+        settle: None,
+    }
+}
+
+/// The runs that were running and no longer are: each one's own end.
+pub(crate) fn ended(before: &BTreeSet<String>, now: &BTreeSet<String>) -> Vec<String> {
+    before.difference(now).cloned().collect()
+}
+
+/// Whether `call` would end, seal or write over the Before preview: every
+/// edit and history call but the reads. Selection, memory and media
+/// admission leave it.
+pub(crate) fn ends_preview(call: &Call) -> bool {
+    match call {
+        Call::History(HistoryCall::TurnBefore { .. }) => false,
+        Call::History(_)
+        | Call::Edit(_)
+        | Call::Gesture(_)
+        | Call::Restore { .. }
+        | Call::Transact { .. }
+        | Call::TransactWithSelection { .. } => true,
+        Call::Workspace(w) => !matches!(w, pm_kernel::WorkspaceCall::Get),
+        _ => false,
+    }
+}
+
+/// Before's gesture, as history would name it should a seal take it.
+const BEFORE: &str = "Before";
+
+/// Run `run`'s card read from the kernel: against the project as it was
+/// before its `writers`' first step, less the layers other runs added
+/// meanwhile (`order`: every run's writers in the order each first wrote).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_card(
+    kernel: &KernelHandle,
+    project: &str,
+    p: &Published,
+    run: &str,
+    label: &str,
+    writers: &[Writer],
+    order: &[(String, Writer)],
+    lanes: &Lanes,
+) -> Option<Card> {
+    let comp = p.snapshot.render_comp();
+    let layers = crate::see_changes::layers(p);
+    let mut before = crate::see_changes::read_before(kernel, project, &comp, writers)?;
+    let first = order.iter().position(|(id, _)| id == run).unwrap_or(order.len());
+    let sequence: Vec<(Writer, bool)> = order[first..].iter().map(|(id, w)| (*w, id == run)).collect();
+    before.others = crate::see_changes::others_added(kernel, project, &comp, &layers, &sequence);
+    card(run, label, &layers, &before, lanes)
+}
+
 /// Whether `writers` still have steps applied in history.
-fn holds(kernel: &KernelHandle, project: &str, writers: &[Writer]) -> bool {
+pub(crate) fn holds(kernel: &KernelHandle, project: &str, writers: &[Writer]) -> bool {
     if writers.is_empty() {
         return false;
     }
@@ -298,19 +422,18 @@ fn holds(kernel: &KernelHandle, project: &str, writers: &[Writer]) -> bool {
     }
 }
 
-/// Opens a gesture holding the project as it was before `writers`' turn;
-/// its id. Cancelled, nothing of it stays.
-fn hold_before(kernel: &KernelHandle, p: &Published, project: &str, writers: &[Writer]) -> Result<u64, String> {
-    let call = |call: Call| {
-        kernel
-            .call(project, Request::new(Caller::native(), call))
-            .wait()
-            .and_then(Result::ok)
-            .map(|ack| ack.reply)
-    };
-    let Some(Reply::Workspace(answer)) = call(Call::History(HistoryCall::TurnBefore {
-        writers: writers.to_vec(),
-    })) else {
+/// Opens a gesture holding the project as it was before `writers`' turn.
+/// Cancelled ([`release_before`]), nothing of it stays.
+pub(crate) fn hold_before(kernel: &KernelHandle, p: &Published, project: &str, writers: &[Writer]) -> Result<Held, String> {
+    let read = kernel
+        .call(
+            project,
+            Request::new(Caller::native(), Call::History(HistoryCall::TurnBefore { writers: writers.to_vec() })),
+        )
+        .wait()
+        .and_then(Result::ok)
+        .map(|ack| ack.reply);
+    let Some(Reply::Workspace(answer)) = read else {
         return Err("The project is busy.".into());
     };
     let answer = pm_model::Node::from_value(answer, p.revision());
@@ -319,22 +442,61 @@ fn hold_before(kernel: &KernelHandle, p: &Published, project: &str, writers: &[W
         .filter(|n| !matches!(n.kind(), pm_model::NodeKind::Null))
         .ok_or("This turn's edits are no longer in the project.")?;
     let ops = pm_model::ops::diff_node_ops(p.snapshot.root(), Some(before));
+    hold(kernel, project, WriteBody::Ops(ops), "This turn can't be shown as it was.")
+}
+
+/// Opens a "Before" gesture writing `body` as a writer of its own: the
+/// project as it was, for a preview. Cancelled ([`release_before`]),
+/// nothing of it stays. `failed`: what is said when `body` doesn't apply.
+pub(crate) fn hold(kernel: &KernelHandle, project: &str, body: WriteBody, failed: &str) -> Result<Held, String> {
+    let call = |call: Call| {
+        kernel
+            .call(project, Request::new(Caller::native(), call))
+            .wait()
+            .and_then(Result::ok)
+            .map(|ack| ack.reply)
+    };
     let Some(Reply::Gesture(gesture)) = call(Call::Gesture(GestureCall::Begin {
-        label: "Before".into(),
+        label: BEFORE.into(),
     })) else {
         return Err("The project is busy.".into());
     };
     match call(Call::Gesture(GestureCall::Step {
         gesture,
-        body: WriteBody::Ops(ops),
+        body,
         replace: true,
     })) {
-        Some(reply) if !matches!(reply, Reply::Throw(_)) => Ok(gesture),
+        Some(reply) if !matches!(reply, Reply::Throw(_)) => Ok(Held {
+            project: project.to_owned(),
+            gesture,
+        }),
         _ => {
             call(Call::Gesture(GestureCall::Cancel { gesture }));
-            Err("This turn can't be shown as it was.".into())
+            Err(failed.into())
         }
     }
+}
+
+/// Ends Before's gesture: cancelled, nothing of it stays. The cancel is
+/// sent now, so it runs before any call sent after it (a save's seal); the
+/// answer is awaited off the main thread. Should a seal no guard saw have
+/// taken the gesture into history first, that step is undone while it is
+/// still the latest.
+pub(crate) fn release_before(kernel: &KernelHandle, held: Held) -> std::thread::JoinHandle<()> {
+    let cancel = kernel.call(
+        &held.project,
+        Request::new(Caller::native(), Call::Gesture(GestureCall::Cancel { gesture: held.gesture })),
+    );
+    let kernel = kernel.clone();
+    std::thread::spawn(move || {
+        drop(cancel.wait());
+        let sealed = kernel
+            .published(&held.project)
+            .is_some_and(|p| p.entry.is_none() && p.history.undo_label.as_deref() == Some(BEFORE));
+        if sealed {
+            drop(kernel.call(&held.project, Request::new(Caller::native(), HistoryCall::Undo)).wait());
+        }
+    })
 }
 
 impl Controller {
@@ -344,12 +506,16 @@ impl Controller {
         Some((project, document))
     }
 
-    /// An agent turn ended: its card, when it changed the project.
-    pub(crate) fn agent_turn_ended(&mut self, cx: &mut Context<Self>) {
+    /// Every agent run stopped: the latest run's card, unless its own end
+    /// (`ended`, [`Self::agent_runs_seen`]) already built it. A run that
+    /// started and ended between two looks is caught here.
+    pub(crate) fn agent_turn_ended(&mut self, ended: &[String], cx: &mut Context<Self>) {
         let Some((project, document)) = self.open_document() else {
             return;
         };
-        if let Some(run) = self.mcp.latest_builtin_run(&project, document) {
+        if let Some(run) = self.mcp.latest_builtin_run(&project, document)
+            && !ended.contains(&run)
+        {
             self.build_change_card(run, cx);
         }
     }
@@ -367,17 +533,18 @@ impl Controller {
         };
         let writers: Vec<Writer> = turn.writers.iter().map(|(w, _)| *w).collect();
         let label = turn.writers.last().map(|(_, l)| l.clone()).unwrap_or_default();
+        self.mcp.note_run_depth(&project, document, &run, p.history.applied);
         let lanes = self
             .builtins
             .timeline
             .as_ref()
             .map(|t| lanes(&t.read(cx).model()))
             .unwrap_or_default();
+        let order = self.mcp.writer_order(&project, document);
         let kernel = self.kernel.clone();
         let read_project = project.clone();
         let work = cx.background_spawn(async move {
-            let before = crate::see_changes::read_before(&kernel, &read_project, &p.snapshot.render_comp(), &writers)?;
-            card(&run, &label, &crate::see_changes::layers(&p), &before, &lanes)
+            read_card(&kernel, &read_project, &p, &run, &label, &writers, &order, &lanes)
         });
         cx.spawn(async move |this, cx| {
             let Some(card) = work.await else { return };
@@ -433,31 +600,23 @@ impl Controller {
     /// still holds.
     fn probe_change_cards(&mut self, cx: &mut Context<Self>) {
         let (project, document) = (self.agent_changes.project.clone(), self.agent_changes.document);
-        let asks: Vec<(String, Vec<Writer>)> = self
+        let Some(history) = self.kernel.published(&project).map(|p| p.history.clone()) else {
+            return;
+        };
+        let asks: Vec<(String, Vec<pm_mcp::app_host::RunFrame>)> = self
             .agent_changes
             .cards
             .iter()
-            .map(|card| {
-                let writers = match card.state {
-                    Shown::Applied => self
-                        .mcp
-                        .run_turn(&project, document, &card.run_id)
-                        .map(|t| t.writers.iter().map(|(w, _)| *w).collect())
-                        .unwrap_or_default(),
-                    Shown::Undone => self
-                        .mcp
-                        .run_undone(&project, document, &card.run_id)
-                        .map(|(w, _)| vec![w])
-                        .unwrap_or_default(),
-                };
-                (card.run_id.clone(), writers)
-            })
+            .map(|card| (card.run_id.clone(), self.mcp.run_frames(&project, document, &card.run_id)))
             .collect();
         let kernel = self.kernel.clone();
         let read_project = project.clone();
         let work = cx.background_spawn(async move {
             asks.into_iter()
-                .map(|(run, writers)| (run, holds(&kernel, &read_project, &writers)))
+                .map(|(run, frames)| {
+                    let now = standing(&frames, |writers| holds(&kernel, &read_project, writers), &history);
+                    (run, now)
+                })
                 .collect::<Vec<_>>()
         });
         cx.spawn(async move |this, cx| {
@@ -468,16 +627,20 @@ impl Controller {
                     return;
                 }
                 let mut moved = false;
-                for (run, holds) in held {
-                    if let Some(card) = state.card_mut(&run) {
-                        let (undo, redo) = match card.state {
-                            Shown::Applied => (holds, false),
-                            Shown::Undone => (false, holds),
-                        };
-                        moved |= (card.can_undo, card.can_redo) != (undo, redo);
-                        (card.can_undo, card.can_redo) = (undo, redo);
+                for (run, standing) in held {
+                    c.mcp.settle_run(&project, document, &run, standing.settle);
+                    if standing.by_redo {
+                        c.agent_changes.by_redo.insert(run.clone());
+                    } else {
+                        c.agent_changes.by_redo.remove(&run);
                     }
+                    let Some(card) = c.agent_changes.card_mut(&run) else { continue };
+                    let shown = if standing.applied { Shown::Applied } else { Shown::Undone };
+                    let now = (shown, standing.can_undo, standing.can_redo);
+                    moved |= (card.state, card.can_undo, card.can_redo) != now;
+                    (card.state, card.can_undo, card.can_redo) = now;
                 }
+                let state = &mut c.agent_changes;
                 if moved {
                     state.revision += 1;
                     c.update_builtins(cx);
@@ -512,6 +675,9 @@ impl Controller {
                     timeline.update(cx, |t, cx| t.focus_layer(layer, cx));
                 }
             }
+            "undo" | "redo" if self.agent_changes.by_redo.contains(&run) => {
+                self.call(Call::History(HistoryCall::Redo), cx);
+            }
             "undo" => self.take_back_turn(Some(run), false, cx),
             "redo" => self.take_back_turn(Some(run), true, cx),
             "play" => {
@@ -542,15 +708,19 @@ impl Controller {
                     return;
                 }
                 let kernel = self.kernel.clone();
-                let held = cx.background_spawn(async move {
-                    hold_before(&kernel, &p, &project, &writers).map(|g| (project, g))
-                });
+                self.agent_changes.opening = true;
+                self.agent_changes.abandoned = false;
+                let held = cx.background_spawn(async move { hold_before(&kernel, &p, &project, &writers) });
                 cx.spawn(async move |this, cx| {
                     let held = held.await;
                     let _ = this.update(cx, |c, cx| {
+                        c.agent_changes.opening = false;
                         match held {
-                            Ok(gesture) => {
-                                c.start_changes_pass(run, Review::Before, ranges.clone(), ranges, Some(gesture));
+                            Ok(held) if std::mem::take(&mut c.agent_changes.abandoned) => {
+                                release_before(&c.kernel, held);
+                            }
+                            Ok(held) => {
+                                c.start_changes_pass(run, Review::Before, ranges.clone(), ranges, Some(held));
                             }
                             Err(e) => c.message = e,
                         }
@@ -595,7 +765,7 @@ impl Controller {
         side: Review,
         ranges: Vec<[f64; 2]>,
         after: Vec<[f64; 2]>,
-        gesture: Option<(String, u64)>,
+        gesture: Option<Held>,
     ) {
         let label = self
             .agent_changes
@@ -687,14 +857,42 @@ impl Controller {
         self.agent_changes.dirty = true;
     }
 
-    fn cancel_before(&self, gesture: Option<(String, u64)>) {
-        if let Some((project, gesture)) = gesture {
-            // The answer is not needed: the cancel runs as it is sent.
-            drop(self.kernel.call(
-                &project,
-                Request::new(Caller::native(), Call::Gesture(GestureCall::Cancel { gesture })),
-            ));
+    fn cancel_before(&self, gesture: Option<Held>) {
+        if let Some(held) = gesture {
+            release_before(&self.kernel, held);
         }
+    }
+
+    /// Before / After (and Review Cuts' Before) is ended before anything that would seal, undo, redo
+    /// or write over its "before" document (`ends_preview`): a save, Undo,
+    /// an edit. Its gesture is cancelled first, so the project is as it was
+    /// when that runs, and the rollback never reaches history or a file.
+    /// Review Cuts' Before is ended the same way.
+    pub(crate) fn end_before_preview(&mut self) {
+        if self.agent_changes.opening {
+            self.agent_changes.abandoned = true;
+        }
+        if self.agent_changes.pass.as_ref().is_some_and(|p| p.gesture.is_some()) {
+            self.end_changes_pass();
+        }
+        self.end_cut_before();
+    }
+
+    /// The agent runs running now (`None`: not known this frame): each run
+    /// seen running before and not now ended, and its card is built from
+    /// its own end, whatever other run goes on or starts.
+    pub(crate) fn agent_runs_seen(&mut self, now: Option<BTreeSet<String>>, cx: &mut Context<Self>) -> Vec<String> {
+        let Some(now) = now else { return vec![] };
+        let gone = ended(&self.agent_changes.running, &now);
+        self.agent_changes.running = now;
+        for run in &gone {
+            self.build_change_card(run.clone(), cx);
+        }
+        gone
+    }
+
+    pub(crate) fn agent_runs_watched(&self) -> bool {
+        !self.agent_changes.running.is_empty()
     }
 
     /// After a display tick: a pass that moved on between frames is told to
@@ -745,6 +943,7 @@ mod tests {
             .map(|(id, l)| (id.to_owned(), l))
             .collect(),
             touched: ["c1", "old", "title", "wash"].into_iter().map(str::to_owned).collect(),
+            others: HashSet::new(),
         };
         let layers = vec![
             json!({"id":"title","type":"text","name":"Charge anywhere.","from":20,"dur":3}),
@@ -778,6 +977,7 @@ mod tests {
         let untouched = Before {
             layers: [("c2".to_owned(), layers[3].clone())].into_iter().collect(),
             touched: ["c2".to_owned()].into_iter().collect(),
+            others: HashSet::new(),
         };
         assert!(
             super::card("run-1", "x", &layers[3..], &untouched, &lanes()).is_none(),
@@ -793,6 +993,7 @@ mod tests {
                 .map(|(id, l)| (id.to_owned(), l))
                 .collect(),
             touched: ["v"].into_iter().map(str::to_owned).collect(),
+            others: HashSet::new(),
         };
         let layers = vec![
             json!({"id":"v1","type":"video","name":"Take","from":0,"dur":3,"d":{"asset":"m"}}),

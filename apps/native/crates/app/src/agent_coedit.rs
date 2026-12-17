@@ -112,6 +112,7 @@ impl Controller {
     /// Undoes built-in run `run`'s edits (`None`: the latest agent turn's),
     /// or with `redo`, undoes the step that undid them.
     pub(crate) fn take_back_turn(&mut self, run: Option<String>, redo: bool, cx: &mut Context<Self>) {
+        self.end_before_preview();
         let project = self.session.as_ref().map(|s| s.project.clone());
         let document = project
             .as_deref()
@@ -962,6 +963,286 @@ mod tests {
             SteerToggle::Open,
             "a later click reopens it cleanly"
         );
+    }
+
+    /// A desk with one layer, its MCP host and tools, granting each client
+    /// the run it is bound to.
+    struct Turns {
+        _profile: tempfile::TempDir,
+        _changes: async_channel::Receiver<()>,
+        desk: Desk,
+        host: Arc<Host>,
+        tools: Tools,
+        document: u64,
+    }
+    impl Turns {
+        fn new() -> Self {
+            Self::with(project(vec![json!({
+                "id":"base", "name":"Base", "type":"shape", "from":0, "dur":2, "on":true,
+                "d":{"shape":"rect", "w":10, "h":10}
+            })]))
+        }
+        fn with(document: serde_json::Value) -> Self {
+            let profile = tempfile::tempdir().unwrap();
+            let desk = Desk::new(document);
+            let document = desk.published().snapshot.doc_id;
+            let host = Host::new(desk.kernel(), profile.path().to_owned());
+            let changes = host.attach_window(1);
+            host.bind_window(1, Some(desk.session.clone()));
+            let tools = Tools::new(host.clone(), profile.path().join("exports"));
+            tools.automation.lock().unwrap().agent_grants =
+                Some(Arc::new(|run: &str| Some((run.to_owned(), "project".into()))));
+            Self { _profile: profile, _changes: changes, desk, host, tools, document }
+        }
+        fn project(&self) -> &str {
+            &self.desk.session.project
+        }
+        /// One connection of run `run` adds layer `layer`.
+        fn write(&self, run: &str, layer: &str) {
+            let mut client = self.tools.connect();
+            client.bind_agent_run(run);
+            client.dispatch("start_session", &json!({"prompt":"Test turn"})).unwrap();
+            client
+                .dispatch(
+                    "apply_commands",
+                    &json!({"commands": [{"type": "add_layer", "id": layer, "layerType": "solid"}]}),
+                )
+                .unwrap();
+            client.dispatch("finish_session", &json!({"commit":true})).unwrap();
+        }
+        fn turn(&self, run: &str, layer: &str) {
+            self.host.begin_builtin_turn(self.project(), run);
+            self.write(run, layer);
+            self.host.finish_builtin_turn(self.project(), self.document);
+            let depth = self.desk.published().history.applied;
+            self.host.note_run_depth(self.project(), self.document, run, depth);
+        }
+        fn ids(&self) -> Vec<String> {
+            self.desk.layers().into_iter().map(|layer| layer.id).collect()
+        }
+        fn writers(&self, run: &str) -> Vec<Writer> {
+            self.host
+                .run_turn(self.project(), self.document, run)
+                .map(|t| t.writers.iter().map(|(w, _)| *w).collect())
+                .unwrap_or_default()
+        }
+        fn history(&self, call: pm_kernel::HistoryCall) {
+            self.desk.kernel().call_blocking(self.project(), Request::new(Caller::native(), call)).unwrap();
+        }
+        /// The card's view of run `run` after history moved (settled into
+        /// the host): its edits in, Undo, Redo, and whether those are
+        /// history's Redo.
+        fn settle(&self, run: &str) -> (bool, bool, bool, bool) {
+            let kernel = self.desk.kernel();
+            let frames = self.host.run_frames(self.project(), self.document, run);
+            let s = crate::agent_changes::standing(
+                &frames,
+                |w| crate::agent_changes::holds(&kernel, self.project(), w),
+                &self.desk.published().history,
+            );
+            self.host.settle_run(self.project(), self.document, run, s.settle);
+            (s.applied, s.can_undo, s.can_redo, s.by_redo)
+        }
+    }
+
+    #[test]
+    fn before_ends_ahead_of_a_save_so_the_rollback_never_reaches_history() {
+        use crate::agent_changes::{ends_preview, hold_before, release_before};
+        use pm_kernel::{Call, HistoryCall, SelectionCall};
+
+        let t = Turns::new();
+        t.turn("run-1", "wash");
+        let kernel = t.desk.kernel();
+        let writers = t.writers("run-1");
+        let wash = || t.ids().contains(&"wash".to_owned());
+
+        for call in [
+            Call::History(HistoryCall::Seal),
+            Call::History(HistoryCall::EditorUndo { seal_left_open: true }),
+            Call::History(HistoryCall::Redo),
+        ] {
+            assert!(ends_preview(&call), "{call:?} ends Before first");
+        }
+        assert!(!ends_preview(&Call::History(HistoryCall::TurnBefore { writers: vec![] })));
+        assert!(!ends_preview(&Call::Selection(SelectionCall::Preview(vec![]))));
+
+        // A save ends Before first: its cancel is sent ahead of the seal.
+        let held = hold_before(&kernel, &t.desk.published(), t.project(), &writers).unwrap();
+        assert!(!wash(), "Before shows the project as it was");
+        let released = release_before(&kernel, held);
+        t.history(HistoryCall::Seal);
+        released.join().unwrap();
+        assert!(wash(), "the save keeps the turn's edits");
+        t.history(HistoryCall::Undo);
+        assert!(!wash(), "the top step is still the turn's: no Before step was recorded");
+        t.history(HistoryCall::Redo);
+        assert!(wash());
+
+        // A seal no guard saw first takes Before into history; ending the
+        // pass then takes exactly that step back.
+        let held = hold_before(&kernel, &t.desk.published(), t.project(), &writers).unwrap();
+        t.history(HistoryCall::Seal);
+        assert!(!wash(), "sealed, the rollback is a step");
+        release_before(&kernel, held).join().unwrap();
+        assert!(wash(), "and is taken back as soon as the pass ends");
+    }
+
+    #[test]
+    fn a_run_that_writes_after_a_later_run_began_keeps_its_own_card() {
+        use crate::agent_changes::ended;
+        use std::collections::BTreeSet;
+
+        let set = |runs: &[&str]| runs.iter().map(|r| r.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(ended(&set(&["run-1", "run-2"]), &set(&["run-2"])), ["run-1"], "a background run's own end");
+        assert_eq!(ended(&set(&["run-1"]), &set(&["run-2"])), ["run-1"], "a queued run starting in the same look");
+        assert!(ended(&set(&["run-1"]), &set(&["run-1"])).is_empty());
+
+        let t = Turns::new();
+        t.host.begin_builtin_turn(t.project(), "run-1");
+        t.write("run-1", "wash");
+        t.host.begin_builtin_turn(t.project(), "run-2");
+        t.write("run-2", "title");
+        t.write("run-1", "glow");
+        assert_eq!(t.writers("run-1").len(), 2, "run-1's later connection is its own");
+        assert_eq!(t.writers("run-2").len(), 1, "never another run's");
+        let p = t.desk.published();
+        let order = t.host.writer_order(t.project(), t.document);
+        let card = |run: &str| {
+            let card = crate::agent_changes::read_card(
+                &t.desk.kernel(),
+                t.project(),
+                &p,
+                run,
+                "x",
+                &t.writers(run),
+                &order,
+                &Default::default(),
+            )
+            .unwrap();
+            let mut ids: Vec<String> = card.rows.into_iter().map(|r| r.layer_id).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(card("run-1"), ["glow", "wash"]);
+        assert_eq!(card("run-2"), ["title"]);
+    }
+
+    #[test]
+    fn ordinary_undo_and_redo_after_a_cards_undo_move_the_card_with_them() {
+        use pm_kernel::HistoryCall;
+
+        let t = Turns::new();
+        t.turn("run-1", "wash");
+        let wash = || t.ids().contains(&"wash".to_owned());
+        let (project, document) = (t.project(), t.document);
+        // (edits in, Undo, Redo, by history's Redo)
+        assert_eq!(t.settle("run-1"), (true, true, false, false), "a turn's edits are in");
+
+        let undo = step_writer();
+        let request = step_request(undo, document, &t.writers("run-1"), "Undo Agent · wash", false);
+        t.desk.kernel().call_blocking(project, request).unwrap();
+        t.host.turn_undone(project, document, "run-1", undo.writer, "wash");
+        assert!(!wash());
+        assert_eq!(t.settle("run-1"), (false, false, true, false), "the card's Undo: undone, with Redo");
+
+        t.history(HistoryCall::EditorUndo { seal_left_open: true });
+        assert!(wash(), "⌘Z takes the card's Undo back");
+        assert_eq!(
+            t.settle("run-1"),
+            (true, true, false, true),
+            "the card reads applied again; its Undo is history's Redo of that step"
+        );
+
+        t.history(HistoryCall::Redo);
+        assert!(!wash(), "the card's Undo (⇧⌘Z) redoes its Undo step");
+        assert_eq!(t.settle("run-1"), (false, false, true, false));
+        let (writer, _) = t.host.run_undone(project, document, "run-1").expect("its Redo is back");
+        assert_eq!(writer, undo.writer);
+
+        let redo = step_writer();
+        let request = step_request(redo, document, &[writer], "Redo Agent · wash", false);
+        t.desk.kernel().call_blocking(project, request).unwrap();
+        t.host.turn_redone(project, document, "run-1", redo.writer, "wash");
+        assert!(wash());
+        assert_eq!(t.settle("run-1"), (true, true, false, false), "the card's Redo");
+
+        t.history(HistoryCall::EditorUndo { seal_left_open: true });
+        assert!(!wash(), "⌘Z takes the card's Redo back");
+        assert_eq!(t.settle("run-1"), (false, false, true, true), "undone again, its Redo history's");
+        t.history(HistoryCall::Redo);
+        assert!(wash());
+        assert_eq!(t.settle("run-1"), (true, true, false, false));
+
+        let t = Turns::new();
+        t.turn("run-1", "glow");
+        t.history(HistoryCall::EditorUndo { seal_left_open: true });
+        assert!(!t.ids().contains(&"glow".to_owned()));
+        assert_eq!(
+            t.settle("run-1"),
+            (false, false, false, false),
+            "⌘Z of the turn itself: out, nothing for the card to take"
+        );
+        t.history(HistoryCall::Redo);
+        assert_eq!(t.settle("run-1"), (true, true, false, false), "and ⇧⌘Z brings back its Undo");
+        t.history(HistoryCall::EditorUndo { seal_left_open: true });
+        t.write("run-2", "other");
+        assert_eq!(
+            t.settle("run-1"),
+            (false, false, false, false),
+            "a new edit after ⌘Z: the turn's edits stay out"
+        );
+    }
+
+    #[test]
+    fn review_cuts_before_ends_ahead_of_a_save_so_the_restore_never_reaches_history() {
+        use crate::agent_changes::release_before;
+        use crate::cut_review::{find, hold_restored, realized};
+        use pm_kernel::HistoryCall;
+
+        let mut document = project(vec![]);
+        document["dur"] = json!(20);
+        document["assets"] = json!({"a":{"id":"a","name":"Synthetic talk","kind":"video","dur":30,
+            "w":640,"h":360,"persisted":true,"sourcePath":"/synthetic/talk.mp4"}});
+        let t = Turns::with(document);
+        let mut client = t.tools.connect();
+        client.bind_agent_run("run-1");
+        client.dispatch("start_session", &json!({"prompt":"Test turn"})).unwrap();
+        client
+            .dispatch(
+                "apply_commands",
+                &json!({"commands":[{"type":"add_layer","id":"clip","layerType":"video","name":"Talk",
+                    "from":0,"duration":10,"content":{"asset":"a","trim":1,"speed":1,"embeddedAudio":false}}]}),
+            )
+            .unwrap();
+        client
+            .dispatch("edit_video", &json!({"operation":"cut","layerId":"clip","ranges":[[2.0, 3.0]],
+                "notes":[{"kind":"filler","reason":"um","words":"um"}]}))
+            .unwrap();
+        client.dispatch("finish_session", &json!({"commit":true})).unwrap();
+        let kernel = t.desk.kernel();
+        let doc = realized(&t.desk.published()).unwrap();
+        let cuts = pm_mcp::cut_review::list(&doc);
+        assert_eq!(cuts.len(), 1, "{cuts:?}");
+        let id = cuts[0]["id"].as_str().unwrap().to_owned();
+        let cut = || realized(&t.desk.published()).and_then(|doc| find(&doc, &id)).is_some();
+        assert!(cut());
+
+        let held = hold_restored(&kernel, &t.desk.published(), t.project(), &id).unwrap();
+        assert!(!cut(), "Before plays the passage restored");
+        let released = release_before(&kernel, held);
+        t.history(HistoryCall::Seal);
+        released.join().unwrap();
+        assert!(cut(), "the save keeps the cut");
+        t.history(HistoryCall::Undo);
+        assert!(!cut(), "the top step is the agent's own: no Before step was recorded");
+        t.history(HistoryCall::Redo);
+        assert!(cut());
+
+        let held = hold_restored(&kernel, &t.desk.published(), t.project(), &id).unwrap();
+        t.history(HistoryCall::Seal);
+        assert!(!cut(), "sealed, the restore is a step");
+        release_before(&kernel, held).join().unwrap();
+        assert!(cut(), "and is taken back as soon as Before ends");
     }
 
     #[test]

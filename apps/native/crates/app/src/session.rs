@@ -2731,6 +2731,9 @@ impl Controller {
         if self.close_pending {
             return;
         }
+        if crate::agent_changes::ends_preview(&call) {
+            self.end_before_preview();
+        }
         let Some(session) = &self.session else { return };
         if let Some(input) = input
             && matches!(
@@ -4713,6 +4716,7 @@ impl Controller {
         .detach();
     }
     pub fn save(&mut self, as_path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.end_before_preview();
         if self.recovery_pending || self.save_pending {
             self.message = "Finish the recovery decision or current save first".into();
             if self.close_after_save.take().is_some() {
