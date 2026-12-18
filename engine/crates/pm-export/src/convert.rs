@@ -34,8 +34,8 @@
 //!   `x420` 4..1019 in the high bits), 8-bit 1..254. Alpha and RGB are full range.
 
 use crate::Error;
-use crate::dither::dither_offset;
 use crate::settings::{AlphaOutput, ChromaLocation, ColorTags, InputFormat, WorkingEncoding};
+use pm_color::dither::dither_offset;
 
 pub const KR: f64 = 0.2126;
 pub const KB: f64 = 0.0722;
@@ -655,7 +655,7 @@ pub fn convert_tagged(
     }
     let dither = params
         .dither
-        .then(|| crate::dither::FrameDither::new(params.frame));
+        .then(|| pm_color::dither::FrameDither::new(params.frame));
     let d = |x: usize, y: usize, ch: u32| -> f64 {
         dither
             .as_ref()

@@ -20,7 +20,7 @@ mod three_mf;
 mod usd_mtlx;
 mod xml;
 use crate::{Error, Result, fail};
-pub use obj::ImportFile;
+pub use pm_geom3d::obj::ImportFile;
 use pm_geom3d::{gltf, model_import::glb::GlbWriter};
 use serde_json::json;
 type ResolveCompanion<'a> = dyn FnMut(&str) -> Result<Option<Vec<u8>>> + Send + 'a;
@@ -181,11 +181,11 @@ fn prepare_model(
         (replace_ext(&f.name, "glb"), converted)
     } else if e == "obj" && files.len() > 1 {
         match obj::prepare_import(&files).map_err(|e| Error(e.to_string()))? {
-            obj::Prepared::Glb { name, bytes } => {
+            pm_geom3d::obj::Prepared::Glb { name, bytes } => {
                 load(&name, &bytes)?;
                 (name, bytes)
             }
-            obj::Prepared::Unchanged(_) => (f.name.clone(), f.bytes.clone()),
+            pm_geom3d::obj::Prepared::Unchanged(_) => (f.name.clone(), f.bytes.clone()),
         }
     } else {
         load(&f.name, &f.bytes)?;

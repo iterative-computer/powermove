@@ -128,7 +128,7 @@ pub fn camera_world(position: Vec3, target: Vec3, up: Vec3) -> Mat4 {
 }
 
 /// `Matrix4.makePerspective` (WebGL clip space).
-fn make_perspective(left: f64, right: f64, top: f64, bottom: f64, near: f64, far: f64) -> Mat4 {
+pub fn make_perspective(left: f64, right: f64, top: f64, bottom: f64, near: f64, far: f64) -> Mat4 {
     let x = 2.0 * near / (right - left);
     let y = 2.0 * near / (top - bottom);
     let a = (right + left) / (right - left);
@@ -141,7 +141,14 @@ fn make_perspective(left: f64, right: f64, top: f64, bottom: f64, near: f64, far
 }
 
 /// `Matrix4.makeOrthographic` (WebGL clip space).
-fn make_orthographic(left: f64, right: f64, top: f64, bottom: f64, near: f64, far: f64) -> Mat4 {
+pub fn make_orthographic(
+    left: f64,
+    right: f64,
+    top: f64,
+    bottom: f64,
+    near: f64,
+    far: f64,
+) -> Mat4 {
     let x = 2.0 / (right - left);
     let y = 2.0 / (top - bottom);
     let a = -(right + left) / (right - left);

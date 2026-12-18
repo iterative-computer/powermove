@@ -230,7 +230,7 @@ fn view_overrides_change_only_viewer_renders() {
     // An editor camera looking from the side.
     let mut m = [0.0; 16];
     let world = pm_render::three::math::camera_world([6.0, 0.0, 0.0], [0.0; 3], [0.0, 1.0, 0.0]);
-    m.copy_from_slice(&pm_render::three::math::invert(&world));
+    m.copy_from_slice(&pm_geom3d::gltf::math::invert(&world));
     let side = view(
         Shading3d::Solid,
         false,

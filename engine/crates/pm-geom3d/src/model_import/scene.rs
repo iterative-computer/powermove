@@ -3,8 +3,9 @@
 //! the vertex and triangle counts it reports, and the normalization that
 //! centers the model on its bounds and scales it to unit radius.
 
-use super::math::{self, Box3, Mat4};
+use super::math::Box3;
 use super::{Error, Model, Result, Topology, err};
+use crate::gltf::math::{self, Mat4};
 use serde_json::Value;
 use std::collections::HashMap;
 

@@ -11,6 +11,7 @@
 use crate::three::materials::{self, LightCounts, Side};
 use crate::three::math::{self, Mat4};
 use crate::three::program::Parameters;
+use pm_geom3d::gltf::math as matrix;
 
 use super::lights::{self, LightState, ShadowView};
 use super::model::{Light3d, LightKind, Material3d, MaterialKind, Scene3d, Texture3d};
@@ -189,7 +190,7 @@ fn visible_in(planes: &[[f64; 4]; 6], mesh: &super::model::Mesh3d) -> bool {
         },
         None => mesh.geometry.sphere,
     };
-    let center = lights::apply(&mesh.world, c);
+    let center = matrix::apply(&mesh.world, c);
     let te = &mesh.world;
     let sx = te[0] * te[0] + te[1] * te[1] + te[2] * te[2];
     let sy = te[4] * te[4] + te[5] * te[5] + te[6] * te[6];
@@ -294,7 +295,7 @@ fn state(
     blend: bool,
     lines: bool,
 ) -> DrawState {
-    let mirrored = math::determinant(world) < 0.0;
+    let mirrored = matrix::determinant(world) < 0.0;
     DrawState {
         shadow: false,
         color_write: color,
@@ -340,7 +341,7 @@ fn camera_uniforms(
 
 /// Object uniforms (`modelViewMatrix`, `normalMatrix`, `modelMatrix`).
 fn object_uniforms(u: &mut Vec<(String, Vec<f64>)>, view: &Mat4, world: &Mat4) {
-    let model_view = math::multiply(view, world);
+    let model_view = matrix::multiply(view, world);
     u.push(("modelViewMatrix".into(), model_view.to_vec()));
     u.push((
         "normalMatrix".into(),
@@ -509,7 +510,7 @@ fn shadow_draw(
     let mut u = Vec::new();
     let v = view.view();
     camera_uniforms(&mut u, &view.projection, &v, &view.world, false);
-    let model_view = math::multiply(&v, &mesh.world);
+    let model_view = matrix::multiply(&v, &mesh.world);
     u.push(("modelViewMatrix".into(), model_view.to_vec()));
     u.push(("modelMatrix".into(), mesh.world.to_vec()));
     u.push(("opacity".into(), vec![1.0]));
@@ -553,7 +554,7 @@ fn shadow_draw(
 /// The main camera's frustum (`projectObject`).
 fn camera_frustum(scene: &Scene3d) -> [[f64; 4]; 6] {
     let (w, h) = scene.canvas();
-    frustum(&math::multiply(
+    frustum(&matrix::multiply(
         &scene.camera.projection_matrix(w, h),
         &scene.camera.view(),
     ))
@@ -574,7 +575,7 @@ pub fn prepass(layer: &Layer3d<'_>) -> Result<Vec<PassDesc>, String> {
             let mut views = Vec::new();
             for view in lights::views(light) {
                 let mut draws = Vec::new();
-                let planes = frustum(&math::multiply(&view.projection, &view.view()));
+                let planes = frustum(&matrix::multiply(&view.projection, &view.view()));
                 for &o in layer.depth_set {
                     for item in items(scene, o, &planes) {
                         let mesh = &scene.objects[o].meshes[item.mesh];
@@ -765,7 +766,7 @@ fn list_draws_with(
     lists: (bool, bool, bool),
 ) -> Result<Vec<DrawDesc>, String> {
     let (w, h) = scene.canvas();
-    let proj_screen = math::multiply(&scene.camera.projection_matrix(w, h), &scene.camera.view());
+    let proj_screen = matrix::multiply(&scene.camera.projection_matrix(w, h), &scene.camera.view());
     let mut keyed: Vec<((u64, f64, u64), &Item<'_>)> = all
         .iter()
         .map(|i| (sort_keys(scene, i, &proj_screen), i))
@@ -865,7 +866,7 @@ fn transmission_pass(
     // Back faces of double-sided transmissive items, in the transmissive
     // list's order (`reversePainterSortStable`).
     let (w, h) = scene.canvas();
-    let proj_screen = math::multiply(&scene.camera.projection_matrix(w, h), &scene.camera.view());
+    let proj_screen = matrix::multiply(&scene.camera.projection_matrix(w, h), &scene.camera.view());
     let mut list: Vec<((u64, f64, u64), &Item<'_>)> = items
         .iter()
         .filter(|i| transmissive(i.material) && i.material.side == Side::Double)
@@ -1042,7 +1043,7 @@ pub fn whole_scene(scene: &Scene3d) -> Result<Vec<PassDesc>, String> {
     // `reversePainterSortStable`: farther (larger clip z of the geometry's
     // bounding sphere center) first.
     let (w, h) = scene.canvas();
-    let proj_screen = math::multiply(&scene.camera.projection_matrix(w, h), &scene.camera.view());
+    let proj_screen = matrix::multiply(&scene.camera.projection_matrix(w, h), &scene.camera.view());
     let depth = |item: &Item<'_>| {
         let mesh = &scene.objects[item.object].meshes[item.mesh];
         let c = sphere_center(&mesh.geometry.geometry);

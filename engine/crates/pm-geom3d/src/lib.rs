@@ -21,7 +21,7 @@ pub mod earcut;
 pub mod extrusion;
 pub mod gltf;
 #[cfg(feature = "import")]
-mod js;
+pub mod js;
 pub mod layering;
 pub mod model_import;
 pub mod normals;

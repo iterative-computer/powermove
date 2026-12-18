@@ -20,6 +20,7 @@ use pm_protocol::frame::{Projection as ViewProjection, Shading3d, ViewOverride};
 use crate::assets::AssetResolver;
 use crate::js;
 use crate::three::math::{self, Mat4};
+use pm_geom3d::gltf::math as matrix;
 
 use super::model::{
     Camera3d, Evaluated, LayerFacts, Look, NoTextures, Placement, Projection, Scene3d,
@@ -61,7 +62,7 @@ impl View3d {
         let draft = matches!(v.shading, Shading3d::Wireframe | Shading3d::Solid);
         View3d {
             camera: v.camera.map(|c| {
-                let world = math::invert(&c.view);
+                let world = matrix::invert(&c.view);
                 let projection = match c.projection {
                     ViewProjection::Perspective {
                         fov_y_degrees,

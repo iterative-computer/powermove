@@ -42,8 +42,8 @@ fn unique_suffix() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let mixed = crate::dither::hash_u32(std::process::id() ^ nanos as u32) as u64
-        | (crate::dither::hash_u32((nanos >> 32) as u32 ^ 0x9e37_79b9) as u64) << 32;
+    let mixed = pm_color::dither::hash_u32(std::process::id() ^ nanos as u32) as u64
+        | (pm_color::dither::hash_u32((nanos >> 32) as u32 ^ 0x9e37_79b9) as u64) << 32;
     format!("{mixed:016x}")
 }
 

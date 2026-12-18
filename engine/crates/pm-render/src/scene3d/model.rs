@@ -21,6 +21,7 @@ use pm_model::json::{Map, Value};
 use crate::js;
 use crate::three::materials::Side;
 use crate::three::math::{self, Mat4, Vec3};
+use pm_geom3d::gltf::math as matrix;
 
 /// `THREE.MathUtils.degToRad`.
 pub fn deg_to_rad(d: f64) -> f64 {
@@ -75,7 +76,7 @@ impl Camera3d {
 
     /// `matrixWorldInverse`.
     pub fn view(&self) -> Mat4 {
-        math::invert(&self.world)
+        matrix::invert(&self.world)
     }
 }
 
@@ -1062,7 +1063,7 @@ impl SceneBuilder {
                 deg_to_rad(g("ry", 0.0)),
                 deg_to_rad(g("rz", 0.0)),
             );
-            let local = math::compose(
+            let local = matrix::compose(
                 [g("x", 0.0), g("y", 0.0), g("z", 0.0)],
                 q,
                 [g("sx", 1.0), g("sy", 1.0), g("sz", 1.0)],
@@ -1169,7 +1170,7 @@ impl SceneBuilder {
                         let Some((pm, pv, pp)) = locals.get(&p) else {
                             return Err(format!("Missing 3D parent: {p}"));
                         };
-                        m = math::multiply(pm, &m);
+                        m = matrix::multiply(pm, &m);
                         visible &= *pv;
                         chain.push(p);
                         parent = pp.clone();

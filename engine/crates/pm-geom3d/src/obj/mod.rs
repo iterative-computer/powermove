@@ -13,12 +13,15 @@
 //! [`parse_obj`] first, as `prepareModelImport` calls `parseObj`.
 
 #[cfg(feature = "import")]
-mod loader;
+pub mod loader;
 #[cfg(feature = "import")]
 mod pack;
 
 #[cfg(feature = "import")]
-pub use pack::{ImportFile, Prepared, prepare_import};
+pub use pack::{
+    Bundle, ImportFile, Prepared, Selection, bump_normal_map, export_normals, items,
+    prepare_import, select,
+};
 
 /// A parsed OBJ mesh (`ObjMesh`).
 #[derive(Debug, Clone, PartialEq)]

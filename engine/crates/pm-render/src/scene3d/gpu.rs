@@ -2244,7 +2244,7 @@ impl Scene3dRenderer {
             }
             for mesh in &object.meshes {
                 let gpu = self.mesh(device, &mesh.geometry, false);
-                let mv: Mat4 = crate::three::math::multiply(&view, &mesh.world);
+                let mv: Mat4 = pm_geom3d::gltf::math::multiply(&view, &mesh.world);
                 let data: Vec<u8> = mv
                     .iter()
                     .chain(projection.iter())

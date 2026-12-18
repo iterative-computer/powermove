@@ -712,7 +712,7 @@ pub fn instantiate_with_parts(
                     let k = key(&[b"gltf bones 1", &f32_bytes(&data)]);
                     Skinning {
                         bind_matrix: math::IDENTITY,
-                        bind_matrix_inverse: math::invert(&worlds[i]),
+                        bind_matrix_inverse: g::math::invert(&worlds[i]),
                         size,
                         bones: Arc::new(data),
                         key: k,
