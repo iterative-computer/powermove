@@ -461,6 +461,33 @@ test("the transport runs the app's own commands, once each", async () => {
   ]);
   await root.dispose();
 });
+test("the way out of a focused group, and back to a canvas that went out of view", async () => {
+  const seen: [string, unknown][] = [];
+  const drive = (id: string, v?: unknown) => void seen.push([id, v]);
+  const state = fixture();
+  state.model!.focusedGroups = [
+    { id: "card", name: "Card" },
+    { id: "title", name: "Title" },
+  ];
+  state.model!.canvasLost = true;
+  const { root } = recorder();
+  await root.render(
+    <ViewerPanel state={state} actions={{ ...actions, drive }} />,
+  );
+  const { nodes } = root.inspect();
+  for (const id of [
+    "viewer.crumb.root",
+    "viewer.group.card",
+    "viewer.canvas.return",
+  ])
+    await root.drive(nodes.find((n) => n.props.id === id)!.id, "click", {});
+  expect(seen).toEqual([
+    ["viewer.group.focus", null],
+    ["viewer.group.focus", "card"],
+    ["viewer.fit", undefined],
+  ]);
+  await root.dispose();
+});
 test("with a timeline in the workspace the viewer shows no transport or timecode", async () => {
   const { root } = recorder();
   const s = fixture();

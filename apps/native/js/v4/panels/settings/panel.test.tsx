@@ -630,6 +630,69 @@ test.each<[SpeechModel["state"], Partial<SpeechModel>, string[]]>([
   });
   expect(lines).toEqual(page("Transcription", 'Group "Models"', ...row));
 });
+const speech = (state: SpeechModel["state"]): Partial<Publication> => ({
+  speech: [{ id: "m", name: "Speech", size: "1 GB", state }],
+});
+const keys = {
+  rows: ["import", "export"].map(
+    (name): Row => ({
+      id: `shortcuts.${name}`,
+      section: "shortcuts",
+      group: "Keys",
+      label: name,
+      control: "action",
+      action: `shortcuts.${name}`,
+    }),
+  ),
+  shortcuts: {
+    preset: "premiere-pro" as const,
+    changed: true,
+    rows: [shortcut("split", "Split", ["S"], { changed: true })],
+    conflicts: [],
+  },
+};
+const one = { extensions: [extension()] };
+const row = (id: string) => ({ type: "row", id, action: id });
+const model = (action: string) => ({ type: "speech", id: "m", action });
+const onSplit = (op: string) => ({ type: "shortcut", op, id: "split" });
+test.each<[Section, Partial<Publication>, string, object]>([
+  ["transcription", speech("downloading"), "Cancel", model("cancel")],
+  ["transcription", speech("installed"), "Use", model("use")],
+  ["transcription", speech("installed"), "Delete…", model("remove")],
+  ["transcription", speech("error"), "Retry", model("retry")],
+  [
+    "extensions",
+    { extensionsState: "error" },
+    "Try Again",
+    { type: "extensions.retry" },
+  ],
+  ["extensions", {}, "Browse Store", { type: "store.open" }],
+  [
+    "extensions",
+    one,
+    "Show in Finder",
+    { type: "extension.finder", id: "fixture-0" },
+  ],
+  ["shortcuts", keys, "Import…", row("shortcuts.import")],
+  ["shortcuts", keys, "Export…", row("shortcuts.export")],
+  ["shortcuts", keys, "Split", onSplit("record")],
+  ["shortcuts", keys, "Change the shortcut for Split", onSplit("record")],
+  ["shortcuts", keys, "Reset", onSplit("reset")],
+])(
+  "%s: pressing a button asks for its own action (%#)",
+  async (section, patch, label, action) => {
+    const f = fixture(patch);
+    f.model.show(section);
+    if (patch.extensions) f.model.viewExtension("fixture-0");
+    const { root } = recorder();
+    await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+    await event(root, find(root, label, "push-button").id, "click");
+    await Promise.resolve();
+    expect(f.actions as object[]).toEqual([action]);
+    await root.dispose();
+    f.model.dispose();
+  },
+);
 test("panel browser bundle mounts without Node, Chromium or DOM globals", async () => {
   const { runInNewContext } = await import("node:vm");
   const build = await Bun.build({

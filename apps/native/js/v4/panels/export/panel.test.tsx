@@ -1214,6 +1214,47 @@ test("footer routes Add to Queue and Export to their existing commands", async (
     await f.root.dispose();
   }
 });
+const done = { phase: "done", path: "/Exports/Opening.mp4" } as const;
+const failed = { phase: "failed", message: "Disk is full." } as const;
+test.each<[string, ExportSnapshot["run"], string, object]>([
+  ["export.showInFinder", done, "export.showInFinder", {}],
+  ["export.done", done, "export.dismiss", {}],
+  ["export.close", failed, "export.closeFailure", {}],
+  ["export.retry", failed, "export.retry", {}],
+  ["export.queue.render", { phase: "idle" }, "export.queue.render", {}],
+  [
+    "export.queue.clear",
+    { phase: "idle" },
+    "export.queue.action",
+    { id: 0, action: "clear" },
+  ],
+])("%s sends its command", async (id, run, command, args) => {
+  const seed = initial();
+  seed.run = run;
+  seed.queue = queueFixture().filter((job) => job.status !== "Rendering");
+  const f = await mounted(seed, id.startsWith("export.queue"));
+  await event(f.root, named(f.root, id).id, "click");
+  await f.root.flush();
+  const sent = f.requests.flatMap(({ operation }) =>
+    operation.type === "command" ? [operation] : [],
+  );
+  expect(sent[0]).toMatchObject({ command, args });
+  await f.root.dispose();
+});
+test("a preset is saved under the typed name, and choosing it brings its options back", async () => {
+  const f = await mounted();
+  f.model.namePreset("Review");
+  await f.root.render(<ExportSheet model={f.model} anchor={0} />);
+  await event(f.root, named(f.root, "export.savePreset").id, "click");
+  await f.root.flush();
+  expect(f.model.state.presets.map((p) => p.name)).toEqual(["Review"]);
+  await f.root.render(<ExportSheet model={f.model} anchor={0} />);
+  const value = f.model.state.presets[0]!.id;
+  await event(f.root, named(f.root, "export.preset").id, "change", { value });
+  await f.root.flush();
+  expect(f.model.chosenPreset).toBe(value);
+  await f.root.dispose();
+});
 test("Choose shows only the destination filename with the full path as its tooltip", async () => {
   const f = await mounted();
   await event(f.root, named(f.root, "export.destination.choose").id, "click");

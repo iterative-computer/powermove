@@ -640,6 +640,68 @@ test("modifiers reach native selection, child switches never also select the row
   await root.dispose();
 });
 
+test("every switch column sends its own switch; a locked layer keeps only visibility, parent and lock", async () => {
+  const sent = {
+    label: "labelColor",
+    visibility: "visibility",
+    audio: "mute",
+    solo: "solo",
+    lock: "lock",
+    shy: "shy",
+    motionBlur: "motionBlur",
+    threeD: "threeD",
+    parent: "parent",
+    blendMode: "blendMode",
+  };
+  const press = async (locked: boolean) => {
+    const { root } = recorder();
+    const actions: Intent[] = [];
+    const row = { ...layer(), hasAudio: true, hovered: true, locked };
+    await root.render(
+      <TimelinePanel
+        frame={frame({
+          columns: Object.keys(sent),
+          window: { total: 1, first: 0, rows: [row] },
+        })}
+        send={(a) => actions.push(a)}
+      />,
+    );
+    for (const column of Object.keys(sent))
+      await drive(root, `timeline:${column}:layer:headline`);
+    await root.dispose();
+    // A click a locked control does not take selects the layer instead.
+    return actions.filter((a) => a.type === "switch");
+  };
+  const as = (names: string[]) =>
+    names.map((name) => ({ type: "switch", id: "layer:headline", name }));
+  expect((await press(false)) as object[]).toEqual(as(Object.values(sent)));
+  expect((await press(true)) as object[]).toEqual(
+    as(["visibility", "lock", "parent"]),
+  );
+});
+
+test("a double-click renames a layer, and opens a precomp or a group", async () => {
+  for (const [layerKind, type] of [
+    ["text", "rename"],
+    ["precomp", "openLayer"],
+    ["group", "openLayer"],
+  ] as const) {
+    const { root } = recorder();
+    const actions: Intent[] = [];
+    await root.render(
+      <TimelinePanel
+        frame={frame({
+          window: { total: 1, first: 0, rows: [{ ...layer(), layerKind }] },
+        })}
+        send={(a) => actions.push(a)}
+      />,
+    );
+    await drive(root, "timeline:name:layer:headline", "doubleclick");
+    expect(actions).toEqual([{ type, id: "layer:headline" } as Intent]);
+    await root.dispose();
+  }
+});
+
 test("locked key/value controls are disabled, layer selection remains available", async () => {
   const { root, commits } = recorder();
   const actions: Intent[] = [];

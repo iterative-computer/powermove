@@ -335,6 +335,47 @@ test("surface row click only selects; Add stops propagation and double-click app
     await e.dispose();
   }
 });
+test("a preset's menu, its new name and the undo of its deletion reach the host", async () => {
+  const { model } = fixture();
+  model.replaceRegistry({
+    items: [{ ...items[0], id: "preset:a", label: "Soft", kind: "preset" }],
+    groups: [],
+  });
+  model.hover(itemRow(model, "preset:a").key);
+  const seen: unknown[] = [];
+  model.presetMenu = async (id) => void seen.push(["menu", id]);
+  model.presetAction = async (...args) => void seen.push(args);
+  const { root, commits } = recorder();
+  const render = () =>
+    root.render(<EffectsPanel model={model} bindings={bindings} />);
+  const press = (label: string, type = "click", detail = {}) =>
+    root.drive(
+      root
+        .inspect()
+        .nodes.find(
+          (n) => n.props.label === label && n.props.role !== "treeitem",
+        )!.id,
+      type,
+      detail,
+    );
+  await render();
+  await press("More actions for Soft");
+  model.renamingPreset = "preset:a";
+  await render();
+  await press("Preset name", "change", { value: "Softer" });
+  model.renamingPreset = null;
+  model.deletedPresetName = "Soft";
+  await render();
+  expect(read(commits).lines).toContain('"Deleted “Soft”"');
+  await press("Undo delete preset");
+  expect(seen).toEqual([
+    ["menu", "preset:a"],
+    ["preset:a", "rename", "Softer"],
+    ["preset:", "undo"],
+  ]);
+  model.dispose();
+  await root.dispose();
+});
 test("surface keyboard and search events use model state, focus requests and exact token highlighting", async () => {
   const { model, applied } = fixture();
   model.setTarget({ id: "layer", effects: [] });

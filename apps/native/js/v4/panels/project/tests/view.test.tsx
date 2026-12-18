@@ -478,6 +478,34 @@ test("one grid Tab stop; header, search, crumbs, grid, selection order", async (
   ).toBe(true);
   await root.dispose();
 });
+test("Add, a crumb and Delete send what they name", async () => {
+  const { root } = recorder();
+  const view = projection(multi);
+  view.folder = "f";
+  view.crumbs = [{ id: "f", name: "Shots", parent: null, items: 2 }];
+  const sent: Input[] = [];
+  const menus: unknown[] = [];
+  await root.render(
+    <ProjectView
+      view={view}
+      input={(value) => void sent.push(value)}
+      menu={(id) => void menus.push(id)}
+      page={() => {}}
+      native={native}
+      layout={layout}
+    />,
+  );
+  for (const label of ["Add", "Media", "Shots", "Delete selected media"])
+    await event(root, find(root, label).id, "click");
+  expect(menus).toEqual([null]);
+  expect(sent).toEqual([
+    { OpenFolder: null },
+    { OpenFolder: "f" },
+    { Invoke: "DeleteAssets" },
+  ]);
+  await root.dispose();
+});
+
 test("native row windows request only their item window", async () => {
   const pages: unknown[] = [];
   const { root } = recorder();
