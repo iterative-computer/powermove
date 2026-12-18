@@ -39,20 +39,6 @@ impl PriorityClass {
         }
     }
 
-    /// Whether work of this class pauses while the interactive engine plays.
-    pub const fn pauses_during_playback(self) -> bool {
-        matches!(self, PriorityClass::Generation | PriorityClass::Background)
-    }
-
-    /// Whether a job of this class persists and resumes after a relaunch.
-    /// User queue and generation jobs do; agent jobs never resume (section 17).
-    pub const fn persists_across_relaunch(self) -> bool {
-        matches!(
-            self,
-            PriorityClass::UserJob | PriorityClass::Generation | PriorityClass::Background
-        )
-    }
-
     /// Classes that are jobs (submitted with [`SubmitJob`]) rather than frames.
     pub const fn is_job(self) -> bool {
         !matches!(
@@ -156,9 +142,6 @@ pub struct JobPreview {
 /// The longest edge of a job preview.
 pub const JOB_PREVIEW_MAX_EDGE: u32 = 640;
 
-// ---------------------------------------------------------------------------
-// Jobs: exports, agent exports, generated media
-// ---------------------------------------------------------------------------
 
 /// ProRes profiles (VideoToolbox on macOS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -776,7 +759,6 @@ mod tests {
             Interactive > AgentSnapshot && AgentSnapshot > AgentExport && AgentExport > UserJob
         );
         assert_eq!(AgentSnapshot.process(), crate::error::EngineProcess::Job);
-        assert!(Generation.pauses_during_playback() && !AgentSnapshot.pauses_during_playback());
     }
 
     pub(crate) fn export_settings() -> ExportSettings {
@@ -996,10 +978,6 @@ mod tests {
             }
             .validate()
             .is_err()
-        );
-        assert!(
-            PriorityClass::UserJob.persists_across_relaunch()
-                && !PriorityClass::AgentExport.persists_across_relaunch()
         );
     }
 }

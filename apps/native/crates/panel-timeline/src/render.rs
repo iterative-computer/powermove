@@ -1718,21 +1718,6 @@ impl Scene {
     pub fn prepare_reaching(&self, v: Viewport, t: &Tokens, reach: f64) -> Result<Frame, Error> {
         self.prepare_in(v, t, reach, Seen::of(v), None, None)
     }
-    /// [`Self::prepare_reaching`] with the tracks and the ruler `reach_x`
-    /// points past each side of the view too: the frame is prepared for a
-    /// view that much wider each side, starting `reach_x` earlier (its
-    /// `viewport`), so the view's own tracks start `reach_x` into it. Clip
-    /// names, marks and grips and the ruler's first label stand where the view
-    /// itself shows them (a name stays in sight at the view's left edge).
-    pub fn prepare_wide(
-        &self,
-        v: Viewport,
-        t: &Tokens,
-        reach: f64,
-        reach_x: f64,
-    ) -> Result<Frame, Error> {
-        self.prepare_with_reach(v, t, reach, reach_x, None, None)
-    }
     pub fn prepare_native(
         &self,
         v: Viewport,
@@ -2747,7 +2732,7 @@ fn valid_clip(c: &Clip) -> bool {
             })
 }
 /// The tracks a reader sees, in a frame's x: the whole view's, or for a
-/// frame prepared wider ([`Scene::prepare_wide`]) the part the view shows.
+/// frame prepared wider ([`Scene::prepare_native`]) the part the view shows.
 #[derive(Clone, Copy)]
 struct Seen {
     left: f64,
@@ -3765,12 +3750,6 @@ impl Frame {
         })
     }
 
-    pub fn hit_transition(&self, x: f64, y: f64) -> Option<(String, Edge)> {
-        let op = self.transition_at(x, y)?;
-        let layer = op.detail["layer"].as_str()?.to_owned();
-        let edge = if op.detail["edge"] == "in" { Edge::In } else { Edge::Out };
-        Some((layer, edge))
-    }
     pub fn hit_clip<'a>(&'a self, x: f64, y: f64) -> Option<(&'a str, Option<Edge>)> {
         if y < self.rows_top
             || y >= self.viewport.height

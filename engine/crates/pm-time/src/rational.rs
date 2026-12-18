@@ -20,7 +20,6 @@ const fn gcd(mut a: u64, mut b: u64) -> u64 {
 }
 
 impl Rational {
-    /// Zero.
     pub const ZERO: Rational = Rational { num: 0, den: 1 };
 
     /// `num / den` reduced to lowest terms with a positive denominator.

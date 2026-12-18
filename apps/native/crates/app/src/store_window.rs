@@ -1777,19 +1777,6 @@ fn load_error(error: pm_services::ServiceError) -> String {
     }
     .into()
 }
-/// The card summarizes the first issue. Details shows the full diagnostics.
-pub(crate) fn broken_status(why: &str) -> &'static str {
-    let first = why.lines().next().unwrap_or_default();
-    if first.starts_with(r#"invalid "name""#) || first.starts_with(r#"invalid "displayName""#) {
-        "Name is missing or invalid. Open Details."
-    } else if first.starts_with(r#"invalid "version""#) {
-        "Version is missing or invalid. Open Details."
-    } else if first.starts_with(r#"invalid "author""#) {
-        "Author is invalid. Open Details."
-    } else {
-        "This extension needs a fix. Open Details."
-    }
-}
 fn uuid_like(s: &str) -> bool {
     s.len() == 36 && s.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
 }

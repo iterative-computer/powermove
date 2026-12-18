@@ -690,7 +690,6 @@ fn source_views_show_the_frame_the_timeline_shows() {
         0,
     );
     let mut timeline = Renderer::headless().unwrap();
-    let mut monitor = Renderer::headless().unwrap();
     for name in ["empty-edit.mp4", "late-picture.mp4"] {
         let path = dir.0.join(name);
         for timing in [None, VERSIONED] {
@@ -701,16 +700,6 @@ fn source_views_show_the_frame_the_timeline_shows() {
                 .with_timing(clip);
             for t in [0.0, 0.1, 0.2, 0.3, 0.44, 0.6, 0.76, 1.1] {
                 let shown = timeline_frame(&mut timeline, &doc, &path, t);
-                let planes = monitor
-                    .source_video_planes(&path, ticks(t), clip, false)
-                    .map(|planes| {
-                        let (size, bytes, _) = planes.expect("presentable planes");
-                        let luma = f64::from(
-                            bytes[(size.height / 2 * size.width + size.width / 2) as usize],
-                        );
-                        nearest_frame((luma - 16.0) * 255.0 / 219.0)
-                    })
-                    .ok();
                 let previewed = reader.frame_at(t).ok().map(|frame| {
                     let decoded = frame.decoded();
                     let (width, height) = (decoded.format.width, decoded.format.height);
@@ -724,8 +713,7 @@ fn source_views_show_the_frame_the_timeline_shows() {
                     nearest_frame((f64::from(luma) - 16.0) * 255.0 / 219.0)
                 });
                 assert_eq!(
-                    (planes, previewed),
-                    (shown, shown),
+                    previewed, shown,
                     "{name}, timing {timing:?}, source time {t}"
                 );
             }

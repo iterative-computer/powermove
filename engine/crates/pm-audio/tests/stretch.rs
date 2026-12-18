@@ -382,7 +382,6 @@ fn conformed_footage_keeps_its_soundtrack_on_its_frames() {
     }
 }
 
-// ── quality against references ──────────────────────────────────────────
 
 /// A deterministic music-like signal: a chord of harmonic tones with
 /// vibrato, a bass line, and noise-burst percussion, at -12 dBFS or so.

@@ -137,7 +137,6 @@ checkList([{ path: ['a'], exists: true }], 3);
 checkList([{ path: ['a'], exists: true, value: { b: [1, 2, { c: null }] } }, { path: ['b'], exists: false, value: 'x'.repeat(100) }], 22);
 checkList([{ path: ['a'], exists: true, value: { b: [1, 2, { c: null }] } }], 21);
 
-// ── Random cases ─────────────────────────────────────────────────────────────
 let seed = 0x5eed1234;
 const rand = () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 const pick = <T>(items: readonly T[]): T => items[Math.floor(rand() * items.length)]!;

@@ -9,10 +9,6 @@
 //! (`PM.hex2rgb`, `PM.hexAlpha`) and the Standard invariants as functions
 //! the tests (and the parity lane) check.
 
-use crate::transfer::{code_max, unit_to_code};
-use crate::ycbcr::{Matrix, Quantizer};
-use pm_protocol::color::Range;
-
 /// A color from a document hex string, straight alpha, in the working
 /// encoding (E). Components can fall outside 0..1 only for malformed
 /// strings the legacy parser reads that way (a leading `-`).
@@ -141,110 +137,94 @@ pub fn parse_hex(hex: &str) -> HexColor {
     HexColor { rgb, alpha }
 }
 
-/// Full-range RGB output codes of an E-encoded working color (every
-/// Standard RGB output, PNG, TIFF, viewer): clipped to 0..1 and rounded
-/// half up. Code values of a hex color come back exactly at 8 bits.
-pub fn rgb_codes(working_rgb: [f64; 3], bits: u8) -> [u32; 3] {
-    working_rgb.map(|v| unit_to_code(v, bits))
-}
-
-/// The ideal n-bit code of an 8-bit code value (`code / 255` scaled to
-/// 2ⁿ − 1 and rounded half up): what a 10-bit or 16-bit output of a hex
-/// color should contain.
-pub fn ideal_code(code8: u8, bits: u8) -> u32 {
-    let v = f64::from(code8) * code_max(bits) as f64 / 255.0;
-    libm::floor(v + 0.5) as u32
-}
-
-/// Y′CbCr output codes of an E-encoded working color: the Rec.709 matrix
-/// (or another), quantized, rounded half to even as the encoder-input pass
-/// does (WGSL `round`), and clipped to the codable range.
-pub fn ycbcr_codes(working_rgb: [f64; 3], matrix: Matrix, quantizer: Quantizer) -> [u32; 3] {
-    let ycc = matrix.rgb_to_ycbcr(working_rgb);
-    [
-        quantizer.luma_code(ycc[0]),
-        quantizer.chroma_code(ycc[1]),
-        quantizer.chroma_code(ycc[2]),
-    ]
-}
-
-/// A reference decode of Y′CbCr codes back to full-range 8-bit RGB codes
-/// (what a player shows for the export).
-pub fn decode_ycbcr_to_rgb8(codes: [u32; 3], matrix: Matrix, quantizer: Quantizer) -> [u32; 3] {
-    let y = quantizer.luma_value(codes[0]);
-    let cb = quantizer.chroma_value(codes[1]);
-    let cr = quantizer.chroma_value(codes[2]);
-    matrix.ycbcr_to_rgb([y, cb, cr]).map(|v| unit_to_code(v, 8))
-}
-
-/// Section 2 Standard invariant (2) for one hex color and one output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SolidOutput {
-    /// sRGB PNG, 8-bit: exact.
-    SrgbPng8,
-    /// Full-range RGB at 10 bits and above: within 1 of the ideal code.
-    FullRangeRgb(u8),
-    /// 8-bit limited-range Y′CbCr (Rec.709): within 2 after a reference
-    /// decode, greys exactly neutral.
-    LimitedYcbcr8,
-}
-
-/// The largest code difference invariant (2) allows for `output`.
-pub const fn solid_tolerance(output: SolidOutput) -> u32 {
-    match output {
-        SolidOutput::SrgbPng8 => 0,
-        SolidOutput::FullRangeRgb(_) => 1,
-        SolidOutput::LimitedYcbcr8 => 2,
-    }
-}
-
-/// Checks Standard invariant (2) for a hex color: the codes the output
-/// decodes to against the hex codes, and grey neutrality for Y′CbCr.
-/// Returns the largest difference seen, or an error describing a failure.
-pub fn check_solid(rgb8: [u8; 3], output: SolidOutput) -> Result<u32, String> {
-    let working = rgb8.map(|c| f64::from(c) / 255.0);
-    let tolerance = solid_tolerance(output);
-    let diff = |a: u32, b: u32| a.abs_diff(b);
-    let worst = match output {
-        SolidOutput::SrgbPng8 => {
-            let codes = rgb_codes(working, 8);
-            (0..3)
-                .map(|i| diff(codes[i], u32::from(rgb8[i])))
-                .max()
-                .unwrap()
-        }
-        SolidOutput::FullRangeRgb(bits) => {
-            let codes = rgb_codes(working, bits);
-            (0..3)
-                .map(|i| diff(codes[i], ideal_code(rgb8[i], bits)))
-                .max()
-                .unwrap()
-        }
-        SolidOutput::LimitedYcbcr8 => {
-            let q = Quantizer::new(8, Range::Limited);
-            let codes = ycbcr_codes(working, Matrix::BT709, q);
-            if rgb8[0] == rgb8[1] && rgb8[1] == rgb8[2] && (codes[1] != 128 || codes[2] != 128) {
-                return Err(format!("grey {rgb8:?} is not neutral: {codes:?}"));
-            }
-            let back = decode_ycbcr_to_rgb8(codes, Matrix::BT709, q);
-            (0..3)
-                .map(|i| diff(back[i], u32::from(rgb8[i])))
-                .max()
-                .unwrap()
-        }
-    };
-    if worst > tolerance {
-        Err(format!(
-            "{rgb8:?} through {output:?} differs by {worst} (allowed {tolerance})"
-        ))
-    } else {
-        Ok(worst)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transfer::{code_max, unit_to_code};
+    use crate::ycbcr::{Matrix, Quantizer};
+    use pm_protocol::color::Range;
+
+    fn rgb_codes(working_rgb: [f64; 3], bits: u8) -> [u32; 3] {
+        working_rgb.map(|v| unit_to_code(v, bits))
+    }
+
+    fn ideal_code(code8: u8, bits: u8) -> u32 {
+        let v = f64::from(code8) * code_max(bits) as f64 / 255.0;
+        libm::floor(v + 0.5) as u32
+    }
+
+    fn ycbcr_codes(working_rgb: [f64; 3], matrix: Matrix, quantizer: Quantizer) -> [u32; 3] {
+        let ycc = matrix.rgb_to_ycbcr(working_rgb);
+        [
+            quantizer.luma_code(ycc[0]),
+            quantizer.chroma_code(ycc[1]),
+            quantizer.chroma_code(ycc[2]),
+        ]
+    }
+
+    fn decode_ycbcr_to_rgb8(codes: [u32; 3], matrix: Matrix, quantizer: Quantizer) -> [u32; 3] {
+        let y = quantizer.luma_value(codes[0]);
+        let cb = quantizer.chroma_value(codes[1]);
+        let cr = quantizer.chroma_value(codes[2]);
+        matrix.ycbcr_to_rgb([y, cb, cr]).map(|v| unit_to_code(v, 8))
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SolidOutput {
+        SrgbPng8,
+        FullRangeRgb(u8),
+        LimitedYcbcr8,
+    }
+
+    const fn solid_tolerance(output: SolidOutput) -> u32 {
+        match output {
+            SolidOutput::SrgbPng8 => 0,
+            SolidOutput::FullRangeRgb(_) => 1,
+            SolidOutput::LimitedYcbcr8 => 2,
+        }
+    }
+
+    fn check_solid(rgb8: [u8; 3], output: SolidOutput) -> Result<u32, String> {
+        let working = rgb8.map(|c| f64::from(c) / 255.0);
+        let tolerance = solid_tolerance(output);
+        let diff = |a: u32, b: u32| a.abs_diff(b);
+        let worst = match output {
+            SolidOutput::SrgbPng8 => {
+                let codes = rgb_codes(working, 8);
+                (0..3)
+                    .map(|i| diff(codes[i], u32::from(rgb8[i])))
+                    .max()
+                    .unwrap()
+            }
+            SolidOutput::FullRangeRgb(bits) => {
+                let codes = rgb_codes(working, bits);
+                (0..3)
+                    .map(|i| diff(codes[i], ideal_code(rgb8[i], bits)))
+                    .max()
+                    .unwrap()
+            }
+            SolidOutput::LimitedYcbcr8 => {
+                let q = Quantizer::new(8, Range::Limited);
+                let codes = ycbcr_codes(working, Matrix::BT709, q);
+                if rgb8[0] == rgb8[1] && rgb8[1] == rgb8[2] && (codes[1] != 128 || codes[2] != 128)
+                {
+                    return Err(format!("grey {rgb8:?} is not neutral: {codes:?}"));
+                }
+                let back = decode_ycbcr_to_rgb8(codes, Matrix::BT709, q);
+                (0..3)
+                    .map(|i| diff(back[i], u32::from(rgb8[i])))
+                    .max()
+                    .unwrap()
+            }
+        };
+        if worst > tolerance {
+            Err(format!(
+                "{rgb8:?} through {output:?} differs by {worst} (allowed {tolerance})"
+            ))
+        } else {
+            Ok(worst)
+        }
+    }
 
     /// The parser before it read digits on the stack (a `Vec<u16>` copy),
     /// kept to prove the two agree.

@@ -178,15 +178,6 @@ mod native {
         assert!(m.carets(1).is_empty());
         assert!(!m.carets(2).is_empty());
         assert_eq!(m.units.characters[0].text, "a\u{301}");
-        for line in &m.lines {
-            for c in &line.caret {
-                let nearest = m
-                    .nearest_caret(c.x, (line.bounds.y0 + line.bounds.y1) / 2.0)
-                    .unwrap();
-                assert!((nearest.x - c.x).abs() < 1e-6);
-            }
-        }
-        assert!(m.nearest_caret(f64::NAN, 0.0).is_none());
         assert!(m.carets(100).is_empty());
     }
     #[test]
@@ -242,28 +233,6 @@ mod native {
             serde_json::from_str::<TextMeasurement>(&serde_json::to_string(&m).unwrap()).unwrap(),
             m
         );
-    }
-    #[cfg(feature = "ink")]
-    #[test]
-    fn font_ink_is_available_without_a_renderer_and_is_not_an_advance_box() {
-        let bytes = font();
-        let mut e = engine();
-        let d = content("j  ");
-        let m = measure_level2_with_ink(&mut e, &d, &[], |key| (key == "geist").then_some(&bytes))
-            .unwrap();
-        let InkBounds::Bounds(ink) = m.ink else {
-            panic!("visible font ink")
-        };
-        assert!(ink.width() > 0.0);
-        assert!(ink.height() > 0.0);
-        assert_ne!(ink, m.layout_bounds);
-        let blank =
-            measure_level2_with_ink(&mut e, &content("   "), &[], |_| Some(&bytes)).unwrap();
-        assert_eq!(blank.ink, InkBounds::Empty);
-        assert!(matches!(
-            measure_level2_with_ink(&mut e, &d, &[], |_| None),
-            Err(MeasureError::MissingFace(_))
-        ));
     }
 }
 

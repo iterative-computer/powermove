@@ -254,9 +254,6 @@ fn u8s(input: &EncoderInput, k: usize) -> &[u8] {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Bit depth
-// ---------------------------------------------------------------------------
 
 #[test]
 fn bit_depth_bar_ramps_through_prores_422_hq_and_16_bit_png() {
@@ -454,9 +451,6 @@ fn bit_depth_bar_ramps_through_prores_422_hq_and_16_bit_png() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// Alpha
-// ---------------------------------------------------------------------------
 
 /// The straight color of the alpha source at row `y`.
 fn alpha_color(y: u32, h: u32) -> [f64; 3] {
@@ -692,9 +686,6 @@ fn alpha_bar_hevc_alpha_psnr_matches_avfoundations_preset() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// SDR color
-// ---------------------------------------------------------------------------
 
 /// The chart: ColorChecker (sRGB D65 values), a grey scale, primaries and
 /// secondaries.
@@ -1077,9 +1068,6 @@ fn sdr_color_bar_chart_through_h264_hevc10_and_prores() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// Audio
-// ---------------------------------------------------------------------------
 
 /// A mono 32-bit float WAV at 48 kHz: a single full-scale click at sample 0.
 fn click_wav(path: &Path, seconds: f64) {

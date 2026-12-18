@@ -166,8 +166,6 @@ pub struct TargetPool {
     retained_checked_out_bytes: u64,
     retired: Vec<(u64, Option<Fence>)>,
     eviction_bytes: u64,
-    aged_out_bytes: u64,
-    playback_high_water: u64,
     /// Bytes held by targets in the pool and taken from it.
     live_bytes: u64,
     created: u64,
@@ -186,8 +184,6 @@ impl Default for TargetPool {
             retained_checked_out_bytes: 0,
             retired: Vec::new(),
             eviction_bytes: 0,
-            aged_out_bytes: 0,
-            playback_high_water: 0,
             live_bytes: 0,
             created: 0,
         }
@@ -246,7 +242,6 @@ impl TargetPool {
         let mut i = 0;
         while i < self.free.len() {
             if self.frame.wrapping_sub(self.free[i].2) > Self::MAX_IDLE_FRAMES {
-                self.aged_out_bytes += self.free[i].1.bytes();
                 self.evict(i);
             } else {
                 i += 1;
@@ -377,7 +372,6 @@ impl TargetPool {
                     .or_insert_with(|| (target.bytes(), None, true));
             }
         }
-        self.playback_high_water = self.playback_high_water.max(self.playback_charged());
         if self.retained.is_empty() && self.retired.iter().all(|(_, done)| done.is_some()) {
             return;
         }
@@ -404,25 +398,6 @@ impl TargetPool {
             .filter(|(_, done)| !complete(done))
             .map(|(bytes, _)| *bytes)
             .sum()
-    }
-
-    fn playback_charged(&self) -> u64 {
-        self.retained
-            .values()
-            .map(|(bytes, _, _)| *bytes)
-            .sum::<u64>()
-            + self.retired_bytes()
-    }
-
-    /// Assigned, charged, high-water, evicted and aged-out nominal pool bytes.
-    pub fn playback_stats(&self) -> (u64, u64, u64, u64, u64) {
-        (
-            self.playback_budget,
-            self.playback_charged(),
-            self.playback_high_water,
-            self.eviction_bytes,
-            self.aged_out_bytes,
-        )
     }
 
     fn push_free(&mut self, target: Target) {

@@ -968,7 +968,6 @@ pub fn dispatch_local_control(
             Ok(crate::json_value(&updated))
         }
 
-        // --- Timeline chrome (headless keeps a full TimelineChromeState mirror) ---
         "chrome.timeline.get" => {
             cp.timeline_chrome = TimelineChromeState::from_override(&cp.editor.chrome.timeline);
             Ok(json!(cp.timeline_chrome))
@@ -986,7 +985,6 @@ pub fn dispatch_local_control(
             Ok(json!(cp.timeline_chrome))
         }
 
-        // --- Shared pure control plane (layout, workspace, theme, chrome, keymap, controls) ---
         op if EditorControlPlane::handles_op(op) => cp
             .editor
             .execute(
@@ -998,7 +996,6 @@ pub fn dispatch_local_control(
             .map(|out| out.value)
             .map_err(Error::invalid),
 
-        // --- Viewport ---
         "viewport.get" => Ok(json!(cp.viewport)),
         "viewport.set" => {
             let p = args.get("patch").unwrap_or(args);
@@ -1063,7 +1060,6 @@ pub fn dispatch_local_control(
             Ok(json!(cp.viewport))
         }
 
-        // --- TimelineUi ---
         "timelineUi.get" => {
             cp.timeline_ui.columns = cp.editor.chrome.timeline.columns.clone()
                 .unwrap_or_else(|| TimelineUiState::default().columns);
@@ -1143,11 +1139,9 @@ pub fn dispatch_local_control(
             Ok(json!(cp.timeline_ui))
         }
 
-        // --- Fonts ---
         "fonts.list" => Ok(json!(list_system_fonts())),
         "fonts.measure" => measure_font(args),
 
-        // --- Extended Panels ---
         "panels.slots" => {
             let slots: Vec<Value> = BUILTIN_SLOTS
                 .iter()
@@ -1269,7 +1263,6 @@ pub fn dispatch_local_control(
             }))
         }
 
-        // --- Agent Tools (extension-registered commands/tools) ---
         "agentTools.list" => Ok(json!([])),
         "agentTools.call" => {
             let name = req_str_any(args, &["name", "command", "id"])?;

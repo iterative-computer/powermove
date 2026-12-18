@@ -38,6 +38,7 @@ impl PanelDocument {
 
     /// The realm's fallback root placement is replaced by the native slot
     /// before paint. Its hide/show notifications do not change the bitmap.
+    #[cfg(test)]
     pub(crate) fn changes_paint(&self, batch: &Batch) -> bool {
         self.session.as_ref() != Some(&batch.session)
             || batch.ops.iter().any(|op| self.op_changes_paint(op))

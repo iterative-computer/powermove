@@ -529,7 +529,6 @@ pub fn examine(
             t.duration(expected.frames)
         ));
     }
-    // Audio.
     let audio = movie.track(b"soun").map(|a| {
         let entry = a.audio.clone();
         let presented = match a.edits.iter().find(|e| e.media_time >= 0) {
@@ -599,7 +598,6 @@ pub fn examine(
             }
         }
     }
-    // Timecode.
     let timecode = movie
         .track(b"tmcd")
         .and_then(|tc| tc.tmcd.clone())

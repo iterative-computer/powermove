@@ -18,22 +18,19 @@ use pm_color::ycbcr::Matrix;
 use pm_gpu::decode_in::deinterlace::{CodeSpace, Deinterlacer, FieldPass};
 use pm_gpu::decode_in::{DecodeImporter, ImportedFrame, Normalized};
 use pm_gpu::{Target, working_format};
-use pm_media::clip::ClipTiming;
 use pm_media::decode::scrub::{ScrubStats, ViewerDecode, Want};
 use pm_media::decode::service::{
     DecodeService, MediaLease, MediaSource, MediaUsage, ServiceConfig,
 };
-use pm_media::frame::DecodedFrame;
 use pm_media::interpret::{Interpretation, ToneMap, resolve_video};
 use pm_media::pool::FramePool;
 use pm_media::probe::color::{ContentLight, HdrFormat, MasteringDisplay};
-use pm_media::probe::{FieldOrder, VideoProbe};
+use pm_media::probe::VideoProbe;
 use pm_media::vt::DecodePurpose;
 use pm_protocol::color::{
     AlphaMode, ChromaSiting, ColorDescription, MatrixCoefficients, Precision, Primaries, Transfer,
     WorkingEncoding,
 };
-use pm_protocol::common::Ticks;
 
 use crate::capability::Feature;
 use crate::footage::{Geometry, Orient, Pick, Timing};
@@ -948,26 +945,6 @@ fn video_probe_drawable(video: Option<&VideoProbe>, interp: &Interpretation) -> 
     Ok(())
 }
 
-/// What a source monitor can't show from the decoded planes alone: fields,
-/// pixel aspect, a cropped aperture, HDR light or wide-gamut primaries.
-fn needs_engine_conversion(src: &MediaSource) -> bool {
-    let Some(v) = src.probe.video.as_ref() else {
-        return true;
-    };
-    let cropped = v.clean_aperture.is_some_and(|c| {
-        c.width != f64::from(v.width)
-            || c.height != f64::from(v.height)
-            || c.horizontal_offset != 0.0
-            || c.vertical_offset != 0.0
-    });
-    matches!(
-        v.fields.order,
-        FieldOrder::TopFirst | FieldOrder::BottomFirst
-    ) || v.pixel_aspect.0 != v.pixel_aspect.1
-        || cropped
-        || is_hdr_signal(src.color.transfer)
-}
-
 /// How a video frame's code values become colour: the probe's reading
 /// ([`pm_media::probe::color::video_reading`], the table the source monitor
 /// shares), Interpret Footage's overrides, or the host's per-file override.
@@ -1452,9 +1429,6 @@ pub struct MediaCache {
     /// Display frames decode on workers (docs/engine/scrub.md); export
     /// frames decode here, on the caller's thread.
     viewer: ViewerDecode,
-    /// Interactive source frames use exact Export-purpose decode on a warm
-    /// worker. Batch jobs continue to decode on their caller's thread.
-    source_viewer: ViewerDecode,
     /// Scrub frames: a video whose exact frame is not decoded yet shows
     /// the nearest decoded frame while it decodes ([`Want::Scrub`]).
     pub scrub: bool,
@@ -1559,7 +1533,6 @@ impl MediaCache {
         MediaCache {
             pool: FramePool::new(8 << 20),
             viewer: ViewerDecode::new(service.clone()),
-            source_viewer: ViewerDecode::with_purpose(service.clone(), DecodePurpose::Export),
             service,
             lease: Mutex::new(MediaLease {
                 frame_cache: DEFAULT_FRAME_CACHE,
@@ -1988,7 +1961,6 @@ impl MediaCache {
                 // Replaced on disk: drop the stale index and frames.
                 if let Some((_, old)) = self.sources.remove(path) {
                     self.viewer.release(Some(old.id));
-                    self.source_viewer.release(Some(old.id));
                     self.service.release(None, Some(old.id));
                 }
                 self.frames.retain(|k, _| k.path != path);
@@ -2066,13 +2038,11 @@ impl MediaCache {
             interpret,
             Some(composition),
             sequence,
-            false,
         )
     }
 
     /// Source-only conversion has no composition cadence: select all source
-    /// fields. Interactive requests keep the exact Export worker warm;
-    /// admitted job batches decode directly without worker look-ahead.
+    /// fields.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn source_video(
         &mut self,
@@ -2087,7 +2057,6 @@ impl MediaCache {
         precision: Precision,
         interpret: Option<&Interpretation>,
         sequence: bool,
-        exact_worker: bool,
     ) -> Result<Option<Target>, MediaFailure> {
         self.video_inner(
             device,
@@ -2103,43 +2072,7 @@ impl MediaCache {
             interpret,
             None,
             sequence,
-            exact_worker,
         )
-    }
-
-    /// The original decoded code planes for the source monitor's video
-    /// presenter, from the exact Export worker shared with RGBA source
-    /// frames. Composition decode is unaffected. `None` when the source needs
-    /// the engine's own conversion instead (`presentable` refuses it, or it
-    /// needs more than a matrix and tags: rotation, fields, pixel aspect,
-    /// cropping, HDR or wide gamut).
-    pub(crate) fn source_exact_decoded(
-        &mut self,
-        path: &Path,
-        time: Ticks,
-        clip: ClipTiming,
-        presentable: impl FnOnce(&MediaSource) -> bool,
-    ) -> Result<Option<(Arc<MediaSource>, DecodedFrame)>, MediaFailure> {
-        let source = self.source(path)?;
-        // What the engine cannot draw at all fails as composition would.
-        video_drawable(&source, &Interpretation::default())
-            .map_err(|m| MediaFailure::Unsupported(Feature::Media(m)))?;
-        if needs_engine_conversion(&source) || !presentable(&source) {
-            return Ok(None);
-        }
-        let frame = source
-            .select_as(clip, time.get())
-            .ok_or_else(|| MediaFailure::Failed("No source frame at this time".into()))?;
-        let fetched = self
-            .source_viewer
-            .fetch(&source, 0, frame, Want::Exact)
-            .map_err(|e| MediaFailure::Failed(e.to_string()))?;
-        if !fetched.exact || fetched.shown != frame {
-            return Err(MediaFailure::Failed(
-                "The source decoder returned a non-exact frame".into(),
-            ));
-        }
-        Ok(Some((source, fetched.frame)))
     }
 
     fn cached_video_frame(&mut self, key: &FrameKey) -> Option<Target> {
@@ -2192,10 +2125,9 @@ impl MediaCache {
         interpret: Option<&Interpretation>,
         composition: Option<pm_time::Rate>,
         sequence: bool,
-        source_exact: bool,
     ) -> Result<Option<Target>, MediaFailure> {
         let src = self.source(path)?;
-        if !export && !source_exact {
+        if !export {
             if self.playback.is_some() {
                 self.service.note_active_display(src.id, instance);
             } else {
@@ -2241,7 +2173,6 @@ impl MediaCache {
         };
         let preview = if self.preview_video
             && !export
-            && !source_exact
             && Geometry::of(&reading, (v.width, v.height)).is_identity()
             && !timing.deinterlaced()
         {
@@ -2289,13 +2220,7 @@ impl MediaCache {
                 .message(),
             )
         };
-        let (n, frame, fields) = if source_exact && !deinterlaced {
-            let fetched = self
-                .source_viewer
-                .fetch(&src, instance, n, Want::Exact)
-                .map_err(|e| damaged(&e))?;
-            (n, fetched.frame, None)
-        } else if export || deinterlaced {
+        let (n, frame, fields) = if export || deinterlaced {
             let purpose = if export {
                 DecodePurpose::Export
             } else {
@@ -2519,11 +2444,6 @@ impl MediaCache {
         );
         self.recount();
         Ok(Some(target))
-    }
-
-    /// Whether a per-file colour override ([`Self::interpret`]) reads `path`.
-    pub(crate) fn overrides_color(&self, path: &Path) -> bool {
-        self.interpretations.contains_key(path)
     }
 
     /// Reads `path` with `color` instead of the probe's interpretation (or
@@ -2769,12 +2689,6 @@ impl MediaCache {
         self.viewer.stats()
     }
 
-    /// Exact Export-purpose source decoder counters, separate from the
-    /// composition viewer and its Display-purpose cache.
-    pub fn source_scrub_stats(&self) -> ScrubStats {
-        self.source_viewer.stats()
-    }
-
     /// Applies the renderer's shares of the engine's lease to its decode
     /// service. The frame cache stays within its maximum; warm decoder
     /// references can borrow its unused capacity within the same combined
@@ -2990,7 +2904,6 @@ impl MediaCache {
         self.video_seen.clear();
         self.service.set_active_display([]);
         self.viewer.release(None);
-        self.source_viewer.release(None);
         if keep.is_empty() {
             self.service.release(None, None);
         }
@@ -3048,12 +2961,10 @@ impl MediaCache {
             self.source_seen.remove(&path);
             if let Some((_, source)) = self.sources.get(&path) {
                 self.viewer.release(Some(source.id));
-                self.source_viewer.release(Some(source.id));
                 self.service.release(None, Some(source.id));
             }
         }
         self.viewer.prune();
-        self.source_viewer.prune();
     }
 
     /// After a render's commands are submitted: releases CoreVideo texture

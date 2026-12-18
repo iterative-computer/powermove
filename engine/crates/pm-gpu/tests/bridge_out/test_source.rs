@@ -331,8 +331,8 @@ impl TestSource {
     }
 }
 
-// --- Camera math (column-major; wgpu clip space, z in 0..1) -----------------
 
+// Camera math (column-major; wgpu clip space, z in 0..1)
 type M4 = [[f64; 4]; 4];
 
 fn columns(m: &Mat4) -> M4 {

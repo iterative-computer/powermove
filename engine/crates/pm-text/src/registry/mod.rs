@@ -357,30 +357,6 @@ pub fn web_synthesis(face: &ProjectDescriptors, desc: &FontDesc) -> (bool, bool)
     (bold, italic)
 }
 
-/// One installed or project family, for the font picker and the
-/// `fontFamilies` IPC.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FamilyInfo {
-    pub name: String,
-    pub styles: Vec<StyleInfo>,
-    /// Any face has an `fvar` table.
-    pub variable: bool,
-    /// A project font rather than an installed one.
-    pub project: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StyleInfo {
-    /// The face's style name ("Bold Italic").
-    pub name: String,
-    pub postscript_name: String,
-    /// CSS weight (100..900).
-    pub weight: f32,
-    pub italic: bool,
-}
-
 /// A face of a family as a font source (`blob`, `index`) the registry
 /// serves full or as a subset.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

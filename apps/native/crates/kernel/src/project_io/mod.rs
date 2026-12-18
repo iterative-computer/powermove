@@ -29,13 +29,11 @@
 //! Always writes PMV4, the format and layout of the old `ProjectSave`; see
 //! the [`save`] module for the algorithm and guarantees.
 
-pub mod autosave;
 pub(crate) mod base64;
 mod durable;
 mod envelope;
 #[cfg(test)]
 mod main_delta_tests;
-pub mod media_jobs;
 pub mod save;
 mod transaction;
 

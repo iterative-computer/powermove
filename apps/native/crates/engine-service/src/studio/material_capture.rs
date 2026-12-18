@@ -499,8 +499,7 @@ impl DocumentSource {
                     &fonts.health,
                 ))));
             } else {
-                renderer
-                    .set_text_fonts(self.capture_font_factory.as_ref().map(|factory| factory()));
+                renderer.set_text_fonts(None);
             }
             renderer.set_document_effects(
                 &self.snapshot.document,

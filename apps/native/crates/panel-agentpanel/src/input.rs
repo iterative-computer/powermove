@@ -120,9 +120,6 @@ pub fn composer(key: &Key, context: ComposerContext) -> Route {
     }
     route(Intent::NativeText, false)
 }
-pub fn question_submits(key: &Key) -> bool {
-    key.name == "Enter" && !key.shift && !key.composing && !key.code_229
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlashAction {
@@ -369,15 +366,4 @@ impl SlashMenu {
             (self.index.min(count - 1) as i64 + i64::from(delta)).rem_euclid(count as i64) as usize
         };
     }
-}
-
-/// Tagged K003/K004 are loose-modifier chords: added Alt/Cmd/Ctrl still match;
-/// fields and autorepeat do not. Registry arbitration stays with the host.
-pub fn agent_shortcut(key: &Key, in_field: bool) -> bool {
-    !in_field
-        && !key.repeat
-        && !key.composing
-        && key.primary()
-        && key.shift
-        && key.name.eq_ignore_ascii_case("k")
 }

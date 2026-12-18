@@ -377,11 +377,7 @@ fn unix_seconds(iso: &str) -> Option<u64> {
     let seconds = t.next()?? * 3600 + t.next()?? * 60 + t.next()??;
     u64::try_from(day).ok().map(|d| d * 86_400 + seconds)
 }
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use pm_kernel::locks::now_ms;
 
 /// How long a registry request may take.
 const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);

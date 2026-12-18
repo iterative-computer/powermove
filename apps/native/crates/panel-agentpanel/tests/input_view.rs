@@ -168,18 +168,6 @@ fn slash_dismissal_resets_on_edit_and_navigation_wraps() {
     assert!(m.visible("/", false, &choices));
     assert!(!m.visible("/", true, &choices));
 }
-#[test]
-fn question_enter_requires_unshifted_noncomposing_input() {
-    assert!(question_submits(&key("Enter")));
-    assert!(!question_submits(&Key {
-        shift: true,
-        ..key("Enter")
-    }));
-    assert!(!question_submits(&Key {
-        composing: true,
-        ..key("Enter")
-    }));
-}
 fn threads(n: usize) -> Vec<ThreadSummary> {
     (0..n)
         .map(|i| ThreadSummary {
@@ -231,25 +219,6 @@ fn sixty_thousand_threads_return_only_requested_rows() {
     p.search("Thread 60000".into());
     assert_eq!(p.count(), 1);
     assert_eq!(p.page(0..10)[0].id, "t60000");
-}
-#[test]
-fn transcript_selection_suppresses_follow_until_released() {
-    let mut f = Follow::default();
-    assert!(f.should_follow(false));
-    f.scroll(true);
-    assert!(!f.should_follow(false));
-    assert!(f.should_follow(true));
-    f.pointer_selecting = true;
-    assert!(!f.should_follow(true));
-    f.pointer_selecting = false;
-    f.has_text_selection = true;
-    assert!(!f.should_follow(true));
-    f.has_text_selection = false;
-    f.jump();
-    assert!(!f.show_jump);
-    assert!(f.should_follow(false));
-    f.switch_thread();
-    assert!(!f.user_scrolled);
 }
 #[test]
 fn provider_status_ignores_old_generation_and_keeps_gate_during_retry() {

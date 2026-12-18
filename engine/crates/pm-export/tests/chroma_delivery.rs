@@ -559,9 +559,7 @@ fn untouched_420_footage_keeps_its_chroma_and_a_moved_clip_is_filtered() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------------------------------------------------------------------------
 // One chroma decimation for each continuous piece of picture
-// ---------------------------------------------------------------------------
 
 /// A source clip written by the exporter: `picture(x, y)` in every frame
 /// (intra-coded, so every frame decodes to the same values).
@@ -889,9 +887,7 @@ fn an_untouched_clip_keeps_its_chroma_up_to_a_cut_to_a_touched_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------------------------------------------------------------------------
 // The same composition frames, whatever range is exported
-// ---------------------------------------------------------------------------
 
 /// The encoder inputs of composition frames `range` (of the eight-frame
 /// test composition) exported to ProRes 422 HQ.
@@ -1041,9 +1037,7 @@ fn a_work_area_inside_untouched_footage_keeps_its_chroma() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------------------------------------------------------------------------
 // The inverse only when delivery leaves the footage's colour as it is
-// ---------------------------------------------------------------------------
 
 /// The largest difference between two encoder inputs' samples, in the
 /// format's own codes, and whether every sample is equal.

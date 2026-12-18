@@ -6,7 +6,6 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-mod chrome;
 mod footage;
 #[cfg(test)]
 mod image_budget_tests;
@@ -15,7 +14,6 @@ pub(crate) mod media_prepare;
 mod material_capture;
 pub use material_capture::{MaterialCaptureRequest,MaterialPixels,MaterialCaptureStats};
 mod source;
-mod source_video;
 pub use footage::FrameFootage;
 #[cfg(test)]
 mod still_wait_tests;
@@ -1378,26 +1376,6 @@ impl Renderer {
             .collect(&self.device, &self.queue, true);
     }
 
-    /// [`Self::wait_idle`] for the commands up to `index` only: later
-    /// submissions (the next export frame) keep running. Completed frames
-    /// are judged as far as their timestamps allow; a later wait or
-    /// `wait_idle` judges the rest.
-    pub fn wait_submission(&mut self, index: wgpu::SubmissionIndex) {
-        loop {
-            let done = self.device.poll(wgpu::PollType::Wait {
-                submission_index: Some(index.clone()),
-                timeout: Some(std::time::Duration::from_millis(100)),
-            });
-            match done {
-                Err(wgpu::PollError::Timeout) => self.watchdog_watch(),
-                _ => break,
-            }
-        }
-        self.effects
-            .watchdog
-            .collect(&self.device, &self.queue, false);
-    }
-
     /// Draws the following frames in time slices (`crate::slices`): a
     /// renderer drawing behind interactive ones never holds the GPU for
     /// longer than a slice, and gives way when its gate says so. `None`:
@@ -1450,15 +1428,6 @@ impl Renderer {
         self.clear_draw_reuse();
         self.text.set_fonts(fonts);
         self.text_gpu.clear();
-    }
-
-    /// The window the next frames are drawn for: text measures with that
-    /// renderer's font cache seeds (`text::served::SeedScope`).
-    pub fn set_text_seed_scope(&mut self, scope: crate::text::served::SeedScope) {
-        if let Some(fonts) = self.text.fonts.as_deref_mut() {
-            fonts.set_seed_scope(scope);
-        }
-        self.clear_draw_reuse();
     }
 
     /// Text layout and rendering state (profiles, the captions switch).
@@ -1523,11 +1492,6 @@ impl Renderer {
             + self
                 .pyramids
                 .orphaned_bytes(|texture| self.media.holds_image(texture))
-    }
-
-    /// Nominal texel bytes of still and converted-video textures.
-    pub fn media_texture_bytes(&self) -> u64 {
-        self.media.bytes
     }
 
     pub fn image_cache_bytes(&self) -> u64 {
@@ -1609,12 +1573,6 @@ impl Renderer {
         }
     }
 
-    /// Bytes the pooled targets, kept pyramids and kept bindings hold now
-    /// (bindings with their compatibility uploads).
-    pub fn target_store_bytes(&self) -> (u64, u64, u64) {
-        (self.target_pool_bytes(), self.pyramids.bytes(), self.binding_cache_bytes())
-    }
-
     /// Visible play shares a 128 MiB ceiling across both kinds of retention.
     /// Charge the whole playback pool, even if the ordinary pool was empty.
     pub fn set_playback_retention(&mut self, pool: u64, shader: u64) {
@@ -1639,11 +1597,6 @@ impl Renderer {
     /// Hits, admissions, skipped admissions and evictions.
     pub fn shader_output_cache_stats(&self) -> (u64, u64, u64, u64) {
         self.shaders.output.stats()
-    }
-
-    /// Assigned, charged, high-water, evicted and aged-out pool bytes.
-    pub fn playback_pool_stats(&self) -> (u64, u64, u64, u64, u64) {
-        self.pool.playback_stats()
     }
 
     pub fn retired_playback_target_bytes(&self) -> u64 {
@@ -1836,11 +1789,6 @@ impl Renderer {
     /// Counters of the display decode workers.
     pub fn scrub_stats(&self) -> pm_media::decode::scrub::ScrubStats {
         self.media.scrub_stats()
-    }
-
-    /// Exact Export-purpose source decoder counters.
-    pub fn source_scrub_stats(&self) -> pm_media::decode::scrub::ScrubStats {
-        self.media.source_scrub_stats()
     }
 
     /// Applies this renderer's shares of the engine's lease to its decode

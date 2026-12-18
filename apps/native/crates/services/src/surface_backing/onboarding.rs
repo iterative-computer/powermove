@@ -2,7 +2,7 @@
 use super::{Ticket, invalid, stale, ticket, unavailable};
 use crate::{Result, ServiceErrorCode};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -90,16 +90,6 @@ pub enum Step {
     Starting,
     Complete,
 }
-pub trait OnboardingHost {
-    fn create_editor(&mut self) -> Result<()>;
-    fn timeline(&mut self, timeline: Timeline) -> Result<()>;
-    fn agent(&mut self, agent: &Agent) -> Result<()>;
-    fn import_workspace(&mut self) -> Result<()>;
-    /// Durable marker; preserves prior generations through the native storage service.
-    fn completed(&mut self, record: &Value) -> Result<()>;
-    /// Download is owned by the shared model service and outlives this flow.
-    fn download_transcription(&mut self, model_id: &str) -> Result<()>;
-}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Begin {
     pub ticket: Ticket,
@@ -109,38 +99,6 @@ pub struct Begin {
 pub struct Completion {
     pub warnings: Vec<ServiceErrorCode>,
     pub marker_written: bool,
-}
-pub fn execute(host: &mut impl OnboardingHost, begin: &Begin) -> Result<Completion> {
-    host.create_editor()?;
-    let mut warnings = Vec::new();
-    if let Err(e) = host.timeline(begin.choice.timeline) {
-        warnings.push(e.code);
-    }
-    if let Some(agent) = &begin.choice.agent
-        && let Err(e) = host.agent(agent)
-    {
-        warnings.push(e.code);
-    }
-    // Agent choice is applied before import; import failure leaves flow retryable.
-    if begin.choice.import_after_effects {
-        host.import_workspace()?;
-    }
-    let mut record = begin.choice.raw.clone();
-    record
-        .as_object_mut()
-        .ok_or_else(|| invalid("invalid completion record"))?
-        .insert("version".into(), json!(1));
-    let marker_written = match host.completed(&record) {
-        Ok(()) => true,
-        Err(e) => {
-            warnings.push(e.code);
-            false
-        }
-    };
-    Ok(Completion {
-        warnings,
-        marker_written,
-    })
 }
 pub struct Onboarding {
     pub step: Step,
@@ -227,16 +185,5 @@ impl Onboarding {
         }
         self.step = Step::Animation;
         Ok(())
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ImportHandoff {
-    pub thread_id: String,
-    pub original_draft: String,
-}
-impl ImportHandoff {
-    /// Original TS guards: same app thread, unchanged exact draft, not running.
-    pub fn may_resume(&self, thread_id: &str, context: &str, draft: &str, running: bool) -> bool {
-        thread_id == self.thread_id && context == "app" && draft == self.original_draft && !running
     }
 }

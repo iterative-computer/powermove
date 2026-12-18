@@ -760,7 +760,6 @@ pub(crate) fn to_canonical_without_key_ids(mut project: pm_model::Value) -> pm_m
     }
 }
 
-// ── keys stored without ids ────────────────────────────────────────────────
 //
 // v1.2.0 stores a shape path's vertex keys without the `i` every other key
 // has. When a project is read, such a key is given an id derived from its

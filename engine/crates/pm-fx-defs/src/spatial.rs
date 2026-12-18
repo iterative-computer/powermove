@@ -41,24 +41,6 @@ pub fn grid_size(columns: f64, rows: f64, max_size: u32) -> Result<[u32; 2], Cat
     }))
 }
 
-/// Incremental mip allocation (base surface is already charged).
-pub fn mip_bytes(width: u32, height: u32, depth: u8, levels: u32) -> Result<u64, CatalogError> {
-    if !matches!(depth, 8 | 16 | 32) || width == 0 || height == 0 || levels > 31 {
-        return Err(CatalogError("invalid mip allocation".into()));
-    }
-    let mut bytes = 0_u64;
-    for level in 1..=levels {
-        let w = u64::from((width >> level).max(1));
-        let h = u64::from((height >> level).max(1));
-        bytes = w
-            .checked_mul(h)
-            .and_then(|n| n.checked_mul(u64::from(depth / 2)))
-            .and_then(|n| bytes.checked_add(n))
-            .ok_or_else(|| CatalogError("mip allocation overflow".into()))?;
-    }
-    Ok(bytes)
-}
-
 /// Layer-local kernels measure affine basis lengths in output pixels. Source
 /// owners use an identity world matrix before transform and opacity.
 pub fn kernel_scale(world: Option<[f64; 6]>, scale: [f64; 2]) -> [f64; 2] {

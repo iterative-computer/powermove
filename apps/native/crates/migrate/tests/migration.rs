@@ -329,14 +329,6 @@ fn large_blob_streaming_throughput() {
     );
 }
 #[test]
-fn asset_discovery_walks_packed_history_and_take_values_without_rewriting() {
-    let value = serde_json::json!({"records":[{"patch":{"value":{"id":"history-asset","storageKey":"old","playbackProxy":true}}}],"takes":[{"assets":[{"id":"take-asset","fingerprint":"legacy"}]}]});
-    let before = value.clone();
-    assert_eq!(migration::discover_assets(&value).len(), 2);
-    assert_eq!(value, before);
-}
-
-#[test]
 fn migration_refuses_source_destinations_before_any_write_and_detects_lost_keys() {
     let t = tempdir().unwrap();
     let s = fixture_snapshot(t.path());

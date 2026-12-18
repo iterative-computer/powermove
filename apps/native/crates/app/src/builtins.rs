@@ -5772,6 +5772,7 @@ impl Controller {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn dispatch_ext_editor_control_plane(
     shell: &Entity<pm_shell::view::Editor>,
     operation: &str,
@@ -6032,17 +6033,6 @@ pub(crate) fn is_control_plane_ext_op(op: &str) -> bool {
         || op.starts_with("ext.keymap.")
         || op.starts_with("ext.panels.")
         || op.starts_with("ext.controls.")
-}
-
-pub(crate) fn ensure_mutable_panel(panel_id: &str) -> Result<&str, String> {
-    let trimmed = panel_id.trim();
-    if trimmed.is_empty() {
-        return Err("Panel id cannot be empty".into());
-    }
-    if pm_builtins::is_protected_surface(trimmed) {
-        return Err("settings panel is protected and cannot be modified by extensions".into());
-    }
-    Ok(trimmed)
 }
 
 #[cfg(test)]
@@ -8227,7 +8217,7 @@ mod agent_environment_tests {
 
 #[cfg(test)]
 mod control_plane_bridge_tests {
-    use super::{ensure_mutable_panel, inspector_section_slot_order, is_control_plane_ext_op, parse_toolbar_override};
+    use super::{inspector_section_slot_order, is_control_plane_ext_op, parse_toolbar_override};
     use serde_json::json;
 
     #[test]
@@ -8261,9 +8251,9 @@ mod control_plane_bridge_tests {
 
     #[test]
     fn control_plane_bridge_protects_settings_and_parses_toolbar_aliases() {
-        assert!(ensure_mutable_panel("settings").is_err());
-        assert!(ensure_mutable_panel("SETTINGS").is_err());
-        assert_eq!(ensure_mutable_panel("inspector").unwrap(), "inspector");
+        assert!(pm_builtins::is_protected_surface("settings"));
+        assert!(pm_builtins::is_protected_surface("SETTINGS"));
+        assert!(!pm_builtins::is_protected_surface("inspector"));
 
         assert!(
             parse_toolbar_override(&json!({ "hidden": ["settings"] })).is_err(),

@@ -132,7 +132,6 @@ fn add_glow(id: &str) -> AddEffect {
     }
 }
 
-// ── effects ─────────────────────────────────────────────────────────────────
 
 #[test]
 fn effects_are_built_from_their_definition_and_edited() {
@@ -410,7 +409,6 @@ fn audio_effects_live_in_the_audio_chain() {
     );
 }
 
-// ── compositions ────────────────────────────────────────────────────────────
 
 #[test]
 fn set_composition_clamps_like_the_old_command() {
@@ -672,7 +670,6 @@ fn scene_parameters_and_markers() {
     assert_eq!(e.to_string(), "Marker not found");
 }
 
-// ── content, text, media ────────────────────────────────────────────────────
 
 #[test]
 fn set_content_merges_keys_animated_fields_and_guards_audio() {

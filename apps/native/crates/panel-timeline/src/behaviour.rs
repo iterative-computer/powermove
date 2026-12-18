@@ -4,7 +4,6 @@ use crate::{
     interaction::{finite, frame},
 };
 use pm_kernel::commands::{
-    captions::CaptionEdit,
     keyframes::{KeyframeSpec, ReplaceKeyframes},
     layers::LayerPatch,
     properties::SetProperty,
@@ -14,49 +13,6 @@ use pm_kernel::{
 };
 use pm_model::{Map, Value};
 use std::collections::HashSet;
-
-#[derive(Clone, Copy, Debug)]
-pub struct NumericMetadata {
-    pub step: f64,
-    pub min: f64,
-    pub max: f64,
-}
-impl Default for NumericMetadata {
-    fn default() -> Self {
-        Self {
-            step: 0.1,
-            min: f64::NEG_INFINITY,
-            max: f64::INFINITY,
-        }
-    }
-}
-/// property-values.ts:55–60. `delta` is a logical field drag delta from the host.
-pub fn dragged_value(
-    start: f64,
-    delta: f64,
-    meta: NumericMetadata,
-    fine: bool,
-    fast: bool,
-) -> Result<f64, ModelError> {
-    finite(start)?;
-    finite(delta)?;
-    finite(meta.step)?;
-    if meta.min.is_nan() || meta.max.is_nan() || meta.min > meta.max {
-        return Err(ModelError::InvalidNumber);
-    }
-    let result = start
-        + delta
-            * meta.step
-            * if fine {
-                0.1
-            } else if fast {
-                10.
-            } else {
-                1.
-            };
-    finite(result)?;
-    Ok(((result * 1e6 + 0.5).floor() / 1e6).clamp(meta.min, meta.max))
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimeViewport {
@@ -1248,29 +1204,6 @@ impl TimelineModel {
         }
         Ok(Plan::edit(commands, self.index.revision))
     }
-    /// Produces the typed caption request.
-    pub fn caption_edit(&self, layer: &str, edit: CaptionEdit) -> Result<Plan, ModelError> {
-        let l = self
-            .index
-            .layer(layer)
-            .ok_or_else(|| ModelError::UnknownId(layer.into()))?;
-        if l.kind != "captions" {
-            return Err(ModelError::UnknownId(layer.into()));
-        }
-        if l.effectively_locked {
-            return Err(ModelError::Locked(layer.into()));
-        }
-        Ok(Plan::edit(
-            vec![
-                pm_kernel::CaptionCommand::Edit {
-                    layer_id: layer.into(),
-                    edit,
-                }
-                .into(),
-            ],
-            self.index.revision,
-        ))
-    }
 }
 
 /// Pure text-animator drag arithmetic, text-stagger.ts:103–113.
@@ -1374,13 +1307,6 @@ pub fn unique_ids(ids: impl IntoIterator<Item = String>) -> Vec<String> {
         .collect()
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum TrackHeaderAction {
-    Select,
-    Lock,
-    Visible,
-    Disclosure,
-}
 impl TimelineModel {
     /// Tracks use modifier toggles, unlike Layers' Shift range (track-view.ts:665).
     pub fn select_track_layer(
@@ -1415,92 +1341,6 @@ impl TimelineModel {
             ],
             drag,
         ))
-    }
-    pub fn track_header(
-        &mut self,
-        area: crate::tracks::Area,
-        lane: usize,
-        action: TrackHeaderAction,
-    ) -> Plan {
-        let layout = self.track_layout();
-        let ids: Vec<_> = layout
-            .items
-            .iter()
-            .filter(|i| i.area == area && i.lane == lane)
-            .map(|i| i.id.clone())
-            .collect();
-        if ids.is_empty() {
-            return Plan::default();
-        }
-        match action {
-            TrackHeaderAction::Select => {
-                self.key_selection_active = false;
-                Plan {
-                    calls: vec![
-                        pm_kernel::SelectionCall::Layers { ids, add: false }
-                            .user()
-                            .into(),
-                    ],
-                    ..Default::default()
-                }
-            }
-            TrackHeaderAction::Lock | TrackHeaderAction::Visible => {
-                let state = if matches!(action, TrackHeaderAction::Lock) {
-                    ids.iter().all(|id| self.index.layer(id).unwrap().locked)
-                } else {
-                    ids.iter().any(|id| self.index.layer(id).unwrap().visible)
-                };
-                let commands = ids
-                    .into_iter()
-                    .map(|id| {
-                        LayerCommand::Set {
-                            layer_id: id,
-                            patch: if matches!(action, TrackHeaderAction::Lock) {
-                                LayerPatch {
-                                    locked: Some(!state),
-                                    ..Default::default()
-                                }
-                            } else {
-                                LayerPatch {
-                                    visible: Some(!state),
-                                    ..Default::default()
-                                }
-                            },
-                        }
-                        .into()
-                    })
-                    .collect();
-                Plan::edit(commands, self.index.revision)
-            }
-            TrackHeaderAction::Disclosure => {
-                let ids: Vec<_> = ids
-                    .into_iter()
-                    .filter(|id| {
-                        self.index.layer(id).unwrap().kind != "group"
-                            && self
-                                .index
-                                .layer(id)
-                                .unwrap()
-                                .channels()
-                                .iter()
-                                .any(|c| !c.keys.is_empty())
-                    })
-                    .collect();
-                let open = !ids.iter().any(|id| {
-                    !self
-                        .reveal
-                        .layers
-                        .get(id)
-                        .map(|d| d.collapsed)
-                        .unwrap_or(self.index.layer(id).unwrap().collapsed)
-                });
-                for id in ids {
-                    self.reveal.layers.entry(id).or_default().collapsed = !open;
-                }
-                self.rebuild_rows();
-                Plan::default()
-            }
-        }
     }
 }
 
@@ -1710,40 +1550,6 @@ impl TimelineModel {
         }
         Ok(ops)
     }
-    /// Track stack and preferences commit together using the kernel's native
-    /// operation transaction. Target checks, origin and revision are fenced;
-    /// document/history/journal authority stays in pm-kernel.
-    pub fn move_tracks(
-        &self,
-        ids: &[String],
-        delta: f64,
-        lanes: crate::tracks::LaneDelta,
-        origin: pm_kernel::Origin,
-    ) -> Result<Plan, ModelError> {
-        use pm_kernel::{Call, WriteBody};
-        if ids.is_empty() {
-            return Ok(Plan::default());
-        }
-        let ops = Self::track_move_ops(
-            &self.index,
-            &self.reveal,
-            ids,
-            delta,
-            lanes,
-            origin,
-            false,
-        )?;
-        Ok(Plan {
-            calls: vec![Call::Transact {
-                label: Some("Move Clips".into()),
-                body: WriteBody::Ops(ops),
-                expected_revision: Some(self.index.revision),
-            }],
-            expected_document: Some(self.index.doc_id),
-            required_origin: Some(origin),
-            ..Default::default()
-        })
-    }
 }
 
 impl TimelineModel {
@@ -1848,24 +1654,6 @@ impl TimelineModel {
             }
         }
         Ok(result)
-    }
-    /// Shared inspector scale binding semantics, controls/binding.ts:39–67.
-    /// The evaluated baselines are explicit inputs; no static-value approximation.
-    pub fn scale_value(
-        &self,
-        layer: &str,
-        axis: &str,
-        value: f64,
-        time: f64,
-        primary: f64,
-        other: f64,
-    ) -> Result<Plan, ModelError> {
-        let paired = match axis {
-            "scale.x" => "scale.y",
-            "scale.y" => "scale.x",
-            _ => return Err(ModelError::UnknownId(axis.into())),
-        };
-        self.scale_values(layer, axis, value, time, primary, &[(paired, other)])
     }
     /// Linked scale semantics across all active axes (`scale.x`, `scale.y`, and
     /// `scale.z` in 3D mode), matching `panel-inspector`.

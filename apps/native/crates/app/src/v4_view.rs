@@ -1167,6 +1167,7 @@ impl SurfaceView {
                 .filter(|compiled| compiled.ticket == self.latest).map(|compiled| &compiled.table))
             .unwrap_or(&self.table)
     }
+    #[cfg(test)]
     pub fn retheme(&mut self, tokens: pm_design::Tokens, cx: &mut Context<Self>) {
         let controls = self.desired_table().controls.clone();
         self.retheme_with_controls(tokens, controls, cx);
@@ -8122,6 +8123,7 @@ pub(crate) struct Tooltip {
 }
 impl Tooltip {
     /// A tooltip for node `id` of `view`, showing `title` until it changes.
+    #[cfg(test)]
     pub(crate) fn following(
         view: WeakEntity<SurfaceView>,
         id: Id,
@@ -9028,6 +9030,7 @@ impl SurfaceView {
     }
 
     /// The panel fills its body and grows with longer content.
+    #[cfg(test)]
     pub(crate) fn in_body(&self, body: f32) -> gpui::StyleRefinement {
         gpui::StyleRefinement::default()
             .w_full()

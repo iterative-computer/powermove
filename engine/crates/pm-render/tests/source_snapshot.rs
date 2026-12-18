@@ -63,85 +63,19 @@ fn add_test_clean_aperture(path: &std::path::Path, width: u32, height: u32) {
 }
 
 #[test]
-fn compositor_source_returns_coded_nv12_with_the_shared_sd_reading() {
-    let fixture =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/h264-aac.mp4");
-    let mut renderer = Renderer::headless().unwrap();
-    let (size, bytes, tags) = renderer
-        .source_video_planes(
-            &fixture,
-            Ticks::ZERO,
-            pm_media::clip::ClipTiming::Presentation,
-            false,
-        )
-        .unwrap()
-        .expect("coded planes");
-    assert_eq!((size.width, size.height), (160, 90));
-    assert_eq!(tags.format, "nv12");
-    assert_eq!(
-        Some(bytes.len() as u64),
-        tags.byte_len(size.width, size.height)
-    );
-    // pm_media::probe::color::video_reading for untagged 160x90 video.
-    assert_eq!(tags.range, "limited");
-    assert_eq!(tags.primaries, "smpte170m");
-    assert_eq!(tags.matrix, "smpte170m");
-    assert_eq!(tags.transfer, "bt709");
-    // A stream larger than the planes budget is resampled by the engine
-    // instead; it is refused before the sink sees any bytes.
-    let oversized = renderer
-        .source_video_planes_with::<()>(
-            &fixture,
-            Ticks::ZERO,
-            pm_media::clip::ClipTiming::Presentation,
-            false,
-            160 * 90 - 1,
-            |_, _| panic!("an oversized stream must not be packed"),
-        )
-        .unwrap();
-    assert!(oversized.is_none());
-    // A still cannot silently become a P3/Canvas RGBA compositor payload.
-    let dir = tempfile::tempdir().unwrap();
-    let still = dir.path().join("still.png");
-    std::fs::write(&still, include_bytes!("../../../fixtures/still-red.png")).unwrap();
-    assert!(
-        renderer
-            .source_video_planes(
-                &still,
-                Ticks::ZERO,
-                pm_media::clip::ClipTiming::Presentation,
-                false
-            )
-            .is_err()
-    );
-}
-
-#[test]
 fn original_prores_uses_native_conversion_when_the_presenter_cannot_import_it() {
     let fixture =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/prores422.mov");
     let mut renderer = Renderer::headless().unwrap();
-    assert!(
-        renderer
-            .source_video_planes(
-                &fixture,
-                Ticks::ZERO,
-                pm_media::clip::ClipTiming::Presentation,
-                false
-            )
-            .unwrap()
-            .is_none()
-    );
     let size = Size::new(160, 90);
     let monitor = renderer
-        .source_rgba8_composed(
+        .source_rgba8_export(
             &fixture,
             Ticks::ZERO,
             size,
             SourceFit::Stretch,
-            &Default::default(),
+            Some(&Default::default()),
             false,
-            pm_render::sampling::Sampling::Final,
         )
         .unwrap();
     let snapshot = renderer
@@ -153,14 +87,13 @@ fn original_prores_uses_native_conversion_when_the_presenter_cannot_import_it() 
     // The monitor's endpoint (the original's 2 s) holds the final, green picture.
     let mut at = |seconds: f64| {
         renderer
-            .source_rgba8_composed(
+            .source_rgba8_export(
                 &fixture,
                 support::ticks(seconds),
                 size,
                 SourceFit::Stretch,
-                &Default::default(),
+                Some(&Default::default()),
                 false,
-                pm_render::sampling::Sampling::Final,
             )
             .unwrap()
     };
@@ -216,30 +149,18 @@ fn original_rotated_anamorphic_video_has_the_same_geometry_in_monitor_and_filmst
     );
     let size = Size::new(32, 128);
     let mut renderer = Renderer::headless().unwrap();
-    assert!(
-        renderer
-            .source_video_planes(
-                &rotated,
-                Ticks::ZERO,
-                pm_media::clip::ClipTiming::Presentation,
-                false
-            )
-            .unwrap()
-            .is_none()
-    );
     let monitor = renderer
-        .source_rgba8_composed(
+        .source_rgba8_export(
             &rotated,
             Ticks::ZERO,
             size,
             SourceFit::Contain,
-            &Default::default(),
+            Some(&Default::default()),
             false,
-            pm_render::sampling::Sampling::Final,
         )
         .unwrap();
     let display = renderer
-        .source_rgba8(&rotated, Ticks::ZERO, size, SourceFit::Contain, None, false)
+        .source_rgba8_export(&rotated, Ticks::ZERO, size, SourceFit::Contain, None, false)
         .unwrap();
     let strip = renderer
         .source_rgba8_batch(
@@ -254,7 +175,7 @@ fn original_rotated_anamorphic_video_has_the_same_geometry_in_monitor_and_filmst
     assert_eq!(monitor, display);
     assert_eq!(strip[0], display);
     let last = renderer
-        .source_rgba8(
+        .source_rgba8_export(
             &rotated,
             Ticks::from_whole_seconds(1),
             size,
@@ -293,14 +214,13 @@ fn original_rotated_anamorphic_video_has_the_same_geometry_in_monitor_and_filmst
         let (interpretation, issues) = pm_media::interpret::Interpretation::from_json(&overrides);
         assert!(issues.is_empty(), "{issues:?}");
         let monitor = renderer
-            .source_rgba8_composed(
+            .source_rgba8_export(
                 &rotated,
                 Ticks::ZERO,
                 output,
                 SourceFit::Contain,
-                &interpretation,
+                Some(&interpretation),
                 false,
-                pm_render::sampling::Sampling::Final,
             )
             .unwrap();
         let strip = renderer
@@ -405,17 +325,6 @@ fn source_interlaced_field_times_follow_file_and_explicit_interpretation() {
     );
     let size = Size::new(64, 48);
     let mut renderer = Renderer::headless().unwrap();
-    assert!(
-        renderer
-            .source_video_planes(
-                &video,
-                Ticks::ZERO,
-                pm_media::clip::ClipTiming::Presentation,
-                false
-            )
-            .unwrap()
-            .is_none()
-    );
     let mut doc = project(
         64,
         48,
@@ -492,7 +401,7 @@ fn source_interlaced_field_times_follow_file_and_explicit_interpretation() {
         doc["assets"]["clip"]["interpret"] = composed_overrides;
         for (i, &time) in times.iter().enumerate() {
             let monitor = renderer
-                .source_rgba8(
+                .source_rgba8_export(
                     &video,
                     time,
                     size,
@@ -575,21 +484,17 @@ fn native_source_gamma_png_preserves_file_curve_depth_and_partial_alpha() {
                 .write_image_data(&pixels)
                 .unwrap();
             let actual = renderer
-                .source_rgba8(&path, Ticks::ZERO, size, SourceFit::Stretch, None, false)
+                .source_rgba8_export(&path, Ticks::ZERO, size, SourceFit::Stretch, None, false)
                 .unwrap();
             let composed = renderer
-                .source_rgba8_composed(
+                .source_rgba8_export(
                     &path,
                     Ticks::ZERO,
                     size,
                     SourceFit::Stretch,
-                    &Default::default(),
+                    Some(&Default::default()),
                     false,
-                    pm_render::sampling::Sampling::Final,
                 )
-                .unwrap();
-            let poster = renderer
-                .source_rgba8_export(&path, Ticks::ZERO, size, SourceFit::Stretch, None, false)
                 .unwrap();
             let strip = renderer
                 .source_rgba8_batch(
@@ -602,7 +507,6 @@ fn native_source_gamma_png_preserves_file_curve_depth_and_partial_alpha() {
                 )
                 .unwrap();
             assert_eq!(actual, composed);
-            assert_eq!(actual, poster);
             assert!(strip.iter().all(|frame| frame == &actual));
             for (pixel, (value, alpha)) in actual.chunks_exact(4).zip(stored) {
                 // PNG gAMA alone is a pure power, including 0.45455;
@@ -622,7 +526,7 @@ fn native_source_gamma_png_preserves_file_curve_depth_and_partial_alpha() {
                     ..Default::default()
                 };
                 let opaque = renderer
-                    .source_rgba8(
+                    .source_rgba8_export(
                         &path,
                         Ticks::ZERO,
                         size,
@@ -642,7 +546,7 @@ fn native_source_gamma_png_preserves_file_curve_depth_and_partial_alpha() {
                 interpretation.transfer = Some(pm_protocol::color::Transfer::Linear);
                 assert!(
                     renderer
-                        .source_rgba8(
+                        .source_rgba8_export(
                             &path,
                             Ticks::ZERO,
                             size,
@@ -685,21 +589,17 @@ fn native_source_heif_rejects_pq_and_hlg_container_transfers() {
         );
         let errors = [
             renderer
-                .source_rgba8(&path, Ticks::ZERO, size, SourceFit::Stretch, None, false)
+                .source_rgba8_export(&path, Ticks::ZERO, size, SourceFit::Stretch, None, false)
                 .unwrap_err(),
             renderer
-                .source_rgba8_composed(
+                .source_rgba8_export(
                     &path,
                     Ticks::ZERO,
                     size,
                     SourceFit::Stretch,
-                    &default,
+                    Some(&default),
                     false,
-                    pm_render::sampling::Sampling::Final,
                 )
-                .unwrap_err(),
-            renderer
-                .source_rgba8_export(&path, Ticks::ZERO, size, SourceFit::Stretch, None, false)
                 .unwrap_err(),
             renderer
                 .source_rgba8_batch(&path, &[Ticks::ZERO], size, SourceFit::Stretch, None, false)
@@ -715,7 +615,7 @@ fn native_source_heif_rejects_pq_and_hlg_container_transfers() {
         override_reading.transfer = Some(pm_protocol::color::Transfer::DisplayE);
         assert!(
             renderer
-                .source_rgba8(
+                .source_rgba8_export(
                     &path,
                     Ticks::ZERO,
                     size,
@@ -747,7 +647,7 @@ fn source_stretch_and_contain_preserve_rgba_and_transparent_bars() {
         .unwrap();
     let mut renderer = Renderer::headless().unwrap();
     let stretch = renderer
-        .source_rgba8(
+        .source_rgba8_export(
             &path,
             Ticks::ZERO,
             Size::new(2, 2),
@@ -758,7 +658,7 @@ fn source_stretch_and_contain_preserve_rgba_and_transparent_bars() {
         .unwrap();
     assert_eq!(stretch, pixels);
     let contain = renderer
-        .source_rgba8(
+        .source_rgba8_export(
             &path,
             Ticks::ZERO,
             Size::new(4, 2),
@@ -791,7 +691,7 @@ fn source_snapshot_reads_premultiplied_alpha_for_snapshot_pixel_encoding() {
         .unwrap();
     let mut renderer = Renderer::headless().unwrap();
     let rgba = renderer
-        .source_rgba8(
+        .source_rgba8_export(
             &path,
             Ticks::ZERO,
             Size::new(1, 1),
@@ -812,7 +712,7 @@ fn source_svg_renders_natively_with_fit_alpha_and_batch_reuse() {
     let size = Size::new(4, 4);
     for fit in [SourceFit::Contain, SourceFit::Cover, SourceFit::Stretch] {
         let pixels = renderer
-            .source_rgba8(&path, Ticks::ZERO, size, fit, None, false)
+            .source_rgba8_export(&path, Ticks::ZERO, size, fit, None, false)
             .unwrap();
         for y in 0..4 {
             for x in 0..4 {
@@ -850,7 +750,7 @@ fn source_svg_rejects_an_interpreted_color_override() {
         ..Default::default()
     };
     let error = renderer
-        .source_rgba8(
+        .source_rgba8_export(
             &path,
             Ticks::ZERO,
             Size::new(1, 1),
@@ -918,7 +818,7 @@ fn untagged_vp9_rendition_uses_native_composition_colour() {
     assert!(status.success());
     let pixels = Renderer::headless()
         .unwrap()
-        .source_rgba8(
+        .source_rgba8_export(
             &proxy,
             Ticks::ZERO,
             Size::new(160, 90),
@@ -960,29 +860,6 @@ fn untagged_vp9_rendition_uses_native_composition_colour() {
         .unwrap();
     assert!(max <= 1, "source vs native composition: {max} codes");
     composition.recycle(frame);
-
-    // The monitor's coded planes for this rendition alternate across its
-    // red (0–1 s) / green (1–2 s) cut, as resize-then-seek does in the app.
-    let mut renderer = Renderer::headless().unwrap();
-    for seconds in [1.5, 0.5, 1.5, 0.5, 0.5, 1.5, 0.5, 1.5] {
-        let time =
-            Ticks::new((seconds * pm_protocol::common::TICKS_PER_SECOND as f64) as i64).unwrap();
-        let (_, planes, _) = renderer
-            .source_video_planes(
-                &proxy,
-                time,
-                pm_media::clip::ClipTiming::Presentation,
-                false,
-            )
-            .unwrap()
-            .expect("coded planes");
-        let luma = planes[0];
-        let red = seconds < 1.0;
-        assert!(
-            if red { luma < 110 } else { luma > 120 },
-            "{seconds} s returned luma {luma}"
-        );
-    }
 }
 
 #[test]
@@ -1030,7 +907,7 @@ fn source_scrub_reuses_decoded_video_and_counts_work() {
         let ticks = Ticks::new(frame * pm_protocol::common::TICKS_PER_SECOND / 30).unwrap();
         frames.push(
             renderer
-                .source_rgba8(&path, ticks, size, SourceFit::Stretch, None, false)
+                .source_rgba8_export(&path, ticks, size, SourceFit::Stretch, None, false)
                 .unwrap(),
         );
     }
@@ -1058,7 +935,7 @@ fn source_scrub_reuses_decoded_video_and_counts_work() {
         "a prepared source keeps its bounded readback across job work"
     );
     let end = renderer
-        .source_rgba8(
+        .source_rgba8_export(
             &path,
             Ticks::from_whole_seconds(1),
             size,
@@ -1068,7 +945,7 @@ fn source_scrub_reuses_decoded_video_and_counts_work() {
         )
         .unwrap();
     let last = renderer
-        .source_rgba8(
+        .source_rgba8_export(
             &path,
             Ticks::new(29 * pm_protocol::common::TICKS_PER_SECOND / 30).unwrap(),
             size,
@@ -1131,15 +1008,12 @@ fn source_batch_matches_individual_video_frames_in_order() {
         .iter()
         .map(|&time| {
             individual
-                .source_rgba8(&path, time, size, SourceFit::Stretch, None, false)
+                .source_rgba8_export(&path, time, size, SourceFit::Stretch, None, false)
                 .unwrap()
         })
         .collect();
     assert_ne!(expected[0], expected[1], "the fixture must show motion");
     assert_ne!(expected[1], expected[2], "the fixture must show motion");
-    let decode = individual.source_scrub_stats();
-    assert_eq!(decode.stand_ins, 0);
-    assert_eq!(decode.workers, 1, "adjacent seeks share one decoder worker");
     let mut batched = Renderer::headless().unwrap();
     let scope = pm_perf::Scope::begin();
     let actual = batched
@@ -1160,7 +1034,6 @@ fn source_batch_matches_individual_video_frames_in_order() {
 /// frame, and a viewer at rest releases it.
 #[test]
 fn minified_source_draws_reuse_one_pyramid() {
-    use pm_render::sampling::Sampling;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("moving.mp4");
     let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
@@ -1192,7 +1065,7 @@ fn minified_source_draws_reuse_one_pyramid() {
         .status()
         .unwrap();
     assert!(status.success());
-    let size = Size::new(80, 45);
+    let size = Size::new(20, 12);
     let times = [0, 9, 18, 27]
         .map(|frame| Ticks::new(frame * pm_protocol::common::TICKS_PER_SECOND / 30).unwrap());
     let mut individual = Renderer::headless().unwrap();
@@ -1200,7 +1073,7 @@ fn minified_source_draws_reuse_one_pyramid() {
         .iter()
         .map(|&time| {
             individual
-                .source_rgba8(&path, time, size, SourceFit::Stretch, None, false)
+                .source_rgba8_export(&path, time, size, SourceFit::Stretch, None, false)
                 .unwrap()
         })
         .collect();
@@ -1213,33 +1086,27 @@ fn minified_source_draws_reuse_one_pyramid() {
         expected,
         "each batched frame samples its own levels"
     );
-    let play = |renderer: &mut Renderer, frame: i64| {
-        renderer
-            .source_rgba8_composed(
-                &path,
-                Ticks::new(frame * pm_protocol::common::TICKS_PER_SECOND / 30).unwrap(),
-                size,
-                SourceFit::Stretch,
-                &Default::default(),
-                false,
-                Sampling::Playback,
-            )
-            .unwrap()
-    };
-    play(&mut renderer, 1);
     let scope = pm_perf::Scope::begin();
-    for frame in 2..6 {
-        play(&mut renderer, frame);
+    for &time in &times {
+        renderer
+            .source_rgba8_export(&path, time, size, SourceFit::Stretch, None, false)
+            .unwrap();
     }
     let counters = scope.finish();
     assert_eq!(
+        counters.get(pm_perf::Counter::ComputePasses),
+        times.len() as u64,
+        "each minified draw rebuilds the mip tail: {}",
+        counters.to_json()
+    );
+    assert_eq!(
         counters.get(pm_perf::Counter::TextureAllocs),
         0,
-        "playback rebuilds the kept pyramid: {}",
+        "minified draws rebuild the kept pyramid: {}",
         counters.to_json()
     );
     // The decoded frame is the pyramid's base; only its half-float tail
-    // (160×90 and 80×45 for this 4× playback minification) is kept.
+    // (160×90 and 80×45 for this 16× Final minification) is kept.
     let tail = (160 * 90 + 80 * 45) * 8;
     assert_eq!(renderer.pyramid_bytes(), tail);
     assert!(renderer.release_idle_targets() >= tail);
@@ -1294,25 +1161,23 @@ fn monitor_reads_interpret_footage_as_composition_does() {
         .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
         .collect();
     let monitor = renderer
-        .source_rgba8_composed(
+        .source_rgba8_export(
             &fixture,
             time,
             Size::new(w, h),
             SourceFit::Stretch,
-            &interpretation,
+            Some(&interpretation),
             false,
-            pm_render::sampling::Sampling::Final,
         )
         .unwrap();
     let probe = renderer
-        .source_rgba8_composed(
+        .source_rgba8_export(
             &fixture,
             time,
             Size::new(w, h),
             SourceFit::Stretch,
-            &Default::default(),
+            Some(&Default::default()),
             false,
-            pm_render::sampling::Sampling::Final,
         )
         .unwrap();
     let max = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
@@ -1438,14 +1303,13 @@ fn sequence_sources_share_composition_slots_and_hd_colour_reading() {
             .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
             .collect();
         let monitor = renderer
-            .source_rgba8_composed(
+            .source_rgba8_export(
                 &video,
                 source_time,
                 size,
                 SourceFit::Stretch,
-                &Default::default(),
+                Some(&Default::default()),
                 true,
-                pm_render::sampling::Sampling::Final,
             )
             .unwrap();
         assert_eq!(monitor, strip[i]);
@@ -1463,7 +1327,7 @@ fn sequence_sources_share_composition_slots_and_hd_colour_reading() {
     assert_eq!(strip[4], strip[5]);
     assert_eq!(strip[5], strip[6]);
     let ordinary = renderer
-        .source_rgba8(&video, mapped[0], size, SourceFit::Stretch, None, false)
+        .source_rgba8_export(&video, mapped[0], size, SourceFit::Stretch, None, false)
         .unwrap();
     assert!(
         ordinary
@@ -1494,14 +1358,13 @@ fn sequence_sources_share_composition_slots_and_hd_colour_reading() {
             time
         );
         let monitor = renderer
-            .source_rgba8_composed(
+            .source_rgba8_export(
                 &video,
                 time,
                 size,
                 SourceFit::Stretch,
-                &Default::default(),
+                Some(&Default::default()),
                 sequence,
-                pm_render::sampling::Sampling::Final,
             )
             .unwrap();
         let filmstrip = renderer
@@ -1578,14 +1441,13 @@ fn sequence_sources_share_composition_slots_and_hd_colour_reading() {
     assert_eq!(conformed[2], strip[4]);
     for (i, &time) in conformed_times.iter().enumerate() {
         let monitor = renderer
-            .source_rgba8_composed(
+            .source_rgba8_export(
                 &video,
                 time,
                 size,
                 SourceFit::Stretch,
-                &interpretation,
+                Some(&interpretation),
                 true,
-                pm_render::sampling::Sampling::Final,
             )
             .unwrap();
         assert_eq!(monitor, conformed[i]);
@@ -1613,7 +1475,6 @@ fn sequence_sources_share_composition_slots_and_hd_colour_reading() {
 #[test]
 fn monitor_4k_checker_is_closer_to_f64_than_unmipped_bilinear() {
     use pm_reference::compare::{Bounds, Class, compare};
-    use pm_render::sampling::Sampling;
 
     const W: u32 = 3840;
     const H: u32 = 2160;
@@ -1679,52 +1540,39 @@ fn monitor_4k_checker_is_closer_to_f64_than_unmipped_bilinear() {
     }
     let classes = vec![Class::Resampled; (size.width * size.height) as usize];
     let mut renderer = Renderer::headless().unwrap();
-    for sampling in [Sampling::Final, Sampling::Playback] {
-        let start = std::time::Instant::now();
-        let pixels = renderer
-            .source_rgba8_composed(
-                &path,
-                Ticks::ZERO,
-                size,
-                SourceFit::Contain,
-                &Default::default(),
-                false,
-                sampling,
-            )
-            .unwrap();
-        let first = start.elapsed();
-        let start = std::time::Instant::now();
-        let warm = renderer
-            .source_rgba8_composed(
-                &path,
-                Ticks::ZERO,
-                size,
-                SourceFit::Contain,
-                &Default::default(),
-                false,
-                sampling,
-            )
-            .unwrap();
-        let elapsed = start.elapsed();
-        assert_eq!(pixels, warm, "deterministic {sampling:?}");
-        if sampling == Sampling::Final {
-            assert_eq!(
-                pixels,
-                renderer
-                    .source_rgba8_export(&path, Ticks::ZERO, size, SourceFit::Contain, None, false,)
-                    .unwrap(),
-                "paused monitor equals export"
-            );
-        }
-        let engine: Vec<f64> = pixels.iter().map(|&v| f64::from(v) / 255.0).collect();
-        let report = compare(&engine, &today, &reference, &classes);
-        let failures = report.failures(&Bounds::EIGHT_BIT);
-        eprintln!(
-            "monitor 4K checker {sampling:?}: {report}; first {first:?}, warm {elapsed:?} (diagnostic only; timing pending quiet window)"
-        );
-        assert!(failures.is_empty(), "{sampling:?}: {failures:?}{report}");
-        assert!(report.class(Class::Resampled).engine_vs_reference.mean < 1.0);
-    }
+    let start = std::time::Instant::now();
+    let pixels = renderer
+        .source_rgba8_export(
+            &path,
+            Ticks::ZERO,
+            size,
+            SourceFit::Contain,
+            Some(&Default::default()),
+            false,
+        )
+        .unwrap();
+    let first = start.elapsed();
+    let start = std::time::Instant::now();
+    let warm = renderer
+        .source_rgba8_export(
+            &path,
+            Ticks::ZERO,
+            size,
+            SourceFit::Contain,
+            None,
+            false,
+        )
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(pixels, warm, "deterministic Final");
+    let engine: Vec<f64> = pixels.iter().map(|&v| f64::from(v) / 255.0).collect();
+    let report = compare(&engine, &today, &reference, &classes);
+    let failures = report.failures(&Bounds::EIGHT_BIT);
+    eprintln!(
+        "monitor 4K checker Final: {report}; first {first:?}, warm {elapsed:?} (diagnostic only; timing pending quiet window)"
+    );
+    assert!(failures.is_empty(), "{failures:?}{report}");
+    assert!(report.class(Class::Resampled).engine_vs_reference.mean < 1.0);
 }
 
 /// Fractional contain edges have exact pixel-area coverage, as composition
@@ -1745,7 +1593,7 @@ fn fractional_source_contain_is_closer_to_exact_coverage() {
     let size = Size::new(1464, 824);
     let mut renderer = Renderer::headless().unwrap();
     let pixels = renderer
-        .source_rgba8(&path, Ticks::ZERO, size, SourceFit::Contain, None, false)
+        .source_rgba8_export(&path, Ticks::ZERO, size, SourceFit::Contain, None, false)
         .unwrap();
     let engine: Vec<f64> = pixels.iter().map(|&v| f64::from(v) / 255.0).collect();
     let mut reference = Vec::with_capacity(engine.len());

@@ -708,15 +708,9 @@ impl Picker {
         self.hue = h;
         cx.notify();
     }
-    /// Precise normalized RGBA entry point for shared hosts and headless tests.
-    /// Emits the same Begin/Value events as numeric entry; no byte quantization.
-    pub fn edit_rgba(&mut self, rgba: [f32; 4], cx: &mut Context<Self>) {
-        if rgba.iter().all(|v| v.is_finite()) {
-            self.set(Color(rgba.map(|v| v.clamp(0., 1.))), cx);
-        }
-    }
     /// Numeric field pathway. sRGB fields: OKLCH 0..2, HSL 3..5,
     /// RGB 6..8 (0..255, fractional values accepted), value/opacity text 9.
+    #[cfg(test)]
     pub fn input_numeric(&mut self, index: usize, text: &str, cx: &mut Context<Self>) {
         if index <= 9 {
             self.input(index, text, cx);
@@ -1512,7 +1506,7 @@ mod tests {
                 assert_eq!(p.color.hex(), "#802020");
                 p.nudge(Track::Alpha, "down", true, cx);
                 assert!((p.color.0[3] - 0.9).abs() < 0.0001);
-                p.edit_rgba([0.5, 0.25, 0.75, 0.5], cx);
+                p.set(Color([0.5, 0.25, 0.75, 0.5]), cx);
                 assert_eq!(p.color.0, [0.5, 0.25, 0.75, 0.5]);
                 p.input_numeric(6, "127.5", cx);
                 assert_eq!(p.color.0[0], 0.5);
@@ -1564,7 +1558,7 @@ mod tests {
         ] {
             vcx.update(|_, cx| {
                 picker.update(cx, |p, cx| {
-                    p.edit_rgba([1., 0.4, 0.1, 0.5], cx);
+                    p.set(Color([1., 0.4, 0.1, 0.5]), cx);
                     p.sampling = true;
                     p.generation += 1;
                     let generation = p.generation;
@@ -1669,7 +1663,7 @@ mod tests {
         vcx.update(|w, cx| picker.update(cx, |p, cx| p.stops[7].focus(w, cx)));
         vcx.simulate_keystrokes("right");
         assert!((picker.read_with(vcx, |p, _| p.hue) - 1.).abs() < 0.0001);
-        picker.update(vcx, |p, cx| p.edit_rgba([1., 1., 1., 1.], cx));
+        picker.update(vcx, |p, cx| p.set(Color([1., 1., 1., 1.]), cx));
         vcx.simulate_keystrokes("right");
         assert!((picker.read_with(vcx, |p, _| p.hue) - 2.).abs() < 0.0001);
         assert_eq!(picker.read_with(vcx, |p, _| p.color.hex()), "#FFFFFF");

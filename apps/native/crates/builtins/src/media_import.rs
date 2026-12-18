@@ -2403,7 +2403,6 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(!svg_import::changed_on_disk(&file, &old_hash));
         std::fs::write(
             &file,
             br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80">
@@ -2412,7 +2411,6 @@ mod tests {
         </svg>"##,
         )
         .unwrap();
-        assert!(svg_import::changed_on_disk(&file, &old_hash));
         let updated =
             svg_import::update_from_file(&kernel, "p", &before, &f.root, group, Caller::native())
                 .unwrap();
@@ -2422,10 +2420,7 @@ mod tests {
         let layers = svg_layers(&after);
         let source = &layers[0]["d"]["svgSource"];
         assert_eq!(layers[0]["id"], group.as_str());
-        assert!(!svg_import::changed_on_disk(
-            &file,
-            source["contentHash"].as_str().unwrap()
-        ));
+        assert_ne!(source["contentHash"].as_str().unwrap(), old_hash);
         let mark = layers.iter().find(|layer| layer["id"] == mark_id).unwrap();
         let frame = layers
             .iter()
@@ -2578,11 +2573,46 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("legacy.blend"), b"unsupported").unwrap();
-        let (_, failed) = f
-            .runtime
-            .link_folders(document(&f), &[root.clone()], None, &AtomicBool::new(false))
+        let root_canon = root.canonicalize().unwrap();
+        let tree = crate::linked_folders::Tree::scan(&root_canon).unwrap();
+        let root_stat = tree.dirs[&root_canon];
+        let before = f.actor.handle().published("p").unwrap();
+        let mut project = crate::data::wire(&before.snapshot.root().unwrap().to_value());
+        project["assetFolders"] = serde_json::json!({
+            "f_root": {
+                "id": "f_root",
+                "name": "Models",
+                "parent": null,
+                "link": {"path": root_canon.to_string_lossy(), "ino": root_stat.ino, "dev": root_stat.dev}
+            }
+        });
+        f.actor
+            .handle()
+            .call(
+                "p",
+                Request::new(
+                    Caller::native(),
+                    pm_kernel::Call::Restore {
+                        project: crate::data::model(&project).unwrap(),
+                        label: "Seed linked folder".into(),
+                        expected_revision: before.revision(),
+                        expected_document: document(&f),
+                    },
+                ),
+            )
+            .wait()
+            .unwrap()
             .unwrap();
-        assert!(failed[0].1.contains("Export as glTF (.glb)"));
+        let first = f
+            .runtime
+            .sync_linked(document(&f), "f_root", &tree, &AtomicBool::new(false))
+            .unwrap();
+        assert!(
+            first
+                .failed
+                .iter()
+                .any(|(file, error)| file == "legacy.blend" && error.contains("Export as glTF (.glb)"))
+        );
         let published = f.actor.handle().published("p").unwrap();
         let wire = crate::data::wire(&published.snapshot.root().unwrap().to_value());
         assert!(
@@ -2592,17 +2622,11 @@ mod tests {
                 .values()
                 .any(|a| a["kind"] == "model")
         );
-        let folder = wire["assetFolders"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .next()
-            .unwrap();
         std::fs::write(root.join("new.blend"), b"unsupported").unwrap();
-        let tree = crate::linked_folders::Tree::scan(&root).unwrap();
+        let tree = crate::linked_folders::Tree::scan(&root_canon).unwrap();
         let done = f
             .runtime
-            .sync_linked(document(&f), folder, &tree, &AtomicBool::new(false))
+            .sync_linked(document(&f), "f_root", &tree, &AtomicBool::new(false))
             .unwrap();
         assert!(
             done.failed

@@ -319,6 +319,7 @@ impl UnitScanner {
 
     /// The first byte a unit not yet handed out can start at: the text
     /// before it is no longer needed for units.
+    #[cfg(test)]
     pub fn needed_from(&self) -> usize {
         let open = self
             .open

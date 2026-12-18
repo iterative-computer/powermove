@@ -152,7 +152,6 @@ pub struct CheckpointState {
     pub workspace: Value,
 }
 
-// ── background durability ──────────────────────────────────────────────────
 
 struct SyncTarget {
     /// The project whose journal segment this is.
@@ -535,7 +534,6 @@ impl Drop for Durability {
     }
 }
 
-// ── the journal ─────────────────────────────────────────────────────────────
 
 type InitialCheckpoint = Box<dyn FnOnce() -> CheckpointState + Send + Sync>;
 
@@ -1394,7 +1392,6 @@ fn encode_tap(tap: &Tap) -> Value {
     Value::Object(m)
 }
 
-// ── checkpoints ─────────────────────────────────────────────────────────────
 
 struct HashingFile<W: Write> {
     out: W,
@@ -1579,7 +1576,6 @@ fn load_checkpoint(
     })
 }
 
-// ── recovery ────────────────────────────────────────────────────────────────
 
 /// Recovered state.
 #[derive(Debug)]

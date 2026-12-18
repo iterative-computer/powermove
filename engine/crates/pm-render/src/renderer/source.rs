@@ -25,13 +25,6 @@ use super::Renderer;
 const MAX_REUSED_SOURCE_BYTES: u64 = 16 << 20;
 const MAX_SOURCE_BATCH: usize = 16;
 
-#[derive(Clone, Copy)]
-struct SourceDecode {
-    exact_worker: bool,
-    sequence: bool,
-    sampling: Sampling,
-}
-
 #[derive(Default)]
 pub(super) struct SourceReuse {
     target: Option<Target>,
@@ -54,62 +47,6 @@ impl SourceReuse {
 }
 
 impl Renderer {
-    /// A source frame in top-down premultiplied RGBA8 display pixels.
-    /// The output is independent of a composition's color settings.
-    #[allow(clippy::too_many_arguments)]
-    pub fn source_rgba8(
-        &mut self,
-        path: &Path,
-        time: Ticks,
-        output: Size,
-        fit: SourceFit,
-        interpretation: Option<&Interpretation>,
-        sequence: bool,
-    ) -> Result<Vec<u8>, String> {
-        self.source_rgba8_with_decode(
-            path,
-            time,
-            output,
-            fit,
-            interpretation,
-            SourceDecode {
-                exact_worker: true,
-                sequence,
-                sampling: Sampling::Final,
-            },
-        )
-    }
-
-    /// The source as composition reads it: Interpret Footage's
-    /// `interpretation` (empty for the file's own reading), the renderer's
-    /// per-file override and the image-sequence rule, from the exact worker.
-    /// The source monitor draws footage this way whenever Chromium cannot
-    /// present the coded planes with the same reading.
-    #[allow(clippy::too_many_arguments)]
-    pub fn source_rgba8_composed(
-        &mut self,
-        path: &Path,
-        time: Ticks,
-        output: Size,
-        fit: SourceFit,
-        interpretation: &Interpretation,
-        sequence: bool,
-        sampling: Sampling,
-    ) -> Result<Vec<u8>, String> {
-        self.source_rgba8_with_decode(
-            path,
-            time,
-            output,
-            fit,
-            Some(interpretation),
-            SourceDecode {
-                exact_worker: true,
-                sequence,
-                sampling,
-            },
-        )
-    }
-
     /// Single-frame job path: preserve the batch job's direct Export decode.
     pub fn source_rgba8_export(
         &mut self,
@@ -119,29 +56,6 @@ impl Renderer {
         fit: SourceFit,
         interpretation: Option<&Interpretation>,
         sequence: bool,
-    ) -> Result<Vec<u8>, String> {
-        self.source_rgba8_with_decode(
-            path,
-            time,
-            output,
-            fit,
-            interpretation,
-            SourceDecode {
-                exact_worker: false,
-                sequence,
-                sampling: Sampling::Final,
-            },
-        )
-    }
-
-    fn source_rgba8_with_decode(
-        &mut self,
-        path: &Path,
-        time: Ticks,
-        output: Size,
-        fit: SourceFit,
-        interpretation: Option<&Interpretation>,
-        decode: SourceDecode,
     ) -> Result<Vec<u8>, String> {
         let mut head = [0u8; 4096];
         let n = std::fs::File::open(path)
@@ -159,8 +73,8 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("pm source snapshot"),
             });
-        let source = self.source_texture(path, time, interpretation, kind, &mut encoder, decode)?;
-        self.draw_source_target(source, output, fit, decode.sampling, encoder)
+        let source = self.source_texture(path, time, interpretation, kind, &mut encoder, sequence)?;
+        self.draw_source_target(source, output, fit, Sampling::Final, encoder)
     }
 
     fn source_texture(
@@ -170,7 +84,7 @@ impl Renderer {
         interpretation: Option<&Interpretation>,
         kind: pm_media::image::ImageFormat,
         encoder: &mut wgpu::CommandEncoder,
-        decode: SourceDecode,
+        sequence: bool,
     ) -> Result<(wgpu::Texture, (f64, f64)), String> {
         // Source surfaces read the native samples with the resolved file
         // interpretation, as composition does.
@@ -207,8 +121,7 @@ impl Renderer {
                 WorkingEncoding::Standard,
                 Precision::Float16,
                 interpretation,
-                decode.sequence,
-                decode.exact_worker,
+                sequence,
             );
             let target = video
                 .map_err(media_error)?
@@ -301,11 +214,7 @@ impl Renderer {
                 interpretation,
                 kind,
                 &mut encoder,
-                SourceDecode {
-                    exact_worker: false,
-                    sequence,
-                    sampling: Sampling::Final,
-                },
+                sequence,
             )?;
             self.record_source_draw(&source, output, fit, Sampling::Final, &target, &mut encoder);
             encoder.copy_texture_to_buffer(

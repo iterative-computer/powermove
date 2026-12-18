@@ -1498,7 +1498,7 @@ mod tests {
     /// Run with `cargo test --release -p pm-audio --lib
     /// stretch::tests::measure_gap_catch_up -- --ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "manual stretch gap-catchup timing measurement"]
     fn measure_gap_catch_up() {
         let rate = 48_000;
         let n = 512usize;

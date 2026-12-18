@@ -103,7 +103,6 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-// ── Encoding ────────────────────────────────────────────────────────────────
 
 struct Writer {
     out: Vec<u8>,
@@ -225,7 +224,6 @@ pub fn encode(ops: &[Op]) -> Result<Vec<u8>, EncodeError> {
     Ok(w.out)
 }
 
-// ── Decoding ────────────────────────────────────────────────────────────────
 
 struct Reader<'a> {
     bytes: &'a [u8],

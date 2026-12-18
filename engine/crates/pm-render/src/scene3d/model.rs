@@ -225,12 +225,6 @@ impl Material3d {
             ext: None,
         }
     }
-
-    /// `material.visible` is never turned off by the runtime; a material
-    /// draws unless the pass hides it.
-    pub fn is_transparent(&self) -> bool {
-        self.transparent
-    }
 }
 
 /// A mesh's material. Material slots and mesh groups are document fields
@@ -1285,7 +1279,6 @@ impl SceneBuilder {
             });
         }
         lights.append(&mut embedded);
-        // Camera.
         let camera = obj(scene, "camera").ok_or("the 3D camera")?;
         let c = values(obj(camera, "p"), "camera", channels);
         let g = |k: &str, d: f64| num(&c, k).unwrap_or(d);

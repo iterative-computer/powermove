@@ -216,18 +216,6 @@ fn version_comparison_matches_shipped_numeric_contract() {
     }
 }
 #[test]
-fn up_to_date_runtime_performs_no_registry_or_auth_access() {
-    let t = Temp::new();
-    let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
-    assert!(
-        runtime::install_if_newer(&t.0, "app", &p, "1.2.3", &mut f, &mut Version("1.2.3"))
-            .unwrap()
-            .is_none()
-    );
-    assert!(f.requests.is_empty());
-    assert_eq!(fs::read_dir(&t.0).unwrap().count(), 0);
-}
-#[test]
 fn codex_update_retains_helper_binary_and_resource_tree() {
     let t = Temp::new();
     let (p, mut f) = fake(

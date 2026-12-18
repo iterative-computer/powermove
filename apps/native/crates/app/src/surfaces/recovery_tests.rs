@@ -81,7 +81,6 @@ fn kernel_reply_uses_ticket_and_exact_decisions() {
     }
     // Cancel decides nothing: the open it prepared is forgotten instead.
     assert!(p.decision(Action::Cancel).is_none());
-    assert!(matches!(p.forget(), ShellCall::ForgetRecovery { ticket } if ticket == "synthetic-ticket"));
     assert!(p.decision(Action::Discard).is_none());
     let p = PreparedRecovery::from_reply(&reply, "Synthetic", true, true).unwrap();
     assert!(matches!(

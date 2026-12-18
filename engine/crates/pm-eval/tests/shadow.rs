@@ -120,7 +120,6 @@ fn stored() -> Value {
     Value::Object(root)
 }
 
-// ── a mock expression engine ─────────────────────────────────────────────
 
 struct Engine;
 struct Expr(&'static str);
@@ -168,7 +167,6 @@ fn evaluator() -> Evaluator {
     Evaluator::new().with_expressions(Arc::new(Engine))
 }
 
-// ── addresses and fresh answers ──────────────────────────────────────────
 
 fn addresses() -> Vec<PropAddress> {
     let mut out = Vec::new();
@@ -257,7 +255,6 @@ fn fresh(doc: &Document, address: &PropAddress, time: f64) -> JsResult<JsValue> 
     }
 }
 
-// ── the generator ────────────────────────────────────────────────────────
 
 struct Rng(u64);
 

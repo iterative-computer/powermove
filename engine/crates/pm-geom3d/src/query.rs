@@ -85,7 +85,6 @@ fn js_max(a: f64, b: f64) -> f64 {
     }
 }
 
-// ── cameras ──────────────────────────────────────────────────────────────
 
 /// `Matrix4.lookAt(eye, target, up)`'s rotation.
 fn look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
@@ -294,7 +293,6 @@ impl Camera {
     }
 }
 
-// ── boxes ────────────────────────────────────────────────────────────────
 
 /// A `Box3` (`min > max` when empty).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -418,7 +416,6 @@ fn reaches_sphere(r: &Ray, center: Vec3, radius: f64) -> bool {
     t1 >= 0.0
 }
 
-// ── shapes ───────────────────────────────────────────────────────────────
 
 /// A material as a raycast and `pick`'s filter read it.
 #[derive(Debug, Clone, Copy, PartialEq)]

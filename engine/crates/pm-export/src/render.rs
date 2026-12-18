@@ -93,9 +93,6 @@ impl From<RenderError> for JobError {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Media
-// ---------------------------------------------------------------------------
 
 /// Asset id → file, resolved by host services (contract 14 `mediaRead`
 /// handles) before the job starts. Assets without a file are offline.
@@ -145,9 +142,6 @@ pub fn asset_ids(document: &Document) -> Vec<String> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// GPU time slicing
-// ---------------------------------------------------------------------------
 
 /// The job engine's submission gate (contract 13). The export and still
 /// renderers ask it before every GPU submission and report what each took.
@@ -533,9 +527,6 @@ fn render_bands(
     })
 }
 
-// ---------------------------------------------------------------------------
-// Export settings → encoder spec
-// ---------------------------------------------------------------------------
 
 /// Frame and sample timing of an export range at the export rate (section 5,
 /// rule 6: the export rate may differ from the composition's).
@@ -925,9 +916,6 @@ fn evaluator() -> pm_eval::Evaluator {
     pm_eval::Evaluator::new().with_expressions(Arc::new(pm_render::expr::PmExprEngine))
 }
 
-// ---------------------------------------------------------------------------
-// Captions and offline media
-// ---------------------------------------------------------------------------
 
 /// `document` with every captions layer drawing nothing (its type becomes
 /// `null`, keeping ids, order, and parenting), as today's exporter skips
@@ -2897,9 +2885,6 @@ pub fn run_export(
     })
 }
 
-// ---------------------------------------------------------------------------
-// Agent stills
-// ---------------------------------------------------------------------------
 
 /// The output size of an agent still: the composition scaled so its longest
 /// edge is at most `max_dimension`, never enlarged (today's

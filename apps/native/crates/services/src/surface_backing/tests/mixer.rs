@@ -130,9 +130,6 @@ fn gain_and_db_conversion_preserve_silence_and_ceiling() {
 fn monitor_solo_is_exclusive_toggle_and_never_document_data() {
     let mut l = Listening {
         panel_shown: true,
-        window_visible: true,
-        playing: true,
-        audio_running: true,
         ..Default::default()
     };
     l.toggle("a", false);
@@ -143,29 +140,21 @@ fn monitor_solo_is_exclusive_toggle_and_never_document_data() {
     l.toggle("b", true);
     assert!(l.solo.is_empty());
     l.toggle("a", false);
-    l.window_visible = false;
     l.reconcile(&BTreeSet::from(["a".into()]));
     assert_eq!(l.solo.len(), 1);
-    assert!(!l.sample_meters());
     l.panel_shown = false;
     l.reconcile(&BTreeSet::from(["a".into()]));
     assert!(l.solo.is_empty());
 }
 #[test]
-fn solo_reconciles_removed_layers_and_meter_sampling_requires_all_gates() {
+fn solo_reconciles_removed_layers() {
     let mut l = Listening {
         panel_shown: true,
-        window_visible: true,
-        playing: true,
-        audio_running: true,
         ..Default::default()
     };
     l.toggle("gone", false);
     l.reconcile(&BTreeSet::new());
     assert!(l.solo.is_empty());
-    assert!(l.sample_meters());
-    l.audio_running = false;
-    assert!(!l.sample_meters());
 }
 #[test]
 fn meters_attack_fall_integrate_and_latch_clips() {
@@ -180,9 +169,6 @@ fn meters_attack_fall_integrate_and_latch_clips() {
     assert_eq!(m.hold_db, hold);
     assert!(m.clipped);
     m.clear_clip();
-    assert!(!m.clipped);
-    m.step(1., 1., 0.1).unwrap();
-    m.playback_started();
     assert!(!m.clipped);
 }
 #[test]

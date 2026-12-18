@@ -30,7 +30,6 @@ tiny-skia = { version = "0.12", optional = true }
 i_overlay = { version = "9.1", optional = true }
 
 [dev-dependencies]
-png = "0.18"
 # Exact float parsing for the bit-for-bit vector comparisons.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 

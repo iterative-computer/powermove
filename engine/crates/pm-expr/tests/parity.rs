@@ -135,7 +135,6 @@ fn external_run_matches_v8() {
     check_suite(&suite, "run");
 }
 
-// ── Math sweep ──────────────────────────────────────────────────────────────
 
 #[test]
 #[ignore = "external evidence: parity/run.ts runs it with PM_EXPR_PARITY_DIR"]
@@ -185,7 +184,6 @@ fn external_math_sweep_matches_v8() {
     assert_eq!(total_bad, 0, "math sweep mismatches");
 }
 
-// ── dependency soundness ────────────────────────────────────────────────────
 
 /// Every node path of a JSON tree, with the steps evaluation would record.
 fn paths(value: &Json, prefix: &mut Vec<Step>, out: &mut Vec<Vec<Step>>) {

@@ -1457,7 +1457,6 @@ fn history_steps(records: &[HistoryRecord], cursor: usize) -> SavedSteps {
     }
 }
 
-// ── the saved format ────────────────────────────────────────────────────────
 
 const DICTIONARY_FORMAT: &str = "powermove-history-dictionary";
 

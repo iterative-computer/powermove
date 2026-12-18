@@ -159,7 +159,6 @@ fn a_failing_operation_leaves_earlier_operations_applied() {
     assert_eq!(doc.revision(), 2);
 }
 
-// ── Random documents ────────────────────────────────────────────────────────
 
 /// SplitMix64: a small deterministic generator for document shapes.
 struct Rng(u64);

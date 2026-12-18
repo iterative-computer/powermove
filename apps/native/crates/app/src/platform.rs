@@ -241,9 +241,7 @@ pub fn open_url(url: &str) -> bool {
     // A development or lane build never opens anything in the person's
     // browser unless explicitly opted in for interactive local testing
     // (`PM_NATIVE_ALLOW_BROWSER=1`).
-    let allow_browser =
-        std::env::var_os("PM_NATIVE_ALLOW_BROWSER").as_deref() == Some(std::ffi::OsStr::new("1"));
-    if !allow_browser
+    if !pm_agents::account::allow_browser_from_env()
         && !opens_urls(
             cfg!(debug_assertions),
             pm_compat_runner::store_install::lane_launch(),

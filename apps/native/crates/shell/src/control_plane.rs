@@ -1540,7 +1540,6 @@ impl EditorControlPlane {
         Ok(())
     }
 
-    // --- Workspace CRUD + JSON Export/Import ---
 
     /// Lists all available workspaces with summary flags.
     pub fn list_workspaces(&self) -> Vec<WorkspaceSummary> {
@@ -1977,7 +1976,6 @@ impl EditorControlPlane {
         Ok(())
     }
 
-    // --- Theme Control ---
 
     pub fn set_theme_mode(&mut self, mode: Option<&str>) -> Result<(), String> {
         let mut next = self.theme.clone();
@@ -2031,7 +2029,6 @@ impl EditorControlPlane {
         self.theme.schema(scheme, accessibility).map_err(|e| e.0)
     }
 
-    // --- Keymap Control ---
 
     pub fn apply_keymap_preset(&mut self, id: &str) -> Result<Keymap, String> {
         let km = keymap::from_preset(id)?;
@@ -2066,7 +2063,6 @@ impl EditorControlPlane {
         Ok(km)
     }
 
-    // --- Control Styling, Liquid Glass & Component Authorship ---
 
     /// Returns the full truthful inventory of stylable controls, protected
     /// surfaces, and valid target/component namespaces.
@@ -2801,7 +2797,6 @@ impl EditorControlPlane {
     ) -> Result<ExecuteOutput, String> {
         let op = raw_op.strip_prefix("ext.").unwrap_or(raw_op);
         match op {
-            // ---- Layout -----------------------------------------------------
             "layout.get" => Ok(ExecuteOutput::read_only(self.layout_reply(host))),
             "layout.set" => {
                 let spec = args
@@ -3163,7 +3158,6 @@ impl EditorControlPlane {
                 Ok(ExecuteOutput::mutated(self.layout_reply(host)))
             }
 
-            // ---- Workspaces -------------------------------------------------
             "workspace.list" => {
                 let list = self.list_workspaces();
                 let val = if host.wrap_workspace_list {
@@ -3354,7 +3348,6 @@ impl EditorControlPlane {
                 Ok(out)
             }
 
-            // ---- Theme ------------------------------------------------------
             "theme.get" => Ok(ExecuteOutput::read_only(
                 self.theme_reply(op, ctx, host)?,
             )),
@@ -3453,7 +3446,6 @@ impl EditorControlPlane {
                 Ok(ExecuteOutput::read_only(val))
             }
 
-            // ---- Chrome -----------------------------------------------------
             "chrome.get" => {
                 let val = serde_json::to_value(&self.chrome).map_err(|e| e.to_string())?;
                 Ok(ExecuteOutput::read_only(val))
@@ -3615,7 +3607,6 @@ impl EditorControlPlane {
                 Ok(out)
             }
 
-            // ---- Keymap -----------------------------------------------------
             "keymap.get" => {
                 let mut val = self.export_keymap_json();
                 if host.unwrap_keymap_collections {
@@ -3694,7 +3685,6 @@ impl EditorControlPlane {
                 Ok(out)
             }
 
-            // ---- Controls & Liquid Glass ------------------------------------
             "controls.inventory" => Ok(ExecuteOutput::read_only(self.controls_inventory())),
             "controls.get" => {
                 let target = args.get("target").and_then(Value::as_str);

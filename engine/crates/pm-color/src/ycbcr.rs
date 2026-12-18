@@ -22,14 +22,6 @@ impl Matrix {
         kr: 0.2126,
         kb: 0.0722,
     };
-    pub const BT601: Matrix = Matrix {
-        kr: 0.299,
-        kb: 0.114,
-    };
-    pub const BT2020_NCL: Matrix = Matrix {
-        kr: 0.2627,
-        kb: 0.0593,
-    };
 
     /// The linear matrix, or `None` for RGB and nonlinear BT.2020 CL.
     pub fn of(coefficients: MatrixCoefficients) -> Option<Matrix> {
@@ -69,19 +61,6 @@ impl Matrix {
             [1.0, 1.0, 1.0],
             [0.0, cb_g as f32, cb_b as f32],
             [cr_r as f32, cr_g as f32, 0.0],
-        ]
-    }
-
-    /// The R′G′B′ → Y′CbCr matrix as WGSL columns (column j is the
-    /// contribution of R′, G′, B′).
-    pub fn to_ycbcr_columns(&self) -> [[f32; 3]; 3] {
-        let (kr, kb, kg) = (self.kr, self.kb, self.kg());
-        let sb = 1.0 / (2.0 * (1.0 - kb));
-        let sr = 1.0 / (2.0 * (1.0 - kr));
-        [
-            [kr as f32, (-kr * sb) as f32, ((1.0 - kr) * sr) as f32],
-            [kg as f32, (-kg * sb) as f32, (-kg * sr) as f32],
-            [kb as f32, ((1.0 - kb) * sb) as f32, (-kb * sr) as f32],
         ]
     }
 }
@@ -186,7 +165,11 @@ mod tests {
 
     #[test]
     fn matrices_invert() {
-        for m in [Matrix::BT709, Matrix::BT601, Matrix::BT2020_NCL] {
+        for m in [
+            Matrix::BT709,
+            Matrix::of(MatrixCoefficients::Bt601).unwrap(),
+            Matrix::of(MatrixCoefficients::Bt2020Ncl).unwrap(),
+        ] {
             for rgb in [
                 [0.0, 0.0, 0.0],
                 [1.0, 1.0, 1.0],
@@ -207,11 +190,6 @@ mod tests {
         let m = Matrix::BT709;
         let rgb = [0.3f64, 0.6, 0.9];
         let ycc = m.rgb_to_ycbcr(rgb);
-        let c = m.to_ycbcr_columns();
-        for row in 0..3 {
-            let v: f64 = (0..3).map(|j| f64::from(c[j][row]) * rgb[j]).sum();
-            assert!((v - ycc[row]).abs() < 1e-6);
-        }
         let c = m.to_rgb_columns();
         for row in 0..3 {
             let v: f64 = (0..3).map(|j| f64::from(c[j][row]) * ycc[j]).sum();

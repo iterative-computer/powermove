@@ -67,7 +67,7 @@ const HIT_SLACK: f64 = 6.;
 /// Narrower Text tool drags make point text.
 const PARAGRAPH_MIN: f64 = 8.;
 
-// ── caret geometry (text-geometry.ts) ─────────────────────────────────────
+// caret geometry (text-geometry.ts)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Align {
@@ -403,7 +403,6 @@ pub fn first_line(text: &str) -> String {
     }
 }
 
-// ── session ───────────────────────────────────────────────────────────────
 
 /// The edited layer as the kernel has it, read off the main thread.
 #[derive(Clone, Debug)]
@@ -1542,14 +1541,6 @@ impl GizmoSurface {
         cx: &mut Context<Self>,
     ) {
         self.edit_text(id, Entry::All, window, cx);
-    }
-    /// Return with one text layer selected edits it (Edit ▸ Edit Text).
-    pub fn edit_selected_text(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(id) = self.selected_text_layer() else {
-            return false;
-        };
-        self.edit_text(id, Entry::End, window, cx);
-        true
     }
     /// The one unlocked text layer selected, which Return edits. Read from
     /// the kernel only: the controller asks this inside its own update,

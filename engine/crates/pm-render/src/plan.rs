@@ -556,38 +556,7 @@ pub fn build<'r>(
     )
 }
 
-/// [`build`] with an effect host for layers with effects and adjustment
-/// layers.
-#[allow(clippy::too_many_arguments)]
-pub fn build_with_effects<'r>(
-    ev: &mut Evaluator,
-    root_comp: &Comp<'_>,
-    project: &Comp<'_>,
-    time: f64,
-    width: u32,
-    height: u32,
-    scale: (f64, f64),
-    assets: &'r dyn AssetResolver,
-    effects: Option<&'r dyn EffectHost>,
-) -> (CompPlan, Build<'r>) {
-    build_with(
-        ev,
-        root_comp,
-        project,
-        time,
-        width,
-        height,
-        scale,
-        assets,
-        effects,
-        crate::scene3d::Options3d::default(),
-        None,
-        BuildOptions::default(),
-        None,
-    )
-}
-
-/// [`build_with_effects`] with the 3D pass's options (view override, mesh
+/// [`build`] with an effect host, the 3D pass's options (view override, mesh
 /// layer definitions), text layout, motion blur, and the level 2
 /// resampler: text and captions layers draw through `text` (its fonts and
 /// glyph caches; `None`: they are unsupported).
