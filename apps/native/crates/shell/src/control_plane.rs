@@ -2622,6 +2622,9 @@ pub struct HostProfile {
     pub popout_default: [f32; 4],
     pub popout_include_id: bool,
     pub dock_floating_default: Option<&'static str>,
+    /// Moving to a dock tabs into its named (else first) group, rather than
+    /// opening a group of its own at that edge.
+    pub move_into_dock_group: bool,
     pub strict_close: bool,
     pub allow_unknown_open: bool,
     pub wrap_workspace_list: bool,
@@ -2644,6 +2647,7 @@ impl HostProfile {
         popout_default: [120.0, 120.0, 320.0, 420.0],
         popout_include_id: false,
         dock_floating_default: None,
+        move_into_dock_group: true,
         strict_close: true,
         allow_unknown_open: false,
         wrap_workspace_list: true,
@@ -2665,6 +2669,7 @@ impl HostProfile {
         popout_default: [120.0, 120.0, 340.0, 480.0],
         popout_include_id: true,
         dock_floating_default: Some("right"),
+        move_into_dock_group: false,
         strict_close: false,
         allow_unknown_open: false,
         wrap_workspace_list: false,
@@ -2686,6 +2691,7 @@ impl HostProfile {
         popout_default: [100.0, 100.0, 360.0, 520.0],
         popout_include_id: true,
         dock_floating_default: Some("right"),
+        move_into_dock_group: false,
         strict_close: false,
         allow_unknown_open: true,
         wrap_workspace_list: false,
@@ -3116,6 +3122,29 @@ impl EditorControlPlane {
                             .map_err(|e| e.to_string())?;
                     }
                     self.layout.tab_with(&panel, &tp, index)?;
+                } else if host.move_into_dock_group && self.layout.find(&panel).is_some() {
+                    let dock_idx = match dock_str {
+                        Some(dock) => self
+                            .layout
+                            .docks
+                            .iter()
+                            .position(|d| d.id == dock)
+                            .ok_or_else(|| format!("Unknown dock: {dock}"))?,
+                        None => args
+                            .get("dock")
+                            .or_else(|| args.get("toDock"))
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| "Missing dockId or targetPanel".to_owned())?
+                            as usize,
+                    };
+                    let group = args
+                        .get("group")
+                        .or_else(|| args.get("toGroup"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    self.layout
+                        .move_panel(&panel, dock_idx, group, as_tab)
+                        .map_err(|e| e.to_string())?;
                 } else if let Some(dock) = dock_str {
                     if panel == "viewer" && dock != "center" {
                         return Err("viewer must remain in center dock".into());
@@ -3985,6 +4014,28 @@ impl EditorControlPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extensions_move_a_panel_into_a_docks_group_and_agents_open_one_at_its_edge() {
+        let groups = |host, args: Value| {
+            let mut plane = EditorControlPlane::default();
+            let panel = plane.layout.docks.iter().find(|d| d.id == "left").unwrap().groups[0].tabs[0].clone();
+            let right = plane.layout.docks.iter().position(|d| d.id == "right").unwrap();
+            let mut args = args;
+            args["panelId"] = json!(panel);
+            if args["dock"] == "index" {
+                args["dock"] = json!(right);
+            }
+            let before = plane.layout.docks[right].groups.len();
+            plane.execute("layout.movePanel", &args, &ExecuteContext::default(), host).unwrap();
+            let after = &plane.layout.docks[right].groups;
+            (after.len() - before, after[0].tabs.contains(&panel))
+        };
+        assert_eq!(groups(HostProfile::EXTENSION, json!({"dockId": "right"})), (0, true));
+        assert_eq!(groups(HostProfile::EXTENSION, json!({"dock": "index"})), (0, true));
+        assert_eq!(groups(HostProfile::EXTENSION, json!({"dockId": "right", "asTab": false})).0, 1);
+        assert_eq!(groups(HostProfile::LIVE_MCP, json!({"dockId": "right"})).0, 1);
+    }
 
     #[test]
     fn apply_named_preset_after_effects_and_atomic_snapshot_restore() {
