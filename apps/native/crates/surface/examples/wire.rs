@@ -1,7 +1,7 @@
 //! The native half of the panel tests: applies each commit to a real surface,
 //! prepares the kit panel and prints what it became, one JSON line per input.
 //!
-//! An input is a commit, or `{"commit", "appearance", "focus", "glass"}`. A
+//! An input is a commit, or `{"commit", "appearance", "focus"}`. A
 //! rejected commit keeps the last tree, and its line shows that tree.
 use pm_design::{Accessibility, Scheme, Tokens};
 use pm_surface::{
@@ -56,7 +56,6 @@ fn main() {
                     &tokens(&input["appearance"]),
                     &Layout::new(),
                     input["focus"].as_u64(),
-                    input["glass"].as_bool().unwrap_or(false),
                 );
                 let accessibility: Vec<_> = panel
                     .accessibility

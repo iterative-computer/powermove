@@ -59,7 +59,6 @@ fn check(panel: &str, title: &str) {
             &pm_design::Tokens::new(scheme, Default::default()),
             &Default::default(),
             None,
-            false,
         );
         assert!(kit.diagnostics.is_empty(), "{panel}: {:?}", kit.diagnostics);
         assert!(

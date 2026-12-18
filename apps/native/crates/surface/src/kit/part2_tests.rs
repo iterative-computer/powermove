@@ -79,7 +79,7 @@ fn patch(s: &mut Surface, v: Value) {
     .unwrap();
 }
 fn panel(s: Surface, t: &Tokens) -> Panel {
-    Panel::prepare_with_token_table(Arc::new(s), t, &table(t), &Layout::new(), Some(1), true)
+    Panel::prepare_with_token_table(Arc::new(s), t, &table(t), &Layout::new(), Some(1))
 }
 fn ax(p: &Panel, id: u64) -> &accesskit::Node {
     &p.accessibility
@@ -179,7 +179,6 @@ fn current_design_tokens_resolve_without_a_host_table() {
         &tokens(),
         &Layout::new(),
         None,
-        false,
     );
     assert!(!p.diagnostics.iter().any(|d| d.code == "missingDesignToken"));
 }
@@ -206,7 +205,6 @@ fn missing_tokens_are_explicit_and_never_replaced_with_literals() {
         &table_without(&t, "metrics.group_radius"),
         &Layout::new(),
         None,
-        false,
     );
     assert_eq!(p.components[&1].radius, None);
     assert!(
@@ -262,7 +260,7 @@ fn all_field_borders_follow_increase_contrast() {
             Component::PopUpButton,
             Component::SegmentedControl,
         ] {
-            let r = Recipe::new(kind, &t, false);
+            let r = Recipe::new(kind, &t);
             assert_eq!(r.draw_border, contrast);
             assert_eq!(r.border, t.metrics.border);
         }
@@ -962,7 +960,6 @@ fn active_dark_theme_patches_survive_over_image_recipe_publication() {
         &table(&t),
         &Layout::new(),
         None,
-        true,
     );
     assert_eq!(p.components[&1].background, dark.colors.floating);
     let s = surface(Component::ViewerOverlay, json!({}));
@@ -993,7 +990,7 @@ fn review_followups_use_gizmo_tokens_and_selected_tangent_colours() {
                     Component::ViewerGizmo,
                     json!({"metadata":{"pmKit":{"kind":kind,"selected":selected,"hovered":hovered,"position":{"x":-10.25,"y":21.125}}}}),
                 );
-                let p = Panel::prepare(Arc::new(s), &t, &Layout::new(), None, false);
+                let p = Panel::prepare(Arc::new(s), &t, &Layout::new(), None);
                 let Decoration::ViewerGizmo(g) = &p.decorations[&1] else {
                     panic!()
                 };

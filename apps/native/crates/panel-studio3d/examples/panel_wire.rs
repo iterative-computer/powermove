@@ -15,7 +15,7 @@ fn main() {
         match s.apply_json(&line.expect("stdin")) {
             Ok(wire) => {
                 let appearances=[Scheme::Light,Scheme::Dark].map(|scheme| {
-                let panel=Panel::prepare(Arc::new(s.clone()),&Tokens::new(scheme,Accessibility::default()),&Layout::new(),None,false);
+                let panel=Panel::prepare(Arc::new(s.clone()),&Tokens::new(scheme,Accessibility::default()),&Layout::new(),None);
                 json!({"diagnostics":panel.diagnostics,"ax":panel.accessibility.nodes.iter().map(|(_,n)|json!({"role":format!("{:?}",n.role()),"label":n.label(),"disabled":n.is_disabled()})).collect::<Vec<_>>()})
             });
                 println!(

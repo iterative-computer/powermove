@@ -532,7 +532,6 @@ impl Prepared {
             &table.tokens,
             &Default::default(),
             None,
-            false,
         );
         let mut axes: HashMap<Id, Ax> = panel
             .accessibility

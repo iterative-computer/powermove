@@ -45,10 +45,9 @@ impl Panel {
         tokens: &pm_design::Tokens,
         layout: &Layout,
         focus: Option<Id>,
-        glass_available: bool,
     ) -> Self {
         let table = DesignTokenTable::from_design(tokens);
-        Self::prepare_with_token_table(surface, tokens, &table, layout, focus, glass_available)
+        Self::prepare_with_token_table(surface, tokens, &table, layout, focus)
     }
     /// Additive host seam for the newer design token catalog. Unresolved values
     /// remain neutral placeholders, reported in decorations and diagnostics.
@@ -58,7 +57,6 @@ impl Panel {
         table: &DesignTokenTable,
         layout: &Layout,
         focus: Option<Id>,
-        glass_available: bool,
     ) -> Self {
         let dark = pm_design::Tokens::new(pm_design::Scheme::Dark, tokens.accessibility);
         let image_tokens = if tokens.scheme == pm_design::Scheme::Dark {
@@ -73,7 +71,6 @@ impl Panel {
             table,
             layout,
             focus,
-            glass_available,
         )
     }
     /// Supply the active theme's dark palette so over-image controls preserve
@@ -85,7 +82,6 @@ impl Panel {
         table: &DesignTokenTable,
         layout: &Layout,
         focus: Option<Id>,
-        glass_available: bool,
     ) -> Self {
         // Controls nested in an InspectorRow sit in its `field`-high value well.
         let mut in_row = std::collections::BTreeSet::new();
@@ -111,7 +107,7 @@ impl Panel {
                     } else {
                         tokens
                     };
-                    let mut recipe = Recipe::new(kind, local, glass_available);
+                    let mut recipe = Recipe::new(kind, local);
                     additions::customize(&mut recipe, node, local, table);
                     if kind == Component::PopUpButton && in_row.contains(&node.id) {
                         recipe.visual_height = Some(tokens.metrics.field);
