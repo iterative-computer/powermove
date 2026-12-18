@@ -2,6 +2,7 @@
 //! can play the system's symbol effects (bounce, pulse…) that GPUI's drawn
 //! icons cannot. Staged like `NativeControl`: it scrolls and clips with the
 //! element it is painted in.
+use crate::appkit::{gpui_view, native_color};
 use gpui::{prelude::*, *};
 use gpui_macos::native_control::NativeControlSlot;
 use objc2::{
@@ -39,26 +40,13 @@ impl NativeSymbol {
         label: &str,
         window: &Window,
     ) -> Self {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let RawWindowHandle::AppKit(handle) =
-            HasWindowHandle::window_handle(window).unwrap().as_raw()
-        else {
-            unreachable!()
-        };
-        let gpui: Retained<NSView> =
-            unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
+        let gpui = gpui_view(window).expect("a macOS window");
         let mtm = MainThreadMarker::new().expect("a symbol is made on the main thread");
         let view = NSImageView::new(mtm);
         view.setImageScaling(NSImageScaling::ScaleNone);
         view.setImageAlignment(NSImageAlignment::AlignCenter);
         view.setAccessibilityLabel(Some(&NSString::from_str(label)));
-        let channel = |shift: u32| ((color >> shift) & 0xff) as f64 / 255.;
-        let tint = NSColor::colorWithSRGBRed_green_blue_alpha(
-            channel(16),
-            channel(8),
-            channel(0),
-            1.,
-        );
+        let tint = native_color(color);
         let sized = NSImageSymbolConfiguration::configurationWithPointSize_weight(
             point_size as f64,
             unsafe { NSFontWeightRegular },

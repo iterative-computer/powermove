@@ -1737,7 +1737,7 @@ impl Controller {
         (!self.builtins.agent_docked)
             .then(|| self.builtins.windows.get("agent").copied())
             .flatten()
-            .and_then(|w| w.update(cx, |_, w, _| crate::platform::ns_window(w)).ok())
+            .and_then(|w| w.update(cx, |_, w, _| pm_shell::appkit::ns_window(w)).ok())
             .flatten()
     }
     /// Ignore a dismissal that belonged to a picker the caller replaced.
@@ -4015,7 +4015,7 @@ impl Controller {
                             let owner = cx.entity();
                             cx.defer(move |cx| {
                                 let Ok(view) = handle.update(cx, |_, window, _| {
-                                    pm_shell::settings_window::gpui_view(window)
+                                    pm_shell::appkit::gpui_view(window)
                                 }) else {
                                     return;
                                 };
@@ -4679,7 +4679,7 @@ impl Controller {
                     }
                     let editor = self.host.borrow().window.clone();
                     let current = window.window_handle();
-                    let native = crate::platform::ns_window(window);
+                    let native = pm_shell::appkit::ns_window(window);
                     let editor_handle = native.as_ref()
                         .filter(|native| {
                             objc2::rc::Retained::as_ptr(native) == objc2::rc::Retained::as_ptr(&editor)
@@ -4703,7 +4703,7 @@ impl Controller {
                             if handle == current {
                                 native
                             } else {
-                                handle.update(cx, |_, w, _| crate::platform::ns_window(w))
+                                handle.update(cx, |_, w, _| pm_shell::appkit::ns_window(w))
                                     .ok().flatten()
                             }
                         });
@@ -4867,7 +4867,7 @@ impl Controller {
                     Ok(Value::Null)
                 }
                 "agent.attach" => {
-                    let target = crate::platform::ns_window(window)
+                    let target = pm_shell::appkit::ns_window(window)
                         .unwrap_or_else(|| self.host.borrow().window.clone());
                     let chosen = crate::platform::attach_paths(&target);
                     let runtime = self.builtins.runtime.clone();
@@ -4918,7 +4918,7 @@ impl Controller {
                         input["html"].as_str().unwrap_or_default(),
                         dark,
                     );
-                    let parent = crate::platform::ns_window(window)
+                    let parent = pm_shell::appkit::ns_window(window)
                         .unwrap_or_else(|| self.host.borrow().window.clone());
                     let viewer = pm_compat_host::visual::show(
                         Some(&parent),
@@ -5068,7 +5068,7 @@ impl Controller {
                     // the popover's: the sheet's window is looked up.
                     let on: objc2::rc::Retained<objc2_app_kit::NSWindow> = consent_window(
                         self.agent_popover_window(cx),
-                        crate::platform::ns_window(window),
+                        pm_shell::appkit::ns_window(window),
                         self.host.borrow().window.clone(),
                     );
                     let rx = Alert::new(
@@ -6839,13 +6839,13 @@ impl SurfaceWindow {
     /// leaves the threshold (before that it is the header's own press).
     fn begin_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::popover_drag::{Area, HeaderDrag, native};
-        let (Some(me), Some(editor)) = (crate::platform::ns_window(window), self.editor) else {
+        let (Some(me), Some(editor)) = (pm_shell::appkit::ns_window(window), self.editor) else {
             return;
         };
         let toolbar = f64::from(self.owner.read(cx).host.borrow().tokens.metrics.toolbar);
         let Ok(Some(content)) =
             cx.update_window(editor, |_, w, _| -> Option<crate::popover_drag::Area> {
-                crate::platform::ns_window(w).map(|n| native::content(&n))
+                pm_shell::appkit::ns_window(w).map(|n| native::content(&n))
             })
         else {
             return;
@@ -6876,7 +6876,7 @@ impl SurfaceWindow {
         else {
             return false;
         };
-        let Some(me) = crate::platform::ns_window(window) else {
+        let Some(me) = pm_shell::appkit::ns_window(window) else {
             return true;
         };
         native::move_to(&me, origin);
@@ -6897,7 +6897,7 @@ impl SurfaceWindow {
         };
         let panel = self.panel.clone();
         cx.update_window(editor, |root, w, cx| -> Option<bool> {
-            let native_window = crate::platform::ns_window(w)?;
+            let native_window = pm_shell::appkit::ns_window(w)?;
             let content = native::content(&native_window);
             let at = in_editor(native::pointer(), content);
             let shell = root.downcast::<pm_shell::view::Editor>().ok()?;
@@ -6944,7 +6944,7 @@ impl SurfaceWindow {
                 shell.update(cx, |e, cx| e.cancel_from_outside(cx));
             }
         });
-        if let Some(me) = crate::platform::ns_window(window) {
+        if let Some(me) = pm_shell::appkit::ns_window(window) {
             native::see_through(&me, false);
         }
         let popover = window.bounds().origin;
@@ -6963,7 +6963,7 @@ impl SurfaceWindow {
         let Some(drag) = self.drag.take() else {
             return;
         };
-        if let Some(me) = crate::platform::ns_window(window) {
+        if let Some(me) = pm_shell::appkit::ns_window(window) {
             native::move_to(&me, drag.start());
             native::see_through(&me, false);
         }

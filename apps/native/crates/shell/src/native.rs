@@ -34,6 +34,7 @@ use crate::{
         model_picker_frame, submenu_frame, threads_picker_frame,
     },
 };
+use crate::appkit::{filled_box, font_weight, gpui_view, native_color, ns_window, retrack_pointer};
 use foreign_types::ForeignType;
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
@@ -49,7 +50,6 @@ use pm_design::{
     ResolvedControlStyle, Scheme, Surface, Tokens, UiComponentKind, UiComponentSpec,
     UiMountMode, is_protected_command,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
@@ -579,14 +579,6 @@ pub fn settings() -> Accessibility {
 pub fn zoom_limit(dimensions: [f64; 2], backing: f64) -> f64 {
     8192. / dimensions[0].max(dimensions[1]) / backing
 }
-pub fn native_color(rgb: u32) -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha(
-        ((rgb >> 16) & 255) as f64 / 255.,
-        ((rgb >> 8) & 255) as f64 / 255.,
-        (rgb & 255) as f64 / 255.,
-        1.,
-    )
-}
 pub fn appearance(w: &NSWindow, t: &Tokens) {
     if std::env::var_os("PM_NATIVE_APPEARANCE").is_none() {
         w.setAppearance(None);
@@ -857,12 +849,9 @@ fn material(
 /// panics in its layer update, so windows use this instead.
 pub fn window_backdrop(w: &gpui::Window, t: &Tokens) {
     let mtm = MainThreadMarker::new().unwrap();
-    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(w).unwrap().as_raw()
-    else {
+    let Some(gpui) = gpui_view(w) else {
         return;
     };
-    let gpui: Retained<NSView> =
-        unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
     let (Some(window), Some(content)) =
         (gpui.window(), gpui.window().and_then(|w| w.contentView()))
     else {
@@ -937,15 +926,7 @@ fn sidebar_rect(width: f32, height: f64) -> [f64; 4] {
 /// this while its window is being drawn and resizing calls back into it.
 pub fn resize_from_top(w: &gpui::Window, height: f32, tallest: f32, cx: &mut gpui::App) {
     // A window with no AppKit view (a headless test's) has no frame to set.
-    let Ok(handle) = HasWindowHandle::window_handle(w) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
-    let view: Retained<NSView> =
-        unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
-    let Some(window) = view.window() else {
+    let Some(window) = ns_window(w) else {
         return;
     };
     cx.spawn(async move |_| {
@@ -975,12 +956,9 @@ pub fn resize_from_top(w: &gpui::Window, height: f32, tallest: f32, cx: &mut gpu
 /// The GPUI content stays clear.
 pub fn popover_frame(w: &gpui::Window, t: &Tokens) {
     let mtm = MainThreadMarker::new().unwrap();
-    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(w).unwrap().as_raw()
-    else {
+    let Some(gpui) = gpui_view(w) else {
         return;
     };
-    let gpui: Retained<NSView> =
-        unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
     let Some(window) = gpui.window() else {
         return;
     };
@@ -2245,21 +2223,7 @@ define_class!(
             unsafe {
                 let _: () = msg_send![super(self), updateTrackingAreas];
             }
-            for area in self.trackingAreas().to_vec() {
-                self.removeTrackingArea(&area);
-            }
-            let area = unsafe {
-                NSTrackingArea::initWithRect_options_owner_userInfo(
-                    <NSTrackingArea as objc2::AllocAnyThread>::alloc(),
-                    self.bounds(),
-                    NSTrackingAreaOptions::MouseEnteredAndExited
-                        | NSTrackingAreaOptions::ActiveAlways
-                        | NSTrackingAreaOptions::InVisibleRect,
-                    Some(self),
-                    None,
-                )
-            };
-            self.addTrackingArea(&area);
+            retrack_pointer(self, NSTrackingAreaOptions::ActiveAlways);
         }
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, _: &NSEvent) {
@@ -3806,21 +3770,7 @@ define_class!(
             unsafe {
                 let _: () = msg_send![super(self), updateTrackingAreas];
             }
-            for area in self.trackingAreas().to_vec() {
-                self.removeTrackingArea(&area);
-            }
-            let area = unsafe {
-                NSTrackingArea::initWithRect_options_owner_userInfo(
-                    <NSTrackingArea as objc2::AllocAnyThread>::alloc(),
-                    self.bounds(),
-                    NSTrackingAreaOptions::MouseEnteredAndExited
-                        | NSTrackingAreaOptions::ActiveAlways
-                        | NSTrackingAreaOptions::InVisibleRect,
-                    Some(self),
-                    None,
-                )
-            };
-            self.addTrackingArea(&area);
+            retrack_pointer(self, NSTrackingAreaOptions::ActiveAlways);
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -3950,22 +3900,6 @@ define_class!(
         }
     }
 );
-
-fn appkit_font_weight(weight: f32) -> NSFontWeight {
-    unsafe {
-        if weight >= 700.0 {
-            NSFontWeightBold
-        } else if weight >= 600.0 {
-            NSFontWeightSemibold
-        } else if weight >= 500.0 {
-            NSFontWeightMedium
-        } else if weight <= 300.0 {
-            NSFontWeightLight
-        } else {
-            NSFontWeightRegular
-        }
-    }
-}
 
 impl PMFlatToolbarButton {
     fn new(
@@ -4117,9 +4051,7 @@ impl PMFlatToolbarButton {
         let tokens = self.ivars().tokens.borrow();
         let font_size = f64::from(style.font_size.unwrap_or(tokens.typography.body));
         match style.font_weight {
-            Some(w) => unsafe {
-                NSFont::systemFontOfSize_weight(font_size, appkit_font_weight(w))
-            },
+            Some(w) => NSFont::systemFontOfSize_weight(font_size, font_weight(w)),
             None => NSFont::systemFontOfSize_weight(font_size, unsafe { NSFontWeightMedium }),
         }
     }
@@ -4313,9 +4245,7 @@ impl PMFlatToolbarButton {
         }
         let font_size = f64::from(style.font_size.unwrap_or(tokens.typography.body));
         let font = match style.font_weight {
-            Some(w) => unsafe {
-                NSFont::systemFontOfSize_weight(font_size, appkit_font_weight(w))
-            },
+            Some(w) => NSFont::systemFontOfSize_weight(font_size, font_weight(w)),
             None => NSFont::systemFontOfSize_weight(font_size, unsafe { NSFontWeightMedium }),
         };
         self.ivars().label_field.setFont(Some(&font));
@@ -5159,7 +5089,7 @@ fn build_native_component_view(
                 tokens.typography.body
             }));
             let font = match resolved.font_weight {
-                Some(w) => unsafe { NSFont::systemFontOfSize_weight(size, appkit_font_weight(w)) },
+                Some(w) => NSFont::systemFontOfSize_weight(size, font_weight(w)),
                 None => NSFont::systemFontOfSize(size),
             };
             label.setFont(Some(&font));
@@ -5215,13 +5145,7 @@ fn build_native_component_view(
             Retained::into_super(Retained::into_super(iv))
         }
         UiComponentKind::Divider => {
-            let line = NSBox::initWithFrame(
-                NSBox::alloc(mtm),
-                NSRect::new(NSPoint::ZERO, NSSize::new(1.0, 18.0)),
-            );
-            line.setBoxType(NSBoxType::Custom);
-            line.setBorderWidth(0.0);
-            line.setFillColor(&native_color(
+            let line = filled_box(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(1.0, 18.0)), &native_color(
                 resolved.border_color.unwrap_or(tokens.colors.separator),
             ));
             line.setHidden(resolved.hidden);
@@ -7149,6 +7073,7 @@ impl Host {
         self.tabs_shown.borrow_mut().1 = -1.0;
         self.sync_tabs();
     }
+
     fn sync_toolbar_centering(&self) {
         // Centered item identifiers (`Some(vec![])` uncenters all; `None` restores `["tools"]`
         // when `tools` is visible). Never center hidden items or leave `title` stranded in the
@@ -7184,7 +7109,6 @@ impl Host {
             .setCenteredItemIdentifiers(&objc2_foundation::NSSet::from_retained_slice(
                 &centered_ids,
             ));
-
     }
 
     /// The gear as a plain (glassless) button that opens Settings.
@@ -9023,12 +8947,7 @@ impl Host {
         t: Tokens,
     ) -> (Rc<RefCell<Self>>, async_channel::Receiver<Command>) {
         let mtm = MainThreadMarker::new().unwrap();
-        let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(w).unwrap().as_raw()
-        else {
-            panic!("macOS required")
-        };
-        let gpui: Retained<NSView> =
-            unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
+        let gpui = gpui_view(w).expect("a macOS window");
         let window = gpui.window().unwrap();
         let content = window.contentView().unwrap();
         appearance(&window, &t);
@@ -13154,22 +13073,7 @@ define_class!(
             unsafe {
                 let _: () = msg_send![super(self), updateTrackingAreas];
             }
-            for area in self.trackingAreas().to_vec() {
-                self.removeTrackingArea(&area);
-            }
-            let area = unsafe {
-                NSTrackingArea::initWithRect_options_owner_userInfo(
-                    <NSTrackingArea as objc2::AllocAnyThread>::alloc(),
-                    self.bounds(),
-                    NSTrackingAreaOptions::MouseMoved
-                        | NSTrackingAreaOptions::MouseEnteredAndExited
-                        | NSTrackingAreaOptions::ActiveAlways
-                        | NSTrackingAreaOptions::InVisibleRect,
-                    Some(self),
-                    None,
-                )
-            };
-            self.addTrackingArea(&area);
+            retrack_pointer(self, NSTrackingAreaOptions::MouseMoved | NSTrackingAreaOptions::ActiveAlways);
         }
         // Nothing lights as the menu opens under a resting pointer: only a
         // move does.
@@ -13349,16 +13253,10 @@ fn definition_sheet(t: &Tokens, json: &str) -> Retained<DefinitionTarget> {
         NSSize::new(inner, error_h),
     ));
     content.addSubview(&error);
-    let line = NSBox::initWithFrame(
-        NSBox::alloc(mtm),
-        NSRect::new(
+    let line = filled_box(mtm, NSRect::new(
             NSPoint::new(0., footer_h),
             NSSize::new(width, m.border as f64),
-        ),
-    );
-    line.setBoxType(NSBoxType::Custom);
-    line.setBorderWidth(0.);
-    line.setFillColor(&native_color(c.separator));
+        ), &native_color(c.separator));
     content.addSubview(&line);
     let target: Retained<DefinitionTarget> = unsafe {
         msg_send![
@@ -13497,16 +13395,10 @@ pub fn workspace_sheet(t: &Tokens, placeholder: &str) -> Sheet {
     field.setAccessibilityLabel(Some(&NSString::from_str("Workspace Name")));
     content.addSubview(&field);
     // Footer: a separator, then Cancel and Save trailing.
-    let line = NSBox::initWithFrame(
-        NSBox::alloc(mtm),
-        NSRect::new(
+    let line = filled_box(mtm, NSRect::new(
             NSPoint::new(0., footer_h),
             NSSize::new(width, m.border as f64),
-        ),
-    );
-    line.setBoxType(NSBoxType::Custom);
-    line.setBorderWidth(0.);
-    line.setFillColor(&native_color(c.separator));
+        ), &native_color(c.separator));
     content.addSubview(&line);
     let target: Retained<SheetTarget> = unsafe { msg_send![SheetTarget::alloc(mtm), init] };
     let button = |title: &str, action: objc2::runtime::Sel, key: &str| {
@@ -14153,10 +14045,7 @@ impl Popup {
         );
         let chrome = (surface == Surface::Palette)
             .then(|| spotlight::Chrome::new(mtm, &body, t, window.backingScaleFactor().recip()));
-        let glider = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::ZERO);
-        glider.setBoxType(NSBoxType::Custom);
-        glider.setFillColor(&popup_highlight(t));
-        glider.setBorderWidth(0.);
+        let glider = filled_box(mtm, NSRect::ZERO, &popup_highlight(t));
         let shape = popup_shape(t, surface);
         glider.setCornerRadius(if surface == Surface::Palette {
             f64::from(spotlight::ROW_RADIUS)
@@ -14970,16 +14859,10 @@ impl PopupLayout<'_> {
                     let thickness = self.list.window().map_or(1., |window| {
                         window.backingScaleFactor().recip()
                     });
-                    let line = NSBox::initWithFrame(
-                        NSBox::alloc(mtm),
-                        NSRect::new(
+                    let line = filled_box(mtm, NSRect::new(
                             NSPoint::new(edge, y + padding),
                             NSSize::new((width - 2. * edge).max(0.), thickness),
-                        ),
-                    );
-                    line.setBoxType(NSBoxType::Custom);
-                    line.setBorderWidth(0.);
-                    line.setFillColor(&native_color(t.colors.separator));
+                        ), &native_color(t.colors.separator));
                     line.setAccessibilityElement(false);
                     self.list.addSubview(&line);
                     self.parts.push(Retained::into_super(line));
@@ -15126,17 +15009,11 @@ impl PopupLayout<'_> {
                 trailing -= w + t.space.md as f64;
             }
             if !is_palette && disclosure.is_none() && c.modified {
-                let dot = NSBox::initWithFrame(
-                    NSBox::alloc(mtm),
-                    NSRect::new(
+                let dot = filled_box(mtm, NSRect::new(
                         NSPoint::new(trailing - 6., y + ((row_h - 6.) / 2.).floor()),
                         NSSize::new(6., 6.),
-                    ),
-                );
-                dot.setBoxType(NSBoxType::Custom);
-                dot.setBorderWidth(0.);
+                    ), &native_color(t.colors.accent));
                 dot.setCornerRadius(3.);
-                dot.setFillColor(&native_color(t.colors.accent));
                 dot.setAccessibilityElement(false);
                 self.list.addSubview(&dot);
                 self.parts.push(Retained::into_super(dot));
@@ -15282,18 +15159,13 @@ impl PopupLayout<'_> {
                 if disclosure.is_none()
                     && let Some(rgb) = c.swatch
                 {
-                    let swatch = NSBox::initWithFrame(
-                        NSBox::alloc(mtm),
-                        NSRect::new(
+                    let swatch = filled_box(mtm, NSRect::new(
                             NSPoint::new(title_lead, y + ((row_h - 8.) / 2.).floor()),
                             NSSize::new(8., 8.),
-                        ),
-                    );
-                    swatch.setBoxType(NSBoxType::Custom);
+                        ), &native_color(rgb));
                     swatch.setBorderWidth(1.);
                     swatch.setBorderColor(&native_color(t.colors.separator));
                     swatch.setCornerRadius(4.);
-                    swatch.setFillColor(&native_color(rgb));
                     swatch.setAccessibilityElement(false);
                     self.list.addSubview(&swatch);
                     self.parts.push(Retained::into_super(swatch));
@@ -15406,18 +15278,10 @@ impl PopupLayout<'_> {
                     .list
                     .window()
                     .map_or(1., |window| window.backingScaleFactor().recip());
-                let line = NSBox::initWithFrame(
-                    NSBox::alloc(mtm),
-                    NSRect::new(
+                let line = filled_box(mtm, NSRect::new(
                         NSPoint::new(edge, y + padding),
                         NSSize::new((width - 2. * edge).max(0.), thickness),
-                    ),
-                );
-                line.setBoxType(NSBoxType::Custom);
-                line.setBorderWidth(0.);
-                line.setFillColor(
-                    &native_color(t.colors.separator).colorWithAlphaComponent(0.55),
-                );
+                    ), &native_color(t.colors.separator).colorWithAlphaComponent(0.55));
                 line.setAccessibilityElement(false);
                 self.list.addSubview(&line);
                 self.parts.push(Retained::into_super(line));
@@ -15535,16 +15399,10 @@ impl PopupLayout<'_> {
                 .list
                 .window()
                 .map_or(1., |window| window.backingScaleFactor().recip());
-            let line = NSBox::initWithFrame(
-                NSBox::alloc(mtm),
-                NSRect::new(
+            let line = filled_box(mtm, NSRect::new(
                     NSPoint::new(0., height - above),
                     NSSize::new(width, thickness),
-                ),
-            );
-            line.setBoxType(NSBoxType::Custom);
-            line.setBorderWidth(0.);
-            line.setFillColor(&native_color(t.colors.separator).colorWithAlphaComponent(0.55));
+                ), &native_color(t.colors.separator).colorWithAlphaComponent(0.55));
             line.setAccessibilityElement(false);
             body.addSubview(&line);
             self.parts.push(Retained::into_super(line));

@@ -2700,7 +2700,7 @@ impl Driver {
                     let handle = AGENT_WINDOW.with(|w| w.borrow().as_ref().and_then(|f| f(cx)))?;
                     handle
                         .update(cx, |_, window, _| {
-                            crate::platform::ns_window(window)
+                            pm_shell::appkit::ns_window(window)
                                 .map(|ns| (ns.windowNumber() as u32, window.scale_factor()))
                         })
                         .ok()

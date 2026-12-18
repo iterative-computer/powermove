@@ -8,6 +8,7 @@
 //! (`NativeControlSlot`), staged with the element's bounds and the content
 //! mask of the scroll region it is in, so it scrolls and clips with GPUI's
 //! frame and never draws outside its panel.
+use crate::appkit::{font_weight, gpui_view, native_color, retrack_pointer};
 use gpui::{prelude::*, *};
 use gpui_macos::native_control::NativeControlSlot;
 use objc2::{
@@ -146,22 +147,6 @@ define_class!(
         }
     }
 );
-
-fn font_weight_for(weight: f32) -> NSFontWeight {
-    unsafe {
-        if weight >= 700.0 {
-            NSFontWeightBold
-        } else if weight >= 600.0 {
-            NSFontWeightSemibold
-        } else if weight >= 500.0 {
-            NSFontWeightMedium
-        } else if weight <= 300.0 {
-            NSFontWeightLight
-        } else {
-            NSFontWeightRegular
-        }
-    }
-}
 
 fn concentric_inner_radius(outer: f64, pad: f64) -> f64 {
     if outer <= 0.0 {
@@ -308,21 +293,7 @@ define_class!(
             unsafe {
                 let _: () = msg_send![super(self), updateTrackingAreas];
             }
-            for area in self.trackingAreas().to_vec() {
-                self.removeTrackingArea(&area);
-            }
-            let area = unsafe {
-                NSTrackingArea::initWithRect_options_owner_userInfo(
-                    <NSTrackingArea as objc2::AllocAnyThread>::alloc(),
-                    self.bounds(),
-                    NSTrackingAreaOptions::MouseEnteredAndExited
-                        | NSTrackingAreaOptions::ActiveAlways
-                        | NSTrackingAreaOptions::InVisibleRect,
-                    Some(self),
-                    None,
-                )
-            };
-            self.addTrackingArea(&area);
+            retrack_pointer(self, NSTrackingAreaOptions::ActiveAlways);
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -614,13 +585,13 @@ impl PMFlatSegmentButton {
             style.text_color.unwrap_or(tokens.colors.text)
         };
 
-        let ink = srgb(text_rgb);
+        let ink = native_color(text_rgb);
         state.label_field.setTextColor(Some(&ink));
         state.icon_view.setContentTintColor(Some(&ink));
         let font_size = f64::from(style.font_size.unwrap_or(tokens.typography.body));
         let weight = style
             .font_weight
-            .map(font_weight_for)
+            .map(font_weight)
             .unwrap_or(unsafe {
                 if selected {
                     NSFontWeightMedium
@@ -634,7 +605,7 @@ impl PMFlatSegmentButton {
         if let Some(layer) = self.layer() {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
-            layer.setBackgroundColor(fill_rgb.map(|rgb| srgb(rgb).CGColor()).as_deref());
+            layer.setBackgroundColor(fill_rgb.map(|rgb| native_color(rgb).CGColor()).as_deref());
             CATransaction::commit();
         }
 
@@ -648,7 +619,7 @@ impl PMFlatSegmentButton {
             if let Some(ul_layer) = state.underline_view.layer() {
                 CATransaction::begin();
                 CATransaction::setDisableActions(true);
-                ul_layer.setBackgroundColor(Some(&srgb(accent_rgb).CGColor()));
+                ul_layer.setBackgroundColor(Some(&native_color(accent_rgb).CGColor()));
                 CATransaction::commit();
             }
         }
@@ -795,12 +766,12 @@ impl PMFlatSegmentedView {
             } else {
                 style.fill.or(Some(tokens.colors.field))
             };
-            layer.setBackgroundColor(bg.map(|rgb| srgb(rgb).CGColor()).as_deref());
+            layer.setBackgroundColor(bg.map(|rgb| native_color(rgb).CGColor()).as_deref());
             if style.border_width > 0.0
                 && let Some(border_rgb) = style.border_color
             {
                 layer.setBorderWidth(f64::from(style.border_width));
-                layer.setBorderColor(Some(&srgb(border_rgb).CGColor()));
+                layer.setBorderColor(Some(&native_color(border_rgb).CGColor()));
             } else {
                 layer.setBorderWidth(0.0);
                 layer.setBorderColor(None);
@@ -1842,16 +1813,11 @@ pub fn snapshot_image_on_ground(
     let rep = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data)?;
     snapshot_bitmap_on_ground(&rep, Some(ground))
 }
-/// `rgb` (0xRRGGBB) as an sRGB colour.
 /// Sets a slider's look knobs: `trackFillColor`, or nil (the system's own
 /// fill) where no recipe applies. AppKit draws the fill only while the app is
 /// active, as it does the accent; an inactive window shows its stock track.
 pub fn wear_slider_knobs(slider: &NSSlider, knobs: pm_design::look::Slider) {
-    slider.setTrackFillColor(knobs.fill.map(srgb).as_deref());
-}
-fn srgb(rgb: u32) -> Retained<NSColor> {
-    let channel = |shift: u32| ((rgb >> shift) & 255) as f64 / 255.;
-    NSColor::colorWithSRGBRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.)
+    slider.setTrackFillColor(knobs.fill.map(native_color).as_deref());
 }
 
 #[derive(Clone, Copy)]
@@ -1939,12 +1905,12 @@ fn apply_flat_layer(view: &NSView, resolved: &ResolvedControlStyle, default_fill
         } else {
             resolved.fill.or(default_fill)
         };
-        layer.setBackgroundColor(fill.map(|rgb| srgb(rgb).CGColor()).as_deref());
+        layer.setBackgroundColor(fill.map(|rgb| native_color(rgb).CGColor()).as_deref());
         if resolved.border_width > 0.0
             && let Some(border_rgb) = resolved.border_color
         {
             layer.setBorderWidth(f64::from(resolved.border_width));
-            layer.setBorderColor(Some(&srgb(border_rgb).CGColor()));
+            layer.setBorderColor(Some(&native_color(border_rgb).CGColor()));
         } else {
             layer.setBorderWidth(0.0);
             layer.setBorderColor(None);
@@ -2422,7 +2388,7 @@ fn make_control_with_sink(
                 // A disabled tinted button is the system's plain grey one
                 // until it can be pressed (a dimmed accent reads as muddy).
                 if let Some(rgb) = tint.filter(|_| !disabled) {
-                    v.setBezelColor(Some(&srgb(rgb)));
+                    v.setBezelColor(Some(&native_color(rgb)));
                 }
                 if default {
                     v.setKeyEquivalent(&NSString::from_str("\r"));
@@ -2526,14 +2492,7 @@ impl NativeControl {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let RawWindowHandle::AppKit(handle) =
-            HasWindowHandle::window_handle(window).unwrap().as_raw()
-        else {
-            unreachable!()
-        };
-        let gpui: Retained<NSView> =
-            unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
+        let gpui = gpui_view(window).expect("a macOS window");
         let (tx, rx) = async_channel::bounded(32);
         let (control, target) = make_control(&spec, t, Some(gpui.clone()), false, tx);
         let ControlSpec {
@@ -3108,7 +3067,7 @@ impl NativeControl {
         }
         self.control.enabled(!disabled);
         if let (Control::Button(v), Some(rgb)) = (&self.control, self.tint) {
-            v.setBezelColor((!disabled).then(|| srgb(rgb)).as_deref());
+            v.setBezelColor((!disabled).then(|| native_color(rgb)).as_deref());
         }
         if self.inline {
             // The title names the current value, so the width follows it.
@@ -3156,7 +3115,7 @@ impl NativeControl {
                         v.setContentTintColor(None);
                         if matches!(self._target.ivars().kind, Kind::Push) {
                             v.setBezelColor(
-                                self.tint.filter(|_| v.isEnabled()).map(srgb).as_deref(),
+                                self.tint.filter(|_| v.isEnabled()).map(native_color).as_deref(),
                             );
                         }
                     }
@@ -3235,7 +3194,7 @@ impl NativeControl {
                     } else {
                         resolved.text_color
                     } {
-                        v.setContentTintColor(Some(&srgb(rgb)));
+                        v.setContentTintColor(Some(&native_color(rgb)));
                     } else {
                         v.setContentTintColor(None);
                     }
@@ -3254,11 +3213,11 @@ impl NativeControl {
                     }
                     if is_push {
                         if let Some(rgb) = resolved.accent.or(resolved.fill) {
-                            v.setBezelColor(Some(&srgb(rgb)));
+                            v.setBezelColor(Some(&native_color(rgb)));
                         }
                     }
                     if let Some(rgb) = resolved.text_color {
-                        v.setContentTintColor(Some(&srgb(rgb)));
+                        v.setContentTintColor(Some(&native_color(rgb)));
                     }
                 }
             }
@@ -3276,7 +3235,7 @@ impl NativeControl {
                     }
                 }
                 v.setContentTintColor(
-                    resolved.text_color.map(srgb)
+                    resolved.text_color.map(native_color)
                         .or_else(|| (self.inline && self.quiet).then(NSColor::secondaryLabelColor))
                         .as_deref(),
                 );
@@ -3295,7 +3254,7 @@ impl NativeControl {
             }
             Control::Slider(v) => {
                 if let Some(rgb) = resolved.accent.or(resolved.selected_fill) {
-                    v.setTrackFillColor(Some(&srgb(rgb)));
+                    v.setTrackFillColor(Some(&native_color(rgb)));
                 }
                 if flat && resolved.border_width > 0.0 {
                     apply_flat_layer(v.as_ref(), resolved, None);
@@ -3311,7 +3270,7 @@ impl NativeControl {
                     let fill_rgb = resolved.fill.unwrap_or(t.colors.field);
                     v.setBackgroundColor(None);
                     if let Some(rgb) = resolved.text_color {
-                        v.setTextColor(Some(&srgb(rgb)));
+                        v.setTextColor(Some(&native_color(rgb)));
                     }
                     apply_flat_layer(v.as_ref(), resolved, Some(fill_rgb));
                 } else {
@@ -3334,7 +3293,7 @@ impl NativeControl {
                     let fill_rgb = resolved.fill.unwrap_or(t.colors.field);
                     v.setBackgroundColor(None);
                     if let Some(rgb) = resolved.text_color {
-                        v.setTextColor(Some(&srgb(rgb)));
+                        v.setTextColor(Some(&native_color(rgb)));
                     }
                     apply_flat_layer(v.as_ref(), resolved, Some(fill_rgb));
                 } else {
@@ -3470,14 +3429,7 @@ impl Render for NativeControl {
 /// Record an opaque GPUI overlay rect so AppKit controls/text slots staged
 /// beneath it in the same paint are hidden instead of bleeding through.
 pub fn occlude_native_overlay(bounds: Bounds<Pixels>, window: &Window) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
-    let Some(view) = (unsafe { Retained::retain(handle.ns_view.as_ptr().cast::<NSView>()) }) else {
+    let Some(view) = gpui_view(window) else {
         return;
     };
     let rect = ns_rect(bounds);
@@ -3746,13 +3698,7 @@ pub(crate) fn ns_rect(b: Bounds<Pixels>) -> NSRect {
 /// `#rrggbb` as an sRGB colour.
 fn hex_colour(hex: &str) -> Option<Retained<NSColor>> {
     let v = u32::from_str_radix(hex.trim_start_matches('#').get(..6)?, 16).ok()?;
-    let c = |shift: u32| f64::from((v >> shift) & 0xff) / 255.;
-    Some(NSColor::colorWithSRGBRed_green_blue_alpha(
-        c(16),
-        c(8),
-        c(0),
-        1.,
-    ))
+    Some(native_color(v))
 }
 /// A colour as `#rrggbb` in sRGB.
 fn colour_hex(colour: &NSColor) -> String {

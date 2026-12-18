@@ -5,6 +5,7 @@
 //! only under the pointer. Its width hugs the line up to a cap; a new line
 //! cross-fades in. The native view and the layout tests share this layout.
 use super::*;
+use crate::appkit::{native_color, retrack_pointer};
 use objc2::AnyThread;
 use objc2_foundation::{
     NSAttributedString, NSDictionary, NSInsetRect, NSRunLoop, NSRunLoopCommonModes, NSTimer,
@@ -325,21 +326,7 @@ struct UndoState {
 }
 
 fn tracking(view: &NSView) {
-    for area in view.trackingAreas().to_vec() {
-        view.removeTrackingArea(&area);
-    }
-    let area = unsafe {
-        NSTrackingArea::initWithRect_options_owner_userInfo(
-            NSTrackingArea::alloc(),
-            view.bounds(),
-            NSTrackingAreaOptions::MouseEnteredAndExited
-                | NSTrackingAreaOptions::ActiveInActiveApp
-                | NSTrackingAreaOptions::InVisibleRect,
-            Some(view),
-            None,
-        )
-    };
-    view.addTrackingArea(&area);
+    retrack_pointer(view, NSTrackingAreaOptions::ActiveInActiveApp);
 }
 
 define_class!(

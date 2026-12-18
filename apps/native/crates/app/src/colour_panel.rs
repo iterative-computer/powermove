@@ -125,7 +125,7 @@ pub fn menu(
         serde_json::json!({"label":"Colors…"}),
         serde_json::json!({"label":"Sample from Screen"}),
     ];
-    let parent = editor_window(window);
+    let parent = pm_shell::appkit::ns_window(window);
     crate::v4_native::menu(window, &options, cx, move |index, cx| {
         let chosen = match index {
             Some(0) => choose(initial, parent),
@@ -139,16 +139,6 @@ pub fn menu(
         })
         .detach();
     });
-}
-/// The AppKit window behind a GPUI window.
-fn editor_window(window: &gpui::Window) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
-    else {
-        return None;
-    };
-    let view = unsafe { &*(handle.ns_view.as_ptr() as *const objc2_app_kit::NSView) };
-    view.window()
 }
 /// Installed families, for the font menu.
 pub fn font_families() -> Vec<String> {

@@ -367,7 +367,7 @@ impl Controller {
         self.builtins
             .windows
             .get("settings")
-            .and_then(|h| h.update(cx, |_, w, _| crate::platform::ns_window(w)).ok())
+            .and_then(|h| h.update(cx, |_, w, _| pm_shell::appkit::ns_window(w)).ok())
             .flatten()
             .unwrap_or_else(|| self.host.borrow().window.clone())
     }

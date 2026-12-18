@@ -9,6 +9,7 @@
 //! spinner or a symbol, may take a tone, and grows into a card with its
 //! buttons under its two lines when something needs the person. The system
 //! draws, tracks and focuses it; GPUI only places it (`NativeControlSlot`).
+use crate::appkit::{gpui_view, native_color};
 use gpui::{prelude::*, *};
 use gpui_macos::native_control::NativeControlSlot;
 use objc2::{
@@ -226,7 +227,7 @@ impl Capsule {
             self.body_size,
             unsafe { NSFontWeightRegular },
         )));
-        let ink = tone.map_or_else(NSColor::labelColor, crate::native::native_color);
+        let ink = tone.map_or_else(NSColor::labelColor, native_color);
         self.label.setTextColor(Some(&ink));
         if self.lead.as_ref().map(|(l, _)| l) != Some(lead) {
             if let Some((_, view)) = self.lead.take() {
@@ -306,10 +307,7 @@ impl Capsule {
             .setAccessibilityLabel(Some(&NSString::from_str(label)));
         self.detail.setStringValue(&NSString::from_str(detail));
         self.detail.setHidden(detail.is_empty());
-        let ink = color.map_or_else(NSColor::secondaryLabelColor, |c| {
-            let f = |shift: u32| ((c >> shift) & 0xff) as f64 / 255.;
-            NSColor::colorWithSRGBRed_green_blue_alpha(f(16), f(8), f(0), 1.)
-        });
+        let ink = color.map_or_else(NSColor::secondaryLabelColor, native_color);
         self.detail.setTextColor(Some(&ink));
         self.layout(!detail.is_empty(), room)
     }
@@ -423,14 +421,7 @@ impl GlassBar {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let RawWindowHandle::AppKit(handle) =
-            HasWindowHandle::window_handle(window).unwrap().as_raw()
-        else {
-            unreachable!()
-        };
-        let gpui: Retained<NSView> =
-            unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
+        let gpui = gpui_view(window).expect("a macOS window");
         let mtm = MainThreadMarker::new().unwrap();
         let (tx, rx) = async_channel::bounded(8);
         let target: Retained<Target> = unsafe {

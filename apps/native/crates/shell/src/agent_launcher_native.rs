@@ -1,5 +1,6 @@
 //! AppKit Agent launcher and its list of running threads.
 use super::*;
+use crate::appkit::{native_color, retrack_pointer};
 use crate::agent_launcher::{Launcher, Snapshot, Tone};
 use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes, NSTimer};
 fn now() -> u64 {
@@ -48,9 +49,7 @@ define_class!(
         #[unsafe(method(updateTrackingAreas))]
         fn tracking(&self) {
             unsafe { let _: () = msg_send![super(self), updateTrackingAreas]; }
-            for a in self.trackingAreas().to_vec() { self.removeTrackingArea(&a); }
-            let a = unsafe { NSTrackingArea::initWithRect_options_owner_userInfo(<NSTrackingArea as objc2::AllocAnyThread>::alloc(),self.bounds(),NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways | NSTrackingAreaOptions::InVisibleRect,Some(self),None) };
-            self.addTrackingArea(&a);
+            retrack_pointer(self, NSTrackingAreaOptions::ActiveAlways);
         }
         /// Flat-styled, it is as big as the bar's other flat buttons (their
         /// height, square), not its image's size.
@@ -117,9 +116,7 @@ define_class!(
         #[unsafe(method(updateTrackingAreas))]
         fn tracking(&self) {
             unsafe {let _:()=msg_send![super(self),updateTrackingAreas];}
-            for a in self.trackingAreas().to_vec() {self.removeTrackingArea(&a);}
-            let area=unsafe {NSTrackingArea::initWithRect_options_owner_userInfo(<NSTrackingArea as objc2::AllocAnyThread>::alloc(),self.bounds(),NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways | NSTrackingAreaOptions::InVisibleRect,Some(self),None)};
-            self.addTrackingArea(&area);
+            retrack_pointer(self, NSTrackingAreaOptions::ActiveAlways);
         }
         #[unsafe(method(mouseEntered:))]
         fn entered(&self,_:&NSEvent) {if let Some(b)=self.ivars().load() {if let Some(t)=b.ivars().hover.borrow_mut().take(){t.invalidate();}}}

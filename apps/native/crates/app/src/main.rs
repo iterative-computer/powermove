@@ -851,7 +851,7 @@ fn main() -> Result<()> {
                 entry::register(&entity, window.window_handle(), cx);
                 providers::init(profile.clone(), cx);
                 agent_clients::init(profile.clone(), cx);
-                if let Some(ns) = platform::ns_window(window) {
+                if let Some(ns) = pm_shell::appkit::ns_window(window) {
                     updates::after_launch(profile.clone(), ns, cx);
                 }
                 perf_gate::install(&entity, cx);

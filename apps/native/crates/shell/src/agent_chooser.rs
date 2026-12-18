@@ -11,6 +11,7 @@
 //! chosen row's index back as `agentPick:i`, as its menus do; a row that
 //! `stays` keeps the picker open for the rows that follow it.
 use super::*;
+use crate::appkit::{filled_box, native_color, retrack_pointer};
 use objc2::Message;
 use objc2::runtime::Bool;
 use objc2_foundation::{NSNotification, NSNotificationCenter};
@@ -330,23 +331,7 @@ define_class!(
         }
         #[unsafe(method(updateTrackingAreas))]
         fn update_tracking_areas(&self) {
-            for area in self.trackingAreas().to_vec() {
-                self.removeTrackingArea(&area);
-            }
-            use objc2::AnyThread;
-            let area = unsafe {
-                NSTrackingArea::initWithRect_options_owner_userInfo(
-                    NSTrackingArea::alloc(),
-                    self.bounds(),
-                    NSTrackingAreaOptions::MouseMoved
-                        | NSTrackingAreaOptions::MouseEnteredAndExited
-                        | NSTrackingAreaOptions::ActiveAlways
-                        | NSTrackingAreaOptions::InVisibleRect,
-                    Some(self),
-                    None,
-                )
-            };
-            self.addTrackingArea(&area);
+            retrack_pointer(self, NSTrackingAreaOptions::MouseMoved | NSTrackingAreaOptions::ActiveAlways);
             unsafe { let _: () = msg_send![super(self), updateTrackingAreas]; }
         }
         #[unsafe(method(mouseMoved:))]
@@ -677,20 +662,14 @@ fn mark(name: &str, points: f64, ink: u32, mtm: MainThreadMarker) -> Retained<NS
 }
 
 fn rule(frame: NSRect, t: &Tokens, mtm: MainThreadMarker) -> Retained<NSBox> {
-    let line = NSBox::initWithFrame(NSBox::alloc(mtm), frame);
-    line.setBoxType(NSBoxType::Custom);
-    line.setBorderWidth(0.);
-    line.setFillColor(&native_color(t.colors.separator));
+    let line = filled_box(mtm, frame, &native_color(t.colors.separator));
     line.setAccessibilityElement(false);
     line
 }
 
 fn tile(frame: NSRect, fill: u32, radius: f64, mtm: MainThreadMarker) -> Retained<NSBox> {
-    let tile = NSBox::initWithFrame(NSBox::alloc(mtm), frame);
-    tile.setBoxType(NSBoxType::Custom);
-    tile.setBorderWidth(0.);
+    let tile = filled_box(mtm, frame, &native_color(fill));
     tile.setCornerRadius(radius);
-    tile.setFillColor(&native_color(fill));
     tile.setAccessibilityElement(false);
     tile
 }

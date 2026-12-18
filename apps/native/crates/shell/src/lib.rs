@@ -18,6 +18,10 @@ pub fn set_tabs_mode(tabs: bool) {
 pub mod input;
 pub mod drag;
 pub mod agent_menu;
+#[cfg(target_os = "macos")]
+pub mod appkit;
+#[cfg(target_os = "macos")]
+pub use appkit::native_color;
 pub mod area;
 #[cfg(target_os = "macos")]
 pub mod brand;
@@ -118,7 +122,7 @@ pub use native::{
     AgentStatus, viewer_preference, set_viewer_preference, motion_reduced, reduce_interface_motion, set_reduce_interface_motion, apply_tabs_mode, editor_window_tabbing, front_window_id,
     live_window_ids, opens_in_place, project_menu_entries,
     ADD, Command, ExportActivity, FlowchartRow, TaskStatus, Host, MenuEntry, SHAPES, accent_color, agent_menu_windows,
-    check_view3d, document_subtitle, flush_typing, history_titles, native_color, popover_frame, request_close, resize_from_top,
+    check_view3d, document_subtitle, flush_typing, history_titles, popover_frame, request_close, resize_from_top,
     send_menu_command, system_accent, viewer_slot, viewer_window, window_backdrop,
     zoom_limit,
 };

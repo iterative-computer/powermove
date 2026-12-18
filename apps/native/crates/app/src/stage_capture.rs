@@ -470,7 +470,7 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
         }
         native_window::show(window.into(), cx);
         let _ = window.update(cx, |_, w, _| {
-            if let Some(ns) = native_window::ns_window(w) {
+            if let Some(ns) = pm_shell::appkit::ns_window(w) {
                 use objc2_app_kit::NSWindowButton;
                 let enabled = |b| ns.standardWindowButton(b).is_some_and(|b| b.isEnabled());
                 println!(
@@ -530,7 +530,7 @@ pub(crate) fn native_stills(out: std::path::PathBuf, device: metal::Device) -> a
                     .await;
                 let _ = cx.update(|cx| {
                     let _ = window.update(cx, |_, w, _| {
-                        match native_window::ns_window(w)
+                        match pm_shell::appkit::ns_window(w)
                             .and_then(|ns| capture_window(ns.windowNumber() as u32))
                         {
                             Some(image) => {

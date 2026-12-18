@@ -123,7 +123,7 @@ fn draw(
         NSSize::new(dw, dh),
     );
     symbol.drawInRect(r);
-    crate::native::native_color(color).set();
+    crate::appkit::native_color(color).set();
     NSRectFillUsingOperation(
         NSRect::new(NSPoint::ZERO, NSSize::new(canvas, canvas)),
         NSCompositingOperation::SourceAtop,
