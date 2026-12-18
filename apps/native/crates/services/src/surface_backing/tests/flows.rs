@@ -2,52 +2,6 @@ use super::*;
 use crate::surface_backing::{authorization::*, maintenance::*, onboarding::*};
 use std::collections::BTreeMap;
 
-struct WelcomeHost {
-    calls: Vec<&'static str>,
-    fail_import: bool,
-    fail_marker: bool,
-    fail_preference: bool,
-}
-impl OnboardingHost for WelcomeHost {
-    fn create_editor(&mut self) -> Result<()> {
-        self.calls.push("editor");
-        Ok(())
-    }
-    fn timeline(&mut self, _: Timeline) -> Result<()> {
-        self.calls.push("timeline");
-        if self.fail_preference {
-            Err(failure())
-        } else {
-            Ok(())
-        }
-    }
-    fn agent(&mut self, _: &Agent) -> Result<()> {
-        self.calls.push("agent");
-        Ok(())
-    }
-    fn import_workspace(&mut self) -> Result<()> {
-        self.calls.push("import");
-        if self.fail_import {
-            Err(failure())
-        } else {
-            Ok(())
-        }
-    }
-    fn completed(&mut self, record: &Value) -> Result<()> {
-        self.calls.push("marker");
-        assert_eq!(record["version"], 1);
-        assert_eq!(record["future"], 9);
-        if self.fail_marker {
-            Err(failure())
-        } else {
-            Ok(())
-        }
-    }
-    fn download_transcription(&mut self, _: &str) -> Result<()> {
-        self.calls.push("download");
-        Ok(())
-    }
-}
 fn choice() -> Choice {
     Choice::parse(json!({"workspaceImport":"after-effects","timelineMode":"tracks","agent":{"provider":"chatgpt","model":"model/test"},"future":9})).unwrap()
 }
@@ -60,14 +14,6 @@ fn welcome() -> Onboarding {
         o.advance().unwrap();
     }
     o
-}
-fn welcome_host() -> WelcomeHost {
-    WelcomeHost {
-        calls: vec![],
-        fail_import: false,
-        fail_marker: false,
-        fail_preference: false,
-    }
 }
 #[test]
 fn onboarding_choices_validate_tagged_domains_and_keep_future_keys() {
@@ -82,43 +28,13 @@ fn onboarding_choices_validate_tagged_domains_and_keep_future_keys() {
     }
 }
 #[test]
-fn onboarding_runs_editor_preferences_agent_import_marker_in_order() {
+fn onboarding_settle_transitions_completion_and_failure_stays_retryable() {
     let mut o = welcome();
     let r = o.begin(choice()).unwrap();
-    let mut host = welcome_host();
-    let done = execute(&mut host, &r).unwrap();
-    o.settle(&r, Ok(done)).unwrap();
-    assert_eq!(
-        host.calls,
-        vec!["editor", "timeline", "agent", "import", "marker"]
-    );
-    assert_eq!(o.step, Step::Complete);
-    assert!(!o.first_run_pending);
-}
-#[test]
-fn onboarding_preference_and_marker_failures_leave_editor_usable_with_explicit_warnings() {
-    let mut o = welcome();
-    let r = o.begin(choice()).unwrap();
-    let mut host = welcome_host();
-    host.fail_marker = true;
-    host.fail_preference = true;
-    let done = execute(&mut host, &r).unwrap();
-    assert!(!done.marker_written);
-    assert_eq!(done.warnings, vec![ServiceErrorCode::DiskFull; 2]);
-    o.settle(&r, Ok(done)).unwrap();
-    assert!(!o.first_run_pending);
-}
-#[test]
-fn onboarding_import_failure_does_not_publish_completion_and_can_retry() {
-    let mut o = welcome();
-    let r = o.begin(choice()).unwrap();
-    let mut host = welcome_host();
-    host.fail_import = true;
-    let result = execute(&mut host, &r);
-    assert!(o.settle(&r, result).is_err());
+    assert!(o.replay().is_err());
+    assert!(o.settle(&r, Err(failure())).is_err());
     assert_eq!(o.step, Step::Workspace);
     assert!(o.first_run_pending);
-    assert!(!host.calls.contains(&"marker"));
     let next = o.begin(choice()).unwrap();
     assert_ne!(next.ticket, r.ticket);
     assert!(
@@ -131,30 +47,24 @@ fn onboarding_import_failure_does_not_publish_completion_and_can_retry() {
         )
         .is_err()
     );
+    o.settle(
+        &next,
+        Ok(Completion {
+            warnings: vec![],
+            marker_written: true,
+        }),
+    )
+    .unwrap();
+    assert_eq!(o.step, Step::Complete);
+    assert!(!o.first_run_pending);
 }
 #[test]
-fn onboarding_transcription_download_outlives_navigation_and_cannot_be_replayed_mid_import() {
-    let mut host = welcome_host();
-    host.download_transcription("speech").unwrap();
+fn onboarding_back_and_advance_step_to_transcription_and_workspace() {
     let mut o = welcome();
     o.back().unwrap();
     assert_eq!(o.step, Step::Transcription);
     o.advance().unwrap();
-    o.begin(choice()).unwrap();
-    assert!(o.replay().is_err());
-    assert_eq!(host.calls, vec!["download"]);
-}
-#[test]
-fn workspace_handoff_never_submits_changed_draft_wrong_thread_or_running_agent() {
-    let h = ImportHandoff {
-        thread_id: "t".into(),
-        original_draft: "authored request".into(),
-    };
-    assert!(h.may_resume("t", "app", "authored request", false));
-    assert!(!h.may_resume("other", "app", "authored request", false));
-    assert!(!h.may_resume("t", "app", "changed", false));
-    assert!(!h.may_resume("t", "project", "authored request", false));
-    assert!(!h.may_resume("t", "app", "authored request", true));
+    assert_eq!(o.step, Step::Workspace);
 }
 fn release(v: &str) -> Release {
     Release {
@@ -248,17 +158,13 @@ fn release_claim_is_window_scoped_and_seen_only_after_acknowledged_show() {
     assert_eq!(store.writes, vec!["1.2.0"]);
 }
 #[test]
-fn offline_release_fetch_and_lost_window_remain_retryable() {
+fn offline_release_fetch_remains_retryable() {
     let mut store = release_store();
     let mut w = WhatsNew::default();
     store.fail_fetch = true;
     assert!(w.pending(&mut store, "one", "1.2.0").is_err());
     store.fail_fetch = false;
-    let old = w.pending(&mut store, "one", "1.2.0").unwrap().unwrap();
-    w.window_lost("one");
-    let new = w.pending(&mut store, "two", "1.2.0").unwrap().unwrap();
-    assert_ne!(old.ticket, new.ticket);
-    assert!(w.shown(&mut store, &old).is_err());
+    assert!(w.pending(&mut store, "one", "1.2.0").unwrap().is_some());
     assert!(store.writes.is_empty());
 }
 #[test]

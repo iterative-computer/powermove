@@ -170,38 +170,6 @@ impl Catalog {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LibraryItem {
-    pub local_id: String,
-    pub builtin: bool,
-    pub published_repo: Option<String>,
-    pub origin_repo: Option<String>,
-    /// Opaque provenance/contributions/variables are never discarded.
-    pub metadata: Value,
-}
-pub fn library_item<'a>(
-    repo: &str,
-    publisher: &str,
-    slug: &str,
-    library: &'a [LibraryItem],
-) -> Option<&'a LibraryItem> {
-    library
-        .iter()
-        .find(|i| i.published_repo.as_deref() == Some(repo))
-        .or_else(|| {
-            library
-                .iter()
-                .find(|i| i.origin_repo.as_deref() == Some(repo))
-        })
-        .or_else(|| {
-            (publisher == "powermove")
-                .then(|| library.iter().find(|i| i.builtin && i.local_id == slug))
-                .flatten()
-        })
-}
-pub fn owns_listing(publisher: &str, account_handle: Option<&str>) -> bool {
-    account_handle.is_some_and(|h| !h.is_empty() && h == publisher)
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Compatibility {
     SupportedLegacy,
@@ -831,36 +799,6 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(c.state, CatalogState::Failed(ServiceErrorCode::Offline));
-    }
-    #[test]
-    fn local_publish_precedes_origin_and_builtin_fallback_is_exact() {
-        let item = |id: &str, published, origin, builtin| LibraryItem {
-            local_id: id.into(),
-            published_repo: published,
-            origin_repo: origin,
-            builtin,
-            metadata: json!({"future":1}),
-        };
-        let library = vec![
-            item("fork", None, Some("repo".into()), false),
-            item("published", Some("repo".into()), None, false),
-            item("timeline", None, None, true),
-        ];
-        assert_eq!(
-            library_item("repo", "p", "slug", &library)
-                .unwrap()
-                .local_id,
-            "published"
-        );
-        assert!(library_item("missing", "other", "timeline", &library).is_none());
-        assert_eq!(
-            library_item("missing", "powermove", "timeline", &library)
-                .unwrap()
-                .local_id,
-            "timeline"
-        );
-        assert!(!owns_listing("p", Some("other")));
-        assert!(owns_listing("p", Some("p")));
     }
     #[test]
     fn all_legacy_versions_and_unknown_permissions_remain_visible() {

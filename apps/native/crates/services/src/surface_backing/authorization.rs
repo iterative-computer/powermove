@@ -248,15 +248,3 @@ impl Notifications {
         host.activate_thread(&notice.window_id, &notice.thread_id)
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ForbiddenExtensionCapability {
-    Camera,
-    Microphone,
-    Screen,
-}
-pub fn extension_request(_capability: ForbiddenExtensionCapability) -> Authorization {
-    Authorization::Denied
-}
-/// NSColorSampler requires no permission. Its host reports a sample or cancellation
-/// through the picker, never through AuthorizationHost::request.
-pub const COLOUR_SAMPLER_REQUIRES_AUTHORIZATION: bool = false;

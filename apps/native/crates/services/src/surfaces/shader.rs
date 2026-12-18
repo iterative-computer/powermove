@@ -261,15 +261,10 @@ pub struct Compilation {
     expected: Option<CompileInput>,
     pub result: Option<Compiled>,
     pub error: Option<crate::ServiceErrorCode>,
-    started_at: u64,
 }
 impl Compilation {
     pub fn start(&mut self, input: CompileInput) -> CompileWork {
-        self.start_at(input, 0)
-    }
-    pub fn start_at(&mut self, input: CompileInput, now: u64) -> CompileWork {
         // S096 holds previous status while compiling, including invalid source.
-        self.started_at = now;
         self.expected = Some(input.clone());
         CompileWork {
             ticket: self.flight.start(),
@@ -293,9 +288,6 @@ impl Compilation {
             Err(error) => self.error = Some(error.code),
         }
         true
-    }
-    pub fn shows_compiling(&self, now: u64) -> bool {
-        self.flight.current().is_some() && now.saturating_sub(self.started_at) >= 500
     }
     pub fn cancel(&mut self) -> Option<Ticket> {
         self.expected = None;
@@ -507,7 +499,7 @@ mod tests {
         assert_eq!(e.draft, "  ab");
     }
     #[test]
-    fn compile_holds_previous_status_and_delays_spinner_half_second() {
+    fn compile_holds_previous_status_while_compiling_and_after_cancel() {
         let mut c = Compilation {
             result: Some(Compiled {
                 diagnostics: vec![],
@@ -516,12 +508,9 @@ mod tests {
             ..Compilation::default()
         };
         let input = editor().compile().unwrap();
-        c.start_at(input, 100);
+        c.start(input);
         assert!(c.result.is_some());
-        assert!(!c.shows_compiling(599));
-        assert!(c.shows_compiling(600));
-        c.cancel();
-        assert!(!c.shows_compiling(1000));
+        assert!(c.cancel().is_some());
         assert!(c.result.is_some());
     }
 }
