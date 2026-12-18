@@ -789,18 +789,14 @@ impl GizmoSurface {
     }
     /// Reads the edited layer after a write or a publication.
     pub(super) fn text_reread(&mut self, cx: &mut Context<Self>) {
-        self.text_reading += 1;
-        self.text_read_again = false;
+        let ticket = self.text_read.bump();
         let Some(s) = self.text.as_mut().filter(|s| s.active()) else {
             return;
         };
-        let ticket = self.text_reading;
         s.reading = ticket;
-        if self.text_read_out {
-            self.text_read_again = true;
+        let Some(ticket) = self.text_read.start(()) else {
             return;
-        }
-        self.text_read_out = true;
+        };
         let (kernel, project, id, time) = (
             self.kernel.clone(),
             self.project.clone(),
@@ -813,13 +809,13 @@ impl GizmoSurface {
                 .spawn(async move { read_text(kernel.published(&project)?.as_ref(), &id, time) })
                 .await;
             let _ = this.update(cx, |s, cx| {
-                s.text_read_out = false;
+                s.text_read.end();
                 if let (Some(pose), Some(true)) =
                     (pose, s.text.as_ref().map(|t| t.reading == ticket))
                 {
                     s.adopt_text_pose(pose, cx);
                 }
-                if s.text_read_again {
+                if s.text_read.take_pending().is_some() {
                     s.text_reread(cx);
                 }
             });
