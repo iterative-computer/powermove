@@ -38,6 +38,7 @@ const TOGGLED: Record<string, string> = {
 };
 
 function choice(option: any): string {
+  if (typeof option === "string") return option;
   if (option.separator) return "—";
   const keys = option.keyEquivalent ? ` ${option.keyEquivalent}` : "";
   return `${option.label}${keys}${option.disabled ? " (disabled)" : ""}`;
