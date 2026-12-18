@@ -112,6 +112,15 @@ impl Navigation {
         self.pan.checked()?;
         Ok(self)
     }
+    /// A placement as drawn: Fit shows a small or a huge composition outside
+    /// the range a stored zoom is kept to.
+    fn placed(self) -> Result<Self, Error> {
+        if finite(self.zoom)? <= 0.0 {
+            return Err(Error::Invalid("zoom"));
+        }
+        self.pan.checked()?;
+        Ok(self)
+    }
     pub fn shown(self, viewport: Viewport) -> Result<f64, Error> {
         self.checked()?;
         viewport.checked()?;
@@ -196,7 +205,7 @@ impl Navigation {
         factor: f64,
         limit: f64,
     ) -> Result<Self, Error> {
-        self.checked()?;
+        self.placed()?;
         offset.checked()?;
         if finite(factor)? <= 0.0 {
             return Err(Error::Invalid("zoom factor"));
@@ -219,7 +228,7 @@ impl Navigation {
         })
     }
     pub fn pan_offset(self, delta: Point) -> Result<Self, Error> {
-        self.checked()?;
+        self.placed()?;
         delta.checked()?;
         let start = if self.fit { Point::default() } else { self.pan };
         let pan = Point {

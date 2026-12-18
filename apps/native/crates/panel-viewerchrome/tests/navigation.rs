@@ -263,3 +263,15 @@ fn unified_navigation_matches_legacy_place_point_and_gizmo_equations_across_gene
         );
     }
 }
+
+/// Fit draws a 100 px composition at about 9x and a huge one under 2%.
+#[test]
+fn panning_and_zooming_start_from_a_fit_outside_the_stored_range() {
+    let by = Point { x: 10.0, y: -4.0 };
+    for (zoom, factor, next) in [(9.0, 0.5, 4.5), (9.0, 1.25, ZOOM_MAX), (0.01, 2.0, ZOOM_MIN)] {
+        let nav = Navigation { fit: false, zoom, pan: Point { x: 1.0, y: 2.0 } };
+        let panned = nav.pan_offset(by).unwrap();
+        assert_eq!((panned.zoom, panned.pan), (zoom, Point { x: 11.0, y: -2.0 }));
+        assert_eq!(nav.zoom_at_offset(by, factor, f64::INFINITY).unwrap().zoom, next);
+    }
+}
