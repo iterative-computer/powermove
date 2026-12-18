@@ -8,7 +8,7 @@ mod audio;
 mod easing;
 use crate::v4_view::{Outline, TimelineOutline};
 use gpui::{prelude::*, *};
-use pm_design::{ControlStyleRegistry, ResolvedControlStyle, Tokens};
+use pm_design::{ControlStyleRegistry, Tokens};
 use pm_engine_service::audio::GainPreview;
 use pm_kernel::{Call, Caller, KernelHandle, Published, QueryMirror, SelectionCall};
 use pm_panel_timeline::{
