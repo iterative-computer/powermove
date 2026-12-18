@@ -298,12 +298,15 @@ mod tests {
     /// `ffmpeg -ac 1 -ar 16000 -f f32le` writes) prints each file's verdict
     /// and window features.
     #[test]
-    #[ignore]
+    #[ignore = "manual VAD tuning probe; set PM_VAD_FILES"]
     fn print_files() {
-        for path in std::env::var("PM_VAD_FILES").unwrap_or_default().split(',') {
-            let Ok(bytes) = std::fs::read(path) else {
-                continue;
-            };
+        let raw = std::env::var("PM_VAD_FILES")
+            .expect("set PM_VAD_FILES=a.f32,b.f32 (16 kHz mono f32le)");
+        let mut checked = 0usize;
+        for path in raw.split(',').filter(|p| !p.is_empty()) {
+            let bytes = std::fs::read(path)
+                .unwrap_or_else(|e| panic!("could not read {path}: {e}"));
+            checked += 1;
             let samples: Vec<f32> = bytes
                 .chunks_exact(4)
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -322,5 +325,6 @@ mod tests {
                 mean(|w| w.syllabic)
             );
         }
+        assert!(checked > 0, "PM_VAD_FILES contained no paths");
     }
 }
