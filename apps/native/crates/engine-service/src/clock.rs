@@ -256,6 +256,7 @@ impl TransportClock {
     }
 
     /// Host µs at which a playing run enters its loop, when it will.
+    #[cfg(test)]
     pub fn loop_entry_at(&self) -> Option<f64> {
         let range = self.loop_range.filter(|r| r.is_valid())?;
         if !self.is_playing() || self.run_start >= range.end.get() || self.rate.num < 0 {

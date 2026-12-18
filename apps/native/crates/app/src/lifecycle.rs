@@ -1700,7 +1700,6 @@ impl Controller {
                         popout.shutdown();
                     }
                     v.close_studio_panes();
-                    v.close_agent_steer(cx);
                     v.linked_sync = Default::default();
                     v.session = None;
                     v.published = None;

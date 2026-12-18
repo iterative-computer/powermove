@@ -3587,6 +3587,7 @@ fn show_shape_at(control: &SegmentedControl, segment: isize, variant: &str) {
 /// Checks the Shape variant in the Shape segment's menu. The segment keeps
 /// the generic shapes symbol whatever the shape (the check names it), so its
 /// symbol and highlight never change when a shape is chosen.
+#[cfg(any(debug_assertions, feature = "test-support"))]
 fn show_shape(control: &SegmentedControl, variant: &str) {
     let Some(segment) = tool_segment(control, SHAPE_SEGMENT) else {
         return;
@@ -15143,6 +15144,7 @@ fn popup_checked_offset(
 }
 
 /// Optional assertions for the window-free capture fixtures.
+#[cfg(any(debug_assertions, feature = "test-support"))]
 fn verify_provider_layout(t: &Tokens, model: &Picker, rows: &[PopupRow], parts: &[Retained<NSView>]) {
     let mut headers = Vec::new();
     let mut correct_label_colors = true;
