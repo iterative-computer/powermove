@@ -22,9 +22,6 @@ pub struct TokenTable {
     values: HashMap<String, Value>,
 }
 impl TokenTable {
-    pub fn new(tokens: Tokens) -> Self {
-        Self::with_controls(tokens, ControlStyleRegistry::default())
-    }
     pub fn with_controls(tokens: Tokens, controls: ControlStyleRegistry) -> Self {
         fn flatten(prefix: String, value: Value, out: &mut HashMap<String, Value>) {
             if let Value::Object(map) = value {
@@ -2280,7 +2277,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn tokens_resolve_through_one_flat_table() {
         let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
-        let table = TokenTable::new(tokens.clone());
+        let table = TokenTable::with_controls(tokens.clone(), ControlStyleRegistry::default());
         assert_eq!(
             table.number(&json!({"token":"metrics.row"})),
             Some(tokens.metrics.row)
@@ -2293,7 +2290,10 @@ mod tests {
     }
     #[::core::prelude::v1::test]
     fn grid_lengths_and_track_counts_compile() {
-        let table = TokenTable::new(Tokens::new(pm_design::Scheme::Light, Default::default()));
+        let table = TokenTable::with_controls(
+            Tokens::new(pm_design::Scheme::Light, Default::default()),
+            ControlStyleRegistry::default(),
+        );
         assert_eq!(tracks("repeat(3, 1fr)"), Some(3));
         assert_eq!(tracks("80px 1fr"), Some(2));
         let style = json!({"display":"grid","gridTemplateColumns":"repeat(4, 1fr)","position":"absolute","left":3,"opacity":0.5,"lineHeight":1.25,"fontVariantNumeric":"tabular-nums","textOverflow":"ellipsis","borderWidth":1,"overflowY":"auto"});

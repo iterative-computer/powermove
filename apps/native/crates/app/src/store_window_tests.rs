@@ -1455,10 +1455,6 @@ fn a_made_extension_with_a_broken_manifest_says_why() {
     assert_eq!(made.len(), 1);
     let why = made[0].broken.clone().expect("listed as broken");
     assert!(why.contains("author") && why.contains("\"user\""), "{why}");
-    assert_eq!(
-        crate::store_window::broken_status(&why),
-        "Author is invalid. Open Details."
-    );
 }
 
 #[::core::prelude::v1::test]
@@ -1501,23 +1497,6 @@ fn words_a_manifest_lists_each_invalid_field() {
     .unwrap();
     let made = crate::store_window::yours(profile.path());
     let issues = made[0].broken.as_deref().expect("listed as broken");
-    use crate::store_window::broken_status;
-    assert_eq!(
-        broken_status(issues),
-        "Name is missing or invalid. Open Details."
-    );
-    assert_eq!(
-        broken_status(r#"invalid "displayName""#),
-        "Name is missing or invalid. Open Details."
-    );
-    assert_eq!(
-        broken_status(r#"invalid "version" (x.y.z)"#),
-        "Version is missing or invalid. Open Details."
-    );
-    assert_eq!(
-        broken_status("unexpected end of input"),
-        "This extension needs a fix. Open Details."
-    );
     assert_eq!(issues.lines().count(), 3);
     for field in ["name", "version", "author"] {
         assert!(issues.contains(&format!("\"{field}\"")), "{issues}");

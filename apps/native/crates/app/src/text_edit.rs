@@ -1543,14 +1543,6 @@ impl GizmoSurface {
     ) {
         self.edit_text(id, Entry::All, window, cx);
     }
-    /// Return with one text layer selected edits it (Edit ▸ Edit Text).
-    pub fn edit_selected_text(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(id) = self.selected_text_layer() else {
-            return false;
-        };
-        self.edit_text(id, Entry::End, window, cx);
-        true
-    }
     /// The one unlocked text layer selected, which Return edits. Read from
     /// the kernel only: the controller asks this inside its own update,
     /// where the host (which reads the controller) can't be (PM-480).

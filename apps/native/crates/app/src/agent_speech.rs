@@ -56,6 +56,7 @@ fn turns() -> &'static (Mutex<usize>, Condvar) {
 struct Turn;
 impl Turn {
     /// Waits for a turn; none when `cancel` is set while it waits.
+    #[cfg(test)]
     fn take(cancel: &AtomicBool) -> Option<Self> {
         Self::take_unless(|| cancel.load(Ordering::Acquire))
     }
