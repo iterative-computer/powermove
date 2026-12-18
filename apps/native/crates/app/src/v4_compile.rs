@@ -729,7 +729,8 @@ fn popup_title(node: &Node) -> Option<SharedString> {
         .map(|s| s.to_owned().into())
 }
 
-fn v4_control_surface(panel_name: &str) -> &str {
+/// The control style surface a panel's controls are on.
+pub(crate) fn v4_control_surface(panel_name: &str) -> &'static str {
     match panel_name {
         "inspector" | "layer-effects" => "inspector",
         "timeline" => "timeline",

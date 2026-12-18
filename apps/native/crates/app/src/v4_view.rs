@@ -8365,16 +8365,6 @@ fn control_options(kind: crate::v4_control::Kind, node: &pm_surface::Node) -> Ve
         json!({"min":n("min").unwrap_or(0.),"max":n("max").unwrap_or(1.),"step":n("step").unwrap_or(0.),"log":log}),
     ]
 }
-fn v4_control_surface(panel_name: &str) -> &'static str {
-    match panel_name {
-        "inspector" | "layer-effects" => "inspector",
-        "timeline" => "timeline",
-        "viewer" => "viewer",
-        "settings" => "settings",
-        _ => "panel",
-    }
-}
-
 fn has_control_override_entry(controls: &pm_design::ControlStyleRegistry, id: &str) -> bool {
     controls.controls.get(id).is_some_and(|s| !s.is_empty())
         || controls.controls.iter().any(|(pattern, style)| {
@@ -8444,7 +8434,7 @@ fn resolve_native_control_style(
         }
         _ => class,
     };
-    let surface = v4_control_surface(panel);
+    let surface = crate::v4_compile::v4_control_surface(panel);
     let normalized_node_id = node_id.map(|nid| nid.replace(':', "."));
     let target_id = if let Some(nid) = node_id
         && has_control_override_entry(controls, nid)
