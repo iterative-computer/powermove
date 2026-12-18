@@ -1,13 +1,15 @@
 //! The small AppKit steps every native view needs, each written once: a token
 //! colour, a token weight, the AppKit view and window behind a GPUI window, a
-//! pointer tracking area and a plain filled box.
+//! pointer tracking area, a plain filled box and a flat control's layer.
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_app_kit::{
     NSBox, NSBoxType, NSColor, NSFontWeight, NSFontWeightBold, NSFontWeightLight,
     NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSTrackingArea,
     NSTrackingAreaOptions, NSView, NSWindow,
 };
-use objc2_foundation::NSRect;
+use objc2_foundation::{NSRect, NSSize};
+use objc2_quartz_core::CATransaction;
+use pm_design::ResolvedControlStyle;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 /// A token colour (0xRRGGBB) in sRGB.
@@ -83,4 +85,55 @@ pub fn filled_box(mtm: MainThreadMarker, frame: NSRect, fill: &NSColor) -> Retai
     view.setBorderWidth(0.);
     view.setFillColor(fill);
     view
+}
+
+/// Gives `view`'s layer the style's border, `radius` and `fill`.
+pub fn flat_ground(view: &NSView, style: &ResolvedControlStyle, radius: f32, fill: Option<u32>) {
+    view.setWantsLayer(true);
+    let Some(layer) = view.layer() else { return };
+    let border = style.border_color.filter(|_| style.border_width > 0.);
+    let colour = |rgb: Option<u32>| rgb.map(|rgb| native_color(rgb).CGColor());
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    layer.setCornerRadius(f64::from(radius));
+    layer.setBackgroundColor(colour(fill).as_deref());
+    layer.setBorderWidth(border.map_or(0., |_| f64::from(style.border_width)));
+    layer.setBorderColor(colour(border).as_deref());
+    CATransaction::commit();
+}
+/// [`flat_ground`] clipped to its corners, unless the style asks for a
+/// shadow: then one shows if the control `casts` any.
+pub fn flat_layer(
+    view: &NSView,
+    style: &ResolvedControlStyle,
+    radius: f32,
+    fill: Option<u32>,
+    casts: bool,
+) {
+    flat_ground(view, style, radius, fill);
+    let Some(layer) = view.layer() else { return };
+    let raised = style.shadow == Some(true);
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    layer.setMasksToBounds(!raised);
+    if raised && casts {
+        layer.setShadowOpacity(0.22);
+        layer.setShadowRadius(4.);
+        layer.setShadowOffset(NSSize::new(0., -1.));
+    } else {
+        layer.setShadowOpacity(0.);
+    }
+    CATransaction::commit();
+}
+/// Takes back what [`flat_ground`] drew.
+pub fn clear_flat_layer(view: &NSView) {
+    if let Some(layer) = view.layer() {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        layer.setBackgroundColor(None);
+        layer.setBorderWidth(0.);
+        layer.setBorderColor(None);
+        layer.setCornerRadius(0.);
+        CATransaction::commit();
+    }
 }

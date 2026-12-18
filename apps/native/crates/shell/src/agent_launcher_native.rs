@@ -1,6 +1,6 @@
 //! AppKit Agent launcher and its list of running threads.
 use super::*;
-use crate::appkit::{native_color, retrack_pointer};
+use crate::appkit::{clear_flat_layer, flat_layer, native_color, retrack_pointer};
 use crate::agent_launcher::{Launcher, Snapshot, Tone};
 use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes, NSTimer};
 fn now() -> u64 {
@@ -191,54 +191,15 @@ impl AgentButton {
             self.setBezelStyle(NSBezelStyle::AccessoryBarAction);
             self.setContentTintColor(None);
             self.setAlphaValue(1.0);
-            if let Some(layer) = self.layer() {
-                CATransaction::begin();
-                CATransaction::setDisableActions(true);
-                layer.setBackgroundColor(None);
-                layer.setBorderWidth(0.0);
-                layer.setBorderColor(None);
-                layer.setCornerRadius(0.0);
-                CATransaction::commit();
-            }
+            clear_flat_layer(self);
             return;
         };
         self.setBordered(false);
-        self.setWantsLayer(true);
         let hovered = self.ivars().hovered.get();
-        let fill = if style.material == pm_design::ControlMaterial::Transparent {
-            if hovered { style.hover_fill } else { None }
-        } else if hovered {
-            style.hover_fill.or(style.fill)
-        } else {
-            style.fill
-        };
+        let fill = style.hover_fill.filter(|_| hovered).or(style.flat_fill(None));
         let ink = style.text_color.unwrap_or(tokens.colors.text);
         self.setContentTintColor(Some(&native_color(ink)));
-        if let Some(layer) = self.layer() {
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            layer.setCornerRadius(f64::from(style.radius));
-            layer.setMasksToBounds(style.shadow != Some(true));
-            layer.setBackgroundColor(fill.map(|rgb| native_color(rgb).CGColor()).as_deref());
-            if style.border_width > 0.0
-                && let Some(border_rgb) = style.border_color
-            {
-                layer.setBorderWidth(f64::from(style.border_width));
-                layer.setBorderColor(Some(&native_color(border_rgb).CGColor()));
-            } else {
-                layer.setBorderWidth(0.0);
-                layer.setBorderColor(None);
-            }
-            if style.shadow == Some(true) {
-                layer.setShadowOpacity(0.22);
-                layer.setShadowRadius(4.0);
-                layer.setShadowOffset(NSSize::new(0.0, -1.0));
-            } else {
-                layer.setShadowOpacity(0.0);
-                layer.setShadowRadius(0.0);
-            }
-            CATransaction::commit();
-        }
+        flat_layer(self, &style, style.radius, fill, true);
         self.setAlphaValue(f64::from(style.opacity));
     }
     pub(super) fn publish(&self, snapshot: Snapshot, tokens: Tokens) {

@@ -8,7 +8,9 @@
 //! (`NativeControlSlot`), staged with the element's bounds and the content
 //! mask of the scroll region it is in, so it scrolls and clips with GPUI's
 //! frame and never draws outside its panel.
-use crate::appkit::{font_weight, gpui_view, native_color, retrack_pointer};
+use crate::appkit::{
+    clear_flat_layer, flat_layer, font_weight, gpui_view, native_color, retrack_pointer,
+};
 use gpui::{prelude::*, *};
 use gpui_macos::native_control::NativeControlSlot;
 use objc2::{
@@ -18,7 +20,7 @@ use objc2::{
 use objc2_app_kit::*;
 use objc2_foundation::{NSDate, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::CATransaction;
-use pm_design::{ControlMaterial, ControlShape, ResolvedControlStyle, Tokens};
+use pm_design::{ControlShape, ResolvedControlStyle, Tokens};
 use serde_json::{Value, json};
 use std::{cell::{Cell, RefCell}, rc::Rc};
 
@@ -755,30 +757,8 @@ impl PMFlatSegmentedView {
             f64::from(style.radius).min((h * 0.5).max(0.0)).max(0.0)
         };
 
-        self.setWantsLayer(true);
-        if let Some(layer) = self.layer() {
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            layer.setCornerRadius(outer_r);
-            layer.setMasksToBounds(style.shadow != Some(true));
-            let bg = if style.material == ControlMaterial::Transparent {
-                None
-            } else {
-                style.fill.or(Some(tokens.colors.field))
-            };
-            layer.setBackgroundColor(bg.map(|rgb| native_color(rgb).CGColor()).as_deref());
-            if style.border_width > 0.0
-                && let Some(border_rgb) = style.border_color
-            {
-                layer.setBorderWidth(f64::from(style.border_width));
-                layer.setBorderColor(Some(&native_color(border_rgb).CGColor()));
-            } else {
-                layer.setBorderWidth(0.0);
-                layer.setBorderColor(None);
-            }
-            layer.setShadowOpacity(0.0);
-            CATransaction::commit();
-        }
+        let fill = style.flat_fill(Some(tokens.colors.field));
+        flat_layer(self, &style, outer_r as f32, fill, false);
     }
 
     fn relayout(&self, owner: &SegmentedControl) {
@@ -1893,45 +1873,8 @@ fn target_border_shape(shape: ControlShape) -> Option<NSControlBorderShape> {
     }
 }
 
-fn apply_flat_layer(view: &NSView, resolved: &ResolvedControlStyle, default_fill: Option<u32>) {
-    view.setWantsLayer(true);
-    if let Some(layer) = view.layer() {
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        layer.setCornerRadius(f64::from(resolved.radius));
-        layer.setMasksToBounds(resolved.shadow != Some(true));
-        let fill = if resolved.material == ControlMaterial::Transparent {
-            None
-        } else {
-            resolved.fill.or(default_fill)
-        };
-        layer.setBackgroundColor(fill.map(|rgb| native_color(rgb).CGColor()).as_deref());
-        if resolved.border_width > 0.0
-            && let Some(border_rgb) = resolved.border_color
-        {
-            layer.setBorderWidth(f64::from(resolved.border_width));
-            layer.setBorderColor(Some(&native_color(border_rgb).CGColor()));
-        } else {
-            layer.setBorderWidth(0.0);
-            layer.setBorderColor(None);
-        }
-        if resolved.shadow == Some(false) {
-            layer.setShadowOpacity(0.0);
-        }
-        CATransaction::commit();
-    }
-}
-
-fn clear_flat_layer(view: &NSView) {
-    if let Some(layer) = view.layer() {
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        layer.setBackgroundColor(None);
-        layer.setBorderWidth(0.0);
-        layer.setBorderColor(None);
-        layer.setCornerRadius(0.0);
-        CATransaction::commit();
-    }
+fn apply_flat_layer(view: &NSView, resolved: &ResolvedControlStyle, stock: Option<u32>) {
+    flat_layer(view, resolved, resolved.radius, resolved.flat_fill(stock), false);
 }
 
 pub struct NativeControl {
@@ -3181,23 +3124,17 @@ impl NativeControl {
                 if is_push && flat {
                     v.setBordered(false);
                     v.setBezelColor(None);
+                    let on = v.state() == NSControlStateValueOn;
                     let mut effective = resolved.clone();
-                    if v.state() == NSControlStateValueOn {
+                    if on {
                         effective.fill = resolved
                             .selected_fill
                             .or(resolved.active_fill)
                             .or(resolved.fill);
                     }
                     apply_flat_layer(v.as_ref(), &effective, Some(t.colors.field));
-                    if let Some(rgb) = if v.state() == NSControlStateValueOn {
-                        resolved.active_text_color.or(resolved.text_color)
-                    } else {
-                        resolved.text_color
-                    } {
-                        v.setContentTintColor(Some(&native_color(rgb)));
-                    } else {
-                        v.setContentTintColor(None);
-                    }
+                    let ink = if on { resolved.selected_text() } else { resolved.text_color };
+                    v.setContentTintColor(ink.map(native_color).as_deref());
                 } else {
                     clear_flat_layer(v.as_ref());
                     if let Some(base) = baseline {

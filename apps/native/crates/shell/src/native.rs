@@ -34,7 +34,10 @@ use crate::{
         model_picker_frame, submenu_frame, threads_picker_frame,
     },
 };
-use crate::appkit::{filled_box, font_weight, gpui_view, native_color, ns_window, retrack_pointer};
+use crate::appkit::{
+    filled_box, flat_ground, flat_layer, font_weight, gpui_view, native_color, native_color_alpha,
+    ns_window, retrack_pointer,
+};
 use foreign_types::ForeignType;
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
@@ -46,7 +49,7 @@ use objc2_app_kit::*;
 use objc2_foundation::{NSArray, NSDate, NSEdgeInsets, NSNumber, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{CAGradientLayer, CAMediaTimingFunction, CATransaction, kCAMediaTimingFunctionEaseOut};
 use pm_design::{
-    Accessibility, ControlMaterial, ControlShape, ControlStyleRegistry, Material,
+    Accessibility, ControlMaterial, ControlStyleRegistry, Material,
     ResolvedControlStyle, Scheme, Surface, Tokens, UiComponentKind, UiComponentSpec,
     UiMountMode, is_protected_command,
 };
@@ -618,24 +621,19 @@ fn apply_ground(
     controls: &ControlStyleRegistry,
 ) {
     let resolved = controls.resolve(t, "card", "panel", "glass.backdrop");
-    if resolved.has_override
-        && (resolved.material.is_flat_or_solid() || resolved.fill.is_some())
-    {
+    if resolved.material.is_flat_or_solid() || resolved.fill.is_some() {
         backdrop.setHidden(true);
         window.setOpaque(true);
-        let colour = if resolved.material == ControlMaterial::Transparent {
-            native_color(t.colors.window)
-        } else {
-            native_color(resolved.fill.unwrap_or(t.colors.window))
-        };
-        window.setBackgroundColor(Some(&colour));
+        let colour = resolved.flat_fill(None).unwrap_or(t.colors.window);
+        window.setBackgroundColor(Some(&native_color(colour)));
         return;
     }
-    let translucent = if resolved.has_override && resolved.material.is_glass() {
-        !t.accessibility.reduce_transparency && !fullscreen
-    } else {
-        t.translucent() && !fullscreen
-    };
+    let translucent = !fullscreen
+        && if resolved.material.is_glass() {
+            !t.accessibility.reduce_transparency
+        } else {
+            t.translucent()
+        };
     backdrop.setHidden(!translucent);
     window.setOpaque(!translucent);
     let colour = if translucent {
@@ -758,14 +756,11 @@ fn material(
 ) -> Retained<NSView> {
     let (class, surface_name, id) = surface_glass_meta(surface);
     let resolved = controls.resolve(t, class, surface_name, id);
-    let kind = if t.accessibility.reduce_transparency {
+    let kind = if t.accessibility.reduce_transparency || resolved.hidden {
         Material::Solid
-    } else if resolved.hidden {
+    } else if resolved.material.is_flat_or_solid() || resolved.fill.is_some() {
         Material::Solid
-    } else if resolved.has_override && (resolved.material.is_flat_or_solid() || resolved.fill.is_some())
-    {
-        Material::Solid
-    } else if resolved.has_override && resolved.material.is_glass() {
+    } else if resolved.material.is_glass() {
         Material::Glass
     } else if resolved.wants_flat_native_replacement() {
         Material::Solid
@@ -782,59 +777,31 @@ fn material(
                 v.setHidden(true);
                 return Retained::into_super(v);
             }
-            let fill_rgb = if resolved.has_override {
-                resolved.fill.unwrap_or(t.colors.floating)
+            let fill = resolved.fill.unwrap_or(t.colors.floating);
+            let clear = resolved.material == ControlMaterial::Transparent;
+            let alpha = if clear { 0. } else { f64::from(resolved.opacity) };
+            v.setFillColor(&native_color_alpha(fill, alpha));
+            let border = resolved.border_color.unwrap_or(t.colors.separator);
+            v.setBorderColor(&native_color(border));
+            v.setBorderWidth(f64::from(if resolved.has_override {
+                resolved.border_width
             } else {
-                t.colors.floating
-            };
-            let fill_color = if resolved.has_override
-                && resolved.material == ControlMaterial::Transparent
-            {
-                NSColor::clearColor()
-            } else if resolved.has_override {
-                native_color(fill_rgb).colorWithAlphaComponent(f64::from(resolved.opacity))
-            } else {
-                native_color(fill_rgb)
-            };
-            v.setFillColor(&fill_color);
-            let border_rgb = if resolved.has_override {
-                resolved.border_color.unwrap_or(t.colors.separator)
-            } else {
-                t.colors.separator
-            };
-            let border_width = if resolved.has_override {
-                f64::from(resolved.border_width)
-            } else {
-                f64::from(t.metrics.border)
-            };
-            let radius = if resolved.has_override {
-                f64::from(resolved.radius)
-            } else {
-                f64::from(t.metrics.panel_radius)
-            };
-            v.setBorderColor(&native_color(border_rgb));
-            v.setBorderWidth(border_width);
-            v.setCornerRadius(radius);
+                t.metrics.border
+            }));
+            v.setCornerRadius(f64::from(resolved.radius_or(t.metrics.panel_radius)));
             Retained::into_super(v)
         }
         Material::Glass => {
             let v = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), frame);
-            let radius = if resolved.has_override {
-                f64::from(resolved.radius)
-            } else {
-                f64::from(t.metrics.panel_radius)
-            };
-            v.setCornerRadius(radius);
-            if resolved.has_override {
-                if let Some(tint_rgb) = resolved.glass_tint {
-                    let alpha = f64::from(resolved.glass_opacity.unwrap_or(0.35));
-                    v.setTintColor(Some(&native_color(tint_rgb).colorWithAlphaComponent(alpha)));
-                }
-                if resolved.material == ControlMaterial::TintedGlass {
-                    v.setStyle(NSGlassEffectViewStyle::Regular);
-                } else if resolved.material == ControlMaterial::LiquidGlass {
-                    v.setStyle(NSGlassEffectViewStyle::Clear);
-                }
+            v.setCornerRadius(f64::from(resolved.radius_or(t.metrics.panel_radius)));
+            if let Some(tint) = resolved.glass_tint {
+                let alpha = f64::from(resolved.glass_opacity.unwrap_or(0.35));
+                v.setTintColor(Some(&native_color_alpha(tint, alpha)));
+            }
+            if resolved.material == ControlMaterial::TintedGlass {
+                v.setStyle(NSGlassEffectViewStyle::Regular);
+            } else if resolved.material == ControlMaterial::LiquidGlass {
+                v.setStyle(NSGlassEffectViewStyle::Clear);
             }
             let body =
                 NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, frame.size));
@@ -882,21 +849,14 @@ fn sidebar_material(
     );
     view.setWantsLayer(true);
     let resolved = controls.resolve(t, "card", "sidebar", "glass.sidebar");
-    let (ground, alpha) = if resolved.has_override
-        && (resolved.material.is_flat_or_solid() || resolved.fill.is_some())
-    {
-        let rgb = resolved.fill.unwrap_or(t.colors.window);
-        let alpha = if resolved.material == ControlMaterial::Transparent {
-            0.0
-        } else {
-            resolved.opacity
-        };
-        (rgb, alpha)
-    } else if resolved.has_override && resolved.glass_tint.is_some() {
+    let (ground, alpha) = if resolved.material.is_flat_or_solid() || resolved.fill.is_some() {
+        let clear = resolved.material == ControlMaterial::Transparent;
         (
-            resolved.glass_tint.unwrap_or(t.colors.window),
-            resolved.glass_opacity.unwrap_or(t.ground().1),
+            resolved.fill.unwrap_or(t.colors.window),
+            if clear { 0. } else { resolved.opacity },
         )
+    } else if let Some(tint) = resolved.glass_tint {
+        (tint, resolved.glass_opacity.unwrap_or(t.ground().1))
     } else {
         t.ground()
     };
@@ -4049,11 +4009,10 @@ impl PMFlatToolbarButton {
     fn resolved_font(&self) -> Retained<NSFont> {
         let style = self.ivars().style.borrow();
         let tokens = self.ivars().tokens.borrow();
-        let font_size = f64::from(style.font_size.unwrap_or(tokens.typography.body));
-        match style.font_weight {
-            Some(w) => NSFont::systemFontOfSize_weight(font_size, font_weight(w)),
-            None => NSFont::systemFontOfSize_weight(font_size, unsafe { NSFontWeightMedium }),
-        }
+        NSFont::systemFontOfSize_weight(
+            f64::from(style.font_size.unwrap_or(tokens.typography.body)),
+            style.font_weight.map_or(unsafe { NSFontWeightMedium }, font_weight),
+        )
     }
 
     fn shows_icon(&self) -> bool {
@@ -4188,17 +4147,19 @@ impl PMFlatToolbarButton {
         let enabled = self.isEnabled() && !style.disabled;
         let is_accent = self.ivars().is_accent.get();
 
+        let (accent, text) = if is_accent {
+            (Some(tokens.colors.accent), tokens.colors.selected_text)
+        } else {
+            (None, tokens.colors.text)
+        };
         let fill_rgb = if !enabled {
             style.disabled_fill.or(style.fill)
         } else if selected {
             style
                 .selected_fill
                 .or(style.active_fill)
-                .or(Some(if is_accent {
-                    tokens.colors.accent
-                } else {
-                    tokens.colors.selected_fill
-                }))
+                .or(accent)
+                .or(Some(tokens.colors.selected_fill))
         } else if pressed {
             style
                 .active_fill
@@ -4207,33 +4168,16 @@ impl PMFlatToolbarButton {
                 .or(style.fill)
         } else if hovered {
             style.hover_fill.or(style.fill).or(Some(tokens.colors.hover))
-        } else if style.material == ControlMaterial::Transparent {
-            None
         } else {
-            style.fill.or(if is_accent {
-                Some(tokens.colors.accent)
-            } else {
-                None
-            })
+            style.flat_fill(accent)
         };
 
         let text_rgb = if !enabled {
             style.muted_text_color.unwrap_or(tokens.colors.muted)
         } else if selected || pressed {
-            style
-                .active_text_color
-                .or(style.text_color)
-                .unwrap_or(if is_accent {
-                    tokens.colors.selected_text
-                } else {
-                    tokens.colors.text
-                })
+            style.selected_text().unwrap_or(text)
         } else {
-            style.text_color.unwrap_or(if is_accent {
-                tokens.colors.selected_text
-            } else {
-                tokens.colors.text
-            })
+            style.text_color.unwrap_or(text)
         };
 
         let ink = native_color(text_rgb);
@@ -4243,43 +4187,9 @@ impl PMFlatToolbarButton {
         if let Some(iv) = self.ivars().chevron.borrow().as_ref() {
             iv.setContentTintColor(Some(&ink));
         }
-        let font_size = f64::from(style.font_size.unwrap_or(tokens.typography.body));
-        let font = match style.font_weight {
-            Some(w) => NSFont::systemFontOfSize_weight(font_size, font_weight(w)),
-            None => NSFont::systemFontOfSize_weight(font_size, unsafe { NSFontWeightMedium }),
-        };
-        self.ivars().label_field.setFont(Some(&font));
-        drop(style);
-        drop(tokens);
+        self.ivars().label_field.setFont(Some(&self.resolved_font()));
         self.layout_subviews();
-        let style = self.ivars().style.borrow();
-
-        self.setWantsLayer(true);
-        if let Some(layer) = self.layer() {
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            layer.setCornerRadius(f64::from(style.radius));
-            layer.setMasksToBounds(style.shadow != Some(true));
-            layer.setBackgroundColor(fill_rgb.map(|rgb| native_color(rgb).CGColor()).as_deref());
-            if style.border_width > 0.0
-                && let Some(border_rgb) = style.border_color
-            {
-                layer.setBorderWidth(f64::from(style.border_width));
-                layer.setBorderColor(Some(&native_color(border_rgb).CGColor()));
-            } else {
-                layer.setBorderWidth(0.0);
-                layer.setBorderColor(None);
-            }
-            if style.shadow == Some(true) {
-                layer.setShadowOpacity(0.22);
-                layer.setShadowRadius(4.0);
-                layer.setShadowOffset(NSSize::new(0.0, -1.0));
-            } else {
-                layer.setShadowOpacity(0.0);
-                layer.setShadowRadius(0.0);
-            }
-            CATransaction::commit();
-        }
+        flat_layer(self, &style, style.radius, fill_rgb, true);
         self.setAlphaValue(if enabled {
             f64::from(style.opacity)
         } else {
@@ -4567,32 +4477,6 @@ impl PMFlatToolsView {
 
 }
 
-fn component_class_for_kind(kind: UiComponentKind) -> &'static str {
-    match kind {
-        UiComponentKind::Button => "button",
-        UiComponentKind::IconButton => "iconButton",
-        UiComponentKind::Segmented => "segmented",
-        UiComponentKind::Toggle => "toggle",
-        UiComponentKind::Switch => "switch",
-        UiComponentKind::Checkbox => "checkbox",
-        UiComponentKind::Slider => "slider",
-        UiComponentKind::Input => "input",
-        UiComponentKind::Select => "select",
-        UiComponentKind::MenuButton => "menuButton",
-        UiComponentKind::TabBar => "tabBar",
-        UiComponentKind::Label => "label",
-        UiComponentKind::Badge => "badge",
-        UiComponentKind::Icon => "icon",
-        UiComponentKind::Row
-        | UiComponentKind::Column
-        | UiComponentKind::Stack
-        | UiComponentKind::Group
-        | UiComponentKind::Card
-        | UiComponentKind::Section => "card",
-        UiComponentKind::Divider | UiComponentKind::Spacer | UiComponentKind::Progress => "",
-    }
-}
-
 fn resolve_component_style(
     tokens: &Tokens,
     controls: &ControlStyleRegistry,
@@ -4600,50 +4484,14 @@ fn resolve_component_style(
     surface: &str,
     spec: &UiComponentSpec,
 ) -> ResolvedControlStyle {
-    let class = component_class_for_kind(kind);
-    let mut r = controls.resolve(tokens, class, surface, &spec.id);
+    let mut r = controls.resolve(tokens, crate::kit::component_class(kind).1, surface, &spec.id);
     if let Some(s) = &spec.style {
+        // This bar draws a component's own border as given, not thickened
+        // for Increase Contrast.
+        let border_width = s.border_width.unwrap_or(r.border_width);
+        r.overlay(s, tokens);
+        r.border_width = border_width;
         r.has_override = true;
-        if let Some(m) = s.material {
-            r.material = m.resolve_with_accessibility(tokens.accessibility.reduce_transparency);
-        }
-        if let Some(sh) = s.shape {
-            r.shape = sh;
-        }
-        if let Some(rad) = s.radius {
-            r.radius = rad;
-        } else if s.shape.is_some() {
-            let eff_h = s.height.or(r.height).unwrap_or(tokens.metrics.control);
-            r.radius = match r.shape {
-                ControlShape::Square => 0.0,
-                ControlShape::Capsule | ControlShape::Pill => eff_h * 0.5,
-                ControlShape::Rounded | ControlShape::Auto => tokens.metrics.control_radius,
-            };
-        }
-        if s.fill.is_some() { r.fill = s.fill; }
-        if s.hover_fill.is_some() { r.hover_fill = s.hover_fill; }
-        if s.active_fill.is_some() { r.active_fill = s.active_fill; }
-        if s.selected_fill.is_some() { r.selected_fill = s.selected_fill; }
-        if s.disabled_fill.is_some() { r.disabled_fill = s.disabled_fill; }
-        if s.text_color.is_some() { r.text_color = s.text_color; }
-        if s.active_text_color.is_some() { r.active_text_color = s.active_text_color; }
-        if s.muted_text_color.is_some() { r.muted_text_color = s.muted_text_color; }
-        if s.border_color.is_some() { r.border_color = s.border_color; }
-        if let Some(bw) = s.border_width { r.border_width = bw; }
-        if s.accent.is_some() { r.accent = s.accent; }
-        if s.glass_tint.is_some() { r.glass_tint = s.glass_tint; }
-        if s.glass_opacity.is_some() { r.glass_opacity = s.glass_opacity; }
-        if let Some(op) = s.opacity { r.opacity = op; }
-        if s.shadow.is_some() { r.shadow = s.shadow; }
-        if s.height.is_some() { r.height = s.height; }
-        if s.padding_x.is_some() { r.padding_x = s.padding_x; }
-        if s.padding_y.is_some() { r.padding_y = s.padding_y; }
-        if s.gap.is_some() { r.gap = s.gap; }
-        if s.font_size.is_some() { r.font_size = s.font_size; }
-        if s.font_weight.is_some() { r.font_weight = s.font_weight; }
-        if s.variant.is_some() { r.variant = s.variant.clone(); }
-        if let Some(h) = s.hidden { r.hidden = h; }
-        if let Some(d) = s.disabled { r.disabled = d; }
     }
     if !r.has_override {
         r.fill = Some(tokens.colors.field);
@@ -4652,25 +4500,22 @@ fn resolve_component_style(
         r.border_color = Some(tokens.colors.hairline);
         r.border_width = tokens.metrics.border.max(1.0);
     }
+    if spec.style.as_ref().is_some_and(|s| s.fill.is_some()) {
+        return r;
+    }
     match spec.variant.as_deref() {
-        Some("accent") | Some("primary") => {
-            if r.fill.is_none() || spec.style.as_ref().is_none_or(|s| s.fill.is_none()) {
-                r.fill = Some(r.accent.unwrap_or(tokens.colors.accent));
-                r.text_color = r.text_color.or(Some(tokens.colors.selected_text));
-            }
+        Some("accent" | "primary") => {
+            r.fill = r.accent.or(Some(tokens.colors.accent));
+            r.text_color = r.text_color.or(Some(tokens.colors.selected_text));
         }
         Some("destructive") => {
-            if spec.style.as_ref().is_none_or(|s| s.fill.is_none()) {
-                r.fill = Some(tokens.colors.danger);
-                r.text_color = r.text_color.or(Some(tokens.colors.selected_text));
-            }
+            r.fill = Some(tokens.colors.danger);
+            r.text_color = r.text_color.or(Some(tokens.colors.selected_text));
         }
-        Some("quiet") | Some("subtle") => {
-            if spec.style.as_ref().is_none_or(|s| s.fill.is_none()) {
-                r.material = ControlMaterial::Transparent;
-                r.fill = None;
-                r.border_width = 0.0;
-            }
+        Some("quiet" | "subtle") => {
+            r.material = ControlMaterial::Transparent;
+            r.fill = None;
+            r.border_width = 0.0;
         }
         _ => {}
     }
@@ -4801,24 +4646,7 @@ fn build_native_component_view(
                 stack.addArrangedSubview(&child_view);
             }
             if resolved.fill.is_some() || resolved.border_width > 0.0 {
-                stack.setWantsLayer(true);
-                if let Some(layer) = stack.layer() {
-                    CATransaction::begin();
-                    CATransaction::setDisableActions(true);
-                    layer.setCornerRadius(f64::from(resolved.radius));
-                    if resolved.material != ControlMaterial::Transparent
-                        && let Some(rgb) = resolved.fill
-                    {
-                        layer.setBackgroundColor(Some(&native_color(rgb).CGColor()));
-                    }
-                    if resolved.border_width > 0.0
-                        && let Some(b) = resolved.border_color
-                    {
-                        layer.setBorderWidth(f64::from(resolved.border_width));
-                        layer.setBorderColor(Some(&native_color(b).CGColor()));
-                    }
-                    CATransaction::commit();
-                }
+                flat_ground(&stack, &resolved, resolved.radius, resolved.flat_fill(None));
             }
             stack.setHidden(resolved.hidden);
             stack.setAlphaValue(f64::from(resolved.opacity));
@@ -5057,16 +4885,7 @@ fn build_native_component_view(
                 field.setBackgroundColor(Some(&native_color(
                     resolved.fill.unwrap_or(tokens.colors.field),
                 )));
-                field.setWantsLayer(true);
-                if let Some(layer) = field.layer() {
-                    layer.setCornerRadius(f64::from(resolved.radius));
-                    if resolved.border_width > 0.0
-                        && let Some(b) = resolved.border_color
-                    {
-                        layer.setBorderWidth(f64::from(resolved.border_width));
-                        layer.setBorderColor(Some(&native_color(b).CGColor()));
-                    }
-                }
+                flat_ground(&field, &resolved, resolved.radius, None);
             } else {
                 field.setBezeled(true);
             }
@@ -5105,19 +4924,8 @@ fn build_native_component_view(
                     NSView::alloc(mtm),
                     NSRect::new(NSPoint::ZERO, NSSize::new(sz.width + 12.0, (sz.height + 6.0).max(20.0))),
                 );
-                wrap.setWantsLayer(true);
-                if let Some(layer) = wrap.layer() {
-                    layer.setCornerRadius(f64::from(resolved.radius));
-                    layer.setBackgroundColor(Some(&native_color(
-                        resolved.fill.unwrap_or(tokens.colors.fill),
-                    ).CGColor()));
-                    if resolved.border_width > 0.0
-                        && let Some(b) = resolved.border_color
-                    {
-                        layer.setBorderWidth(f64::from(resolved.border_width));
-                        layer.setBorderColor(Some(&native_color(b).CGColor()));
-                    }
-                }
+                let fill = resolved.fill.or(Some(tokens.colors.fill));
+                flat_ground(&wrap, &resolved, resolved.radius, fill);
                 label.setFrameOrigin(NSPoint::new(6.0, 3.0));
                 wrap.addSubview(&label);
                 wrap.setHidden(resolved.hidden);
@@ -10749,21 +10557,7 @@ impl Host {
             );
             let title_style = resolve_tab_style(t, &self.control_styles);
             if title_style.wants_flat_native_replacement() {
-                cell.setWantsLayer(true);
-                if let Some(layer) = cell.layer() {
-                    layer.setCornerRadius(f64::from(title_style.radius));
-                    if title_style.material != ControlMaterial::Transparent
-                        && let Some(rgb) = title_style.fill
-                    {
-                        layer.setBackgroundColor(Some(&native_color(rgb).CGColor()));
-                    }
-                    if title_style.border_width > 0.0
-                        && let Some(b) = title_style.border_color
-                    {
-                        layer.setBorderWidth(f64::from(title_style.border_width));
-                        layer.setBorderColor(Some(&native_color(b).CGColor()));
-                    }
-                }
+                flat_ground(&cell, &title_style, title_style.radius, title_style.flat_fill(None));
                 if let Some(rgb) = title_style.text_color {
                     name_label.setTextColor(Some(&native_color(rgb)));
                 }
@@ -13599,7 +13393,7 @@ fn popup_content_view(
     let layer = host.layer().unwrap();
     layer.setMasksToBounds(false);
     layer.setShadowColor(Some(&NSColor::blackColor().CGColor()));
-    layer.setShadowOpacity(if pad == 0. || (resolved.has_override && resolved.shadow == Some(false)) {
+    layer.setShadowOpacity(if pad == 0. || resolved.shadow == Some(false) {
         0.
     } else if t.scheme == Scheme::Dark {
         0.42
@@ -13611,11 +13405,7 @@ fn popup_content_view(
 
     let frame = NSRect::new(NSPoint::ZERO, size);
     let container = NSView::initWithFrame(NSView::alloc(mtm), frame);
-    let radius = if resolved.has_override {
-        f64::from(resolved.radius)
-    } else {
-        f64::from(popup_shape(t, surface).radius)
-    };
+    let radius = f64::from(resolved.radius_or(popup_shape(t, surface).radius));
     popup_shadow_path(&host, size, radius);
     rounded_popup_layer(&container, radius).setBackgroundColor(None);
     container.setAutoresizingMask(sizing);
@@ -13637,11 +13427,7 @@ fn popup_material(
     let (class, surface_name, id) = surface_glass_meta(surface);
     let resolved = controls.resolve(t, class, surface_name, id);
     let view = material(mtm, frame, t, surface, controls);
-    let radius = if resolved.has_override {
-        f64::from(resolved.radius)
-    } else {
-        popup_shape(t, surface).radius as f64
-    };
+    let radius = f64::from(resolved.radius_or(popup_shape(t, surface).radius));
     if let Some(solid) = view.downcast_ref::<NSBox>() {
         if !resolved.has_override && surface == Surface::Palette {
             solid.setCornerRadius(0.);
@@ -13655,15 +13441,9 @@ fn popup_material(
         under.setBoxType(NSBoxType::Custom);
         under.setBorderWidth(0.);
         under.setCornerRadius(0.);
-        let under_rgb = resolved
-            .glass_tint
-            .filter(|_| resolved.has_override)
-            .unwrap_or(t.colors.floating);
-        let under_alpha = resolved
-            .glass_opacity
-            .filter(|_| resolved.has_override)
-            .unwrap_or(t.translucency.glass_menu);
-        under.setFillColor(&native_color(under_rgb).colorWithAlphaComponent(f64::from(under_alpha)));
+        let tint = resolved.glass_tint.unwrap_or(t.colors.floating);
+        let alpha = resolved.glass_opacity.unwrap_or(t.translucency.glass_menu);
+        under.setFillColor(&native_color_alpha(tint, f64::from(alpha)));
         under.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
@@ -14260,12 +14040,11 @@ impl Popup {
         let glider_fill = resolved
             .selected_fill
             .or(resolved.hover_fill)
-            .filter(|_| resolved.has_override)
             .map(native_color)
             .unwrap_or_else(|| popup_highlight(t));
         self.glider.setFillColor(&glider_fill);
         let shape = popup_shape(t, surface);
-        self.glider.setCornerRadius(if resolved.has_override && resolved.wants_flat_native_replacement() {
+        self.glider.setCornerRadius(if resolved.wants_flat_native_replacement() {
             f64::from(resolved.radius)
         } else if surface == Surface::Palette {
             f64::from(spotlight::ROW_RADIUS)

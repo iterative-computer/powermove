@@ -1,4 +1,4 @@
-use crate::kit::Recipes as _;
+use crate::kit::{Recipes as _, framed};
 use crate::{
     layout::{self, Divider, DropPreview, DropTarget, Edge, Geometry, Layout, Rect},
     native::{Command, Host, MenuEntry, MenuState, NativePanelGeometry},
@@ -4490,16 +4490,9 @@ impl Editor {
             }
         }
         self.hidden_panel_headers = hidden_headers;
-        let status_bar_style = if self.controls.is_empty() {
-            pm_design::ResolvedControlStyle::unmodified(&t)
-        } else {
-            self.controls.resolve(&t, "banner", "statusBar", "chrome.statusBar")
-        };
-        let effective_status_h = if status_bar_style.has_override {
-            status_bar_style.height.unwrap_or(m.status)
-        } else {
-            m.status
-        };
+        let status_bar_style =
+            self.controls.resolve(&t, "banner", "statusBar", "chrome.statusBar");
+        let effective_status_h = status_bar_style.height.unwrap_or(m.status);
         let status_visible =
             self.chrome.status_bar.visible != Some(false) && !status_bar_style.hidden;
         let status_h = if status_visible { effective_status_h } else { 0. };
@@ -4838,12 +4831,11 @@ impl Editor {
             .integration
             .as_ref()
             .is_some_and(|i| i.panel_replaced("viewer", cx))
-            || (!self.controls.is_empty()
-                && self
-                    .controls
-                    .components
-                    .get("panel.viewer")
-                    .is_some_and(|m| m.mode == pm_design::UiMountMode::Replace));
+            || self
+                .controls
+                .components
+                .get("panel.viewer")
+                .is_some_and(|m| m.mode == pm_design::UiMountMode::Replace);
         let viewer = if viewer_replaced {
             None
         } else {
@@ -4860,9 +4852,7 @@ impl Editor {
                     let [mut start, mut end] = panel_slots
                         .get("viewer")
                         .map_or([0., 0.], |slots| [slots[0].1, slots[1].1]);
-                    if !self.controls.is_empty()
-                        && let Some(mount) = self.controls.components.get("panel.viewer")
-                    {
+                    if let Some(mount) = self.controls.components.get("panel.viewer") {
                         match mount.mode {
                             pm_design::UiMountMode::Prepend => {
                                 start += self
@@ -5691,50 +5681,25 @@ impl Editor {
             };
             let panel_id_target = format!("panel.{id}");
             let panel_protected = pm_design::is_protected_ui_target(&id).is_some();
-            let panel_style = if self.controls.is_empty() || panel_protected {
-                pm_design::ResolvedControlStyle::unmodified(&t)
-            } else if self.controls.controls.contains_key(&panel_id_target) {
-                self.controls.resolve(&t, "card", "panelHeader", &panel_id_target)
-            } else if self.controls.controls.contains_key("chrome.panel") {
-                self.controls.resolve(&t, "card", "panelHeader", "chrome.panel")
-            } else {
-                self.controls.resolve(&t, "card", "panelHeader", &panel_id_target)
-            };
-            let panel_explicit_radius = !self.controls.is_empty()
-                && !panel_protected
-                && (crate::kit::has_explicit_radius(
-                    &self.controls,
-                    "card",
-                    "panelHeader",
-                    &panel_id_target,
-                ) || crate::kit::has_explicit_radius(
-                    &self.controls,
-                    "card",
-                    "panelHeader",
-                    "chrome.panel",
-                ));
             let header_target = format!("panelHeader.{id}");
-            let header_style = if self.controls.is_empty() || panel_protected {
-                pm_design::ResolvedControlStyle::unmodified(&t)
-            } else if self.controls.controls.contains_key(&header_target) {
-                self.controls.resolve(&t, "tabBar", "panelHeader", &header_target)
+            // A protected panel keeps the stock look and takes no mounts.
+            let unstyled = pm_design::ControlStyleRegistry::default();
+            let controls = if panel_protected { &unstyled } else { &self.controls };
+            let panel_style = controls.resolve_first(
+                &t,
+                "card",
+                "panelHeader",
+                &[&panel_id_target, "chrome.panel"],
+                &panel_id_target,
+            );
+            let header_style = if controls.controls.contains_key(&header_target) {
+                controls.resolve(&t, "tabBar", "panelHeader", &header_target)
             } else {
-                self.controls.resolve(&t, "panelHeader", "panelHeader", "chrome.panelHeader")
+                controls.resolve(&t, "panelHeader", "panelHeader", "chrome.panelHeader")
             };
-            let tab_style = if self.controls.is_empty() || panel_protected {
-                pm_design::ResolvedControlStyle::unmodified(&t)
-            } else {
-                self.controls.resolve(&t, "tab", "panelHeader", "chrome.tab")
-            };
-            let tab_explicit_radius = !self.controls.is_empty()
-                && !panel_protected
-                && crate::kit::has_explicit_radius(&self.controls, "tab", "panelHeader", "chrome.tab");
-            let header_mount = (!self.controls.is_empty() && !panel_protected)
-                .then(|| self.controls.components.get(&header_target))
-                .flatten();
-            let panel_mount = (!self.controls.is_empty() && !panel_protected)
-                .then(|| self.controls.components.get(&panel_id_target))
-                .flatten();
+            let tab_style = controls.resolve(&t, "tab", "panelHeader", "chrome.tab");
+            let header_mount = controls.components.get(&header_target);
+            let panel_mount = controls.components.get(&panel_id_target);
             // Where the panel shows this frame: its place, plus what is left
             // of its travel there. Its tabs and its extension body follow.
             let shown = self.slides.shown(&id, p.rect);
@@ -5764,27 +5729,13 @@ impl Editor {
             if let Some(f) = self.ink.filter(&ink_key, ink_now, c.accent, c.panel) {
                 panel = panel.filter(vec![f]);
             }
-            if panel_style.has_override {
-                if panel_explicit_radius {
-                    panel = panel.rounded(px(panel_style.radius));
-                }
-                if panel_style.shadow == Some(false) {
-                    panel = panel.shadow_none();
-                }
-                if let Some(bc) = panel_style.border_color {
-                    let bw = if panel_style.border_width > 0.0 {
-                        panel_style.border_width
-                    } else {
-                        1.0
-                    };
-                    panel = panel.border(px(bw)).border_color(rgb(bc));
-                } else if panel_style.border_width > 0.0 {
-                    panel = panel.border(px(panel_style.border_width));
-                }
-                if panel_style.opacity < 1.0 {
-                    panel = panel.opacity(panel_style.opacity);
-                }
+            if panel_style.explicit_radius {
+                panel = panel.rounded(px(panel_style.radius));
             }
+            if panel_style.shadow == Some(false) {
+                panel = panel.shadow_none();
+            }
+            panel = framed(panel, &panel_style, 0., Styled::border);
             let native_body_visible = native_id.is_some() && !collapsed;
             if let Some(native_id) = native_id.filter(|_| !collapsed) {
                 // A native body (an extension's web page) takes the pointer
@@ -5850,7 +5801,7 @@ impl Editor {
             } else if !is_viewer || !native {
                 panel = panel.bg(if is_viewer {
                     rgb(c.viewer)
-                } else if panel_style.has_override && let Some(fill) = panel_style.fill {
+                } else if let Some(fill) = panel_style.fill {
                     tint(fill, 1.)
                 } else {
                     tint(c.panel, t.translucency.panel)
@@ -5921,36 +5872,22 @@ impl Editor {
                         this.tab_menu(&menu_header, e.position, cx);
                     }),
                 );
-            if panel_style.has_override && panel_explicit_radius {
+            if panel_style.explicit_radius {
                 header = header.rounded_t(px(panel_style.radius));
             }
-            if header_style.has_override {
-                if let Some(fill) = header_style.fill {
-                    header = header.bg(rgb(fill));
-                }
-                if let Some(h_val) = header_style.height {
-                    header = header.h(px(h_val));
-                }
-                if let Some(px_val) = header_style.padding_x {
-                    header = header.px(px(px_val));
-                }
-                if let Some(py_val) = header_style.padding_y {
-                    header = header.py(px(py_val));
-                }
-                if let Some(bc) = header_style.border_color {
-                    let bw = if header_style.border_width > 0.0 {
-                        header_style.border_width
-                    } else {
-                        1.0
-                    };
-                    header = header.border_b(px(bw)).border_color(rgb(bc));
-                } else if header_style.border_width > 0.0 {
-                    header = header.border_b(px(header_style.border_width));
-                }
-                if header_style.opacity < 1.0 {
-                    header = header.opacity(header_style.opacity);
-                }
+            if let Some(fill) = header_style.fill {
+                header = header.bg(rgb(fill));
             }
+            if let Some(h_val) = header_style.height {
+                header = header.h(px(h_val));
+            }
+            if let Some(px_val) = header_style.padding_x {
+                header = header.px(px(px_val));
+            }
+            if let Some(py_val) = header_style.padding_y {
+                header = header.py(px(py_val));
+            }
+            header = framed(header, &header_style, 0., Styled::border_b);
             let header_replaced = header_mount
                 .is_some_and(|mount| mount.mode == pm_design::UiMountMode::Replace);
             if let Some(mount) = header_mount
@@ -5999,6 +5936,7 @@ impl Editor {
             // the panel's corner.
             let tab_inset = ((m.header - m.control) / 2.).max(0.);
             let tab_radius = t.radius.nested(m.panel_radius, tab_inset);
+            let tab_style = tab_style.with_stock_radius(tab_radius);
             if multi {
                 header = header
                     .pl(px(tab_inset))
@@ -6164,10 +6102,14 @@ impl Editor {
                     } else {
                         pm_design::tab::FILL_HOVER * hovered
                     };
-                    let eff_tab_radius = if tab_style.has_override && tab_explicit_radius {
-                        tab_style.radius
+                    let ink = if ghost {
+                        tint(c.text, 0.4)
+                    } else if selected || !multi {
+                        let own = tab_style.selected_text();
+                        let own = own.or(header_style.text_color.filter(|_| !multi));
+                        tint(own.unwrap_or(c.text), 1.)
                     } else {
-                        tab_radius
+                        tint(tab_style.text_color.unwrap_or(c.secondary), 1.)
                     };
                     let mut cell = div()
                         .id(format!("tab-{tab}"))
@@ -6193,82 +6135,34 @@ impl Editor {
                         .items_center()
                         .h(px(if multi { m.control } else { m.hit }))
                         .when(multi, |s| {
-                            s.rounded(px(eff_tab_radius)).when(fill > 0.004, |s| {
+                            s.rounded(px(tab_style.radius)).when(fill > 0.004, |s| {
                                 s.bg(tint(pm_design::tab::ink(t.scheme), fill))
                             })
                         })
                         .when(slide != 0., |s| s.left(px(slide)))
-                        .text_color(if ghost {
-                            tint(c.text, 0.4)
-                        } else if selected || !multi {
-                            if tab_style.has_override
-                                && let Some(tc) = tab_style.active_text_color.or(tab_style.text_color)
-                            {
-                                tint(tc, 1.)
-                            } else if !multi
-                                && header_style.has_override
-                                && let Some(tc) = header_style.text_color
-                            {
-                                tint(tc, 1.)
-                            } else {
-                                tint(c.text, 1.)
-                            }
-                        } else if tab_style.has_override
-                            && let Some(tc) = tab_style.text_color
-                        {
-                            tint(tc, 1.)
-                        } else {
-                            tint(c.secondary, 1.)
-                        })
-                        .text_size(px(if tab_style.has_override {
-                            tab_style.font_size.unwrap_or(label_size)
-                        } else {
-                            label_size
-                        }))
+                        .text_color(ink)
+                        .text_size(px(tab_style.font_size.unwrap_or(label_size)))
                         .font_family(pm_design::TEXT_FONT)
-                        .font_weight(if tab_style.has_override
-                            && let Some(fw) = tab_style.font_weight
-                        {
-                            FontWeight(fw)
-                        } else {
-                            label_weight
-                        })
+                        .font_weight(tab_style.font_weight.map_or(label_weight, FontWeight))
                         .whitespace_nowrap();
-                    if tab_style.has_override {
-                        if multi {
-                            if selected {
-                                if let Some(sf) = tab_style.selected_fill.or(tab_style.fill) {
-                                    cell = cell.bg(rgb(sf));
-                                }
-                            } else {
-                                if let Some(f) = tab_style.fill {
-                                    cell = cell.bg(rgb(f));
-                                }
-                                if let Some(hf) = tab_style.hover_fill {
-                                    cell = cell.hover_style(move |s| s.bg(rgb(hf)));
-                                }
-                            }
-                            if let Some(bc) = tab_style.border_color {
-                                let bw = if tab_style.border_width > 0.0 {
-                                    tab_style.border_width
-                                } else {
-                                    1.0
-                                };
-                                cell = cell.border(px(bw)).border_color(rgb(bc));
-                            } else if tab_style.border_width > 0.0 {
-                                cell = cell.border(px(tab_style.border_width));
-                            }
-                            if let Some(px_val) = tab_style.padding_x {
-                                cell = cell.px(px(px_val));
-                            }
+                    if multi {
+                        let fill = tab_style.selected_fill.filter(|_| selected).or(tab_style.fill);
+                        if let Some(fill) = fill {
+                            cell = cell.bg(rgb(fill));
                         }
-                        if let Some(h_val) = tab_style.height {
-                            cell = cell.h(px(h_val));
+                        if !selected && let Some(hf) = tab_style.hover_fill {
+                            cell = cell.hover_style(move |s| s.bg(rgb(hf)));
                         }
-                        if tab_style.opacity < 1.0 {
-                            cell = cell.opacity(tab_style.opacity);
+                        if let Some(px_val) = tab_style.padding_x {
+                            cell = cell.px(px(px_val));
                         }
                     }
+                    if let Some(h_val) = tab_style.height {
+                        cell = cell.h(px(h_val));
+                    }
+                    cell = framed(cell, &tab_style, 0., |cell, width| {
+                        if multi { cell.border(width) } else { cell }
+                    });
                     if multi {
                         cell = kit.track_hover(cell, hover_key);
                     }
@@ -7129,21 +7023,10 @@ impl Editor {
             self.native_clip_rects = native_panels.clips.clone();
         }
         let _ = native_geometry.set(native_panels);
-        let splitter_style = if self.controls.is_empty() {
-            pm_design::ResolvedControlStyle::unmodified(&t)
-        } else {
-            self.controls.resolve(&t, "divider", "panelHeader", "chrome.splitter")
-        };
-        let splitter_accent = if splitter_style.has_override {
-            splitter_style.accent.unwrap_or(c.accent)
-        } else {
-            c.accent
-        };
-        let splitter_line_color = if splitter_style.has_override {
-            splitter_style.border_color.or(splitter_style.fill)
-        } else {
-            None
-        };
+        let splitter_style =
+            self.controls.resolve(&t, "divider", "panelHeader", "chrome.splitter");
+        let splitter_accent = splitter_style.accent.unwrap_or(c.accent);
+        let splitter_line_color = splitter_style.border_color.or(splitter_style.fill);
         for (i, d) in self.geometry.dividers.clone().into_iter().enumerate() {
             let divd = d.clone();
             let key_divider = d.clone();
@@ -7673,40 +7556,18 @@ impl Editor {
                 continue;
             }
             let float_target = format!("floating.{float_id}");
-            let floating_style = if self.controls.is_empty() {
-                pm_design::ResolvedControlStyle::unmodified(&t)
-            } else if self.controls.controls.contains_key(&float_target) {
-                self.controls.resolve(&t, "card", "floating", &float_target)
-            } else if self.controls.controls.contains_key("chrome.floatingPanel") {
-                self.controls.resolve(&t, "card", "floating", "chrome.floatingPanel")
-            } else if self.controls.controls.contains_key("glass.floating") {
-                self.controls.resolve(&t, "card", "floating", "glass.floating")
-            } else {
-                self.controls.resolve(&t, "card", "floating", "chrome.floatingPanel")
-            };
+            let floating_style = self.controls.resolve_first(
+                &t,
+                "card",
+                "floating",
+                &[&float_target, "chrome.floatingPanel", "glass.floating"],
+                "chrome.floatingPanel",
+            );
             if floating_style.hidden {
                 continue;
             }
-            let floating_explicit_radius = !self.controls.is_empty()
-                && (crate::kit::has_explicit_radius(&self.controls, "card", "floating", &float_target)
-                    || crate::kit::has_explicit_radius(
-                        &self.controls,
-                        "card",
-                        "floating",
-                        "chrome.floatingPanel",
-                    )
-                    || crate::kit::has_explicit_radius(
-                        &self.controls,
-                        "card",
-                        "floating",
-                        "glass.floating",
-                    ));
-            let float_header_style = if self.controls.is_empty() {
-                pm_design::ResolvedControlStyle::unmodified(&t)
-            } else {
-                self.controls
-                    .resolve(&t, "panelHeader", "floating", "chrome.panelHeader")
-            };
+            let float_header_style =
+                self.controls.resolve(&t, "panelHeader", "floating", "chrome.panelHeader");
             let header_mod = panel_header_mod(&header_mods, float_id);
             let hide_header = header_mod.and_then(|p| p.hidden) == Some(true)
                 || self.hidden_panel_headers.contains(float_id.as_str());
@@ -7726,10 +7587,8 @@ impl Editor {
                 .filter(|b| !b.is_empty());
             let header_h = if hide_header {
                 0.
-            } else if float_header_style.has_override {
-                float_header_style.height.unwrap_or(m.header)
             } else {
-                m.header
+                float_header_style.height.unwrap_or(m.header)
             };
             header_facts.push(serde_json::json!({
                 "key":region_key,"kind":"floating","active":float_id,
@@ -7755,9 +7614,7 @@ impl Editor {
                     )
                 })
                 .unwrap_or_else(|| div().flex_1().into_any_element());
-            let body = if !self.controls.is_empty()
-                && let Some(mount) = self.controls.components.get(&float_target)
-            {
+            let body = if let Some(mount) = self.controls.components.get(&float_target) {
                 let mounted = kit.render_component_interactive(
                     &mount.component,
                     &component_state,
@@ -7807,43 +7664,16 @@ impl Editor {
             .elevated(&t, pm_design::Elevation::Sheet)
             .bg(rgb(c.floating))
             .overflow_hidden();
-            if floating_style.has_override {
-                if floating_explicit_radius {
-                    float_panel = float_panel.rounded(px(floating_style.radius));
-                }
-                if floating_style.shadow == Some(false) {
-                    float_panel = float_panel.shadow_none();
-                }
-                if let Some(fill) = floating_style.fill {
-                    if floating_style.material.is_glass()
-                        && let Some(alpha) = floating_style.glass_opacity
-                    {
-                        float_panel = float_panel.bg(crate::kit::ink(fill, alpha));
-                    } else {
-                        float_panel = float_panel.bg(rgb(fill));
-                    }
-                } else if floating_style.material.is_glass()
-                    && let Some(gt) = floating_style.glass_tint
-                {
-                    float_panel = float_panel.bg(crate::kit::ink(
-                        gt,
-                        floating_style.glass_opacity.unwrap_or(0.75),
-                    ));
-                }
-                if let Some(bc) = floating_style.border_color {
-                    let bw = if floating_style.border_width > 0.0 {
-                        floating_style.border_width
-                    } else {
-                        1.0
-                    };
-                    float_panel = float_panel.border(px(bw)).border_color(rgb(bc));
-                } else if floating_style.border_width > 0.0 {
-                    float_panel = float_panel.border(px(floating_style.border_width));
-                }
-                if floating_style.opacity < 1.0 {
-                    float_panel = float_panel.opacity(floating_style.opacity);
-                }
+            if floating_style.explicit_radius {
+                float_panel = float_panel.rounded(px(floating_style.radius));
             }
+            if floating_style.shadow == Some(false) {
+                float_panel = float_panel.shadow_none();
+            }
+            if let Some((color, alpha)) = floating_style.ground(floating_style.fill, 0.75) {
+                float_panel = float_panel.bg(crate::kit::ink(color, alpha));
+            }
+            float_panel = framed(float_panel, &floating_style, 0., Styled::border);
             if !hide_header {
                 let mut float_hdr = div()
                     .h(px(header_h))
@@ -7853,26 +7683,14 @@ impl Editor {
                     .justify_between()
                     .px(px(m.inset))
                     .border_b_1()
-                    .border_color(rgb(if floating_style.has_override
-                        && let Some(bc) = floating_style.border_color
-                    {
-                        bc
-                    } else {
-                        c.separator
-                    }));
-                if float_header_style.has_override {
-                    if let Some(fill) = float_header_style.fill {
-                        float_hdr = float_hdr.bg(rgb(fill));
-                    }
-                    if let Some(bc) = float_header_style.border_color {
-                        float_hdr = float_hdr.border_color(rgb(bc));
-                    }
+                    .border_color(rgb(float_header_style
+                        .border_color
+                        .or(floating_style.border_color)
+                        .unwrap_or(c.separator)));
+                if let Some(fill) = float_header_style.fill {
+                    float_hdr = float_hdr.bg(rgb(fill));
                 }
-                let title_color = if floating_style.has_override {
-                    floating_style.text_color.unwrap_or(c.text)
-                } else {
-                    c.text
-                };
+                let title_color = floating_style.text_color.unwrap_or(c.text);
                 float_hdr = float_hdr
                     .child(
                         div()
@@ -7948,38 +7766,15 @@ impl Editor {
         let status_left = status_zones.next().flatten();
         let status_center = status_zones.next().flatten();
         let status_right = status_zones.next().flatten();
-        let sb_leading_mount = (!self.controls.is_empty())
-            .then(|| self.controls.components.get("statusBar.leading"))
-            .flatten();
-        let sb_trailing_mount = (!self.controls.is_empty())
-            .then(|| self.controls.components.get("statusBar.trailing"))
-            .flatten();
-        let ws_style = if self.controls.is_empty() {
-            pm_design::ResolvedControlStyle::unmodified(&t)
-        } else if self.controls.controls.contains_key("status.workspace") {
-            self.controls.resolve(&t, "select", "statusBar", "status.workspace")
-        } else {
-            self.controls.resolve(&t, "select", "statusBar", "chrome.statusWorkspace")
-        };
-        let ws_explicit_radius = !self.controls.is_empty()
-            && (crate::kit::has_explicit_radius(
-                &self.controls,
-                "select",
-                "statusBar",
-                "chrome.statusWorkspace",
-            ) || crate::kit::has_explicit_radius(
-                &self.controls,
-                "select",
-                "statusBar",
-                "status.workspace",
-            ));
-        let status_explicit_radius = !self.controls.is_empty()
-            && crate::kit::has_explicit_radius(
-                &self.controls,
-                "banner",
-                "statusBar",
-                "chrome.statusBar",
-            );
+        let sb_leading_mount = self.controls.components.get("statusBar.leading");
+        let sb_trailing_mount = self.controls.components.get("statusBar.trailing");
+        let ws_style = self.controls.resolve_first(
+            &t,
+            "select",
+            "statusBar",
+            &["status.workspace", "chrome.statusWorkspace"],
+            "chrome.statusWorkspace",
+        );
         let status_bounds = Rect {
             x: 0.,
             y: f32::from(viewport.height) - effective_status_h,
@@ -8144,24 +7939,9 @@ impl Editor {
                         .child(facts)
                 }))
                 .children(workspace.map(|workspace| {
-                    let ws_hover = if ws_style.has_override {
-                        ws_style.hover_fill.unwrap_or(c.hover)
-                    } else {
-                        c.hover
-                    };
-                    let ws_text = if ws_style.has_override {
-                        ws_style.text_color.unwrap_or(c.text)
-                    } else {
-                        c.text
-                    };
-                    let ws_chevron = if ws_style.has_override {
-                        ws_style
-                            .muted_text_color
-                            .or(ws_style.text_color)
-                            .unwrap_or(c.muted)
-                    } else {
-                        c.muted
-                    };
+                    let ws_hover = ws_style.hover_fill.unwrap_or(c.hover);
+                    let ws_text = ws_style.text_color.unwrap_or(c.text);
+                    let ws_chevron = ws_style.quiet_text().unwrap_or(c.muted);
                     let mut ws_btn = div()
                         .id("status-workspace")
                         .track_focus(&self.workspace_focus)
@@ -8189,31 +7969,19 @@ impl Editor {
                             ws_chevron,
                             w,
                         ));
-                    if ws_style.has_override {
-                        if ws_explicit_radius {
-                            ws_btn = ws_btn.rounded(px(ws_style.radius));
-                        }
-                        if let Some(fill) = ws_style.fill {
-                            ws_btn = ws_btn.bg(rgb(fill));
-                        }
-                        if let Some(bc) = ws_style.border_color {
-                            ws_btn = ws_btn
-                                .border(px(ws_style.border_width.max(1.0)))
-                                .border_color(rgb(bc));
-                        } else if ws_style.border_width > 0.0 {
-                            ws_btn = ws_btn.border(px(ws_style.border_width));
-                        }
-                        if let Some(h_val) = ws_style.height {
-                            ws_btn = ws_btn.h(px(h_val));
-                        }
-                        if let Some(px_val) = ws_style.padding_x {
-                            ws_btn = ws_btn.px(px(px_val));
-                        }
-                        if ws_style.opacity < 1.0 {
-                            ws_btn = ws_btn.opacity(ws_style.opacity);
-                        }
+                    if ws_style.explicit_radius {
+                        ws_btn = ws_btn.rounded(px(ws_style.radius));
                     }
-                    ws_btn
+                    if let Some(fill) = ws_style.fill {
+                        ws_btn = ws_btn.bg(rgb(fill));
+                    }
+                    if let Some(h_val) = ws_style.height {
+                        ws_btn = ws_btn.h(px(h_val));
+                    }
+                    if let Some(px_val) = ws_style.padding_x {
+                        ws_btn = ws_btn.px(px(px_val));
+                    }
+                    framed(ws_btn, &ws_style, 1., Styled::border)
                 }))
                 .children(appended)
         };
@@ -8242,33 +8010,19 @@ impl Editor {
         .px(px(m.inset + m.gap))
         .text_size(px(t.typography.minimum))
         .text_color(rgb(c.muted));
-        if status_bar_style.has_override {
-            if let Some(fill) = status_bar_style.fill {
-                status_bar = status_bar.bg(rgb(fill));
-            }
-            if let Some(tc) = status_bar_style.text_color {
-                status_bar = status_bar.text_color(rgb(tc));
-            }
-            if let Some(bc) = status_bar_style.border_color {
-                let bw = if status_bar_style.border_width > 0.0 {
-                    status_bar_style.border_width
-                } else {
-                    1.0
-                };
-                status_bar = status_bar.border_t(px(bw)).border_color(rgb(bc));
-            } else if status_bar_style.border_width > 0.0 {
-                status_bar = status_bar.border_t(px(status_bar_style.border_width));
-            }
-            if status_explicit_radius {
-                status_bar = status_bar.rounded(px(status_bar_style.radius));
-            }
-            if let Some(px_val) = status_bar_style.padding_x {
-                status_bar = status_bar.px(px(px_val));
-            }
-            if status_bar_style.opacity < 1.0 {
-                status_bar = status_bar.opacity(status_bar_style.opacity);
-            }
+        if let Some(fill) = status_bar_style.fill {
+            status_bar = status_bar.bg(rgb(fill));
         }
+        if let Some(tc) = status_bar_style.text_color {
+            status_bar = status_bar.text_color(rgb(tc));
+        }
+        if status_bar_style.explicit_radius {
+            status_bar = status_bar.rounded(px(status_bar_style.radius));
+        }
+        if let Some(px_val) = status_bar_style.padding_x {
+            status_bar = status_bar.px(px(px_val));
+        }
+        status_bar = framed(status_bar, &status_bar_style, 0., Styled::border_t);
         let ink_rect = (0., f32::from(viewport.height) - effective_status_h, f32::from(viewport.width), effective_status_h);
         self.ink.place("status", ink_rect);
         if let Some(f) = self.ink.filter("status", std::time::Instant::now(), c.accent, c.panel) {
@@ -12961,7 +12715,6 @@ fn chrome_rail_aria_label(target: &str) -> &'static str {
 struct ChromeRailPlan {
     target: &'static str,
     style: pm_design::ResolvedControlStyle,
-    explicit_radius: bool,
     horizontal: bool,
     window_drag: bool,
     pad_left: f32,
@@ -12981,16 +12734,13 @@ impl Editor {
         window_drag: bool,
         t: &Tokens,
     ) -> Option<ChromeRailPlan> {
-        if self.controls.is_empty() {
+        if !self.controls.components.contains_key(target) {
             return None;
         }
-        let _mount = self.controls.components.get(target)?;
         let style = self.controls.resolve(t, "card", "panelHeader", target);
         if style.hidden {
             return None;
         }
-        let explicit_radius =
-            crate::kit::has_explicit_radius(&self.controls, "card", "panelHeader", target);
         let m = &t.metrics;
         let default_px = if horizontal { m.inset } else { m.gap };
         let default_py = if horizontal { t.space.xs } else { m.inset };
@@ -13002,15 +12752,7 @@ impl Editor {
         };
         let pad_y = style.padding_y.unwrap_or(default_py).max(0.);
         let gap = style.gap.unwrap_or(t.space.sm).max(0.);
-        let border_width = if style.has_override {
-            if style.border_color.is_some() {
-                style.border_width.max(1.0)
-            } else {
-                style.border_width.max(0.0)
-            }
-        } else {
-            0.0
-        };
+        let border_width = style.border(1.).map_or(0., |(width, _)| width);
         let measured = self
             .chrome_rail_sizes
             .borrow()
@@ -13042,7 +12784,6 @@ impl Editor {
         Some(ChromeRailPlan {
             target,
             style,
-            explicit_radius,
             horizontal,
             window_drag,
             pad_left,
@@ -13066,11 +12807,7 @@ impl Editor {
         let mount = &self.controls.components[plan.target];
         let c = &t.colors;
         let style = &plan.style;
-        let outer_radius = if style.has_override && plan.explicit_radius {
-            style.radius.max(0.)
-        } else {
-            0.
-        };
+        let outer_radius = if style.explicit_radius { style.radius.max(0.) } else { 0. };
         let mut rail = positioned(plan.rect)
             .id(SharedString::from(format!("chrome-rail-{}", plan.target)))
             .accessibility_id(format!("shell.{}", plan.target))
@@ -13092,22 +12829,10 @@ impl Editor {
             .overflow_hidden()
             .text_color(rgb(style.text_color.unwrap_or(c.text)));
 
-        if let Some(fill) = style.fill {
-            if style.material.is_glass()
-                && let Some(alpha) = style.glass_opacity
-            {
-                rail = rail.bg(crate::kit::ink(fill, alpha));
-            } else {
-                rail = rail.bg(rgb(fill));
-            }
-        } else if style.material.is_glass()
-            && let Some(gt) = style.glass_tint
-        {
-            rail = rail.bg(crate::kit::ink(gt, style.glass_opacity.unwrap_or(0.68)));
-        } else {
-            rail = rail.bg(tint(c.panel, t.translucency.panel));
-        }
-
+        rail = rail.bg(match style.ground(style.fill, 0.68) {
+            Some((color, alpha)) => crate::kit::ink(color, alpha),
+            None => tint(c.panel, t.translucency.panel),
+        });
         if let Some(fs) = style.font_size {
             rail = rail.text_size(px(fs));
         }
@@ -13138,7 +12863,7 @@ impl Editor {
         } else if style.shadow == Some(false) {
             rail = rail.shadow_none();
         }
-        if style.has_override && style.opacity < 1.0 {
+        if style.opacity < 1.0 {
             rail = rail.opacity(style.opacity);
         }
         if plan.window_drag {
