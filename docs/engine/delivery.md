@@ -43,7 +43,7 @@ fallback when no GPU pass runs.
 ### Dither
 
 The 64×64 void-and-cluster tile is generated with `libm::exp`, so it is identical on
-every platform; its SHA-256 is pinned in `dither.rs`. macOS's own `exp` gives a tile
+every platform; its SHA-256 is pinned in `pm-color/src/dither.rs`. macOS's own `exp` gives a tile
 that differs in 15 of 4,096 ranks (S2's prototype used it), which is why the portable
 `exp` is used. Offsets are `(rank + 0.5)/4096 − 0.5`; each frame and channel shifts the
 tile by `pcg_hash(frame × 4 + channel)`. Values on the output grid and neutral chroma
