@@ -8190,40 +8190,8 @@ impl Render for Tooltip {
             .when_some(help, |d, help| {
                 d.child(div().text_color(rgb(help_color)).child(help))
             });
-        if let Some(cs) = self.resolved.as_ref().filter(|cs| cs.has_override) {
-            bubble = bubble.rounded(px(cs.radius));
-            if let Some(fill) = cs.fill {
-                if cs.material.is_glass()
-                    && let Some(alpha) = cs.glass_opacity
-                {
-                    bubble = bubble.bg(pm_shell::kit::ink(fill, alpha));
-                } else {
-                    bubble = bubble.bg(rgb(fill));
-                }
-            } else if cs.material.is_glass()
-                && let Some(tint) = cs.glass_tint
-            {
-                bubble = bubble.bg(pm_shell::kit::ink(tint, cs.glass_opacity.unwrap_or(0.68)));
-            }
-            if let Some(bc) = cs.border_color {
-                let bw = if cs.border_width > 0.0 {
-                    cs.border_width
-                } else {
-                    t.metrics.border.max(1.0)
-                };
-                bubble = bubble.border(px(bw)).border_color(rgb(bc));
-            } else if cs.border_width > 0.0 {
-                bubble = bubble.border(px(cs.border_width));
-            }
-            if let Some(tc) = cs.text_color {
-                bubble = bubble.text_color(rgb(tc));
-            }
-            if (cs.opacity - 1.0).abs() > f32::EPSILON {
-                bubble = bubble.opacity(cs.opacity);
-            }
-            if cs.shadow == Some(false) {
-                bubble = bubble.shadow_none();
-            }
+        if let Some(style) = &self.resolved {
+            bubble = pm_shell::kit::apply_resolved_surface(bubble, style);
         }
         bubble
     }
