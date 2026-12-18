@@ -300,14 +300,15 @@ impl Textures {
     }
 
     /// Draws one fullscreen pass of `pipeline` into `dst`.
-    fn draw_pass(
+    pub(super) fn draw_pass(
+        label: &str,
         encoder: &mut wgpu::CommandEncoder,
         pipeline: &wgpu::RenderPipeline,
         bind: &wgpu::BindGroup,
         dst: &wgpu::TextureView,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("3d map pass"),
+            label: Some(label),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: dst,
                 depth_slice: None,
@@ -368,7 +369,7 @@ impl Textures {
                     },
                 ],
             });
-            Self::draw_pass(encoder, pipeline, &bind, &dst);
+            Self::draw_pass("3d map pass", encoder, pipeline, &bind, &dst);
         }
     }
 
@@ -441,7 +442,7 @@ impl Textures {
             mip_level_count: Some(1),
             ..Default::default()
         });
-        Self::draw_pass(encoder, pipeline, &bind, &dst);
+        Self::draw_pass("3d map pass", encoder, pipeline, &bind, &dst);
         self.mips(device, encoder, &texture);
         self.insert(key, texture);
     }

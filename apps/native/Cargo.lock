@@ -6896,6 +6896,7 @@ dependencies = [
  "i_overlay",
  "kurbo",
  "libm",
+ "pm-color",
  "pm-model",
  "resvg",
  "ryu-js",

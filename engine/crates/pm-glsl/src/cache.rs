@@ -76,16 +76,67 @@ type Entry = Arc<Result<Prepared, Failure>>;
 type InFlight = HashMap<Key, Arc<OnceLock<Entry>>>;
 
 /// Entries with their last use, and the use counter.
-type Memory = (HashMap<Key, (Entry, u64)>, u64);
-type MslMemory = (HashMap<Key, (crate::compiler::FinishedMsl, u64)>, u64);
+type Memory<T> = Mutex<(HashMap<Key, (T, u64)>, u64)>;
+
+fn memory_get<T: Clone>(memory: &Memory<T>, key: Key) -> Option<T> {
+    let mut guard = memory.lock().unwrap_or_else(|e| e.into_inner());
+    let (map, tick) = &mut *guard;
+    *tick += 1;
+    let now = *tick;
+    map.get_mut(&key).map(|(entry, used)| {
+        *used = now;
+        entry.clone()
+    })
+}
+
+fn memory_put<T>(memory: &Memory<T>, key: Key, entry: T) {
+    let mut guard = memory.lock().unwrap_or_else(|e| e.into_inner());
+    let (map, tick) = &mut *guard;
+    *tick += 1;
+    map.insert(key, (entry, *tick));
+    if map.len() > MEMORY_ENTRIES
+        && let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (_, used))| *used)
+            .map(|(k, _)| *k)
+    {
+        map.remove(&oldest);
+    }
+}
+
+fn read_entry(path: PathBuf) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file()
+        || file.metadata().ok()?.len() > crate::compiler::MAX_FRAME as u64
+    {
+        return None;
+    }
+    // Metadata is only an early check. Bound the read too: a concurrent
+    // writer must not grow this allocation past the IPC/cache budget.
+    let mut bytes = Vec::new();
+    file.take(crate::compiler::MAX_FRAME as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > crate::compiler::MAX_FRAME {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn write_entry(path: &Path, entry: &impl serde::Serialize) {
+    if let Ok(bytes) = serde_json::to_vec(entry) {
+        let _ = write_atomic(path, &bytes);
+    }
+}
 
 /// The translation cache: memory, then disk, then the pipeline.
 pub struct Cache {
     context: String,
     dir: Option<PathBuf>,
     deadline: Duration,
-    memory: Mutex<Memory>,
-    msl_memory: Mutex<MslMemory>,
+    memory: Memory<Entry>,
+    msl_memory: Memory<crate::compiler::FinishedMsl>,
     in_flight: Mutex<InFlight>,
 }
 
@@ -163,12 +214,12 @@ impl Cache {
     }
 
     fn prepare_key(&self, key: Key, prepare: impl FnOnce() -> Result<Prepared, Failure>) -> Entry {
-        if let Some(hit) = self.memory_get(key) {
+        if let Some(hit) = memory_get(&self.memory, key) {
             return hit;
         }
         let pending = {
             let mut flights = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = self.memory_get(key) {
+            if let Some(hit) = memory_get(&self.memory, key) {
                 return hit;
             }
             flights.entry(key).or_default().clone()
@@ -177,7 +228,7 @@ impl Cache {
             .get_or_init(|| {
                 let entry = Arc::new(prepare());
                 if !matches!(entry.as_ref(), Err(f) if f.stage.retryable()) {
-                    self.memory_put(key, entry.clone());
+                    memory_put(&self.memory, key, entry.clone());
                 }
                 entry
             })
@@ -192,32 +243,6 @@ impl Cache {
         entry
     }
 
-    fn memory_get(&self, key: Key) -> Option<Entry> {
-        let mut guard = self.memory.lock().unwrap_or_else(|e| e.into_inner());
-        let (map, tick) = &mut *guard;
-        *tick += 1;
-        let now = *tick;
-        map.get_mut(&key).map(|(entry, used)| {
-            *used = now;
-            entry.clone()
-        })
-    }
-
-    fn memory_put(&self, key: Key, entry: Entry) {
-        let mut guard = self.memory.lock().unwrap_or_else(|e| e.into_inner());
-        let (map, tick) = &mut *guard;
-        *tick += 1;
-        map.insert(key, (entry, *tick));
-        if map.len() > MEMORY_ENTRIES
-            && let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, (_, used))| *used)
-                .map(|(k, _)| *k)
-        {
-            map.remove(&oldest);
-        }
-    }
-
     fn path(&self, key: Key) -> Option<PathBuf> {
         self.dir
             .as_ref()
@@ -225,24 +250,7 @@ impl Cache {
     }
 
     fn disk_get(&self, key: Key) -> Option<Prepared> {
-        use std::io::Read;
-        let path = self.path(key)?;
-        let file = std::fs::File::open(path).ok()?;
-        if !file.metadata().ok()?.is_file()
-            || file.metadata().ok()?.len() > crate::compiler::MAX_FRAME as u64
-        {
-            return None;
-        }
-        // Metadata is only an early check. Bound the read too: a concurrent
-        // writer must not grow this allocation past the IPC/cache budget.
-        let mut bytes = Vec::new();
-        file.take(crate::compiler::MAX_FRAME as u64 + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() > crate::compiler::MAX_FRAME {
-            return None;
-        }
-        // A damaged or foreign entry is a miss.
+        let bytes = read_entry(self.path(key)?)?;
         serde_json::from_slice::<DiskEntry>(&bytes)
             .ok()
             .filter(|e| e.key == key.hex() && e.revision == PIPELINE_REVISION)
@@ -258,23 +266,16 @@ impl Cache {
         fragment_slots: Vec<crate::compiler::Slot>,
     ) -> Result<crate::compiler::FinishedMsl, Failure> {
         let key = self.msl_key(prepared, &fragment_slots);
-        {
-            let mut guard = self.msl_memory.lock().unwrap_or_else(|e| e.into_inner());
-            let (map, tick) = &mut *guard;
-            *tick += 1;
-            let now = *tick;
-            if let Some((entry, used)) = map.get_mut(&key) {
-                *used = now;
-                return Ok(entry.clone());
-            }
+        if let Some(hit) = memory_get(&self.msl_memory, key) {
+            return Ok(hit);
         }
         if let Some(hit) = self.disk_get_msl(key) {
-            self.msl_memory_put(key, hit.clone());
+            memory_put(&self.msl_memory, key, hit.clone());
             return Ok(hit);
         }
         let finished = crate::compiler::finish_and_msl(prepared, fragment_slots, self.deadline)?;
         self.disk_put_msl(key, &finished);
-        self.msl_memory_put(key, finished.clone());
+        memory_put(&self.msl_memory, key, finished.clone());
         Ok(finished)
     }
 
@@ -309,21 +310,6 @@ impl Cache {
         Key(h.finalize().into())
     }
 
-    fn msl_memory_put(&self, key: Key, entry: crate::compiler::FinishedMsl) {
-        let mut guard = self.msl_memory.lock().unwrap_or_else(|e| e.into_inner());
-        let (map, tick) = &mut *guard;
-        *tick += 1;
-        map.insert(key, (entry, *tick));
-        if map.len() > MEMORY_ENTRIES
-            && let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, (_, used))| *used)
-                .map(|(k, _)| *k)
-        {
-            map.remove(&oldest);
-        }
-    }
-
     fn msl_path(&self, key: Key) -> Option<PathBuf> {
         self.dir
             .as_ref()
@@ -331,21 +317,7 @@ impl Cache {
     }
 
     fn disk_get_msl(&self, key: Key) -> Option<crate::compiler::FinishedMsl> {
-        use std::io::Read;
-        let path = self.msl_path(key)?;
-        let file = std::fs::File::open(path).ok()?;
-        if !file.metadata().ok()?.is_file()
-            || file.metadata().ok()?.len() > crate::compiler::MAX_FRAME as u64
-        {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.take(crate::compiler::MAX_FRAME as u64 + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() > crate::compiler::MAX_FRAME {
-            return None;
-        }
+        let bytes = read_entry(self.msl_path(key)?)?;
         serde_json::from_slice::<DiskMslEntry>(&bytes)
             .ok()
             .filter(|e| e.key == key.hex() && e.revision == PIPELINE_REVISION)
@@ -361,10 +333,7 @@ impl Cache {
             revision: PIPELINE_REVISION,
             msl: msl.clone(),
         };
-        let Ok(bytes) = serde_json::to_vec(&entry) else {
-            return;
-        };
-        let _ = write_atomic(&path, &bytes);
+        write_entry(&path, &entry);
     }
 
     fn disk_put(&self, key: Key, prepared: &Prepared) {
@@ -374,11 +343,7 @@ impl Cache {
             revision: PIPELINE_REVISION,
             prepared: prepared.clone(),
         };
-        let Ok(bytes) = serde_json::to_vec(&entry) else {
-            return;
-        };
-        // Written atomically: a reader never sees half an entry.
-        let _ = write_atomic(&path, &bytes);
+        write_entry(&path, &entry);
     }
 }
 

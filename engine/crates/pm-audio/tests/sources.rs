@@ -27,7 +27,7 @@ fn long_sources_stream_without_a_limit() {
     let dir = temp_dir("long");
     let file = dir.join("long.m4a");
     if !file.exists() {
-        let status = Command::new(ffmpeg())
+        let status = Command::new(common::media::ffmpeg())
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -62,7 +62,7 @@ fn long_sources_stream_without_a_limit() {
     let start = 48_000i64 * 2399;
     let out = rig.render(&mut m, start, start + 4800, 1024);
     let raw = dir.join("region.f32");
-    let status = Command::new(ffmpeg())
+    let status = Command::new(common::media::ffmpeg())
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(&file)
         .args([

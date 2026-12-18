@@ -379,4 +379,4 @@ pub fn measure_level2_with_ink<'a>(
     Ok(measurement)
 }
 #[cfg(all(feature = "level2", feature = "ink"))]
-mod ink;
+pub mod ink;

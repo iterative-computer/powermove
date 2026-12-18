@@ -231,16 +231,6 @@ impl std::fmt::Debug for MeshExt {
     }
 }
 
-fn key(parts: &[&[u8]]) -> u64 {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    for p in parts {
-        h.update((p.len() as u64).to_le_bytes());
-        h.update(p);
-    }
-    u64::from_le_bytes(h.finalize()[..8].try_into().unwrap())
-}
-
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
@@ -343,7 +333,7 @@ fn morph_texture(
         }
     }
     Some(Arc::new(MorphTexture {
-        key: key(&[
+        key: crate::scene3d::model::sha_key(&[
             b"gltf morph 1",
             &asset_key.to_le_bytes(),
             &(index as u64).to_le_bytes(),
@@ -404,7 +394,7 @@ pub fn geometry(asset: &GltfAsset, index: usize) -> Geometry3d {
         morph,
     };
     let g3 = Geometry3d {
-        key: key(&[
+        key: crate::scene3d::model::sha_key(&[
             b"gltf geometry 1",
             &asset.key.to_le_bytes(),
             &(index as u64).to_le_bytes(),
@@ -709,7 +699,7 @@ pub fn instantiate_with_parts(
                 let skinning = d.skin.map(|s| {
                     let bones = pose::bone_matrices(model, s, &worlds);
                     let (size, data) = pose::bone_texture(&bones);
-                    let k = key(&[b"gltf bones 1", &f32_bytes(&data)]);
+                    let k = crate::scene3d::model::sha_key(&[b"gltf bones 1", &f32_bytes(&data)]);
                     Skinning {
                         bind_matrix: math::IDENTITY,
                         bind_matrix_inverse: g::math::invert(&worlds[i]),
@@ -724,7 +714,10 @@ pub fn instantiate_with_parts(
                         .iter()
                         .flat_map(|m| m.iter().flat_map(|v| v.to_le_bytes()))
                         .collect();
-                    (key(&[b"gltf instances 1", &bytes]), inst.clone())
+                    (
+                        crate::scene3d::model::sha_key(&[b"gltf instances 1", &bytes]),
+                        inst.clone(),
+                    )
                 });
                 let sphere = if d.skinned {
                     None

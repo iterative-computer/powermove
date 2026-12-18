@@ -30,10 +30,7 @@ pub(super) fn glyph_ink(
         .iter()
         .map(|v| skrifa::instance::NormalizedCoord::from_bits(*v))
         .collect();
-    let mut pen = ControlBox {
-        b: [0.0; 4],
-        any: false,
-    };
+    let mut pen = ControlBox::default();
     if let Some(outline) = font.outline_glyphs().get(GlyphId::new(glyph)) {
         outline
             .draw(
@@ -42,15 +39,15 @@ pub(super) fn glyph_ink(
             )
             .map_err(|_| super::MeasureError::InvalidFont(run.font.clone()))?;
     }
-    if !pen.any {
+    let Some(bounds) = pen.bounds() else {
         // Nothing is drawn for a glyph with neither outline nor color source.
         return Ok(None);
-    }
+    };
     let mut ink = [
-        f64::from(pen.b[0]),
-        -f64::from(pen.b[3]),
-        f64::from(pen.b[2]),
-        -f64::from(pen.b[1]),
+        f64::from(bounds[0]),
+        -f64::from(bounds[3]),
+        f64::from(bounds[2]),
+        -f64::from(bounds[1]),
     ];
     if run.synthetic_bold {
         // The CoreText profile's synthetic face is an outline dilation.
@@ -64,22 +61,24 @@ pub(super) fn glyph_ink(
     Ok(Some(ink))
 }
 
-struct ControlBox {
-    b: [f32; 4],
-    any: bool,
-}
+/// Bounds of outline control points, including off-curve points.
+#[derive(Default)]
+pub struct ControlBox(Option<[f32; 4]>);
 
 impl ControlBox {
+    pub fn bounds(&self) -> Option<[f32; 4]> {
+        self.0
+    }
+
     fn point(&mut self, x: f32, y: f32) {
-        if !self.any {
-            self.b = [x, y, x, y];
-            self.any = true;
+        let Some(b) = &mut self.0 else {
+            self.0 = Some([x, y, x, y]);
             return;
-        }
-        self.b[0] = self.b[0].min(x);
-        self.b[1] = self.b[1].min(y);
-        self.b[2] = self.b[2].max(x);
-        self.b[3] = self.b[3].max(y);
+        };
+        b[0] = b[0].min(x);
+        b[1] = b[1].min(y);
+        b[2] = b[2].max(x);
+        b[3] = b[3].max(y);
     }
 }
 

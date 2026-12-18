@@ -64,7 +64,7 @@ fn uv(on: bool) -> Option<String> {
     on.then(|| "uv".to_owned())
 }
 
-fn apply_lights(p: &mut Parameters, l: &LightCounts) {
+pub(crate) fn apply_lights(p: &mut Parameters, l: &LightCounts) {
     p.num_dir_lights = l.directional;
     p.num_point_lights = l.point;
     p.num_spot_lights = l.spot;

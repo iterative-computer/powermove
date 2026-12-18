@@ -733,7 +733,7 @@ pub fn uv_transform(tx: f64, ty: f64, sx: f64, sy: f64, rotation: f64) -> [f64; 
 /// The identity `texture.matrix` (no placement).
 pub const UV_IDENTITY: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
-fn sha_key(parts: &[&[u8]]) -> u64 {
+pub(super) fn sha_key(parts: &[&[u8]]) -> u64 {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     for p in parts {

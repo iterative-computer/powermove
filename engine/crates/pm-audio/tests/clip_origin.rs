@@ -31,7 +31,7 @@ fn clip(
     sound_at: f64,
     codecs: &[&str],
 ) {
-    let status = std::process::Command::new(ffmpeg())
+    let status = std::process::Command::new(common::media::ffmpeg())
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args(["-itsoffset", &picture_at.to_string()])
         .args([
@@ -220,7 +220,7 @@ fn streams_of_a_file_without_a_picture_keep_their_offsets() {
     write_wav(&first, SR, &[clicks(SR as usize, &[CLICK], 0.9)]);
     write_wav(&second, SR, &[clicks(SR as usize, &[30_000], 0.9)]);
     let file = dir.join("two.mka");
-    let status = std::process::Command::new(ffmpeg())
+    let status = std::process::Command::new(common::media::ffmpeg())
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(&first)
         .args(["-itsoffset", "0.25", "-i"])
@@ -330,7 +330,7 @@ fn a_clip_without_a_picture_is_as_long_as_its_sound() {
     let wav = dir.join("tone.wav");
     write_wav(&wav, SR, &[tone(SR, 1.0, 1000.0, 0.5)]);
     let file = dir.join("two.mov");
-    let status = std::process::Command::new(ffmpeg())
+    let status = std::process::Command::new(common::media::ffmpeg())
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args(["-itsoffset", "1", "-i"])
         .arg(&wav)
@@ -405,7 +405,7 @@ fn a_waveform_shows_the_sound_where_the_mix_plays_it() {
     let early = dir.join("early.wav");
     write_wav(&early, SR, &[clicks(SR as usize, &[4_800], 0.9)]);
     let two = dir.join("two.mov");
-    let status = std::process::Command::new(ffmpeg())
+    let status = std::process::Command::new(common::media::ffmpeg())
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(&early)
         .arg("-i")
@@ -450,7 +450,7 @@ fn a_short_soundtrack_in_matroska_reports_its_own_length() {
         ("libopus", 960.0),
     ] {
         let file = dir.join(format!("short-{codec}.mkv"));
-        let status = std::process::Command::new(ffmpeg())
+        let status = std::process::Command::new(common::media::ffmpeg())
             .args(["-hide_banner", "-loglevel", "error", "-y"])
             .args([
                 "-f",
@@ -520,7 +520,7 @@ fn the_remaining_sound_classes_are_heard_as_measured() {
         "256k",
     ];
     let start = |path: &std::path::Path, stream: &str| -> f64 {
-        let out = std::process::Command::new(ffmpeg().with_file_name("ffprobe"))
+        let out = std::process::Command::new(common::media::ffmpeg().with_file_name("ffprobe"))
             .args(["-v", "error", "-select_streams", stream, "-show_entries"])
             .args(["stream=start_time", "-of", "csv=p=0"])
             .arg(path)
@@ -538,7 +538,7 @@ fn the_remaining_sound_classes_are_heard_as_measured() {
     // A head-trimming edit on both tracks: the first 0.1 s cut by an edit
     // list, the sound's media still holding it.
     let trimmed = dir.join("aac-head-trim.mp4");
-    let status = std::process::Command::new(ffmpeg())
+    let status = std::process::Command::new(common::media::ffmpeg())
         .args([
             "-hide_banner",
             "-loglevel",
@@ -559,7 +559,7 @@ fn the_remaining_sound_classes_are_heard_as_measured() {
     let encoded = dir.join("together.webm");
     clip(&encoded, &wav, 0.0, 0.0, opus);
     let webm = dir.join("picture-12ms-late.webm");
-    let status = std::process::Command::new(ffmpeg())
+    let status = std::process::Command::new(common::media::ffmpeg())
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args(["-itsoffset", "0.012", "-i"])
         .arg(&encoded)
@@ -644,7 +644,7 @@ fn a_soundtrack_presented_before_zero_is_placed_against_the_presentation() {
         "disabled",
     ];
     let start = |path: &std::path::Path| -> f64 {
-        let out = std::process::Command::new(ffmpeg().with_file_name("ffprobe"))
+        let out = std::process::Command::new(common::media::ffmpeg().with_file_name("ffprobe"))
             .args(["-v", "error", "-select_streams", "a:0", "-show_entries"])
             .args(["stream=start_time", "-of", "csv=p=0"])
             .arg(path)
@@ -700,7 +700,7 @@ fn aac_in_matroska_ends_where_its_last_block_ends() {
     let wav = dir.join("tone.wav");
     write_wav(&wav, SR, &[tone(SR, 0.5, 1000.0, 0.5)]);
     let with_picture = dir.join("aac.mkv");
-    let status = std::process::Command::new(ffmpeg())
+    let status = std::process::Command::new(common::media::ffmpeg())
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args([
             "-f",
@@ -716,7 +716,7 @@ fn aac_in_matroska_ends_where_its_last_block_ends() {
         .unwrap();
     assert!(status.success());
     let alone = dir.join("aac.mka");
-    let status = std::process::Command::new(ffmpeg())
+    let status = std::process::Command::new(common::media::ffmpeg())
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(&wav)
         .args(["-c:a", "aac"])

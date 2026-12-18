@@ -625,7 +625,10 @@ impl StillPrefetch {
     }
 
     fn drain(&mut self) {
-        let now = Instant::now();
+        self.drain_at(Instant::now());
+    }
+
+    fn drain_at(&mut self, now: Instant) {
         if let Some(worker) = &self.worker {
             while let Ok((key, still)) = worker.answers.try_recv() {
                 let pending = self.pending.remove(&key);
@@ -819,20 +822,23 @@ mod tests {
     fn unconsumed_stills_expire_and_free_their_places() {
         let (path, stamp) = fixture();
         let pool = FramePool::new(0);
-        let mut prefetch = StillPrefetch::with_limits(MAX_READY_BYTES, Duration::from_millis(150));
+        let ttl = Duration::from_secs(3600);
+        let mut prefetch = StillPrefetch::with_limits(MAX_READY_BYTES, ttl);
         prefetch.request(&path, stamp, StillAsk::default(), &pool);
         settle(&mut prefetch);
         assert_eq!(prefetch.ready.len(), 1);
         assert!(prefetch.held() > 0);
-        // Asking again keeps it.
-        std::thread::sleep(Duration::from_millis(100));
+        // Refresh halfway through the lifetime.
+        let asked = &mut prefetch.ready.values_mut().next().unwrap().1;
+        *asked -= ttl / 2;
+        let first = *asked;
         prefetch.request(&path, stamp, StillAsk::default(), &pool);
-        std::thread::sleep(Duration::from_millis(100));
-        prefetch.drain();
+        prefetch.drain_at(first + ttl);
         assert_eq!(prefetch.ready.len(), 1, "asked for again within the TTL");
-        // Left alone, it expires.
-        std::thread::sleep(Duration::from_millis(200));
-        prefetch.drain();
+        let refreshed = prefetch.ready.values().next().unwrap().1;
+        prefetch.drain_at(refreshed + ttl - Duration::from_nanos(1));
+        assert_eq!(prefetch.ready.len(), 1);
+        prefetch.drain_at(refreshed + ttl);
         assert!(prefetch.ready.is_empty());
         assert_eq!(prefetch.held(), 0);
         // Fill every place with stamps no frame will take; they expire too.
@@ -846,7 +852,9 @@ mod tests {
         }
         settle(&mut prefetch);
         assert_eq!(prefetch.ready.len(), MAX_READY);
-        std::thread::sleep(Duration::from_millis(200));
+        for (_, asked) in prefetch.ready.values_mut() {
+            *asked -= ttl;
+        }
         prefetch.request(&path, stamp, StillAsk::default(), &pool);
         settle(&mut prefetch);
         assert!(

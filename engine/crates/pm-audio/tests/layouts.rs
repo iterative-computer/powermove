@@ -102,7 +102,7 @@ fn every_named_layout_folds_into_stereo() {
         let file = dir.join(format!("layout-{li}.wav"));
         // Channel c carries a tone at 300 + 100·c Hz (whole cycles in the
         // measured window), at 0.3.
-        let probe = std::process::Command::new(ffmpeg())
+        let probe = std::process::Command::new(common::media::ffmpeg())
             .args(["-hide_banner", "-layouts"])
             .output()
             .unwrap();

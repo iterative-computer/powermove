@@ -1472,6 +1472,7 @@ mod tests {
     /// once per backoff window, not once per draw.
     #[test]
     fn shader_layer_draws_during_a_busy_compiler_build_once_per_window() {
+        crate::effects::retry::advance(std::time::Duration::ZERO);
         let gpu = pm_gpu::Gpu::new("shader layer backoff test").unwrap();
         // The missing-definition checkerboard: a program that translates.
         let (source, offset) = super::super::missing_layer_program();
@@ -1499,7 +1500,7 @@ mod tests {
             );
         }
         assert_eq!(state.builds, 1);
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        crate::effects::retry::advance(std::time::Duration::from_millis(120));
         for _ in 0..30 {
             let _ = state.program(
                 &gpu.device,

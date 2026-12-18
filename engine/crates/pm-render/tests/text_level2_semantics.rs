@@ -555,7 +555,7 @@ fn level1_projection_regression() {
         );
         let mut core = turned_ink;
         for _ in 0..2 {
-            core = erode_level1(&core, W, H);
+            core = support::erode(&core, W, H);
         }
         let mut drawn = 0usize;
         let mut off = 0usize;
@@ -586,17 +586,6 @@ fn level1_projection_regression() {
             "case {case}: projected ink left its plane"
         );
     }
-}
-
-#[cfg(target_os = "macos")]
-fn erode_level1(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
-    let mut out = vec![false; mask.len()];
-    for y in 1..h.saturating_sub(1) {
-        for x in 1..w.saturating_sub(1) {
-            out[y * w + x] = (0..9).all(|k| mask[(y + k / 3 - 1) * w + x + k % 3 - 1]);
-        }
-    }
-    out
 }
 
 /// Apple bitmap size and downward shift stay authored, while fractional

@@ -66,19 +66,32 @@ pub struct ExportedSurface {
 
 /// The wgpu format of a viewer surface format.
 pub fn wgpu_format(format: SurfaceFormat) -> Result<wgpu::TextureFormat, BridgeOutError> {
+    surface_formats(format).map(|(wgpu, _, _)| wgpu)
+}
+
+fn surface_formats(
+    format: SurfaceFormat,
+) -> Result<(wgpu::TextureFormat, MTLPixelFormat, u32), BridgeOutError> {
     match format {
-        SurfaceFormat::Bgra8Unorm => Ok(wgpu::TextureFormat::Bgra8Unorm),
-        SurfaceFormat::Rgba16Float => Ok(wgpu::TextureFormat::Rgba16Float),
+        SurfaceFormat::Bgra8Unorm => Ok((
+            wgpu::TextureFormat::Bgra8Unorm,
+            MTLPixelFormat::BGRA8Unorm,
+            FOURCC_BGRA,
+        )),
+        SurfaceFormat::Rgba16Float => Ok((
+            wgpu::TextureFormat::Rgba16Float,
+            MTLPixelFormat::RGBA16Float,
+            FOURCC_RGHA,
+        )),
         other => Err(BridgeOutError::Format(other)),
     }
 }
 
-fn metal_format(format: SurfaceFormat) -> Result<(MTLPixelFormat, u32), BridgeOutError> {
-    match format {
-        SurfaceFormat::Bgra8Unorm => Ok((MTLPixelFormat::BGRA8Unorm, FOURCC_BGRA)),
-        SurfaceFormat::Rgba16Float => Ok((MTLPixelFormat::RGBA16Float, FOURCC_RGHA)),
-        other => Err(BridgeOutError::Format(other)),
+fn check_size(size: Size) -> Result<(), BridgeOutError> {
+    if !(1..=16384).contains(&size.width) || !(1..=16384).contains(&size.height) {
+        return Err(BridgeOutError::Size(size));
     }
+    Ok(())
 }
 
 impl ExportedSurface {
@@ -86,11 +99,8 @@ impl ExportedSurface {
     /// a render-target texture on `device` (a Metal device).
     pub fn create(device: &wgpu::Device, request: &SurfaceRequest) -> Result<Self, BridgeOutError> {
         let Size { width, height } = request.size;
-        if width == 0 || height == 0 || width > 16384 || height > 16384 {
-            return Err(BridgeOutError::Size(request.size));
-        }
-        let (mtl_format, fourcc) = metal_format(request.format)?;
-        let format = wgpu_format(request.format)?;
+        check_size(request.size)?;
+        let (format, mtl_format, fourcc) = surface_formats(request.format)?;
         let bpe = request.format.bytes_per_pixel() as usize;
         // SAFETY: the property key statics are exported by IOSurface.framework.
         let (k_w, k_h, k_bpe, k_bpr, k_size, k_fmt) = unsafe {
@@ -228,9 +238,7 @@ pub fn adopt_iosurface_plane(
     format: wgpu::TextureFormat,
     usage: wgpu::TextureUsages,
 ) -> Result<wgpu::Texture, BridgeOutError> {
-    if width == 0 || height == 0 || width > 16384 || height > 16384 {
-        return Err(BridgeOutError::Size(Size { width, height }));
-    }
+    check_size(Size { width, height })?;
     let mtl_format = plane_metal_format(format)?;
     let mut mtl_usage = MTLTextureUsage::empty();
     if usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {

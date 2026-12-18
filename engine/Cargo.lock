@@ -2355,6 +2355,7 @@ dependencies = [
  "i_overlay",
  "kurbo",
  "libm",
+ "pm-color",
  "pm-model",
  "png",
  "resvg",

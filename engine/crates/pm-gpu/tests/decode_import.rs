@@ -156,19 +156,10 @@ fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
 }
 
-fn corpus() -> PathBuf {
-    let d = std::env::var_os("PM_MEDIA_CORPUS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/media-corpus")
-        });
-    assert!(
-        d.is_dir(),
-        "run engine/crates/pm-media/tests/corpus/gen.sh first"
-    );
-    d
-}
+#[path = "../../../test_support/media.rs"]
+mod media;
+mod support;
+use support::corpus;
 
 /// Every backend of a file: three frames each (first, middle, last).
 fn run(g: &Gpu, path: &Path, purpose: DecodePurpose) -> Vec<String> {
@@ -262,13 +253,7 @@ fn planar_rgb_dpx() {
     let dir = std::env::temp_dir().join(format!("pm-gpu-dpx-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let dpx = dir.join("frame.dpx");
-    let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg");
+    let ffmpeg = media::ffmpeg();
     let ok = std::process::Command::new(ffmpeg)
         .args([
             "-v",
