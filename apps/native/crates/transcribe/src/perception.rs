@@ -2750,7 +2750,7 @@ fn heard(out: &Side, into: &Side, gain_db: [f64; 2]) -> (Value, Vec<String>) {
         // the cut was flagged as split).
         let at_cut = if r.is_empty() { None } else if ahead { Some(r.start) } else { Some(r.end - 1) };
         let mut run: Option<(usize, usize)> = None;
-        let mut close = |run: &mut Option<(usize, usize)>, breaths: &mut Vec<Value>| {
+        let close = |run: &mut Option<(usize, usize)>, breaths: &mut Vec<Value>| {
             if let Some((a, b)) = run.take() {
                 let secs = (b - a) as f64 * s.levels.step / s.rate;
                 if secs >= 0.1 {

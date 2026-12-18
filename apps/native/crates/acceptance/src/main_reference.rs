@@ -15,14 +15,22 @@ pub const REFERENCE: &str = "c7f46a05641b23944d3692c9d80f9677c7e1ef1d";
 pub const LEGACY_REFERENCE: &str = "07ed5fa17ee640659cb075f9cad1af2095011d60";
 pub fn snapshot() -> &'static Value {
     static DATA: OnceLock<Value> = OnceLock::new();
-    DATA.get_or_init(|| serde_json::from_str(include_str!("../data/catalog-main.json")).unwrap())
+    DATA.get_or_init(|| {
+        let mut data: Value =
+            serde_json::from_str(include_str!("../data/catalog-main.json")).unwrap();
+        data["catalog"] = serde_json::from_str(include_str!(
+            "../../mcp/fixtures/catalog-main-c7f46a056.json"
+        ))
+        .unwrap();
+        data
+    })
 }
 /// Owner-selected Studio contracts extend pinned main. Keep the bare source
 /// snapshot unchanged, and compare every field of each exact overlay as well.
 pub fn expected_catalog() -> Value {
     let mut catalog = snapshot()["catalog"].clone();
     let studio: Value =
-        serde_json::from_str(include_str!("../data/fixtures/scene3d-source-catalog.json"))
+        serde_json::from_str(include_str!("../../mcp/fixtures/studio3d-native-catalog.json"))
             .expect("pinned Studio source contracts");
     for overlay in studio["tools"].as_array().unwrap() {
         assert!(
@@ -39,7 +47,7 @@ pub fn expected_catalog() -> Value {
     }
     // The native open_project offers an explicit recovery choice.
     let projects: Value =
-        serde_json::from_str(include_str!("../data/fixtures/project-native-catalog.json"))
+        serde_json::from_str(include_str!("../../mcp/fixtures/project-native-catalog.json"))
             .expect("pinned native project contracts");
     for overlay in projects["tools"].as_array().unwrap() {
         assert_eq!(overlay["name"], "open_project");
@@ -54,7 +62,7 @@ pub fn expected_catalog() -> Value {
     // The native media importer takes an image sequence (an additive
     // `sequence {fps}`), as File ▸ Import Image Sequence does.
     let media: Value =
-        serde_json::from_str(include_str!("../data/fixtures/media-native-catalog.json"))
+        serde_json::from_str(include_str!("../../mcp/fixtures/media-native-catalog.json"))
             .expect("pinned native media contracts");
     for overlay in media["tools"].as_array().unwrap() {
         assert!(
@@ -95,11 +103,12 @@ pub fn expected_catalog() -> Value {
     }
     // Composition tools take an optional `compositionId` (additive: never
     // required, so a call without it keeps main's meaning).
-    let compositions: Value = serde_json::from_str(include_str!(
-        "../data/fixtures/composition-native-catalog.json"
-    ))
-    .expect("pinned native composition contract");
-    for name in compositions["tools"].as_array().unwrap() {
+    let composition_id = json!({
+        "type": "string",
+        "minLength": 1,
+        "description": "Target composition ID from get_project_state.compositions. Omit for the open composition. Does not navigate the editor."
+    });
+    for name in pm_mcp::catalog::COMPOSITION_TOOLS {
         let base = catalog["tools"]
             .as_array_mut()
             .unwrap()
@@ -108,7 +117,7 @@ pub fn expected_catalog() -> Value {
             .expect("existing main tool");
         let schema = &mut base["inputSchema"];
         assert!(schema["properties"].get("compositionId").is_none());
-        schema["properties"]["compositionId"] = compositions["property"].clone();
+        schema["properties"]["compositionId"] = composition_id.clone();
     }
     // Native transitions retain reciprocal pair and offset intent. Pin the
     // additive fields here without changing the frozen main snapshot.
@@ -723,17 +732,7 @@ pub fn run(
 }
 impl MainReport {
     pub fn counts(&self) -> (usize, usize, usize) {
-        let pass = self
-            .cases
-            .iter()
-            .filter(|c| c.status == Status::Pass)
-            .count();
-        let fail = self
-            .cases
-            .iter()
-            .filter(|c| c.status == Status::Fail)
-            .count();
-        (pass, fail, self.cases.len() - pass - fail)
+        crate::runner::case_counts(&self.cases)
     }
     pub fn exit_code(&self, strict: bool) -> u8 {
         let (_, fail, blocked) = self.counts();

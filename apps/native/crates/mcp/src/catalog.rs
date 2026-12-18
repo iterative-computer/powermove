@@ -4,31 +4,26 @@ use crate::{Error, Result};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 
+fn replace_tools(value: &mut Value, src: &str, label: &str) {
+    let overlay: Value = serde_json::from_str(src).expect(label);
+    let tools = value["tools"].as_array_mut().unwrap();
+    for replacement in overlay["tools"].as_array().unwrap() {
+        let tool = tools
+            .iter_mut()
+            .find(|t| t["name"] == replacement["name"])
+            .expect(label);
+        *tool = replacement.clone();
+    }
+}
+
 pub fn catalog() -> &'static Value {
     static VALUE: OnceLock<Value> = OnceLock::new();
     VALUE.get_or_init(|| {
         let mut value: Value =
             serde_json::from_str(include_str!("../fixtures/catalog-main-c7f46a056.json"))
                 .expect("frozen catalog");
-        let studio: Value =
-            serde_json::from_str(include_str!("../fixtures/studio3d-native-catalog.json"))
-                .expect("3D source catalog");
-        for replacement in studio["tools"].as_array().unwrap() {
-            let tool = value["tools"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|t| t["name"] == replacement["name"])
-                .expect("existing 3D tool");
-            *tool = replacement.clone();
-        }
-        let projects: Value = serde_json::from_str(include_str!("../fixtures/project-native-catalog.json"))
-            .expect("native project catalog");
-        for replacement in projects["tools"].as_array().unwrap() {
-            let tool = value["tools"].as_array_mut().unwrap().iter_mut()
-                .find(|t| t["name"] == replacement["name"]).expect("existing project tool");
-            *tool = replacement.clone();
-        }
+        replace_tools(&mut value, include_str!("../fixtures/studio3d-native-catalog.json"), "3D source catalog");
+        replace_tools(&mut value, include_str!("../fixtures/project-native-catalog.json"), "native project catalog");
         // The media importer takes image sequences as File ▸ Import Image
         // Sequence does (an additive `sequence` argument).
         let media: Value =
@@ -92,16 +87,33 @@ pub fn catalog() -> &'static Value {
                 ));
             }
             if tool["name"] == "sample_media_frames" {
+                let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
                 // How much the picture moves across a cut (review's jump cuts, w222).
-                tool["inputSchema"]["properties"].as_object_mut().unwrap().insert("compare".into(), serde_json::json!({
+                properties.insert("compare".into(), serde_json::json!({
                     "type":"array","minItems":1,"maxItems":64,
                     "items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},
                     "description":"Pairs [from, to] of source seconds: returns how much the picture changes between them (change 0–1) instead of images."
                 }));
                 // How far a face jumps across a cut decides how to hide it (w236).
-                tool["inputSchema"]["properties"].as_object_mut().unwrap().insert("faces".into(), serde_json::json!({
+                properties.insert("faces".into(), serde_json::json!({
                     "type":"boolean",
                     "description":"With compare: also each side's faces and how far the picture slid (shift)."
+                }));
+                properties.insert("insets".into(), serde_json::json!({
+                    "type":"boolean",
+                    "description":"Return where a picture-in-picture inset (a call's face, a webcam) sits across the sampled frames, as fractions of the frame, instead of the frames."
+                }));
+                properties.insert("layout".into(), serde_json::json!({
+                    "type":"boolean",
+                    "description":"Return what each sampled frame holds instead of the frames: its faces and the lines of text drawn into the picture (subtitles, banners, tags), and the graphics that stay put across the frames, as fractions of the frame."
+                }));
+                properties.insert("luma".into(), serde_json::json!({
+                    "type":"array","maxItems":16,"items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},
+                    "description":"Regions [x0, y0, x1, y1] (fractions of the source frame): return how light, dark and busy the picture is under each, per sampled frame, instead of the frames."
+                }));
+                properties.insert("structure".into(), serde_json::json!({
+                    "type":"boolean",
+                    "description":"Return the source's shots and transitions (hard cuts, dissolves, fades to and from black) over start–end (source seconds, default the whole file), each shot with its faces and text, instead of frames. pm.media.structure reads programme sections from it."
                 }));
             }
             if tool["name"] == "generate_captions" {
@@ -133,24 +145,6 @@ pub fn catalog() -> &'static Value {
                     "description":"Misheard words or phrases (matched case- and punctuation-insensitively) and what was said, e.g. {\"power move\":\"Powermove\"}. A phrase becomes one word spanning the words it replaced."
                 }));
             }
-            if tool["name"] == "sample_media_frames" {
-                tool["inputSchema"]["properties"]["insets"] = serde_json::json!({
-                    "type":"boolean",
-                    "description":"Return where a picture-in-picture inset (a call's face, a webcam) sits across the sampled frames, as fractions of the frame, instead of the frames."
-                });
-                tool["inputSchema"]["properties"]["layout"] = serde_json::json!({
-                    "type":"boolean",
-                    "description":"Return what each sampled frame holds instead of the frames: its faces and the lines of text drawn into the picture (subtitles, banners, tags), and the graphics that stay put across the frames, as fractions of the frame."
-                });
-                tool["inputSchema"]["properties"]["luma"] = serde_json::json!({
-                    "type":"array","maxItems":16,"items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},
-                    "description":"Regions [x0, y0, x1, y1] (fractions of the source frame): return how light, dark and busy the picture is under each, per sampled frame, instead of the frames."
-                });
-                tool["inputSchema"]["properties"]["structure"] = serde_json::json!({
-                    "type":"boolean",
-                    "description":"Return the source's shots and transitions (hard cuts, dissolves, fades to and from black) over start–end (source seconds, default the whole file), each shot with its faces and text, instead of frames. pm.media.structure reads programme sections from it."
-                });
-            }
             if tool["name"] == "render_frames" {
                 tool["inputSchema"]["properties"]["width"]["maximum"] = serde_json::json!(8192);
                 // Colour reads of the frames instead of the frames (w262).
@@ -166,13 +160,13 @@ pub fn catalog() -> &'static Value {
                     "type":"string","minLength":1,
                     "description":"An absolute path to a media file to read instead of assetId/layerId (an export or any file; not imported)."
                 });
-            }
-            if tool["name"] == "sample_media_frames" {
-                tool["inputSchema"]["properties"]["measure"] = serde_json::json!({
-                    "type":"object","additionalProperties":false,
-                    "properties":{"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":0,"maximum":1}}},
-                    "description":"Return colour measurements of each decoded frame instead of the frames; region [x0, y0, x1, y1] as fractions of the frame."
-                });
+                if tool["name"] == "sample_media_frames" {
+                    tool["inputSchema"]["properties"]["measure"] = serde_json::json!({
+                        "type":"object","additionalProperties":false,
+                        "properties":{"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":0,"maximum":1}}},
+                        "description":"Return colour measurements of each decoded frame instead of the frames; region [x0, y0, x1, y1] as fractions of the frame."
+                    });
+                }
             }
             if tool["name"] == "media_waveform" {
                 tool["inputSchema"]["properties"]["spans"] = serde_json::json!({

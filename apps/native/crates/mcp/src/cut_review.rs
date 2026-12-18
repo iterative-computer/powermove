@@ -10,7 +10,7 @@
 //! seconds removed), `length` (composition seconds removed), `at` (ms when
 //! cut) and `state` (null, or "kept" once a person kept it). A restored cut's
 //! record goes with the restore; Undo brings both back.
-use crate::{Error, Result, json_value, media, model};
+use crate::{Error, Result, json_value, media, model, video::protected};
 use pm_kernel::{
     CompCommand, DocumentStore, LayerCommand, Origin, TimingCommand, commands::comps::CompPatch,
 };
@@ -763,21 +763,6 @@ pub(crate) fn merge_joins(p: &mut Value) -> Vec<(String, String)> {
     out
 }
 
-fn protected(l: &Value, layers: &[Value], seen: &mut HashSet<String>) -> bool {
-    if l["lock"] == true {
-        return true;
-    }
-    let Some(group) = l["group"].as_str() else {
-        return false;
-    };
-    if !seen.insert(group.into()) {
-        return true;
-    }
-    layers
-        .iter()
-        .find(|l| l["id"] == group)
-        .is_some_and(|g| protected(g, layers, seen))
-}
 fn holders(p: &Value, id: &str) -> Vec<(usize, Value)> {
     let all: Vec<(usize, Value)> = p["layers"]
         .as_array()

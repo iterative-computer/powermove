@@ -497,19 +497,14 @@ pub fn run_with_runtime(
         specs,
     })
 }
+pub(crate) fn case_counts(cases: &[CaseResult]) -> (usize, usize, usize) {
+    let pass = cases.iter().filter(|c| c.status == Status::Pass).count();
+    let fail = cases.iter().filter(|c| c.status == Status::Fail).count();
+    (pass, fail, cases.len() - pass - fail)
+}
 impl Report {
     pub fn counts(&self) -> (usize, usize, usize) {
-        let pass = self
-            .cases
-            .iter()
-            .filter(|c| c.status == Status::Pass)
-            .count();
-        let fail = self
-            .cases
-            .iter()
-            .filter(|c| c.status == Status::Fail)
-            .count();
-        (pass, fail, self.cases.len() - pass - fail)
+        case_counts(&self.cases)
     }
     pub fn exit_code(&self, strict: bool) -> u8 {
         let (_, fail, blocked) = self.counts();

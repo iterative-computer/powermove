@@ -20,14 +20,6 @@ pub struct Notification {
     pub method: String,
     pub params: Value,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum UserInput {
-    #[serde(rename = "text")]
-    Text { text: String },
-    #[serde(rename = "localImage")]
-    LocalImage { path: String },
-}
 pub fn initialize() -> Value {
     json!({"clientInfo":{"name":"powermove_agent","title":"Powermove Agent","version":"1.0.0"},"capabilities":{"experimentalApi":true,"requestAttestation":false}})
 }
