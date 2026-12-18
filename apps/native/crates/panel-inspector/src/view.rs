@@ -86,7 +86,7 @@ pub struct Inspector {
     layer_locations: RefCell<HashMap<String, model::LayerLoc>>,
     layer_locks: RefCell<HashMap<String, bool>>,
     pub(crate) definitions: HashMap<String, crate::EffectDefinition>,
-    pub(crate) effect_catalog: Option<pm_fx_defs::catalog::EffectCatalog>,
+    pub(crate) effect_catalog: Option<crate::effect_definitions::EffectMetadataCatalog>,
     pub(crate) definition_generation: u64,
     /// Contributed layer types' parameters by definition id.
     pub(crate) layer_types: HashMap<String, Vec<crate::LayerParam>>,

@@ -32,6 +32,17 @@ impl LayerLoc {
     }
 }
 
+/// Maps a public layer field name to its canonical document storage key.
+pub fn layer_storage_key(field: &str) -> &str {
+    match field {
+        "duration" => "dur",
+        "visible" => "on",
+        "locked" => "lock",
+        "motionBlur" => "mblur",
+        other => other,
+    }
+}
+
 /// The patch path of a composition (`[]` for the anonymous root one).
 pub fn comp_path(comp_id: Option<&str>) -> Vec<PathPart> {
     match comp_id {
