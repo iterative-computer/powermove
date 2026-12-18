@@ -349,7 +349,7 @@ impl TextField {
     }
     /// Stages the slot again on a frame whose cached paint did not run, as
     /// last painted (in a scrolling region its container follows the scroll).
-    pub fn keep(&self, _window: &Window) {
+    pub fn keep(&self) {
         self.slot.keep();
     }
     pub fn accessibility_item(&self) -> Option<gpui_macos::composition::AccessibilityItem> {

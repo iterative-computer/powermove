@@ -20,25 +20,6 @@ thread_local! {
     static CACHE: RefCell<HashMap<Key, Option<Arc<RenderImage>>>> = RefCell::new(HashMap::new());
 }
 
-/// SF Symbol for a layer kind (language §8: kind badges use symbols, not letters).
-pub fn kind_symbol(kind: &str) -> &'static str {
-    match kind {
-        "text" => "textformat",
-        "shape" => "square.on.circle",
-        "video" | "precompVideo" => "film",
-        "image" => "photo",
-        "sequence" => "photo.stack",
-        "audio" => "waveform",
-        "adjustment" | "effect" => "slider.horizontal.3",
-        "null" => "circle.dashed",
-        "camera" => "camera",
-        "group" | "precomp" => "square.stack",
-        "solid" => "square.fill",
-        "light" => "lightbulb",
-        _ => "square.dashed",
-    }
-}
-
 /// Renders `name` at `points` in `color` (0xRRGGBB) at `scale` pixels per point.
 /// `None` when the symbol does not exist on this system.
 pub fn rasterize(
@@ -276,7 +257,7 @@ fn installed_app(spec: &str) -> Option<String> {
         roots.push(std::path::Path::new(&home).join("Applications"));
     }
     let mut found: Vec<std::path::PathBuf> = vec![];
-    let mut look = |dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>, deeper: bool| {
+    let look = |dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>, deeper: bool| {
         let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
         let mut folders = vec![];
         for entry in entries.flatten() {

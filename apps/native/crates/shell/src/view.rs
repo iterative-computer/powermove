@@ -512,7 +512,7 @@ impl Editor {
     pub fn interface_mods_fact(&self) -> serde_json::Value {
         let plane = self.control_plane();
         let workspace_name = workspace::record_name(&self.record);
-        let mut fact = crate::interface_mod::build_interface_mods_fact_with_baseline(
+        let mut fact = crate::interface_mod::build_interface_mods_fact(
             &plane,
             &self.tokens,
             workspace_name,
@@ -3569,12 +3569,6 @@ impl Editor {
     pub fn interface_dock_bounds(&self) -> BTreeMap<String, Rect> {
         self.geometry.side_docks.iter().filter_map(|(index, rect)|
             self.layout.docks.get(*index).map(|dock| (dock.id.clone(), *rect))).collect()
-    }
-    /// The window-point rect of a mounted window chrome rail (`chrome.topBar`,
-    /// `chrome.bottomBar`, `chrome.leftRail`, `chrome.rightRail`) in the last
-    /// layout pass; `None` when unmounted or hidden.
-    pub fn chrome_rail_rect(&self, target: &str) -> Option<Rect> {
-        self.chrome_rail_rects.get(target).copied()
     }
     /// The header's window-space rect after column scrolling.
     pub fn panel_header_rect(&self, id: &str) -> Option<Rect> {
@@ -7306,7 +7300,7 @@ impl Editor {
                         if e.click_count >= 2 {
                             this.gesture = None;
                             if this.layout.reset_dock(&divd)
-                                || this.layout.reset_split_from_geometry(
+                                || this.layout.reset_split(
                                     &divd,
                                     this.dock_bounds,
                                     &this.tokens,
@@ -7323,7 +7317,7 @@ impl Editor {
                         // A folded panel beside it opens first, so the
                         // drag has room to work with.
                         let next = divd.group.and_then(|g| this.geometry.next_group(divd.dock, g));
-                        if this.layout.expand_visible_beside(&divd, next) {
+                        if this.layout.expand_beside(&divd, next) {
                             this.save();
                         }
                         this.resize_live = false;
@@ -11387,7 +11381,7 @@ mod tests {
                 .expect("the row's splitter")
         });
         view.update(cx, |v, cx| {
-            assert!(v.layout.expand_beside(&band));
+            assert!(v.layout.expand_beside(&band, band.group.map(|i| i + 1)));
             cx.notify();
         });
         cx.run_until_parked();
@@ -13397,10 +13391,10 @@ mod chrome_rail_tests {
         cx.run_until_parked();
         view.read_with(cx, |v, _| {
             let m = v.tokens.metrics;
-            let top = v.chrome_rail_rect(CHROME_TOP_BAR).expect("topBar rect");
-            let bottom = v.chrome_rail_rect(CHROME_BOTTOM_BAR).expect("bottomBar rect");
-            let left = v.chrome_rail_rect(CHROME_LEFT_RAIL).expect("leftRail rect");
-            let right = v.chrome_rail_rect(CHROME_RIGHT_RAIL).expect("rightRail rect");
+            let top = v.chrome_rail_rects.get(CHROME_TOP_BAR).copied().expect("topBar rect");
+            let bottom = v.chrome_rail_rects.get(CHROME_BOTTOM_BAR).copied().expect("bottomBar rect");
+            let left = v.chrome_rail_rects.get(CHROME_LEFT_RAIL).copied().expect("leftRail rect");
+            let right = v.chrome_rail_rects.get(CHROME_RIGHT_RAIL).copied().expect("rightRail rect");
 
             let vw = top.w;
             let vh = bottom.y + bottom.h;
@@ -13462,7 +13456,7 @@ mod chrome_rail_tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |v, _| {
-            let top = v.chrome_rail_rect(CHROME_TOP_BAR).expect("topBar rect");
+            let top = v.chrome_rail_rects.get(CHROME_TOP_BAR).copied().expect("topBar rect");
             assert_eq!(top.x, 0.);
             assert_eq!(top.y, 0.);
             assert_eq!(top.h, 40.);
@@ -13480,7 +13474,7 @@ mod chrome_rail_tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |v, _| {
-            let top = v.chrome_rail_rect(CHROME_TOP_BAR).expect("topBar rect");
+            let top = v.chrome_rail_rects.get(CHROME_TOP_BAR).copied().expect("topBar rect");
             assert_eq!(top.y, v.tokens.metrics.toolbar);
             let plan = v
                 .resolve_chrome_rail(CHROME_TOP_BAR, true, false, &v.tokens)
@@ -13536,9 +13530,9 @@ mod chrome_rail_tests {
         cx.run_until_parked();
         view.read_with(cx, |v, _| {
             let m = v.tokens.metrics;
-            assert!(v.chrome_rail_rect(CHROME_TOP_BAR).is_none());
-            assert!(v.chrome_rail_rect(CHROME_LEFT_RAIL).is_none());
-            let bottom = v.chrome_rail_rect(CHROME_BOTTOM_BAR).expect("bottomBar rect");
+            assert!(v.chrome_rail_rects.get(CHROME_TOP_BAR).is_none());
+            assert!(v.chrome_rail_rects.get(CHROME_LEFT_RAIL).is_none());
+            let bottom = v.chrome_rail_rects.get(CHROME_BOTTOM_BAR).copied().expect("bottomBar rect");
             let vh = bottom.y + bottom.h + m.status;
             assert_eq!(bottom.y, vh - m.status - 42.);
             assert_eq!(v.dock_bounds.x, m.dock_gap);
@@ -13644,9 +13638,7 @@ mod chrome_rail_tests {
                 // 4. Onboarding's named preset must write the whole workspace,
                 // not just the shell's theme and controls.
                 let before = v.control_plane();
-                let (bundle, preset) = crate::interface_mod::build_onboarding_blend(
-                    &["after-effects".into()], "");
-                v.apply_persisted_interface_mod(bundle, Some(&preset), cx).unwrap();
+                v.apply_persisted_interface_mod(Default::default(), Some("after-effects"), cx).unwrap();
                 v.sync_workspaces(cx);
                 assert_eq!(v.layout.workspace, "after-effects");
                 assert!(v.layout.full_width_bottom);

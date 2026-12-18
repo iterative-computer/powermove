@@ -255,19 +255,8 @@ pub fn interface_name(active: bool) -> String {
 }
 
 /// Builds the live Settings › Mods & Extensions snapshot from editor state.
+/// A layout-only or extension-only mod (`app_changes`) is also switchable.
 pub fn build_interface_mods_fact(
-    plane: &EditorControlPlane,
-    tokens: &pm_design::Tokens,
-    workspace_name: &str,
-    studio_name: Option<&str>,
-    suspended: &BTreeMap<String, Value>,
-    revision: u64,
-) -> Value {
-    build_interface_mods_fact_with_baseline(plane, tokens, workspace_name, studio_name, suspended, revision, None, &[])
-}
-
-/// App-aware variant: a layout-only or extension-only mod is also switchable.
-pub fn build_interface_mods_fact_with_baseline(
     plane: &EditorControlPlane,
     tokens: &pm_design::Tokens,
     workspace_name: &str,
@@ -405,226 +394,6 @@ pub fn build_interface_mods_fact_with_baseline(
         "flatChrome": flat_chrome_active,
         "mods": mods,
     })
-}
-
-/// Builds a live blended `PersistedInterfaceMod` from the Onboarding multi-select
-/// editor choices (e.g. `["davinci-resolve", "after-effects"]`).
-pub fn build_onboarding_blend(apps: &[String], _note: &str) -> (PersistedInterfaceMod, String) {
-    use pm_design::{ControlStyle, UiComponentSpec, UiMountMode};
-
-    let has = |id: &str| apps.iter().any(|a| a.eq_ignore_ascii_case(id));
-    let mut labels: Vec<&str> = Vec::new();
-    for (id, short) in [
-        ("davinci-resolve", "Resolve"),
-        ("after-effects", "After Effects"),
-        ("premiere-pro", "Premiere Pro"),
-        ("blender", "Blender"),
-        ("capcut", "CapCut"),
-        ("final-cut-pro", "Final Cut Pro"),
-    ] {
-        if has(id) {
-            labels.push(short);
-        }
-    }
-    if labels.is_empty() {
-        return (PersistedInterfaceMod::default(), "default".into());
-    }
-    let studio_name = if labels.len() == 1 {
-        format!("{} Studio", labels[0])
-    } else {
-        labels.join(" × ")
-    };
-
-    let primary = apps.first().map(String::as_str).unwrap_or("default");
-    let mut controls = ControlStyleRegistry::default();
-    let mut theme = ThemeOverride::default();
-    let mut chrome = ChromeOverrides::default();
-
-    // Base theme + controls from primary app (Resolve / AE / Premiere / Blender / CapCut / FCP).
-    match primary {
-        "davinci-resolve" => {
-            let _ = controls.apply_preset("davinci-resolve");
-            theme = ThemeOverride::davinci_resolve_preset();
-        }
-        "after-effects" => {
-            let _ = controls.apply_preset("after-effects");
-            theme = ThemeOverride::after_effects_preset();
-        }
-        "premiere-pro" => {
-            let _ = controls.apply_preset("premiere-pro");
-            theme = ThemeOverride::premiere_pro_preset();
-        }
-        "blender" => {
-            let _ = controls.apply_preset("blender");
-            theme.mode = Some("dark".into());
-            let _ = theme.patch_tokens(
-                Some(Scheme::Dark),
-                [
-                    ("colors.window", "#1D1D1D"),
-                    ("colors.panel", "#303030"),
-                    ("colors.panel_secondary", "#262626"),
-                    ("colors.accent", "#E87D0D"),
-                    ("metrics.panel_radius", "4"),
-                    ("metrics.control_radius", "3"),
-                    ("metrics.gap", "2"),
-                ],
-            );
-        }
-        "capcut" => {
-            let _ = controls.apply_preset("capcut");
-            theme.mode = Some("dark".into());
-            let _ = theme.patch_tokens(
-                Some(Scheme::Dark),
-                [
-                    ("colors.window", "#121215"),
-                    ("colors.panel", "#1C1C21"),
-                    ("colors.accent", "#00C4CC"),
-                    ("metrics.panel_radius", "8"),
-                    ("metrics.control_radius", "6"),
-                ],
-            );
-        }
-        "final-cut-pro" | "fcp" | "fcpx" => {
-            let _ = controls.apply_preset("final-cut-pro");
-            theme = ThemeOverride::final_cut_pro_preset();
-            chrome.toolbar.hidden = vec!["tools".into(), "add".into()];
-            chrome.toolbar.style = Some("unifiedCompact".into());
-            chrome.toolbar.centered = Some(Vec::new());
-            chrome.toolbar.item_overrides.insert(
-                "export".into(),
-                crate::control_plane::ToolbarItemOverride {
-                    label: Some(String::new()),
-                    icon: Some("square.and.arrow.up".into()),
-                    tooltip: Some("Share".into()),
-                    badge: None,
-                    hidden: None,
-                },
-            );
-            chrome.panel_headers.insert(
-                "assets".into(),
-                crate::control_plane::PanelHeaderOverride {
-                    title: Some("Libraries".into()),
-                    ..Default::default()
-                },
-            );
-            chrome.panel_headers.insert(
-                "timeline".into(),
-                crate::control_plane::PanelHeaderOverride {
-                    hidden: Some(true),
-                    ..Default::default()
-                },
-            );
-            chrome.panel_headers.insert(
-                "viewer".into(),
-                crate::control_plane::PanelHeaderOverride {
-                    hidden: Some(true),
-                    ..Default::default()
-                },
-            );
-            chrome.timeline.gutter_width = Some(0.0);
-            chrome.timeline.show_headers = Some(false);
-            chrome.timeline.show_mode_switch = Some(false);
-            chrome.timeline.show_timecode = Some(false);
-            chrome.timeline.show_transport = Some(false);
-            chrome.timeline.show_comp_tabs = Some(false);
-            chrome.timeline.magnetic_style = Some(true);
-        }
-        _ => {
-            theme.mode = Some("dark".into());
-        }
-    }
-
-    // Add DaVinci Resolve bottom page switcher rail if Resolve is in the blend.
-    if has("davinci-resolve") {
-        let spec_json = json!({
-            "kind": "tabBar",
-            "id": "resolve-page-bar",
-            "label": "Workspace Pages",
-            "options": [
-                { "id": "media", "label": "Media", "icon": "photo.on.rectangle", "command": "workspace.activate" },
-                { "id": "cut", "label": "Cut", "icon": "scissors", "command": "workspace.activate" },
-                { "id": "edit", "label": "Edit", "icon": "film", "command": "workspace.activate", "active": true },
-                { "id": "fusion", "label": "Fusion", "icon": "sparkles", "command": "workspace.activate" },
-                { "id": "color", "label": "Color", "icon": "paintpalette", "command": "workspace.activate" },
-                { "id": "deliver", "label": "Deliver", "icon": "paperplane", "command": "export" }
-            ]
-        });
-        if let Ok(spec) = serde_json::from_value::<UiComponentSpec>(spec_json) {
-            let _ = controls.mount("chrome.bottomBar", UiMountMode::Replace, spec);
-        }
-        chrome.status_bar.visible = Some(false);
-    } else {
-        chrome.toolbar.hide_extension_items = Some(true);
-    }
-
-    // Add Blender left tool rail if Blender is in the blend.
-    if has("blender") {
-        let spec_json = json!({
-            "kind": "column",
-            "id": "blender-left-rail",
-            "label": "Tools",
-            "children": [
-                { "kind": "iconButton", "id": "rail-tool-select", "label": "Select", "icon": "cursorarrow", "command": "toolSelect" },
-                { "kind": "iconButton", "id": "rail-tool-transform", "label": "Transform", "icon": "arrow.up.and.down.and.arrow.left.and.right", "command": "toolTransform" },
-                { "kind": "iconButton", "id": "rail-tool-shape", "label": "Shape", "icon": "square.on.circle", "command": "toolShape" },
-                { "kind": "iconButton", "id": "rail-tool-pen", "label": "Pen", "icon": "pencil.tip", "command": "toolPen" },
-                { "kind": "iconButton", "id": "rail-tool-text", "label": "Text", "icon": "textformat", "command": "toolText" }
-            ]
-        });
-        if let Ok(spec) = serde_json::from_value::<UiComponentSpec>(spec_json) {
-            let _ = controls.mount("chrome.leftRail", UiMountMode::Replace, spec);
-        }
-    }
-
-    // Flat underline mode tabs for Resolve / After Effects / Premiere Pro.
-    if has("davinci-resolve") || has("after-effects") || has("premiere-pro") {
-        controls.controls.insert(
-            "timeline:mode".into(),
-            ControlStyle {
-                variant: Some("underline".into()),
-                radius: Some(0.0),
-                ..Default::default()
-            },
-        );
-    }
-
-    // Keymap priority: AE > Premiere > Resolve > FCP.
-    let keymap_preset = if has("after-effects") {
-        Some("after-effects")
-    } else if has("premiere-pro") {
-        Some("premiere-pro")
-    } else if has("davinci-resolve") {
-        Some("davinci-resolve")
-    } else if has("final-cut-pro") {
-        Some("final-cut-pro")
-    } else {
-        None
-    };
-    let keymap = keymap_preset.and_then(|p| keymap::from_preset(p).ok().map(|k| keymap::to_value(&k)));
-
-    let workspace_preset = if has("davinci-resolve") {
-        "davinci-resolve"
-    } else if has("after-effects") {
-        "after-effects"
-    } else if has("premiere-pro") {
-        "premiere-pro"
-    } else if has("final-cut-pro") {
-        "final-cut-pro"
-    } else {
-        "default"
-    };
-
-    let bundle = PersistedInterfaceMod {
-        version: INTERFACE_MOD_VERSION,
-        theme: (theme != ThemeOverride::default()).then_some(theme),
-        chrome,
-        controls,
-        keymap,
-        suspended_mods: BTreeMap::new(),
-        studio_name: Some(studio_name),
-        baseline: None,
-    };
-    (bundle, workspace_preset.into())
 }
 
 #[cfg(test)]
@@ -822,7 +591,7 @@ mod tests {
         let before = InterfaceBaseline::new(stock.clone(), json!({"enabled_extensions":["effect"]}), None);
         let tokens = pm_design::Tokens::new(Scheme::Dark, pm_design::Accessibility::default());
         let suspended = BTreeMap::new();
-        let fact = |plane: &EditorControlPlane, changes: &[String]| build_interface_mods_fact_with_baseline(
+        let fact = |plane: &EditorControlPlane, changes: &[String]| build_interface_mods_fact(
             plane, &tokens, "Design", None, &suspended, 1, Some(&before), changes,
         );
         assert_eq!(fact(&stock, &[])["hasMods"], false);
@@ -834,12 +603,12 @@ mod tests {
         assert_eq!(fact(&stock, &forks)["mods"][0]["enabled"], true);
         let old_suspended = BTreeMap::from([("mod.studio".into(), json!({"bundle": {}}))]);
         let leftovers = vec!["layout".into(), "timeline".into(), "shortcuts".into(), "extensions / forks".into()];
-        let legacy_fact = build_interface_mods_fact_with_baseline(
+        let legacy_fact = build_interface_mods_fact(
             &stock, &tokens, "Design", None, &old_suspended, 1, None, &leftovers);
         assert_eq!(legacy_fact["mods"][0]["id"], "mod.studio");
         assert_eq!(legacy_fact["mods"][0]["enabled"], true);
         assert_eq!(legacy_fact["activeSubtitle"], "Layout, timeline, shortcuts, extensions / forks");
-        let clean_fact = build_interface_mods_fact_with_baseline(
+        let clean_fact = build_interface_mods_fact(
             &stock, &tokens, "Design", None, &old_suspended, 1, None, &[]);
         assert_eq!(clean_fact["mods"][0]["enabled"], false);
         edited = stock.clone();
@@ -900,7 +669,7 @@ mod tests {
         plane.active_workspace_id = "design".into();
         plane.chrome.toolbar.hide_extension_items = Some(true);
         let tokens = pm_design::Tokens::new(Scheme::Dark, pm_design::Accessibility::default());
-        let fact = build_interface_mods_fact(&plane, &tokens, "Design", None, &BTreeMap::new(), 1);
+        let fact = build_interface_mods_fact(&plane, &tokens, "Design", None, &BTreeMap::new(), 1, None, &[]);
         assert_eq!(fact["hasMods"], json!(false));
         assert_eq!(fact["activeName"], json!("Default Powermove"));
 
@@ -913,6 +682,8 @@ mod tests {
             Some("After Effects Studio"),
             &BTreeMap::new(),
             2,
+            None,
+            &[],
         );
         assert_eq!(ae_fact["hasMods"], json!(true));
         // A stored studio name from the old editor mash never shows: the

@@ -657,10 +657,6 @@ fn light(state: &Rc<RefCell<State>>) {
     }
 }
 
-fn label(text: &str, size: f32, ink: u32, mtm: MainThreadMarker) -> Retained<NSTextField> {
-    popup_label(text, size, ink, mtm)
-}
-
 fn mark(name: &str, points: f64, ink: u32, mtm: MainThreadMarker) -> Retained<NSImageView> {
     let image = crate::icons::glyph(name)
         .and_then(|g| glyph_image(g, points, ""))
@@ -835,7 +831,7 @@ fn fades(state: &Rc<RefCell<State>>) {
 
 /// The body text's line height, for centring a label in its band.
 fn body_height(t: &Tokens, mtm: MainThreadMarker) -> f64 {
-    fitting(&label("Ag", t.typography.body, 0, mtm)).height
+    fitting(&popup_label("Ag", t.typography.body, 0, mtm)).height
 }
 
 /// Lays the open menu out from its state (an open or a refresh) inside a
@@ -875,7 +871,7 @@ fn build_effort(state: &Rc<RefCell<State>>, root: &ChooserView, mtm: MainThreadM
     let check = t.metrics.symbol_inline as f64;
     let widest = spec
         .of(Part::Effort)
-        .map(|(_, r)| fitting(&label(&r.label, t.typography.body, 0, mtm)).width)
+        .map(|(_, r)| fitting(&popup_label(&r.label, t.typography.body, 0, mtm)).width)
         .fold(0., f64::max);
     let width = (shape.inset + widest + shape.gap + check + shape.inset).max(anchor.size.width);
     let pad = shape.shadow;
@@ -925,8 +921,8 @@ fn build_models(state: &Rc<RefCell<State>>, root: &ChooserView, mtm: MainThreadM
     let push = |views: &mut Vec<Retained<NSView>>, view: &NSView| views.push(view.retain());
     let row =
         |views: &mut Vec<Retained<NSView>>, x: f64, y: f64, inner: f64, key: &str, value: &str| {
-            let k = label(key, t.typography.body, t.colors.muted, mtm);
-            let v = label(value, t.typography.body, t.colors.text, mtm);
+            let k = popup_label(key, t.typography.body, t.colors.muted, mtm);
+            let v = popup_label(value, t.typography.body, t.colors.text, mtm);
             let w = fitting(&v).width.min(inner * 0.6);
             place(&v, x + inner - w, pad + y, shape.fact, w, body_h);
             place(&k, x, pad + y, shape.fact, inner - w - shape.pad, body_h);
@@ -962,7 +958,7 @@ fn build_models(state: &Rc<RefCell<State>>, root: &ChooserView, mtm: MainThreadM
                 lead += shape.title_mark + shape.gap;
             }
             let title = t.text(pm_design::Text::Title);
-            let name = label(&harness.label, title.size, t.colors.text, mtm);
+            let name = popup_label(&harness.label, title.size, t.colors.text, mtm);
             name.setFont(Some(&NSFont::systemFontOfSize_weight(
                 title.size as f64,
                 unsafe { NSFontWeightMedium },
@@ -1241,7 +1237,7 @@ fn build_list(state: &Rc<RefCell<State>>) -> f64 {
     };
     let shape = Shape::new(&t);
     let caption = t.text(pm_design::Text::Caption).size;
-    let caption_h = fitting(&label("Ag", caption, 0, mtm)).height;
+    let caption_h = fitting(&popup_label("Ag", caption, 0, mtm)).height;
     let body_h = body_height(&t, mtm);
     let x = shape.inset;
     let label_x = shape.label_x(spec.menu);
@@ -1260,7 +1256,7 @@ fn build_list(state: &Rc<RefCell<State>>) -> f64 {
     let mut y = lane;
     let listed = spec.listed(&query);
     if listed.is_empty() {
-        let none = label(
+        let none = popup_label(
             if query.trim().is_empty() {
                 "No models"
             } else {
@@ -1306,7 +1302,7 @@ fn build_list(state: &Rc<RefCell<State>>) -> f64 {
             } else {
                 format!("{} · {}", row.label, row.detail)
             };
-            let heading = label(&text, caption, ink, mtm);
+            let heading = popup_label(&text, caption, ink, mtm);
             place(
                 &heading,
                 label_x,
@@ -1352,7 +1348,7 @@ fn build_list(state: &Rc<RefCell<State>>) -> f64 {
                 mtm,
             );
             list.addSubview(&chip);
-            let text = label(&format!("⌘{}", n + 1), caption, t.colors.muted, mtm);
+            let text = popup_label(&format!("⌘{}", n + 1), caption, t.colors.muted, mtm);
             text.setAlignment(NSTextAlignment::Center);
             place(&text, trailing - chip_w, y, shape.row, chip_w, caption_h);
             list.addSubview(&text);
@@ -1360,7 +1356,7 @@ fn build_list(state: &Rc<RefCell<State>>) -> f64 {
             name.push_str(&format!(", Command-{}", n + 1));
         }
         // The name gives way first, keeping room for its check.
-        let title = label(&row.label, t.typography.body, ink, mtm);
+        let title = popup_label(&row.label, t.typography.body, ink, mtm);
         let room = trailing - label_x - if row.checked { check + shape.gap } else { 0. };
         let title_w = fitting(&title).width.min(room.max(0.));
         place(&title, label_x, y, shape.row, title_w, body_h);
@@ -1681,9 +1677,6 @@ impl Host {
             }
         }
         true
-    }
-    pub fn chooser_open(&self) -> bool {
-        self.chooser.as_ref().is_some_and(Chooser::is_open)
     }
 }
 

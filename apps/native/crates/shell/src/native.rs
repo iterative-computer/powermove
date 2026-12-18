@@ -611,17 +611,7 @@ pub fn app_appearance(t: &Tokens) {
 /// the solid `window` colour under Reduce Transparency or in macOS Full Screen
 /// (so AppKit's sliding fullscreen menu/toolbar overlay never composites
 /// transparently over the panel headers underneath).
-fn apply_ground(window: &NSWindow, backdrop: &NSView, t: &Tokens, fullscreen: bool) {
-    apply_ground_with_controls(
-        window,
-        backdrop,
-        t,
-        fullscreen,
-        &ControlStyleRegistry::default(),
-    );
-}
-
-fn apply_ground_with_controls(
+fn apply_ground(
     window: &NSWindow,
     backdrop: &NSView,
     t: &Tokens,
@@ -719,17 +709,14 @@ fn style_fullscreen_toolbar(window: &NSWindow, tabs: &NSView, t: &Tokens, fullsc
         paint_ancestors(tabs, false);
     }
 }
-fn ground(window: &NSWindow, backdrop: &NSView, t: &Tokens) {
-    ground_with_controls(window, backdrop, t, &ControlStyleRegistry::default());
-}
-fn ground_with_controls(
+fn ground(
     window: &NSWindow,
     backdrop: &NSView,
     t: &Tokens,
     controls: &ControlStyleRegistry,
 ) {
     let fullscreen = window.styleMask().contains(NSWindowStyleMask::FullScreen);
-    apply_ground_with_controls(window, backdrop, t, fullscreen, controls);
+    apply_ground(window, backdrop, t, fullscreen, controls);
 }
 /// Behind-window blur under everything in the content view; GPUI tints it
 /// with `Tokens::ground`.
@@ -763,26 +750,15 @@ fn surface_glass_meta(surface: Surface) -> (&'static str, &'static str, &'static
     }
 }
 
-pub fn material(
-    mtm: MainThreadMarker,
-    frame: NSRect,
-    t: &Tokens,
-    surface: Surface,
-) -> Retained<NSView> {
-    material_with_controls(mtm, frame, t, surface, &ControlStyleRegistry::default(), "")
-}
-
-pub fn material_with_controls(
+fn material(
     mtm: MainThreadMarker,
     frame: NSRect,
     t: &Tokens,
     surface: Surface,
     controls: &ControlStyleRegistry,
-    id: &str,
 ) -> Retained<NSView> {
-    let (class, surface_name, fallback_id) = surface_glass_meta(surface);
-    let effective_id = if id.is_empty() { fallback_id } else { id };
-    let resolved = controls.resolve(t, class, surface_name, effective_id);
+    let (class, surface_name, id) = surface_glass_meta(surface);
+    let resolved = controls.resolve(t, class, surface_name, id);
     let glass_avail = objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some();
     let kind = if t.accessibility.reduce_transparency {
         Material::Solid
@@ -897,7 +873,7 @@ pub fn window_backdrop(w: &gpui::Window, t: &Tokens) {
         return;
     };
     let view = backdrop(mtm, &content);
-    ground(&window, &view, t);
+    ground(&window, &view, t, &ControlStyleRegistry::default());
 }
 /// A sidebar's ground, `width` wide and `height` tall at the content view's
 /// leading edge: the chrome's one tone (`Tokens::ground`), the window tint
@@ -998,18 +974,10 @@ pub fn resize_from_top(w: &gpui::Window, height: f32, tallest: f32, cx: &mut gpu
     .detach();
 }
 /// Frames a borderless GPUI window as a popover: `Surface::Popover` material
-/// (glass on macOS 26, a visual-effect popover before, solid `floating`
-/// under Reduce Transparency) under the transparent GPUI view, rounded to
-/// `popover_radius`, with the system shadow. The GPUI content stays clear.
+/// (glass, or solid `floating` under Reduce Transparency) under the
+/// transparent GPUI view, rounded to `popover_radius`, with the system shadow.
+/// The GPUI content stays clear.
 pub fn popover_frame(w: &gpui::Window, t: &Tokens) {
-    popover_frame_with_controls(w, t, &ControlStyleRegistry::default());
-}
-
-pub fn popover_frame_with_controls(
-    w: &gpui::Window,
-    t: &Tokens,
-    controls: &ControlStyleRegistry,
-) {
     let mtm = MainThreadMarker::new().unwrap();
     let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(w).unwrap().as_raw()
     else {
@@ -1024,22 +992,16 @@ pub fn popover_frame_with_controls(
         return;
     };
     appearance(&window, t);
-    let resolved = controls.resolve(t, "popover", "popover", "glass.popover");
     window.setOpaque(false);
     window.setBackgroundColor(Some(&NSColor::clearColor()));
-    window.setHasShadow(!(resolved.has_override && resolved.shadow == Some(false)));
-    let radius = if resolved.has_override {
-        f64::from(resolved.radius)
-    } else {
-        t.metrics.popover_radius as f64
-    };
-    let mat = material_with_controls(
+    window.setHasShadow(true);
+    let radius = t.metrics.popover_radius as f64;
+    let mat = material(
         mtm,
         content.bounds(),
         t,
         Surface::Popover,
-        controls,
-        "glass.popover",
+        &ControlStyleRegistry::default(),
     );
     mat.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
@@ -1059,7 +1021,7 @@ pub fn popover_frame_with_controls(
     // Opens as the palette and field menus do: `motion.menu_fade`, eased,
     // no spring, so it is there at once and never delays typing (a 320 ms
     // linear fade with a scale spring settling at ~470 ms read as sluggish).
-    animate_as(&window, true, true, t, &mut None);
+    fade(&window, true, t);
 }
 pub fn contents(v: &NSView) -> Retained<NSView> {
     unsafe {
@@ -6601,7 +6563,7 @@ impl Host {
         self.control_styles = registry.clone();
 
         // 1. App-owned Liquid Glass surfaces: backdrop, sidebar, palette, field menu.
-        apply_ground_with_controls(
+        apply_ground(
             &self.window,
             &self.backdrop,
             &self.tokens,
@@ -9453,7 +9415,7 @@ impl Host {
         }
         content.addSubview_positioned_relativeTo(&viewer, NSWindowOrderingMode::Below, Some(&gpui));
         let backdrop = backdrop(mtm, &content);
-        ground(&window, &backdrop, &t);
+        ground(&window, &backdrop, &t, &ControlStyleRegistry::default());
         let choices = base_choices();
         let palette = Popup::new(&window, &t, Surface::Palette, choices.clone(), tx.clone());
         palette.borrow_mut().shortcuts = shortcut_glyphs();
@@ -10205,7 +10167,7 @@ impl Host {
                     if let Some(host) = weak_host.upgrade()
                         && let Ok(h) = host.try_borrow()
                     {
-                        apply_ground_with_controls(
+                        apply_ground(
                             &h.window,
                             &h.backdrop,
                             &h.tokens,
@@ -10643,14 +10605,6 @@ impl Host {
             }
             route(number, "syncTabs".into());
         }
-    }
-    /// Whether this window's tab is the one its group shows (or it has no
-    /// group).
-    pub fn tab_shown(&self) -> bool {
-        self.window.tabGroup().is_none_or(|g| {
-            g.selectedWindow()
-                .is_some_and(|w| w.windowNumber() == self.window.windowNumber())
-        })
     }
     pub fn set_document_metadata(
         &self,
@@ -11563,14 +11517,6 @@ impl Host {
             }
         }
     }
-    /// Which page shows (`None`: the project or Home).
-    pub fn shown_page(&self) -> Option<String> {
-        let pages = self.pages.borrow();
-        pages
-            .1
-            .and_then(|i| pages.0.get(i))
-            .map(|(id, _)| id.clone())
-    }
     /// Home over the window: the Home item reads selected, and the
     /// document's own controls (tools, sidebars, Export, the title) step
     /// aside, as v1's titlebar hides Export and the panel library on Home.
@@ -12011,7 +11957,7 @@ impl Host {
             update(&t, &self.look);
         }
         appearance(&self.window, &t);
-        ground_with_controls(&self.window, &self.backdrop, &t, &self.control_styles);
+        ground(&self.window, &self.backdrop, &t, &self.control_styles);
         if let Some(layer) = self.viewer.layer() {
             layer.setBackgroundColor(Some(&native_color(t.viewer_surround()).CGColor()));
         }
@@ -12933,7 +12879,6 @@ impl Host {
         let active = |tools: &[(&str, &str, &str)]| {
             tools.iter().position(|(c, _, _)| *c == command).map(|i| i as isize)
         };
-        let mapped = self._target.ivars().tool_segments.borrow().clone();
         if let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref() {
             flat.sync_selection(command);
         }
@@ -14293,25 +14238,6 @@ fn popup_content_view(
     surface: Surface,
     opacity: f32,
     pad: f64,
-) -> (Retained<NSView>, Retained<NSView>, Retained<NSView>) {
-    popup_content_view_with_controls(
-        mtm,
-        size,
-        t,
-        surface,
-        opacity,
-        pad,
-        &ControlStyleRegistry::default(),
-    )
-}
-
-fn popup_content_view_with_controls(
-    mtm: MainThreadMarker,
-    size: NSSize,
-    t: &Tokens,
-    surface: Surface,
-    opacity: f32,
-    pad: f64,
     controls: &ControlStyleRegistry,
 ) -> (Retained<NSView>, Retained<NSView>, Retained<NSView>) {
     let (class, surface_name, glass_id) = surface_glass_meta(surface);
@@ -14356,45 +14282,22 @@ fn popup_content_view_with_controls(
     container.setAutoresizingMask(sizing);
     host.addSubview(&container);
 
-    let material = popup_material_with_controls(mtm, frame, t, surface, controls, glass_id);
+    let material = popup_material(mtm, frame, t, surface, controls);
     material.setAutoresizingMask(sizing);
     container.addSubview(&material);
     (root, host, contents(&material))
 }
 
-/// The surface of a palette or menu, in the menu's own corner: glass where
-/// the system has it, with the floating colour laid under the rows
-/// (`translucency.glass_menu`). Glass alone takes its value from what is
-/// behind it, and a tint does not hold it: over a dark viewer in the light
-/// appearance the rows would be dark ink on dark glass.
 fn popup_material(
     mtm: MainThreadMarker,
     frame: NSRect,
     t: &Tokens,
     surface: Surface,
-) -> Retained<NSView> {
-    popup_material_with_controls(
-        mtm,
-        frame,
-        t,
-        surface,
-        &ControlStyleRegistry::default(),
-        "",
-    )
-}
-
-fn popup_material_with_controls(
-    mtm: MainThreadMarker,
-    frame: NSRect,
-    t: &Tokens,
-    surface: Surface,
     controls: &ControlStyleRegistry,
-    id: &str,
 ) -> Retained<NSView> {
-    let (class, surface_name, fallback_id) = surface_glass_meta(surface);
-    let effective_id = if id.is_empty() { fallback_id } else { id };
-    let resolved = controls.resolve(t, class, surface_name, effective_id);
-    let view = material_with_controls(mtm, frame, t, surface, controls, effective_id);
+    let (class, surface_name, id) = surface_glass_meta(surface);
+    let resolved = controls.resolve(t, class, surface_name, id);
+    let view = material(mtm, frame, t, surface, controls);
     let radius = if resolved.has_override {
         f64::from(resolved.radius)
     } else {
@@ -14711,7 +14614,6 @@ pub struct Popup {
     list: Retained<PopupList>,
     body: Retained<NSView>,
     shadow_host: Retained<NSView>,
-    spring: Option<(std::time::Instant, pm_design::motion::Analytic)>,
     rows: Vec<PopupRow>,
     /// Row decorations that are rebuilt instead of pooled.
     parts: Vec<Retained<NSView>>,
@@ -14792,7 +14694,7 @@ impl Popup {
         window.setBackgroundColor(Some(&NSColor::clearColor()));
         appearance(&window, t);
         let (root, shadow_host, body) =
-            popup_content_view(mtm, frame.size, t, surface, 0., POPUP_SHADOW_PAD);
+            popup_content_view(mtm, frame.size, t, surface, 0., POPUP_SHADOW_PAD, &ControlStyleRegistry::default());
         window.setContentView(Some(&root));
         let (search, scroll, list) = popup_controls(
             mtm,
@@ -14830,7 +14732,6 @@ impl Popup {
             list,
             body,
             shadow_host,
-            spring: None,
             rows: vec![],
             parts: vec![],
             layout_cache: PopupLayoutCache::default(),
@@ -14992,7 +14893,7 @@ impl Popup {
         appearance(&self.window, t);
         let opacity = if self.model.open { 1. } else { 0. };
         let pad = self.shadow_pad();
-        let (root, shadow_host, body) = popup_content_view_with_controls(
+        let (root, shadow_host, body) = popup_content_view(
             self.window.mtm(),
             self.window.frame().size,
             t,
@@ -17397,7 +17298,7 @@ impl Popup {
         // Only while the app is active, never over other apps (P-CHILD).
         gpui_macos::child_window::show(&self.window, true);
         self.focus_search();
-        animate_as(&self.window, true, true, &self.tokens, &mut self.spring);
+        fade(&self.window, true, &self.tokens);
         // Development builds: what an open costs (`PM_NATIVE_PALETTE_TRACE`).
         if cfg!(debug_assertions) && std::env::var_os("PM_NATIVE_PALETTE_TRACE").is_some() {
             eprintln!(
@@ -17439,7 +17340,7 @@ impl Popup {
         }
         self.dismiss = None;
         gpui_macos::child_window::forget(&self.window);
-        let duration = animate_as(&self.window, false, true, &self.tokens, &mut self.spring);
+        let duration = fade(&self.window, false, &self.tokens);
         unsafe {
             let _: () = msg_send![&*self.window,performSelector:sel!(orderOut:),withObject:std::ptr::null::<AnyObject>(),afterDelay:duration];
         }
@@ -17557,40 +17458,17 @@ impl Popup {
 pub fn opens_in_place(command: &str) -> bool {
     command == "palette"
 }
-fn animate(
-    w: &NSWindow,
-    enter: bool,
-    t: &Tokens,
-    state: &mut Option<(std::time::Instant, pm_design::motion::Analytic)>,
-) -> f64 {
-    animate_as(w, enter, false, t, state)
-}
-/// `menu`: the command palette and pop-up menus. They fade in and out over
+/// The command palette and pop-up menus fade in and out over
 /// `motion.menu_fade`, eased, with no spring: there at once, as Spotlight
 /// and the system's menus, and never in the way of typing.
-fn animate_as(
-    w: &NSWindow,
-    enter: bool,
-    menu: bool,
-    t: &Tokens,
-    state: &mut Option<(std::time::Instant, pm_design::motion::Analytic)>,
-) -> f64 {
-    let duration = if menu {
-        t.motion.menu_fade
-    } else if t.accessibility.reduce_motion {
-        t.motion.reduced
-    } else if enter {
-        t.motion.enter
-    } else {
-        t.motion.exit
-    } * review_slow();
+fn fade(w: &NSWindow, enter: bool, t: &Tokens) -> f64 {
+    let duration = t.motion.menu_fade * review_slow();
     if let Some(v) = w.contentView() {
         v.setWantsLayer(true);
         if let Some(layer) = v.layer() {
             unsafe {
-                let p = layer.presentationLayer();
-                let from = p
-                    .as_ref()
+                let from = layer
+                    .presentationLayer()
                     .map_or(if enter { 0. } else { 1. }, |p| p.opacity() as f64);
                 let a: *mut AnyObject = msg_send![objc2::class!(CABasicAnimation),animationWithKeyPath:&*NSString::from_str("opacity")];
                 let f: *mut AnyObject = msg_send![objc2::class!(NSNumber),numberWithDouble:from];
@@ -17599,66 +17477,12 @@ fn animate_as(
                 let _: () = msg_send![a,setFromValue:f];
                 let _: () = msg_send![a,setToValue:to];
                 let _: () = msg_send![a,setDuration:duration];
-                if menu {
-                    let curve = NSString::from_str(if enter { "easeOut" } else { "easeIn" });
-                    let timing: *mut AnyObject =
-                        msg_send![objc2::class!(CAMediaTimingFunction),functionWithName:&*curve];
-                    let _: () = msg_send![a,setTimingFunction:timing];
-                    // No spring: a scale left from an earlier open goes too.
-                    let _: () = msg_send![&*layer,removeAnimationForKey:&*NSString::from_str("pm.shell.scale")];
-                }
+                let curve = NSString::from_str(if enter { "easeOut" } else { "easeIn" });
+                let timing: *mut AnyObject =
+                    msg_send![objc2::class!(CAMediaTimingFunction),functionWithName:&*curve];
+                let _: () = msg_send![a,setTimingFunction:timing];
                 layer.setOpacity(if enter { 1. } else { 0. });
                 let _: () = msg_send![&*layer,addAnimation:a,forKey:&*NSString::from_str("pm.shell.opacity")];
-                if enter && !menu && !t.accessibility.reduce_motion {
-                    let allocated: *mut AnyObject =
-                        msg_send![objc2::class!(CASpringAnimation), alloc];
-                    let spring: *mut AnyObject = msg_send![allocated,initWithPerceptualDuration:t.motion.enter,bounce:t.motion.bounce];
-                    let spring = Retained::<AnyObject>::from_raw(spring).unwrap();
-                    let key = NSString::from_str("transform.scale");
-                    let _: () = msg_send![&*spring,setKeyPath:&*key];
-                    let current: *mut AnyObject = p.as_ref().map_or(
-                        std::ptr::null_mut(),
-                        |p| msg_send![&**p,valueForKeyPath:&*key],
-                    );
-                    let from = if current.is_null() {
-                        let n: *mut AnyObject = msg_send![objc2::class!(NSNumber),numberWithDouble:t.motion.start_scale];
-                        n
-                    } else {
-                        current
-                    };
-                    let from_value: f64 = msg_send![from, doubleValue];
-                    let velocity = state.as_ref().map_or(0., |(start, spring)| {
-                        spring.sample(start.elapsed().as_secs_f64()).1
-                    });
-                    let delta = 1. - from_value;
-                    let normalized = if delta.abs() > f64::EPSILON {
-                        velocity / delta
-                    } else {
-                        0.
-                    };
-                    let _: () = msg_send![&*spring,setInitialVelocity:normalized];
-                    let mass: f64 = msg_send![&*spring, mass];
-                    let stiffness: f64 = msg_send![&*spring, stiffness];
-                    let damping: f64 = msg_send![&*spring, damping];
-                    *state = Some((
-                        std::time::Instant::now(),
-                        pm_design::motion::Analytic {
-                            from: from_value,
-                            velocity,
-                            target: 1.,
-                            mass,
-                            stiffness,
-                            damping,
-                        },
-                    ));
-                    let _: () = msg_send![&*spring,setFromValue:from];
-                    let to: *mut AnyObject = msg_send![objc2::class!(NSNumber),numberWithDouble:1.];
-                    let _: () = msg_send![&*spring,setToValue:to];
-                    let settling: f64 = msg_send![&*spring, settlingDuration];
-                    let _: () = msg_send![&*spring,setDuration:settling];
-                    let _: () = msg_send![&*spring,setSpeed:(1. / review_slow()) as f32];
-                    let _: () = msg_send![&*layer,addAnimation:&*spring,forKey:&*NSString::from_str("pm.shell.scale")];
-                }
             }
         }
     }

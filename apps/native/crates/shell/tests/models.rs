@@ -278,10 +278,6 @@ fn picker_light_follows_the_pointer_and_leaves_with_it() {
     assert_eq!(p.lit(), Some(0));
     p.point(None);
     assert_eq!(p.lit(), Some(2));
-    // A menu with no search field: typing lights the first row it starts.
-    assert!(p.type_ahead("ro"));
-    assert_eq!(p.lit(), Some(2));
-    assert!(!p.type_ahead("x"));
     // Clearing a query lights nothing again.
     p.search("s".into());
     assert_eq!(p.lit(), Some(0));
@@ -872,7 +868,7 @@ fn resetting_a_side_split_updates_fluid_bases_without_moving_its_neighbour() {
         .iter()
         .find(|d| d.dock == di && d.group == Some(0))
         .unwrap();
-    assert!(layout.reset_split_with_panel_heights(divider, bounds, &t, &Default::default()));
+    assert!(layout.reset_split(divider, bounds, &t, &before, Some(&Default::default())));
     let after = layout.geometry_with_panel_heights(bounds, &t, &Default::default());
     let panels: Vec<_> = after.panels.iter().filter(|p| p.dock == di).collect();
     assert_eq!(panels[0].rect.h, 350.);

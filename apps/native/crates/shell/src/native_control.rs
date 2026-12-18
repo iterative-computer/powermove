@@ -2746,13 +2746,6 @@ impl NativeControl {
         }
         control
     }
-    /// Lets the kit draw the header well around the native pull-down.
-    pub fn use_header_well(&mut self) {
-        if let Control::Popup(popup) = &self.control {
-            self.height = popup.fittingSize().height as f32;
-            popup.setBordered(false);
-        }
-    }
     /// A text the view's host set (a filter applied from outside) replaces
     /// a search field's text even while it is typed in, once per revision.
     pub fn host_text(&mut self, text: &str, revision: u64) {
@@ -2908,17 +2901,6 @@ impl NativeControl {
         v.setImagePosition(NSCellImagePosition::ImageLeading);
         v.setImageScaling(objc2_app_kit::NSImageScaling::ScaleNone);
     }
-    /// A push button beside a `prominent` one: the same extra-large size,
-    /// as wide as its title needs.
-    pub fn extra_large(&mut self) {
-        let Control::Button(v) = &self.control else {
-            return;
-        };
-        v.setControlSize(NSControlSize::ExtraLarge);
-        let fit = v.fittingSize();
-        self.height = fit.height as f32;
-        self.width = fit.width as f32;
-    }
     /// Whether the control takes the whole width of its row.
     pub fn stretches(&self) -> bool {
         self.stretch
@@ -2953,7 +2935,7 @@ impl NativeControl {
     }
     /// Stages the slot again on a frame whose cached paint did not run, as
     /// last painted.
-    pub fn keep(&self, _window: &Window) {
+    pub fn keep(&self) {
         // In a scrolling region it keeps its place in the region's content;
         // the region's container follows the scroll (P-SLOT-REGION).
         self.slot.keep();

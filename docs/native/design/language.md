@@ -21,7 +21,7 @@ variant `quiet`; `pm_shell::sidebar_frame`; source-list rows (`ListItem`,
 `TreeItem`) are rounded; `pm_shell::resize_from_top`;
 `NativeControl::stretch` (a `SegmentedControl` with `flexGrow`); a sheet's
 `data-pm-slot="body"`; a `Switch` in a sheet; `translucency.glass_menu`;
-`Kit::menu_light` and `Kit::menu_heading`; a `transient::Choice` has a
+`Kit::menu_light`; a `transient::Choice` has a
 `category` and a `checked` state (`Choice::new(..).within(..).checked(..)`).
 One change of meaning: `transient::Picker::selected` is gone. A menu has no
 selected row; it has the keyboard's row (`keyed`) and the pointer's (`hover`),
@@ -215,7 +215,7 @@ share their parts, in AppKit (`native::Popup`) and drawn (`Kit::menu`):
   state for both.
 - Rows are the Body role with a check column when any row has a state,
   section headings in the Caption role and the muted ink
-  (`Kit::menu_heading`; the palette lists a command under its menu), and
+  (the palette lists a command under its menu), and
   shortcut hints right-aligned in the faint ink.
 - Keys: the arrows, Home and End move the highlight (wrapping), Return
   chooses the lit row and does nothing when none is lit, Escape closes. The

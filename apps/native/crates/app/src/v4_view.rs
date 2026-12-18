@@ -3193,10 +3193,10 @@ impl SurfaceView {
             if self.left_out(*id) {
                 continue;
             }
-            control.read(cx).keep(window);
+            control.read(cx).keep();
         }
         for field in self.fields.values() {
-            field.read(cx).keep(window);
+            field.read(cx).keep();
         }
         self.keep_glass_pills(cx);
         // The timeline surface's own slot (its change bar), when its cached
@@ -3208,7 +3208,7 @@ impl SurfaceView {
             if let Some(bounds) = self.colour_bounds.get() {
                 pm_shell::native_control::occlude_native_overlay(bounds, window);
             }
-            picker.read(cx).keep_native_slots(window, cx);
+            picker.read(cx).keep_native_slots(cx);
         }
     }
     fn run(

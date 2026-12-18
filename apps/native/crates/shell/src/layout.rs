@@ -2191,11 +2191,9 @@ impl Layout {
         }
         Ok(())
     }
-    /// Header drags retain tab order, active tab and the stack's size.
-    pub fn move_stack_to(&mut self, id: &str, target: DropTarget) -> anyhow::Result<()> {
-        self.move_to(id, target, true)
-    }
-    fn move_to(&mut self, id: &str, target: DropTarget, stack: bool) -> anyhow::Result<()> {
+    /// Moves a panel, or with `stack` its whole stack: header drags retain
+    /// tab order, active tab and the stack's size.
+    pub fn move_to(&mut self, id: &str, target: DropTarget, stack: bool) -> anyhow::Result<()> {
         let (di, gi, ti) = self
             .find(id)
             .ok_or_else(|| anyhow::anyhow!("Unknown panel"))?;
@@ -2460,11 +2458,7 @@ impl Layout {
     }
     /// Before a splitter between two panels is dragged: a folded one beside
     /// it opens again (the original app), so the drag has room to work in.
-    pub fn expand_beside(&mut self, divider: &Divider) -> bool {
-        self.expand_visible_beside(divider, divider.group.map(|i| i + 1))
-    }
-
-    pub(crate) fn expand_visible_beside(&mut self, divider: &Divider, next: Option<usize>) -> bool {
+    pub fn expand_beside(&mut self, divider: &Divider, next: Option<usize>) -> bool {
         let Some(i) = divider.group else {
             // A folded band's own splitter: its stacks open to its size.
             return self.docks.get_mut(divider.dock).is_some_and(|d| {
@@ -2485,36 +2479,11 @@ impl Layout {
         }
         changed
     }
-    /// A dock's size as its workspace shipped it (the original app's
-    /// double-click on a dock's splitter); false for a divider between panels.
     /// A double-click on a divider between two panels: each goes back to
     /// its height in the workspace as shipped (a panel the preset has in
     /// this dock), else the two share their room equally. The rest of the
     /// dock keeps what it shows.
-    pub fn reset_split(&mut self, divider: &Divider, bounds: Rect, t: &Tokens) -> bool {
-        self.reset_split_impl(divider, bounds, t, None)
-    }
-    pub fn reset_split_with_panel_heights(
-        &mut self,
-        divider: &Divider,
-        bounds: Rect,
-        t: &Tokens,
-        natural: &BTreeMap<String, f32>,
-    ) -> bool {
-        self.reset_split_impl(divider, bounds, t, Some(natural))
-    }
-    fn reset_split_impl(
-        &mut self,
-        divider: &Divider,
-        bounds: Rect,
-        t: &Tokens,
-        natural: Option<&BTreeMap<String, f32>>,
-    ) -> bool {
-        let geometry = self.geometry_impl(bounds, t, natural);
-        self.reset_split_from_geometry(divider, bounds, t, &geometry, natural)
-    }
-
-    pub(crate) fn reset_split_from_geometry(
+    pub fn reset_split(
         &mut self,
         divider: &Divider,
         bounds: Rect,

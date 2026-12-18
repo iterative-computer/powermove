@@ -835,21 +835,6 @@ impl Kit {
             }));
         apply_resolved_box(d, &resolved)
     }
-    /// A header's shared face for the search and pull-down AppKit controls.
-    pub fn header_well(&self, control: Entity<crate::native_control::NativeControl>) -> Div {
-        let t = &self.t;
-        let resolved = self.resolve("input", "panelHeader", "kit.headerWell");
-        let d = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .h(px(t.metrics.control))
-            .px(px(t.space.xs))
-            .rounded(px(t.metrics.control_radius))
-            .bg(ink(t.colors.text, t.translucency.hover))
-            .child(control);
-        apply_resolved_box(d, &resolved)
-    }
     /// The drawn switch, for places a real view per control cannot work (a
     /// long scrolling list). Everywhere else host the real `NSSwitch`
     /// (`native_control::Kind::Switch`). It keeps the system switch's shape on
