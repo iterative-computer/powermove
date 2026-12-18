@@ -1943,6 +1943,19 @@ impl Editor {
                 group.collapsed && !self.group_header_hidden(group)
             })
     }
+    /// How much of panel `id`'s body extensions' parts take above and below.
+    fn mount_heights(&self, id: &str) -> [f32; 2] {
+        let heights = self.extension_slot_heights.borrow();
+        let mode = self.controls.components.get(&format!("panel.{id}")).map(|mount| mount.mode);
+        [(pm_design::UiMountMode::Prepend, "top"), (pm_design::UiMountMode::Append, "bottom")].map(
+            |(edge, name)| match mode {
+                Some(mode) if mode == edge => {
+                    heights.get(&format!("panel-mount:{id}.{name}")).copied().unwrap_or_default()
+                }
+                _ => 0.,
+            },
+        )
+    }
     /// Collapse a dock group's tab/header strip when its lone panel is marked
     /// hidden, or when every panel in a multi-tab group is explicitly marked hidden.
     fn group_header_hidden(&self, group: &crate::layout::Group) -> bool {
@@ -4852,27 +4865,9 @@ impl Editor {
                     let [mut start, mut end] = panel_slots
                         .get("viewer")
                         .map_or([0., 0.], |slots| [slots[0].1, slots[1].1]);
-                    if let Some(mount) = self.controls.components.get("panel.viewer") {
-                        match mount.mode {
-                            pm_design::UiMountMode::Prepend => {
-                                start += self
-                                    .extension_slot_heights
-                                    .borrow()
-                                    .get("panel-mount:viewer.top")
-                                    .copied()
-                                    .unwrap_or_default();
-                            }
-                            pm_design::UiMountMode::Append => {
-                                end += self
-                                    .extension_slot_heights
-                                    .borrow()
-                                    .get("panel-mount:viewer.bottom")
-                                    .copied()
-                                    .unwrap_or_default();
-                            }
-                            pm_design::UiMountMode::Replace => {}
-                        }
-                    }
+                    let [top, bottom] = self.mount_heights("viewer");
+                    start += top;
+                    end += bottom;
                     Rect {
                         x: p.rect.x + m.border,
                         y: p.rect.y + header + start,
@@ -5519,6 +5514,22 @@ impl Editor {
             let mounted = self.mounted_values.borrow();
             crate::kit::merge_component_state(&base, &mounted)
         };
+        // An extension's part as the kit draws it, by where it goes.
+        let mounted = |mount: Option<&pm_design::UiComponentMount>| {
+            let mut parts = Mounted::default();
+            if let Some(mount) = mount {
+                *match mount.mode {
+                    pm_design::UiMountMode::Prepend => &mut parts.before,
+                    pm_design::UiMountMode::Replace => &mut parts.instead,
+                    pm_design::UiMountMode::Append => &mut parts.after,
+                } = Some(kit.render_component_interactive(
+                    &mount.component,
+                    &component_state,
+                    &component_interaction,
+                ));
+            }
+            parts
+        };
         let bottom_reserved = status_h + bottom_bar_h;
         let bottom_margin = if bottom_bar_h > 0. {
             m.dock_gap
@@ -5888,31 +5899,11 @@ impl Editor {
                 header = header.py(px(py_val));
             }
             header = framed(header, &header_style, 0., Styled::border_b);
-            let header_replaced = header_mount
-                .is_some_and(|mount| mount.mode == pm_design::UiMountMode::Replace);
-            if let Some(mount) = header_mount
-                && mount.mode == pm_design::UiMountMode::Prepend
-            {
-                header = header.child(kit.render_component_interactive(
-                    &mount.component,
-                    &component_state,
-                    &component_interaction,
-                ));
-            }
-            if header_replaced && let Some(mount) = header_mount {
-                header = header.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .items_center()
-                        .child(kit.render_component_interactive(
-                            &mount.component,
-                            &component_state,
-                            &component_interaction,
-                        )),
-                );
-            }
+            let header_parts = mounted(header_mount);
+            let header_replaced = header_parts.instead.is_some();
+            header = header.children(header_parts.before).children(header_parts.instead.map(
+                |part| div().flex_1().min_w(px(0.)).flex().items_center().child(part),
+            ));
             let explicit_empty_title = !multi
                 && header_mod_for(&id)
                     .and_then(|patch| patch.title.as_deref())
@@ -6179,25 +6170,9 @@ impl Editor {
                                 .when(icon.is_some() || badge.is_some(), |d| {
                                     d.flex().items_center().gap(px(t.space.xs))
                                 })
-                                .children(icon.map(|icon| {
-                                    crate::symbol::symbol(
-                                        icon,
-                                        m.symbol_inline,
-                                        crate::symbol::Weight::Medium,
-                                        c.secondary,
-                                        w,
-                                    )
-                                }))
+                                .children(icon.map(|icon| header_icon(icon, &t, w)))
                                 .child(label.clone())
-                                .children(badge.map(|badge| {
-                                    div()
-                                        .px(px(t.space.xs))
-                                        .rounded(px(m.control_radius))
-                                        .bg(rgb(c.selected_fill))
-                                        .text_color(rgb(c.accent))
-                                        .text_size(px(t.typography.minimum))
-                                        .child(badge.to_owned())
-                                }));
+                                .children(badge.map(|badge| header_badge(badge, &t)));
                             if multi {
                                 div()
                                     .absolute()
@@ -6609,15 +6584,7 @@ impl Editor {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
                 );
             }
-            if let Some(mount) = header_mount
-                && mount.mode == pm_design::UiMountMode::Append
-            {
-                header = header.child(kit.render_component_interactive(
-                    &mount.component,
-                    &component_state,
-                    &component_interaction,
-                ));
-            }
+            header = header.children(header_parts.after);
             // A folded panel says so: an unfold button at the header's
             // trailing edge (a double-click on the header does the same).
             // It opens toward the room: up from the bottom row, down
@@ -6708,28 +6675,8 @@ impl Editor {
                 let focused = f.contains_focused(w, cx);
                 i.panel_focused(&id, focused, cx);
             }
-            let (mount_top, mount_bottom) = match panel_mount {
-                Some(mount) => match mount.mode {
-                    pm_design::UiMountMode::Prepend => (
-                        self.extension_slot_heights
-                            .borrow()
-                            .get(&format!("panel-mount:{id}.top"))
-                            .copied()
-                            .unwrap_or_default(),
-                        0.,
-                    ),
-                    pm_design::UiMountMode::Append => (
-                        0.,
-                        self.extension_slot_heights
-                            .borrow()
-                            .get(&format!("panel-mount:{id}.bottom"))
-                            .copied()
-                            .unwrap_or_default(),
-                    ),
-                    pm_design::UiMountMode::Replace => (0., 0.),
-                },
-                None => (0., 0.),
-            };
+            let [mount_top, mount_bottom] =
+                if panel_mount.is_some() { self.mount_heights(&id) } else { [0., 0.] };
             let body_height = (p.rect.h - header_height - top_height - bottom_height - mount_top - mount_bottom).max(0.);
             // The app's panel callback measures a header-inclusive rect.
             let body_bounds = Rect {
@@ -6778,87 +6725,38 @@ impl Editor {
             } else {
                 content
             };
-            let content = if let Some(mount) = panel_mount {
-                let mounted = kit.render_component_interactive(
-                    &mount.component,
-                    &component_state,
-                    &component_interaction,
-                );
-                let body_h = (p.rect.h - header_height).max(0.);
-                let mount_heights = self.extension_slot_heights.clone();
-                let top_key = format!("panel-mount:{id}.top");
-                let bottom_key = format!("panel-mount:{id}.bottom");
-                match mount.mode {
-                    pm_design::UiMountMode::Replace => Some(
-                        div()
-                            .w_full()
-                            .h(px(body_h))
-                            .p(px(t.space.md))
-                            .overflow_hidden()
-                            .child(mounted)
-                            .into_any_element(),
-                    ),
-                    pm_design::UiMountMode::Prepend => {
-                        let heights = mount_heights.clone();
-                        Some(
-                            div()
-                                .w_full()
-                                .h(px(body_h))
-                                .flex()
-                                .flex_col()
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .p(px(t.space.xs))
-                                        .child(mounted)
-                                        .on_children_prepainted(move |bounds, w, _| {
-                                            let h = bounds
-                                                .first()
-                                                .map_or(0., |b| f32::from(b.size.height))
-                                                + t.space.xs * 2.;
-                                            let mut map = heights.borrow_mut();
-                                            if (map.get(&top_key).copied().unwrap_or_default() - h).abs() > 0.5 {
-                                                map.insert(top_key.clone(), h);
-                                                w.on_next_frame(|w, _| w.refresh());
-                                            }
-                                        }),
-                                )
-                                .child(div().flex_1().min_h(px(0.)).overflow_hidden().children(content))
-                                .into_any_element(),
-                        )
-                    }
-                    pm_design::UiMountMode::Append => {
-                        let heights = mount_heights.clone();
-                        Some(
-                            div()
-                                .w_full()
-                                .h(px(body_h))
-                                .flex()
-                                .flex_col()
-                                .overflow_hidden()
-                                .child(div().flex_1().min_h(px(0.)).overflow_hidden().children(content))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .p(px(t.space.xs))
-                                        .child(mounted)
-                                        .on_children_prepainted(move |bounds, w, _| {
-                                            let h = bounds
-                                                .first()
-                                                .map_or(0., |b| f32::from(b.size.height))
-                                                + t.space.xs * 2.;
-                                            let mut map = heights.borrow_mut();
-                                            if (map.get(&bottom_key).copied().unwrap_or_default() - h).abs() > 0.5 {
-                                                map.insert(bottom_key.clone(), h);
-                                                w.on_next_frame(|w, _| w.refresh());
-                                            }
-                                        }),
-                                )
-                                .into_any_element(),
-                        )
-                    }
-                }
+            let content = if panel_mount.is_some() {
+                let parts = mounted(panel_mount);
+                // How tall the part is, for the body beside it (`mount_heights`).
+                let measured = |part: AnyElement, edge: &str| {
+                    let heights = self.extension_slot_heights.clone();
+                    let key = format!("panel-mount:{id}.{edge}");
+                    div().flex_none().p(px(t.space.xs)).child(part).on_children_prepainted(
+                        move |bounds, w, _| {
+                            let h = bounds.first().map_or(0., |b| f32::from(b.size.height))
+                                + t.space.xs * 2.;
+                            let mut map = heights.borrow_mut();
+                            if (map.get(&key).copied().unwrap_or_default() - h).abs() > 0.5 {
+                                map.insert(key.clone(), h);
+                                w.on_next_frame(|w, _| w.refresh());
+                            }
+                        },
+                    )
+                };
+                let body = div()
+                    .w_full()
+                    .h(px((p.rect.h - header_height).max(0.)))
+                    .overflow_hidden();
+                let body = match parts.instead {
+                    Some(part) => body.p(px(t.space.md)).child(part),
+                    None => body
+                        .flex()
+                        .flex_col()
+                        .children(parts.before.map(|part| measured(part, "top")))
+                        .child(div().flex_1().min_h(px(0.)).overflow_hidden().children(content))
+                        .children(parts.after.map(|part| measured(part, "bottom"))),
+                };
+                Some(body.into_any_element())
             } else {
                 content
             };
@@ -7614,38 +7512,25 @@ impl Editor {
                     )
                 })
                 .unwrap_or_else(|| div().flex_1().into_any_element());
-            let body = if let Some(mount) = self.controls.components.get(&float_target) {
-                let mounted = kit.render_component_interactive(
-                    &mount.component,
-                    &component_state,
-                    &component_interaction,
-                );
-                match mount.mode {
-                    pm_design::UiMountMode::Replace => div()
-                        .size_full()
-                        .p(px(t.space.md))
-                        .overflow_hidden()
-                        .child(mounted)
-                        .into_any_element(),
-                    pm_design::UiMountMode::Prepend => div()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .child(div().flex_none().p(px(t.space.xs)).child(mounted))
-                        .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body))
-                        .into_any_element(),
-                    pm_design::UiMountMode::Append => div()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body))
-                        .child(div().flex_none().p(px(t.space.xs)).child(mounted))
-                        .into_any_element(),
-                }
-            } else {
-                body
+            let parts = mounted(self.controls.components.get(&float_target));
+            let edge = |part| div().flex_none().p(px(t.space.xs)).child(part);
+            let body = match parts {
+                Mounted { instead: Some(part), .. } => div()
+                    .size_full()
+                    .p(px(t.space.md))
+                    .overflow_hidden()
+                    .child(part)
+                    .into_any_element(),
+                Mounted { before: None, after: None, .. } => body,
+                Mounted { before, after, .. } => div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .children(before.map(edge))
+                    .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(body))
+                    .children(after.map(edge))
+                    .into_any_element(),
             };
             let dock_target_id = float_id.clone();
             let mut float_panel = positioned(Rect {
@@ -7699,15 +7584,7 @@ impl Editor {
                             .gap(px(t.space.xs))
                             .min_w(px(0.))
                             .overflow_hidden()
-                            .children(icon.map(|icon| {
-                                crate::symbol::symbol(
-                                    icon,
-                                    m.symbol_inline,
-                                    crate::symbol::Weight::Medium,
-                                    c.secondary,
-                                    w,
-                                )
-                            }))
+                            .children(icon.map(|icon| header_icon(icon, &t, w)))
                             .child(
                                 div()
                                     .text_size(px(t.typography.title))
@@ -7715,15 +7592,7 @@ impl Editor {
                                     .text_color(rgb(title_color))
                                     .child(title),
                             )
-                            .children(badge.map(|badge| {
-                                div()
-                                    .px(px(t.space.xs))
-                                    .rounded(px(m.control_radius))
-                                    .bg(rgb(c.selected_fill))
-                                    .text_color(rgb(c.accent))
-                                    .text_size(px(t.typography.minimum))
-                                    .child(badge.to_owned())
-                            })),
+                            .children(badge.map(|badge| header_badge(badge, &t))),
                     )
                     .child(
                         div()
@@ -7822,91 +7691,23 @@ impl Editor {
         if !status_visible {
             return root.into_any_element();
         }
-        let leading_el = if let Some(mount) = sb_leading_mount {
-            let mounted = kit.render_component_interactive(
-                &mount.component,
-                &component_state,
-                &component_interaction,
-            );
-            match mount.mode {
-                pm_design::UiMountMode::Replace => div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .items_center()
-                    .gap(px(m.gap))
-                    .child(mounted),
-                pm_design::UiMountMode::Prepend => div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .items_center()
-                    .gap(px(m.gap))
-                    .child(mounted)
-                    .children(left.clone().map(|text| div().truncate().child(text)))
-                    .children(status_left),
-                pm_design::UiMountMode::Append => div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .items_center()
-                    .gap(px(m.gap))
-                    .children(left.clone().map(|text| div().truncate().child(text)))
-                    .children(status_left)
-                    .child(mounted),
-            }
-        } else {
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .items_center()
-                .gap(px(m.gap))
+        let status_row = || div().min_w(px(0.)).flex().items_center().gap(px(m.gap));
+        let leading = mounted(sb_leading_mount);
+        let leading_el = status_row().flex_1();
+        let leading_el = match leading.instead {
+            Some(part) => leading_el.child(part),
+            None => leading_el
+                .children(leading.before)
                 .children(left.clone().map(|text| div().truncate().child(text)))
                 .children(status_left)
+                .children(leading.after),
         };
-        let trailing_el = if let Some(mount) = sb_trailing_mount
-            && mount.mode == pm_design::UiMountMode::Replace
-        {
-            div()
-                .when(has_center, |d| d.flex_1())
-                .min_w(px(0.))
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(m.gap))
-                .child(kit.render_component_interactive(
-                    &mount.component,
-                    &component_state,
-                    &component_interaction,
-                ))
-        } else {
-            let prepended = sb_trailing_mount
-                .filter(|m| m.mode == pm_design::UiMountMode::Prepend)
-                .map(|mount| {
-                    kit.render_component_interactive(
-                        &mount.component,
-                        &component_state,
-                        &component_interaction,
-                    )
-                });
-            let appended = sb_trailing_mount
-                .filter(|m| m.mode == pm_design::UiMountMode::Append)
-                .map(|mount| {
-                    kit.render_component_interactive(
-                        &mount.component,
-                        &component_state,
-                        &component_interaction,
-                    )
-                });
-            div()
-                .when(has_center, |d| d.flex_1())
-                .min_w(px(0.))
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(m.gap))
-                .children(prepended)
+        let trailing = mounted(sb_trailing_mount);
+        let trailing_el = status_row().when(has_center, |d| d.flex_1()).justify_end();
+        let trailing_el = match trailing.instead {
+            Some(part) => trailing_el.child(part),
+            None => trailing_el
+                .children(trailing.before)
                 .children(status_right)
                 .children(offline.filter(|s| !s.is_empty()).map(|alert| {
                     div()
@@ -7983,7 +7784,7 @@ impl Editor {
                     }
                     framed(ws_btn, &ws_style, 1., Styled::border)
                 }))
-                .children(appended)
+                .children(trailing.after),
         };
         let mut status_bar = positioned(Rect {
             x: 0.,
@@ -12578,6 +12379,29 @@ fn panel_header_alias(id: &str) -> Option<&'static str> {
         "media" => Some("assets"),
         _ => None,
     }
+}
+
+/// An extension's part before, instead of or after what it is mounted on.
+#[derive(Default)]
+struct Mounted {
+    before: Option<AnyElement>,
+    instead: Option<AnyElement>,
+    after: Option<AnyElement>,
+}
+
+/// The symbol and the badge an extension puts beside a panel's title.
+fn header_icon(icon: &str, t: &Tokens, w: &mut Window) -> impl IntoElement {
+    let weight = crate::symbol::Weight::Medium;
+    crate::symbol::symbol(icon, t.metrics.symbol_inline, weight, t.colors.secondary, w)
+}
+fn header_badge(badge: &str, t: &Tokens) -> Div {
+    div()
+        .px(px(t.space.xs))
+        .rounded(px(t.metrics.control_radius))
+        .bg(rgb(t.colors.selected_fill))
+        .text_color(rgb(t.colors.accent))
+        .text_size(px(t.typography.minimum))
+        .child(badge.to_owned())
 }
 
 fn panel_header_mod<'a>(
