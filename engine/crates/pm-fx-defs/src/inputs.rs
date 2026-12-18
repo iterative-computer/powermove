@@ -209,25 +209,6 @@ pub fn temporal_times(
         .collect()
 }
 
-/// Ordinary stack + masks + ping-pong reserve six surfaces in addition to
-/// exact input leases. Checked arithmetic refuses overflow before allocation.
-pub fn assert_input_budget(
-    count: usize,
-    frame_bytes: u64,
-    budget: u64,
-) -> Result<(), CatalogError> {
-    let bytes = u64::try_from(count)
-        .ok()
-        .and_then(|n| n.checked_add(6))
-        .and_then(|n| n.checked_mul(frame_bytes));
-    if bytes.is_none_or(|n| n > budget) {
-        return Err(CatalogError(
-            "layer inputs exceed framebuffer memory budget".into(),
-        ));
-    }
-    Ok(())
-}
-
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Request")

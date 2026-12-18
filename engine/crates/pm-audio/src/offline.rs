@@ -254,6 +254,7 @@ impl<W: Write + Seek> WavWriter<W> {
     }
 
     /// A writer for a mix in `speakers` order (the mix format's layout).
+    #[cfg(test)]
     pub fn with_speakers(
         out: W,
         format: PcmFormat,

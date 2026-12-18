@@ -900,39 +900,6 @@ pub fn sampled_fingerprint(path: &Path) -> Result<String> {
     Ok(format!("v2:{size}:{}", hex::encode(hash.finalize())))
 }
 
-/// Finds complete asset-shaped objects in JSON project/history dictionaries,
-/// including nested patch `value`s and take snapshots. It is a discovery aid,
-/// NOT an assertion of closure: references represented only by packed paths,
-/// embedded PMV media or agent artifact files must also be supplied by the host.
-/// Unknown fields remain in the original input; this function never rewrites it.
-pub fn discover_assets(value: &Value) -> Vec<Value> {
-    fn walk(v: &Value, out: &mut Vec<Value>) {
-        match v {
-            Value::Object(o) => {
-                if o.get("id").and_then(Value::as_str).is_some()
-                    && (o.contains_key("storageKey")
-                        || o.contains_key("fingerprint")
-                        || o.contains_key("playbackProxy"))
-                {
-                    out.push(v.clone());
-                }
-                for v in o.values() {
-                    walk(v, out);
-                }
-            }
-            Value::Array(a) => {
-                for v in a {
-                    walk(v, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    walk(value, &mut out);
-    out
-}
-
 /// Logical localStorage export is private, atomic JSON. Exact DOM strings and
 /// unknown origin keys are retained alongside convenience parsed JSON values.
 pub fn export_local_storage(snapshot: &Snapshot, path: &Path) -> Result<usize> {

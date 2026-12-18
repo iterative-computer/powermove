@@ -1145,6 +1145,7 @@ impl Document {
 
     /// The same checked content at a later receiver revision. Shared nodes
     /// retain their original stamps and the canonical digest remains valid.
+    #[cfg(test)]
     pub fn shared_at_revision(&self, revision: u64) -> Document {
         assert!(revision >= self.revision);
         let mut document = self.clone();

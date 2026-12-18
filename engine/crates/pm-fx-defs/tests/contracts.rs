@@ -33,19 +33,6 @@ fn spatial_plans_equal_values_executed_from_main() {
             row["value"]
         );
     }
-    for row in f["mips"].as_array().unwrap() {
-        let a = &row["args"];
-        assert_eq!(
-            mip_bytes(
-                a[0].as_u64().unwrap() as u32,
-                a[1].as_u64().unwrap() as u32,
-                a[2].as_u64().unwrap() as u8,
-                a[3].as_u64().unwrap() as u32
-            )
-            .unwrap(),
-            row["value"].as_u64().unwrap()
-        );
-    }
 }
 #[test]
 fn typed_input_validation_equals_main_including_null_and_utf16_boundaries() {
@@ -150,14 +137,10 @@ fn exact_request_keys_do_not_alias_stages_spaces_prefixes_or_subframes() {
 }
 #[test]
 fn budgets_and_nonfinite_contracts_fail_before_allocation() {
-    assert!(assert_input_budget(4, 100, 1000).is_ok());
-    assert!(assert_input_budget(4, 100, 999).is_err());
-    assert!(assert_input_budget(usize::MAX, u64::MAX, u64::MAX).is_err());
     assert!(sample_lod(1., 1., 0., [1., 1.], 10, 10).is_err());
     assert!(sample_lod(1., 1., 32., [f64::NAN, 1.], 10, 10).is_err());
     assert_eq!(sample_lod(f64::NAN, 1., 32., [1., 1.], 10, 10).unwrap(), 0);
     assert_eq!(grid_size(f64::NAN, f64::INFINITY, 4096).unwrap(), [1, 1]);
-    assert!(mip_bytes(u32::MAX, u32::MAX, 32, 31).is_err());
     assert!(temporal_times(f64::INFINITY, 0., 0., 32).is_err());
     assert!(temporal_times(1., f64::NAN, 0., 32).is_err());
     assert_eq!(

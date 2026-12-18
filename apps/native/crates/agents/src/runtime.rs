@@ -898,20 +898,6 @@ impl Probe for NativeProbe {
         }
     }
 }
-pub fn install_if_newer(
-    root: &Path,
-    app_version: &str,
-    pin: &Pin,
-    current_version: &str,
-    registry: &mut impl Registry,
-    probe: &mut impl Probe,
-) -> io::Result<Option<PathBuf>> {
-    if !newer(&pin.version, current_version) {
-        return Ok(None);
-    }
-    install(root, app_version, pin, registry, probe).map(Some)
-}
-
 fn sync_tree(root: &Path) -> io::Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
