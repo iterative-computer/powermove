@@ -45,9 +45,10 @@ function choice(option: any): string {
 }
 function line({ props }: any, ax: any, above: string): Line {
   const name = ax.label ? JSON.stringify(ax.label) : "";
-  if (ax.role === "Label") return { what: name, state: "", menu: "" };
-  const value = ax.value === null ? ax.numericValue : JSON.stringify(ax.value);
   const help = ax.help ?? props.title;
+  const tip = help && help !== ax.label && help !== above ? ` (${help})` : "";
+  if (ax.role === "Label") return { what: name, state: tip, menu: "" };
+  const value = ax.value === null ? ax.numericValue : JSON.stringify(ax.value);
   const menu = props.metadata?.pmKit?.menu ?? props.options ?? [];
   const state = [
     TOGGLED[ax.toggled],
@@ -56,7 +57,7 @@ function line({ props }: any, ax: any, above: string): Line {
     ax.expanded !== null && (ax.expanded ? " open" : " closed"),
     ax.disabled && " disabled",
     ax.rowCount && ` of ${ax.rowCount}`,
-    help && help !== ax.label && help !== above && ` (${help})`,
+    tip,
   ];
   return {
     what: `${ax.role} ${name}`.trimEnd(),
@@ -64,37 +65,44 @@ function line({ props }: any, ax: any, above: string): Line {
     menu: menu.length ? `: ${menu.map(choice).join(" | ")}` : "",
   };
 }
+/** What encloses a line, and whether anything inside it was said yet. */
+interface Enclosing {
+  names: string[];
+  quiet: boolean;
+}
 function parts(answer: any): Line[] {
   const spoken = new Map(answer.accessibility.map((ax: any) => [ax.id, ax]));
   let above = "";
   const visit = (
     id: number,
-    enclosing: readonly string[],
+    enclosing: readonly Enclosing[],
   ): { name: string; line: Line }[] => {
     const node = answer.nodes[id];
     const ax: any = spoken.get(id);
     const name = ax.label ?? "";
-    const children = (names: readonly string[]) =>
-      node.children.flatMap((child: number) => visit(child, names));
+    const children = (around: readonly Enclosing[]) =>
+      node.children.flatMap((child: number) => visit(child, around));
     if (!name && ["GenericContainer", "Pane"].includes(ax.role))
       return children(enclosing);
     const own = { name, line: line(node, ax, above) };
+    // Words have to come first to pass as the name of what encloses them.
+    const repeats = enclosing.some(
+      (e) => (e.quiet || ax.role === "Group") && e.names.includes(name),
+    );
+    if (!repeats) for (const e of enclosing) e.quiet = false;
     above = name;
     const inside: { name: string; line: Line }[] = children([
       ...enclosing,
-      name,
-      ax.value,
+      { names: [name, ax.value], quiet: true },
     ]);
     const said =
       !own.line.state &&
-      (!name ||
-        enclosing.includes(name) ||
-        inside.some((l) => l.name === name));
+      (!name || repeats || inside.some((l) => l.name === name));
     return PASSIVE.has(ax.role) && said ? inside : [own, ...inside];
   };
   return visit(0, []).map(({ line }) => line);
 }
-const text = ({ what, state, menu }: Line) => what + state + menu;
+const text = ({ what, state, menu }: Line) => (what + state + menu).trim();
 
 /** Checks every commit with the native validator, then reads the last one. */
 export function read(commits: readonly Commit[]): Reading {

@@ -351,9 +351,12 @@ test("while the destination is chosen, every field waits", async () => {
   const choosing = await reading((s) => {
     s.run = { phase: "choosingDestination" };
   });
-  expect(changes(ready, choosing)).toContain(
-    '+ ProgressIndicator "Export in progress"',
-  );
+  expect(choosing.lines.slice(-4)).toEqual([
+    'ProgressIndicator "Export in progress"',
+    '"Queue"',
+    'Button "Add to Queue" disabled',
+    'Button "Export" disabled',
+  ]);
   expect(choosing.tabStops).toEqual(["Queue"]);
 });
 
@@ -364,14 +367,12 @@ test("a failed export keeps the settings in view and offers to try again", async
       message: "Reconnect the source and try again.",
     };
   });
-  expect(changes(ready, failed)).toEqual(
-    expect.arrayContaining([
-      "+ Status",
-      '+ "Reconnect the source and try again."',
-      '+ Button "Close"',
-      '+ Button "Try Again"',
-    ]),
-  );
+  expect(changes(ready, failed).filter((l) => l.startsWith("+"))).toEqual([
+    "+ Status",
+    '+ "Reconnect the source and try again."',
+    '+ Button "Close"',
+    '+ Button "Try Again"',
+  ]);
   expect(failed.tabStops).toEqual([
     "Close export",
     "Close",
@@ -394,6 +395,7 @@ const RUNNING = (progress: string[], cancel: string, value = "") => [
   'Group "Export actions"',
   'Button "Queue" off disabled (Show queue and history)',
   `ProgressIndicator "Export in progress"${value}`,
+  '"Queue"',
 ];
 test.each<[ExportSnapshot["run"], string[]]>([
   [{ phase: "preparing" }, RUNNING(["Preparing…"], '"Cancel"')],

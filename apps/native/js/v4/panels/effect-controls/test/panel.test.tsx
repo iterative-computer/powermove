@@ -83,6 +83,7 @@ test("a layer's effects in order, the open one with its parameter", () => {
     'Button "Remove Glow" (Remove Effect)',
     'Group "Glow"',
     'Button "Keyframe, Radius" (not animated)',
+    '"Radius"',
     'NumberInput "Radius" = "24 pixels"',
     ...effect("Film Grain", "2 of 2", ""),
     'Button "Add Effect…"',
@@ -136,11 +137,10 @@ test.each<[string, string, string[]]>([
     "error",
     "an effect that is not installed shows its value, read only",
     [
-      '+ "Not installed"',
+      '+ "Not installed" (Glow isn’t installed. The layer draws without it, and exports stop until it’s installed or removed.)',
       '~ Button "Reset Glow" disabled (Reset Effect)',
-      '- NumberInput "Radius"',
-      '+ Group "Radius"',
       '~ Button "Keyframe, Radius" disabled (not animated)',
+      '- NumberInput "Radius"',
       '+ "Radius, custom value, read only"',
       '+ "Custom value"',
     ],
@@ -155,6 +155,7 @@ test.each<[string, string, string[]]>([
       '+ Button "Expand Glow" closed',
       '- Group "Glow"',
       '- Button "Keyframe, Radius"',
+      '- "Radius"',
       '- NumberInput "Radius"',
     ],
   ],
@@ -172,11 +173,14 @@ test("on a locked layer everything can be read and nothing changed", async () =>
   expect(locked.tabStops).toEqual([]);
   // What a locked layer turns off is exactly what could be used before.
   const controls = /^(Button|CheckBox|NumberInput|List|ListItem) /;
-  expect(changes(usual, locked)).toEqual(
-    locked.lines
-      .filter((line) => controls.test(line))
-      .map((line) => `~ ${line}`),
-  );
+  const [button, ...rest] = locked.lines
+    .filter((line) => controls.test(line))
+    .map((line) => `~ ${line}`);
+  expect(changes(usual, locked)).toEqual([
+    button,
+    "+ (Locked layers can’t be edited.)",
+    ...rest,
+  ]);
   expect(
     locked.lines.filter((l) => controls.test(l) && !l.includes(" disabled")),
   ).toEqual([]);

@@ -21,9 +21,11 @@ async function show(arrange: (f: Fixture) => void | Promise<void> = () => {}) {
   const reading = read(commits);
   const { nodes } = root.inspect();
   const list = nodes.find((n) => n.props.id === ids.list)?.props.metadata;
+  // What the host starts a drag from.
+  const drags = JSON.stringify(commits).includes('"dragstart"');
   f.model.dispose();
   await root.dispose();
-  return { ...reading, list, size: nodes.length };
+  return { ...reading, nodes, list, drags };
 }
 const usual = await show();
 const DRAG =
@@ -230,8 +232,29 @@ test("60,000 effects draw only the rows in view", async () => {
   expect(now.lines.filter((line) => line.startsWith('"'))).toEqual(
     [29997, 29998, 29999, 30000, 30001, 30002].map((i) => `"Effect ${i}"`),
   );
-  expect(now.size).toBeLessThan(65);
+  expect(now.nodes.length).toBeLessThan(65);
   expect(now.list).toMatchObject({ rowCount: 60001, range: [29998, 30004] });
+});
+
+test("an effect that could not load cannot be dragged out", async () => {
+  expect(usual.drags).toBe(true);
+  expect((await show(only({ failed: true }))).drags).toBe(false);
+});
+
+test("a category's chevron leads its name and points the way it opens", async () => {
+  const closed = await show(({ model }) =>
+    model.toggle(model.rows()[0].key, false),
+  );
+  for (const [{ nodes }, symbol] of [
+    [usual, "chevron.down"],
+    [closed, "chevron.right"],
+  ] as const) {
+    const around = (id: number) => nodes.find((n) => n.children.includes(id))!;
+    const name = around(nodes.find((n) => n.text === "Blur & Sharpen")!.id);
+    const [first, second] = around(name.id).children;
+    expect(second).toBe(name.id);
+    expect(nodes.find((n) => n.id === first)!.props.attr).toEqual({ symbol });
+  }
 });
 
 test("an effect is dragged by its id and name; nothing can be dropped here", () => {

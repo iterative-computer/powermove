@@ -63,6 +63,7 @@ test("one text layer: who it is, how to align it, then its values", () => {
     ...distribute(" disabled"),
     'DisclosureTriangle "Transform" open',
     'Button "Keyframe, Opacity" = "not animated"',
+    '"Opacity"',
     'NumberInput "Opacity" = "100 percent"',
   ]);
   expect(usual.tabStops).toEqual([
@@ -114,8 +115,10 @@ test("with no layer selected it shows the composition", async () => {
     'Group "Properties"',
     'DisclosureTriangle "Composition" open',
     'Button "Keyframe, Width" = "not animated"',
+    '"Width"',
     'NumberInput "Width" = "100 percent"',
     'Button "Keyframe, Frame Rate" = "not animated"',
+    '"Frame Rate"',
     'NumberInput "Frame Rate" = "100 percent"',
     'ColorWell "Background" = "#F5F3EF"',
     '"Select a layer to edit its properties."',
@@ -137,7 +140,7 @@ test("several layers say how many, align to each other and can be spread out", a
       '- "Headline"',
       '- "· Text"',
       `+ Heading "${count} layers selected"`,
-      `+ "${count} Layers"`,
+      `+ "${count} Layers" (Headline)`,
       '+ "· Mixed"',
       ...changed([...align("selection"), ...distribute()]),
     ]);
@@ -152,6 +155,7 @@ test("a locked layer shows its values and changes nothing", async () => {
   });
   expect(changes(usual, locked)).toEqual([
     '~ Button "Add Effect" disabled',
+    "+ (Locked layers can’t be edited.)",
     ...changed(align("composition", " disabled")),
     '+ Group "Opacity" (Locked layers can’t be edited.)',
     '~ Button "Keyframe, Opacity" = "not animated" disabled',
@@ -177,6 +181,7 @@ test("an audio layer has nothing to align and takes no effects", async () => {
     '"· Audio"',
     'DisclosureTriangle "Transform" open',
     'Button "Keyframe, Opacity" = "not animated"',
+    '"Opacity"',
     'NumberInput "Opacity" = "100 percent"',
   ]);
 });
@@ -220,6 +225,7 @@ test.each<[string, (value: InspectorSnapshot, row: Row) => void, string[]]>([
     (value) => (value.sections[0].collapsed = true),
     [
       '- Button "Keyframe, Opacity"',
+      '- "Opacity"',
       '- NumberInput "Opacity"',
       '~ DisclosureTriangle "Transform" closed',
     ],
@@ -227,6 +233,16 @@ test.each<[string, (value: InspectorSnapshot, row: Row) => void, string[]]>([
   ["playback leaves the fields as they are", (v) => (v.playing = true), []],
 ])("%s", async (_, change, expected) => {
   expect(changes(usual, await show(change))).toEqual(expected);
+});
+
+test("an expression stands under the value it drives", async () => {
+  const { lines } = await show((_, row) => {
+    row.expression = { binding: binding("expr"), source: "t", error: null };
+  });
+  expect(lines.slice(-2)).toEqual([
+    'NumberInput "Opacity" = "100 percent"',
+    'TextInput "Expression for Opacity" = "t"',
+  ]);
 });
 
 test("pointing at a field, or focusing it, rewrites nothing: the system draws both", async () => {

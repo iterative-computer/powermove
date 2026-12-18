@@ -35,7 +35,7 @@ async function show(value: TimelineFrame) {
   const { nodes } = root.inspect();
   const props = (id: string) => nodes.find((n) => n.props.id === id)!.props;
   await root.dispose();
-  return { reading, props };
+  return { reading, props, nodes };
 }
 const usual = (await show(frame())).reading;
 const HEADLINE = [
@@ -115,7 +115,7 @@ test.each<[keyof typeof states, string[]]>([
       '+ Button "Previous Keyframe (⇧J)" disabled',
       '+ Button "Remove Keyframe" disabled',
       '+ Button "Next Keyframe (⇧K)"',
-      '+ "Opacity"',
+      '+ "Opacity" (opacity)',
       '+ NumberInput "Opacity" = "100 percent" disabled',
     ],
   ],
@@ -177,7 +177,7 @@ test.each<[keyof typeof states, string[]]>([
       '+ Button "Previous Keyframe (⇧J)"',
       '+ Button "Remove Keyframe"',
       '+ Button "Next Keyframe (⇧K)"',
-      '+ "Scale"',
+      '+ "Scale" (scale)',
       '+ "Scale x, 100"',
       '+ "100"',
       '+ "Scale y, 100"',
@@ -189,6 +189,21 @@ test.each<[keyof typeof states, string[]]>([
   expect(changes(usual, (await show(states[state]())).reading)).toEqual(
     expected,
   );
+});
+
+test("the head's own controls come before Snapping; a track's name after its chevron's place", async () => {
+  const graph = (await show(states["graph-empty"]())).reading.lines;
+  expect(graph[graph.indexOf('Button "Graph Options"') + 1]).toBe(
+    'Button "Snapping" on',
+  );
+  const { nodes } = await show(states.tracks());
+  const around = (id: number) => nodes.find((n) => n.children.includes(id))!;
+  const name = around(nodes.find((n) => n.text === "A1")!.id);
+  const [place, next] = around(name.id).children;
+  expect(next).toBe(name.id);
+  expect(nodes.find((n) => n.id === place)!.props.style).toMatchObject({
+    width: { token: "metrics.hit" },
+  });
 });
 
 // These read the same; the difference is what the native side draws from.

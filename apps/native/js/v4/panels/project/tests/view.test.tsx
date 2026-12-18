@@ -839,6 +839,12 @@ test("the header chooses list or grid; the grid's rows are a column wide each", 
     );
   await render("list");
   expect(find(root, "List").props["aria-checked"]).toBe(true);
+  // In a list each row leads with its thumbnail; its name stands beside it.
+  const said = (id: number): string => {
+    const node = root.inspect().nodes.find((n) => n.id === id)!;
+    return node.text + node.children.map(said).join("");
+  };
+  expect(card(root, "a").children.map(said)).toEqual(["", "a.mov", "0:12"]);
   expect(find(root, "Grid").props["aria-checked"]).toBe(false);
   await event(root, find(root, "Grid").id, "click");
   expect(chosen).toEqual(["grid"]);
