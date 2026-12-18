@@ -167,7 +167,8 @@ pub const fn code_max(bits: u8) -> u32 {
 }
 
 /// A full-range code to its unit value, exactly `code / (2ⁿ − 1)`.
-pub fn code_to_unit(code: u32, bits: u8) -> f64 {
+#[cfg(test)]
+fn code_to_unit(code: u32, bits: u8) -> f64 {
     code as f64 / code_max(bits) as f64
 }
 

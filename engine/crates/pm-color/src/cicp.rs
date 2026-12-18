@@ -7,8 +7,7 @@
 //! the draft contract still carries is refused here rather than written.
 
 use pm_protocol::color::{
-    Cicp, ColorDescription, MatrixCoefficients, OutputColor, Primaries, QuickTimeTag, Range,
-    Transfer,
+    Cicp, MatrixCoefficients, OutputColor, Primaries, QuickTimeTag, Transfer,
 };
 
 /// The tag amendment 7 chose for "Rec.709 (QuickTime and Safari)".
@@ -124,21 +123,10 @@ pub fn matrix_code(matrix: MatrixCoefficients) -> u8 {
     }
 }
 
-/// The CICP of a source description, for diagnostics and pass-through
-/// checks against an output's tag.
-pub fn of_description(desc: &ColorDescription) -> Cicp {
-    Cicp {
-        primaries: desc.primaries.h273(),
-        transfer: transfer_code(desc.transfer),
-        matrix: matrix_code(desc.matrix),
-        full_range: desc.range == Range::Full,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_protocol::color::ViewerColorSpace;
+    use pm_protocol::color::{ColorDescription, Range, ViewerColorSpace};
 
     fn tuple(c: Cicp) -> (u8, u8, u8, bool) {
         (c.primaries, c.transfer, c.matrix, c.full_range)
@@ -182,6 +170,14 @@ mod tests {
         assert_eq!(matrix_code(MatrixCoefficients::Bt2020Cl), 10);
         assert_eq!(matrix(2), None);
         let d = ColorDescription::SRGB_RGBA8;
-        assert_eq!(tuple(of_description(&d)), (1, 13, 0, true));
+        assert_eq!(
+            (
+                d.primaries.h273(),
+                transfer_code(d.transfer),
+                matrix_code(d.matrix),
+                d.range == Range::Full,
+            ),
+            (1, 13, 0, true)
+        );
     }
 }

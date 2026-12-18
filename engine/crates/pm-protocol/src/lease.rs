@@ -116,96 +116,12 @@ impl Validate for Lease {
     }
 }
 
-/// Host-side view of one engine's lease: tracks epochs and checks that
-/// acknowledgements fit.
-#[derive(Debug, Clone)]
-pub struct LeaseLedger {
-    current: Lease,
-    acknowledged: Option<Seq>,
-}
-
-/// A usage report the host must act on.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum LeaseError {
-    #[error("usage for epoch {got} but the current epoch is {current}")]
-    StaleEpoch { got: Seq, current: Seq },
-    #[error("acknowledged epoch {epoch} with {used} bytes over a {granted}-byte lease")]
-    AckOverLease {
-        epoch: Seq,
-        used: ByteSize,
-        granted: ByteSize,
-    },
-    #[error("lease epochs must increase ({previous} then {next})")]
-    EpochNotIncreasing { previous: Seq, next: Seq },
-}
-
-impl LeaseLedger {
-    pub fn new(initial: Lease) -> Self {
-        Self {
-            current: initial,
-            acknowledged: None,
-        }
-    }
-
-    pub fn current(&self) -> &Lease {
-        &self.current
-    }
-
-    pub fn is_acknowledged(&self) -> bool {
-        self.acknowledged == Some(self.current.epoch)
-    }
-
-    /// Replaces the lease with a newer epoch.
-    pub fn grant(&mut self, next: Lease) -> Result<(), LeaseError> {
-        if next.epoch <= self.current.epoch {
-            return Err(LeaseError::EpochNotIncreasing {
-                previous: self.current.epoch,
-                next: next.epoch,
-            });
-        }
-        self.current = next;
-        Ok(())
-    }
-
-    /// Applies a usage report. Reports for older epochs are stale; an
-    /// acknowledgement must fit the lease.
-    pub fn report(&mut self, usage: &LeaseUsage) -> Result<(), LeaseError> {
-        if usage.epoch != self.current.epoch {
-            return Err(LeaseError::StaleEpoch {
-                got: usage.epoch,
-                current: self.current.epoch,
-            });
-        }
-        if usage.ack {
-            if usage.total > self.current.bytes {
-                return Err(LeaseError::AckOverLease {
-                    epoch: usage.epoch,
-                    used: usage.total,
-                    granted: self.current.bytes,
-                });
-            }
-            self.acknowledged = Some(usage.epoch);
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn bytes(n: u64) -> ByteSize {
         ByteSize::new(n).unwrap()
-    }
-
-    fn lease(epoch: u64, size: u64) -> Lease {
-        Lease {
-            process: EngineProcess::Job,
-            epoch: Seq::new(epoch).unwrap(),
-            bytes: bytes(size),
-            reason: LeaseReason::Initial,
-            ack_deadline_ms: 500,
-        }
     }
 
     fn usage(epoch: u64, frame_cache: u64, ack: bool) -> LeaseUsage {
@@ -234,34 +150,5 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(overflow.total(), None);
-    }
-
-    #[test]
-    fn shrink_is_acknowledged_only_when_usage_fits() {
-        let mut ledger = LeaseLedger::new(lease(1, 1000));
-        ledger.report(&usage(1, 800, true)).unwrap();
-        assert!(ledger.is_acknowledged());
-        ledger
-            .grant(Lease {
-                reason: LeaseReason::PlaybackStarted,
-                ..lease(2, 500)
-            })
-            .unwrap();
-        assert!(!ledger.is_acknowledged());
-        assert!(matches!(
-            ledger.report(&usage(1, 400, true)),
-            Err(LeaseError::StaleEpoch { .. })
-        ));
-        assert!(matches!(
-            ledger.report(&usage(2, 800, true)),
-            Err(LeaseError::AckOverLease { .. })
-        ));
-        ledger.report(&usage(2, 800, false)).unwrap();
-        ledger.report(&usage(2, 450, true)).unwrap();
-        assert!(ledger.is_acknowledged());
-        assert!(matches!(
-            ledger.grant(lease(2, 900)),
-            Err(LeaseError::EpochNotIncreasing { .. })
-        ));
     }
 }
