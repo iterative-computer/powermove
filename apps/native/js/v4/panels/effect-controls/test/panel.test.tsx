@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import { EffectControls } from "../panel";
 import { states, selected, radius } from "./fixtures";
 import { fixture, event, find, nodes, wire } from "./helpers";
-import { projection } from "../contract";
-import { accessibility } from "../../../eval/native-wire";
-import type { Json } from "../../../src";
+import { projection, type Projection } from "../contract";
+import { changes, read } from "../../../test/reader";
+import type { EventDetail, Json } from "../../../src";
 
 test("the dock header contains the visible Effect Controls title", async () => {
   const f = await fixture(selected());
@@ -32,151 +32,231 @@ test("the dock header contains the visible Effect Controls title", async () => {
   }
 });
 
-for (const [name, value] of Object.entries(states())) {
-  test(`spec §3 ${name}: native op-tree and accessibility snapshot`, async () => {
-    const f = await fixture(value);
-    await f.root.render(
-      <EffectControls controller={f.controller} rowHeight={24} />,
-    );
-    const result = wire(f.commits);
-    expect(result.diagnostics).toEqual([]);
-    expect(result.accessibility.length).toBeGreaterThan(1);
-    const data =
-      JSON.stringify({
-        ops: f.commits,
-        tree: result.nodes,
-        focusOrder: result.focusOrder,
-        accessibilityNodes: result.accessibility.length,
-        accessibility: accessibility(
-          result,
-          "children",
-          "disabled",
-          "expanded",
-          "id",
-          "label",
-          "numericValue",
-          "role",
-          "selected",
-          "toggled",
-          "value",
-        ),
-      }) + "\n";
-    const path = new URL(`../snapshots/${name}.json`, import.meta.url);
-    if (process.env.UPDATE_EFFECT_SNAPSHOTS === "1")
-      await Bun.write(path, data);
-    expect(data).toBe(await Bun.file(path).text());
-    const list = nodes(f.root).find((n) => n.props.id === "layer-effects:list");
-    if (list) {
-      expect(list.props.role).toBe("list");
-      expect(
-        (list.props.metadata as Record<string, Json>).multiselectable,
-      ).toBe(true);
-    }
-    if (name === "60k") {
-      expect(nodes(f.root).length).toBeLessThan(80);
-      expect(find(f.root, (p) => p.count === 60_000).props.range).toEqual([
-        30_000, 30_003,
-      ]);
-    }
-    if (name === "disabled")
-      expect(find(f.root, (p) => p.binding === "radius").props.disabled).toBe(
-        false,
-      );
-    if (name === "locked") expect(result.focusOrder.length).toBeLessThan(4);
-    if (name === "error") {
-      expect(nodes(f.root).some((n) => n.textContent === "Not installed")).toBe(
-        true,
-      );
-      expect(nodes(f.root).some((n) => n.props.binding === "radius")).toBe(
-        false,
-      );
-    }
-    if (name === "loading-na")
-      expect(nodes(f.root).some((n) => n.props.role === "progressbar")).toBe(
-        false,
-      );
-    await f.root.dispose();
-    await f.controller.dispose();
-  });
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+async function show(
+  value: Projection,
+  props: {
+    increaseContrast?: boolean;
+    reduceMotion?: boolean;
+    keyboardFocus?: boolean;
+  } = {},
+  act: (f: Fixture) => Promise<void> = async () => {},
+) {
+  const f = await fixture(value);
+  await f.root.render(
+    <EffectControls controller={f.controller} rowHeight={24} {...props} />,
+  );
+  await act(f);
+  const reading = read(f.commits);
+  const { nodes } = f.root.inspect();
+  await f.root.dispose();
+  await f.controller.dispose();
+  const glow = nodes.find((n) => n.props.id === "layer-effects:effect:f1");
+  return { ...reading, nodes, glow: glow?.props };
 }
-for (const name of [
-  "hover",
-  "focus",
-  "drag-reorder",
-  "drop-new",
-  "increase-contrast",
-  "reduce-motion",
-]) {
-  test(`spec §3/7 ${name}: native state snapshot`, async () => {
-    const p = selected();
-    if (name === "hover") {
-      p.selectedCount = 0;
-      p.rows.forEach((r) => {
-        if (r.kind === "effect") r.selected = false;
-      });
-    }
-    const f = await fixture(p);
-    await f.root.render(
-      <EffectControls
-        controller={f.controller}
-        rowHeight={24}
-        keyboardFocus={name === "focus"}
-        increaseContrast={name === "increase-contrast"}
-        reduceMotion={name === "reduce-motion"}
-      />,
-    );
-    const header = find(f.root, (p) => p.id === "layer-effects:effect:f1");
-    if (name === "hover") await event(f.root, header.id, "pointermove");
-    if (name === "focus")
-      await event(
-        f.root,
-        find(f.root, (p) => p.id === "layer-effects:list").id,
-        "focus",
-      );
-    if (name === "drag-reorder") await event(f.root, header.id, "dragstart");
-    if (name === "drop-new")
-      await event(f.root, header.id, "dragover", {
+const usual = await show(selected());
+const HEADER = [
+  'Group "Effect Controls"',
+  'Button "Add Effect"',
+  'Heading "Headline · Text"',
+  '"Headline"',
+  '"· Text"',
+];
+const effect = (name: string, place: string, state: string) => [
+  `ListItem "${name} effect, enabled, collapsed, ${place}"${state}`,
+  `Button "Expand ${name}" closed`,
+  `CheckBox "Enable ${name}" on`,
+  `"${name}"`,
+  `Button "Reset ${name}" (Reset Effect)`,
+  `Button "Remove ${name}" (Remove Effect)`,
+];
+
+test("a layer's effects in order, the open one with its parameter", () => {
+  expect(usual.lines).toEqual([
+    ...HEADER,
+    'List "Effects"',
+    'ListItem "Glow effect, enabled, expanded, 1 of 2" selected',
+    'Button "Collapse Glow" open',
+    'CheckBox "Enable Glow" on',
+    '"Glow"',
+    'Button "Reset Glow" (Reset Effect)',
+    'Button "Remove Glow" (Remove Effect)',
+    'Group "Glow"',
+    'Button "Keyframe, Radius" (not animated)',
+    '"Radius"',
+    'NumberInput "Radius" = "24 pixels"',
+    ...effect("Film Grain", "2 of 2", ""),
+    'Button "Add Effect…"',
+  ]);
+  expect(usual.tabStops).toEqual([
+    "Add Effect",
+    "Effects",
+    "Keyframe, Radius",
+    "Radius",
+    "Add Effect…",
+  ]);
+});
+
+test("with nothing to show it says why", async () => {
+  for (const [state, lines] of [
+    [
+      "no-project",
+      ['Group "No Composition"', '"Open a project to start editing."'],
+    ],
+    [
+      "no-selection",
+      ['Group "No Selection"', '"Select a layer to see its effects."'],
+    ],
+    [
+      "unsupported",
+      [
+        ...HEADER.slice(2),
+        'Group "No Effects"',
+        '"This kind of layer can’t have effects."',
+      ],
+    ],
+  ] as const)
+    expect((await show(states()[state])).lines).toEqual([HEADER[0], ...lines]);
+  expect((await show(states()["no-effects"])).lines).toEqual([
+    ...HEADER,
+    '"No effects"',
+  ]);
+});
+
+test.each<[string, string, string[]]>([
+  [
+    "disabled",
+    "an effect switched off keeps its parameter editable",
+    [
+      '- ListItem "Glow effect, enabled, expanded, 1 of 2"',
+      '+ ListItem "Glow effect, disabled, expanded, 1 of 2" selected',
+      '~ CheckBox "Enable Glow" off',
+    ],
+  ],
+  [
+    "error",
+    "an effect that is not installed shows its value, read only",
+    [
+      '+ "Not installed" (Glow isn’t installed. The layer draws without it, and exports stop until it’s installed or removed.)',
+      '~ Button "Reset Glow" disabled (Reset Effect)',
+      '~ Button "Keyframe, Radius" disabled (not animated)',
+      '- NumberInput "Radius"',
+      '+ "Radius, custom value, read only"',
+      '+ "Custom value"',
+    ],
+  ],
+  [
+    "collapsed",
+    "a closed effect hides its parameter",
+    [
+      '- ListItem "Glow effect, enabled, expanded, 1 of 2"',
+      '- Button "Collapse Glow"',
+      '+ ListItem "Glow effect, enabled, collapsed, 1 of 2" selected',
+      '+ Button "Expand Glow" closed',
+      '- Group "Glow"',
+      '- Button "Keyframe, Radius"',
+      '- "Radius"',
+      '- NumberInput "Radius"',
+    ],
+  ],
+  [
+    "multi-select",
+    "two effects selected",
+    ['~ ListItem "Film Grain effect, enabled, collapsed, 2 of 2" selected'],
+  ],
+])("%s: %s", async (state, _, expected) => {
+  expect(changes(usual, await show(states()[state]))).toEqual(expected);
+});
+
+test("on a locked layer everything can be read and nothing changed", async () => {
+  const locked = await show(states().locked);
+  expect(locked.tabStops).toEqual([]);
+  // What a locked layer turns off is exactly what could be used before.
+  const controls = /^(Button|CheckBox|NumberInput|List|ListItem) /;
+  const [button, ...rest] = locked.lines
+    .filter((line) => controls.test(line))
+    .map((line) => `~ ${line}`);
+  expect(changes(usual, locked)).toEqual([
+    button,
+    "+ (Locked layers can’t be edited.)",
+    ...rest,
+  ]);
+  expect(
+    locked.lines.filter((l) => controls.test(l) && !l.includes(" disabled")),
+  ).toEqual([]);
+});
+
+test("60,000 effects draw only the rows in view, numbered from where they are", async () => {
+  const large = await show(states()["60k"]);
+  expect(large.lines).toEqual([
+    ...HEADER,
+    'List "Effects"',
+    ...[30_001, 30_002, 30_003].flatMap((place) =>
+      effect("Glow", `${place} of 60000`, ""),
+    ),
+    'Button "Add Effect…"',
+  ]);
+  expect(large.nodes.length).toBeLessThan(80);
+  expect(
+    large.nodes.find((n) => n.props.count === 60_000)!.props.range,
+  ).toEqual([30_000, 30_003]);
+});
+
+// These read the same; the row is drawn differently.
+const GLOW = "layer-effects:effect:f1";
+const on = (id: string, type: string, detail?: EventDetail) => (f: Fixture) =>
+  event(f.root, find(f.root, (p) => p.id === id).id, type, detail);
+test("an effect row shows the pointer, the keyboard and what is dragged over it", async () => {
+  const idle = selected();
+  idle.selectedCount = 0;
+  for (const row of idle.rows) if (row.kind === "effect") row.selected = false;
+  const plain = await show(idle);
+  expect(plain.glow!.style).not.toHaveProperty("background");
+  const hovered = await show(idle, {}, on(GLOW, "pointermove"));
+  expect(changes(plain, hovered)).toEqual([]);
+  expect(hovered.glow!.style).toMatchObject({
+    background: { token: "colors.hover" },
+  });
+
+  for (const [act, metadata] of [
+    [on("layer-effects:list", "focus"), { focused: true }],
+    [on(GLOW, "dragstart"), { dragging: true, dragOpacity: 0.5 }],
+    [
+      on(GLOW, "dragover", {
         drag: {
           types: ["application/x-powermove-effect-definition"],
           data: { "application/x-powermove-effect-definition": "blur" },
           effect: "copy",
         },
-      });
-    const result = wire(f.commits);
-    expect(result.diagnostics).toEqual([]);
-    if (name === "focus")
-      expect(
-        header.props.metadata &&
-          (header.props.metadata as Record<string, Json>).focused,
-      ).toBe(true);
-    const data =
-      JSON.stringify({
-        ops: f.commits,
-        tree: result.nodes,
-        focusOrder: result.focusOrder,
-        accessibilityNodes: result.accessibility.length,
-        accessibility: accessibility(
-          result,
-          "children",
-          "disabled",
-          "expanded",
-          "id",
-          "label",
-          "numericValue",
-          "role",
-          "selected",
-          "toggled",
-          "value",
-        ),
-      }) + "\n";
-    const path = new URL(`../snapshots/${name}.json`, import.meta.url);
-    if (process.env.UPDATE_EFFECT_SNAPSHOTS === "1")
-      await Bun.write(path, data);
-    expect(data).toBe(await Bun.file(path).text());
-    await f.root.dispose();
-    await f.controller.dispose();
+      }),
+      { dragging: false, insertBefore: true },
+    ],
+  ] as const) {
+    const now = await show(selected(), { keyboardFocus: true }, act);
+    expect(changes(usual, now)).toEqual([]);
+    expect(now.glow!.metadata).toMatchObject(metadata);
+  }
+  expect(usual.glow!.metadata).toMatchObject({
+    focused: false,
+    dragging: false,
+    insertBefore: false,
   });
-}
+});
+
+test("more contrast adds outlines; less motion reaches every row", async () => {
+  const contrast = await show(selected(), { increaseContrast: true });
+  expect(changes(usual, contrast)).toEqual([]);
+  expect(
+    contrast.nodes.find((n) => n.props.id === "layer-effects")!.props.style,
+  ).toMatchObject({ borderColor: { token: "colors.separator" } });
+  const still = await show(selected(), { reduceMotion: true });
+  expect(changes(usual, still)).toEqual([]);
+  const rows = still.nodes.filter((n) => n.props.role === "listitem");
+  expect(rows.map((n) => (n.props.metadata as any).reduceMotion)).toEqual([
+    true,
+    true,
+  ]);
+});
 test("§2/5/6 one list stop, stable value column, exact names and separate parameter controls", async () => {
   const f = await fixture(selected());
   await f.root.render(

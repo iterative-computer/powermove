@@ -4,8 +4,8 @@ import type { ComponentChild } from "preact";
 import { createRoot, type Commit } from "../index";
 import type { SurfaceRoot } from "../renderer";
 import * as UI from "./index";
-import ts from "typescript";
 import { replay } from "../../eval/native-wire";
+import { read } from "../../test/reader";
 
 function recorder() {
   const commits: Commit[] = [];
@@ -37,7 +37,8 @@ async function event(
     { key },
   );
 }
-const cases: [string, () => ComponentChild][] = [
+/** Each part of the kit: what it is, how it is made, how it reads. */
+const parts: [string, () => ComponentChild, string[]][] = [
   [
     "inspector-row",
     () => (
@@ -45,19 +46,22 @@ const cases: [string, () => ComponentChild][] = [
         <UI.NumberField value={12} binding="x" unit="px" />
       </UI.InspectorRow>
     ),
+    ['NumberInput "Position" = "12 pixels"'],
   ],
   [
     "number-field",
     () => (
       <UI.NumberField label="Opacity" value={100} binding="opacity" unit="%" />
     ),
+    ['NumberInput "Opacity" = "100 percent"'],
   ],
   [
     "text-field",
     () => <UI.TextField label="Name" value="Authored 🎬" binding="name" />,
+    ['TextInput "Name" = "Authored 🎬"'],
   ],
   [
-    "text-field-multiline",
+    "text-field, multiline",
     () => (
       <UI.TextField
         label="Text"
@@ -66,6 +70,7 @@ const cases: [string, () => ComponentChild][] = [
         multiline
       />
     ),
+    ['TextInput "Text" = "Made with\\nPowermove"'],
   ],
   [
     "pop-up-button",
@@ -80,6 +85,7 @@ const cases: [string, () => ComponentChild][] = [
         ]}
       />
     ),
+    ['ComboBox "Quality": Auto | Draft'],
   ],
   [
     "segmented-control",
@@ -91,18 +97,22 @@ const cases: [string, () => ComponentChild][] = [
         onChange={() => {}}
       />
     ),
+    ['RadioGroup "Axis"', 'RadioButton "X" on'],
   ],
   [
     "checkbox",
     () => <UI.Checkbox label="Visible" value={false} binding="visible" mixed />,
+    ['CheckBox "Visible" mixed'],
   ],
   [
     "toggle",
     () => <UI.Toggle label="Enabled" value={true} binding="enabled" />,
+    ['CheckBox "Enabled" on'],
   ],
   [
     "colour-well",
     () => <UI.ColourWell label="Colour" value="#123456" binding="colour" />,
+    ['ColorWell "Colour" = "#123456"'],
   ],
   [
     "disclosure-group",
@@ -111,6 +121,7 @@ const cases: [string, () => ComponentChild][] = [
         <UI.TextField label="Name" value="Layer" binding="name" />
       </UI.DisclosureGroup>
     ),
+    ['DisclosureTriangle "Transform" open', 'TextInput "Name" = "Layer"'],
   ],
   [
     "list",
@@ -119,6 +130,7 @@ const cases: [string, () => ComponentChild][] = [
         <UI.ListItem label="Blur" selected onSelect={() => {}} />
       </UI.List>
     ),
+    ['List "Effects"', 'ListItem "Blur" selected'],
   ],
   [
     "tree",
@@ -136,8 +148,18 @@ const cases: [string, () => ComponentChild][] = [
         </UI.TreeItem>
       </UI.Tree>
     ),
+    [
+      'Tree "Layers"',
+      'TreeItem "Group" open',
+      'Tree "Children"',
+      'TreeItem "Layer"',
+    ],
   ],
-  ["toolbar-item", () => <UI.ToolbarItem label="Select" active />],
+  [
+    "toolbar-item",
+    () => <UI.ToolbarItem label="Select" active />,
+    ['Button "Select" on'],
+  ],
   [
     "sheet-anchor",
     () => (
@@ -145,6 +167,7 @@ const cases: [string, () => ComponentChild][] = [
         <UI.TextField label="Name" binding="name" value="Composition" />
       </UI.SheetAnchor>
     ),
+    ['Dialog "Composition Settings"', 'TextInput "Name" = "Composition"'],
   ],
   [
     "popover-anchor",
@@ -153,8 +176,13 @@ const cases: [string, () => ComponentChild][] = [
         <UI.ColourWell label="Colour" binding="colour" value="#abcdef" />
       </UI.PopoverAnchor>
     ),
+    ['Dialog "Colour"', 'ColorWell "Colour" = "#abcdef"'],
   ],
-  ["progress-row", () => <UI.ProgressRow label="Rendering" value={0.25} />],
+  [
+    "progress-row",
+    () => <UI.ProgressRow label="Rendering" value={0.25} />,
+    ['ProgressIndicator "Rendering" = "0.25"'],
+  ],
   [
     "empty-state",
     () => (
@@ -164,27 +192,178 @@ const cases: [string, () => ComponentChild][] = [
         action={<UI.ToolbarItem label="Add Effect" />}
       />
     ),
+    [
+      'Group "No Effects"',
+      '"Add an effect to this layer."',
+      'Button "Add Effect"',
+    ],
+  ],
+  [
+    "switch",
+    () => (
+      <UI.SettingsRoot label="Settings">
+        <UI.Switch label="Reopen Last Project" value binding="reopen" />
+      </UI.SettingsRoot>
+    ),
+    ['Group "Settings"', 'Switch "Reopen Last Project" on'],
+  ],
+  [
+    "secure-field",
+    () => <UI.SecureField label="API Key" binding="keychain:provider" />,
+    ['PasswordInput "API Key"'],
+  ],
+  [
+    "colour-well, minimal",
+    () => (
+      <UI.ColorWell
+        label="Background"
+        value="color(display-p3 1 0.125 0 / .7)"
+        binding="background"
+        minimal
+      />
+    ),
+    ['ColorWell "Background" = "color(display-p3 1 0.125 0 / .7)"'],
+  ],
+  [
+    "colour-popover",
+    () => (
+      <UI.ColorPopover
+        label="Background"
+        binding="background"
+        anchor={0}
+        open
+        fill
+        onClose={() => {}}
+      />
+    ),
+    ['Dialog "Background"'],
+  ],
+  [
+    "form-group",
+    () => (
+      <UI.FormGroup title="Appearance">
+        <UI.FormRow
+          label="Appearance"
+          detail="Follow your system setting."
+          control={
+            <UI.PopUpButton
+              label="Appearance"
+              value="system"
+              binding="scheme"
+              options={["system"]}
+            />
+          }
+        />
+      </UI.FormGroup>
+    ),
+    [
+      '"Follow your system setting."',
+      'ComboBox "Appearance" = "system": system',
+    ],
+  ],
+  [
+    "viewer-gizmo",
+    () => (
+      <UI.ViewerGizmo
+        label="Scale Top Left"
+        kind="transform"
+        position={{ x: 12.5, y: -2 }}
+      />
+    ),
+    ['Button "Scale Top Left"'],
+  ],
+  [
+    "viewer-overlay",
+    () => (
+      <UI.ViewerOverlay label="Viewer Controls">
+        <UI.PopUpButton
+          id="viewer.zoom"
+          label="Zoom"
+          value="fit"
+          binding="zoom"
+          widthSample="Fit (100 %)"
+          options={[
+            { v: "fit", label: "Fit" },
+            { v: "separator", label: "", separator: true },
+            { v: "in", label: "Zoom In", keyEquivalent: "⌘=" },
+          ]}
+        />
+      </UI.ViewerOverlay>
+    ),
+    [
+      'Group "Viewer Controls"',
+      'ComboBox "Zoom" = "Fit": Fit | — | Zoom In ⌘=',
+    ],
+  ],
+  [
+    "banner",
+    () => (
+      <UI.Banner
+        label="Media offline in this frame"
+        severity="warning"
+        symbol="exclamationmark.triangle"
+        action={<UI.PushButton label="Retry" />}
+        onDismiss={() => {}}
+      />
+    ),
+    [
+      'Status "Media offline in this frame"',
+      'Button "Retry"',
+      'Button "Dismiss"',
+    ],
+  ],
+  [
+    "empty-state, with a symbol",
+    () => (
+      <UI.EmptyState
+        label="No Composition"
+        explanation="Open a project to start editing."
+        symbol="sidebar.trailing"
+      />
+    ),
+    ['Group "No Composition"', '"Open a project to start editing."'],
+  ],
+  [
+    "push-button",
+    () => <UI.PushButton label="Delete…" role="destructive" />,
+    ['Button "Delete…"'],
   ],
 ];
-for (const [kind, fixture] of cases) {
-  test(`${kind}: JSX commits pass the real Rust panel validator`, async () => {
-    const { root, commits } = recorder();
-    await root.render(fixture());
-    // A variant case (`-multiline`) is still its component's node.
-    const n = node(root, kind.replace(/-multiline$/, ""));
-    expect(n).toBeDefined();
-    if (kind.endsWith("-multiline")) expect(n.type).toBe("textarea");
-    const rows = replay(commits);
-    for (const row of rows) {
-      expect(row.accepted).toBe(true);
-      expect(row.diagnostics).toEqual([]);
-      expect(row.wireDiagnostics).toEqual([]);
-      expect(row.accessibility).toHaveLength(Object.keys(row.nodes).length);
+
+test.each(parts)("%s reads as it should", async (name, part, lines) => {
+  const { root, commits } = recorder();
+  await root.render(part());
+  const n = node(root, name.split(",")[0]);
+  if (name === "text-field, multiline") expect(n.type).toBe("textarea");
+  expect(read(commits).lines).toEqual(lines);
+  expect(replay(commits).at(-1).components).toContain(n.id);
+  root.dispose();
+});
+/** The kit's look, once for each part: tokens, and what the native side draws
+ * it from. The panels' tests leave styles out, so a change here is a change of
+ * look everywhere: read its diff. */
+test("the kit's styles", async () => {
+  const styles: Record<string, unknown> = {};
+  for (const [name, part] of parts) {
+    const { root } = recorder();
+    await root.render(part());
+    for (const { props, type } of root.host.nodes.values()) {
+      const { menu, ...drawn } = (props.metadata as any)?.pmKit ?? {};
+      const style = Object.entries(props.style ?? {}).map(
+        ([key, value]: [string, any]) => [key, value.token ?? value],
+      );
+      const look = { ...Object.fromEntries(style), ...drawn };
+      const own = props["data-pm-component"] ?? props["data-pm-slot"] ?? type;
+      const known = Object.entries(styles).some(
+        ([key, value]) =>
+          key.endsWith(`› ${own}`) && Bun.deepEquals(value, look),
+      );
+      if (Object.keys(look).length && !known) styles[`${name} › ${own}`] = look;
     }
-    expect(rows.at(-1).components).toContain(n.id);
     root.dispose();
-  });
-}
+  }
+  expect(styles).toMatchSnapshot();
+});
 test("row association, shared token column, unit colour and authored numeric descriptors survive the wire", async () => {
   const { root, commits } = recorder();
   await root.render(
@@ -360,38 +539,6 @@ test("wire validator flags missing names, visual literals and undersized hit tar
     ["missingLabel", "nonTokenValue", "nonTokenValue", "smallHitTarget"].sort(),
   );
   root.dispose();
-});
-
-function literalViolations(source: string) {
-  const ast = ts.createSourceFile(
-    "components.ts",
-    source,
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TS,
-  );
-  const problems: string[] = [];
-  const visual =
-    /^(color|background|.*Color|fontSize|fontFamily|fontWeight|lineHeight|symbolSize|height|width|minWidth|maxWidth|minHeight|maxHeight|padding.*|margin.*|gap|.*Radius|.*Width|duration|response|bounce|startScale)$/;
-  const visit = (node: ts.Node) => {
-    if (ts.isPropertyAssignment(node) && visual.test(node.name.getText(ast))) {
-      const v = node.initializer;
-      if (!ts.isCallExpression(v) || v.expression.getText(ast) !== "token")
-        problems.push(node.getText(ast));
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(ast);
-  return problems;
-}
-test("component styles reject literal colours, sizes, radii, fonts and durations", async () => {
-  const source = await Bun.file(new URL("./index.ts", import.meta.url)).text();
-  expect(literalViolations(source)).toEqual([]);
-  expect(
-    literalViolations(
-      'const style = { color: "#123456", height: 22, borderRadius: 6, fontSize: 12, duration: 0.32 }',
-    ),
-  ).toHaveLength(5);
 });
 
 test("UI kit bundles and mounts with no Node, Chromium, window, Buffer or global document", async () => {

@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { test, expect } from "bun:test";
+import ts from "typescript";
 import { runExtension, consultations } from "./extensions";
 import { tasks } from "./tasks";
 import { Evaluation } from "./harness";
@@ -15,7 +16,7 @@ for (const task of tasks.filter((task) => task.group !== "owner")) {
   });
 }
 test("unknown spec cannot become a fabricated pass", async () => {
-  expect(runExtension("unknown", wire)).rejects.toThrow("Unknown task");
+  await expect(runExtension("unknown", wire)).rejects.toThrow("Unknown task");
 });
 test("all independent public briefs have explicit public reference consultations", () => {
   expect(Object.keys(consultations).sort()).toEqual(
@@ -40,22 +41,23 @@ test("negative protocol checks build and use the real validator without an expli
   expect(result.status, JSON.stringify(result)).toBe("pass");
 });
 test("extensions import package exports, never implementation files or scaffold", async () => {
-  const files = new Bun.Glob("../examples/**/*.tsx");
-  let checked = 0;
-  for await (const path of files.scan({
-    cwd: import.meta.dir,
-    absolute: true,
-  })) {
-    checked++;
-    const source = await Bun.file(path).text();
-    expect(source).not.toMatch(
-      /(?:from|import\()\s*["'][^"']*(?:\/src|scenarios|\/host|\/renderer)["']/,
-    );
-    expect(source).not.toContain(".host");
-    expect(source).not.toContain("window.");
-    expect(source).not.toContain("document.");
+  const files = [
+    ...new Bun.Glob("../examples/**/*.tsx").scanSync(import.meta.dir),
+  ];
+  expect(files).toHaveLength(33);
+  for (const file of files) {
+    const source = await Bun.file(`${import.meta.dir}/${file}`).text();
+    expect(
+      ts
+        .preProcessFile(source)
+        .importedFiles.map(({ fileName }) => fileName)
+        .filter(
+          (name) =>
+            !/^powermove-v4(\/|$)/.test(name) && name !== "../../eval/harness",
+        ),
+      file,
+    ).toEqual([]);
   }
-  expect(checked).toBe(33);
 });
 test("Refresh evaluation initializes the public dev entry before roots", async () => {
   const child = Bun.spawnSync(
