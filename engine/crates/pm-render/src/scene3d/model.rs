@@ -225,12 +225,6 @@ impl Material3d {
             ext: None,
         }
     }
-
-    /// `material.visible` is never turned off by the runtime; a material
-    /// draws unless the pass hides it.
-    pub fn is_transparent(&self) -> bool {
-        self.transparent
-    }
 }
 
 /// A mesh's material. Material slots and mesh groups are document fields

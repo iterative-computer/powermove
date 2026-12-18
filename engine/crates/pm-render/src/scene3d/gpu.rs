@@ -28,9 +28,6 @@ type StillMapLoader<'a> = dyn FnMut(
     ) -> Result<(wgpu::Texture, bool), MapError>
     + 'a;
 
-#[path = "chrome_gpu.rs"]
-mod chrome;
-
 /// The MSAA sample count of the output canvas (`antialias: true`; ANGLE on
 /// Metal allocates 4 samples, recorded by `tools/three-ref`).
 pub const SAMPLES: u32 = 4;
@@ -357,7 +354,6 @@ pub struct Scene3dRenderer {
     prepass: Option<PrepassKey>,
     prepass_recordings: u64,
     depth_surface: Option<DepthSurface>,
-    chrome: Option<chrome::Targets>,
     textures: Textures,
     // The standalone render entry point also supports native-depth maps.
     // The full compositor supplies its shared media cache separately.
@@ -394,7 +390,6 @@ impl Default for Scene3dRenderer {
             prepass: None,
             prepass_recordings: 0,
             depth_surface: None,
-            chrome: None,
             textures: Textures::default(),
             standalone_media: None,
             empty: None,

@@ -550,6 +550,7 @@ impl ShaderState {
     }
 
     /// Background shader-layer builds still in flight.
+    #[cfg(test)]
     pub fn prewarm_pending(&self) -> usize {
         self.prewarm.pending()
     }
