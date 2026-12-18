@@ -106,27 +106,6 @@ pub(crate) fn fixed_body_view(id: &str, view: &Entity<SurfaceView>) -> AnyElemen
     }
 }
 
-/// The scroll container owns input and offset; panels paint no scrollbar chrome.
-fn panel_scroll_body(
-    id: &str,
-    body: f32,
-    handle: &ScrollHandle,
-    content: AnyElement,
-) -> AnyElement {
-    div()
-        .relative()
-        .w_full()
-        .h(px(body))
-        .child(
-            div()
-                .id(SharedString::from(format!("panel-body-{id}")))
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(handle)
-                .child(content),
-        )
-        .into_any_element()
-}
 /// How long a panel's scroll thumb stays after the last scroll.
 const SCROLL_THUMB_HOLD: std::time::Duration = std::time::Duration::from_millis(900);
 /// The original app's scrollbar: 9 pt across, its thumb inset 2 pt within it.
@@ -3380,6 +3359,32 @@ impl Controller {
                 .into_any_element(),
         )
     }
+    /// Retries a background Agent panel request up to 50 times (100 ms apart)
+    /// while the panel's backing opens with its window.
+    fn retry_agent_panel<T>(
+        mut attempt: impl FnMut() -> std::result::Result<T, String>,
+    ) -> std::result::Result<T, String> {
+        let mut result = attempt();
+        for _ in 0..50 {
+            if result.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            result = attempt();
+        }
+        result
+    }
+    /// Opens Settings directly on `page` (e.g. `"project"`, `"account"`,
+    /// `"shortcuts"`, `"transcription"`).
+    pub(crate) fn open_settings(
+        &mut self,
+        page: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.builtins.settings_page = Some(page.into());
+        self.show_builtin("settings", window, cx);
+    }
     /// Settings › General › Bring My Workspace…: Settings gives way to the
     /// Agent panel, where a new thread asks for the After Effects workspace.
     pub(crate) fn bring_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3396,17 +3401,9 @@ impl Controller {
         };
         // The panel's backing opens with its window: wait for it off the
         // main thread, then start the thread there too (it saves).
-        let started = cx.background_executor().spawn(async move {
-            let mut result = runtime.bring_workspace();
-            for _ in 0..50 {
-                if result.is_ok() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                result = runtime.bring_workspace();
-            }
-            result
-        });
+        let started = cx
+            .background_executor()
+            .spawn(async move { Self::retry_agent_panel(|| runtime.bring_workspace()) });
         cx.spawn(async move |this, cx| {
             let result = started.await;
             let _ = this.update(cx, |v, cx| {
@@ -3456,15 +3453,7 @@ impl Controller {
         // The panel's backing opens with its window: wait for it off the
         // main thread, then start the thread there too (it saves).
         let started = cx.background_executor().spawn(async move {
-            let mut result = runtime.send_agent_request(&prompt, &provider, &model, &effort);
-            for _ in 0..50 {
-                if result.is_ok() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                result = runtime.send_agent_request(&prompt, &provider, &model, &effort);
-            }
-            result
+            Self::retry_agent_panel(|| runtime.send_agent_request(&prompt, &provider, &model, &effort))
         });
         cx.spawn(async move |this, cx| {
             let result = started.await;
@@ -3494,17 +3483,9 @@ impl Controller {
         let Some(runtime) = self.builtins.runtime.clone() else {
             return;
         };
-        let asked = cx.background_executor().spawn(async move {
-            let mut result = runtime.ask_agent(&prompt);
-            for _ in 0..50 {
-                if result.is_ok() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                result = runtime.ask_agent(&prompt);
-            }
-            result
-        });
+        let asked = cx
+            .background_executor()
+            .spawn(async move { Self::retry_agent_panel(|| runtime.ask_agent(&prompt)) });
         cx.spawn(async move |this, cx| {
             let result = asked.await;
             let _ = this.update(cx, |v, cx| {
@@ -3536,18 +3517,10 @@ impl Controller {
             if let Ok(ticket) = runtime.show("agent") {
                 let _ = ticket.await;
             }
-            let mut result = runtime.draft_agent_prompt(&prompt);
-            for _ in 0..50 {
-                if result.is_ok() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                if let Ok(ticket) = runtime.show("agent") {
-                    let _ = ticket.await;
-                }
-                result = runtime.draft_agent_prompt(&prompt);
-            }
-            result
+            Self::retry_agent_panel(|| {
+                let _ = runtime.show("agent");
+                runtime.draft_agent_prompt(&prompt)
+            })
         });
         cx.spawn(async move |this, cx| {
             let _ = prepared.await;
@@ -4251,7 +4224,59 @@ impl Controller {
                     }
                     Ok(Value::Null)
                 }
-                "timeline.effect" | "viewer.action" => {
+                "viewer.action" => {
+                    if let Some(pm_builtins::PlatformAction::Viewer(action)) = request.typed {
+                        use pm_panel_viewerchrome::{HostAction, TransportAction};
+                        match action {
+                            HostAction::Transport(TransportAction::Seek(time)) => self.seek(time),
+                            HostAction::Transport(TransportAction::Pause) => {
+                                if let Some(viewer) = &self.viewer {
+                                    let _ = viewer.command(pm_protocol::clock::TransportCommand::Pause);
+                                }
+                            }
+                            HostAction::Transport(TransportAction::Step(frames)) => {
+                                self.host.borrow().send_command("stepFrames", vec![json!(frames)]);
+                            }
+                            HostAction::Transport(TransportAction::Toggle) => {
+                                self.host.borrow().send_command("play", vec![]);
+                            }
+                            HostAction::Transport(TransportAction::Start) => {
+                                self.host.borrow().send_command("gotoStart", vec![]);
+                            }
+                            HostAction::Transport(TransportAction::End) => {
+                                self.host.borrow().send_command("gotoEnd", vec![]);
+                            }
+                            HostAction::Transport(TransportAction::WorkIn) => {
+                                self.host.borrow().send_command("gotoWorkIn", vec![]);
+                            }
+                            HostAction::Transport(TransportAction::WorkOut) => {
+                                self.host.borrow().send_command("gotoWorkOut", vec![]);
+                            }
+                            HostAction::OpenComposition(id) => {
+                                self.open_builtin_composition(&id, cx);
+                            }
+                            HostAction::FocusGroup(group) => {
+                                let group = group.filter(|s| !s.is_empty());
+                                self.focus_builtin_group(group, true, cx);
+                            }
+                            HostAction::Command { id, args } => {
+                                let args = args
+                                    .iter()
+                                    .map(|v| {
+                                        serde_json::from_str(&pm_model::json::to_canonical_string(v))
+                                            .unwrap_or(Value::Null)
+                                    })
+                                    .collect();
+                                self.host.borrow().send_command(&id, args);
+                            }
+                            other => {
+                                self.message = format!("Native action unavailable: {other:?}");
+                            }
+                        }
+                    }
+                    Ok(Value::Null)
+                }
+                "timeline.effect" => {
                     match request.input["kind"].as_str() {
                         Some("seek") => {
                             if let Some(time) = request.input["time"].as_f64() {
@@ -4304,9 +4329,13 @@ impl Controller {
                     Ok(Value::Null)
                 }
                 "project.effect" => {
-                    match serde_json::from_value::<pm_panel_media::HostRequest>(
-                        request.input.clone(),
-                    ) {
+                    let effect = match request.typed {
+                        Some(pm_builtins::PlatformAction::Project(effect)) => Ok(effect),
+                        _ => serde_json::from_value::<pm_panel_media::HostRequest>(
+                            request.input.clone(),
+                        ),
+                    };
+                    match effect {
                         Ok(effect)
                             if self.published.as_ref().is_some_and(|p| {
                                 p.project == effect.owner.project
@@ -5316,139 +5345,156 @@ impl Controller {
                     self.host.borrow().send_command(&next, vec![]);
                     Ok(Value::Null)
                 }
-                "ext.dialogs.openFolder" | "ext.dialogs.openFiles" => {
-                    let folders_only = request.operation == "ext.dialogs.openFolder";
-                    let files = !folders_only;
-                    let folders = folders_only
-                        || request.input["canChooseDirectories"].as_bool().unwrap_or(false);
-                    let multiple = request.input["multiple"].as_bool().unwrap_or(!folders_only);
-                    let show_hidden = request.input["showHidden"].as_bool().unwrap_or(true);
-                    let extensions: Vec<String> = request.input["extensions"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect();
-                    let title = request.input["title"].as_str();
-                    let message = request.input["message"].as_str();
-                    let default_path = request.input["defaultPath"]
-                        .as_str()
-                        .and_then(|p| crate::ext_capabilities::expand_path(p).ok());
-                    let rx = crate::platform::ext_open_dialog(
-                        &self.host.borrow().window,
-                        files,
-                        folders,
-                        multiple,
-                        show_hidden,
-                        &extensions,
-                        title,
-                        message,
-                        default_path.as_deref(),
-                    );
+                "ext.dialogs.openFolder" | "ext.dialogs.openFiles"
+                | "ext.dialogs.saveFile" | "ext.dialogs.confirm" | "ext.dialogs.alert" => {
                     let runtime = runtime.clone();
-                    cx.spawn(async move |_, _| {
-                        let chosen = rx.recv().await.ok().flatten();
-                        let reply = match chosen {
-                            Some(paths) => Value::Array(
-                                paths
-                                    .into_iter()
-                                    .map(|p| json!(p.to_string_lossy()))
-                                    .collect(),
-                            ),
-                            None => Value::Null,
-                        };
-                        runtime.platform_reply(request.id, Ok(reply));
-                    })
-                    .detach();
-                    continue;
-                }
-                "ext.dialogs.saveFile" => {
-                    let extensions: Vec<String> = request.input["extensions"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect();
-                    let title = request.input["title"].as_str();
-                    let message = request.input["message"].as_str();
-                    let default_name = request.input["defaultName"].as_str();
-                    let default_path = request.input["defaultPath"]
-                        .as_str()
-                        .and_then(|p| crate::ext_capabilities::expand_path(p).ok());
-                    let rx = crate::platform::ext_save_dialog(
-                        &self.host.borrow().window,
-                        title,
-                        message,
-                        default_path.as_deref(),
-                        default_name,
-                        &extensions,
-                    );
-                    let runtime = runtime.clone();
-                    cx.spawn(async move |_, _| {
-                        let chosen = rx.recv().await.ok().flatten();
-                        let reply = chosen
-                            .map(|p| json!(p.to_string_lossy()))
-                            .unwrap_or(Value::Null);
-                        runtime.platform_reply(request.id, Ok(reply));
-                    })
-                    .detach();
-                    continue;
-                }
-                "ext.dialogs.confirm" => {
-                    use crate::alert::{Alert, Button};
-                    let title = request.input["title"]
-                        .as_str()
-                        .unwrap_or("Confirm")
-                        .to_owned();
-                    let message = request.input["message"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned();
-                    let confirm_label = request.input["confirmLabel"]
-                        .as_str()
-                        .unwrap_or("OK")
-                        .to_owned();
-                    let cancel_label = request.input["cancelLabel"]
-                        .as_str()
-                        .unwrap_or("Cancel")
-                        .to_owned();
-                    let mut confirm_btn = Button::new(confirm_label, true).default();
-                    if request.input["destructive"] == true {
-                        confirm_btn = confirm_btn.destructive();
+                    let req_id = request.id;
+                    let spawn_reply = |cx: &mut Context<Self>,
+                                       fut: std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Value> + 'static>,
+                    >| {
+                        cx.spawn(async move |_, _| {
+                            runtime.platform_reply(req_id, Ok(fut.await));
+                        })
+                        .detach();
+                    };
+                    let extensions = || -> Vec<String> {
+                        request.input["extensions"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    };
+                    let default_path = || {
+                        request.input["defaultPath"]
+                            .as_str()
+                            .and_then(|p| crate::ext_capabilities::expand_path(p).ok())
+                    };
+                    match request.operation.as_str() {
+                        "ext.dialogs.openFolder" | "ext.dialogs.openFiles" => {
+                            let folders_only = request.operation == "ext.dialogs.openFolder";
+                            let exts = extensions();
+                            let path = default_path();
+                            let rx = crate::platform::ext_open_dialog(
+                                &self.host.borrow().window,
+                                !folders_only,
+                                folders_only
+                                    || request.input["canChooseDirectories"]
+                                        .as_bool()
+                                        .unwrap_or(false),
+                                request.input["multiple"].as_bool().unwrap_or(!folders_only),
+                                request.input["showHidden"].as_bool().unwrap_or(true),
+                                &exts,
+                                request.input["title"].as_str(),
+                                request.input["message"].as_str(),
+                                path.as_deref(),
+                            );
+                            spawn_reply(
+                                cx,
+                                Box::pin(async move {
+                                    match rx.recv().await.ok().flatten() {
+                                        Some(paths) => Value::Array(
+                                            paths
+                                                .into_iter()
+                                                .map(|p| json!(p.to_string_lossy()))
+                                                .collect(),
+                                        ),
+                                        None => Value::Null,
+                                    }
+                                }),
+                            );
+                        }
+                        "ext.dialogs.saveFile" => {
+                            let exts = extensions();
+                            let path = default_path();
+                            let rx = crate::platform::ext_save_dialog(
+                                &self.host.borrow().window,
+                                request.input["title"].as_str(),
+                                request.input["message"].as_str(),
+                                path.as_deref(),
+                                request.input["defaultName"].as_str(),
+                                &exts,
+                            );
+                            spawn_reply(
+                                cx,
+                                Box::pin(async move {
+                                    rx.recv()
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .map(|p| json!(p.to_string_lossy()))
+                                        .unwrap_or(Value::Null)
+                                }),
+                            );
+                        }
+                        "ext.dialogs.confirm" => {
+                            use crate::alert::{Alert, Button};
+                            let mut confirm_btn = Button::new(
+                                request.input["confirmLabel"]
+                                    .as_str()
+                                    .unwrap_or("OK")
+                                    .to_owned(),
+                                true,
+                            )
+                            .default();
+                            if request.input["destructive"] == true {
+                                confirm_btn = confirm_btn.destructive();
+                            }
+                            let rx = Alert::new(
+                                request.input["title"]
+                                    .as_str()
+                                    .unwrap_or("Confirm")
+                                    .to_owned(),
+                                request.input["message"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                vec![
+                                    confirm_btn,
+                                    Button::new(
+                                        request.input["cancelLabel"]
+                                            .as_str()
+                                            .unwrap_or("Cancel")
+                                            .to_owned(),
+                                        false,
+                                    )
+                                    .cancel(),
+                                ],
+                            )
+                            .sheet(&self.host.borrow().window);
+                            spawn_reply(
+                                cx,
+                                Box::pin(async move { json!(rx.recv().await == Ok(Some(true))) }),
+                            );
+                        }
+                        _ => {
+                            use crate::alert::{Alert, Button};
+                            let rx = Alert::new(
+                                request.input["title"]
+                                    .as_str()
+                                    .unwrap_or("Powermove")
+                                    .to_owned(),
+                                request.input["message"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                vec![Button::new(
+                                    request.input["okLabel"].as_str().unwrap_or("OK").to_owned(),
+                                    true,
+                                )
+                                .default()],
+                            )
+                            .sheet(&self.host.borrow().window);
+                            spawn_reply(
+                                cx,
+                                Box::pin(async move {
+                                    let _ = rx.recv().await;
+                                    Value::Null
+                                }),
+                            );
+                        }
                     }
-                    let rx = Alert::new(
-                        title,
-                        message,
-                        vec![confirm_btn, Button::new(cancel_label, false).cancel()],
-                    )
-                    .sheet(&self.host.borrow().window);
-                    let runtime = runtime.clone();
-                    cx.spawn(async move |_, _| {
-                        let accepted = rx.recv().await == Ok(Some(true));
-                        runtime.platform_reply(request.id, Ok(json!(accepted)));
-                    })
-                    .detach();
-                    continue;
-                }
-                "ext.dialogs.alert" => {
-                    use crate::alert::{Alert, Button};
-                    let title = request.input["title"]
-                        .as_str()
-                        .unwrap_or("Powermove")
-                        .to_owned();
-                    let message = request.input["message"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned();
-                    let ok_label = request.input["okLabel"].as_str().unwrap_or("OK").to_owned();
-                    let rx = Alert::new(title, message, vec![Button::new(ok_label, true).default()])
-                        .sheet(&self.host.borrow().window);
-                    let runtime = runtime.clone();
-                    cx.spawn(async move |_, _| {
-                        let _ = rx.recv().await;
-                        runtime.platform_reply(request.id, Ok(Value::Null));
-                    })
-                    .detach();
                     continue;
                 }
                 // ---- Layer 6: Clipboard, Media, Shell, FS, Storage, Net ---------

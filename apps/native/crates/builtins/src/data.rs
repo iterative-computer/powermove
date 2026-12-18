@@ -545,6 +545,7 @@ impl Backend {
             || !self.states.is_empty()
             || self.timeline_waiter.is_some()
             || !self.native.platform.is_empty()
+            || !self.native.typed_platform.is_empty()
     }
     pub fn registry(&self) -> Value {
         let state = self.kernel.state();
@@ -829,10 +830,16 @@ impl Backend {
                     && let Some(p) = self.published()
                     && p.revision() == ack.revision
                 {
-                    self.native.platform.push(("project.effect".into(), serde_json::to_value(pm_panel_media::HostRequest {
-                        owner: pm_panel_media::Stamp { project: p.project.clone(), document: p.snapshot.doc_id, revision: ack.revision },
-                        effect: pm_panel_media::Effect::Deleted { message },
-                    }).map_err(|e| e.to_string())?));
+                    self.native
+                        .typed_platform
+                        .push(crate::PlatformAction::Project(pm_panel_media::HostRequest {
+                            owner: pm_panel_media::Stamp {
+                                project: p.project.clone(),
+                                document: p.snapshot.doc_id,
+                                revision: ack.revision,
+                            },
+                            effect: pm_panel_media::Effect::Deleted { message },
+                        }));
                 }
                 if let Some(plan) = item.plan {
                     self.panel

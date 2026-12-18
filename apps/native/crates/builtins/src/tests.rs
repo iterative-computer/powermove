@@ -616,7 +616,9 @@ fn a_finder_drop_on_the_project_panel_imports_into_that_target_without_a_layer()
         request.received.is_some(),
         "the queued effect carries the drop lease"
     );
-    let effect: pm_panel_media::HostRequest = serde_json::from_value(request.input).unwrap();
+    let Some(PlatformAction::Project(effect)) = request.typed else {
+        panic!("expected typed project.effect, got {:?}", request.typed);
+    };
     assert_eq!(
         effect.effect,
         pm_panel_media::Effect::Import {
@@ -7483,7 +7485,7 @@ fn delete_toast_is_emitted_only_after_project_delete_acknowledgement() {
         let args = serde_json::to_value(pm_panel_media::v4::Request { owner: catalog.stamp, action: pm_panel_media::v4::Action::Input(input) }).unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         data::Data(backend.clone()).enqueue(HostRequest { version: HOST_API_VERSION, realm: identity.realm, generation: 1, project: "toast".into(), request_id: 1, expected_revision: before.revision(), expected_state_revision: None, operation: HostOperation::Command { command: "panel.project".into(), args } }, tx).unwrap();
-        assert!(!backend.lock().unwrap().native.platform.iter().any(|(_, v)| serde_json::from_value::<pm_panel_media::HostRequest>(v.clone()).is_ok_and(|r| matches!(r.effect, pm_panel_media::Effect::Deleted { .. }))));
+        assert!(!backend.lock().unwrap().native.typed_platform.iter().any(|action| matches!(action, PlatformAction::Project(r) if matches!(r.effect, pm_panel_media::Effect::Deleted { .. }))));
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             backend.lock().unwrap().tick().unwrap();
@@ -7491,8 +7493,8 @@ fn delete_toast_is_emitted_only_after_project_delete_acknowledgement() {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
         }
-        let effects = std::mem::take(&mut backend.lock().unwrap().native.platform);
-        let deleted: Vec<_> = effects.into_iter().filter(|(op, _)| op == "project.effect").map(|(_, v)| serde_json::from_value::<pm_panel_media::HostRequest>(v).unwrap()).filter(|r| matches!(r.effect, pm_panel_media::Effect::Deleted { .. })).collect();
+        let effects = std::mem::take(&mut backend.lock().unwrap().native.typed_platform);
+        let deleted: Vec<_> = effects.into_iter().filter_map(|action| match action { PlatformAction::Project(r) if matches!(r.effect, pm_panel_media::Effect::Deleted { .. }) => Some(r), _ => None }).collect();
         assert_eq!(deleted.len(), 1);
         assert_eq!(deleted[0].owner.revision, kernel.published("toast").unwrap().revision());
         kernel.call("toast", Request::new(Caller::native(), pm_kernel::HistoryCall::Undo).with_document(deleted[0].owner.document).outside_revision(deleted[0].owner.revision)).wait().unwrap().unwrap();
@@ -7518,7 +7520,7 @@ fn layer_and_keyframe_deletion_never_emit_delete_toast() {
         apply(command);
         backend.sync().unwrap();
         backend.tick().unwrap();
-        assert!(!backend.native.platform.iter().any(|(_, v)| serde_json::from_value::<pm_panel_media::HostRequest>(v.clone()).is_ok_and(|r| matches!(r.effect, pm_panel_media::Effect::Deleted { .. }))));
+        assert!(!backend.native.typed_platform.iter().any(|action| matches!(action, PlatformAction::Project(r) if matches!(r.effect, pm_panel_media::Effect::Deleted { .. }))));
         kernel.call("synthetic", Request::new(Caller::native(), pm_kernel::HistoryCall::Undo)).wait().unwrap().unwrap();
         assert_eq!(kernel.published("synthetic").unwrap().snapshot.document.to_value().unwrap(), before);
     }

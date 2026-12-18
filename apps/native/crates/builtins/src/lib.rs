@@ -226,6 +226,13 @@ pub struct Publication {
     pub generation: u64,
     pub surface: Arc<Surface>,
 }
+/// Typed native panel effects that cross from `pm-builtins` to the app
+/// without round-tripping through JSON.
+#[derive(Clone, Debug)]
+pub enum PlatformAction {
+    Viewer(pm_panel_viewerchrome::HostAction),
+    Project(pm_panel_media::HostRequest),
+}
 #[derive(Clone, Debug)]
 pub struct PlatformRequest {
     /// Holds files through the handoff from the panel realm to the app.
@@ -235,6 +242,7 @@ pub struct PlatformRequest {
     pub generation: u64,
     pub operation: String,
     pub input: Value,
+    pub typed: Option<PlatformAction>,
 }
 mod surface_transfer;
 
@@ -3601,7 +3609,8 @@ impl Broker {
     /// Hands a panel's native platform requests to the host and wakes it.
     fn forward_platform(&self, backend: &mut Backend, panel: &str, generation: u64) {
         let requests = std::mem::take(&mut backend.native.platform);
-        if requests.is_empty() {
+        let typed = std::mem::take(&mut backend.native.typed_platform);
+        if requests.is_empty() && typed.is_empty() {
             return;
         }
         let mut queue = self.platform.shared();
@@ -3617,28 +3626,38 @@ impl Broker {
             } else {
                 0
             };
-            let received = if operation == "project.effect"
-                && let Some(lookup) = *self.drop_lookup.shared()
-                && let Some(files) = input
-                    .pointer("/effect/Import/files")
-                    .and_then(Value::as_array)
-            {
-                let paths: Vec<_> = files
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(Into::into)
-                    .collect();
-                lookup(&paths)
-            } else {
-                None
-            };
             queue.push(PlatformRequest {
-                received,
+                received: None,
                 id,
                 panel: panel.into(),
                 generation,
                 operation,
                 input,
+                typed: None,
+            });
+        }
+        for action in typed {
+            let (operation, received) = match &action {
+                PlatformAction::Viewer(_) => ("viewer.action", None),
+                PlatformAction::Project(request) => {
+                    let received = match (&request.effect, *self.drop_lookup.shared()) {
+                        (pm_panel_media::Effect::Import { files, .. }, Some(lookup)) => {
+                            let paths: Vec<_> = files.iter().map(Into::into).collect();
+                            lookup(&paths)
+                        }
+                        _ => None,
+                    };
+                    ("project.effect", received)
+                }
+            };
+            queue.push(PlatformRequest {
+                received,
+                id: 0,
+                panel: panel.into(),
+                generation,
+                operation: operation.into(),
+                input: Value::Null,
+                typed: Some(action),
             });
         }
         drop(queue);
@@ -4403,6 +4422,7 @@ impl EngineProxy for Broker {
                     generation: generation.number,
                     operation: operation.into(),
                     input: platform_input,
+                    typed: None,
                 });
                 (self.wake)();
                 Ok(json!(id))
@@ -4468,6 +4488,7 @@ impl EngineProxy for Broker {
                     generation: generation.number,
                     operation: operation.into(),
                     input: input.clone(),
+                    typed: None,
                 });
                 (self.wake)();
                 Ok(Value::Null)
