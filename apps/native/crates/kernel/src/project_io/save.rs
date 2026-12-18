@@ -1345,13 +1345,44 @@ fn media_range(
 ) -> Option<(Arc<durable::HeldFile>, u64)> {
     if let Some(held) = &version.held {
         let file = held.file();
-        // A rename or replacement leaves the open descriptor usable. Even
-        // an in-place rewrite can leave this item's bytes where they were.
-        if file
-            .metadata()
-            .is_ok_and(|m| version.stat.same_file(&durable::stat_of(&m)))
-            || sha_of_range(file, offset, length, buf).is_ok_and(|actual| actual == hash)
-        {
+        // A rename or replacement leaves the open descriptor usable.
+        if let Ok(meta) = file.metadata() {
+            let now = durable::stat_of(&meta);
+            if version.stat.same_file(&now) {
+                return Some((held.clone(), offset));
+            }
+            // Its metadata changed: a sync client set an attribute, or it
+            // was renamed or rewritten. Find the item by the file's own
+            // checksummed index, read once per state. The caller hashes the
+            // bytes as it copies them, so hashing them here too would read
+            // every item twice.
+            let ranges = held.ranges(&now, || {
+                let records = read_index(file, now.size).ok()?;
+                Some(
+                    records
+                        .into_iter()
+                        .map(|r| durable::MediaRange {
+                            offset: r.offset,
+                            length: r.length,
+                            sha256: r.sha256,
+                        })
+                        .collect(),
+                )
+            });
+            let listed = |r: &&durable::MediaRange| r.length == length && r.sha256 == hash;
+            if let Some(found) = ranges.as_deref().and_then(|ranges| {
+                (ranges.iter().filter(listed))
+                    .find(|r| r.offset == offset)
+                    .or_else(|| ranges.iter().find(listed))
+            }) {
+                return Some((held.clone(), found.offset));
+            }
+        }
+        // An interrupted in-place rewrite can leave no index to read, yet
+        // this item's bytes where they were. Only this case hashes first.
+        #[cfg(test)]
+        source_hooks::PRE_HASHES.with(|n| n.set(n.get() + 1));
+        if sha_of_range(file, offset, length, buf).is_ok_and(|actual| actual == hash) {
             return Some((held.clone(), offset));
         }
     }
@@ -1540,6 +1571,8 @@ mod source_hooks {
     thread_local! {
         pub(super) static BEFORE_OPEN: Hook = const { RefCell::new(None) };
         pub(super) static AFTER_COPY: Hook = const { RefCell::new(None) };
+        /// Items hashed before their copy (which hashes them again).
+        pub(super) static PRE_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
     pub(super) fn hit(hook: &'static std::thread::LocalKey<Hook>) {
         if let Some(f) = hook.with(|h| h.borrow_mut().take()) {
@@ -1631,6 +1664,54 @@ mod embedded_source_tests {
         let path = dir.path().join("v1.pmv");
         pmv3(&path, b"original bytes");
         assert_eq!(copy(&path, None).unwrap(), b"original bytes");
+    }
+
+    /// A sync client changes an open PMV4 file's metadata. Its items are
+    /// found by its index and read once, as they are copied, not hashed
+    /// first as well. A file left without a readable index still gives up
+    /// an item whose bytes are where they were, then hashed first.
+    #[test]
+    fn a_changed_pmv4_source_is_read_once_unless_its_index_is_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Dir::new("pmv4-metadata");
+        let path = dir.path().join("ranges.pmv");
+        fs::write(&path, include_bytes!("fixtures/main-ranges.pmv")).unwrap();
+        let opened =
+            super::super::open_project(&path, super::super::OpenOptions::default()).unwrap();
+        let entries: Vec<MediaEntry> = opened
+            .file
+            .media
+            .iter()
+            .filter(|e| matches!(&e.source, MediaSource::Embedded { sha256: Some(_), .. }))
+            .cloned()
+            .collect();
+        assert!(!entries.is_empty());
+        let copy_all = |name: &str| {
+            source_hooks::PRE_HASHES.with(|n| n.set(0));
+            for (i, entry) in entries.iter().enumerate() {
+                let MediaSource::Embedded { sha256: Some(hash), .. } = &entry.source else {
+                    unreachable!()
+                };
+                let out = dir.path().join(format!("{name}-{i}"));
+                entry.copy_to(&out).unwrap();
+                assert_eq!(&hex(&Sha256::digest(fs::read(&out).unwrap())), hash);
+            }
+            source_hooks::PRE_HASHES.with(|n| n.get())
+        };
+        // Unchanged: nothing to look up.
+        assert_eq!(copy_all("unchanged"), 0);
+        // An attribute change moves ctime only.
+        let before = durable::stat_of(&fs::metadata(&path).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!before.same_file(&durable::stat_of(&fs::metadata(&path).unwrap())));
+        assert_eq!(copy_all("metadata"), 0);
+        // An interrupted rewrite clobbers the footer but not the items.
+        let mut file = File::options().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::End(-(PMV4_FOOTER_BYTES as i64))).unwrap();
+        file.write_all(b"XXXXXXXX").unwrap();
+        drop(file);
+        assert_eq!(copy_all("no-index"), entries.len());
     }
 
     /// Another app replaces the file between the version check and the open.
