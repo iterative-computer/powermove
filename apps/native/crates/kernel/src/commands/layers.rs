@@ -979,7 +979,7 @@ pub(super) fn plan_start(
 /// `setLayer(command)` with `policyCommand`'s lock rule.
 fn set_layer(cx: &mut Cx<'_>, layer_id: &str, p: &LayerPatch) -> Result<(), CommandError> {
     let (loc, layer) = cx.layer(layer_id)?;
-    let unlock_only = cx.origin().is_human()
+    let unlock_only = cx.origin().can_unlock()
         && p.locked == Some(false)
         && *p
             == LayerPatch {

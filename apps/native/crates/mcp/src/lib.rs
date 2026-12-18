@@ -26,7 +26,6 @@ pub mod join_card;
 pub mod media;
 pub mod media_tools;
 pub mod memory;
-pub mod memory_admission;
 mod pages;
 pub mod panel_lease;
 pub mod pro_edit;

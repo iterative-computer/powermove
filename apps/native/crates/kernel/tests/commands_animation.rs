@@ -325,8 +325,7 @@ fn the_old_refusals_apply() {
     assert_eq!(e.to_string(), "Layer “Locked” is locked");
     let e = refused(&mut s, set("s1", "nonsense", 1.0, 0.0), Origin::Interface);
     assert_eq!(e.to_string(), "Property “nonsense” was not found on “Box”");
-    // Static hand edits: preserved by default for everyone, always for
-    // extensions; humans and agents may explicitly overwrite.
+    // Interface writes can opt out. Extensions always preserve hand edits.
     assert!(matches!(
         refused(
             &mut s,
@@ -973,10 +972,8 @@ fn agents_can_replace_merge_and_clear_keys_on_hand_edited_channels() {
         s.execute(replace_keys("marked", "opacity", vec![], true), origin)
             .unwrap();
         assert!(keys(&s, "marked", "opacity").is_empty());
-        assert!(matches!(
-            refused(&mut s, set("marked", "opacity", 1., 0.), origin),
-            CommandError::PreservedHandEdit { .. }
-        ));
+        s.execute(set("marked", "opacity", 1., 0.), origin).unwrap();
+        assert_eq!(num(&layer(&s, "marked"), &["p", "opacity", "v"]), 1.);
     }
 }
 

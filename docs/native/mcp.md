@@ -209,8 +209,8 @@ and run squash; ordinary composition rollback cannot restore media bytes.
 `edit_video` supports insert, split, trim, move, speed, remove, separate_audio,
 audio and slip. Scratch planning preserves complete layer metadata, masks,
 effects, transitions and keyframe timing. Source-handle limits, embedded-audio
-retiming refusal, animated/remapped timing refusal, inherited group locks and
-protected hand edits are checked before publication. Errors apply no partial
+retiming refusal, animated/remapped timing refusal, and inherited group locks
+are checked before publication. Agents can change previously hand-edited values. Errors apply no partial
 work. The existing document identity, revision, rollback and history-group guards
 also cover these edits.
 

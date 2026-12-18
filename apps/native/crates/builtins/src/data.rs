@@ -1489,7 +1489,6 @@ fn media_stamp(facts: &Value) -> u64 {
     facts["shortcuts"]["stamp"].as_u64().hash(&mut hash);
     // Settings › Project's header: the poster, the path, the open projects.
     facts["settingsHeader"].to_string().hash(&mut hash);
-    facts["settingsKeptNotes"].to_string().hash(&mut hash);
     hash.finish()
 }
 

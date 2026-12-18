@@ -30,6 +30,31 @@ fn fixture() -> (
     (root, h, s, id)
 }
 #[test]
+fn agents_can_edit_hand_adjusted_music_and_timing() {
+    let project = json!({
+        "id":"p","name":"Music","fps":30,"dur":12,"w":640,"h":360,
+        "assets":{"music":{"kind":"audio","dur":16}},
+        "layers":[{
+            "id":"bed","name":"Music","type":"audio","from":0,"dur":8,
+            "locked_intent":{"c.gain":{"by":"human"},"timing":true},
+            "d":{"asset":"music","trim":{"v":0,"kf":[]},"gain":{"v":1,"kf":[]}}
+        }]
+    });
+    for args in [
+        json!({"operation":"audio","layerId":"bed","gain":0.25}),
+        json!({"operation":"move","layerId":"bed","from":0.2}),
+    ] {
+        let edit = pm_mcp::video::plan(&project, "p", &args, None).unwrap();
+        assert!(matches!(edit.body, pm_kernel::WriteBody::Ops(ops) if !ops.is_empty()));
+    }
+    pm_mcp::strips::plan(
+        &project,
+        &json!({"operation":"move","layerIds":["bed"],"delta":1}),
+        0.,
+    ).unwrap();
+}
+
+#[test]
 fn agent_selection_and_creates_never_change_interface_selection() {
     let (root, h, mut s, id) = fixture();
     ok(s.call(
@@ -322,7 +347,7 @@ fn a_live_interface_lease_holds_an_agent_write_then_lands_after_release() {
     }
 }
 #[test]
-fn typing_holds_after_four_seconds_and_user_wins_at_release() {
+fn typing_holds_after_four_seconds_then_the_agent_edit_lands() {
     use pm_kernel::{Call, Caller, Command, Request, WriteBody};
     let (root, host, actor, mut session, id) = attached_fixture();
     pm_mcp::coedit::touch_field(&id, "synthetic-opacity", true);
@@ -362,10 +387,10 @@ fn typing_holds_after_four_seconds_and_user_wins_at_release() {
     let result = session
         .dispatch("finish_session", &json!({"commit":true}))
         .unwrap();
-    assert_eq!(result["coeditNote"]["status"], "dropped", "{result}");
+    assert_eq!(result["coeditNote"]["status"], "applied", "{result}");
     assert_eq!(
         host.lock().unwrap().read_document(&id).unwrap()["layers"][0]["p"]["opacity"]["v"],
-        33
+        40
     );
     drop(session);
     drop(host);
@@ -723,7 +748,7 @@ fn user_opacity(actor: &pm_kernel::KernelActor, id: &str, value: f64) {
 }
 
 #[test]
-fn ownership_survives_a_remote_write_a_cancelled_drag_and_a_composition_switch() {
+fn agent_edits_after_a_remote_write_a_cancelled_drag_and_a_composition_switch() {
     use pm_kernel::{Call, CompCommand, GestureCall, Reply};
     let (root, host, actor, mut session, id) = attached_fixture();
     session.finish(true).unwrap();
@@ -750,7 +775,7 @@ fn ownership_survives_a_remote_write_a_cancelled_drag_and_a_composition_switch()
         .unwrap()
         .snapshot
         .render_comp();
-    ok(session.call("start_session", json!({"prompt":"Respect user ownership"})));
+    ok(session.call("start_session", json!({"prompt":"Edit the original composition"})));
     user_opacity(&actor, &id, 33.);
     let Reply::Gesture(gesture) = ui_call(
         &actor,
@@ -792,8 +817,7 @@ fn ownership_survives_a_remote_write_a_cancelled_drag_and_a_composition_switch()
             &json!({"commands":[{"type":"set_property","target":"L","path":"opacity","value":40}]}),
         )
         .unwrap();
-    assert_eq!(result["status"], "dropped", "{result}");
-    assert_eq!(result["error"], "user_owned");
+    assert!(result.get("error").is_none(), "{result}");
     assert_eq!(
         actor
             .handle()
@@ -816,7 +840,7 @@ fn ownership_survives_a_remote_write_a_cancelled_drag_and_a_composition_switch()
         .iter()
         .find(|p| p["path"] == "opacity")
         .unwrap();
-    assert_eq!(opacity["value"], 33);
+    assert_eq!(opacity["value"], 40);
     session.finish(true).unwrap();
     drop(session);
     drop(host);
@@ -967,7 +991,7 @@ fn remote_layer_seen_in_state_or_selection_reports_target_removed() {
 }
 
 #[test]
-fn committed_user_roundtrip_drops_the_waiting_write_and_retains_ownership() {
+fn manual_edits_allow_a_waiting_batch_and_a_followup_without_steering() {
     use pm_kernel::{Call, Caller, Command, Request};
     let (root, host, actor, mut session, id) = attached_fixture();
     let initial =
@@ -1011,15 +1035,13 @@ fn committed_user_roundtrip_drops_the_waiting_write_and_retains_ownership() {
         json!({"commands":[{"type":"set_property","target":"L","path":"opacity","value":40}]});
     let result = session.dispatch("apply_commands", &args).unwrap();
     user.join().unwrap();
-    assert_eq!(result["status"], "dropped", "{result}");
-    assert_eq!(
-        host.lock().unwrap().read_document(&id).unwrap()["layers"][0]["p"]["opacity"]["v"]
-            .as_f64()
-            .unwrap(),
-        initial
-    );
-    let next = session.dispatch("apply_commands", &args).unwrap();
-    assert_eq!(next["error"], "user_owned", "{next}");
+    assert_eq!(result["status"], "applied", "{result}");
+    let opacity = || host.lock().unwrap().read_document(&id).unwrap()["layers"][0]["p"]["opacity"]["v"].as_f64().unwrap();
+    assert_eq!(opacity(), 40.);
+    let mut next = args;
+    next["commands"][0]["value"] = json!(50);
+    session.dispatch("apply_commands", &next).unwrap();
+    assert_eq!(opacity(), 50.);
     session.finish(true).unwrap();
     drop(session);
     drop(host);
@@ -1195,11 +1217,8 @@ fn pause_holds_a_scripts_calls() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Item 2: per-layer scopes for edit_layer_strips / edit_video mean a person's
-/// edit on layer A does not drop a timeline edit on layer B, while an edit on
-/// layer A's owned property is dropped and makes a script throw.
 #[test]
-fn user_edit_on_one_layer_does_not_drop_timeline_edits_on_another_layer() {
+fn scripts_can_edit_both_the_same_and_another_layer_after_manual_changes() {
     let (root, host, actor, mut session, id) = attached_fixture();
     let app = host.lock().unwrap().coedit_host().unwrap();
     let kernel = app.kernel.clone();
@@ -1217,7 +1236,7 @@ fn user_edit_on_one_layer_does_not_drop_timeline_edits_on_another_layer() {
         .find(|s| *s != "L")
         .unwrap()
         .to_owned();
-    // Person edits layer L's opacity, taking ownership of L's opacity path.
+    // Person edits layer L's opacity.
     kernel
         .call(
             &id,
@@ -1238,7 +1257,7 @@ fn user_edit_on_one_layer_does_not_drop_timeline_edits_on_another_layer() {
         .wait()
         .unwrap()
         .unwrap();
-    // Moving the OTHER layer via edit_layer_strips succeeds (per-layer scope!).
+    // Moving the OTHER layer via edit_layer_strips succeeds.
     let moved = session.call(
         "run_script",
         json!({"script": format!("await pm.timeline.move(pm.ids.layer({other_id:?}), {{ delta: 1 }});\nreturn (await pm.layers.get(pm.ids.layer({other_id:?}))).start;")}),
@@ -1247,21 +1266,14 @@ fn user_edit_on_one_layer_does_not_drop_timeline_edits_on_another_layer() {
     let moved_out: Value =
         serde_json::from_str(moved["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(moved_out["value"], 1.0, "{moved_out}");
-    // Attempting to overwrite layer L's user-owned opacity throws (never silent drop).
-    let blocked = session.call(
+    let changed = session.call(
         "run_script",
         json!({"script":"await pm.properties.set(pm.ids.layer('L'), 'opacity', 90);"}),
     );
-    assert_eq!(blocked["isError"], true, "{blocked}");
-    let blocked_out: Value =
-        serde_json::from_str(blocked["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert!(
-        blocked_out["error"]
-            .as_str()
-            .unwrap()
-            .contains("user owns"),
-        "{blocked_out}"
-    );
+    assert_eq!(changed["isError"], false, "{changed}");
+    let doc = host.lock().unwrap().read_document(&id).unwrap();
+    let layer = doc["layers"].as_array().unwrap().iter().find(|l| l["id"] == "L").unwrap();
+    assert_eq!(layer["p"]["opacity"]["v"].as_f64(), Some(90.));
     session.finish(true).unwrap();
     drop(session);
     drop(host);

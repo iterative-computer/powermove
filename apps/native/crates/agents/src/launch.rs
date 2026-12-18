@@ -513,12 +513,7 @@ pub fn launch_resuming(
 pub struct LaunchContext {
     pub retry_of: Option<String>,
     pub automated: bool,
-    pub fallback_memory: Option<FallbackMemory>,
     pub before_aero_open: Option<crate::aero::BeforeOpen>,
-}
-pub struct FallbackMemory {
-    pub sent: String,
-    pub refresh: Box<dyn FnMut() -> Option<String> + Send>,
 }
 pub fn launch_prepared(
     environment: &Environment,
@@ -529,7 +524,6 @@ pub fn launch_prepared(
     let LaunchContext {
         automated,
         retry_of,
-        fallback_memory,
         before_aero_open,
     } = context;
     // A skill chosen from the composer's menu is pinned where the host builds
@@ -644,7 +638,6 @@ pub fn launch_prepared(
             &loaded,
             resume,
             automated,
-            fallback_memory,
         ),
         Provider::Compatible => compatible(environment, request, &token),
         Provider::Aero => unreachable!("handled without a process"),
@@ -967,7 +960,6 @@ fn codex_project(
     user_mcp: &crate::user_mcp::Loaded,
     resume: Option<Resume>,
     automated: bool,
-    mut fallback_memory: Option<FallbackMemory>,
 ) -> Result<Handle, String> {
     let executable = env
         .binary(Runtime::Codex)
@@ -1037,7 +1029,6 @@ fn codex_project(
         .collect::<Vec<_>>();
     mcp_config.extend(user_mcp.codex_argv());
     let exec_spec = spec.clone();
-    let mut request = request;
     let mut accepted = Vec::<transport::Direction>::new();
     let profile = env.profile.clone();
     let mut sign_in = crate::workspace::sign_in_mark(&profile, Provider::Chatgpt);
@@ -1052,18 +1043,6 @@ fn codex_project(
         if signed_in != sign_in {
             session = None;
             sign_in = signed_in;
-        }
-        if let Some(memory) = &mut fallback_memory
-            && let Some(current) = (memory.refresh)()
-        {
-            let without_memory = if memory.sent.is_empty() {
-                request.prompt.clone()
-            } else {
-                request.prompt.replace(&memory.sent, "")
-            };
-            request.prompt = crate::context::with_memory(&without_memory, &current);
-            memory.sent = current;
-            session = None;
         }
         accepted.extend(directions.iter().cloned());
         let (prompt, image_paths) = fallback_input(

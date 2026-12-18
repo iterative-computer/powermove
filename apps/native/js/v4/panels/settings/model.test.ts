@@ -206,83 +206,9 @@ test("reduced motion navigation jumps through the host contract", () => {
     { section: "agents", reduceMotion: true },
   ]);
 });
-test("a turn's Remembered row opens Project at its memory notes", () => {
-  const { model, effects } = fixture({ project: { id: "p", name: "Fixture" } });
-  model.show("project", "memory");
-  expect(model.active).toBe("project");
-  expect(effects.at(-1)).toEqual(["scroll", { section: "memory", reduceMotion: true }]);
-  model.show("general", "memory");
-  expect(effects.at(-1)).toEqual(["scroll", { section: "general", reduceMotion: true }]);
-  model.dispose();
-});
-test("opened cold from a Remembered row, Settings lands on Project's notes once the project arrives", () => {
-  // The window opens before its project is published (PMV-7 design review B2).
-  const { model, effects } = fixture();
-  model.show("project", "memory");
-  expect(model.active).toBe("general");
-  model.publish(publication({ revision: 2, project: { id: "p", name: "Fixture" } }));
-  expect(model.active).toBe("project");
-  expect(effects.at(-2)).toEqual(["scroll", { section: "memory", reduceMotion: true }]);
-  expect(effects.at(-1)).toEqual(["title", "project"]);
-  // Once shown, a later publication leaves the page where the person is.
-  model.select("general");
-  model.publish(publication({ revision: 3, project: { id: "p", name: "Fixture" } }));
-  expect(model.active).toBe("general");
-  model.dispose();
-});
-test("a Remembered row's kept notes open Settings at the first of them (S6)", () => {
-  const note = (id: string) => ({ id, kind: "fact" as const, text: id, author: "agent", resolved: false });
-  const memory = (keptNotes?: string[]) => ({
-    enabled: true,
-    entries: [note("m1"), note("m2")],
-    ...(keptNotes ? { keptNotes } : {}),
-  });
-  const { model, effects } = fixture({ project: { id: "p", name: "Fixture" }, memory: memory(["m2"]) });
-  model.show("project", "memory");
-  expect(effects.at(-1)).toEqual(["scroll", { section: "kept", reduceMotion: true }]);
-  // A kept note no longer listed (forgotten since) opens at the notes.
-  model.publish(publication({ revision: 2, project: { id: "p", name: "Fixture" }, memory: memory(["gone"]) }));
-  model.show("project", "memory");
-  expect(effects.at(-1)).toEqual(["scroll", { section: "memory", reduceMotion: true }]);
-  // Pressed again with the window open, the newly kept notes arrive after
-  // it shows, and it goes to them; the same notes again leave it be.
-  model.publish(publication({ revision: 3, project: { id: "p", name: "Fixture" }, memory: memory(["m1"]) }));
-  expect(effects.filter((e) => e[0] === "scroll").at(-1)).toEqual(["scroll", { section: "kept", reduceMotion: true }]);
-  const scrolls = effects.filter((e) => e[0] === "scroll").length;
-  model.publish(publication({ revision: 4, project: { id: "p", name: "Fixture" }, memory: memory(["m1"]) }));
-  expect(effects.filter((e) => e[0] === "scroll").length).toBe(scrolls);
-  model.dispose();
-});
-test("opened cold, the kept notes are where Settings lands once the project arrives (S6)", () => {
-  const { model, effects } = fixture();
-  model.show("project", "memory");
-  model.publish(publication({
-    revision: 2,
-    project: { id: "p", name: "Fixture" },
-    memory: { enabled: true, entries: [{ id: "m1", kind: "fact", text: "Acme", author: "agent", resolved: false }], keptNotes: ["m1"] },
-  }));
-  expect(model.active).toBe("project");
-  expect(effects.filter((e) => e[0] === "scroll").at(-1)).toEqual(["scroll", { section: "kept", reduceMotion: true }]);
-  model.dispose();
-});
-test("Forget sends a listed note to the host, and nothing else (S5)", async () => {
-  const note = { id: "m1", kind: "fact" as const, text: "Acme", author: "agent", resolved: false };
-  const { model, actions } = fixture({
-    project: { id: "p", name: "Fixture" },
-    memory: { enabled: true, entries: [note], forget: true },
-  });
-  expect(await model.perform({ type: "row", id: "memory.forget", action: "gone" })).toBe(false);
-  expect(actions).toEqual([]);
-  await model.perform({ type: "row", id: "memory.forget", action: "m1" });
-  expect(actions).toEqual([{ type: "row", id: "memory.forget", action: "m1" }]);
-  // A host that doesn't offer Forget gets none.
-  const off = fixture({ project: { id: "p", name: "Fixture" }, memory: { enabled: true, entries: [note] } });
-  expect(await off.model.perform({ type: "row", id: "memory.forget", action: "m1" })).toBe(false);
-  expect(off.actions).toEqual([]);
-});
 test("a page asked for before its project is dropped once the person picks another", () => {
   const { model } = fixture();
-  model.show("project", "memory");
+  model.show("project");
   model.select("agents");
   model.publish(publication({ revision: 2, project: { id: "p", name: "Fixture" } }));
   expect(model.active).toBe("agents");
@@ -597,33 +523,11 @@ test("profile adapter declined acknowledgements never publish read or write valu
   model.dispose();
 });
 
-test("project memory is read-only, searchable and only available with a project", async () => {
-  const { model } = fixture({
-    project: { id: "p", name: "Synthetic" },
-    memory: {
-      enabled: false,
-      entries: [
-        {
-          id: "note",
-          kind: "decision",
-          text: "Synthetic intent",
-          why: "Synthetic reason",
-          author: "agent",
-          updatedAt: 1000,
-          resolved: true,
-        },
-      ],
-    },
-  });
-  model.show("project");
-  expect(model.active).toBe("project");
-  await model.search("Synthetic reason");
-  expect(model.visibleSections).toEqual(["project"]);
-  expect(model.publication.memory?.entries[0].text).toBe("Synthetic intent");
-  expect(await model.write("note", "Changed")).toBe(false);
-  model.publish(publication({ revision: 2 }));
-  expect(model.availableSections).not.toContain("project");
-  expect(model.active).toBe("general");
+test("Project Settings leave out agent notes", async () => {
+  const { model } = fixture({ project: { id: "p", name: "Fixture" } });
+  expect(model.rows.some((r) => r.id === "memory.enabled")).toBe(false);
+  expect(await model.perform({ type: "row", id: "memory.forget", action: "old" })).toBe(false);
+  model.dispose();
 });
 
 test("Shortcuts: found by command, menu or key, and its rows send their actions", async () => {

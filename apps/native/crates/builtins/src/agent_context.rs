@@ -120,71 +120,13 @@ pub fn append(
     }
     prompt.push_str(&format!("\n\nREPRESENTATIVE FRAMES\n{}\nInspect attached beginning/middle/end/playhead frames before visual edits; use render_frames for transitions and additional moments. Unavailable capture is not a visual pass.",json!(reports)));
 }
-/// The project's memory notes for a run's input, whichever harness runs it
-/// (`pm_agents::context::memory`), and the marks of the notes in it
-/// (`context::memory_marks`), read from one snapshot: what a process is sent
-/// is exactly what it is marked with.
-pub(crate) type MemoryEpoch = Option<(u64, u64)>;
-pub(crate) fn memory_snapshot(
-    kernel: &KernelHandle,
-    project: &str,
-) -> ((String, std::collections::BTreeSet<String>), MemoryEpoch) {
-    kernel
-        .published(project)
-        .and_then(|p| {
-            let document = memory_document(&p)?;
-            Some((
-                (
-                    context::memory(&document).unwrap_or_default(),
-                    context::memory_marks(&document),
-                ),
-                Some((p.snapshot.doc_id, p.metadata_revision)),
-            ))
-        })
-        .unwrap_or_default()
+/// Used to fence Aero's journal when a project closes or reopens. Never
+/// consult the legacy notes stored in a project file.
+pub(crate) type JournalEpoch = Option<(u64, u64)>;
+pub(crate) fn journal_epoch(kernel: &KernelHandle, project: &str) -> JournalEpoch {
+    kernel.published(project).map(|p| (p.snapshot.doc_id, p.metadata_revision))
 }
-/// The marks of the project's notes by id (`context::memory_marks_by_id`),
-/// read from one snapshot with its epoch.
-pub(crate) fn memory_ids(
-    kernel: &KernelHandle,
-    project: &str,
-) -> (std::collections::BTreeMap<String, String>, MemoryEpoch) {
-    kernel
-        .published(project)
-        .and_then(|p| {
-            let document = memory_document(&p)?;
-            Some((
-                context::memory_marks_by_id(&document),
-                Some((p.snapshot.doc_id, p.metadata_revision)),
-            ))
-        })
-        .unwrap_or_default()
-}
-pub(crate) fn fallback_memory(
-    kernel: &KernelHandle,
-    project: &str,
-    sent: String,
-    mut epoch: MemoryEpoch,
-) -> pm_agents::launch::FallbackMemory {
-    let kernel = kernel.clone();
-    let project = project.to_owned();
-    pm_agents::launch::FallbackMemory {
-        sent,
-        refresh: Box::new(move || {
-            let ((memory, _), now) = memory_snapshot(&kernel, &project);
-            (std::mem::replace(&mut epoch, now) != now).then_some(memory)
-        }),
-    }
-}
-fn memory_document(p: &Published) -> Option<Value> {
-    let root = p.snapshot.root()?;
-    let field = |key: &str| {
-        root.get(key)
-            .map(|node| json_value(&node.to_value()))
-            .unwrap_or(Value::Null)
-    };
-    Some(json!({"memory":field("memory"),"memoryEnabled":field("memoryEnabled")}))
-}
+
 /// The document, revision and representative times a look was taken at.
 type LookKey = (String, u64, u64, Vec<u64>);
 fn bits(times: &[f64]) -> Vec<u64> {
