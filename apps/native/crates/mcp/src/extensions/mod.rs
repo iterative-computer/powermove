@@ -1510,3 +1510,5 @@ pub fn rebase(host: &dyn ExtensionHost, fork_id: &str, staging: &Path) -> Result
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+#[cfg(test)]
+mod recording_tests;

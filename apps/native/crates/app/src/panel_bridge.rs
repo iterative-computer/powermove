@@ -933,7 +933,7 @@ async fn handle(
                 let image = u32::try_from(ns.windowNumber())
                     .ok()
                     .filter(|n| *n > 0)
-                    .and_then(crate::platform::capture_window)
+                    .and_then(|number| pm_shell::window_capture::capture(number, None, false))
                     .ok_or_else(|| Error::unavailable(
                         "The window server returned no pixels for this window. Capture a panel by its id instead.",
                     ))?;
