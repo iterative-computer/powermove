@@ -31,7 +31,6 @@ pub use control_plane::{
 pub mod interface_mod;
 pub use interface_mod::{ChromeOverrides, INTERFACE_MOD_VERSION, PersistedInterfaceMod};
 #[cfg(target_os = "macos")]
-#[cfg(target_os = "macos")]
 pub mod ease;
 #[cfg(target_os = "macos")]
 pub mod grade;
@@ -64,7 +63,6 @@ pub mod native_control;
 pub mod native_symbol;
 #[cfg(target_os = "macos")]
 pub mod glass_bar;
-#[cfg(target_os = "macos")]
 #[cfg(target_os = "macos")]
 pub mod scopes;
 pub mod session;
