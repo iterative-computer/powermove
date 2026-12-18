@@ -963,6 +963,21 @@ impl Editor {
         }
     }
 
+    /// Snapshots host facts needed by [`crate::control_plane::EditorControlPlane::execute`].
+    pub fn execute_context(
+        &self,
+        extra_openable_panels: Vec<String>,
+        cx: &App,
+    ) -> crate::control_plane::ExecuteContext {
+        crate::control_plane::ExecuteContext {
+            panels: self.panels(cx),
+            extra_openable_panels,
+            look: self.look.clone(),
+            fallback_scheme: self.tokens.scheme,
+            accessibility: self.tokens.accessibility,
+        }
+    }
+
     /// Snapshots the editor UI state into an [`EditorControlPlane`]: the UI
     /// it is about to show when a re-ink is swapping, so a read straight
     /// after an edit sees that edit.

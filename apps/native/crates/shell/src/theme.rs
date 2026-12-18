@@ -240,6 +240,23 @@ fn still(motion: &mut pm_design::Motion) {
     motion.menu_fade = 0.001;
 }
 
+/// Pure token resolution for `look` + `override_state` without reading thread-local state.
+pub fn tokens_for_override(
+    look: &Look,
+    override_state: &ThemeOverride,
+    fallback: Scheme,
+    accessibility: Accessibility,
+) -> Tokens {
+    let scheme = override_state.effective_scheme(fallback);
+    let mut t = look.tokens(scheme, accessibility);
+    if let Ok(patch) = override_state.to_patch(scheme)
+        && !patch.is_empty()
+    {
+        let _ = t.apply_patch(patch.iter().map(|(k, v)| (k.as_str(), *v)));
+    }
+    hold_still(t)
+}
+
 /// Tokens for `look` using the active override's `mode` (`"dark"`/`"light"`),
 /// falling back to `fallback` when `mode` is unset or `"system"`, with any
 /// runtime token overrides layered on top.

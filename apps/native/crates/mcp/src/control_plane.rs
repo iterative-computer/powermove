@@ -7,11 +7,6 @@
 //! (`McpServices`) when a live GPUI host installs overrides.
 use crate::{Automation, Error, McpSession, Result, model};
 use pm_builtins::{BUILTIN_SLOTS, is_protected_surface};
-use pm_design::{
-    Scheme,
-    theme_override::ThemeOverride,
-    Accessibility,
-};
 use pm_kernel::{
     Origin,
     commands::{
@@ -22,10 +17,7 @@ use pm_kernel::{
 };
 use pm_model::{Node, NodeKind};
 use pm_shell::{
-    control_plane::{
-        EditorControlPlane, FloatingPanelRect, StatusBarOverride, ToolbarOverride, UiSnapshot,
-    },
-    keymap,
+    control_plane::{EditorControlPlane, UiSnapshot},
     layout::PANELS,
 };
 use serde::{Deserialize, Serialize};
@@ -269,7 +261,7 @@ pub(crate) struct SubTransaction {
 }
 
 /// Session-owned live UI control plane state.
-pub(crate) struct SessionControlPlane {
+pub struct SessionControlPlane {
     pub editor: EditorControlPlane,
     pub tool_state: pm_model::Value,
     pub tool_defaults: ToolDefaults,
@@ -277,7 +269,7 @@ pub(crate) struct SessionControlPlane {
     pub timeline_ui: TimelineUiState,
     pub timeline_chrome: TimelineChromeState,
     pub panel_replacements: BTreeMap<String, String>,
-    pub sub_transactions: Vec<SubTransaction>,
+    pub(crate) sub_transactions: Vec<SubTransaction>,
     interface_undo: Vec<(UiControlSnapshot, UiControlSnapshot)>,
     interface_redo: Vec<(UiControlSnapshot, UiControlSnapshot)>,
 }
@@ -302,7 +294,7 @@ impl Default for SessionControlPlane {
 }
 
 impl SessionControlPlane {
-    pub fn capture_snapshot(&self, host_snapshot: Option<Value>) -> UiControlSnapshot {
+    pub(crate) fn capture_snapshot(&self, host_snapshot: Option<Value>) -> UiControlSnapshot {
         UiControlSnapshot {
             editor: self.editor.capture_ui_snapshot(),
             tool_state: self.tool_state.clone(),
@@ -315,7 +307,7 @@ impl SessionControlPlane {
         }
     }
 
-    pub fn restore_snapshot(&mut self, snap: &UiControlSnapshot) -> Result<()> {
+    pub(crate) fn restore_snapshot(&mut self, snap: &UiControlSnapshot) -> Result<()> {
         self.editor
             .restore_ui_snapshot(&snap.editor)
             .map_err(Error::invalid)?;
@@ -333,7 +325,7 @@ impl SessionControlPlane {
             "tool": self.editor.active_tool,
             "shapeVariant": self.editor.active_shape_variant,
             "workspace": self.editor.active_workspace_id,
-            "themeMode": theme_mode_str(&self.editor.theme),
+            "themeMode": self.editor.theme.mode.as_deref(),
             "keymapPreset": self.editor.keymap.preset,
         })
     }
@@ -880,14 +872,14 @@ impl McpSession {
             "workspace": self.control_plane.editor.active_workspace_id,
             "viewport": self.control_plane.viewport,
             "timelineUi": self.control_plane.timeline_ui,
-            "themeMode": theme_mode_str(&self.control_plane.editor.theme),
+            "themeMode": self.control_plane.editor.theme.mode.as_deref(),
             "keymapPreset": self.control_plane.editor.keymap.preset,
         }))
     }
 }
 
 /// Executes any non-document control plane op locally against `SessionControlPlane`.
-fn dispatch_local_control(
+pub fn dispatch_local_control(
     cp: &mut SessionControlPlane,
     op: &str,
     args: &Value,
@@ -976,514 +968,35 @@ fn dispatch_local_control(
             Ok(crate::json_value(&updated))
         }
 
-        // --- Layout ---
-        "layout.get" => Ok(layout_json(&cp.editor)),
-        "layout.set" => {
-            let spec = args.get("spec").unwrap_or(args);
-            cp.editor.apply_layout_spec(spec).map_err(Error::invalid)?;
-            Ok(layout_json(&cp.editor))
-        }
-        "layout.movePanel" => {
-            let panel = req_str_any(args, &["panelId", "id"])?;
-            let target = args.get("target").unwrap_or(args);
-            let dock = target
-                .as_str()
-                .or_else(|| target["dock"].as_str())
-                .ok_or_else(|| Error::invalid("layout.movePanel requires target dock"))?;
-            let index = target.get("index").and_then(Value::as_u64).map(|n| n as usize);
-            move_panel_to_dock(&mut cp.editor, &panel, dock, index)?;
-            Ok(layout_json(&cp.editor))
-        }
-        "layout.tabWith" => {
-            let panel = req_str_any(args, &["panelId", "id"])?;
-            let target_id = req_str_any(args, &["targetId", "target"])?;
-            let index = args.get("index").and_then(Value::as_u64).map(|n| n as usize);
-            if panel.eq_ignore_ascii_case("settings") {
-                return Err(Error::invalid("settings panel is protected"));
-            }
-            let _ = cp.editor.chrome.floating_panels.remove(&panel);
-            if cp.editor.layout.find(&panel).is_none() {
-                if cp.editor.layout.find(&target_id).is_none() {
-                    return Err(Error::invalid(format!("Target panel {target_id} is not open")));
-                }
-                let panels = pm_shell::layout::Panels::default();
-                if PANELS.contains(&panel.as_str()) {
-                    cp.editor
-                        .layout
-                        .show_panel(&panel, &panels)
-                        .map_err(|e| Error::invalid(e.to_string()))?;
-                }
-            }
-            cp.editor
-                .layout
-                .tab_with(&panel, &target_id, index)
-                .map_err(|e| Error::invalid(e.to_string()))?;
-            sync_workspace(&mut cp.editor);
-            Ok(layout_json(&cp.editor))
-        }
-        "layout.setSizes" => {
-            if let Some(dock_id) = args.get("dockId").and_then(Value::as_str) {
-                let sizes: Vec<Option<f32>> = args["sizes"]
-                    .as_array()
-                    .ok_or_else(|| Error::invalid("layout.setSizes expects sizes array"))?
-                    .iter()
-                    .map(|v| v.as_f64().map(|n| n as f32))
-                    .collect();
-                cp.editor
-                    .layout
-                    .set_group_sizes(dock_id, &sizes)
-                    .map_err(|e| Error::invalid(e.to_string()))?;
-            } else {
-                let map = args
-                    .get("sizesByDock")
-                    .or_else(|| args.get("sizes"))
-                    .unwrap_or(args)
-                    .as_object()
-                    .ok_or_else(|| Error::invalid("layout.setSizes expects { left?, right?, bottom?, top? }"))?;
-                for (dock_id, v) in map {
-                    let size = v
-                        .as_f64()
-                        .filter(|n| n.is_finite() && *n > 0.0)
-                        .ok_or_else(|| Error::invalid(format!("Invalid dock size for {dock_id}")))?
-                        as f32;
-                    if cp.editor.layout.docks.iter().any(|d| d.id == *dock_id) {
-                        cp.editor
-                            .layout
-                            .set_dock_size(dock_id, Some(size))
-                            .map_err(|e| Error::invalid(e.to_string()))?;
-                    }
-                }
-            }
-            sync_workspace(&mut cp.editor);
-            Ok(layout_json(&cp.editor))
-        }
-        "layout.collapse" => {
-            let panel = req_str_any(args, &["panelId", "id"])?;
-            let collapsed = args["collapsed"].as_bool().unwrap_or(true);
-            if cp.editor.layout.docks.iter().any(|d| d.id == panel) {
-                cp.editor
-                    .layout
-                    .set_dock_collapsed(&panel, collapsed)
-                    .map_err(|e| Error::invalid(e.to_string()))?;
-            } else {
-                cp.editor
-                    .layout
-                    .set_panel_collapsed(&panel, collapsed)
-                    .map_err(|e| Error::invalid(e.to_string()))?;
-            }
-            sync_workspace(&mut cp.editor);
-            Ok(layout_json(&cp.editor))
-        }
-        "layout.maximize" => {
-            let panel = args["id"]
-                .as_str()
-                .or_else(|| args["panelId"].as_str())
-                .filter(|s| !s.is_empty());
-            cp.editor.maximize_panel(panel).map_err(Error::invalid)?;
-            Ok(layout_json(&cp.editor))
-        }
-        "layout.open" => {
-            let panel = req_str_any(args, &["panelId", "id"])?;
-            if panel.eq_ignore_ascii_case("settings") {
-                return Err(Error::invalid("settings panel is protected"));
-            }
-            let _ = cp.editor.chrome.floating_panels.remove(&panel);
-            if cp.editor.layout.find(&panel).is_none() {
-                let panels = pm_shell::layout::Panels::default();
-                if PANELS.contains(&panel.as_str()) {
-                    cp.editor
-                        .layout
-                        .show_panel(&panel, &panels)
-                        .map_err(|e| Error::invalid(e.to_string()))?;
-                } else {
-                    move_panel_to_dock(&mut cp.editor, &panel, "right", None)?;
-                }
-            } else {
-                cp.editor
-                    .layout
-                    .set_active_tab(&panel)
-                    .map_err(|e| Error::invalid(e.to_string()))?;
-            }
-            sync_workspace(&mut cp.editor);
-            Ok(layout_json(&cp.editor))
-        }
-        "layout.close" => {
-            let panel = req_str_any(args, &["panelId", "id"])?;
-            if panel.eq_ignore_ascii_case("settings") {
-                return Err(Error::invalid("settings panel is protected"));
-            }
-            let _ = cp.editor.chrome.floating_panels.remove(&panel);
-            if cp.editor.layout.find(&panel).is_some() {
-                cp.editor
-                    .layout
-                    .close_panel(&panel)
-                    .map_err(|e| Error::invalid(e.to_string()))?;
-            }
-            if cp.editor.maximized_panel.as_deref() == Some(panel.as_str()) {
-                cp.editor.maximized_panel = None;
-            }
-            sync_workspace(&mut cp.editor);
-            Ok(layout_json(&cp.editor))
-        }
-        "layout.popout" => {
-            let panel = req_str_any(args, &["panelId", "id"])?;
-            let r = args.get("rect").unwrap_or(&Value::Null);
-            let rect = FloatingPanelRect {
-                x: r["x"].as_f64().unwrap_or(100.0) as f32,
-                y: r["y"].as_f64().unwrap_or(100.0) as f32,
-                width: r["width"].as_f64().unwrap_or(360.0) as f32,
-                height: r["height"].as_f64().unwrap_or(520.0) as f32,
-                visible: true,
-            };
-            let stored = cp
-                .editor
-                .popout_panel(&panel, rect)
-                .map_err(Error::invalid)?;
-            Ok(json!({
-                "id": panel,
-                "x": stored.x,
-                "y": stored.y,
-                "width": stored.width,
-                "height": stored.height,
-                "visible": stored.visible,
-            }))
-        }
-        "layout.dockFloating" => {
-            let panel = req_str_any(args, &["panelId", "id"])?;
-            let dock_id = args["dockId"]
-                .as_str()
-                .or_else(|| args["dock"].as_str())
-                .unwrap_or("right");
-            cp.editor
-                .dock_floating(&panel, dock_id)
-                .map_err(Error::invalid)?;
-            Ok(layout_json(&cp.editor))
-        }
-
-        // --- Workspace ---
-        "workspace.list" => Ok(json!(cp.editor.list_workspaces())),
-        "workspace.get" => {
-            let id = args["id"]
-                .as_str()
-                .unwrap_or(&cp.editor.active_workspace_id)
-                .to_owned();
-            if id == cp.editor.active_workspace_id {
-                let mut rec = cp
-                    .editor
-                    .export_workspace_json(Some(&id))
-                    .map_err(Error::invalid)?;
-                rec["active"] = json!(true);
-                rec["layout"] = layout_json(&cp.editor);
-                Ok(rec)
-            } else {
-                cp.editor
-                    .get_workspace(&id)
-                    .ok_or_else(|| Error::invalid(format!("Unknown workspace: {id}")))
-            }
-        }
-        "workspace.activate" => {
-            let id = req_str(args, "id")?;
-            let rec = cp.editor.activate_workspace(&id).map_err(Error::invalid)?;
-            Ok(rec)
-        }
-        "workspace.create" => {
-            let name = args["spec"]["name"]
-                .as_str()
-                .or_else(|| args["name"].as_str())
-                .unwrap_or("Workspace");
-            let mut layout = None;
-            if let Some(lval) = args
-                .get("spec")
-                .and_then(|s| s.get("layout"))
-                .or_else(|| args.get("layout"))
-            {
-                let mut l = cp.editor.layout.clone();
-                l.apply_full_spec(lval).map_err(Error::invalid)?;
-                layout = Some(l);
-            }
-            let rec = cp
-                .editor
-                .create_workspace(name, layout)
-                .map_err(Error::invalid)?;
-            Ok(json!(rec["id"].as_str().unwrap_or_default()))
-        }
-        "workspace.update" => {
-            let id = req_str(args, "id")?;
-            let patch = args.get("patch").unwrap_or(args);
-            cp.editor
-                .update_workspace(&id, patch)
-                .map_err(Error::invalid)
-        }
-        "workspace.rename" => {
-            let id = req_str(args, "id")?;
-            let name = req_str_any(args, &["name", "newName"])?;
-            cp.editor
-                .rename_workspace(&id, &name)
-                .map_err(Error::invalid)
-        }
-        "workspace.duplicate" => {
-            let id = req_str(args, "id")?;
-            let new_name = args["name"].as_str().or_else(|| args["newName"].as_str());
-            let rec = cp
-                .editor
-                .duplicate_workspace(&id, new_name)
-                .map_err(Error::invalid)?;
-            Ok(json!(rec["id"].as_str().unwrap_or_default()))
-        }
-        "workspace.delete" => {
-            let id = req_str(args, "id")?;
-            cp.editor.delete_workspace(&id).map_err(Error::invalid)?;
-            Ok(json!({ "deleted": true, "id": id }))
-        }
-        "workspace.reset" => {
-            let id = args["id"]
-                .as_str()
-                .unwrap_or(&cp.editor.active_workspace_id)
-                .to_owned();
-            cp.editor.reset_workspace(&id).map_err(Error::invalid)
-        }
-        "workspace.export" | "workspace.exportJson" => {
-            let id = args["id"].as_str();
-            let val = cp
-                .editor
-                .export_workspace_json(id)
-                .map_err(Error::invalid)?;
-            Ok(json!(val.to_string()))
-        }
-        "workspace.import" | "workspace.importJson" => {
-            let raw = args.get("json").unwrap_or(args);
-            let parsed: Value = if let Some(s) = raw.as_str() {
-                serde_json::from_str(s).map_err(|e| Error::invalid(format!("Invalid JSON: {e}")))?
-            } else {
-                raw.clone()
-            };
-            let activate = args["activate"].as_bool().unwrap_or(false);
-            let rec = cp
-                .editor
-                .import_workspace_json(&parsed, activate)
-                .map_err(Error::invalid)?;
-            Ok(json!(rec["id"].as_str().unwrap_or_default()))
-        }
-        "workspace.applyPreset" => {
-            let id = req_str(args, "id")?;
-            if cp.editor.apply_named_preset(&id).is_err() {
-                cp.editor.activate_workspace(&id).map_err(Error::invalid)?;
-            }
-            Ok(json!({
-                "preset": id,
-                "activeWorkspaceId": cp.editor.active_workspace_id,
-                "layout": layout_json(&cp.editor),
-                "keymapPreset": cp.editor.keymap.preset,
-                "theme": theme_get_value(&cp.editor.theme)?,
-            }))
-        }
-
-        // --- Theme ---
-        "theme.get" => theme_get_value(&cp.editor.theme),
-        "theme.setMode" => {
-            let mode = args["mode"].as_str();
-            cp.editor.set_theme_mode(mode).map_err(Error::invalid)?;
-            theme_get_value(&cp.editor.theme)
-        }
-        "theme.patch" => {
-            let tokens = args
-                .get("tokens")
-                .unwrap_or(args)
-                .as_object()
-                .ok_or_else(|| Error::invalid("theme.patch expects a tokens object"))?;
-            let scheme = parse_scheme(args["scheme"].as_str())?;
-            let mut str_entries: Vec<(String, String)> = Vec::new();
-            let mut num_entries: Vec<(String, f64)> = Vec::new();
-            for (k, v) in tokens {
-                match v {
-                    Value::String(s) => str_entries.push((k.clone(), s.clone())),
-                    Value::Number(n) => {
-                        let f = n
-                            .as_f64()
-                            .filter(|f| f.is_finite())
-                            .ok_or_else(|| Error::invalid(format!("Invalid token number for {k}")))?;
-                        num_entries.push((k.clone(), f));
-                    }
-                    _ => {
-                        return Err(Error::invalid(format!(
-                            "Theme token {k} must be a string or number"
-                        )));
-                    }
-                }
-            }
-            if !str_entries.is_empty() {
-                cp.editor
-                    .patch_theme_tokens(scheme, str_entries)
-                    .map_err(Error::invalid)?;
-            }
-            if !num_entries.is_empty() {
-                let refs: Vec<(&str, f64)> =
-                    num_entries.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-                cp.editor
-                    .patch_theme_numeric(scheme, refs)
-                    .map_err(Error::invalid)?;
-            }
-            theme_get_value(&cp.editor.theme)
-        }
-        "theme.applyCss" => {
-            let css = args["css"].as_str().map(str::to_owned);
-            cp.editor.set_theme_custom_css(css);
-            theme_get_value(&cp.editor.theme)
-        }
-        "theme.reset" => {
-            let keys: Option<Vec<String>> = args["keys"]
-                .as_array()
-                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect());
-            cp.editor.reset_theme(keys.as_deref());
-            theme_get_value(&cp.editor.theme)
-        }
-
-        // --- Chrome ---
-        "chrome.toolbar.get" => Ok(toolbar_json(&cp.editor.chrome.toolbar)),
-        "chrome.toolbar.set" => {
-            let patch = args.get("patch").unwrap_or(args);
-            let reset = args
-                .get("reset")
-                .and_then(Value::as_bool)
-                .or_else(|| patch.get("reset").and_then(Value::as_bool))
-                .unwrap_or(false);
-            let next = if reset {
-                ToolbarOverride::default()
-            } else {
-                let mut cur = cp.editor.chrome.toolbar.clone();
-                cur.apply_patch(patch).map_err(Error::invalid)?;
-                cur
-            };
-            cp.editor
-                .chrome
-                .set_toolbar(next)
-                .map_err(Error::invalid)?;
-            Ok(toolbar_json(&cp.editor.chrome.toolbar))
-        }
-        "chrome.strings.get" => Ok(json!(cp.editor.chrome.strings)),
-        "chrome.strings.set" => {
-            let map = args.get("strings").unwrap_or(args);
-            let map = map.as_object().ok_or_else(|| Error::invalid("strings is { word: replacement }"))?;
-            for (from, to) in map {
-                match to {
-                    Value::Null => {
-                        cp.editor.chrome.strings.remove(from);
-                    }
-                    Value::String(to) => {
-                        cp.editor.chrome.strings.insert(from.clone(), to.clone());
-                    }
-                    _ => return Err(Error::invalid("Each rename is a word or phrase to a word or phrase (null removes it)")),
-                }
-            }
-            Ok(json!(cp.editor.chrome.strings))
-        }
-        "chrome.strings.clear" => {
-            cp.editor.chrome.strings.clear();
-            Ok(json!(cp.editor.chrome.strings))
-        }
-        "chrome.panelHeaders.get" => Ok(json!(cp.editor.chrome.panel_headers)),
-        "chrome.panelHeaders.set" => {
-            let panel_id = req_str_any(args, &["panelId", "id"])?;
-            let p = args.get("patch").unwrap_or(args);
-            let mut hdr = cp
-                .editor
-                .chrome
-                .panel_headers
-                .get(&panel_id)
-                .cloned()
-                .unwrap_or_default();
-            if let Some(t) = p.get("title") {
-                hdr.title = t.as_str().map(str::to_owned);
-            }
-            if let Some(i) = p.get("icon") {
-                hdr.icon = i.as_str().map(str::to_owned);
-            }
-            if let Some(b) = p.get("badge") {
-                hdr.badge = b.as_str().map(str::to_owned);
-            }
-            if let Some(h) = p.get("hidden").and_then(Value::as_bool) {
-                hdr.hidden = Some(h);
-            }
-            cp.editor
-                .chrome
-                .set_panel_header(&panel_id, hdr)
-                .map_err(Error::invalid)?;
-            Ok(json!(cp.editor.chrome.panel_headers))
-        }
-        "chrome.panelHeaders.clear" => {
-            if let Some(panel_id) = args["panelId"].as_str() {
-                cp.editor.chrome.panel_headers.remove(panel_id);
-            } else {
-                cp.editor.chrome.panel_headers.clear();
-            }
-            Ok(json!(cp.editor.chrome.panel_headers))
-        }
-        "chrome.statusBar.get" => Ok(status_bar_json(&cp.editor.chrome.status_bar)),
-        "chrome.statusBar.set" => {
-            let p = args.get("patch").unwrap_or(args);
-            let mut next = cp.editor.chrome.status_bar.clone();
-            next.apply_patch(p);
-            cp.editor.chrome.set_status_bar(next);
-            Ok(status_bar_json(&cp.editor.chrome.status_bar))
-        }
+        // --- Timeline chrome (headless keeps a full TimelineChromeState mirror) ---
         "chrome.timeline.get" => {
             cp.timeline_chrome = TimelineChromeState::from_override(&cp.editor.chrome.timeline);
             Ok(json!(cp.timeline_chrome))
         }
         "chrome.timeline.set" => {
-            let p = args.get("patch").unwrap_or(args);
-            let mut tl = cp.editor.chrome.timeline.clone();
-            tl.apply_checked(p).map_err(Error::invalid)?;
-            cp.editor.chrome.set_timeline(tl);
+            cp.editor
+                .execute(
+                    op,
+                    args,
+                    &pm_shell::control_plane::ExecuteContext::default(),
+                    pm_shell::control_plane::HostProfile::HEADLESS_MCP,
+                )
+                .map_err(Error::invalid)?;
             cp.timeline_chrome = TimelineChromeState::from_override(&cp.editor.chrome.timeline);
             Ok(json!(cp.timeline_chrome))
         }
 
-        // --- Keymap ---
-        "keymap.get" => {
-            let mut val = cp.editor.export_keymap_json();
-            val["conflicts"] = clashes_json(&cp.editor.keymap_conflicts());
-            Ok(val)
-        }
-        "keymap.presets" => Ok(json!(
-            keymap::list_presets()
-                .into_iter()
-                .map(|(id, name)| json!({ "id": id, "name": name }))
-                .collect::<Vec<_>>()
-        )),
-        "keymap.setPreset" => {
-            let id = req_str(args, "id")?;
-            let km = cp.editor.apply_keymap_preset(&id).map_err(Error::invalid)?;
-            Ok(keymap::to_value(&km))
-        }
-        "keymap.bind" => {
-            let command = req_str(args, "command")?;
-            let keys = parse_keys(args.get("keys"))?;
-            let cmd_args = args["args"].as_array().cloned().unwrap_or_default();
-            let km = cp
-                .editor
-                .bind_key(&command, &keys, cmd_args)
-                .map_err(Error::invalid)?;
-            Ok(keymap::to_value(&km))
-        }
-        "keymap.unbind" => {
-            let command = req_str(args, "command")?;
-            let keys = parse_keys(args.get("keys"))?;
-            let km = cp
-                .editor
-                .unbind_key(&command, &keys)
-                .map_err(Error::invalid)?;
-            Ok(keymap::to_value(&km))
-        }
-        "keymap.conflicts" => Ok(clashes_json(&cp.editor.keymap_conflicts())),
-        "keymap.set" => {
-            let km = args.get("keymap").unwrap_or(args);
-            let parsed = cp
-                .editor
-                .import_keymap_json(km)
-                .map_err(Error::invalid)?;
-            Ok(keymap::to_value(&parsed))
-        }
+        // --- Shared pure control plane (layout, workspace, theme, chrome, keymap, controls) ---
+        op if EditorControlPlane::handles_op(op) => cp
+            .editor
+            .execute(
+                op,
+                args,
+                &pm_shell::control_plane::ExecuteContext::default(),
+                pm_shell::control_plane::HostProfile::HEADLESS_MCP,
+            )
+            .map(|out| out.value)
+            .map_err(Error::invalid),
 
         // --- Viewport ---
         "viewport.get" => Ok(json!(cp.viewport)),
@@ -1776,58 +1289,6 @@ fn dispatch_local_control(
             }))
         }
 
-        // --- Controls & Liquid Glass ---
-        "controls.inventory" => Ok(cp.editor.controls_inventory()),
-        "controls.get" => {
-            let target = opt_str(args, "target")?;
-            Ok(cp.editor.controls_get(target.as_deref()))
-        }
-        "controls.set" => {
-            let target = req_str(args, "target")?;
-            let style = args
-                .get("style")
-                .filter(|v| !v.is_null())
-                .ok_or_else(|| Error::invalid("controls.set requires style object"))?;
-            cp.editor
-                .controls_set(&target, style)
-                .map_err(Error::invalid)
-        }
-        "controls.setMany" => {
-            let styles = args
-                .get("styles")
-                .or_else(|| args.get("map"))
-                .unwrap_or(args);
-            cp.editor
-                .controls_set_many(styles)
-                .map_err(Error::invalid)
-        }
-        "controls.preset" => {
-            let name = req_str_any(args, &["name", "preset", "id"])?;
-            cp.editor.controls_preset(&name).map_err(Error::invalid)
-        }
-        "controls.mount" => {
-            let target = req_str(args, "target")?;
-            let spec = args
-                .get("spec")
-                .or_else(|| args.get("component"))
-                .filter(|v| !v.is_null())
-                .ok_or_else(|| Error::invalid("controls.mount requires component spec"))?;
-            let mode = opt_str(args, "mode")?;
-            cp.editor
-                .controls_mount(&target, spec, mode.as_deref())
-                .map_err(Error::invalid)
-        }
-        "controls.unmount" => {
-            let target = req_str(args, "target")?;
-            cp.editor.controls_unmount(&target).map_err(Error::invalid)
-        }
-        "controls.reset" => {
-            let target = opt_str(args, "target")?;
-            cp.editor
-                .controls_reset(target.as_deref())
-                .map_err(Error::invalid)
-        }
-
         _ => Err(Error::invalid(format!("Unknown control plane op: {op}"))),
     }
 }
@@ -1873,155 +1334,6 @@ fn defaults_json(d: &ToolDefaults) -> Value {
             "closed": d.pen.closed,
         }
     })
-}
-
-fn layout_json(editor: &EditorControlPlane) -> Value {
-    let mut spec = editor.layout_spec();
-    if let Some(obj) = spec.as_object_mut() {
-        obj.insert("fullWidthBottom".into(), json!(editor.layout.full_width_bottom));
-        if let Some(fb) = obj.get("flex_bases").cloned() {
-            obj.insert("flexBases".into(), fb);
-        }
-        if let Some(fp) = obj.get("floating_panels").cloned() {
-            obj.insert("floatingPanels".into(), fp.clone());
-            obj.insert("floating".into(), fp);
-        }
-        if let Some(mp) = obj.get("maximized_panel").cloned() {
-            obj.insert("maximizedPanel".into(), mp.clone());
-            obj.insert("maximized".into(), mp);
-        }
-    }
-    spec
-}
-
-fn move_panel_to_dock(
-    editor: &mut EditorControlPlane,
-    panel: &str,
-    dock: &str,
-    _index: Option<usize>,
-) -> Result<()> {
-    if panel.eq_ignore_ascii_case("settings") {
-        return Err(Error::invalid("settings panel is protected"));
-    }
-    if panel == "viewer" && dock != "center" {
-        return Err(Error::invalid("viewer must remain in center dock"));
-    }
-    let _ = editor.chrome.floating_panels.remove(panel);
-    if editor.layout.find(panel).is_some() {
-        let edge = match dock {
-            "left" => pm_shell::layout::Edge::Left,
-            "right" => pm_shell::layout::Edge::Right,
-            "top" => pm_shell::layout::Edge::Top,
-            "bottom" => pm_shell::layout::Edge::Bottom,
-            _ => return Err(Error::invalid(format!("Unknown target dock: {dock}"))),
-        };
-        editor
-            .layout
-            .move_panel_to(panel, pm_shell::layout::DropTarget::Edge(edge))
-            .map_err(|e| Error::invalid(e.to_string()))?;
-    } else if matches!(dock, "left" | "right" | "bottom" | "top") {
-        editor.dock_floating(panel, dock).map_err(Error::invalid)?;
-    } else {
-        return Err(Error::invalid(format!("Unknown target dock: {dock}")));
-    }
-    sync_workspace(editor);
-    Ok(())
-}
-
-fn sync_workspace(editor: &mut EditorControlPlane) {
-    let id = editor.active_workspace_id.clone();
-    if let Some(slot) = editor
-        .workspaces
-        .iter_mut()
-        .find(|r| pm_shell::workspace::record_id(r) == Some(id.as_str()))
-    {
-        let mut updated = pm_shell::workspace::write(&editor.layout, slot);
-        if editor.chrome.floating_panels.is_empty() {
-            if let Some(obj) = updated.as_object_mut() {
-                obj.remove("floatingPanels");
-            }
-        } else {
-            updated["floatingPanels"] = json!(editor.chrome.floating_panels);
-        }
-        *slot = updated;
-    }
-}
-
-fn clashes_json(clashes: &[keymap::Clash]) -> Value {
-    json!(
-        clashes
-            .iter()
-            .map(|c| json!({
-                "chord": c.chord,
-                "commands": c.commands.iter().map(|(cmd, a)| json!({ "command": cmd, "args": a })).collect::<Vec<_>>(),
-                "menu": c.menu,
-            }))
-            .collect::<Vec<_>>()
-    )
-}
-
-fn theme_mode_str(theme: &ThemeOverride) -> Option<&str> {
-    theme.mode.as_deref()
-}
-
-fn theme_get_value(theme: &ThemeOverride) -> Result<Value> {
-    let dark = theme
-        .resolve(Scheme::Dark, Accessibility::default())
-        .map_err(|e| Error::invalid(e.0))?;
-    let schema = theme
-        .schema(Scheme::Dark, Accessibility::default())
-        .map_err(|e| Error::invalid(e.0))?;
-    Ok(json!({
-        "mode": theme_mode_str(theme),
-        "dark": theme.dark_tokens,
-        "light": theme.light_tokens,
-        "customCss": theme.custom_css,
-        "resolvedDark": {
-            "window": dark.colors.window,
-            "panel": dark.colors.panel,
-            "accent": dark.colors.accent,
-            "separator": dark.colors.separator,
-            "text": dark.colors.text,
-            "textMuted": dark.colors.muted,
-        },
-        "schemaCount": schema.len(),
-    }))
-}
-
-fn toolbar_json(t: &ToolbarOverride) -> Value {
-    t.to_camel_json()
-}
-
-fn status_bar_json(s: &StatusBarOverride) -> Value {
-    s.to_camel_json()
-}
-
-fn parse_scheme(s: Option<&str>) -> Result<Option<Scheme>> {
-    match s {
-        None => Ok(None),
-        Some("dark") => Ok(Some(Scheme::Dark)),
-        Some("light") => Ok(Some(Scheme::Light)),
-        Some(other) => Err(Error::invalid(format!("Unknown scheme: {other}"))),
-    }
-}
-
-fn parse_keys(v: Option<&Value>) -> Result<Vec<String>> {
-    match v {
-        Some(Value::String(s)) if !s.trim().is_empty() => Ok(vec![s.trim().to_owned()]),
-        Some(Value::Array(arr)) => {
-            let out: Vec<String> = arr
-                .iter()
-                .filter_map(|x| x.as_str().map(|s| s.trim().to_owned()))
-                .filter(|s| !s.is_empty())
-                .collect();
-            if out.is_empty() {
-                Err(Error::invalid("Expected at least one key chord"))
-            } else {
-                Ok(out)
-            }
-        }
-        _ => Err(Error::invalid("Expected keys string or string[]")),
-    }
 }
 
 fn list_system_fonts() -> Vec<String> {
@@ -2109,14 +1421,6 @@ fn measure_font(args: &Value) -> Result<Value> {
         "lineHeight": (line_height * 100.0).round() / 100.0,
         "lines": line_count,
     }))
-}
-
-fn opt_str(v: &Value, key: &str) -> Result<Option<String>> {
-    match v.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(Error::invalid(format!("{key} must be a string"))),
-    }
 }
 
 fn req_str(v: &Value, key: &str) -> Result<String> {
