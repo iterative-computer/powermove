@@ -1,8 +1,6 @@
 use super::{Component, Layout, accessible_label, interactive};
 use crate::{Id, Node, Surface};
-use accesskit::{
-    Action, ActionData, ActionRequest, HasPopup, NodeId, Role, Toggled, Tree, TreeId, TreeUpdate,
-};
+use accesskit::{Action, HasPopup, NodeId, Role, Toggled, Tree, TreeId, TreeUpdate};
 use serde_json::Value;
 
 /// VoiceOver reads units as words (language §16: `Opacity, 100 percent`).
@@ -266,48 +264,4 @@ pub fn accessibility_tree(surface: &Surface, layout: &Layout, focus: Option<Id>)
         tree_id: TreeId::ROOT,
         focus: NodeId(focus.filter(|id| surface.node(*id).is_some()).unwrap_or(0)),
     }
-}
-#[derive(Clone, Debug, PartialEq)]
-pub enum NativeAction {
-    Focus(Id),
-    Click(Id),
-    Expand(Id, bool),
-    Step(Id, bool),
-    SetText(Id, String),
-    SetNumber(Id, f64),
-}
-/// Validate on the native side, then enqueue through the same input/binding
-/// driver as pointer/keyboard input. The caller must also match realm generation
-/// and revision; an AccessKit request alone carries neither.
-pub fn accessibility_action(
-    surface: &Surface,
-    expected_revision: u64,
-    request: ActionRequest,
-) -> Result<NativeAction, String> {
-    if expected_revision != surface.revision() || request.target_tree != TreeId::ROOT {
-        return Err("stale accessibility tree".into());
-    }
-    let id = request.target_node.0;
-    let source = surface.node(id).ok_or("missing accessibility target")?;
-    if !project(surface, source, &Layout::new()).supports_action(request.action) {
-        return Err("unsupported accessibility action".into());
-    }
-    Ok(match request.action {
-        Action::Focus => NativeAction::Focus(id),
-        Action::Click => NativeAction::Click(id),
-        Action::Expand => NativeAction::Expand(id, true),
-        Action::Collapse => NativeAction::Expand(id, false),
-        Action::Increment => NativeAction::Step(id, true),
-        Action::Decrement => NativeAction::Step(id, false),
-        Action::SetValue => match request.data {
-            Some(ActionData::Value(value)) => NativeAction::SetText(id, value.into()),
-            Some(ActionData::NumericValue(value))
-                if value.is_finite() && Component::of(source) == Some(Component::NumberField) =>
-            {
-                NativeAction::SetNumber(id, value)
-            }
-            _ => return Err("invalid accessibility value".into()),
-        },
-        _ => return Err("unsupported accessibility action".into()),
-    })
 }

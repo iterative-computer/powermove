@@ -3,8 +3,7 @@
 //! # Open ([`open_project`])
 //!
 //! Blocking and I/O heavy: call it **off the UI thread** (GPUI callers pass
-//! it to their background executor; [`spawn_open`] is a plain-thread
-//! fallback). It reads JSON, PMV3 and PMV4 through
+//! it to their background executor). It reads JSON, PMV3 and PMV4 through
 //! [`pm_model::container::read_container`], then, like `ProjectFiles.open`
 //! in the old app:
 //!
@@ -1082,16 +1081,4 @@ pub(crate) fn validate_stored_project(project: &Value) -> Result<(), ProjectIoEr
     } else {
         Err(ProjectIoError::NotAProject)
     }
-}
-
-/// Runs [`open_project`] on a new thread. GPUI callers usually use their
-/// own background executor instead.
-pub fn spawn_open(
-    path: PathBuf,
-    options: OpenOptions,
-) -> std::thread::JoinHandle<Result<OpenedProject, ProjectIoError>> {
-    std::thread::Builder::new()
-        .name("pm-open-project".into())
-        .spawn(move || open_project(&path, options))
-        .expect("spawn the open thread")
 }

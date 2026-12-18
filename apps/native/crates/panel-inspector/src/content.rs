@@ -32,10 +32,6 @@ pub struct FontFacts {
     pub faces: Vec<FontFace>,
     pub readable: bool,
 }
-/// Platform font enumeration/inspection is outside this model.
-pub trait FontProvider {
-    fn inspect(&self, family: &str, refresh: bool) -> Result<FontFacts, InspectorError>;
-}
 #[derive(Clone, Debug, PartialEq)]
 pub struct AxisState {
     pub axis: FontAxis,
@@ -44,34 +40,8 @@ pub struct AxisState {
 }
 pub use pm_kernel::commands::timing::RetimeMode as RemapMode;
 
-pub fn nearest_face(faces: &[FontFace], weight: f64, italic: bool) -> Option<&FontFace> {
-    let same_slope = faces.iter().any(|f| f.italic == italic);
-    faces
-        .iter()
-        .filter(|f| !same_slope || f.italic == italic)
-        .min_by(|a, b| {
-            (a.weight - weight)
-                .abs()
-                .total_cmp(&(b.weight - weight).abs())
-        })
-}
 pub fn valid_axis_tag(tag: &str) -> bool {
     tag.len() == 4 && tag.bytes().all(|b| (0x20..=0x7e).contains(&b))
-}
-pub fn smoothing_detent(value: f64) -> Result<f64, InspectorError> {
-    if !value.is_finite() {
-        return Err(InspectorError::InvalidInput);
-    }
-    Ok(if (value - 60.0).abs() <= 2.0 {
-        60.0
-    } else {
-        value.clamp(0.0, 100.0)
-    })
-}
-/// Cycle-safe tag behavior, including the shipped maximum nesting depth.
-pub fn precomp_carries_audio(comp: &str, comps: &Value) -> bool {
-    let comps = pm_model::Node::from_value(comps.clone(), 0);
-    precomp_node_carries_audio(comp, Some(&comps))
 }
 
 pub(crate) fn precomp_node_carries_audio(comp: &str, comps: Option<&pm_model::Node>) -> bool {
@@ -185,23 +155,6 @@ impl Inspector {
         )))
     }
 
-    pub fn set_content_patch(
-        &mut self,
-        caller: Caller,
-        layer: &str,
-        patch: &Map,
-        time: f64,
-    ) -> Result<Request, InspectorError> {
-        let bindings = patch
-            .keys()
-            .map(|k| Binding::Content {
-                layer: layer.into(),
-                field: k.to_string_lossy(),
-            })
-            .collect::<Vec<_>>();
-        let values = patch.values().cloned().collect::<Vec<_>>();
-        self.set_many(caller, &bindings, &values, time)
-    }
     pub fn independent_corners(
         &mut self,
         caller: Caller,
@@ -361,42 +314,6 @@ impl Inspector {
         }
         self.transaction(caller, commands)
     }
-    /// Import happens asynchronously in the host. Accept only a registered
-    /// asset of the requested kind; cancellation calls no model mutation.
-    pub fn imported_source(
-        &mut self,
-        caller: Caller,
-        layer: &str,
-        kind: &str,
-        asset: &str,
-        time: f64,
-    ) -> Result<Request, InspectorError> {
-        if !["image", "video"].contains(&kind) || text(&self.layer(layer)?, "type") != kind {
-            return Err(InspectorError::InvalidInput);
-        }
-        let root = self
-            .published
-            .snapshot
-            .root()
-            .ok_or(InspectorError::InvalidInput)?;
-        let actual = root
-            .get("assets")
-            .and_then(|a| a.get(asset))
-            .map(|a| a.to_value())
-            .ok_or(InspectorError::InvalidInput)?;
-        if text(&actual, "kind") != kind {
-            return Err(InspectorError::InvalidInput);
-        }
-        self.set(
-            caller,
-            Binding::Content {
-                layer: layer.into(),
-                field: "asset".into(),
-            },
-            asset.into(),
-            time,
-        )
-    }
     /// The Time buttons (`retiming.ts`): one kernel step, as the menu and
     /// the agent run it.
     pub fn remap(
@@ -421,5 +338,22 @@ impl Inspector {
                 .into(),
             ],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::precomp_node_carries_audio;
+
+    #[test]
+    fn recursive_audio_detection_handles_video_missing_and_cycles() {
+        let comps = pm_model::Node::from_value(
+            pm_model::json::parse(r#"{"a":{"layers":[{"type":"precomp","d":{"comp":"b"}}]},"b":{"layers":[{"type":"video","d":{"asset":"V","embeddedAudio":true}}]},"cycle":{"layers":[{"type":"precomp","d":{"comp":"cycle"}}]},"silent":{"layers":[{"type":"video","d":{"asset":"V","embeddedAudio":false}}]}}"#).unwrap(),
+            0,
+        );
+        assert!(precomp_node_carries_audio("a", Some(&comps)));
+        for id in ["missing", "cycle", "silent", ""] {
+            assert!(!precomp_node_carries_audio(id, Some(&comps)));
+        }
     }
 }

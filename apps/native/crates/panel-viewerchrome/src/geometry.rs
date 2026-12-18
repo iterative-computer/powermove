@@ -252,72 +252,10 @@ impl Navigation {
             Scroll::Magnify(factor) => self.zoom_at(viewport, pointer, factor),
         }
     }
-    /// `moved` comes from the host's approved drag recognizer. `minimum` is
-    /// likewise supplied, not a new layout/interaction choice by this model.
-    pub fn zoom_release(
-        self,
-        viewport: Viewport,
-        start: Point,
-        end: Point,
-        moved: bool,
-        alt: bool,
-        minimum: f64,
-    ) -> Result<Self, Error> {
-        start.checked()?;
-        end.checked()?;
-        if finite(minimum)? < 0.0 {
-            return Err(Error::Invalid("marquee minimum"));
-        }
-        let rect = Rect::between(start, end);
-        if !moved || alt || rect.width() < minimum || rect.height() < minimum {
-            return self.zoom_at(viewport, end, if alt { 0.8 } else { 1.25 });
-        }
-        let rect = Rect::between(
-            self.composition_point(viewport, start)?,
-            self.composition_point(viewport, end)?,
-        );
-        let zoom = ((viewport.stage.width - 2.0 * viewport.fit_inset) / rect.width().max(0.01))
-            .min((viewport.stage.height - 2.0 * viewport.fit_inset) / rect.height().max(0.01));
-        self.place_point(
-            viewport,
-            Point {
-                x: viewport.stage.width / 2.0,
-                y: viewport.stage.height / 2.0,
-            },
-            Point {
-                x: (rect.min.x + rect.max.x) / 2.0,
-                y: (rect.min.y + rect.max.y) / 2.0,
-            },
-            zoom,
-        )
-    }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scroll {
     Pan { delta: Point, shift: bool },
     ZoomPixels(f64),
     Magnify(f64),
-}
-/// From-start pan; live Shift doubles speed. Cancellation restores the start
-/// only if the caller's state revision still matches (see Controller).
-#[derive(Clone, Copy, Debug)]
-pub struct PanDrag {
-    pub start: Navigation,
-}
-impl PanDrag {
-    pub fn update(
-        self,
-        viewport: Viewport,
-        delta: Point,
-        shift: bool,
-    ) -> Result<Navigation, Error> {
-        let speed = if shift { 2.0 } else { 1.0 };
-        self.start.pan_by(
-            viewport,
-            Point {
-                x: delta.x * speed,
-                y: delta.y * speed,
-            },
-        )
-    }
 }

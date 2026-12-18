@@ -1,24 +1,18 @@
 //! v4 UI kit. Worker-built, token-resolved native descriptions, never a browser renderer.
 mod accessibility;
 mod additions;
-mod colour;
 mod numeric;
 #[cfg(test)]
 mod part2_tests;
 mod recipe;
 mod validation;
-mod visibility;
-mod wheel;
 mod toast;
 pub use toast::ActionToast;
 pub use accessibility::*;
 pub use additions::*;
-pub use colour::*;
 pub use numeric::*;
 pub use recipe::*;
 pub use validation::*;
-pub use visibility::*;
-pub use wheel::*;
 
 use crate::{Id, Surface};
 use std::{collections::BTreeMap, sync::Arc};
@@ -162,16 +156,5 @@ impl Panel {
             surface,
             components,
         }
-    }
-}
-/// AppKit/GPUI implements this enqueue-only boundary; no JS or layout callback is allowed.
-pub trait PanelHost {
-    fn enqueue(&mut self, panel: Arc<Panel>);
-}
-#[derive(Default)]
-pub struct InspectPanelHost(pub Option<Arc<Panel>>);
-impl PanelHost for InspectPanelHost {
-    fn enqueue(&mut self, panel: Arc<Panel>) {
-        self.0 = Some(panel);
     }
 }

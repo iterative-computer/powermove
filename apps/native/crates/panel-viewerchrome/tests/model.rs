@@ -452,10 +452,7 @@ fn sixty_thousand_selected_ids_have_bounded_inspection_and_linear_selection_plan
     );
     let model = controller.read().unwrap();
     assert_eq!(model.selection.layers().len(), 60_000);
-    assert_eq!(model.selection_page(59_990, 100).len(), 10);
-    assert_eq!(model.selection_page(0, usize::MAX).len(), 1024);
-    assert_eq!(model.selection_page(59_999, 100)[0], "layer-59999");
-    assert!(model.selection_page(usize::MAX, 100).is_empty());
+    assert_eq!(model.selection.layers()[59_999], "layer-59999");
     assert!(model.chrome.overlays.guides.is_empty());
 }
 #[test]

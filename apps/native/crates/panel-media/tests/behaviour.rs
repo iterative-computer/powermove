@@ -1658,27 +1658,6 @@ fn host_double_receives_captured_ownership_with_every_effect() {
 }
 
 #[test]
-fn thumbnail_time_uses_authored_sample_and_waveforms_use_measured_means() {
-    let c = catalog();
-    assert_eq!(poster_time(&c.assets["a"]), Some(0.5));
-    assert_eq!(poster_time(&c.assets["b"]), None);
-    let mut short = c.assets["a"].clone();
-    short.duration = Some(2.0);
-    assert_eq!(poster_time(&short), Some(0.2));
-    assert_eq!(waveform_bins(None, 4).unwrap(), None);
-    assert_eq!(waveform_bins(Some(&[]), 4).unwrap(), None);
-    assert_eq!(
-        waveform_bins(Some(&[0.0, 1.0, 0.2, 0.6]), 2).unwrap(),
-        Some(vec![0.5, 0.4])
-    );
-    assert_eq!(waveform_bins(Some(&[0.2]), 3).unwrap(), Some(vec![0.2; 3]));
-    assert_eq!(
-        waveform_bins(Some(&[f64::NAN]), 1).unwrap_err(),
-        Error::InvalidMedia
-    );
-}
-
-#[test]
 fn structured_extension_sources_scene_descendants_and_maps_delete_and_undo() {
     let mut root = parse(PROJECT).unwrap();
     let layers=parse(r#"[

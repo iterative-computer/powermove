@@ -28,7 +28,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use pm_model::json::{Map, Value};
+use pm_model::json::Value;
 
 /// `STATIC_KEYS` at v1.2.0.
 pub const STATIC_KEYS: [&str; 42] = [
@@ -753,6 +753,3 @@ fn child_mut<'a>(parent: &'a mut Value, part: &Value) -> Option<&'a mut Value> {
         _ => None,
     }
 }
-
-#[allow(dead_code)]
-fn _unused(_: Map) {}

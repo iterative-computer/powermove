@@ -1,4 +1,4 @@
-use accesskit::{Action, ActionData, ActionRequest, NodeId, Rect, Role, Toggled, TreeId};
+use accesskit::{Action, NodeId, Rect, Role, Toggled};
 use pm_design::{Accessibility, Material, Scheme, Tokens};
 use pm_surface::{
     Commit, Op, Props, Surface,
@@ -92,9 +92,7 @@ fn check_component(kind: Component, expected_role: Role, widget: Widget) {
     assert_eq!(panel.accessibility.nodes.len(), 2);
     assert_eq!(panel.accessibility.focus, NodeId(1));
     assert_eq!(panel.components[&1].content_material, Material::Solid);
-    let mut host = InspectPanelHost::default();
-    host.enqueue(Arc::new(panel));
-    assert_eq!(host.0.unwrap().revision, 1);
+    assert_eq!(panel.revision, 1);
 }
 macro_rules! component_test {
     ($name:ident, $component:ident, $role:ident, $widget:ident) => {
@@ -321,16 +319,8 @@ fn anchors_progress_and_unknown_component_are_diagnostic_not_destructive() {
     );
     assert_eq!(s.node(1).unwrap().props["value"], json!(2));
 }
-fn request(action: Action, data: Option<ActionData>) -> ActionRequest {
-    ActionRequest {
-        action,
-        target_tree: TreeId::ROOT,
-        target_node: NodeId(1),
-        data,
-    }
-}
 #[test]
-fn accessibility_actions_are_typed_revision_guarded_and_disabled_aware() {
+fn accessibility_tree_formats_numeric_units_and_disabled_focus_order() {
     let mut s = surface(Component::NumberField);
     let tree = accessibility_tree(&s, &Layout::new(), None);
     let node = &tree.nodes[1].1;
@@ -342,30 +332,7 @@ fn accessibility_actions_are_typed_revision_guarded_and_disabled_aware() {
     let tree = accessibility_tree(&long, &Layout::new(), None);
     assert_eq!(tree.nodes[1].1.value(), Some("73.533 seconds"));
     assert_eq!(tree.nodes[1].1.numeric_value(), Some(73.53333333333333));
-    assert_eq!(
-        accessibility_action(&s, s.revision(), request(Action::Increment, None)).unwrap(),
-        NativeAction::Step(1, true)
-    );
-    assert!(accessibility_action(&s, 0, request(Action::Increment, None)).is_err());
-    assert!(
-        accessibility_action(
-            &s,
-            s.revision(),
-            request(Action::SetValue, Some(ActionData::NumericValue(f64::NAN)))
-        )
-        .is_err()
-    );
-    assert_eq!(
-        accessibility_action(
-            &s,
-            s.revision(),
-            request(Action::SetValue, Some(ActionData::NumericValue(12.)))
-        )
-        .unwrap(),
-        NativeAction::SetNumber(1, 12.)
-    );
     patch(&mut s, json!({"disabled":true}));
-    assert!(accessibility_action(&s, s.revision(), request(Action::Increment, None)).is_err());
     assert!(focus_order(&s).is_empty());
 }
 #[test]

@@ -45,16 +45,6 @@ pub struct Version {
     /// proxy selection can change this without a document revision.
     pub resources: u64,
 }
-impl Version {
-    pub fn from_published(project: &str, p: &crate::Published, resources: u64) -> Self {
-        Self {
-            project: project.into(),
-            document: p.snapshot.doc_id,
-            revision: p.revision(),
-            resources,
-        }
-    }
-}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderPlan {
     pub version: Version,

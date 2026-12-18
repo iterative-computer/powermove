@@ -3701,11 +3701,6 @@ impl Frame {
     pub fn hit_layer_key_across(&self, x: f64, y: f64, reach: f64, row: f64) -> Option<(String, String)> {
         self.hit_key_across(x, y, reach, row).and_then(on_layer)
     }
-    /// The key under a point as `(layer, key)`: key ids may repeat across
-    /// layers, so the row it sits on names its layer.
-    pub fn hit_layer_key(&self, x: f64, y: f64, slop: f64) -> Option<(String, String)> {
-        self.hit_key(x, y, slop).and_then(on_layer)
-    }
     /// One accessible element per painted clip, in paint order: its name and
     /// times, whether it is selected, and its visible body within the tracks.
     pub fn clip_nodes(&self) -> Vec<ClipNode> {

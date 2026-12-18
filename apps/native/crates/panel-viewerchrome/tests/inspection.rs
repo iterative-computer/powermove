@@ -91,10 +91,6 @@ fn navigation_matches_actual_tag_function_outputs() {
         let expected = case.get("origin").unwrap();
         assert!((origin.x - n(expected, "x")).abs() < 1e-10);
         assert!((origin.y - n(expected, "y")).abs() < 1e-10);
-        let rendered = preview_size(viewport.composition, zoom, 2.0, Quality::Auto, 0.5).unwrap();
-        let expected = case.get("size").unwrap();
-        assert_eq!(f64::from(rendered.width), n(expected, "width"));
-        assert_eq!(f64::from(rendered.height), n(expected, "height"));
         let pointer = case.get("pointer").unwrap();
         let point = case.get("point").unwrap();
         let pan = case.get("pan").unwrap();

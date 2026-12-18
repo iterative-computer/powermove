@@ -1,7 +1,6 @@
 //! Viewer chrome MODEL only. No renderer, JS, platform event loop, or UI copy.
 //! Plans are inspectable; only the kernel owns document/state/history writes.
 pub mod geometry;
-pub mod input;
 pub mod inspection;
 pub mod source;
 pub mod state;
@@ -113,13 +112,6 @@ impl ViewModel {
             fit_inset,
         }
         .checked()
-    }
-    /// Bounded ID inspection for agents. No row list or per-frame walk over all
-    /// layers: chrome is constant-size even for 60k+ layers.
-    pub fn selection_page(&self, start: usize, limit: usize) -> &[String] {
-        let ids = self.selection.layers();
-        let start = start.min(ids.len());
-        &ids[start..start.saturating_add(limit.min(1024)).min(ids.len())]
     }
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
