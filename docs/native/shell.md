@@ -6,9 +6,9 @@ The shell lives in three workspace crates:
 - `pm-shell`: workspace model/persistence, ordered key resolver, frozen command/menu tables, GPUI editor/Settings shells, AppKit toolbar and below-band viewer slot, and two pooled native search windows.
 - `pm-native-app`: `powermove-native`, the runnable entry point.
 
-The binary sets a macOS 14 minimum at link time.
+The binary sets a macOS 26 minimum at link time.
 
-The shell does not depend on or modify the kernel, core, engine, spikes or vendor crates. `run_with_device` accepts the app/engine's Metal device and uses that same instance for GPUI and the viewer placeholder. Standalone `run` chooses the device once.
+The shell does not depend on or modify the kernel, core, engine, spikes or vendor crates.
 
 ## Build and test
 
@@ -21,7 +21,7 @@ cd apps/native
 cargo build -p pm-native-app
 cargo test -p pm-design -p pm-shell
 cargo clippy -p pm-native-app -p pm-design -p pm-shell --all-targets -- -D warnings
-cargo run -p pm-native-app --bin powermove-native -- --smoke
+cargo run -p pm-native-app --bin powermove-native -- --smoke   # development builds only
 cargo run -p pm-native-app --bin powermove-native
 ```
 
@@ -196,8 +196,8 @@ right-aligned shortcut glyphs; dynamic Show/Hide panel, saved-layout, Save Layou
 Reset Workspace rows. A key palette panel now routes commands to its editor window.
 
 **Materials.** Unchanged rule: work surfaces and drop previews stay solid tints; glass
-only on the toolbar controls, palette/field menu (NSGlassEffectView `contentView`, or
-NSVisualEffectView before macOS 26, solid under Reduce Transparency).
+only on the toolbar controls, palette/field menu (NSGlassEffectView `contentView`,
+solid under Reduce Transparency).
 
 **Evidence.** 44 Rust tests across pm-shell, pm-design and the S2 spike, including 11
 Shell 2 model tests and a headless capture of the drag preview and drop. On-screen

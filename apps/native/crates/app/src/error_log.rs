@@ -389,7 +389,7 @@ impl Render for ErrorLogWindow {
                     ),
             );
         }
-        kit.utility_window(LOG_TITLE, None, vec![], body.into_any_element(), footer)
+        kit.utility_window(LOG_TITLE, body.into_any_element(), footer)
     }
 }
 

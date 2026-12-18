@@ -138,8 +138,7 @@ Real system material through AppKit, for what the system itself makes glass:
 - The window ground is a tint over a behind-window blur.
 
 The viewer, the timeline and dense panels are solid. Glass has no hover of its
-own and no drawn bloom or rim. Reduce Transparency makes every material solid;
-before macOS 26 glass falls back to the matching visual effect.
+own and no drawn bloom or rim. Reduce Transparency makes every material solid.
 
 ## Motion
 

@@ -100,24 +100,25 @@ pub use native::{
     ExtensionToolbarMod, bring_forward, install_menus, on_menus_installed,
     quit_blocker_window, set_extension_menus, set_quit_hook, show_in_tab_group,
 };
-pub(crate) use macos::open_settings;
 #[cfg(target_os = "macos")]
 pub use macos::{
-    Finish, Gate, OpenUrls, left_button_held, open_editor, run, run_gated, run_integrated,
-    set_synthetic_button_held,
-    run_with_device, smoke, tokens,
+    Finish, Gate, OpenUrls, left_button_held, open_editor, run_gated, run_integrated,
+    set_synthetic_button_held, tokens,
 };
 #[cfg(debug_assertions)]
-pub use macos::capture_app;
-#[cfg(target_os = "macos")]
+pub use macos::{capture_app, smoke};
+#[cfg(all(target_os = "macos", any(debug_assertions, feature = "test-support")))]
 #[doc(hidden)]
-pub use native::{ToolbarControlProbe, ToolsGeometry, probe_toolbar_with_controls, tools_geometry, probe_toolbar_source};
+pub use native::{
+    ToolbarControlProbe, ToolsGeometry, capture_agent_picker, check_palette_typing,
+    probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
+};
 #[cfg(target_os = "macos")]
 pub use native::{
     AgentStatus, viewer_preference, set_viewer_preference, motion_reduced, reduce_interface_motion, set_reduce_interface_motion, apply_tabs_mode, editor_window_tabbing, front_window_id,
     live_window_ids, opens_in_place, project_menu_entries,
     ADD, Command, ExportActivity, FlowchartRow, TaskStatus, Host, MenuEntry, SHAPES, accent_color, agent_menu_windows,
-    capture_agent_picker, check_palette_typing, check_view3d, document_subtitle, flush_typing, history_titles, native_color, popover_frame, request_close, resize_from_top,
+    check_view3d, document_subtitle, flush_typing, history_titles, native_color, popover_frame, request_close, resize_from_top,
     send_menu_command, system_accent, viewer_slot, viewer_window, window_backdrop,
     zoom_limit,
 };

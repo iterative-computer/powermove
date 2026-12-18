@@ -2809,7 +2809,6 @@ impl Editor {
             // AppKit may move the full-screen toolbar without a window resize.
             "shellFullscreenChanged" => {}
             "layout:define" => self.define_workspace(&cmd.args),
-            "settings" => crate::open_settings(cx),
             "newWindow" => crate::open_editor(cx),
             // Tabs mode: a new tab of this window; else a new window.
             "newTab" => crate::open_editor_tab(cx, self.window_id),
@@ -3571,6 +3570,7 @@ impl Editor {
             self.layout.docks.get(*index).map(|dock| (dock.id.clone(), *rect))).collect()
     }
     /// The header's window-space rect after column scrolling.
+    #[cfg(any(debug_assertions, feature = "test-support"))]
     pub fn panel_header_rect(&self, id: &str) -> Option<Rect> {
         let (dock, group, _) = self.layout.find(id)?;
         if self.group_header_hidden(&self.layout.docks[dock].groups[group]) {

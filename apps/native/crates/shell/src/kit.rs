@@ -1294,12 +1294,10 @@ impl Kit {
             }))
     }
     /// Shared chrome for secondary windows. Content is inset 24 pt; callers
-    /// supply rows, actions and content so commands stay owned by the view.
+    /// supply rows and content so commands stay owned by the view.
     pub fn utility_window(
         &self,
         title: &str,
-        sidebar: Option<AnyElement>,
-        actions: Vec<AnyElement>,
         content: AnyElement,
         footer: Vec<AnyElement>,
     ) -> Div {
@@ -1311,7 +1309,6 @@ impl Kit {
             .text_color(rgb(t.colors.text))
             .text_role(t, Text::Body)
             .font_family(pm_design::TEXT_FONT)
-            .children(sidebar)
             .child(
                 div()
                     .flex_1()
@@ -1319,14 +1316,14 @@ impl Kit {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.utility_toolbar(title, actions))
+                    .child(self.utility_toolbar(title))
                     .child(self.utility_content().child(content))
                     .when(!footer.is_empty(), |d| {
                         d.child(self.utility_footer().children(footer))
                     }),
             )
     }
-    pub fn utility_toolbar(&self, title: &str, actions: Vec<AnyElement>) -> Div {
+    fn utility_toolbar(&self, title: &str) -> Div {
         let t = &self.t;
         div()
             .flex()
@@ -1342,9 +1339,8 @@ impl Kit {
                     .text_role(t, Text::Heading)
                     .child(title.to_owned()),
             )
-            .children(actions)
     }
-    pub fn utility_content(&self) -> Div {
+    fn utility_content(&self) -> Div {
         div()
             .flex_1()
             .min_h_0()
@@ -1352,20 +1348,7 @@ impl Kit {
             .flex_col()
             .p(px(self.t.space.xxl))
     }
-    pub fn utility_sidebar(&self) -> Div {
-        let t = &self.t;
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(t.metrics.settings_sidebar))
-            .h_full()
-            .p(px(t.space.md))
-            .gap(px(t.space.hair))
-            .bg(rgb(t.colors.panel))
-            .elevated(t, Elevation::Well)
-    }
-    pub fn utility_footer(&self) -> Div {
+    fn utility_footer(&self) -> Div {
         let t = &self.t;
         div()
             .flex()

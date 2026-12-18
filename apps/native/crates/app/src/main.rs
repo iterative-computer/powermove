@@ -511,7 +511,10 @@ fn main() -> Result<()> {
         return pm_engine_service::jobs::run_child();
     }
     if args.first().is_some_and(|a| a == "--smoke") {
+        #[cfg(debug_assertions)]
         return pm_shell::smoke();
+        #[cfg(not(debug_assertions))]
+        anyhow::bail!("--smoke needs a development build");
     }
     if args.first().is_some_and(|a| a == "--gate-p1-smoke") {
         let manifest = args
