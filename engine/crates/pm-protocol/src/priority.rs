@@ -14,8 +14,7 @@ use crate::error::EngineError;
 use crate::host::CapabilityHandle;
 use crate::host::OutputChoice;
 use crate::snapshot::{SourceColor, SourceFit};
-use crate::validate::{Validate, Violation, ensure};
-use crate::version::ContractId;
+use crate::validate::{ContractId, Validate, Violation, ensure};
 use serde::{Deserialize, Serialize};
 
 /// Scheduling class, highest first. The derived order puts the most urgent

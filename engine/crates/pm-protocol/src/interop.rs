@@ -9,8 +9,7 @@
 
 use crate::color::{ColorDescription, Subsampling};
 use crate::common::{ContentHash, PixelRect, Seq, Size};
-use crate::validate::{Validate, Violation, ensure};
-use crate::version::ContractId;
+use crate::validate::{ContractId, Validate, Violation, ensure};
 use serde::{Deserialize, Serialize};
 
 /// GPU texture formats that cross the interop boundary.

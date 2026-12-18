@@ -12,8 +12,7 @@ use crate::common::{
 };
 use crate::interop::SurfaceFormat;
 use crate::priority::PriorityClass;
-use crate::validate::{Validate, Violation, ensure};
-use crate::version::ContractId;
+use crate::validate::{ContractId, Validate, Violation, ensure};
 use serde::{Deserialize, Serialize};
 
 /// The viewer's Resolution control (appendix D).
@@ -1078,7 +1077,73 @@ mod tests {
 
     #[test]
     fn viewport_chrome_metadata_is_frame_aligned_and_validated() {
-        let mut frame = crate::samples::frame_descriptor();
+        use crate::common::{MAT3_IDENTITY, MAX_SAFE_INTEGER};
+        let seq = |n| Seq::new(n).unwrap();
+        let mut frame = FrameDescriptor {
+            scene3d_meta: vec![Scene3dMeta {
+                composition: "main".into(),
+                layers: vec!["model".into()],
+                warnings: vec!["Missing texture: offline".into()],
+                error: None,
+            }],
+            pool_index: 3,
+            pool_generation: seq(2),
+            seq: seq(MAX_SAFE_INTEGER as u64),
+            pts: Ticks::new(29_429_400).unwrap(),
+            revision: Revision::new(42).unwrap(),
+            color_space: ViewerColorSpace::DisplayP3,
+            format: SurfaceFormat::Rgba16Float,
+            quality: FrameQuality {
+                resolution: PreviewResolution::Half,
+                representation: Representation::Proxy,
+                draft_3d: false,
+                cached: true,
+                stand_in: false,
+            },
+            overlay: Some(OverlayGeometry {
+                viewport: Rect {
+                    x: 12.5,
+                    y: 8.0,
+                    width: 1600.0,
+                    height: 900.0,
+                },
+                layers: vec![OverlayLayer {
+                    layer: "title".into(),
+                    world_2d: Some(MAT3_IDENTITY),
+                    world_3d: None,
+                    bounds: [[0.0, 0.0], [100.0, 0.0], [100.0, 40.0], [0.0, 40.0]],
+                    paths: vec![vec![
+                        PathCommand::MoveTo { x: 0.0, y: 0.0 },
+                        PathCommand::CubicTo {
+                            x1: 10.0,
+                            y1: 0.0,
+                            x2: 20.0,
+                            y2: 10.0,
+                            x: 20.0,
+                            y: 20.0,
+                        },
+                        PathCommand::LineTo { x: 0.0, y: 20.0 },
+                        PathCommand::Close,
+                    ]],
+                }],
+                caret: Some(Caret {
+                    top: [40.0, 2.0],
+                    bottom: [40.0, 38.0],
+                }),
+            }),
+            depth_id: Some(Box::new(DepthIdSurface {
+                encoding: None,
+                coverage_pool_index: None,
+                legend: vec![],
+                glyphs: vec![],
+                selection: None,
+                pool_index: 3,
+                seq: seq(MAX_SAFE_INTEGER as u64),
+                pool_generation: seq(4),
+            })),
+            view_seq: seq(17),
+            duration: Some(Ticks::new(11_760_000).unwrap()),
+        };
         let depth = frame.depth_id.as_mut().unwrap();
         depth.encoding = Some("chromePlanesV1".into());
         depth.coverage_pool_index = Some(depth.pool_index + 1);

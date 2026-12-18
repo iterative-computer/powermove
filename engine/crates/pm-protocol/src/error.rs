@@ -10,7 +10,7 @@
 use crate::common::{
     AssetId, DefinitionId, EffectInstanceId, JobId, LayerId, RequestId, Revision, Seq, SessionId,
 };
-use crate::version::ContractId;
+use crate::validate::ContractId;
 use serde::{Deserialize, Serialize};
 
 /// What failed.

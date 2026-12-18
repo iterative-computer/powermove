@@ -1,5 +1,7 @@
 # RFC 01: `EvaluatedScene`
 
+> Historical design. The native engine runs in process. The message protocol described here was retired.
+
 Status: draft, version 0. Module: `pm_protocol::scene`. Gates Phase 1;
 freezes when Phase 1 starts. Producer: `pm-eval` and `pm-geom3d` (Model and
 evaluation lane, 3D lane for worlds). Consumers: `pm-render`, `pm-blender`,

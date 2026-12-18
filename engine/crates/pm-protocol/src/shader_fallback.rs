@@ -24,8 +24,7 @@
 //! and the result travel as files in the scratch cache area.
 
 use crate::common::Bytes;
-use crate::validate::{Validate, Violation, ensure};
-use crate::version::ContractId;
+use crate::validate::{ContractId, Validate, Violation, ensure};
 use serde::{Deserialize, Serialize};
 
 /// Largest target edge: WebGL's `MAX_TEXTURE_SIZE` on the GPUs the app

@@ -8,8 +8,7 @@
 //! math, so they agree to the tick.
 
 use crate::common::{AssetId, HostMicros, PlaybackRate, Seq, TICKS_PER_SECOND, TickRange, Ticks};
-use crate::validate::{Validate, Violation, ensure};
-use crate::version::ContractId;
+use crate::validate::{ContractId, Validate, Violation, ensure};
 use serde::{Deserialize, Serialize};
 
 /// Transport state.

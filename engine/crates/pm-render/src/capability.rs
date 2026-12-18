@@ -485,7 +485,7 @@ fn check_composition(
 
 /// Whether every native-only feature the document uses (the
 /// `requiresEngine` stamp's reasons, `shared/engine-stamp.ts`; the section 6
-/// field table, [`pm_protocol::patch::FIELD_TABLE`]) is one this engine
+/// field table, `FIELD_TABLE` in the tests below) is one this engine
 /// draws. The stamp carries no reasons, so each field that stamps is
 /// classified ([`STAMP_FIELDS`]):
 ///
@@ -520,7 +520,7 @@ enum StampField {
     NotDrawn,
 }
 
-/// Every stamping field of [`pm_protocol::patch::FIELD_TABLE`], classified
+/// Every stamping field of `FIELD_TABLE` in the tests below, classified
 /// (a test keeps the two lists equal, so a new native-only field must be
 /// classified here before a stamp carrying it is accepted).
 const STAMP_FIELDS: [(&str, &str, StampField); 6] = [
@@ -745,7 +745,167 @@ fn check_media(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_protocol::patch::{FIELD_TABLE, LegacyBehavior};
+
+    /// What the legacy engine does with an additive field while it can still be
+    /// selected (section 6 table).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum LegacyBehavior {
+        IgnoredSafely,
+        /// Read by the Phase 0 `minReaderVersion` guard.
+        ReadByGuard,
+        /// The legacy engine refuses the project.
+        LegacyRefuses,
+        /// Requires the native engine (the project is stamped `requiresEngine: "native"`).
+        RequiresNative,
+        /// Requires native only when the stated condition holds.
+        RequiresNativeWhen,
+    }
+
+    /// One row of the section 6 additive-field table.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct FieldEntry {
+        /// Where the field lives.
+        owner: &'static str,
+        field: &'static str,
+        legacy: LegacyBehavior,
+        /// The condition for [`LegacyBehavior::RequiresNativeWhen`].
+        condition: Option<&'static str>,
+    }
+
+    /// The section 6 additive fields, the input to pm-model's ingest and to the
+    /// `requiresEngine` stamping rules.
+    const FIELD_TABLE: [FieldEntry; 15] = [
+        FieldEntry {
+            owner: "composition",
+            field: "fpsRational",
+            legacy: LegacyBehavior::IgnoredSafely,
+            condition: None,
+        },
+        FieldEntry {
+            owner: "root",
+            field: "minReaderVersion",
+            legacy: LegacyBehavior::ReadByGuard,
+            condition: None,
+        },
+        FieldEntry {
+            owner: "root",
+            field: "requiresEngine",
+            legacy: LegacyBehavior::LegacyRefuses,
+            condition: None,
+        },
+        FieldEntry {
+            owner: "layer",
+            field: "compat",
+            legacy: LegacyBehavior::IgnoredSafely,
+            condition: None,
+        },
+        FieldEntry {
+            owner: "asset",
+            field: "link",
+            legacy: LegacyBehavior::RequiresNative,
+            condition: None,
+        },
+        FieldEntry {
+            owner: "asset",
+            field: "interpret",
+            legacy: LegacyBehavior::RequiresNative,
+            condition: None,
+        },
+        FieldEntry {
+            owner: "asset",
+            field: "storage",
+            legacy: LegacyBehavior::RequiresNativeWhen,
+            condition: Some("value is \"linked\""),
+        },
+        FieldEntry {
+            owner: "composition",
+            field: "motionBlurSamples",
+            legacy: LegacyBehavior::IgnoredSafely,
+            condition: None,
+        },
+        FieldEntry {
+            owner: "composition",
+            field: "audioSampleRate",
+            legacy: LegacyBehavior::IgnoredSafely,
+            condition: None,
+        },
+        FieldEntry {
+            owner: "precomp",
+            field: "keepFrameRate",
+            legacy: LegacyBehavior::RequiresNativeWhen,
+            condition: Some("value is true"),
+        },
+        FieldEntry {
+            owner: "clip",
+            field: "pitch",
+            legacy: LegacyBehavior::RequiresNativeWhen,
+            condition: Some("value is not the default"),
+        },
+        FieldEntry {
+            owner: "clip",
+            field: "alwaysOriginal",
+            legacy: LegacyBehavior::IgnoredSafely,
+            condition: None,
+        },
+        FieldEntry {
+            owner: "precomp",
+            field: "keepRendered",
+            legacy: LegacyBehavior::IgnoredSafely,
+            condition: None,
+        },
+        FieldEntry {
+            owner: "project",
+            field: "color",
+            legacy: LegacyBehavior::RequiresNativeWhen,
+            condition: Some("value is not the default"),
+        },
+        FieldEntry {
+            owner: "project",
+            field: "media",
+            legacy: LegacyBehavior::IgnoredSafely,
+            condition: None,
+        },
+    ];
+
+    /// Existing fields `v1_ingest` takes as they are (section 6, "Existing
+    /// fields ingested as they are"). Both engines read them, so they never
+    /// stamp `requiresEngine`; they are listed so ingest and the stamping rules
+    /// agree on what is already engine-relevant. `(owner, path)`.
+    const INGESTED_AS_IS: [(&str, &str); 8] = [
+        ("composition", "render3d"),
+        ("layer", "d.data.object"),
+        ("layer", "d.data.light"),
+        ("layer", "d.data.camera"),
+        ("layer", "d.data.environment"),
+        ("group", "d.modeling"),
+        ("asset", "fps"),
+        ("asset", "format"),
+    ];
+
+    #[test]
+    fn field_table_covers_section_6() {
+        assert_eq!(FIELD_TABLE.len(), 15);
+        for entry in FIELD_TABLE {
+            assert_eq!(
+                entry.condition.is_some(),
+                entry.legacy == LegacyBehavior::RequiresNativeWhen,
+                "{}",
+                entry.field
+            );
+        }
+        let mut names: Vec<_> = FIELD_TABLE.iter().map(|f| (f.owner, f.field)).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), FIELD_TABLE.len());
+        for (owner, path) in INGESTED_AS_IS {
+            assert!(
+                !FIELD_TABLE
+                    .iter()
+                    .any(|f| f.owner == owner && f.field == path),
+                "{owner}.{path} is existing, not additive"
+            );
+        }
+    }
 
     #[test]
     fn shown_assets_follow_what_the_composition_can_show() {

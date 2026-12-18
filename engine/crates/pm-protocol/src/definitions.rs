@@ -10,8 +10,7 @@
 
 use crate::common::{DefinitionId, Seq};
 use crate::error::EngineError;
-use crate::validate::{Validate, Violation, ensure, ensure_unique};
-use crate::version::ContractId;
+use crate::validate::{ContractId, Validate, Violation, ensure, ensure_unique};
 use serde::{Deserialize, Serialize};
 
 /// What a definition registers.
