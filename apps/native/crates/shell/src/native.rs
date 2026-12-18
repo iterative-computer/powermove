@@ -26,7 +26,7 @@ use tab_scroll::{TabLayout, TabScroll};
 
 use crate::{
     keyboard::{Class, Effect, Key, POINTER, Resolver},
-    menu,
+    menu::{self, TOOLS},
     menu_input::{self, Press, Response},
     native_control::{SEGMENT_MENU_INDICATOR, SegmentedControl},
     transient::{
@@ -1497,7 +1497,7 @@ impl Target {
                     sender,
                     pending_menu: RefCell::new(None),
                     join: RefCell::new(None),
-                    tool_segments: RefCell::new(DEFAULT_TOOL_SEGMENTS.to_vec()),
+                    tool_segments: RefCell::new((0..STOCK_TOOLS).collect()),
                     toolbar_declaration: RefCell::default(),
                     toolbar_disabled: RefCell::default(),
                 })),
@@ -1915,35 +1915,9 @@ fn workspace_menu(state: &MenuState) -> Vec<Retained<NSMenuItem>> {
     items.push(named_item(mtm, "Reset Workspace", "layout:reset"));
     items
 }
-/// The tools the Tools item can show: stock shows the first
-/// [`STOCK_TOOLS`]; an extension picks others with `toolbar.modify("tools",
-/// { segments })`. A segment's tag is its index here.
-const TOOLS: [(&str, &str, &str); 8] = [
-    ("toolSelect", "cursorarrow", "Select (V)"),
-    ("toolAnchor", "scope", "Anchor (Y)"),
-    ("toolShape", "square.on.circle", "Shape (Q)"),
-    ("toolPen", "pencil.tip", "Pen (G)"),
-    ("toolText", "textformat", "Text (⌘T)"),
-    ("toolHand", "hand.raised", "Hand (H)"),
-    ("toolZoom", "magnifyingglass", "Zoom (Z)"),
-    ("toolRotate", "rotate.right", "Rotate (W)"),
-];
-const DEFAULT_TOOL_SEGMENTS: [usize; 5] = [0, 1, 2, 3, 4];
+/// How many of [`TOOLS`] the toolbar shows; an extension picks others with
+/// `toolbar.modify("tools", …)`.
 const STOCK_TOOLS: usize = 5;
-
-fn tool_index_from_name(name: &str) -> Option<usize> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "select" | "toolselect" => Some(0),
-        "anchor" | "toolanchor" => Some(1),
-        "shape" | "toolshape" => Some(2),
-        "pen" | "toolpen" => Some(3),
-        "text" | "tooltext" => Some(4),
-        "hand" | "toolhand" => Some(5),
-        "zoom" | "toolzoom" => Some(6),
-        "rotate" | "toolrotate" => Some(7),
-        _ => None,
-    }
-}
 
 /// The segment showing `TOOLS[tool]`, if the Tools item shows it.
 fn tool_segment(control: &NSSegmentedControl, tool: isize) -> Option<isize> {
@@ -4233,21 +4207,9 @@ define_class!(
     }
 );
 
-fn tool_ax_suffix(command: &str) -> &str {
-    match command {
-        "toolSelect" => "select",
-        "toolAnchor" => "anchor",
-        "toolShape" => "shape",
-        "toolPen" => "pen",
-        "toolText" => "text",
-        "toolHand" => "hand",
-        "toolZoom" => "zoom",
-        "toolRotate" => "rotate",
-        "toolEditPoints" => "editPoints",
-        "toolBend" => "bend",
-        "toolCut" => "cut",
-        _ => command,
-    }
+fn tool_ax_suffix(command: &str) -> String {
+    let name = command.strip_prefix("tool").unwrap_or(command);
+    name[..1].to_lowercase() + &name[1..]
 }
 
 /// One tool of the flat tools row, as wide as a segment of the native one.
@@ -6639,7 +6601,7 @@ impl Host {
         // Keep an explicit script tool subset when a source fork republishes
         // its declaration or another extension refreshes the toolbar.
         if let Some(segments) = &override_.tool_segments {
-            let segments = segments.iter().filter_map(|name| tool_index_from_name(name))
+            let segments = segments.iter().filter_map(|name| menu::tool_index(name))
                 .map(|i| TOOLS[i].0.to_owned()).collect::<Vec<_>>();
             if let Some(entry) = mods.iter_mut().find(|m| m.target == "tools") {
                 entry.segments = Some(segments);
@@ -6738,10 +6700,10 @@ impl Host {
         {
             let mapped: Vec<usize> = wanted
                 .iter()
-                .filter_map(|name| tool_index_from_name(name))
+                .filter_map(|name| menu::tool_index(name))
                 .collect();
             let mapped = if mapped.is_empty() {
-                DEFAULT_TOOL_SEGMENTS.to_vec()
+                (0..STOCK_TOOLS).collect()
             } else {
                 mapped
             };
@@ -11815,22 +11777,6 @@ impl Host {
         }
         if let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref() {
             flat.sync_enabled(disabled);
-        }
-    }
-    /// Checks the Shape variant in its segment menu and shows its symbol.
-    pub fn select_shape(&self, variant: &str) {
-        *self.shape_variant.borrow_mut() = variant.to_owned();
-        if let Some(menu) = self._delegate.ivars().shape_menu.borrow().as_ref() {
-            update_shape_menu(menu, variant);
-        }
-        if let Some((control, _)) = self.tool_groups() {
-            let mapped = self._target.ivars().tool_segments.borrow();
-            if let Some(seg) = mapped.iter().position(|&m| m == SHAPE_SEGMENT as usize) {
-                show_shape_at(&control, seg as isize, variant);
-            }
-        }
-        if let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref() {
-            flat.sync_shape_variant(variant);
         }
     }
     /// The Tools item's tool segments and vector group.

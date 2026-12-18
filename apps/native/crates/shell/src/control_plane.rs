@@ -4,6 +4,7 @@
 use crate::{
     keymap::{self, Clash, Keymap},
     layout::{Dock, DropTarget, Group, Layout, PANELS, Panels, VIEWER},
+    menu::{TOOLS, tool_index},
     theme, workspace,
 };
 use pm_design::{
@@ -49,31 +50,17 @@ pub const VALID_TOOLBAR_DISPLAY_MODES: &[&str] = &[
     "default",
 ];
 
-/// Valid canonical tool segment IDs supported by `ToolbarOverride::tool_segments`.
-pub const VALID_TOOL_SEGMENTS: &[&str] = &[
-    "toolSelect",
-    "toolAnchor",
-    "toolShape",
-    "toolPen",
-    "toolText",
-    "toolHand",
-    "toolZoom",
-    "toolRotate",
-];
+/// The commands of the toolbar's tools.
+fn tool_commands() -> [&'static str; 8] {
+    TOOLS.map(|(command, ..)| command)
+}
 
 fn normalize_tool_segment(raw: &str) -> Result<String, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "select" | "toolselect" => Ok("toolSelect".into()),
-        "anchor" | "toolanchor" => Ok("toolAnchor".into()),
-        "shape" | "toolshape" => Ok("toolShape".into()),
-        "pen" | "toolpen" => Ok("toolPen".into()),
-        "text" | "tooltext" => Ok("toolText".into()),
-        "hand" | "toolhand" => Ok("toolHand".into()),
-        "zoom" | "toolzoom" => Ok("toolZoom".into()),
-        "rotate" | "toolrotate" => Ok("toolRotate".into()),
-        _ => Err(format!(
+    match tool_index(raw) {
+        Some(i) => Ok(TOOLS[i].0.into()),
+        None => Err(format!(
             "Unknown tool segment {raw:?}; valid tools: {}",
-            VALID_TOOL_SEGMENTS.join(", ")
+            tool_commands().join(", ")
         )),
     }
 }
@@ -365,7 +352,7 @@ impl ToolbarOverride {
     /// The tools the toolbar shows: the chosen ones and any added since.
     pub fn effective_tool_segments(&self) -> Option<Vec<String>> {
         let chosen = self.tool_segments.as_ref()?;
-        Some(chosen_plus_new(chosen, self.known_tools.as_deref(), TOOLS_BEFORE_KNOWN, VALID_TOOL_SEGMENTS))
+        Some(chosen_plus_new(chosen, self.known_tools.as_deref(), TOOLS_BEFORE_KNOWN, &tool_commands()))
     }
     /// Returns `true` when no toolbar override fields are set.
     pub fn is_empty(&self) -> bool {
@@ -491,7 +478,7 @@ impl ToolbarOverride {
             next.known_tools = next
                 .tool_segments
                 .as_ref()
-                .map(|_| VALID_TOOL_SEGMENTS.iter().map(|t| (*t).to_owned()).collect());
+                .map(|_| tool_commands().map(str::to_owned).to_vec());
         }
         if let Some(v) = obj
             .get("customItems")
@@ -4724,7 +4711,7 @@ mod tests {
         let err = tb
             .apply_patch(&json!({ "toolSegments": ["select", "laserPointer"] }))
             .unwrap_err();
-        for expected in VALID_TOOL_SEGMENTS {
+        for expected in &tool_commands() {
             assert!(
                 err.contains(expected),
                 "error {err:?} should list {expected}"

@@ -254,32 +254,8 @@ fn menu_bar_keys() -> Vec<(String, String, String)> {
         .into_iter()
         .flat_map(|(_, items)| items)
         .filter(|i| i.role.is_some() || crate::menu::is_equivalent(&i.command))
-        .filter_map(|i| Some((from_accelerator(&i.chord)?, i.command, i.label)))
+        .filter_map(|i| Some((normalize(&i.chord)?, i.command, i.label)))
         .collect()
-}
-/// `Command+Alt+H` (an Electron accelerator) as a table chord.
-pub fn from_accelerator(text: &str) -> Option<String> {
-    if text.is_empty() {
-        return None;
-    }
-    // A literal plus is the key after the last separator (`Command+Shift++`).
-    let (mods, key) = match text.strip_suffix("++") {
-        Some(mods) => (mods, "+"),
-        None => text.rsplit_once('+').unwrap_or(("", text)),
-    };
-    let words: Vec<String> = mods
-        .split('+')
-        .filter(|w| !w.is_empty())
-        .chain(std::iter::once(key))
-        .map(|w| match w.to_ascii_lowercase().as_str() {
-            "command" | "cmdorctrl" | "commandorcontrol" | "cmd" => "Command".into(),
-            "control" | "ctrl" => "Control".into(),
-            "alt" | "option" => "Option".into(),
-            "shift" => "Shift".into(),
-            other => other.to_owned(),
-        })
-        .collect();
-    normalize(&words.join("-"))
 }
 
 thread_local! {

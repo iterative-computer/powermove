@@ -138,14 +138,13 @@ fn menu_matches_every_w1_equivalent_and_installs_every_command() {
     let rows: Vec<_> = doc.lines().filter(|s| s.starts_with("| M0")).collect();
     let equivalents = menu::equivalents();
     assert_eq!(rows.len(), 35);
+    assert_eq!(equivalents.len(), 35);
     let installed: Vec<_> = menu::menus().into_iter().flat_map(|(_, i)| i).collect();
     for (row, e) in rows.iter().zip(equivalents) {
         let c: Vec<_> = row.split('|').map(str::trim).collect();
-        assert_eq!(
-            [e.id.as_str(), &e.accelerator, &e.command, &e.label],
-            [c[1], c[2], c[3], c[4]]
-        );
-        let command = match e.command.as_str() {
+        assert_eq!([e.command, e.label], [c[3], c[4]]);
+        assert_eq!(menu::accelerator(&e.chord), menu::accelerator(c[2]), "{}", c[1]);
+        let command = match e.command {
             "hide" => "hide:",
             "hideOthers" => "hideOtherApplications:",
             "quit" => pm_shell::menu::QUIT_ACTION,
@@ -154,7 +153,7 @@ fn menu_matches_every_w1_equivalent_and_installs_every_command() {
         assert!(
             installed
                 .iter()
-                .any(|i| i.command == command && i.chord == e.accelerator),
+                .any(|i| i.command == command && i.chord == e.chord),
             "{}",
             e.command
         );
