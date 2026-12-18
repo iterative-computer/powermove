@@ -68,4 +68,3 @@ export function createAuth(data: Data, env: CloudflareBindings, trackOtpDelivery
     account: { accountLinking: { enabled: true, trustedProviders: ['google'] }, skipStateCookieCheck: true },
   });
 }
-export type AuthInstance = ReturnType<typeof createAuth>;

@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono';
 import type { Env } from '../env';
 import { refusal, spendable } from '../billing/ledger';
 import { clientIp, consume } from '../abuse';
-import { AERO_BODY_BYTES, readJsonLimited } from '../body';
+import { AERO_BODY_BYTES, readJsonLimited, REQUEST_ID } from '../body';
 import { MODELS, modelById } from '../aero/catalogue';
 import type { CallStart } from '../aero/call';
 import { endpointFor } from '../aero/providers';
@@ -23,8 +23,6 @@ async function cacheKey(c: Context<Env>, userId: string, request: ChatRequest): 
   const opening = named ?? JSON.stringify([request.messages.find(m => m.role === 'system' || m.role === 'developer')?.content ?? null, request.messages.find(m => m.role === 'user')?.content ?? null]);
   return `pm-${(await sha256(`${userId}\n${opening}`)).slice(0, 40)}`;
 }
-
-const REQUEST_ID = /^[A-Za-z0-9._:-]{8,128}$/;
 
 export const aero = new Hono<Env>()
   // Aero (and only Aero) needs the pricing secret: without a usable one every Aero route answers 503 `misconfigured`.

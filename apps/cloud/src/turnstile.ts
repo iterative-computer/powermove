@@ -4,19 +4,19 @@ import type { Env } from './env';
 import { eq, and, gt } from 'drizzle-orm';
 import { verification } from './db/auth-schema';
 import { clientIp, enforce } from './abuse';
+import { base64url } from './base64url';
 import { icons, page } from './page';
 
 type Action = 'email_send' | 'first_publish';
 type Proof = { kind: 'challenge' | 'clearance'; action: Action; subject: string; expires: number; nonce: string };
 const encoder = new TextEncoder();
-const encode = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 const decode = (text: string) => Uint8Array.from(atob(text.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0));
 async function key(env: CloudflareBindings) {
   return crypto.subtle.importKey('raw', encoder.encode(`turnstile:${env.BETTER_AUTH_SECRET}`), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
 }
 async function sign(env: CloudflareBindings, proof: Proof): Promise<string> {
-  const body = encode(encoder.encode(JSON.stringify(proof)));
-  return `${body}.${encode(new Uint8Array(await crypto.subtle.sign('HMAC', await key(env), encoder.encode(body))))}`;
+  const body = base64url(encoder.encode(JSON.stringify(proof)));
+  return `${body}.${base64url(new Uint8Array(await crypto.subtle.sign('HMAC', await key(env), encoder.encode(body))))}`;
 }
 async function read(env: CloudflareBindings, token: string | undefined, kind: Proof['kind']): Promise<Proof | null> {
   if (!token || token.length > 2048) return null;
@@ -29,7 +29,7 @@ async function read(env: CloudflareBindings, token: string | undefined, kind: Pr
   } catch { return null; }
 }
 async function hash(value: string): Promise<string> {
-  return encode(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value))));
+  return base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value))));
 }
 function localTestKeys(env: CloudflareBindings): boolean {
   return ['localhost', '127.0.0.1'].includes(new URL(env.APP_ORIGIN).hostname)

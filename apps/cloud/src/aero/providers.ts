@@ -3,16 +3,16 @@ import type { LanguageModel } from 'ai';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createOpenAI } from '@ai-sdk/openai';
 import type { AeroModel, Provider } from './catalogue';
+import { isLoopback } from '../loopback';
 import { V2Error } from '../v2-error';
 
 export type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
-const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 /** A development base URL (the AI simulator). Only loopback hosts, so a provider key can't leave for anywhere else. */
 function localBase(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   const url = new URL(raw);
-  if (!LOCAL_HOSTS.has(url.hostname)) throw new V2Error(503, 'inference_unavailable');
+  if (!isLoopback(url)) throw new V2Error(503, 'inference_unavailable');
   return raw.replace(/\/$/, '');
 }
 
