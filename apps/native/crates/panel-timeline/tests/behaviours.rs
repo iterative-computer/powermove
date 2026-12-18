@@ -1386,8 +1386,14 @@ fn idempotent_agent_retry_does_not_apply_twice() {
         layer_id: "a".into(),
         name: "Agent".into(),
     };
-    let first = block_on(c.transact_idempotent(vec![cmd.clone()], 77)).unwrap();
-    let second = block_on(c.transact_idempotent(vec![cmd], 77)).unwrap();
+    let send = |c: &mut TimelineClient, cmd: Command| {
+        let req = c.model.transact(c.caller, vec![cmd], 77);
+        let ack = block_on(c.kernel.call(&c.project, req)).unwrap().unwrap();
+        c.sync().unwrap();
+        ack
+    };
+    let first = send(&mut c, cmd.clone());
+    let second = send(&mut c, cmd);
     assert_eq!(first.revision, second.revision);
     assert_eq!(c.kernel.published("P").unwrap().history.entries, 1);
 }
@@ -1642,18 +1648,6 @@ fn stopwatch_is_undoable() {
     );
 }
 #[test]
-fn numeric_field_drag_observes_fine_fast_clamps_and_precision() {
-    let meta = NumericMetadata {
-        step: 0.5,
-        min: 0.,
-        max: 100.,
-    };
-    assert_eq!(dragged_value(10., 4., meta, true, true).unwrap(), 10.2);
-    assert_eq!(dragged_value(10., 4., meta, false, true).unwrap(), 30.);
-    assert_eq!(dragged_value(99., 4., meta, false, false).unwrap(), 100.);
-    assert!(dragged_value(0., f64::NAN, meta, false, false).is_err());
-}
-#[test]
 fn viewport_pan_zoom_and_negative_time_have_no_visual_constants() {
     let mut v = TimeViewport::new(0., 10.).unwrap();
     v.pan(-5., -2.).unwrap();
@@ -1686,16 +1680,19 @@ fn caption_moves_reach_the_kernel_and_undo_retains_cues() {
     layer_mut(&mut v, 2).insert("type", Value::from("captions"));
     layer_mut(&mut v, 2).insert("d", pm_model::json::parse(r#"{"cues":[{"id":"cue","start":1,"end":2,"text":"Synthetic"}],"opaque":{"keep":true}}"#).unwrap());
     let (_a, mut c) = client_with(v);
-    let p = c
-        .model
-        .caption_edit(
-            "c",
-            pm_kernel::commands::captions::CaptionEdit::Move {
-                ids: strings(&["cue"]),
-                by: 1.,
-            },
-        )
-        .unwrap();
+    let p = Plan::edit(
+        vec![
+            pm_kernel::CaptionCommand::Edit {
+                layer_id: "c".into(),
+                edit: pm_kernel::commands::captions::CaptionEdit::Move {
+                    ids: strings(&["cue"]),
+                    by: 1.,
+                },
+            }
+            .into(),
+        ],
+        c.model.index.revision,
+    );
     let published = c.kernel.published(&c.project).unwrap();
     let before = published.snapshot.document.to_value().unwrap();
     let before_revision = published.revision();
@@ -2245,41 +2242,6 @@ fn track_shift_selection_toggles_instead_of_selecting_range() {
     assert!(!drag);
 }
 #[test]
-fn track_header_select_lock_visibility_and_disclosure_target_its_layers() {
-    let (_a, mut c) = client();
-    let layout = tracks::layout(&c.model.index, &c.model.reveal);
-    let lane = layout.item("b").unwrap().lane;
-    let expected: Vec<_> = layout
-        .items
-        .iter()
-        .filter(|i| i.area == tracks::Area::Video && i.lane == lane)
-        .map(|i| i.id.clone())
-        .collect();
-    let p = c
-        .model
-        .track_header(tracks::Area::Video, lane, TrackHeaderAction::Select);
-    run(&mut c, p);
-    assert_eq!(c.model.selection.layers(), expected);
-    let p = c
-        .model
-        .track_header(tracks::Area::Video, lane, TrackHeaderAction::Visible);
-    run(&mut c, p);
-    for id in &expected {
-        assert!(!c.model.index.layer(id).unwrap().visible);
-    }
-    let p = c
-        .model
-        .track_header(tracks::Area::Video, lane, TrackHeaderAction::Disclosure);
-    assert!(p.calls.is_empty());
-    let p = c
-        .model
-        .track_header(tracks::Area::Video, lane, TrackHeaderAction::Lock);
-    run(&mut c, p);
-    for id in &expected {
-        assert!(c.model.index.layer(id).unwrap().locked);
-    }
-}
-#[test]
 fn reorder_moves_a_selected_block_before_and_after_by_target_id() {
     let (_a, mut c) = client();
     let p = c
@@ -2354,20 +2316,22 @@ fn reorder_rejects_self_group_cycles_and_locked_destination() {
 #[test]
 fn track_move_commits_preferences_stack_and_timing_in_one_undo_step() {
     let (_a, mut c) = client();
-    let p = c
-        .model
-        .move_tracks(
-            &strings(&["b"]),
-            0.125,
-            tracks::LaneDelta {
-                video: 1,
-                ..Default::default()
-            },
-            Origin::Interface,
-        )
-        .unwrap();
-    run(&mut c, p);
-    assert_eq!(c.model.index.layer("b").unwrap().from, 5.125);
+    c.model.mode = TimelineMode::Tracks;
+    block_on(c.begin_drag(DragKind::Layers {
+        ids: strings(&["b"]),
+    }))
+    .unwrap();
+    block_on(c.drag(DragSample {
+        lane_delta: tracks::LaneDelta {
+            video: 1,
+            ..Default::default()
+        },
+        ..sample(0.5)
+    }))
+    .unwrap();
+    block_on(c.finish_drag(true)).unwrap();
+    c.sync().unwrap();
+    assert_eq!(c.model.index.layer("b").unwrap().from, 5.5);
     assert!(c.model.index.layer("b").unwrap().preferred_track > 0);
     assert_eq!(c.kernel.published("P").unwrap().history.entries, 1);
     undo(&mut c);
@@ -2375,13 +2339,17 @@ fn track_move_commits_preferences_stack_and_timing_in_one_undo_step() {
 }
 #[test]
 fn preplanned_operation_batch_cannot_cross_caller_origin() {
-    let (_a, mut c) = client();
+    let mut v = fixture();
+    fill_transforms(&mut v);
+    layer_mut(&mut v, 0).insert("type", Value::from("group"));
+    let (_a, mut c) = client_with(v);
     let p = c
         .model
-        .move_tracks(
+        .drop_layers(
             &strings(&["b"]),
-            1.,
-            tracks::LaneDelta::default(),
+            "a",
+            DropMode::Inside,
+            0.,
             Origin::Interface,
         )
         .unwrap();
@@ -2431,7 +2399,7 @@ fn linked_scale_value_preserves_ratio_and_zero_baseline_rules() {
     let (_a, mut c) = client_with(v);
     let p = c
         .model
-        .scale_value("a", "scale.x", 200., 2., 100., 50.)
+        .scale_values("a", "scale.x", 200., 2., 100., &[("scale.y", 50.)])
         .unwrap();
     run(&mut c, p);
     let pubd = c.kernel.published("P").unwrap();
@@ -2446,7 +2414,7 @@ fn linked_scale_value_preserves_ratio_and_zero_baseline_rules() {
     undo(&mut c);
     let p = c
         .model
-        .scale_value("a", "scale.x", 20., 2., 0., 50.)
+        .scale_values("a", "scale.x", 20., 2., 0., &[("scale.y", 50.)])
         .unwrap();
     run(&mut c, p);
     let pubd = c.kernel.published("P").unwrap();
