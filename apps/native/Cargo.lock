@@ -6276,7 +6276,6 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "foreign-types",
- "fs2",
  "gpui-ce",
  "gpui_ce_apple",
  "gpui_ce_macos",
