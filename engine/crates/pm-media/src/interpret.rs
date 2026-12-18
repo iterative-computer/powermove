@@ -33,7 +33,10 @@
 //! ```
 
 use crate::interlace::FieldOverride;
-use crate::probe::color::{ColorInfo, HdrFormat, MasteringDisplay};
+use crate::probe::camera_log::CameraLog;
+use crate::probe::color::{
+    ColorInfo, HdrFormat, MasteringDisplay, electron_frame_reading, frame_reading,
+};
 use crate::probe::{CleanAperture, FieldOrder, VideoProbe};
 use pm_protocol::color::{
     AlphaMode, ChromaSiting, ColorDescription, MatrixCoefficients, Primaries, Range, Transfer,
@@ -80,12 +83,48 @@ pub enum AlphaChoice {
     PremultipliedWithColor,
 }
 
+/// The asset's `videoColor` value for new native imports.
+pub const CAMERA_LOG_VIDEO_COLOR: &str = "nativeCameraLog";
+
+/// The asset's `cameraLog` member for a camera log the import detected:
+/// `{ primaries, transfer }`, in `interpret`'s names. That is camera
+/// metadata ([`ColorInfo::camera_log`]) or a QuickTime `logs` tag (Apple Log,
+/// Apple Log 2), which the probe reads into the file's own reading: a copy's
+/// standard tags can say neither.
+pub fn camera_log_record(color: &ColorInfo) -> Option<Value> {
+    let (primaries, transfer) = match color.camera_log {
+        Some(log) => (log.primaries, log.transfer),
+        None if color.tagged.source.iter().any(|s| s == "logs") => {
+            (color.interpreted.primaries, color.interpreted.transfer)
+        }
+        None => return None,
+    };
+    Some(serde_json::json!({
+        "primaries": serde_json::to_value(primaries).ok()?,
+        "transfer": serde_json::to_value(transfer).ok()?,
+    }))
+}
+
+/// Reads a `cameraLog` member ([`camera_log_record`]).
+pub fn parse_camera_log(record: &Value) -> Option<(Primaries, Transfer)> {
+    Some((
+        serde_json::from_value(record.get("primaries")?.clone()).ok()?,
+        serde_json::from_value(record.get("transfer")?.clone()).ok()?,
+    ))
+}
+
 /// The parsed `interpret` member. `None` (or `Auto`) is "as the file says".
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Interpretation {
     /// Persisted on an imported asset, outside the user's `interpret` choices.
     /// Reproduce the Electron preview's colour reading for legacy projects.
     pub electron_color: bool,
+    /// Only assets imported with the new camera-log reading use it.
+    pub auto_camera_log: bool,
+    /// The camera log the import detected, as the asset keeps it
+    /// (`cameraLog`): the reading without the original file, so a proxy or
+    /// optimized copy still reads as its original once that is offline.
+    pub saved_camera_log: Option<(Primaries, Transfer)>,
     pub primaries: Option<Primaries>,
     pub transfer: Option<Transfer>,
     pub matrix: Option<MatrixCoefficients>,
@@ -371,6 +410,34 @@ impl Interpretation {
     pub fn is_empty(&self) -> bool {
         *self == Interpretation::default()
     }
+
+    fn camera_log(&self, color: &ColorInfo) -> Option<CameraLog> {
+        if !self.auto_camera_log || self.electron_color {
+            return None;
+        }
+        match self.saved_camera_log {
+            Some((primaries, transfer)) => Some(CameraLog {
+                primaries,
+                transfer,
+                gamut: crate::probe::camera_log::Gamut::Named,
+                source: "camera log read at import",
+            }),
+            None => color.camera_log,
+        }
+    }
+
+    /// The asset's automatic frame reading, before manual overrides.
+    pub fn file_color(&self, color: &ColorInfo, codec: &str, sequence: bool) -> ColorDescription {
+        if self.electron_color {
+            return electron_frame_reading(color, codec, sequence);
+        }
+        let mut reading = frame_reading(color, sequence);
+        if let Some(log) = self.camera_log(color) {
+            reading.primaries = log.primaries;
+            reading.transfer = log.transfer;
+        }
+        reading
+    }
 }
 
 /// The stored names of the tone mappings, in
@@ -597,8 +664,27 @@ pub fn resolve_video(v: &VideoProbe, interp: &Interpretation) -> VideoReading {
     let c: &ColorInfo = &v.color;
     let o = &c.origins;
     let auto = c.interpreted;
-    let primaries = field(auto.primaries, o.primaries.clone(), interp.primaries);
-    let transfer = field(auto.transfer, o.transfer.clone(), interp.transfer);
+    let log = interp.camera_log(c);
+    let log_origin = || {
+        log.map(|log| Origin::File {
+            source: log.source.into(),
+        })
+    };
+    // Primaries the file declares, kept by a log known by its curve alone,
+    // still come from the file's tags.
+    let log_gamut = log.filter(|log| log.primaries != auto.primaries).map(|_| ());
+    let primaries = field(
+        log.map_or(auto.primaries, |log| log.primaries),
+        log_gamut
+            .and_then(|()| log_origin())
+            .unwrap_or_else(|| o.primaries.clone()),
+        interp.primaries,
+    );
+    let transfer = field(
+        log.map_or(auto.transfer, |log| log.transfer),
+        log_origin().unwrap_or_else(|| o.transfer.clone()),
+        interp.transfer,
+    );
     let matrix = field(auto.matrix, o.matrix.clone(), interp.matrix);
     let range = field(auto.range, o.range.clone(), interp.range);
     let siting = field(auto.siting, o.siting.clone(), interp.siting);
