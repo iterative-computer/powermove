@@ -2716,6 +2716,10 @@ impl Builtins {
     pub fn timeline_published(&self, p: Arc<pm_kernel::Published>) -> Arc<pm_kernel::Published> {
         self.broker.chrome.published(p)
     }
+    /// Moves whenever the extensions' `timeline.chrome` changes what shows.
+    pub fn timeline_chrome_revision(&self) -> u64 {
+        self.broker.chrome.revision()
+    }
     /// The window's own timeline columns and column headers (an interface
     /// mod's, Settings' or an agent's `chrome.timeline`), shown over the
     /// stored workspace as an extension's `timeline.chrome` shows: the panel
@@ -4779,8 +4783,11 @@ fn timeline_patch(input: &Value) -> Value {
     if input["trackHeaders"] == json!("detailed") {
         out.insert("trackHeaders".into(), json!("detailed"));
     }
-    // Beat and bar lines (seconds), at most 4000 of each.
-    if input["beatGrid"].is_object() {
+    // Beat and bar lines (seconds), at most 4000 of each; null withdraws
+    // this extension's grid (`Contributions::set`).
+    if input.get("beatGrid").is_some_and(Value::is_null) {
+        out.insert("beatGrid".into(), Value::Null);
+    } else if input["beatGrid"].is_object() {
         let times = |key: &str| -> Vec<f64> {
             input["beatGrid"][key]
                 .as_array()
