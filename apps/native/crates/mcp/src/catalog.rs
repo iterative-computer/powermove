@@ -26,7 +26,18 @@ pub fn catalog() -> &'static Value {
         replace_tools(&mut value, include_str!("../fixtures/project-native-catalog.json"), "native project catalog");
         // The media importer takes image sequences as File ▸ Import Image
         // Sequence does (an additive `sequence` argument).
-        replace_tools(&mut value, include_str!("../fixtures/media-native-catalog.json"), "native media catalog");
+        let media: Value =
+            serde_json::from_str(include_str!("../fixtures/media-native-catalog.json"))
+                .expect("native media catalog");
+        for replacement in media["tools"].as_array().unwrap() {
+            let tool = value["tools"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|t| t["name"] == replacement["name"])
+                .expect("existing media tool");
+            *tool = replacement.clone();
+        }
         // Project memory is shared by every harness and keeps facts too
         // (what footage shows, names, brand values).
         let memory: Value =
@@ -42,8 +53,26 @@ pub fn catalog() -> &'static Value {
             *tool = replacement.clone();
         }
         // Native authoring guidance extends the frozen compatibility catalog.
-        replace_tools(&mut value, include_str!("../fixtures/viewer-handles-native-catalog.json"), "viewer-handle authoring catalog");
-        replace_tools(&mut value, include_str!("../fixtures/extension-session-native-catalog.json"), "native extension session catalog");
+        let viewer_handles: Value =
+            serde_json::from_str(include_str!("../fixtures/viewer-handles-native-catalog.json"))
+                .expect("viewer-handle authoring catalog");
+        let extensions: Value =
+            serde_json::from_str(include_str!("../fixtures/extension-session-native-catalog.json"))
+                .expect("native extension session catalog");
+        for replacement in viewer_handles["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(extensions["tools"].as_array().unwrap())
+        {
+            let tool = value["tools"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|t| t["name"] == replacement["name"])
+                .expect("existing authoring tool");
+            *tool = replacement.clone();
+        }
         for tool in value["tools"].as_array_mut().unwrap() {
             if COMPOSITION_TOOLS.contains(&tool["name"].as_str().unwrap_or("")) {
                 tool["inputSchema"]["properties"]["compositionId"] = serde_json::json!({
