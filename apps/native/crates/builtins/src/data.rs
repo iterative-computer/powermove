@@ -109,6 +109,15 @@ pub(crate) struct Backend {
     timeline_waiter: Option<(HostRequest, SyncSender<HostAck>)>,
 }
 impl Backend {
+    #[cfg(test)]
+    pub fn new(
+        kernel: KernelHandle,
+        identity: Identity,
+        panel: &str,
+        application: bool,
+    ) -> Result<Self, String> {
+        Self::new_with_agent(kernel, identity, panel, application, None)
+    }
     pub fn new_with_agent(
         kernel: KernelHandle,
         identity: Identity,

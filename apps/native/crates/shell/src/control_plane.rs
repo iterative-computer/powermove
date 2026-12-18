@@ -2633,6 +2633,7 @@ pub struct HostProfile {
     pub preset_include_theme: bool,
     pub theme_shape: ThemeReplyShape,
     pub chrome_replace_overrides: bool,
+    pub preserve_raw_tool_segments: bool,
     pub unwrap_keymap_collections: bool,
     pub keymap_preset_fields: (bool, bool),
 }
@@ -2654,6 +2655,7 @@ impl HostProfile {
         preset_include_theme: false,
         theme_shape: ThemeReplyShape::Extension,
         chrome_replace_overrides: true,
+        preserve_raw_tool_segments: true,
         unwrap_keymap_collections: false,
         keymap_preset_fields: (true, false),
     };
@@ -2674,6 +2676,7 @@ impl HostProfile {
         preset_include_theme: true,
         theme_shape: ThemeReplyShape::LiveMcp,
         chrome_replace_overrides: false,
+        preserve_raw_tool_segments: false,
         unwrap_keymap_collections: true,
         keymap_preset_fields: (true, true),
     };
@@ -2694,6 +2697,7 @@ impl HostProfile {
         preset_include_theme: true,
         theme_shape: ThemeReplyShape::HeadlessMcp,
         chrome_replace_overrides: false,
+        preserve_raw_tool_segments: false,
         unwrap_keymap_collections: true,
         keymap_preset_fields: (false, true),
     };
@@ -3703,6 +3707,14 @@ impl EditorControlPlane {
                         self.chrome.toolbar.clone()
                     };
                     cur.apply_patch(patch)?;
+                    if host.preserve_raw_tool_segments
+                        && let Some(raw) = patch
+                            .get("toolSegments")
+                            .or_else(|| patch.get("tool_segments"))
+                            .filter(|v| !v.is_null())
+                    {
+                        cur.tool_segments = Some(parse_string_list(raw, "toolSegments")?);
+                    }
                     if cur.hidden.iter().any(|id| is_protected_surface(id)) {
                         return Err("settings cannot be hidden in the toolbar".into());
                     }

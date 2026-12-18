@@ -295,6 +295,11 @@ impl Backend {
                 }
             }
         }
+        if let Some(saved) =
+            compatible_connection_row(&self.native.facts["provider"], OPENAI, &row, &action)
+        {
+            rows.push(saved);
+        }
         // Anthropic: Claude Code's own sign-in, or an API key it runs on
         // while signed out.
         const ANTHROPIC: &str = "Anthropic (Claude Code)";
@@ -413,9 +418,6 @@ impl Backend {
                     format!("Not added. {used}"),
                 ),
             });
-        }
-        if let Some(saved) = compatible_connection_row(&self.native.facts["provider"], &row, &action) {
-            rows.push(saved);
         }
         rows
     }
@@ -1804,10 +1806,11 @@ fn credits_left(credits: u64) -> String {
     let noun = if credits == 1 { "credit" } else { "credits" };
     format!("{} {noun} left", pm_agents::inference::grouped(credits))
 }
-/// Settings › Providers › Saved Connection: one quiet "Remove connection" row
-/// when a v1 compatible connection (`agent-provider.json`) is present.
+/// Settings › Providers: one quiet "Remove connection" row when a migrated
+/// v1 compatible connection (`agent-provider.json`) is present.
 pub(crate) fn compatible_connection_row(
     provider: &Value,
+    group: &str,
     row: &dyn Fn(&str, &str, &str) -> Value,
     action: &dyn Fn(Value, &str, &str, String) -> Value,
 ) -> Option<Value> {
@@ -1823,7 +1826,7 @@ pub(crate) fn compatible_connection_row(
         (true, true) => "Saved from an earlier version.".to_owned(),
     };
     let mut out = action(
-        row("compatible", "Saved Connection", "Compatible connection"),
+        row("compatible", group, "Compatible connection"),
         "provider.disconnect",
         "Remove connection",
         detail,
@@ -2442,11 +2445,17 @@ mod provider_tests {
             row
         };
         assert!(
-            compatible_connection_row(&json!({"revision":1,"connected":false}), &row, &action)
-                .is_none()
+            compatible_connection_row(
+                &json!({"revision":1,"connected":false}),
+                "OpenAI (Codex)",
+                &row,
+                &action
+            )
+            .is_none()
         );
         let out = compatible_connection_row(
             &json!({"revision":2,"connected":true,"url":"http://localhost:11434/v1","model":"llama"}),
+            "OpenAI (Codex)",
             &row,
             &action,
         )
