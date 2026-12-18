@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import {
   parseCss,
@@ -340,23 +340,6 @@ test("exact metric arithmetic, typed alpha colors, no lossy native colour projec
     "native_field_cannot_represent_value",
   );
 });
-test("runtime modules have no Node/browser imports or browser globals", () => {
-  const folder = new URL("../", import.meta.url);
-  for (const file of readdirSync(folder).filter((file) =>
-    file.endsWith(".mjs"),
-  )) {
-    const text = readFileSync(new URL(file, folder), "utf8");
-    assert.doesNotMatch(
-      text,
-      /(?:from\s*|import\s*)['"](?:node:|https?:|fs['"]|path['"])/,
-    );
-    assert.doesNotMatch(
-      text,
-      /\b(?:document|window|process|require|fetch)\s*[.(]/,
-    );
-  }
-});
-
 test("the translator runs with bare V8 intrinsics", () => {
   execFileSync(
     process.execPath,

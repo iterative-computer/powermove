@@ -175,6 +175,21 @@ test.each<[string, (s: ExportSnapshot) => void, string[]]>([
     ],
   ],
   [
+    "WebM",
+    (s) => {
+      s.options.format = "webm";
+    },
+    [
+      '~ ComboBox "Format" = "WebM · VP9"',
+      '- "Launch Film.mp4"',
+      '+ "Launch Film.webm"',
+      '- "HEVC is 10-bit and smaller than H.264 at the same quality."',
+      '- ComboBox "Codec"',
+      '- "How the file labels its color. The picture is the same either way."',
+      '- ComboBox "Color Tag"',
+    ],
+  ],
+  [
     "a PNG sequence",
     (s) => {
       s.options.format = "png";

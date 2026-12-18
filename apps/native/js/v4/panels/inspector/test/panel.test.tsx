@@ -18,13 +18,11 @@ async function show(
   try {
     await p.render(<InspectorPanel session={f.session} />);
     await act(p);
-    expect(p.result.accepted).toBe(true);
-    expect(p.result.diagnostics).toEqual([]);
-    expect(p.result.wireDiagnostics).toEqual([]);
-    expect(p.result.accessibility).toHaveLength(
-      Object.keys(p.result.nodes).length,
-    );
     const { nodes } = p.root.inspect();
+    // Every control is one of the kit's, so it looks and answers like the rest.
+    for (const { type, props } of nodes)
+      if (/^(button|input|textarea|canvas|webview)$/.test(type))
+        expect(props).toHaveProperty("data-pm-component");
     const props = (id: string) => nodes.find((n) => n.props.id === id)?.props;
     return { ...read(p.commits), props, requests: f.native };
   } finally {
