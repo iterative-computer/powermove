@@ -226,9 +226,9 @@ for (const [name, change] of cases) {
               ...(state.host.source
                 ? ["viewer.source.close"]
                 : [
-                    // 2D | 3D leads the bar (its checked segment takes focus).
+                    // Camera | Free View leads the bar (its checked segment takes focus).
                     ...(state.model?.studio ? [nodes.find(
-                      (n) => n.props.role === "radio" && n.props.label === "2D",
+                      (n) => n.props.role === "radio" && n.props.label === "Camera",
                     )?.props.id] : []),
                     ...[
                     "gotoStart",
@@ -535,7 +535,7 @@ test("the viewer keeps channel controls without a 3D preview selector", async ()
   }
 });
 
-test("2D | 3D leads the bar: it switches the shot and the scene, and hides without a scene", async () => {
+test("Camera | Free View leads the bar: it switches the shot and the scene, and hides without a scene", async () => {
   const seen: [string, unknown][] = [];
   const drive = (id: string, v?: unknown) => void seen.push([id, v]);
   const segment = (nodes: { props: Record<string, unknown> }[], label: string) =>
@@ -548,18 +548,18 @@ test("2D | 3D leads the bar: it switches the shot and the scene, and hides witho
   const ids = nodes.map((n) => String(n.props.id));
   expect(ids.indexOf("viewer.dimension")).toBeGreaterThanOrEqual(0);
   expect(ids.indexOf("viewer.dimension")).toBeLessThan(ids.indexOf("viewer.channels"));
-  expect(segment(nodes, "2D").props["aria-checked"]).toBe(true);
-  expect(segment(nodes, "3D").props.disabled).toBeFalsy();
-  await root.drive((segment(nodes, "3D") as unknown as { id: number }).id, "click", {});
+  expect(segment(nodes, "Camera").props["aria-checked"]).toBe(true);
+  expect(segment(nodes, "Free View").props.disabled).toBeFalsy();
+  await root.drive((segment(nodes, "Free View") as unknown as { id: number }).id, "click", {});
   await root.dispose();
-  // In the scene: 3D is on, and the bar replaces the floating View camera.
+  // In the scene: Free View is on, and the bar replaces the floating View camera.
   s.model!.studio = { tier: "fast", tool: "move", look: "free" };
   const { root: scene } = recorder();
   await scene.render(<ViewerPanel state={s} actions={{ ...actions, drive }} />);
   nodes = scene.inspect().nodes;
-  expect(segment(nodes, "3D").props["aria-checked"]).toBe(true);
+  expect(segment(nodes, "Free View").props["aria-checked"]).toBe(true);
   expect(nodes.some((n) => n.props.id === "viewer.studio.viewCamera")).toBe(false);
-  await scene.drive((segment(nodes, "2D") as unknown as { id: number }).id, "click", {});
+  await scene.drive((segment(nodes, "Camera") as unknown as { id: number }).id, "click", {});
   expect(seen).toEqual([
     ["viewer.studio.look", "free"],
     ["viewer.studio.look", "camera"],

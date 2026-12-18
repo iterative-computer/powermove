@@ -1442,9 +1442,18 @@ pub fn run_child() -> Result<()> {
             anyhow::bail!("{}", failure.message);
         }
         #[cfg(feature = "kernel")]
-        let is_video_sequence = !request.preview
-            && still_times.is_none()
-            && !matches!(settings.format, pm_protocol::priority::ExportFormat::PngStill { .. });
+        let is_video_sequence = {
+            let frame_span_ticks = (i128::from(pm_protocol::common::TICKS_PER_SECOND)
+                * i128::from(settings.frame_rate.den))
+                / i128::from(settings.frame_rate.num.max(1));
+            let single_frame =
+                i128::from(settings.range.end.get().saturating_sub(settings.range.start.get()))
+                    <= frame_span_ticks;
+            !request.preview
+                && still_times.is_none()
+                && !single_frame
+                && !matches!(settings.format, pm_protocol::priority::ExportFormat::PngStill { .. })
+        };
         #[cfg(feature = "kernel")]
         crate::studio::attach_with_export_options_fonts_sequence(
             &mut renderer,Arc::new(doc.clone()),&media,composition.as_str(),

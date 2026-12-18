@@ -315,6 +315,7 @@ fn preview_reports_scaler_resets_during_continuous_camera_motion() {
                 denoise: true,
                 fast_denoise: false,
                 half_resolution_guides: true,
+                custom: false,
             }))
         }
 
@@ -1006,6 +1007,7 @@ fn instant_metalfx_export_is_deterministic_and_fast_across_animated_1080p_frames
                 denoise: true,
                 fast_denoise: false,
                 half_resolution_guides: true,
+                custom: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -1144,6 +1146,7 @@ fn production_transitions_and_same_revision_edits_reset_motion() {
                 denoise: true,
                 fast_denoise: false,
                 half_resolution_guides: true,
+                custom: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -1295,6 +1298,7 @@ fn quality_playback_restarts_after_camera_cuts_and_lens_jumps() {
                 denoise: true,
                 fast_denoise: false,
                 half_resolution_guides: true,
+                custom: false,
             }))
         }
 
@@ -1366,6 +1370,7 @@ fn quality_playback_reuses_static_intervals_and_invalidates_on_motion_or_edits()
                 denoise: true,
                 fast_denoise: false,
                 half_resolution_guides: true,
+                custom: false,
             }))
         }
 
@@ -1469,6 +1474,7 @@ fn quality_live_aligns_subpixel_jitter_and_denoises_oblique_reflective_screen() 
                 denoise: true,
                 fast_denoise: false,
                 half_resolution_guides: true,
+                custom: false,
             }))
         }
         fn scene(&self, _: &SceneRequest) -> Result<SceneInput, String> {
@@ -1638,6 +1644,7 @@ fn quality_live_aligns_subpixel_jitter_and_denoises_oblique_reflective_screen() 
                 denoise: true,
                 fast_denoise: false,
                 half_resolution_guides: true,
+                custom: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -1789,6 +1796,7 @@ fn interactive_focus_cuts_reset_history_but_smooth_pulls_keep_it() {
                 denoise: true,
                 fast_denoise: false,
                 half_resolution_guides: true,
+                custom: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -1857,6 +1865,7 @@ fn quality_live_keeps_history_across_camera_revisions_and_resets_on_edits() {
                 denoise: true,
                 fast_denoise: false,
                 half_resolution_guides: true,
+                custom: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -1982,6 +1991,7 @@ fn export_reprojects_smooth_softbox_motion_but_relights_every_frame() {
                 denoise: true,
                 fast_denoise: false,
                 half_resolution_guides: true,
+                custom: false,
             }))
         }
 
@@ -2038,6 +2048,7 @@ fn rotating_environment_reuses_only_unchanged_analytic_caustics() {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 4, noise_threshold: 0.01, max_bounces: 6,
                 caustics: true, denoise: true, fast_denoise: false, half_resolution_guides: false,
+                custom: false,
             }))
         }
         fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
@@ -2203,6 +2214,7 @@ fn preview_discards_stale_illumination_on_color_and_position_cuts() {
                 denoise: true,
                 fast_denoise: false,
                 half_resolution_guides: true,
+                custom: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -2291,6 +2303,7 @@ fn preview_forgets_shadows_when_visibility_changes_on_the_timeline() {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
                 caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -2390,6 +2403,7 @@ fn grouped_models_preserve_separate_world_and_individual_mask_requests() {
                 sampling: Default::default(),
                 min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
                 caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
             }))
         }
     }
@@ -2448,6 +2462,7 @@ fn live_orbit_never_cancels_even_when_preview_cancelled_is_true() {
                 denoise: true,
                 fast_denoise: false,
                 half_resolution_guides: true,
+                custom: false,
             }))
         }
     }
@@ -2477,13 +2492,22 @@ fn live_orbit_never_cancels_even_when_preview_cancelled_is_true() {
 #[test]
 fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_service() {
     use pm_studio3d_engine::extract::FinalQuality;
+    use pm_studio::strategy::Path;
     struct CustomStill {
         inner: Source,
         quality: FinalQuality,
+        dof_catcher: bool,
     }
     impl SceneSource for CustomStill {
         fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
-            self.inner.scene(req)
+            let mut input = self.inner.scene(req)?;
+            if self.dof_catcher {
+                input.scene.shadow_catcher = true;
+                input.scene.backdrop = Vec3::splat(0.5);
+                input.scene.camera.f_stop = 2.0;
+                input.view.backdrop_opaque = Some(true);
+            }
+            Ok(input)
         }
         fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
             Ok(Some(self.quality))
@@ -2492,10 +2516,11 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
     let req = SceneRequest { width: 160, height: 90, ..request() };
     let mut service = StudioService::for_image_comparison();
 
-    // 1) Custom low-sample range [12, 20] must honor authored bounds instead of
-    //    falling back to fixed mode-3 tracing because max_samples < 32.
+    // 1) Custom low-sample range [12, 20] must honor authored bounds on the
+    //    zero-copy Metal OIDN path instead of falling back to fixed mode-3.
     let low_src = CustomStill {
         inner: Source::new(),
+        dof_catcher: false,
         quality: FinalQuality {
             sampling: Default::default(),
             min_samples: 12,
@@ -2506,6 +2531,7 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
             denoise: true,
             fast_denoise: false,
             half_resolution_guides: true,
+            custom: true,
         },
     };
     let low = service
@@ -2516,6 +2542,7 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
             &["left", "right"],
         )
         .expect("custom 12..20 still");
+    assert_eq!(low.timings.export_path, Some(Path::Native));
     assert!(
         (12..=20).contains(&low.samples),
         "custom [12, 20] still violated authored bounds: got {}",
@@ -2525,6 +2552,7 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
     // 2) noiseThreshold == 0 must disable adaptive termination and run full max_samples.
     let zero_src = CustomStill {
         inner: Source::new(),
+        dof_catcher: false,
         quality: FinalQuality {
             sampling: Default::default(),
             min_samples: 4,
@@ -2535,15 +2563,85 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
             denoise: true,
             fast_denoise: false,
             half_resolution_guides: true,
+            custom: true,
         },
     };
     let exact = service
         .render_bottom_up_combined(
             &zero_src,
-            SceneRequest { revision: 2, ..req },
+            SceneRequest { revision: 2, ..req.clone() },
             Tier::Final { samples: 16, salt: 1, denoise: Denoise::Oidn },
             &["left", "right"],
         )
         .expect("zero-threshold still");
+    assert_eq!(exact.timings.export_path, Some(Path::Native));
     assert_eq!(exact.samples, 16, "noiseThreshold=0 must run full max_samples");
+
+    // 3) Uncombined multi-layer custom still [18, 20] disables zero-copy OIDN
+    //    early (service.rs:786) and must route through classic adaptive OIDN
+    //    (Path::Adaptive), NEVER downgrading to fixed-budget MetalFX.
+    let multi_src = CustomStill {
+        inner: Source::new(),
+        dof_catcher: false,
+        quality: FinalQuality {
+            sampling: Default::default(),
+            min_samples: 18,
+            max_samples: 20,
+            noise_threshold: 0.04,
+            max_bounces: 4,
+            caustics: false,
+            denoise: true,
+            fast_denoise: false,
+            half_resolution_guides: true,
+            custom: true,
+        },
+    };
+    let multi = service
+        .render(
+            &multi_src,
+            SceneRequest { revision: 3, ..req.clone() },
+            Tier::Final { samples: 20, salt: 1, denoise: Denoise::Oidn },
+        )
+        .expect("uncombined multi-layer custom 18..20 still");
+    assert_eq!(multi.layers.len(), 2);
+    assert_eq!(multi.timings.export_path, Some(Path::Adaptive));
+    assert!(
+        (18..=20).contains(&multi.samples),
+        "uncombined multi-layer custom [18, 20] still violated authored bounds: got {}",
+        multi.samples
+    );
+
+    // 4) When zero-copy adaptive OIDN rejects a configuration (e.g. DoF +
+    //    shadow catcher + opaque backdrop), fallback must route through classic
+    //    adaptive OIDN (Path::Adaptive) and honor [18, 20] instead of MetalFX.
+    let fallback_src = CustomStill {
+        inner: Source::new(),
+        dof_catcher: true,
+        quality: FinalQuality {
+            sampling: Default::default(),
+            min_samples: 18,
+            max_samples: 20,
+            noise_threshold: 0.04,
+            max_bounces: 4,
+            caustics: false,
+            denoise: true,
+            fast_denoise: false,
+            half_resolution_guides: true,
+            custom: true,
+        },
+    };
+    let fallback = service
+        .render_bottom_up_combined(
+            &fallback_src,
+            SceneRequest { revision: 4, ..req },
+            Tier::Final { samples: 20, salt: 1, denoise: Denoise::Oidn },
+            &["left", "right"],
+        )
+        .expect("adaptive fallback custom 18..20 still");
+    assert_eq!(fallback.timings.export_path, Some(Path::Adaptive));
+    assert!(
+        (18..=20).contains(&fallback.samples),
+        "adaptive fallback custom [18, 20] still violated authored bounds: got {}",
+        fallback.samples
+    );
 }

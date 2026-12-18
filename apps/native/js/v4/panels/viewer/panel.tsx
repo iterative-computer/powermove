@@ -331,8 +331,8 @@ export function ViewerPanel({
     !studio.fly && studio.render && studio.refine?.stage !== "complete" ? (
       <RenderStatus key={studio.render.id} job={studio.render} progress={studio.refine} />
     ) : null;
-  // 2D | 3D, the bar's leading control: the composition as shot, or the 3D
-  // scene's editor view (the same switch as View camera and looking around).
+  // Camera | Free View, the bar's leading control: the composition as shot,
+  // or the 3D scene's editor view (the same switch as View camera and looking around).
   // Only compositions with a 3D scene need this control.
   const dimension = source || !m.studio ? null : (
     <SegmentedControl
@@ -342,12 +342,12 @@ export function ViewerPanel({
       options={[
         {
           id: "2d",
-          label: "2D",
+          label: "Camera",
           help: "The composition, as its camera sees it.",
         },
         {
           id: "3d",
-          label: "3D",
+          label: "Free View",
           ...(m.studio
             ? {
                 help: "The 3D scene: look around and frame it without moving the camera.",

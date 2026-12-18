@@ -436,6 +436,7 @@ mod tests {
                 denoise: false,
                 fast_denoise: false,
                 half_resolution_guides: true,
+                custom: false,
             }))
         }
     }

@@ -623,16 +623,12 @@ impl StudioService {
         // the export shader and denoiser, so it keeps its exposure at rest.
         let live_guided = input.view.orthographic_span.is_some();
         let interactive_preview = source.is_interactive_preview();
-        // High-sample / low-noise custom stills (e.g. minSamples >= 32 or
-        // maxSamples >= 256 with noiseThreshold <= 0.03) may use full-resolution
+        // Authored custom quality (including low-sample ranges like 18-20 spp,
+        // noiseThreshold == 0, or high-sample custom stills) may use full-resolution
         // zero-copy Metal OIDN (`instant_cycles`), but must never silently
-        // downgrade offline exports/stills to 2/3-resolution MetalFX (`instant_export`).
-        let high_sample_custom = quality.is_some_and(|q| {
-            !q.fast_denoise
-                && (q.min_samples >= 32
-                    || q.noise_threshold == 0.0
-                    || (q.max_samples >= 256 && q.noise_threshold <= 0.03))
-        });
+        // downgrade offline stills to fixed-budget MetalFX (`instant_export`)
+        // — even for uncombined multi-layer outputs or when zero-copy OIDN init fails.
+        let high_sample_custom = quality.is_some_and(|q| q.strict_custom());
         // Paused interactive viewport previews stay on the fast, interruptible
         // MetalFX path so releasing orbit/scroll never tears down MetalFX,
         // compiles a `mode=3` RT pipeline, or stalls behind full-res OIDN.
@@ -1364,12 +1360,7 @@ impl StudioService {
             }
         }
         drop(prior_export);
-        let high_sample_custom = quality.is_some_and(|q| {
-            !q.fast_denoise
-                && (q.min_samples >= 32
-                    || q.noise_threshold == 0.0
-                    || (q.max_samples >= 256 && q.noise_threshold <= 0.03))
-        });
+        let high_sample_custom = quality.is_some_and(|q| q.strict_custom());
         // Detect multi-frame video exports explicitly from Frame 0 (via
         // source.is_video_sequence()) so Frame 0 uses the exact same pipeline as
         // Frames 1+, or via consecutive advancing ticks on non-preview sweeps.
@@ -1474,7 +1465,7 @@ impl StudioService {
             };
             let adaptive_cfg = if cancellable_preview {
                 // Interactive Full Quality viewer stays responsive & cancellable
-                // while climbing up to 1024 spp on high-variance close-up detail.
+                // while climbing up to the authored sample ceiling (capped at 1024 spp).
                 let min_spp = q.min_samples.max(8);
                 let max_spp = q.max_samples.max(min_spp).min(1024);
                 pm_studio::gpu::AdaptiveConfig {
@@ -1485,10 +1476,10 @@ impl StudioService {
                     budget_ms: 2600u64 * u64::from(scale.clamp(1, 2)),
                     fast_adaptive: q.noise_threshold > 0.0,
                 }
-            } else {
-                // Offline stills (Production and Custom) run deterministically
+            } else if q.strict_custom() {
+                // Authored custom / zero-threshold stills run deterministically
                 // with no wall-clock cutoff and strict authored thresholds
-                // (fast_adaptive = false, no 0.28 floor, and noiseThreshold == 0
+                // (fast_adaptive = false: no 0.28 floor, and noiseThreshold == 0
                 // disables early stopping so every pixel traces max_samples).
                 let min_spp = q.min_samples.max(1);
                 let max_spp = q.max_samples.max(min_spp);
@@ -1504,6 +1495,21 @@ impl StudioService {
                     absolute_error: abs_err,
                     budget_ms: 0,
                     fast_adaptive: false,
+                }
+            } else {
+                // Built-in Production/Preview offline stills run deterministically
+                // (budget_ms = 0) with fast_adaptive enabled so smooth interiors
+                // finish cleanly in ~5-6s at 1080p and stay watchdog-safe at 4K
+                // while specular/edge detail climbs to max_samples.
+                let min_spp = q.min_samples.max(1);
+                let max_spp = q.max_samples.max(min_spp);
+                pm_studio::gpu::AdaptiveConfig {
+                    min_samples: min_spp,
+                    max_samples: max_spp,
+                    relative_error: q.noise_threshold,
+                    absolute_error: (q.noise_threshold * 0.15).clamp(0.004, 0.012),
+                    budget_ms: 0,
+                    fast_adaptive: true,
                 }
             };
             let r = self.renderer.as_mut().unwrap();
@@ -2538,6 +2544,7 @@ mod tests {
             denoise: true,
             fast_denoise: false,
             half_resolution_guides: true,
+            custom: false,
         };
         let req = SceneRequest {
             composition: "office".into(),

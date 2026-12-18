@@ -65,11 +65,24 @@ pub struct FinalQuality {
     /// Draft uses the spatial GPU filter; Production/Final retain OIDN.
     pub fast_denoise: bool,
     pub half_resolution_guides: bool,
+    /// True when authored via the explicit `custom` quality preset (not a
+    /// built-in Draft/Preview/Production/Final/Cinema preset).
+    pub custom: bool,
 }
 impl FinalQuality {
     /// Explicit Final/Cinema preset: retains full adaptive path tracing.
     pub fn unhurried(&self) -> bool {
         !self.fast_denoise && !self.half_resolution_guides
+    }
+
+    /// Authored custom quality or explicit high-sample / zero-threshold policy
+    /// that must never downgrade to fixed-budget MetalFX or fast-adaptive shortcuts.
+    pub fn strict_custom(&self) -> bool {
+        !self.fast_denoise
+            && (self.custom
+                || self.noise_threshold == 0.0
+                || self.min_samples >= 32
+                || (self.max_samples >= 256 && self.noise_threshold <= 0.03))
     }
 
     pub fn validate(self) -> Result<Self, String> {

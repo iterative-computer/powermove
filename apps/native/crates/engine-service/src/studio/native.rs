@@ -1112,6 +1112,7 @@ impl SceneSource for DocumentSource {
         let noise_threshold = q["noiseThreshold"].as_f64().unwrap() as f32;
         let fast_denoise = q["preset"] == "draft";
         let explicit_full = matches!(q["preset"].as_str(), Some("final" | "cinema"));
+        let custom = q["preset"] == "custom";
         Ok(Some(
             pm_studio3d_engine::extract::FinalQuality {
                 sampling: pm_studio3d_engine::sampling::SamplingPolicy {
@@ -1129,6 +1130,7 @@ impl SceneSource for DocumentSource {
                 denoise: q["denoise"].as_bool().unwrap(),
                 fast_denoise,
                 half_resolution_guides: !explicit_full,
+                custom,
             }
             .validate()?,
         ))
