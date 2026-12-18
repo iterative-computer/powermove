@@ -1,9 +1,9 @@
 # Inspector and Effect Controls model
 
-Package `pm-panel-inspector`, `apps/native/crates/panel-inspector`. Model only:
-no GPUI, platform UI, Node, Chromium, JS execution, layout, colours or new copy.
-The shipped baseline is `v1.2.0` (`07ed5fa17ee640659cb075f9cad1af2095011d60`).
-This is a Wave 4 head start, not a panel activation or a parity/cutover claim.
+Package `pm-panel-inspector`, at `apps/native/crates/panel-inspector`: the state
+and behaviour of both panels in plain Rust, with no view code. The panels drawn
+on it are `apps/native/js/v4/panels/inspector` and `panels/effect-controls`. File
+and line citations below are in `v1.2.0` (`07ed5fa17ee640659cb075f9cad1af2095011d60`).
 
 ## Authority and integration
 
@@ -149,5 +149,4 @@ not audio separation or an implementation of media decoding.
 stub for unimplemented operations. In particular Caption commands, text
 animator/style-range commands, text alignment without font inputs, shader-code
 uniform synchronization and some structure operations still fail explicitly in
-the existing kernel. These require the kernel/runtime owner; this lane did not
-replace validation with raw writes. Existing generic channels remain queryable.
+the existing kernel. Existing generic channels remain queryable.

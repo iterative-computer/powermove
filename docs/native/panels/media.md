@@ -1,15 +1,9 @@
-# Media browser model — Wave 4 head start
+# Media browser model
 
-Package: `pm-panel-media`, `apps/native/crates/panel-media`. Model only; no
-GPUI, AppKit, WebKit, V8, Node, pixels, styling or product copy. Reference:
+Package `pm-panel-media`, at `apps/native/crates/panel-media`: the Project
+panel's state and behaviour in plain Rust, with no view code. The panel drawn on
+it is `apps/native/js/v4/panels/project`. File and line citations below are in
 `v1.2.0` (`07ed5fa17ee640659cb075f9cad1af2095011d60`).
-
-Read with [kernel](../kernel.md), [W1 workflows](../w1-workflows.md) W018–021,
-[keymap](../w1-keymap.md), C-MATRIX,
-D-STATE, [MCP](../mcp.md), [traces](../traces.md),
-[engine service](../engine-service.md), [first launch](../first-launch.md),
-V8, compat, [pro media](../pro-media.md),
-and the existing [design language](../design/language.md).
 
 ## Authority and integration
 
@@ -24,8 +18,7 @@ The canonical kernel tree sorts object keys; it does not retain JavaScript
 insertion order from A:67. `with_asset_order` accepts a complete validated host
 enumeration, and that same order drives pages, ranges, keyboard focus and drag
 batches. Without a hint the model retains canonical key order; it never infers
-import chronology from ids. Exact tagged asset enumeration requires migration/
-import host ordering evidence, outside this lane. Composition names and bin names
+import chronology from ids. Composition names and bin names
 use the tagged numeric/base sort; `with_collation` lets macOS supply its locale
 comparator without adding any sort control.
 
@@ -70,7 +63,7 @@ undoable kernel transaction; it refuses while any entry is open and does not
 fold into another gesture. A busy/stale failure preserves all other work; keep
 the plan for inspection and explicitly replan after refreshing. It must not be
 silently retried against a new document. A kernel-owned document-guarded Transact
-variant would allow ordinary nesting; that change is outside this lane's paths.
+variant would allow ordinary nesting.
 
 ## Import, relink and runtime boundaries
 
@@ -163,7 +156,7 @@ not claimed complete.
 | Source pointer scrub; Left/Right ±5 seconds; Home/End | S:238–277 | Done finite/clamped SeekSource and keys; host computes pointer ratio/capture |
 | Still source hides transport; source clock independent of project fps | S:45–49, 181–230 | Done semantic transport flag/source seconds |
 | Thumbnail real-frame sample; audio peak means | A:214–264 | Done sample/analysis request data; host pending for native decode/thumbnail generation |
-| Search/kind/missing/proxy filters; proxy status by version | No tagged search/proxy control in A:1–1115 | Done semantic addition for this lane; no shortcut or visual treatment invented |
+| Search/kind/missing/proxy filters; proxy status by version | No tagged search/proxy control in A:1–1115 | Done, an addition; no shortcut or visual treatment invented |
 
 The W1 A412 summary mentions search/filter, but the frozen panel contains no
 search input or filter handler. This implementation records it as a requested
@@ -185,61 +178,9 @@ invented: the shipped scrubbing interaction belongs to the source monitor.
 | Bound pages, indexed id navigation and all-row marquee | N1 pro-scale first, N2 improvement over mounting every card, N7 headless operation |
 | Runtime/pickers/import/viewer are nonblocking traits/effects; no JS dependency | N8 main thread never waits; adopted V8/WebKit architecture stays intact |
 | Search/proxy additions expose only semantic facts and intents | Lane requirement; design owns the look |
-| No existing consumers/files removed | Prune rule; this lane replaces no live consumer yet |
 
-## Verification and remaining work
+## Tests
 
-Linux harness compiles **the same production source and integration test files**
-without resolving the macOS-only UI/V8 workspace. Its lockfile is owned by this
-crate.
-
-Final Linux result: **62 media behavior tests passed**, including a 60,001-asset
-fixture, real-actor Undo/Redo, all context actions, tagged precomp dependencies,
-structured extension references, opaque UTF-16 metadata, stale confirmations,
-host-owner stamps, explicit asset order and serialized agent inputs/pages.
-`cargo fmt --check` and Clippy with `-D warnings` pass for this crate.
-
-An unchanged copy of pm-kernel sources/tests was also run in an external Linux
-regression harness (standalone manifest, same engine sources, fixture/oracle
-paths preserved, existing v1.2.0/v1.3.0 references available): **273 passed,
-0 failed, 1 pre-existing ignored**. This is a Linux regression check, not a
-successful run of the macOS workspace or its shared lock.
-
-Run the crate checks with the repository toolchain:
-
-```sh
-source /workspace/.tools/activate.sh
-cd /workspace/powermove
-cargo +1.96.1 test --locked --manifest-path apps/native/crates/panel-media/isolated/Cargo.toml
-cargo +1.96.1 clippy --locked --manifest-path apps/native/crates/panel-media/isolated/Cargo.toml --all-targets -- -D warnings
-cargo +1.96.1 fmt --manifest-path apps/native/crates/panel-media/isolated/Cargo.toml --check
-```
-
-The requested `cd apps/native && cargo test --locked -p pm-panel-media` was
-attempted. It refuses because the **shared Cargo.lock needs the new workspace
-member**; that lock is outside this lane's write ownership. The integrating lane
-must update it and rerun the native workspace checks. No shared lock/manifests,
-other crates, app, vendor, spikes or private docs were edited.
-
-macOS verification must cover native pickers and Finder failure/success,
-actual import/archive/relink/undo byte provenance, image sequences and Option
-folders, cloud retry/progress/cancel, proxy-version registry binding, decoder
-poster readiness, source audio/video clock and composition pause, full-keyboard
-focus/VoiceOver, pointer capture/autoscroll, cross-panel drags, system menu
-modifiers, localized folder collation, and high-volume UI latency/memory.
-Headless paging is not evidence of a frame budget or macOS accessibility pass.
-
-Remaining host integration: connect `MediaRuntime` to promedia/engine-service,
-route effects through the app's actor and native services, bind id dispatch to
-agent/MCP surfaces without changing frozen schemas, and supply the v4 panel view
-after the API freezes. The migration/import host must provide original asset
-enumeration evidence to `with_asset_order`; exact locale collation needs the
-macOS comparator. A document-guarded folding Transact API needs a kernel-lane
-change. No claim of shipped app or v4 integration is made here.
-
-**DESIGN-TODO(opus):** specify/review the media view's search/filter and proxy
-presentation, status/error/confirmation text mapping, empty/loading/offline/
-unknown-analysis treatment, row/thumbnail/waveform presentation, drag/marquee and
-focus presentation. This model supplies semantic placeholders (Unknown/None,
-ids, enums and raw values) only. Existing tokens/specs own all visuals; all future
-visual output remains provisional until design review.
+`cargo test -p pm-panel-media` in `apps/native` covers the model and the real
+kernel actor, including a 60,001-asset project. `bun test` in
+`apps/native/js/v4` covers the Project panel drawn on it.

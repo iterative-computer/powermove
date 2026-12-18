@@ -1,22 +1,9 @@
-# Agent panel model (Wave 4 head start)
+# Agent panel model
 
-Package: `pm-panel-agentpanel`, at `apps/native/crates/panel-agentpanel`.
-Scope: **MODEL ONLY**, pure Rust, Linux-testable. No GPUI, WebKit, V8,
-Node, Chromium, renderer, colours, metrics, layout, typography or new display copy.
-Node is used only by the optional frozen-source oracle generator.
-
-Reference: **v1.2.0**, commit
-`07ed5fa17ee640659cb075f9cad1af2095011d60`. This is a source-derived model,
-not a claim of full frozen-Electron execution or macOS visual parity. The v4
-atomic-op API is not frozen or redefined by this crate. Existing extensions,
-registrations and Electron consumers are untouched.
-
-Contracts read: `p0-decisions.md`, `w1-workflows.md` W024–W030,
-`w1-keymap.md` K003/K004 and focus-local routes, `c-matrix.md`,
-`kernel.md`, `mcp.md`, relevant agent rows of `d-state.md`, `traces.md`,
-`first-launch.md`, `engine-service.md`, `s1-v8.md`, `s5-compat.md`, and
-`design/language.md` §12. Extension logic remains V8; WebKit remains the
-remote-DOM panel renderer. This model does not move extension logic into a view.
+Package `pm-panel-agentpanel`, at `apps/native/crates/panel-agentpanel`: the
+Agent panel's state and behaviour in plain Rust, with no view code. The panel
+drawn on it is `apps/native/js/v4/panels/agent`. File and line citations below
+are in `v1.2.0` (`07ed5fa17ee640659cb075f9cad1af2095011d60`).
 
 ## Ownership and data flow
 
@@ -83,8 +70,8 @@ Every location below is at **v1.2.0**. To avoid ambiguous abbreviations:
 For example, `A/Composer.svelte:106` means
 `git show v1.2.0:apps/desktop/src/renderer/src/panels/agent/Composer.svelte`, line 106.
 “Done” below means the headless data/behaviour/command contract. “Effect” means
-model behaviour is implemented/tested, but the platform/runtime body remains
-outside this owned lane; it does not report successful work by itself.
+the model decides it and the host carries it out; the model does not report
+successful work by itself.
 
 | v1.2.0 behaviour and source line | Native mapping / status | Headless evidence |
 |---|---|---|
@@ -154,91 +141,9 @@ text hit-testing are external host responsibilities.
 | Keep legacy DOM selectors as bounded protocol data, with no native selector interpretation. | N3/N6: preserve intent until the v4 control-id mapping is specified; never infer a workspace edit. |
 | No replacement consumers removed and no shared files edited. | Prune rule, ownership constraint, N4/N6. |
 
-## Integration still required (outside this lane)
+## Tests
 
-1. **Shared Cargo.lock entry.** The `crates/*` glob already discovers the package,
-   but ownership excludes editing `apps/native/Cargo.lock`. The copied verification
-   workspace generated only this additional package stanza (no dependency upgrades):
-
-   ```toml
-   [[package]]
-   name = "pm-panel-agentpanel"
-   version = "0.1.0"
-   dependencies = [
-    "pm-agents",
-    "pm-kernel",
-    "pm-model",
-    "serde_json",
-   ]
-   ```
-
-   The integration lane must add/regenerate this entry before the original
-   checkout can run `cargo test --locked -p pm-panel-agentpanel`.
-2. **Kernel storage adapter and lifecycle fencing.** Supply `Store` on the existing
-   storage owner's worker; do not open another `LibraryWriter`. Supply a real
-   `DocumentLease` that prevents close/reopen/rebind until its value is dropped
-   after acknowledgement. Other document writers and gesture folding must remain
-   allowed. Existing `Call::Transact` checks revision, not document identity;
-   alternatively its owner may add an atomic document-id admission guard. The
-   Linux lease double proves adapter behavior, not a production shell lease.
-3. **Provider worker/controller.** Route Send/Steer/Answer/Stop/task Stop to existing
-   `pm-agents`, feed contiguous run-scoped events back, and deliver explicit
-   failures. Inject the live provider/model/effort-capability catalog and defaults,
-   persist global provider preferences through the kernel settings API, perform
-   generated-title requests, and supply connection statuses. No credentials or
-   account flow live in this model. Keep one Panel per project/app context so a
-   project-tab switch does not destroy live sessions.
-4. **Host effects.** Map file/paste/drop reading to immutable attachment records;
-   fulfill preview/reveal/import, native consent, settings and shell/drag effects.
-   Apply JSON plans using the proper typed kernel command adapter; workspace and
-   app-extension changes still require their own external-history/undo service.
-   Feed kernel document/revision changes into preview invalidation before enabling
-   Apply: stale plans must never be rebound to a new document. The kernel adapter
-   rejects stale writes, but this model does not watch shell lifecycle itself.
-5. **MCP/v4/UI integration.** Register the id-based methods with the owning MCP
-   surface controller after v4 freezes. No public MCP tool schema is changed by
-   this crate. Add accessibility/text input, row measurement/window requests,
-   scroll observations, token hit-testing and actual focus restoration. Implement
-   the renderer/Markdown and isolated visual-reply host; no HTML executes here.
-
-`DESIGN-TODO(opus)`: the neutral placeholders are semantic state/effects only.
-Specify/review the v4 control/disclosure/focus map, placement target ids and
-loading representation, file/visual preview/error representation, and reconcile
-shipped popover actions with `design/language.md` §12's native docked surface.
-Use existing pm-design tokens when a visual layer is built. There is deliberately
-no fallback layout, invented message copy or styling in this crate. All future
-visual output remains provisional until design review.
-
-## Verification
-
-Linux, pinned Rust **1.96.1**. To respect shared-file ownership, verification uses
-a disposable workspace copy with the exact owned sources, native/engine
-dependencies, trace fixtures and read-only Git context. Its lock differs only by
-the package stanza above; no dependency versions changed.
-
-Commands in that copied `apps/native` workspace:
-
-```sh
-cargo test --locked -p pm-panel-agentpanel
-cargo clippy --locked -p pm-panel-agentpanel --all-targets --no-deps -- -D warnings
-cargo test --locked -p pm-kernel -p pm-agents
-```
-
-The final run passes **100 panel tests** (16 composer, 15 input/view, 9 interaction,
-7 real-kernel, 50 model and 3 placement), strict clippy with **zero warnings**,
-and package-scoped `cargo fmt --check`. Existing dependency regression results:
-**95 pm-agents + 273 pm-kernel = 368 passed**, with **one pre-existing ignored
-kernel test**. Both requested staged Gitleaks scans and the repository hook pass.
-The original checkout was also tested with `--locked`: it stops before compiling
-because the unowned shared lock lacks the stanza above, as expected.
-
-The frozen-source generator is `node apps/native/crates/panel-agentpanel/scripts/tag-oracle.mjs`:
-it pins the tag's commit, records source SHA-256s and executes the actual pure
-TypeScript functions. It supplies **78 slash + 18 placement = 96 source cases**;
-these are not Electron UI captures. The checked-in fixtures allow Rust-only runs.
-
-macOS still must verify native IME/pasteboard/text menus, accessibility/focus,
-image/visual-reply isolation, real provider/consent/file/shell effects, lifecycle
-lease ordering during close/reopen, 60k-row scrolling/input latency and the
-existing physical viewer/playhead guarantees. This model does not move the
-playhead, render a frame, or certify a platform performance/visual gate.
+`cargo test -p pm-panel-agentpanel` in `apps/native`.
+`crates/panel-agentpanel/scripts/tag-oracle.mjs` regenerates the slash-command
+and placement vectors from the v1 source; it needs Node and the v1 tag, the
+tests need neither.
