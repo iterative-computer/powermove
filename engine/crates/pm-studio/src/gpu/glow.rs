@@ -450,6 +450,9 @@ impl Renderer {
         if !self.samples_glow(2) {
             // The guide pass may still read which triangles are visible.
             self.make_glow_room();
+            if self.samples_glow_inline(2) {
+                self.prepare_glow_tree();
+            }
             return;
         }
         self.prepare_glow_tree();

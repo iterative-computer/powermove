@@ -3284,8 +3284,13 @@ fn sample_one_light_pmf(li:u32,sel_pmf:f32,p: vec3f, n: vec3f, v: vec3f, m: Mate
   if (shadows_on() && (floor_hit || (u32(m.policy.y) & 2u) != 0u)) {
     if (mode() == 3u) {
       let u_lum = dot(contrib, vec3f(0.2126, 0.7152, 0.0722));
+      if (u_lum * max(P.env_zenith.w, 1e-4) < 0.0005) { return vec3f(0.0); }
       if (u_lum < 0.02) {
-        let p_trace = clamp(u_lum * 50.0, 0.05, 1.0);
+        let p_trace = select(
+          clamp(u_lum * 50.0, 0.05, 1.0),
+          clamp(u_lum * 50.0, 0.15, 1.0),
+          primary_lighting,
+        );
         if (rnd() > p_trace) { return vec3f(0.0); }
         contrib /= p_trace;
       }
@@ -4222,7 +4227,8 @@ fn camera_ray(px: vec2f) -> array<vec3f, 2> {
 // sources or direct primary-bounce reflections (matching Cycles sample_clamp_indirect).
 fn limit_indirect(value:vec3f,indirect:bool)->vec3f {
   if(mode()==1u || !indirect || P.counts.w==0u){return value;}
-  let cap = select(f32(P.counts.w), min(f32(P.counts.w), 20.0), mode() == 2u);
+  let display_cap = 12.0 / max(P.env_zenith.w, 1e-4);
+  let cap = select(f32(P.counts.w), min(f32(P.counts.w), display_cap), mode() == 2u || mode() == 3u);
   let l=dot(value,vec3f(.2126,.7152,.0722));
   return value*min(1.,cap/max(l,1e-6));
 }
@@ -4348,7 +4354,14 @@ fn motion_lens_budget(px: vec2f) -> u32 {
     }
     let sf = surface(ro, rd, h);
     if (sf.m.extra.z >= 0.5 && (dot(rd, sf.ng) < 0. || (u32(sf.m.policy.y) & 4u) != 0u)) {
-      return motion_sample_budget(sf.m);
+      var budget = motion_sample_budget(sf.m);
+      if ((P.opts.y & 32768u) == 0u && budget >= 2u) {
+        let z = dot(sf.p - P.cam_pos.xyz, P.cam_fwd.xyz);
+        if (blur_radius_pixels(z) * max(1., P.iris.w) > 2.0) {
+          budget = max(budget, 4u);
+        }
+      }
+      return budget;
     }
     minimum = coverage_minimum(sf.p, h.t);
     ro = sf.p;
@@ -4828,13 +4841,13 @@ fn path_core(px: vec2f)->Sample {
     if (!direct_bsdf_only && (w.trans < 0.999 || glass_exit_nee)) {
       // Stratify the visible emitter even when the scene needs neither
       // precomputed caustics nor a large light tree.
-      primary_lighting = split_glint || (was_primary && (opaque_native || mode() == 0u || stratified_rig || (mode() == 2u && P.counts.x > 8u)));
+      primary_lighting = split_glint || (was_primary && (mode() == 3u || mode() == 0u || stratified_rig || (mode() == 2u && P.counts.x > 8u)));
       photon_lighting = focused;
       var lamps = vec3f(0.);
       let in_glow_pass = was_primary && !thin_leaf(m) && m.emit.w <= 0. && glow_meets(h);
       if (rig_lighting && !glass_exit_nee) { if (!in_glow_pass) { lamps = sample_rig(p, n, v, m, w); } }
       else { lamps = sample_lights(p, n, v, m, w, false); }
-      if (glow_inline_on() && w.trans < 0.999 && !thin_leaf(m) && !is_hair(m) && m.emit.w <= 0. && !glass_exit_nee) {
+      if (glow_inline_on() && (mode() != 2u || was_primary) && (mode() != 3u || was_primary) && w.trans < 0.999 && !thin_leaf(m) && !is_hair(m) && m.emit.w <= 0. && !glass_exit_nee) {
         lamps += glow_inline_sample(p, n, v, m, w);
         prev_glow_r = glow_receiver(p, n, v, m);
         prev_glow_sampled = true;
@@ -5326,9 +5339,14 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
           }
         }
       } else {
+        let dof_inline = spec_on(32768u) && P.cam_pos.w > 0.;
         let albedo_edge = !native_guides() && i > 0u
           && dot(abs(sample_albedo - albedo_sum / f32(i)), vec3f(1.0)) > 0.35;
-        if (first_object != smp.object || (smp.object != 0u && dot(nd.xyz, smp.normal) < 0.92) || albedo_edge) {
+        let sample_l = dot(smp.radiance, vec3f(0.2126, 0.7152, 0.0722)) * P.env_zenith.w;
+        let mean_l = dot(rad, vec3f(0.2126, 0.7152, 0.0722)) * P.env_zenith.w / f32(i);
+        let lum_edge = !native_guides() && dof_inline && i > 0u
+          && abs(sample_l - mean_l) > max(0.75, 0.75 * max(mean_l, sample_l));
+        if (first_object != smp.object || (smp.object != 0u && dot(nd.xyz, smp.normal) < 0.92) || albedo_edge || lum_edge) {
           if (native_guides()) {
             // Bevels can belong to the same mesh as the front face. The
             // denoiser sees their normals, but still needs enough lighting
@@ -5341,8 +5359,11 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
             // (e.g. blind slats & pull-cords within one mesh). Preserve
             // complete RGB sets if either side of this edge is dispersive.
             let dispersive = hard_pixel_spp == 6u * P.dims.w || total_samples == 6u * P.dims.w;
-            let dof_inline = spec_on(32768u) && P.cam_pos.w > 0.;
-            let edge_target = select(select(8u, 12u, dispersive || albedo_edge), 16u, dof_inline);
+            let edge_target = select(
+              select(8u, 12u, dispersive || albedo_edge || lum_edge),
+              select(10u, 12u, dispersive),
+              dof_inline,
+            );
             total_samples = max(total_samples, edge_target);
             // Refine thin, luminous artwork crossing another surface. Ordinary
             // silhouettes, floor pixels and dispersive paths keep their budgets.
@@ -5374,10 +5395,21 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       receiver.x += PI * dot(smp.radiance, vec3f(.2126, .7152, .0722));
       smp.radiance = vec3f(0.);
     }
-    // Clamp fireflies from tiny bright paths (Live clamps harder).
+    // Clamp fireflies from tiny bright paths. Keep reference mode 0 unclamped;
+    // cap extreme single-sample outliers in Live (mode 1) and denoised
+    // low-spp paths (modes 2 & 3), tighter when lens bokeh is active so rare
+    // glossy/emissive hits cannot punch firefly sparks through OIDN or MetalFX.
     let lum = dot(smp.radiance, vec3f(0.2126, 0.7152, 0.0722));
-    let clamped=select(lum,min(lum,f32(P.counts.w)),mode()==1u);
-    rad += smp.radiance * select(1.,min(1.,f32(P.counts.w)/max(lum,1e-6)),mode()==1u);
+    var sample_cap = f32(P.counts.w);
+    var do_clamp = mode() == 1u;
+    if ((mode() == 2u || mode() == 3u) && P.counts.w > 0u) {
+      let dof_on = spec_on(32768u) && P.cam_pos.w > 0.;
+      let display_limit = select(32.0, 16.0, dof_on) / max(P.env_zenith.w, 1e-4);
+      sample_cap = min(f32(P.counts.w), display_limit);
+      do_clamp = true;
+    }
+    let clamped = select(lum, min(lum, sample_cap), do_clamp);
+    rad += smp.radiance * select(1., min(1., sample_cap / max(lum, 1e-6)), do_clamp);
     let x = clamped + dot(smp.emit+smp.bg, vec3f(0.2126, 0.7152, 0.0722));
     l2 += x * x;
     if(mode()==0u && film_data()){

@@ -796,13 +796,48 @@ impl StudioService {
             instant_export &= path != Path::Adaptive;
         }
         let _ = path;
+        let heavy_scene = features.many_lights || extracted.triangle_count >= DENSE_TRIANGLES;
+        let shallow_dof = {
+            let c = input.scene.camera;
+            let radius = c.aperture_radius(input.scene.meters_per_unit);
+            if radius > 0. && input.view.orthographic_span.is_none() {
+                let f_cam = input.view.basis.map_or_else(|| c.basis().0, |b| b[0]);
+                let focus = c.focus.map_or_else(
+                    || (c.target - c.position).length(),
+                    |p| (p - c.position).dot(f_cam),
+                );
+                let tan_half_fov = (0.5 * c.fov.to_radians()).tan();
+                let blur_px = radius * request.height as f32 * input.view.iris[3].max(1.)
+                    / (2. * tan_half_fov * focus.max(1e-6));
+                blur_px > 2.0
+            } else {
+                false
+            }
+        };
+        let heavy_temporal_candidate = instant_export
+            && heavy_scene
+            && !shallow_dof
+            && combined_all
+            && outputs.len() > 1
+            && quality.is_some_and(|q| !q.unhurried())
+            && !features.transmission
+            && !features.detailed
+            && !features.volume
+            && !features.subsurface
+            && !features.fiber
+            && !features.dispersion
+            && self.last_instant_export.is_some();
         let (mut width, mut height) = match tier {
             Tier::QualityLive | Tier::QualityPlayback if input.view.orthographic_span.is_none() => {
                 let dense = extracted.triangle_count >= DENSE_TRIANGLES;
                 let reconstruct = !live_guided && cfg!(all(feature = "metalfx", target_os = "macos"));
                 interactive_size(request.width, request.height, dense, reconstruct)
             }
-            Tier::Final { .. } if instant_export && !instant_cycles && request.width > 960 => {
+            Tier::Final { .. }
+                if instant_export
+                    && (!instant_cycles || heavy_temporal_candidate)
+                    && request.width > 960 =>
+            {
                 if quality.is_some_and(|q| q.fast_denoise)
                     || (interactive_preview && extracted.triangle_count >= DENSE_TRIANGLES)
                 {
@@ -1125,6 +1160,12 @@ impl StudioService {
                         motion: motion::Motion {
                             stable,
                             lights: extracted.prepared.lights.clone(),
+                            illumination: motion::Illumination::from_input(
+                                &input,
+                                extracted.environment_generation,
+                            ),
+                            materials: extracted.prepared.materials.clone(),
+                            exposure: input.scene.exposure,
                             eye: c.position,
                             forward: f_cam,
                             up: up_cam,
@@ -1250,16 +1291,21 @@ impl StudioService {
             && features.cache_indirect(Path::Temporal, true);
         let mut reuse = false;
         let mut moving = false;
+        let prior_was_temporal = prior_export.as_ref().is_some_and(|old| old.temporal);
         if let Some(next) = export.as_mut() {
             next.flip = flip_y;
             if let (Some(old), Some((prev, old_key))) =
                 (prior_export.as_ref(), self.previous.as_ref())
             {
                 next.step = old.next_step(prev, &request, next, old_key, &key);
-                next.animated_lighting = old.temporal && next.step.is_some()
+                next.animated_lighting = next.step.is_some()
                     && (old.animated_lighting
                         || bytemuck::cast_slice::<_, u8>(&old.motion.lights)
-                            != bytemuck::cast_slice::<_, u8>(&next.motion.lights));
+                            != bytemuck::cast_slice::<_, u8>(&next.motion.lights)
+                        || bytemuck::cast_slice::<_, u8>(&old.motion.materials)
+                            != bytemuck::cast_slice::<_, u8>(&next.motion.materials)
+                        || old_key.get(..old.motion.stable.start)
+                            != key.get(..next.motion.stable.start));
                 // Freeze the last resolved frame on a hold, including the first
                 // frame after motion. Advancing jitter or switching denoisers
                 // here would make an otherwise stationary image shimmer.
@@ -1330,19 +1376,23 @@ impl StudioService {
         // Begin a sequence at full native quality. Only move to temporal
         // reconstruction on verified motion; the first temporal frame warms
         // its own history. Thin detail and refractive single layers stay native.
-        // Heavy multi-object moving scenes (e.g. 1M-tri cities) keep temporal
-        // motion on non-unhurried presets unless physically ineligible.
-        let heavy_temporal = moving
+        // Heavy multi-object moving scenes (e.g. 1M-tri cities without glass,
+        // fine textures, or shallow DoF) keep temporal motion on non-unhurried
+        // presets; glass, detailed studio scenes, and shallow DoF stay on
+        // native Metal GPU OIDN for clean bokeh and zero pinhole-guide artifacts.
+        let heavy_temporal = (moving || (sequence_export && prior_was_temporal))
             && heavy
+            && preview_camera.focus_blur_px <= 2.0
             && combined_all
             && outputs.len() > 1
             && quality.is_some_and(|q| !q.unhurried())
             && !features.transmission
+            && !features.detailed
             && !features.volume
             && !features.subsurface
             && !features.fiber
             && !features.dispersion;
-        let temporal_motion = moving
+        let temporal_motion = (moving || heavy_temporal)
             && instant_export
             && (features.temporal_motion(request.width, request.height) || heavy_temporal)
             && self.renderer.as_ref().unwrap().metalfx_enabled;
@@ -1362,9 +1412,16 @@ impl StudioService {
         }
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         if instant_cycles && !temporal_motion {
+            if width != request.width || height != request.height {
+                width = request.width;
+                height = request.height;
+                self.renderer.as_mut().unwrap().resize(width, height)?;
+            }
             let q = quality.unwrap();
             let bounces = if preview_final {
                 q.max_bounces.min(if heavy { 5 } else { 6 })
+            } else if (moving || sequence_export) && heavy && !q.unhurried() {
+                q.max_bounces.min(6)
             } else {
                 q.max_bounces.min(8)
             };
@@ -1372,11 +1429,7 @@ impl StudioService {
                 Tier::Final { salt, .. } => salt,
                 _ => 0,
             };
-            let oidn_q = if (moving || sequence_export) && heavy {
-                pm_studio::oidn::Quality::Balanced
-            } else {
-                pm_studio::oidn::Quality::High
-            };
+            let oidn_q = pm_studio::oidn::Quality::High;
             let scale = if preview_final || ((moving || sequence_export) && heavy) {
                 1
             } else {
@@ -1522,6 +1575,8 @@ impl StudioService {
                 (1u32, 2u32)
             } else if q.fast_denoise {
                 (1u32, 2u32)
+            } else if heavy && !q.unhurried() {
+                (2u32, 2u32)
             } else if q.max_samples <= 64 {
                 (1u32, 3u32)
             } else {
@@ -1537,6 +1592,8 @@ impl StudioService {
                 bounces.min(3)
             } else if preview_final {
                 bounces.min(if heavy { 4 } else { 5 })
+            } else if heavy && !q.unhurried() {
+                bounces.min(6)
             } else {
                 bounces
             };
@@ -2133,39 +2190,42 @@ fn content(
         );
         key.extend_from_slice(&focus.to_le_bytes());
     }
+    // Keep f_stop, ambient, ground, environment gradient and exposure in the
+    // exact-hold key, but outside `stable` so Motion::continues + Illumination
+    // can distinguish smooth rack-focus / sunrise fades from abrupt cuts.
+    key.extend_from_slice(&c.f_stop.to_le_bytes());
+    key.extend_from_slice(&input.scene.exposure.to_le_bytes());
+    key.extend_from_slice(
+        format!("{:?}{:?}{:?}", input.view.ambient, input.view.ground, input.scene.environment)
+            .as_bytes(),
+    );
     let stable_start = key.len();
     let view = crate::extract::View {
         basis: None,
+        ambient: crate::math::Vec3::ZERO,
+        ground: None,
         ..input.view
     };
     key.extend_from_slice(
         format!(
-            "{:?}{:?}{:?}{:?}{view:?}{auxiliary:?}",
-            e.layers, input.scene.backdrop, input.scene.environment, input.scene.shadow_catcher
+            "{:?}{:?}{:?}{view:?}{auxiliary:?}",
+            e.layers, input.scene.backdrop, input.scene.shadow_catcher
         )
         .as_bytes(),
     );
-    // The lens angle is part of the camera above. Motion vectors follow a
-    // gradual zoom, so it must not read as a change of scene.
-    for value in [
-        c.f_stop,
-        input.scene.exposure,
-        input.scene.meters_per_unit,
-    ] {
-        key.extend_from_slice(&value.to_le_bytes());
-    }
+    key.extend_from_slice(&input.scene.meters_per_unit.to_le_bytes());
     // Texture uploads have their own path. Keep the epoch in the hold and
     // export keys, but don't rebuild the scene when only screen pixels change.
     key.extend_from_slice(&texture_epoch.to_le_bytes());
     let resource_start = key.len();
-    // Camera, softbox and instance poses are checked separately. Other transport
-    // inputs must match byte-for-byte, including visibility and TLAS slot order.
+    // Camera, illumination, material and instance poses are checked separately.
+    // Structural transport inputs must match byte-for-byte, including visibility
+    // and TLAS slot order.
     key.extend_from_slice(&geometry_epoch.to_le_bytes());
     let light_end = p.lights.len() * 4;
     let world_start = light_end + e.placement_order.len() * 9;
     for data in [
-        bytemuck::cast_slice(&p.materials),
-        &e.environment_generation.to_le_bytes(),
+        &e.environment_generation.to_le_bytes()[..],
         bytemuck::cast_slice(&e.placement_order),
     ] {
         key.extend_from_slice(&(data.len() as u64).to_le_bytes());
@@ -2182,8 +2242,9 @@ fn content(
         key.extend_from_slice(bytemuck::bytes_of(&map.packed_controls()));
     }
     let stable_end = key.len();
-    // Exact holds and GPU uploads must still see every change in light pose.
+    // Exact holds and GPU uploads must still see every change in light pose or materials.
     key.extend_from_slice(&e.world_generation.to_le_bytes());
+    key.extend_from_slice(bytemuck::cast_slice(&p.materials));
     key.extend_from_slice(bytemuck::cast_slice(&p.sdata[..light_end]));
     key.extend_from_slice(bytemuck::cast_slice(&p.nodes[..e.tlas_capacity]));
     key.extend_from_slice(bytemuck::cast_slice(&p.sdata[light_end..world_start]));

@@ -866,6 +866,11 @@ fn fx_guides(@builtin(global_invocation_id) g: vec3u) {
     }
   }
   textureStore(fx_normal, pixel, vec4f(guide_normal, specular_distance));
-  textureStore(fx_roughness, pixel, vec4f(roughness));
+  var guide_roughness = roughness;
+  if (found_hit && F.flags.y != 0u && spec_on(32768u) && saved_lens > 0.0) {
+    let dof_blur = blur_radius_pixels(max(viewz, 1e-4)) * max(1.0, P.iris.w);
+    guide_roughness = max(guide_roughness, smoothstep(1.5, 8.0, dof_blur) * 0.35);
+  }
+  textureStore(fx_roughness, pixel, vec4f(guide_roughness));
   textureStore(fx_mask, pixel, vec4f(coverage, stroke.x, gbuf[i].z, stroke.y));
 }

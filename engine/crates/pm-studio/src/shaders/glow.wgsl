@@ -657,7 +657,7 @@ fn glow_inline_sample(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> ve
   let id = bitcast<u32>(entry.x);
   let cut = bitcast<u32>(entry.y);
   let g = glow_triangle(id, inst);
-  let u = rnd2();
+  let u = select(rnd2(), qmc_rnd2(0x47109a3bu), primary_lighting);
   let s = sqrt(u.x);
   var b = vec2f(s * (1. - u.y), s * u.y);
   if (cut != 0u) {

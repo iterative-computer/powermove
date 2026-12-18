@@ -4118,7 +4118,7 @@ impl Renderer {
     }
 
     fn samples_glow_inline(&self, mode_opt: u32) -> bool {
-        (mode_opt == 0 || mode_opt == 3)
+        (mode_opt == 0 || mode_opt == 3 || (mode_opt == 2 && self.base.cam_pos[3] > 0.))
             && self.rt.is_some()
             && self.glow.wanted(self.base.env_zenith[3])
     }

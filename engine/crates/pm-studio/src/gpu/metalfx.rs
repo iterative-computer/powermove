@@ -1811,9 +1811,10 @@ impl Renderer {
                 self.instant_neural = prev_instant;
                 return Err("Studio refinement superseded".into());
             }
-            // For interruptible multi-pass previews, wait between warmup passes
-            // so at most one short pass sits on the GPU queue at a time.
-            let sync_pass = (is_last && sync) || (!is_last && cancelled.is_some());
+            // Wait between intermediate warmup passes so heavy multi-pass cold
+            // frames never pile up past macOS's Metal GPU watchdog timeout and
+            // interruptible previews can cancel promptly.
+            let sync_pass = (is_last && sync) || !is_last;
             let res = self.finish_metalfx_impl(ow, oh, false, None, true, flip_y, !sync_pass, pending_enc, !is_last);
             if let Some((mode_opt, di_on, gi_on)) = merged
                 && (di_on || gi_on)

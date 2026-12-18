@@ -217,6 +217,8 @@ const OIDN_FRAME_RING: usize = 3;
 pub(super) struct ZeroCopyOidn {
     device: Device,
     filter: Filter,
+    albedo_filter: Filter,
+    normal_filter: Filter,
     // Hold all four Metal planes, including the distinct output, so they stay
     // alive until after oidnSyncDevice + oidnReleaseBuffer on drop/resize.
     mtl_buffers: [Option<SharedMetalBuffer>; 4],
@@ -249,6 +251,12 @@ impl Drop for ZeroCopyOidn {
             }
             if !self.filter.is_null() {
                 oidnReleaseFilter(self.filter);
+            }
+            if !self.albedo_filter.is_null() {
+                oidnReleaseFilter(self.albedo_filter);
+            }
+            if !self.normal_filter.is_null() {
+                oidnReleaseFilter(self.normal_filter);
             }
             for b in &mut self.oidn_buffers {
                 if !b.is_null() {
@@ -294,13 +302,22 @@ impl ZeroCopyOidn {
             return Err(e);
         }
         let filter = unsafe { oidnNewFilter(device, cname("RT").as_ptr()) };
-        if filter.is_null() {
-            unsafe { oidnReleaseDevice(device); }
+        let albedo_filter = unsafe { oidnNewFilter(device, cname("RT").as_ptr()) };
+        let normal_filter = unsafe { oidnNewFilter(device, cname("RT").as_ptr()) };
+        if filter.is_null() || albedo_filter.is_null() || normal_filter.is_null() {
+            unsafe {
+                if !filter.is_null() { oidnReleaseFilter(filter); }
+                if !albedo_filter.is_null() { oidnReleaseFilter(albedo_filter); }
+                if !normal_filter.is_null() { oidnReleaseFilter(normal_filter); }
+                oidnReleaseDevice(device);
+            }
             return Err("OIDN RT filter unavailable on Metal".into());
         }
         if let Err(e) = Self::check_device(device) {
             unsafe {
                 oidnReleaseFilter(filter);
+                oidnReleaseFilter(albedo_filter);
+                oidnReleaseFilter(normal_filter);
                 oidnReleaseDevice(device);
             }
             return Err(e);
@@ -394,6 +411,8 @@ impl ZeroCopyOidn {
         Ok(Self {
             device,
             filter,
+            albedo_filter,
+            normal_filter,
             mtl_buffers: std::array::from_fn(|_| None),
             oidn_buffers: [std::ptr::null_mut(); 4],
             output: None,
@@ -441,6 +460,12 @@ impl ZeroCopyOidn {
                 oidnSyncDevice(self.device);
                 for name in [c"color", c"albedo", c"normal", c"output"] {
                     oidnUnsetFilterImage(self.filter, name.as_ptr());
+                }
+                for name in [c"albedo", c"output"] {
+                    oidnUnsetFilterImage(self.albedo_filter, name.as_ptr());
+                }
+                for name in [c"normal", c"output"] {
+                    oidnUnsetFilterImage(self.normal_filter, name.as_ptr());
                 }
             }
         }
@@ -527,16 +552,45 @@ impl ZeroCopyOidn {
                 }
             }
             unsafe {
-                // When the separate 64-128 spp guides_native pass ran, guides
-                // are noise-free so cleanAux=true gives the sharpest High U-Net
-                // (256 MB cap avoids multi-tile overhead at 1080p). For inline
-                // guides (imported PBR maps / DoF), cleanAux=false tells OIDN's
-                // single noisy-aux U-Net to denoise guide noise natively without
-                // allocating two extra full-res aux prefilter U-Nets (saving
-                // ~2.5 GB GPU RAM and ~220 ms/frame at 1080p).
+                // When guides are noisy (inline DoF / imported PBR maps), prefilter
+                // albedo and normal in-place on the Metal GPU first, then run beauty
+                // with cleanAux=true so OIDN never leaks binomial bokeh-fringe aux
+                // noise into the final output.
+                if !clean_aux {
+                    for (aux_filter, aux_name, aux_buf) in [
+                        (self.albedo_filter, "albedo", self.oidn_buffers[1]),
+                        (self.normal_filter, "normal", self.oidn_buffers[2]),
+                    ] {
+                        oidnSetFilterImage(
+                            aux_filter,
+                            cname(aux_name).as_ptr(),
+                            aux_buf,
+                            FORMAT_FLOAT3,
+                            w as usize,
+                            h as usize,
+                            0,
+                            stride,
+                            row,
+                        );
+                        oidnSetFilterImage(
+                            aux_filter,
+                            cname("output").as_ptr(),
+                            aux_buf,
+                            FORMAT_FLOAT3,
+                            w as usize,
+                            h as usize,
+                            0,
+                            stride,
+                            row,
+                        );
+                        oidnSetFilterInt(aux_filter, cname("quality").as_ptr(), 5);
+                        oidnSetFilterInt(aux_filter, cname("maxMemoryMB").as_ptr(), 64);
+                        oidnCommitFilter(aux_filter);
+                    }
+                }
                 let max_mem = if clean_aux { 256 } else { 128 };
                 oidnSetFilterBool(self.filter, cname("hdr").as_ptr(), true);
-                oidnSetFilterBool(self.filter, cname("cleanAux").as_ptr(), clean_aux);
+                oidnSetFilterBool(self.filter, cname("cleanAux").as_ptr(), true);
                 oidnSetFilterInt(self.filter, cname("quality").as_ptr(), quality);
                 oidnSetFilterInt(self.filter, cname("maxMemoryMB").as_ptr(), max_mem);
                 oidnCommitFilter(self.filter);
@@ -845,7 +899,14 @@ impl Renderer {
         let t_oidn = Instant::now();
 
         // 3. Execute Intel OIDN directly on wgpu's Metal command queue.
+        // Prefilter noisy inline albedo & normal guides in-place before beauty.
         let zc = self.oidn_zc.as_ref().unwrap();
+        if !use_guides {
+            unsafe {
+                oidnExecuteFilterAsync(zc.albedo_filter);
+                oidnExecuteFilterAsync(zc.normal_filter);
+            }
+        }
         unsafe { oidnExecuteFilterAsync(zc.filter) };
         ZeroCopyOidn::check_device(zc.device)?;
 

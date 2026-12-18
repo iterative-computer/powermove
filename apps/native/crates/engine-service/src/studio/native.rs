@@ -1169,13 +1169,8 @@ impl SceneSource for DocumentSource {
                 position: eye,
                 target,
                 fov: fov.to_degrees(),
-                f_stop: if matches!(
-                    choice,
-                    super::ViewCamera::Orthographic { .. }
-                        | super::ViewCamera::Custom {
-                            view: FreeView { ortho: true, .. }
-                        }
-                ) {
+                // Free View and orthographic editor views never inherit shot-camera DoF.
+                f_stop: if view.is_some() {
                     0.
                 } else {
                     let blur = n(cp, "blur", 0.);
@@ -1185,7 +1180,7 @@ impl SceneSource for DocumentSource {
                         n(cp, "fStop", 0.)
                     }
                 },
-                focus: (n(cp, "focusDistance", 0.) > 0.)
+                focus: (view.is_none() && n(cp, "focusDistance", 0.) > 0.)
                     .then(|| eye + (target - eye).normalize() * n(cp, "focusDistance", 0.)),
                 focal_mm: 12. / (n(cp, "fov", 45.).to_radians() / 2.).tan(),
             },

@@ -9,6 +9,9 @@ use std::ops::Range;
 pub(super) struct Motion {
     pub stable: Range<usize>,
     pub lights: Vec<GpuLight>,
+    pub illumination: Illumination,
+    pub materials: Vec<GpuMaterial>,
+    pub exposure: f32,
     pub eye: Vec3,
     pub forward: Vec3,
     pub up: Vec3,
@@ -36,6 +39,7 @@ pub(super) struct Export {
 // cut, a flash, or a changed emitter profile requires a fresh reconstruction.
 // Bound translation by the smaller half extent and rotation by the change
 // in each edge vector. Test both axes so long thin strips stay conservative.
+#[cfg(test)]
 fn light_follows(a: &GpuLight, b: &GpuLight, radius: f32) -> bool {
     if bytemuck::bytes_of(a) == bytemuck::bytes_of(b) {
         return true;
@@ -295,6 +299,8 @@ impl Motion {
             && self.up.dot(old.up) >= 0.94
             && focus_follows(self.focus_blur_px, old.focus_blur_px)
             && zoom_follows(self.tan_half_fov, old.tan_half_fov)
+            && self.illumination.follows(old.illumination)
+            && !reflection_cut(&old.materials, &self.materials, self.exposure)
             && match (self.focus, old.focus) {
                 (Some(a), Some(b)) => (a - b).abs() <= limit.max(a.abs().max(b.abs()) * 0.25),
                 (None, None) => true,
@@ -349,14 +355,7 @@ impl Export {
             || self.samples != next.samples
             || self.flip != next.flip
             || old_key.get(self.motion.stable.clone())? != key.get(next.motion.stable.clone())?
-            || self.motion.lights.len() != next.motion.lights.len()
-            || !self.motion.lights.iter().zip(&next.motion.lights).all(|(a, b)| {
-                if self.temporal {
-                    light_follows(a, b, next.motion.radius)
-                } else {
-                    bytemuck::bytes_of(a) == bytemuck::bytes_of(b)
-                }
-            })
+            || light_cut(&self.motion.lights, &next.motion.lights, next.motion.radius)
             || !next.motion.continues(&self.motion)
         {
             return None;
@@ -374,6 +373,9 @@ mod tests {
             motion: Motion {
                 stable: 1..3,
                 lights: vec![],
+                illumination: Illumination::default(),
+                materials: vec![],
+                exposure: 1.,
                 eye: Vec3::ZERO,
                 forward: v3(0., 0., -1.),
                 up: Vec3::Y,
@@ -844,5 +846,64 @@ mod tests {
         let mut focus_off = frame();
         focus_off.motion.focus = None;
         assert!(with_focus.next_step(&a, &b, &focus_off, &[1, 2, 3], k).is_none());
+    }
+
+    #[test]
+    fn smooth_animated_lights_and_ambient_enter_temporal_motion_while_flashes_cut() {
+        let a = SceneRequest {
+            composition: "sunrise".into(),
+            revision: 1,
+            ticks: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let b = SceneRequest {
+            ticks: TICKS_PER_SECOND / 30,
+            ..a.clone()
+        };
+        let sun_a = GpuLight {
+            pos: [0., 5., 10., 0.],
+            u: [1., 0., 0., 4.],
+            v: [0., 1., 0., 0.],
+            radiance: [10., 8., 6., 0.],
+        };
+        let mut sun_b = sun_a;
+        sun_b.pos[1] += 0.1;
+        sun_b.radiance = [11., 9., 7., 0.];
+        let mut first = frame();
+        first.temporal = false;
+        first.step = None;
+        first.motion.lights = vec![sun_a];
+        first.motion.illumination = Illumination {
+            ambient: v3(0.10, 0.12, 0.16),
+            exposure: 1.,
+            shadows: true,
+            ..Default::default()
+        };
+        let mut second = frame();
+        second.temporal = false;
+        second.motion.lights = vec![sun_b];
+        second.motion.illumination = Illumination {
+            ambient: v3(0.11, 0.13, 0.17),
+            exposure: 1.,
+            shadows: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            first.next_step(&a, &b, &second, &[1, 2, 3], &[4, 2, 3]),
+            Some(TICKS_PER_SECOND / 30)
+        );
+        // Abrupt light flash or ambient cut still resets history.
+        let mut flash = frame();
+        flash.motion.lights = vec![GpuLight { radiance: [40., 8., 6., 0.], ..sun_a }];
+        flash.motion.illumination = first.motion.illumination;
+        assert!(first.next_step(&a, &b, &flash, &[1, 2, 3], &[4, 2, 3]).is_none());
+        let mut ambient_cut = frame();
+        ambient_cut.motion.lights = vec![sun_a];
+        ambient_cut.motion.illumination = Illumination {
+            ambient: v3(0.80, 0.12, 0.16),
+            ..first.motion.illumination
+        };
+        assert!(first.next_step(&a, &b, &ambient_cut, &[1, 2, 3], &[4, 2, 3]).is_none());
     }
 }
