@@ -13,7 +13,6 @@ use pm_design::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 fn default_true() -> bool {
@@ -1347,59 +1346,18 @@ pub struct UiSnapshot {
     pub controls: ControlStyleRegistry,
 }
 
-thread_local! {
-    static CONTROL_PLANE: RefCell<EditorControlPlane> = RefCell::new(EditorControlPlane::default());
-}
-
-/// Returns a clone of the thread-local [`EditorControlPlane`].
-pub fn current() -> EditorControlPlane {
-    CONTROL_PLANE.with(|c| c.borrow().clone())
-}
-
-/// Replaces the thread-local [`EditorControlPlane`] and syncs thread-local
-/// `theme` and `keymap` state atomically.
-pub fn replace_current(plane: EditorControlPlane) -> Result<(), String> {
-    plane.layout.validate().map_err(|e| e.to_string())?;
-    plane.chrome.toolbar.validate()?;
-    plane.controls.validate()?;
-    theme::set_override(plane.theme.clone()).map_err(|e| e.0)?;
-    keymap::set_active_keymap(plane.keymap.clone())?;
-    CONTROL_PLANE.with(|c| *c.borrow_mut() = plane);
-    Ok(())
-}
-
-/// Mutates the thread-local [`EditorControlPlane`] atomically; rolls back on error.
-pub fn update_current<T>(
-    f: impl FnOnce(&mut EditorControlPlane) -> Result<T, String>,
-) -> Result<T, String> {
-    let before = capture_ui_snapshot();
-    let mut next = before.control_plane.clone();
-    match f(&mut next) {
-        Ok(out) => {
-            if let Err(err) = replace_current(next) {
-                let _ = restore_ui_snapshot(&before);
-                return Err(err);
-            }
-            Ok(out)
-        }
-        Err(err) => {
-            let _ = restore_ui_snapshot(&before);
-            Err(err)
-        }
-    }
-}
-
-/// Captures a transactional [`UiSnapshot`] of the current thread-local UI state.
-pub fn capture_ui_snapshot() -> UiSnapshot {
-    CONTROL_PLANE.with(|c| c.borrow().capture_ui_snapshot())
-}
-
-/// Restores a previously captured [`UiSnapshot`] atomically.
-pub fn restore_ui_snapshot(snapshot: &UiSnapshot) -> Result<(), String> {
-    CONTROL_PLANE.with(|c| c.borrow_mut().restore_ui_snapshot(snapshot))
-}
-
 impl EditorControlPlane {
+    /// Validates layout, toolbar, control styles, theme override, and keymap
+    /// purely without mutating any global or thread-local state.
+    pub fn validate(&self) -> Result<(), String> {
+        self.layout.validate().map_err(|e| e.to_string())?;
+        self.chrome.toolbar.validate()?;
+        self.controls.validate()?;
+        theme::validate_override(&self.theme).map_err(|e| e.0)?;
+        keymap::validate(&self.keymap)?;
+        Ok(())
+    }
+
     /// Captures a full atomic UI snapshot (layout, chrome, theme, keymap, controls,
     /// tools, workspaces).
     pub fn capture_ui_snapshot(&self) -> UiSnapshot {
@@ -1413,24 +1371,11 @@ impl EditorControlPlane {
         }
     }
 
-    /// Restores a [`UiSnapshot`] atomically, including theme, keymap, and control
-    /// style / component mount state.
+    /// Restores a [`UiSnapshot`] purely as a value (layout, theme, keymap, and
+    /// control styles) without mutating global state.
     pub fn restore_ui_snapshot(&mut self, snapshot: &UiSnapshot) -> Result<(), String> {
-        snapshot
-            .control_plane
-            .layout
-            .validate()
-            .map_err(|e| e.to_string())?;
-        snapshot.control_plane.chrome.toolbar.validate()?;
-        snapshot.control_plane.controls.validate()?;
+        snapshot.control_plane.validate()?;
         snapshot.controls.validate()?;
-        theme::set_override(snapshot.control_plane.theme.clone()).map_err(|e| e.0)?;
-        theme::set_schemes(
-            snapshot.theme_dark_patch.clone(),
-            snapshot.theme_light_patch.clone(),
-        )
-        .map_err(|e| e.0)?;
-        keymap::set_active_keymap(snapshot.control_plane.keymap.clone())?;
         let restored_controls = if !snapshot.controls.is_empty() {
             snapshot.controls.clone()
         } else {
@@ -1682,7 +1627,7 @@ impl EditorControlPlane {
                 ) {
                     let (theme_preset, controls, headers, toolbar, timeline) =
                         preset_chrome_and_styles(&resolved_id)?;
-                    theme::set_override(theme_preset.clone()).map_err(|e| e.0)?;
+                    theme::validate_override(&theme_preset).map_err(|e| e.0)?;
                     self.theme = theme_preset;
                     self.controls = controls;
                     self.chrome.panel_headers = headers;
@@ -1691,7 +1636,6 @@ impl EditorControlPlane {
                     self.chrome.timeline = timeline;
                     self.chrome.floating_panels = workspace::floating_panels(&record);
                 } else {
-                    theme::set_override(ThemeOverride::default()).map_err(|e| e.0)?;
                     self.theme = ThemeOverride::default();
                     self.controls = ControlStyleRegistry::default();
                     self.chrome = EditorChromeState {
@@ -1723,11 +1667,11 @@ impl EditorControlPlane {
     ) -> Result<(), String> {
         bundle.validate()?;
         if let Some(theme_override) = &bundle.theme {
-            theme::set_override(theme_override.clone()).map_err(|e| e.0)?;
+            theme::validate_override(theme_override).map_err(|e| e.0)?;
             self.theme = theme_override.clone();
         }
         if let Some(km_val) = &bundle.keymap {
-            let km = keymap::import_json(km_val)?;
+            let km = keymap::parse(km_val)?;
             self.keymap = km;
         }
         self.chrome = bundle.chrome.clone();
@@ -2032,8 +1976,8 @@ impl EditorControlPlane {
             layout.validate().map_err(|e| e.to_string())?;
             let (theme_preset, next_controls, headers, toolbar, timeline) =
                 preset_chrome_and_styles(preset_id)?;
-            theme::set_override(theme_preset.clone()).map_err(|e| e.0)?;
-            let km = keymap::apply_preset(preset_id)?;
+            theme::validate_override(&theme_preset).map_err(|e| e.0)?;
+            let km = keymap::from_preset(preset_id)?;
 
             self.layout = layout;
             self.maximized_panel = None;
@@ -2065,7 +2009,7 @@ impl EditorControlPlane {
     pub fn set_theme_mode(&mut self, mode: Option<&str>) -> Result<(), String> {
         let mut next = self.theme.clone();
         next.set_mode(mode).map_err(|e| e.0)?;
-        theme::set_override(next.clone()).map_err(|e| e.0)?;
+        theme::validate_override(&next).map_err(|e| e.0)?;
         self.theme = next;
         Ok(())
     }
@@ -2081,7 +2025,7 @@ impl EditorControlPlane {
     {
         let mut next = self.theme.clone();
         next.patch_tokens(scheme, entries).map_err(|e| e.0)?;
-        theme::set_override(next.clone()).map_err(|e| e.0)?;
+        theme::validate_override(&next).map_err(|e| e.0)?;
         self.theme = next;
         Ok(())
     }
@@ -2093,19 +2037,17 @@ impl EditorControlPlane {
     ) -> Result<(), String> {
         let mut next = self.theme.clone();
         next.patch_numeric(scheme, entries).map_err(|e| e.0)?;
-        theme::set_override(next.clone()).map_err(|e| e.0)?;
+        theme::validate_override(&next).map_err(|e| e.0)?;
         self.theme = next;
         Ok(())
     }
 
     pub fn set_theme_custom_css(&mut self, css: Option<String>) {
         self.theme.set_custom_css(css);
-        let _ = theme::set_override(self.theme.clone());
     }
 
     pub fn reset_theme(&mut self, keys: Option<&[String]>) {
         self.theme.reset_tokens(keys);
-        let _ = theme::set_override(self.theme.clone());
     }
 
     pub fn theme_schema(
@@ -2119,7 +2061,7 @@ impl EditorControlPlane {
     // --- Keymap Control ---
 
     pub fn apply_keymap_preset(&mut self, id: &str) -> Result<Keymap, String> {
-        let km = keymap::apply_preset(id)?;
+        let km = keymap::from_preset(id)?;
         self.keymap = km.clone();
         Ok(km)
     }
@@ -2130,17 +2072,11 @@ impl EditorControlPlane {
         keys: &[String],
         args: Vec<Value>,
     ) -> Result<Keymap, String> {
-        keymap::set_active_keymap(self.keymap.clone())?;
-        let km = keymap::bind(command, keys, args)?;
-        self.keymap = km.clone();
-        Ok(km)
+        self.keymap.bind(command, keys, args)
     }
 
     pub fn unbind_key(&mut self, command: &str, keys: &[String]) -> Result<Keymap, String> {
-        keymap::set_active_keymap(self.keymap.clone())?;
-        let km = keymap::unbind(command, keys)?;
-        self.keymap = km.clone();
-        Ok(km)
+        self.keymap.unbind(command, keys)
     }
 
     pub fn keymap_conflicts(&self) -> Vec<Clash> {
@@ -2152,7 +2088,7 @@ impl EditorControlPlane {
     }
 
     pub fn import_keymap_json(&mut self, value: &Value) -> Result<Keymap, String> {
-        let km = keymap::import_json(value)?;
+        let km = keymap::parse(value)?;
         self.keymap = km.clone();
         Ok(km)
     }

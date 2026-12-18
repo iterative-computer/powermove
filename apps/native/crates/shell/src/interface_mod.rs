@@ -600,7 +600,7 @@ pub fn build_onboarding_blend(apps: &[String], _note: &str) -> (PersistedInterfa
     } else {
         None
     };
-    let keymap = keymap_preset.and_then(|p| keymap::apply_preset(p).ok().map(|k| keymap::to_value(&k)));
+    let keymap = keymap_preset.and_then(|p| keymap::from_preset(p).ok().map(|k| keymap::to_value(&k)));
 
     let workspace_preset = if has("davinci-resolve") {
         "davinci-resolve"

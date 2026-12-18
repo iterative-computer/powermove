@@ -24,8 +24,7 @@ pub mod brand;
 pub mod control_plane;
 pub use control_plane::{
     EditorChromeState, EditorControlPlane, FloatingPanelRect, PanelHeaderOverride,
-    StatusBarOverride, ToolbarOverride, UiSnapshot, WorkspaceSummary, capture_ui_snapshot,
-    restore_ui_snapshot,
+    StatusBarOverride, ToolbarOverride, UiSnapshot, WorkspaceSummary,
 };
 pub mod interface_mod;
 pub use interface_mod::{ChromeOverrides, INTERFACE_MOD_VERSION, PersistedInterfaceMod};

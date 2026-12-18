@@ -435,6 +435,29 @@ impl Editor {
         this
     }
 
+    fn sync_chrome_and_host(
+        &mut self,
+        keymap_table: Option<Vec<crate::keyboard::Binding>>,
+        persist: bool,
+    ) {
+        self.sync_hidden_panel_headers_from_chrome();
+        self.chrome_rail_sizes.borrow_mut().clear();
+        self.chrome_rail_rects.clear();
+        self.prune_mounted_component_state();
+        self.rebuild_tokens();
+        if let Some(h) = &self.host {
+            let mut h = h.borrow_mut();
+            if let Some(table) = keymap_table {
+                h.set_keymap(table);
+            }
+            h.apply_control_styles(&self.controls);
+            h.apply_toolbar_override(&self.chrome.toolbar);
+        }
+        if persist {
+            self.persist_interface_mod();
+        }
+    }
+
     fn hydrate_interface_mod(&mut self) {
         let Some(session_path) = &self.session_path else {
             return;
@@ -451,30 +474,20 @@ impl Editor {
             let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
         }
         self.chrome = persisted.chrome;
-        self.sync_hidden_panel_headers_from_chrome();
         self.controls = persisted.controls;
         self.suspended_mods = persisted.suspended_mods;
         self.interface_baseline = persisted.baseline;
         self.studio_name = persisted.studio_name;
-        self.prune_mounted_component_state();
-        if let Some(km_val) = persisted.keymap {
+        let keymap_table = persisted.keymap.and_then(|km_val| {
             match crate::keymap::parse(&km_val).and_then(crate::keymap::set_active_keymap) {
-                Ok(table) => {
-                    if let Some(h) = &self.host {
-                        h.borrow_mut().set_keymap(table);
-                    }
-                }
+                Ok(table) => Some(table),
                 Err(err) => {
                     eprintln!("Warning: could not apply persisted keymap: {err}");
+                    None
                 }
             }
-        }
-        self.rebuild_tokens();
-        if let Some(h) = &self.host {
-            let mut h = h.borrow_mut();
-            h.apply_toolbar_override(&self.chrome.toolbar);
-            h.apply_control_styles(&self.controls);
-        }
+        });
+        self.sync_chrome_and_host(keymap_table, false);
     }
 
     /// Persists the live interface mod bundle beside `session.json` when `session_path` is set.
@@ -527,6 +540,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         use serde_json::json;
+        let mut keymap_table = None;
         match id {
             "mod.studio" => {
                 // Already off: its saved copy stays the mod (never the stock
@@ -560,17 +574,10 @@ impl Editor {
                     let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
                     self.chrome = crate::control_plane::EditorChromeState::default();
                     self.chrome.toolbar.hide_extension_items = Some(true);
-                    self.sync_hidden_panel_headers_from_chrome();
-                    self.chrome_rail_sizes.borrow_mut().clear();
-                    self.chrome_rail_rects.clear();
                     self.controls = pm_design::ControlStyleRegistry::default();
                     self.studio_name = None;
-                    self.prune_mounted_component_state();
-                    if let Ok(table) = crate::keymap::set_active_keymap(crate::keymap::Keymap::default())
-                        && let Some(h) = &self.host
-                    {
-                        h.borrow_mut().set_keymap(table);
-                    }
+                    keymap_table =
+                        crate::keymap::set_active_keymap(crate::keymap::Keymap::default()).ok();
                 } else if let Some(saved) = self.suspended_mods.remove("mod.studio") {
                     if let Ok(bundle) = serde_json::from_value::<crate::interface_mod::PersistedInterfaceMod>(
                         saved["bundle"].clone(),
@@ -672,47 +679,7 @@ impl Editor {
             }
             _ => return Err(format!("Unknown interface mod {id:?}")),
         }
-        self.sync_hidden_panel_headers_from_chrome();
-        self.chrome_rail_sizes.borrow_mut().clear();
-        self.chrome_rail_rects.clear();
-        self.prune_mounted_component_state();
-        self.rebuild_tokens();
-        if let Some(h) = &self.host {
-            let mut h = h.borrow_mut();
-            h.apply_control_styles(&self.controls);
-            h.apply_toolbar_override(&self.chrome.toolbar);
-        }
-        self.persist_interface_mod();
-        cx.notify();
-        Ok(())
-    }
-
-    /// Resets all active and suspended interface mods back to stock Powermove.
-    pub fn reset_interface_mods(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        self.suspended_mods.clear();
-        self.interface_baseline = None;
-        self.interface_app_changes.clear();
-        self.studio_name = None;
-        self.chrome = crate::control_plane::EditorChromeState::default();
-        self.chrome.toolbar.hide_extension_items = Some(true);
-        self.hidden_panel_headers.clear();
-        self.controls = pm_design::ControlStyleRegistry::default();
-        self.chrome_rail_sizes.borrow_mut().clear();
-        self.chrome_rail_rects.clear();
-        self.prune_mounted_component_state();
-        let _ = crate::theme::set_override(pm_design::ThemeOverride::default());
-        let keymap_table = crate::keymap::set_active_keymap(crate::keymap::Keymap::default()).ok();
-        let _ = self.apply_workspace_preset(crate::workspace::FALLBACK);
-        self.rebuild_tokens();
-        if let Some(h) = &self.host {
-            let mut h = h.borrow_mut();
-            if let Some(table) = keymap_table {
-                h.set_keymap(table);
-            }
-            h.apply_control_styles(&self.controls);
-            h.apply_toolbar_override(&self.chrome.toolbar);
-        }
-        self.persist_interface_mod();
+        self.sync_chrome_and_host(keymap_table, true);
         cx.notify();
         Ok(())
     }
@@ -742,26 +709,13 @@ impl Editor {
             crate::keymap::set_active_keymap(crate::keymap::Keymap::default()).ok()
         };
         self.chrome = bundle.chrome;
-        self.sync_hidden_panel_headers_from_chrome();
         self.controls = bundle.controls;
         self.suspended_mods = bundle.suspended_mods;
         self.studio_name = bundle.studio_name;
-        self.chrome_rail_sizes.borrow_mut().clear();
-        self.chrome_rail_rects.clear();
-        self.prune_mounted_component_state();
         if let Some(ws) = workspace_preset {
             let _ = self.apply_workspace_preset(ws);
         }
-        self.rebuild_tokens();
-        if let Some(h) = &self.host {
-            let mut h = h.borrow_mut();
-            if let Some(table) = keymap_table {
-                h.set_keymap(table);
-            }
-            h.apply_control_styles(&self.controls);
-            h.apply_toolbar_override(&self.chrome.toolbar);
-        }
-        self.persist_interface_mod();
+        self.sync_chrome_and_host(keymap_table, true);
         cx.notify();
         Ok(())
     }
@@ -1076,14 +1030,8 @@ impl Editor {
         if !self.ink_enabled() {
             return self.apply_control_plane_now(plane, cx);
         }
-        // Validate exactly as the swap will, without showing anything yet.
-        plane.layout.validate().map_err(|e| e.to_string())?;
-        let theme = crate::theme::current_override();
-        crate::theme::set_override(plane.theme.clone()).map_err(|e| e.0)?;
-        let _ = crate::theme::set_override(theme);
-        let keys = crate::keymap::active_keymap();
-        crate::keymap::set_active_keymap(plane.keymap.clone())?;
-        let _ = crate::keymap::set_active_keymap(keys);
+        // Validate purely as a value before scheduling the ink swap.
+        plane.validate()?;
         let regions = crate::ui_ink::regions(&self.shown_control_plane(), plane);
         if regions == crate::ui_ink::Regions::None && self.ink.pending.is_none() {
             // Nothing visible changes (a workspace's catalogue entry, say).
@@ -1175,19 +1123,12 @@ impl Editor {
         self.maximized_panel = plane.maximized_panel.clone();
         self.tool = plane.active_tool.clone();
         self.chrome = plane.chrome.clone();
-        self.sync_hidden_panel_headers_from_chrome();
         self.controls = plane.controls.clone();
-        self.chrome_rail_sizes.borrow_mut().clear();
-        self.chrome_rail_rects.clear();
-        self.prune_mounted_component_state();
-        self.rebuild_tokens();
+        self.sync_chrome_and_host(Some(table), false);
         if let Some(h) = &self.host {
-            let mut h = h.borrow_mut();
-            h.set_keymap(table);
+            let h = h.borrow();
             h.select_tool(&self.tool);
             h.set_shape_variant(&plane.active_shape_variant);
-            h.apply_control_styles(&self.controls);
-            h.apply_toolbar_override(&self.chrome.toolbar);
         }
         self.save();
         cx.notify();
