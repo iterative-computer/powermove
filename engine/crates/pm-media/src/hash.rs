@@ -52,12 +52,12 @@ pub struct ContentHash {
 }
 
 fn hex32<S: serde::Serializer>(b: &[u8; 32], s: S) -> std::result::Result<S::Ok, S::Error> {
-    s.serialize_str(&b.iter().map(|x| format!("{x:02x}")).collect::<String>())
+    s.serialize_str(blake3::Hash::from_bytes(*b).to_hex().as_str())
 }
 
 impl ContentHash {
     pub fn hex(&self) -> String {
-        self.blake3.iter().map(|x| format!("{x:02x}")).collect()
+        blake3::Hash::from_bytes(self.blake3).to_hex().to_string()
     }
 }
 
