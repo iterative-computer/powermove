@@ -27,6 +27,7 @@ pub mod media;
 pub mod media_tools;
 pub mod memory;
 mod pages;
+pub mod overwrite;
 pub mod panel_lease;
 pub mod pro_edit;
 pub mod project_extensions;

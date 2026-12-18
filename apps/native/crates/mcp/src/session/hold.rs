@@ -115,7 +115,7 @@ impl McpSession {
         let Some(project) = active.project.clone() else {
             return Ok(None);
         };
-        let (host, baseline) = {
+        let (host, baseline, yours_from) = {
             let mut automation = Automation::fenced(&self.host, active.document)?;
             let original = automation.original_view(&project)?;
             let target = args["compositionId"]
@@ -176,12 +176,16 @@ impl McpSession {
             if !touching {
                 return Ok(None);
             }
-            let baseline = host
-                .kernel
-                .published(&project)
+            let published = host.kernel.published(&project);
+            let baseline = published
+                .as_ref()
                 .and_then(|p| p.entry_before.clone())
                 .unwrap_or(view.snapshot);
-            (host, baseline)
+            // The document as it was before the person's edit, in the
+            // kernel's own form, to tell what they change while this waits.
+            let yours_from =
+                published.map(|p| p.entry_before.clone().unwrap_or(p.snapshot.clone()));
+            (host, baseline, yours_from)
         };
         let mut worker = McpSession {
             host: self.host.clone(),
@@ -322,8 +326,33 @@ impl McpSession {
                 // particular, never replay patches from a provisional drag.
                 refresh(active, &mut automation, &project, worker.writer)?;
                 drop(automation);
+                let landing_on = host
+                    .kernel
+                    .published(&project)
+                    .map(|p| (p.snapshot.clone(), p.changes.clone()));
                 let mut result = worker.dispatch_inner(&name, &args)?;
                 result["status"] = json!("applied");
+                // The write lands on the latest document. If it replaced
+                // values the person changed while it waited, say so to them
+                // (with Undo) and to the agent.
+                let landed = host.kernel.published(&project).map(|p| p.snapshot.clone());
+                if let (Some(before), Some((current, changes)), Some(after)) =
+                    (yours_from.as_ref(), landing_on.as_ref(), landed.as_ref())
+                    && let Some(overwrite) = crate::overwrite::Overwrite::between(
+                        &project,
+                        super::agent_name(worker.agent_token.as_deref()),
+                        before,
+                        current,
+                        after,
+                        changes,
+                    )
+                {
+                    result["overwrote"] = overwrite.described();
+                    result["note"] = json!(
+                        "This replaced values the person changed while the write waited. They were told and can undo it. Mention it in your reply; don't reapply it if they undo."
+                    );
+                    host.publish_overwrite(overwrite);
+                }
                 Ok(result)
             })();
             if let Some(active) = &worker.active {

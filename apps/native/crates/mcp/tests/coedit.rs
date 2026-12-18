@@ -1048,6 +1048,137 @@ fn manual_edits_allow_a_waiting_batch_and_a_followup_without_steering() {
     drop(actor);
     std::fs::remove_dir_all(root).unwrap();
 }
+/// A held write that lands over a value the person changed while it waited
+/// says so, to the agent and to the window, and Undo puts the person's value
+/// back.
+#[test]
+fn a_held_write_over_the_persons_change_is_told_and_can_be_undone() {
+    use pm_kernel::{Call, Caller, Command, Request, WriteBody};
+    let (root, host, actor, mut session, id) = attached_fixture();
+    let app = host.lock().unwrap().coedit_host().unwrap();
+    pm_mcp::coedit::touch_field(&id, "overwrite-opacity", true);
+    let kernel = actor.handle();
+    let project = id.clone();
+    let user = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let ack = kernel
+            .call(
+                &project,
+                Request::new(
+                    Caller::native(),
+                    Call::Transact {
+                        label: Some("User value".into()),
+                        expected_revision: None,
+                        body: vec![Command::SetStaticOpacity {
+                            layer_id: "L".into(),
+                            value: 17.,
+                        }]
+                        .into(),
+                    },
+                ),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+        pm_mcp::coedit::touch_field(&project, "overwrite-opacity", false);
+    });
+    let args =
+        json!({"commands":[{"type":"set_property","target":"L","path":"opacity","value":40}]});
+    let result = session.dispatch("apply_commands", &args).unwrap();
+    user.join().unwrap();
+    assert_eq!(result["status"], "applied", "{result}");
+    assert_eq!(result["overwrote"][0]["layer"], "Synthetic", "{result}");
+    assert_eq!(result["overwrote"][0]["property"], "opacity", "{result}");
+    let opacity = || host.lock().unwrap().read_document(&id).unwrap()["layers"][0]["p"]["opacity"]["v"].as_f64().unwrap();
+    assert_eq!(opacity(), 40.);
+
+    let overwrites = app.take_overwrites(&id);
+    assert_eq!(overwrites.len(), 1);
+    assert!(app.take_overwrites(&id).is_empty(), "taken once");
+    assert_eq!(
+        pm_mcp::overwrite::Overwrite::message(&overwrites),
+        "An agent replaced your change to “Synthetic”."
+    );
+    // Undo, as the toast sends it.
+    let publication = actor.handle().published(&id).unwrap();
+    let ops = pm_mcp::overwrite::Overwrite::restore(&overwrites, &publication.snapshot);
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    let ack = actor
+        .handle()
+        .call_blocking(
+            &id,
+            Request::new(
+                Caller::native(),
+                Call::Transact {
+                    label: Some("Undo Agent Change".into()),
+                    body: WriteBody::Ops(ops),
+                    expected_revision: Some(publication.revision()),
+                },
+            )
+            .with_document(publication.snapshot.doc_id),
+        )
+        .unwrap();
+    assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+    assert_eq!(opacity(), 17.);
+    // Once the person's value is back, there is nothing left to restore.
+    let now = actor.handle().published(&id).unwrap();
+    assert!(pm_mcp::overwrite::Overwrite::restore(&overwrites, &now.snapshot).is_empty());
+
+    session.finish(true).unwrap();
+    drop(session);
+    drop(host);
+    drop(actor);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Another agent's write that lands while this one waits is not the
+/// person's change: nothing is reported.
+#[test]
+fn a_held_write_over_another_agents_change_is_not_reported() {
+    use pm_kernel::{Call, Caller, Command, Origin, Request};
+    let (root, host, actor, mut session, id) = attached_fixture();
+    let app = host.lock().unwrap().coedit_host().unwrap();
+    pm_mcp::coedit::touch_field(&id, "other-agent-opacity", true);
+    let kernel = actor.handle();
+    let project = id.clone();
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let ack = kernel
+            .call(
+                &project,
+                Request::new(
+                    Caller::realm(9_999, 1, Origin::Mcp),
+                    Call::Transact {
+                        label: Some("Other agent".into()),
+                        expected_revision: None,
+                        body: vec![Command::SetStaticOpacity {
+                            layer_id: "L".into(),
+                            value: 23.,
+                        }]
+                        .into(),
+                    },
+                ),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)), "{:?}", ack.reply);
+        pm_mcp::coedit::touch_field(&project, "other-agent-opacity", false);
+    });
+    let args =
+        json!({"commands":[{"type":"set_property","target":"L","path":"opacity","value":40}]});
+    let result = session.dispatch("apply_commands", &args).unwrap();
+    other.join().unwrap();
+    assert_eq!(result["status"], "applied", "{result}");
+    assert!(result.get("overwrote").is_none(), "{result}");
+    assert!(app.take_overwrites(&id).is_empty());
+    session.finish(true).unwrap();
+    drop(session);
+    drop(host);
+    drop(actor);
+    std::fs::remove_dir_all(root).unwrap();
+}
 /// PM-718, the acceptance case: during an in-app agent run (its turn open,
 /// its MCP session not yet finished) the person's Undo, sent as the editor
 /// sends ⌘Z, takes back the agent's edits so far as one step first; the

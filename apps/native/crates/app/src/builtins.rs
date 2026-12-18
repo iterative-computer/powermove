@@ -3711,13 +3711,8 @@ impl Controller {
                 if let Some(page) = self.builtins.settings_page.take()
                     && let Some(runtime) = self.builtins.runtime.clone()
                 {
-                    let facts = notes_changed.then(|| self.facts_deferred(cx));
                     cx.background_executor()
                         .spawn(async move {
-                            if let Some((mut facts, io)) = facts {
-                                io.resolve(&mut facts);
-                                runtime.update_facts(facts);
-                            }
                             if let Ok(ticket) = runtime.show_section("settings", &page) {
                                 let _ = ticket.await;
                             }

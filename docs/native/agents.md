@@ -139,6 +139,16 @@ operation then runs on the latest document. Manual edits never reserve a
 channel for the rest of the turn. Agents can unlock a layer with a separate
 `locked: false` command.
 
+When a held write lands on values the person changed while it waited, the
+window shows a toast naming the layer ("Claude replaced your change to
+“Title”.") with Undo. Only the person's own edits count, read from the
+kernel's change log (`overwrite::Overwrite::between`); another agent's write
+in the meantime does not. Undo is one step, "Undo Agent Change", that puts
+back the person's values wherever the agent's are still there; a value
+changed since is left alone. Overwrites that land while the toast is up join
+it. The agent's tool result carries `overwrote` (layer and property) and a
+note to mention it and not to reapply it if the person undoes.
+
 Project Memory has been retired. Older project files retain their metadata
 when saved. The agent tools, generated snapshots, prompts and Project
 Settings omit it. The separate Notes panel for handwritten notes remains.
