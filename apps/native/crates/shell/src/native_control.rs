@@ -1870,27 +1870,21 @@ fn capture_baseline(control: &Control) -> NativeControlBaseline {
             bezeled: false,
             draws_background: false,
             bezel_style: Some(v.bezelStyle()),
-            border_shape: v
-                .respondsToSelector(sel!(borderShape))
-                .then(|| v.borderShape()),
+            border_shape: Some(v.borderShape()),
         },
         Control::Popup(v) => NativeControlBaseline {
             bordered: v.isBordered(),
             bezeled: false,
             draws_background: false,
             bezel_style: Some(v.bezelStyle()),
-            border_shape: v
-                .respondsToSelector(sel!(borderShape))
-                .then(|| v.borderShape()),
+            border_shape: Some(v.borderShape()),
         },
         Control::Segmented(v) => NativeControlBaseline {
             bordered: true,
             bezeled: false,
             draws_background: false,
             bezel_style: None,
-            border_shape: v
-                .respondsToSelector(sel!(borderShape))
-                .then(|| v.borderShape()),
+            border_shape: Some(v.borderShape()),
         },
         Control::Search(v) => NativeControlBaseline {
             bordered: v.isBordered(),
@@ -2235,7 +2229,7 @@ fn make_control_with_sink(
         well,
     } = *spec;
     let body_size = if form { 13. } else { t.typography.body as f64 };
-    let glass = !form && glass && objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some();
+    let glass = !form && glass;
     let mtm = MainThreadMarker::new().unwrap();
 
     let target: Retained<Target> = unsafe {
@@ -2553,7 +2547,6 @@ impl NativeControl {
             tint,
             ..
         } = spec;
-        let glass = glass && objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some();
         let sized: Option<&NSControl> = match &control {
             Control::Button(v) => Some(v.as_ref()),
             Control::Switch(v) => Some(v.as_ref()),
@@ -3157,9 +3150,7 @@ impl NativeControl {
                         if let Some(bezel) = base.bezel_style {
                             v.setBezelStyle(bezel);
                         }
-                        if let Some(shape) = base.border_shape
-                            && v.respondsToSelector(sel!(setBorderShape:))
-                        {
+                        if let Some(shape) = base.border_shape {
                             v.setBorderShape(shape);
                         }
                         v.setContentTintColor(None);
@@ -3171,9 +3162,7 @@ impl NativeControl {
                     }
                     Control::Popup(v) => {
                         v.setBordered(base.bordered);
-                        if let Some(shape) = base.border_shape
-                            && v.respondsToSelector(sel!(setBorderShape:))
-                        {
+                        if let Some(shape) = base.border_shape {
                             v.setBorderShape(shape);
                         }
                         v.setContentTintColor(
@@ -3182,16 +3171,12 @@ impl NativeControl {
                     }
                     Control::Segmented(v) => {
                         v.set_flat_style(None);
-                        if let Some(shape) = base.border_shape
-                            && v.respondsToSelector(sel!(setBorderShape:))
-                        {
+                        if let Some(shape) = base.border_shape {
                             v.setBorderShape(shape);
                         }
                     }
                     Control::Slider(v) => {
-                        if v.respondsToSelector(sel!(setTrackFillColor:)) {
-                            v.setTrackFillColor(None);
-                        }
+                        v.setTrackFillColor(None);
                     }
                     Control::Search(v) => {
                         v.setBordered(base.bordered);
@@ -3230,7 +3215,6 @@ impl NativeControl {
         }
 
         let flat = resolved.wants_flat_native_replacement();
-        let glass_avail = objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some();
 
         match &self.control {
             Control::Button(v) => {
@@ -3259,15 +3243,13 @@ impl NativeControl {
                     clear_flat_layer(v.as_ref());
                     if let Some(base) = baseline {
                         v.setBordered(base.bordered);
-                        if resolved.material.is_glass() && glass_avail && is_push {
+                        if resolved.material.is_glass() && is_push {
                             v.setBezelStyle(NSBezelStyle::Glass);
                         } else if let Some(bezel) = base.bezel_style {
                             v.setBezelStyle(bezel);
                         }
                     }
-                    if let Some(shape) = target_border_shape(resolved.shape)
-                        && v.respondsToSelector(sel!(setBorderShape:))
-                    {
+                    if let Some(shape) = target_border_shape(resolved.shape) {
                         v.setBorderShape(shape);
                     }
                     if is_push {
@@ -3281,9 +3263,7 @@ impl NativeControl {
                 }
             }
             Control::Popup(v) => {
-                if let Some(shape) = target_border_shape(resolved.shape)
-                    && v.respondsToSelector(sel!(setBorderShape:))
-                {
+                if let Some(shape) = target_border_shape(resolved.shape) {
                     v.setBorderShape(shape);
                 }
                 if flat && !self.inline {
@@ -3308,17 +3288,13 @@ impl NativeControl {
                 } else {
                     v.set_flat_style(None);
                     if let Some(shape) = target_border_shape(resolved.shape)
-                        .or_else(|| baseline.and_then(|b| b.border_shape))
-                        && v.respondsToSelector(sel!(setBorderShape:))
-                    {
+                        .or_else(|| baseline.and_then(|b| b.border_shape)) {
                         v.setBorderShape(shape);
                     }
                 }
             }
             Control::Slider(v) => {
-                if let Some(rgb) = resolved.accent.or(resolved.selected_fill)
-                    && v.respondsToSelector(sel!(setTrackFillColor:))
-                {
+                if let Some(rgb) = resolved.accent.or(resolved.selected_fill) {
                     v.setTrackFillColor(Some(&srgb(rgb)));
                 }
                 if flat && resolved.border_width > 0.0 {
@@ -3572,10 +3548,7 @@ fn subtitle(item: &NSMenuItem, option: &Value) {
     let Some(detail) = option.get("detail").and_then(Value::as_str) else {
         return;
     };
-    let responds: bool = unsafe { msg_send![item, respondsToSelector: sel!(setSubtitle:)] };
-    if responds {
-        let _: () = unsafe { msg_send![item, setSubtitle: &*NSString::from_str(detail)] };
-    }
+    let _: () = unsafe { msg_send![item, setSubtitle: &*NSString::from_str(detail)] };
 }
 /// Rows marked `checked` show a checkmark: a pull-down that reports several
 /// settings at once (the viewer's collapsed 3D menu).

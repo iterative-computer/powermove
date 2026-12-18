@@ -759,7 +759,6 @@ fn material(
 ) -> Retained<NSView> {
     let (class, surface_name, id) = surface_glass_meta(surface);
     let resolved = controls.resolve(t, class, surface_name, id);
-    let glass_avail = objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some();
     let kind = if t.accessibility.reduce_transparency {
         Material::Solid
     } else if resolved.hidden {
@@ -768,15 +767,11 @@ fn material(
     {
         Material::Solid
     } else if resolved.has_override && resolved.material.is_glass() {
-        if glass_avail {
-            Material::Glass
-        } else {
-            Material::VisualEffect
-        }
+        Material::Glass
     } else if resolved.wants_flat_native_replacement() {
         Material::Solid
     } else {
-        t.material(surface, glass_avail)
+        t.material(surface)
     };
     match kind {
         Material::Solid => {
@@ -845,12 +840,6 @@ fn material(
             let body =
                 NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, frame.size));
             v.setContentView(Some(&body));
-            Retained::into_super(v)
-        }
-        Material::VisualEffect => {
-            let v = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
-            v.setMaterial(NSVisualEffectMaterial::Popover);
-            v.setState(NSVisualEffectState::Active);
             Retained::into_super(v)
         }
     }
@@ -1024,15 +1013,8 @@ pub fn popover_frame(w: &gpui::Window, t: &Tokens) {
     fade(&window, true, t);
 }
 pub fn contents(v: &NSView) -> Retained<NSView> {
-    unsafe {
-        if objc2::runtime::AnyClass::get(c"NSGlassEffectView")
-            .is_some_and(|c| msg_send![v,isKindOfClass:c])
-        {
-            msg_send![v, contentView]
-        } else {
-            Retained::retain(v as *const _ as *mut NSView).unwrap()
-        }
-    }
+    v.downcast_ref::<NSGlassEffectView>()
+        .map_or_else(|| objc2::Message::retain(v), |glass| glass.contentView().unwrap())
 }
 /// Menu, location and view for a deferred context-menu pop-up.
 type PendingMenu = (Retained<NSMenu>, NSPoint, Retained<NSView>, Option<String>);
@@ -5208,9 +5190,7 @@ fn build_native_component_view(
                     .unwrap_or(0.5)
                     .clamp(0.0, 1.0),
             );
-            if let Some(rgb) = resolved.accent.or(resolved.selected_fill)
-                && slider.respondsToSelector(sel!(setTrackFillColor:))
-            {
+            if let Some(rgb) = resolved.accent.or(resolved.selected_fill) {
                 slider.setTrackFillColor(Some(&native_color(rgb)));
             }
             slider.setToolTip(Some(&NSString::from_str(tip)));
@@ -5437,7 +5417,7 @@ fn inspect_toolbar_probe(toolbar: &NSToolbar, delegate: &ToolbarDelegate) -> Too
     let tools_is_flat_replacement = flat_tools.is_some();
     let tools_item_bordered = tools_item.isBordered();
     let tools_border_shape_capsule = seg_tools.is_some_and(|c| {
-        !c.respondsToSelector(sel!(borderShape)) || c.borderShape() == NSControlBorderShape::Capsule
+        c.borderShape() == NSControlBorderShape::Capsule
     });
     let tools_corner_radius = if let Some(flat) = flat_tools {
         flat.ivars()
@@ -7045,13 +7025,10 @@ impl Host {
                         continue;
                     }
                     // One glass capsule behind the cluster, as the toolbar's
-                    // own groups have (macOS 26 and later; earlier, the
-                    // control's own bezel).
+                    // own groups have.
                     let size = control.fittingSize();
                     // A flat bar (its own glass hidden) takes the control bare.
-                    if !self.toolbar_wants_glass_hidden()
-                        && objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some()
-                    {
+                    if !self.toolbar_wants_glass_hidden() {
                         let glass = NSGlassEffectView::initWithFrame(
                             NSGlassEffectView::alloc(mtm),
                             NSRect::new(NSPoint::ZERO, size),
@@ -14303,10 +14280,7 @@ fn popup_material(
     } else {
         popup_shape(t, surface).radius as f64
     };
-    if let Some(effect) = view.downcast_ref::<NSVisualEffectView>() {
-        effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-        rounded_popup_layer(effect, radius);
-    } else if let Some(solid) = view.downcast_ref::<NSBox>() {
+    if let Some(solid) = view.downcast_ref::<NSBox>() {
         if !resolved.has_override && surface == Surface::Palette {
             solid.setCornerRadius(0.);
             solid.setBorderWidth(0.);
@@ -15204,19 +15178,11 @@ mod popup_corner_tests {
             root.layoutSubtreeIfNeeded();
             assert_eq!(material.frame(), container.bounds());
             assert_eq!(popup.body.frame(), material.bounds());
-            if let Some(effect) = material.downcast_ref::<NSVisualEffectView>() {
-                assert_eq!(
-                    effect.blendingMode(),
-                    NSVisualEffectBlendingMode::BehindWindow,
-                );
-                assert_rounded(&effect.layer().unwrap(), radius);
-            } else {
-                let glass = material.downcast_ref::<NSGlassEffectView>().unwrap();
-                assert_eq!(glass.cornerRadius(), radius);
-                let fill = popup.body.subviews().firstObject().unwrap();
-                assert_eq!(fill.frame(), popup.body.bounds());
-                assert_eq!(fill.downcast_ref::<NSBox>().unwrap().cornerRadius(), 0.);
-            }
+            let glass = material.downcast_ref::<NSGlassEffectView>().unwrap();
+            assert_eq!(glass.cornerRadius(), radius);
+            let fill = popup.body.subviews().firstObject().unwrap();
+            assert_eq!(fill.frame(), popup.body.bounds());
+            assert_eq!(fill.downcast_ref::<NSBox>().unwrap().cornerRadius(), 0.);
             if surface == Surface::Palette {
                 assert_rounded(&popup.body.layer().unwrap(), radius);
             }

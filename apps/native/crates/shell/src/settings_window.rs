@@ -938,11 +938,9 @@ impl SettingsChrome {
         detail.setView(&content);
         let detail = NSSplitViewItem::splitViewItemWithViewController(&detail);
         // The system's sidebar sits over the detail, which runs under it
-        // (macOS 26 and later) unpainted: its glass shows what is behind the
+        // unpainted: its glass shows what is behind the
         // window, as System Settings' does.
-        if detail.respondsToSelector(sel!(setAutomaticallyAdjustsSafeAreaInsets:)) {
-            detail.setAutomaticallyAdjustsSafeAreaInsets(true);
-        }
+        detail.setAutomaticallyAdjustsSafeAreaInsets(true);
         split.addSplitViewItem(&side);
         split.addSplitViewItem(&detail);
         window.setContentViewController(Some(&split));
@@ -1064,12 +1062,10 @@ impl SettingsChrome {
         let mut glass = false;
         let mut detail_painted = false;
         let table = self.chrome.ivars().table.borrow().clone();
-        if let Some(table) = table.as_ref()
-            && let Some(class) = objc2::runtime::AnyClass::get(c"NSGlassEffectView")
-        {
+        if let Some(table) = table.as_ref() {
             let mut up = unsafe { table.superview() };
             while let Some(v) = up {
-                glass |= v.isKindOfClass(class);
+                glass |= v.downcast_ref::<NSGlassEffectView>().is_some();
                 up = unsafe { v.superview() };
             }
         }
@@ -1104,7 +1100,6 @@ impl SettingsChrome {
             "opaque": self.window.isOpaque(),
             "backgroundAlpha": alpha(&self.window.backgroundColor()),
             "sidebarInGlass": glass,
-            "glassAvailable": objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some(),
             "detailPainted": detail_painted,
             "groundX": ground.origin.x,
             "sidebarWidth": sidebar_width(),

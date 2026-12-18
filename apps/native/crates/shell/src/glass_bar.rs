@@ -90,7 +90,7 @@ define_class!(
 /// floats one over its overlay.
 pub(crate) struct Capsule {
     pub(crate) root: Retained<NSView>,
-    glass: Retained<NSView>,
+    glass: Retained<NSGlassEffectView>,
     label: Retained<NSTextField>,
     /// The quieter second line (hidden while empty).
     detail: Retained<NSTextField>,
@@ -195,21 +195,9 @@ impl Capsule {
         detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
         detail.setLineBreakMode(NSLineBreakMode::ByClipping);
         detail.setHidden(true);
-        let glass: Retained<NSView> = if objc2::runtime::AnyClass::get(c"NSGlassEffectView")
-            .is_some()
-        {
-            let v = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
-            let body = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
-            v.setContentView(Some(&body));
-            Retained::into_super(v)
-        } else {
-            let v = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::ZERO);
-            v.setMaterial(NSVisualEffectMaterial::HUDWindow);
-            v.setState(NSVisualEffectState::Active);
-            v.setWantsLayer(true);
-            Retained::into_super(v)
-        };
-        let body = crate::native::contents(&glass);
+        let glass = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
+        let body = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+        glass.setContentView(Some(&body));
         body.addSubview(&label);
         body.addSubview(&detail);
         body.addSubview(&controls);
@@ -371,12 +359,7 @@ impl Capsule {
         self.root
             .setFrameSize(NSSize::new(width + 2. * MARGIN, height + 2. * MARGIN));
         self.glass.setFrame(glass);
-        if let Some(v) = self.glass.downcast_ref::<NSGlassEffectView>() {
-            v.setCornerRadius(radius);
-        } else if let Some(layer) = self.glass.layer() {
-            layer.setCornerRadius(radius);
-            layer.setMasksToBounds(true);
-        }
+        self.glass.setCornerRadius(radius);
         let body = crate::native::contents(&self.glass);
         body.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(width, height)));
         // The lines stand as one block, centred (a card's at its top); the

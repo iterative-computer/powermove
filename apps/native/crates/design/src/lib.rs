@@ -723,7 +723,6 @@ impl Surface {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Material {
     Solid,
-    VisualEffect,
     Glass,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1574,13 +1573,11 @@ impl Tokens {
             motion::Spring::settling(self.motion.reduced)
         }
     }
-    pub fn material(&self, surface: Surface, glass_available: bool) -> Material {
+    pub fn material(&self, surface: Surface) -> Material {
         if !surface.permits_glass() || self.accessibility.reduce_transparency {
             Material::Solid
-        } else if glass_available {
-            Material::Glass
         } else {
-            Material::VisualEffect
+            Material::Glass
         }
     }
 }

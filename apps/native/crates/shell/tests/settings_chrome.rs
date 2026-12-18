@@ -12,7 +12,7 @@ fn main() {
         NSApplicationActivationPolicy, NSBackingStoreType, NSBox, NSColorSpace,
         NSSplitViewController, NSSplitViewItemBehavior, NSView, NSWindow, NSWindowStyleMask,
     };
-    use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
     use pm_shell::settings_window::{SettingsChrome, form_background};
 
     let mtm = MainThreadMarker::new().expect("runs on the main thread (harness = false)");
@@ -82,23 +82,21 @@ fn main() {
     }
     let sidebar_view = items.objectAtIndex(0).viewController(mtm).view();
     let mut glass = false;
-    if let Some(class) = objc2::runtime::AnyClass::get(c"NSGlassEffectView") {
-        let mut up = unsafe { sidebar_view.superview() };
-        while let Some(v) = up {
-            glass |= v.isKindOfClass(class);
-            up = unsafe { v.superview() };
-        }
-        assert!(items.objectAtIndex(1).automaticallyAdjustsSafeAreaInsets(), "the detail runs under the sidebar");
-        assert!(glass, "the sidebar is the system's glass");
-        let page = chrome
-            .page()
-            .convertRect_toView(chrome.page().bounds(), None);
-        assert!(
-            page.origin.x >= pm_shell::settings_window::sidebar_width() - 1.,
-            "the page starts beside the sidebar, at {}",
-            page.origin.x
-        );
+    let mut up = unsafe { sidebar_view.superview() };
+    while let Some(v) = up {
+        glass |= v.downcast_ref::<objc2_app_kit::NSGlassEffectView>().is_some();
+        up = unsafe { v.superview() };
     }
+    assert!(items.objectAtIndex(1).automaticallyAdjustsSafeAreaInsets(), "the detail runs under the sidebar");
+    assert!(glass, "the sidebar is the system's glass");
+    let page = chrome
+        .page()
+        .convertRect_toView(chrome.page().bounds(), None);
+    assert!(
+        page.origin.x >= pm_shell::settings_window::sidebar_width() - 1.,
+        "the page starts beside the sidebar, at {}",
+        page.origin.x
+    );
 
     // The page's ground is beside the sidebar, never under it: nothing under
     // the sidebar's glass is painted (the window, the detail), so it shows
@@ -160,9 +158,7 @@ fn main() {
     assert!(report["backgroundAlpha"].as_f64().unwrap() < 0.01, "{report}");
     assert_eq!(report["detailPainted"], false, "{report}");
     assert!(report["groundX"].as_f64().unwrap() >= pm_shell::settings_window::sidebar_width() - 1., "{report}");
-    if report["glassAvailable"] == true {
-        assert_eq!(report["sidebarInGlass"], true, "{report}");
-    }
+    assert_eq!(report["sidebarInGlass"], true, "{report}");
     // The owner's bug (2026-11-25): the selected row's fill sat further from
     // the tile at its sides than above and below. Its inset is now equal on
     // every side of the tile.

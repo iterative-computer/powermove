@@ -5,9 +5,9 @@
 use gpui::{prelude::*, *};
 use gpui_macos::native_control::NativeControlSlot;
 use objc2::{
-    MainThreadMarker, msg_send,
+    MainThreadMarker, class, msg_send,
     rc::Retained,
-    runtime::{AnyClass, AnyObject},
+    runtime::AnyObject,
 };
 use objc2_app_kit::*;
 use objc2_foundation::NSString;
@@ -92,35 +92,17 @@ impl NativeSymbol {
     }
 }
 
-/// A by-layer bounce that repeats with a rest between (macOS 15), or
-/// repeats back to back on macOS 14. Nothing on older systems.
+/// A by-layer bounce that repeats with a rest between.
 unsafe fn bounce(view: &NSImageView) {
-    let (Some(effect_class), Some(options_class)) = (
-        AnyClass::get(c"NSSymbolBounceEffect"),
-        AnyClass::get(c"NSSymbolEffectOptions"),
-    ) else {
-        return;
-    };
     unsafe {
-        let effect: Option<Retained<AnyObject>> = msg_send![effect_class, bounceUpEffect];
-        let Some(effect) = effect else { return };
-        let effect: Option<Retained<AnyObject>> = msg_send![&*effect, effectWithByLayer];
-        let Some(effect) = effect else { return };
-        let options: Option<Retained<AnyObject>> =
-            match AnyClass::get(c"NSSymbolEffectOptionsRepeatBehavior") {
-                Some(repeat) => {
-                    let behavior: Option<Retained<AnyObject>> =
-                        msg_send![repeat, behaviorPeriodicWithDelay: 1.1f64];
-                    match behavior {
-                        Some(behavior) => {
-                            msg_send![options_class, optionsWithRepeatBehavior: &*behavior]
-                        }
-                        None => msg_send![options_class, optionsWithRepeating],
-                    }
-                }
-                None => msg_send![options_class, optionsWithRepeating],
-            };
-        let Some(options) = options else { return };
+        let effect: Retained<AnyObject> = msg_send![class!(NSSymbolBounceEffect), bounceUpEffect];
+        let effect: Retained<AnyObject> = msg_send![&*effect, effectWithByLayer];
+        let repeat: Retained<AnyObject> = msg_send![
+            class!(NSSymbolEffectOptionsRepeatBehavior),
+            behaviorPeriodicWithDelay: 1.1f64
+        ];
+        let options: Retained<AnyObject> =
+            msg_send![class!(NSSymbolEffectOptions), optionsWithRepeatBehavior: &*repeat];
         let _: () = msg_send![view, addSymbolEffect: &*effect, options: &*options, animated: true];
     }
 }
