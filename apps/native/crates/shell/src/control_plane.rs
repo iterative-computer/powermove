@@ -13,7 +13,6 @@ use pm_design::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 fn default_true() -> bool {
@@ -1347,59 +1346,18 @@ pub struct UiSnapshot {
     pub controls: ControlStyleRegistry,
 }
 
-thread_local! {
-    static CONTROL_PLANE: RefCell<EditorControlPlane> = RefCell::new(EditorControlPlane::default());
-}
-
-/// Returns a clone of the thread-local [`EditorControlPlane`].
-pub fn current() -> EditorControlPlane {
-    CONTROL_PLANE.with(|c| c.borrow().clone())
-}
-
-/// Replaces the thread-local [`EditorControlPlane`] and syncs thread-local
-/// `theme` and `keymap` state atomically.
-pub fn replace_current(plane: EditorControlPlane) -> Result<(), String> {
-    plane.layout.validate().map_err(|e| e.to_string())?;
-    plane.chrome.toolbar.validate()?;
-    plane.controls.validate()?;
-    theme::set_override(plane.theme.clone()).map_err(|e| e.0)?;
-    keymap::set_active_keymap(plane.keymap.clone())?;
-    CONTROL_PLANE.with(|c| *c.borrow_mut() = plane);
-    Ok(())
-}
-
-/// Mutates the thread-local [`EditorControlPlane`] atomically; rolls back on error.
-pub fn update_current<T>(
-    f: impl FnOnce(&mut EditorControlPlane) -> Result<T, String>,
-) -> Result<T, String> {
-    let before = capture_ui_snapshot();
-    let mut next = before.control_plane.clone();
-    match f(&mut next) {
-        Ok(out) => {
-            if let Err(err) = replace_current(next) {
-                let _ = restore_ui_snapshot(&before);
-                return Err(err);
-            }
-            Ok(out)
-        }
-        Err(err) => {
-            let _ = restore_ui_snapshot(&before);
-            Err(err)
-        }
-    }
-}
-
-/// Captures a transactional [`UiSnapshot`] of the current thread-local UI state.
-pub fn capture_ui_snapshot() -> UiSnapshot {
-    CONTROL_PLANE.with(|c| c.borrow().capture_ui_snapshot())
-}
-
-/// Restores a previously captured [`UiSnapshot`] atomically.
-pub fn restore_ui_snapshot(snapshot: &UiSnapshot) -> Result<(), String> {
-    CONTROL_PLANE.with(|c| c.borrow_mut().restore_ui_snapshot(snapshot))
-}
-
 impl EditorControlPlane {
+    /// Validates layout, toolbar, control styles, theme override, and keymap
+    /// purely without mutating any global or thread-local state.
+    pub fn validate(&self) -> Result<(), String> {
+        self.layout.validate().map_err(|e| e.to_string())?;
+        self.chrome.toolbar.validate()?;
+        self.controls.validate()?;
+        theme::validate_override(&self.theme).map_err(|e| e.0)?;
+        keymap::validate(&self.keymap)?;
+        Ok(())
+    }
+
     /// Captures a full atomic UI snapshot (layout, chrome, theme, keymap, controls,
     /// tools, workspaces).
     pub fn capture_ui_snapshot(&self) -> UiSnapshot {
@@ -1413,24 +1371,11 @@ impl EditorControlPlane {
         }
     }
 
-    /// Restores a [`UiSnapshot`] atomically, including theme, keymap, and control
-    /// style / component mount state.
+    /// Restores a [`UiSnapshot`] purely as a value (layout, theme, keymap, and
+    /// control styles) without mutating global state.
     pub fn restore_ui_snapshot(&mut self, snapshot: &UiSnapshot) -> Result<(), String> {
-        snapshot
-            .control_plane
-            .layout
-            .validate()
-            .map_err(|e| e.to_string())?;
-        snapshot.control_plane.chrome.toolbar.validate()?;
-        snapshot.control_plane.controls.validate()?;
+        snapshot.control_plane.validate()?;
         snapshot.controls.validate()?;
-        theme::set_override(snapshot.control_plane.theme.clone()).map_err(|e| e.0)?;
-        theme::set_schemes(
-            snapshot.theme_dark_patch.clone(),
-            snapshot.theme_light_patch.clone(),
-        )
-        .map_err(|e| e.0)?;
-        keymap::set_active_keymap(snapshot.control_plane.keymap.clone())?;
         let restored_controls = if !snapshot.controls.is_empty() {
             snapshot.controls.clone()
         } else {
@@ -1682,7 +1627,7 @@ impl EditorControlPlane {
                 ) {
                     let (theme_preset, controls, headers, toolbar, timeline) =
                         preset_chrome_and_styles(&resolved_id)?;
-                    theme::set_override(theme_preset.clone()).map_err(|e| e.0)?;
+                    theme::validate_override(&theme_preset).map_err(|e| e.0)?;
                     self.theme = theme_preset;
                     self.controls = controls;
                     self.chrome.panel_headers = headers;
@@ -1691,7 +1636,6 @@ impl EditorControlPlane {
                     self.chrome.timeline = timeline;
                     self.chrome.floating_panels = workspace::floating_panels(&record);
                 } else {
-                    theme::set_override(ThemeOverride::default()).map_err(|e| e.0)?;
                     self.theme = ThemeOverride::default();
                     self.controls = ControlStyleRegistry::default();
                     self.chrome = EditorChromeState {
@@ -1723,11 +1667,11 @@ impl EditorControlPlane {
     ) -> Result<(), String> {
         bundle.validate()?;
         if let Some(theme_override) = &bundle.theme {
-            theme::set_override(theme_override.clone()).map_err(|e| e.0)?;
+            theme::validate_override(theme_override).map_err(|e| e.0)?;
             self.theme = theme_override.clone();
         }
         if let Some(km_val) = &bundle.keymap {
-            let km = keymap::import_json(km_val)?;
+            let km = keymap::parse(km_val)?;
             self.keymap = km;
         }
         self.chrome = bundle.chrome.clone();
@@ -2032,8 +1976,8 @@ impl EditorControlPlane {
             layout.validate().map_err(|e| e.to_string())?;
             let (theme_preset, next_controls, headers, toolbar, timeline) =
                 preset_chrome_and_styles(preset_id)?;
-            theme::set_override(theme_preset.clone()).map_err(|e| e.0)?;
-            let km = keymap::apply_preset(preset_id)?;
+            theme::validate_override(&theme_preset).map_err(|e| e.0)?;
+            let km = keymap::from_preset(preset_id)?;
 
             self.layout = layout;
             self.maximized_panel = None;
@@ -2065,7 +2009,7 @@ impl EditorControlPlane {
     pub fn set_theme_mode(&mut self, mode: Option<&str>) -> Result<(), String> {
         let mut next = self.theme.clone();
         next.set_mode(mode).map_err(|e| e.0)?;
-        theme::set_override(next.clone()).map_err(|e| e.0)?;
+        theme::validate_override(&next).map_err(|e| e.0)?;
         self.theme = next;
         Ok(())
     }
@@ -2081,7 +2025,7 @@ impl EditorControlPlane {
     {
         let mut next = self.theme.clone();
         next.patch_tokens(scheme, entries).map_err(|e| e.0)?;
-        theme::set_override(next.clone()).map_err(|e| e.0)?;
+        theme::validate_override(&next).map_err(|e| e.0)?;
         self.theme = next;
         Ok(())
     }
@@ -2093,19 +2037,17 @@ impl EditorControlPlane {
     ) -> Result<(), String> {
         let mut next = self.theme.clone();
         next.patch_numeric(scheme, entries).map_err(|e| e.0)?;
-        theme::set_override(next.clone()).map_err(|e| e.0)?;
+        theme::validate_override(&next).map_err(|e| e.0)?;
         self.theme = next;
         Ok(())
     }
 
     pub fn set_theme_custom_css(&mut self, css: Option<String>) {
         self.theme.set_custom_css(css);
-        let _ = theme::set_override(self.theme.clone());
     }
 
     pub fn reset_theme(&mut self, keys: Option<&[String]>) {
         self.theme.reset_tokens(keys);
-        let _ = theme::set_override(self.theme.clone());
     }
 
     pub fn theme_schema(
@@ -2119,7 +2061,7 @@ impl EditorControlPlane {
     // --- Keymap Control ---
 
     pub fn apply_keymap_preset(&mut self, id: &str) -> Result<Keymap, String> {
-        let km = keymap::apply_preset(id)?;
+        let km = keymap::from_preset(id)?;
         self.keymap = km.clone();
         Ok(km)
     }
@@ -2130,17 +2072,11 @@ impl EditorControlPlane {
         keys: &[String],
         args: Vec<Value>,
     ) -> Result<Keymap, String> {
-        keymap::set_active_keymap(self.keymap.clone())?;
-        let km = keymap::bind(command, keys, args)?;
-        self.keymap = km.clone();
-        Ok(km)
+        self.keymap.bind(command, keys, args)
     }
 
     pub fn unbind_key(&mut self, command: &str, keys: &[String]) -> Result<Keymap, String> {
-        keymap::set_active_keymap(self.keymap.clone())?;
-        let km = keymap::unbind(command, keys)?;
-        self.keymap = km.clone();
-        Ok(km)
+        self.keymap.unbind(command, keys)
     }
 
     pub fn keymap_conflicts(&self) -> Vec<Clash> {
@@ -2152,7 +2088,7 @@ impl EditorControlPlane {
     }
 
     pub fn import_keymap_json(&mut self, value: &Value) -> Result<Keymap, String> {
-        let km = keymap::import_json(value)?;
+        let km = keymap::parse(value)?;
         self.keymap = km.clone();
         Ok(km)
     }
@@ -2650,6 +2586,1400 @@ fn agent_starters(value: &Value) -> Result<Option<Value>, String> {
         out.push(json!([label, prompt]));
     }
     Ok(Some(Value::Array(out)))
+}
+
+/// Settings and its descendants are reserved for Powermove.
+pub fn is_protected_surface(id: &str) -> bool {
+    id.eq_ignore_ascii_case("settings")
+        || ["settings.", "settings:", "panel:settings"]
+            .iter()
+            .any(|prefix| {
+                id.get(..prefix.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+            })
+}
+
+fn ensure_mutable_panel(panel_id: &str) -> Result<&str, String> {
+    if is_protected_surface(panel_id) {
+        return Err(format!("Panel \"{panel_id}\" is protected and cannot be modified"));
+    }
+    Ok(panel_id)
+}
+
+/// Reply shape for `theme.*` operations across the three control-plane hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeReplyShape {
+    Extension,
+    LiveMcp,
+    HeadlessMcp,
+}
+
+/// Explicit host-visible defaults and reply-shape differences between the three
+/// control-plane hosts (`Extension`, `LiveMcp`, `HeadlessMcp`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HostProfile {
+    pub enriched_layout: bool,
+    pub popout_default: [f32; 4],
+    pub popout_include_id: bool,
+    pub dock_floating_default: Option<&'static str>,
+    pub strict_close: bool,
+    pub allow_unknown_open: bool,
+    pub wrap_workspace_list: bool,
+    pub workspace_return_id: bool,
+    pub workspace_export_string: bool,
+    pub workspace_delete_bool: bool,
+    pub preset_include_active_id: bool,
+    pub preset_include_workspace_id: bool,
+    pub preset_include_theme: bool,
+    pub theme_shape: ThemeReplyShape,
+    pub chrome_replace_overrides: bool,
+    pub preserve_raw_tool_segments: bool,
+    pub unwrap_keymap_collections: bool,
+    pub keymap_preset_fields: (bool, bool),
+}
+
+impl HostProfile {
+    pub const EXTENSION: Self = Self {
+        enriched_layout: false,
+        popout_default: [120.0, 120.0, 320.0, 420.0],
+        popout_include_id: false,
+        dock_floating_default: None,
+        strict_close: true,
+        allow_unknown_open: false,
+        wrap_workspace_list: true,
+        workspace_return_id: false,
+        workspace_export_string: false,
+        workspace_delete_bool: false,
+        preset_include_active_id: false,
+        preset_include_workspace_id: true,
+        preset_include_theme: false,
+        theme_shape: ThemeReplyShape::Extension,
+        chrome_replace_overrides: true,
+        preserve_raw_tool_segments: true,
+        unwrap_keymap_collections: false,
+        keymap_preset_fields: (true, false),
+    };
+
+    pub const LIVE_MCP: Self = Self {
+        enriched_layout: true,
+        popout_default: [120.0, 120.0, 340.0, 480.0],
+        popout_include_id: true,
+        dock_floating_default: Some("right"),
+        strict_close: false,
+        allow_unknown_open: false,
+        wrap_workspace_list: false,
+        workspace_return_id: true,
+        workspace_export_string: true,
+        workspace_delete_bool: true,
+        preset_include_active_id: true,
+        preset_include_workspace_id: true,
+        preset_include_theme: true,
+        theme_shape: ThemeReplyShape::LiveMcp,
+        chrome_replace_overrides: false,
+        preserve_raw_tool_segments: false,
+        unwrap_keymap_collections: true,
+        keymap_preset_fields: (true, true),
+    };
+
+    pub const HEADLESS_MCP: Self = Self {
+        enriched_layout: true,
+        popout_default: [100.0, 100.0, 360.0, 520.0],
+        popout_include_id: true,
+        dock_floating_default: Some("right"),
+        strict_close: false,
+        allow_unknown_open: true,
+        wrap_workspace_list: false,
+        workspace_return_id: true,
+        workspace_export_string: true,
+        workspace_delete_bool: true,
+        preset_include_active_id: true,
+        preset_include_workspace_id: false,
+        preset_include_theme: true,
+        theme_shape: ThemeReplyShape::HeadlessMcp,
+        chrome_replace_overrides: false,
+        preserve_raw_tool_segments: false,
+        unwrap_keymap_collections: true,
+        keymap_preset_fields: (false, true),
+    };
+}
+
+/// Host facts passed to [`EditorControlPlane::execute`].
+#[derive(Clone, Debug)]
+pub struct ExecuteContext {
+    pub panels: Panels,
+    pub extra_openable_panels: Vec<String>,
+    pub look: crate::theme::Look,
+    pub fallback_scheme: Scheme,
+    pub accessibility: Accessibility,
+}
+
+impl Default for ExecuteContext {
+    fn default() -> Self {
+        Self {
+            panels: Panels::default(),
+            extra_openable_panels: Vec::new(),
+            look: crate::theme::Look::default(),
+            fallback_scheme: Scheme::Dark,
+            accessibility: Accessibility::default(),
+        }
+    }
+}
+
+/// Pure outcome of executing a control-plane operation on [`EditorControlPlane`].
+#[derive(Clone, Debug)]
+pub struct ExecuteOutput {
+    pub value: Value,
+    pub mutated: bool,
+    pub keymap_changed: bool,
+    pub strings_changed: bool,
+    pub timeline_chrome_changed: bool,
+}
+
+impl ExecuteOutput {
+    fn read_only(value: Value) -> Self {
+        Self {
+            value,
+            mutated: false,
+            keymap_changed: false,
+            strings_changed: false,
+            timeline_chrome_changed: false,
+        }
+    }
+
+    fn mutated(value: Value) -> Self {
+        Self {
+            value,
+            mutated: true,
+            keymap_changed: false,
+            strings_changed: false,
+            timeline_chrome_changed: false,
+        }
+    }
+}
+
+fn req_str_any<'a>(args: &'a Value, keys: &[&str]) -> Result<&'a str, String> {
+    for &key in keys {
+        if let Some(s) = args
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(s);
+        }
+    }
+    Err(format!("Missing required string field: {}", keys.join("/")))
+}
+
+fn parse_scheme_opt(raw: Option<&str>) -> Result<Option<Scheme>, String> {
+    match raw {
+        None => Ok(None),
+        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "dark" => Ok(Some(Scheme::Dark)),
+            "light" => Ok(Some(Scheme::Light)),
+            other => Err(format!("Invalid theme scheme: {other}")),
+        },
+    }
+}
+
+fn parse_accessibility_opt(
+    raw: Option<&str>,
+    fallback: Accessibility,
+) -> Result<Accessibility, String> {
+    match raw {
+        None => Ok(fallback),
+        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "standard" | "default" | "normal" => Ok(Accessibility {
+                reduce_transparency: false,
+                increase_contrast: false,
+                reduce_motion: false,
+            }),
+            "highcontrast" | "high_contrast" | "high-contrast" => Ok(Accessibility {
+                reduce_transparency: false,
+                increase_contrast: true,
+                reduce_motion: false,
+            }),
+            other => Err(format!("Invalid theme accessibility: {other}")),
+        },
+    }
+}
+
+fn parse_key_list_optional(args: &Value) -> Vec<String> {
+    if let Some(arr) = args.get("keys").and_then(Value::as_array) {
+        arr.iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .collect()
+    } else if let Some(single) = args
+        .get("keys")
+        .or_else(|| args.get("key"))
+        .or_else(|| args.get("chord"))
+        .and_then(Value::as_str)
+    {
+        let trimmed = single.trim();
+        if trimmed.is_empty() {
+            vec![]
+        } else {
+            vec![trimmed.to_owned()]
+        }
+    } else {
+        vec![]
+    }
+}
+
+fn parse_key_list(args: &Value) -> Result<Vec<String>, String> {
+    let keys = parse_key_list_optional(args);
+    if keys.is_empty() {
+        return Err("Expected at least one key chord".into());
+    }
+    Ok(keys)
+}
+
+fn clashes_json(conflicts: &[crate::keymap::Clash]) -> Value {
+    json!(
+        conflicts
+            .iter()
+            .map(|c| {
+                let cmds: Vec<Value> = c
+                    .commands
+                    .iter()
+                    .map(|(command, args)| json!({ "command": command, "args": args }))
+                    .collect();
+                json!({
+                    "chord": c.chord,
+                    "menu": c.menu,
+                    "commands": cmds,
+                })
+            })
+            .collect::<Vec<_>>()
+    )
+}
+
+impl EditorControlPlane {
+    /// Returns true if `op` (with or without leading `ext.`) is handled by [`Self::execute`].
+    pub fn handles_op(op: &str) -> bool {
+        let op = op.strip_prefix("ext.").unwrap_or(op);
+        matches!(
+            op,
+            "layout.get"
+                | "layout.set"
+                | "layout.movePanel"
+                | "layout.tabWith"
+                | "layout.setSizes"
+                | "layout.collapse"
+                | "layout.maximize"
+                | "layout.open"
+                | "layout.close"
+                | "layout.popout"
+                | "layout.dockFloating"
+                | "workspace.list"
+                | "workspace.get"
+                | "workspace.activate"
+                | "workspace.create"
+                | "workspace.update"
+                | "workspace.rename"
+                | "workspace.duplicate"
+                | "workspace.delete"
+                | "workspace.reset"
+                | "workspace.export"
+                | "workspace.exportJson"
+                | "workspace.import"
+                | "workspace.importJson"
+                | "workspace.applyPreset"
+                | "theme.get"
+                | "theme.setMode"
+                | "theme.patch"
+                | "theme.applyCss"
+                | "theme.reset"
+                | "theme.schema"
+                | "chrome.get"
+                | "chrome.toolbar"
+                | "chrome.toolbar.get"
+                | "chrome.toolbar.set"
+                | "chrome.strings.get"
+                | "chrome.strings.set"
+                | "chrome.strings.clear"
+                | "chrome.panelHeaders"
+                | "chrome.panelHeaders.get"
+                | "chrome.panelHeaders.set"
+                | "chrome.panelHeaders.clear"
+                | "chrome.statusBar"
+                | "chrome.statusBar.get"
+                | "chrome.statusBar.set"
+                | "chrome.timeline.get"
+                | "chrome.timeline.set"
+                | "keymap.get"
+                | "keymap.presets"
+                | "keymap.setPreset"
+                | "keymap.bind"
+                | "keymap.unbind"
+                | "keymap.conflicts"
+                | "keymap.set"
+                | "controls.inventory"
+                | "controls.get"
+                | "controls.set"
+                | "controls.setMany"
+                | "controls.preset"
+                | "controls.mount"
+                | "controls.unmount"
+                | "controls.reset"
+        )
+    }
+
+    /// Layout JSON with camelCase compatibility aliases (`fullWidthBottom`, `flexBases`,
+    /// `floatingPanels`, `floating`, `maximizedPanel`, `maximized`).
+    pub fn enriched_layout_json(&self) -> Value {
+        let mut spec = self.layout_spec();
+        if let Some(obj) = spec.as_object_mut() {
+            obj.insert(
+                "fullWidthBottom".into(),
+                json!(self.layout.full_width_bottom),
+            );
+            if let Some(fb) = obj.get("flex_bases").cloned() {
+                obj.insert("flexBases".into(), fb);
+            }
+            if let Some(fp) = obj.get("floating_panels").cloned() {
+                obj.insert("floatingPanels".into(), fp.clone());
+                obj.insert("floating".into(), fp);
+            }
+            if let Some(mp) = obj.get("maximized_panel").cloned() {
+                obj.insert("maximizedPanel".into(), mp.clone());
+                obj.insert("maximized".into(), mp);
+            }
+        }
+        spec
+    }
+
+    fn layout_reply(&self, host: HostProfile) -> Value {
+        if host.enriched_layout {
+            self.enriched_layout_json()
+        } else {
+            self.layout_spec()
+        }
+    }
+
+    fn theme_reply(&self, op: &str, ctx: &ExecuteContext, host: HostProfile) -> Result<Value, String> {
+        let tokens = crate::theme::tokens_for_override(
+            &ctx.look,
+            &self.theme,
+            ctx.fallback_scheme,
+            ctx.accessibility,
+        );
+        match host.theme_shape {
+            ThemeReplyShape::Extension => Ok(match op {
+                "theme.get" => json!({
+                    "mode": self.theme.mode,
+                    "scheme": match tokens.scheme {
+                        Scheme::Dark => "dark",
+                        Scheme::Light => "light",
+                    },
+                    "override": self.theme,
+                    "tokens": crate::theme::native_tokens(&tokens),
+                }),
+                "theme.setMode" => json!({
+                    "mode": self.theme.mode,
+                    "tokens": crate::theme::native_tokens(&tokens),
+                }),
+                "theme.applyCss" => json!({
+                    "customCss": self.theme.custom_css,
+                }),
+                _ => json!({
+                    "override": self.theme,
+                    "tokens": crate::theme::native_tokens(&tokens),
+                }),
+            }),
+            ThemeReplyShape::LiveMcp => Ok(json!({
+                "mode": self.theme.mode,
+                "scheme": match tokens.scheme {
+                    Scheme::Dark => "dark",
+                    Scheme::Light => "light",
+                },
+                "dark": self.theme.dark_tokens,
+                "light": self.theme.light_tokens,
+                "customCss": self.theme.custom_css,
+                "override": self.theme,
+                "tokens": crate::theme::native_tokens(&tokens),
+                "resolvedDark": {
+                    "window": tokens.colors.window,
+                    "panel": tokens.colors.panel,
+                    "accent": tokens.colors.accent,
+                    "separator": tokens.colors.separator,
+                    "text": tokens.colors.text,
+                    "textMuted": tokens.colors.muted,
+                },
+            })),
+            ThemeReplyShape::HeadlessMcp => {
+                let dark = crate::theme::tokens_for_override(
+                    &crate::theme::Look::default(),
+                    &self.theme,
+                    Scheme::Dark,
+                    Accessibility::default(),
+                );
+                let schema_count = self
+                    .theme_schema(Scheme::Dark, Accessibility::default())
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                Ok(json!({
+                    "mode": self.theme.mode,
+                    "dark": self.theme.dark_tokens,
+                    "light": self.theme.light_tokens,
+                    "customCss": self.theme.custom_css,
+                    "resolvedDark": {
+                        "window": dark.colors.window,
+                        "panel": dark.colors.panel,
+                        "accent": dark.colors.accent,
+                        "separator": dark.colors.separator,
+                        "text": dark.colors.text,
+                        "textMuted": dark.colors.muted,
+                    },
+                    "schemaCount": schema_count,
+                }))
+            }
+        }
+    }
+
+    /// Executes any shared interface control-plane operation (`layout.*`,
+    /// `workspace.*`, `theme.*`, `chrome.*`, `keymap.*`, `controls.*`) purely
+    /// against `self`, preserving host-visible reply shapes via `host`.
+    pub fn execute(
+        &mut self,
+        raw_op: &str,
+        args: &Value,
+        ctx: &ExecuteContext,
+        host: HostProfile,
+    ) -> Result<ExecuteOutput, String> {
+        let op = raw_op.strip_prefix("ext.").unwrap_or(raw_op);
+        match op {
+            // ---- Layout -----------------------------------------------------
+            "layout.get" => Ok(ExecuteOutput::read_only(self.layout_reply(host))),
+            "layout.set" => {
+                let spec = args
+                    .get("spec")
+                    .or_else(|| args.get("layout"))
+                    .unwrap_or(args);
+                if let Some(max_panel) = spec
+                    .get("maximized_panel")
+                    .or_else(|| spec.get("maximizedPanel"))
+                    .and_then(Value::as_str)
+                {
+                    ensure_mutable_panel(max_panel)?;
+                }
+                self.apply_layout_spec(spec)?;
+                Ok(ExecuteOutput::mutated(self.layout_reply(host)))
+            }
+            "layout.movePanel" => {
+                let panel = ensure_mutable_panel(req_str_any(args, &["id", "panelId", "panel"])?)?
+                    .to_owned();
+                let target = args.get("target");
+                let dock_str = target
+                    .and_then(Value::as_str)
+                    .or_else(|| target.and_then(|t| t.get("dock")).and_then(Value::as_str))
+                    .or_else(|| target.and_then(|t| t.get("dockId")).and_then(Value::as_str))
+                    .or_else(|| args.get("dockId").and_then(Value::as_str))
+                    .or_else(|| args.get("dock").and_then(Value::as_str))
+                    .or_else(|| args.get("toDock").and_then(Value::as_str));
+                let target_panel = args
+                    .get("targetPanel")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        target.and_then(Value::as_str).filter(|s| {
+                            !matches!(*s, "left" | "right" | "top" | "bottom" | "center")
+                                && self.layout.find(s).is_some()
+                        })
+                    })
+                    .map(str::to_owned);
+                let as_tab = args
+                    .get("asTab")
+                    .or_else(|| target.and_then(|t| t.get("asTab")))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let index = args
+                    .get("index")
+                    .or_else(|| target.and_then(|t| t.get("index")))
+                    .and_then(Value::as_u64)
+                    .map(|i| i as usize);
+
+                if let Some(tp) = target_panel
+                    && as_tab
+                {
+                    ensure_mutable_panel(&tp)?;
+                    let _ = self.chrome.floating_panels.remove(&panel);
+                    if self.layout.find(&panel).is_none()
+                        && crate::layout::PANELS.contains(&panel.as_str())
+                    {
+                        self.layout
+                            .show_panel(&panel, &ctx.panels)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    self.layout.tab_with(&panel, &tp, index)?;
+                } else if let Some(dock) = dock_str {
+                    if panel == "viewer" && dock != "center" {
+                        return Err("viewer must remain in center dock".into());
+                    }
+                    if let Some(group_idx) = args
+                        .get("group")
+                        .or_else(|| args.get("toGroup"))
+                        .and_then(Value::as_u64)
+                    {
+                        let dock_idx = self
+                            .layout
+                            .docks
+                            .iter()
+                            .position(|d| d.id == dock)
+                            .ok_or_else(|| format!("Unknown target dock: {dock}"))?;
+                        let _ = self.chrome.floating_panels.remove(&panel);
+                        self.layout
+                            .move_panel(&panel, dock_idx, group_idx as usize, as_tab)
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        let _ = self.chrome.floating_panels.remove(&panel);
+                        if self.layout.find(&panel).is_some() {
+                            if let Some(idx) = index {
+                                let dock_idx = self
+                                    .layout
+                                    .docks
+                                    .iter()
+                                    .position(|d| d.id == dock)
+                                    .ok_or_else(|| format!("Unknown target dock: {dock}"))?;
+                                self.layout
+                                    .move_panel(&panel, dock_idx, idx, false)
+                                    .map_err(|e| e.to_string())?;
+                            } else {
+                                let edge = match dock {
+                                    "left" => crate::layout::Edge::Left,
+                                    "right" => crate::layout::Edge::Right,
+                                    "top" => crate::layout::Edge::Top,
+                                    "bottom" => crate::layout::Edge::Bottom,
+                                    "center" => {
+                                        let dock_idx = self
+                                            .layout
+                                            .docks
+                                            .iter()
+                                            .position(|d| d.id == "center")
+                                            .ok_or_else(|| "Unknown target dock: center".to_owned())?;
+                                        self.layout
+                                            .move_panel(&panel, dock_idx, 0, true)
+                                            .map_err(|e| e.to_string())?;
+                                        self.sync_active_record();
+                                        return Ok(ExecuteOutput::mutated(self.layout_reply(host)));
+                                    }
+                                    _ => return Err(format!("Unknown target dock: {dock}")),
+                                };
+                                self.layout
+                                    .move_panel_to(&panel, crate::layout::DropTarget::Edge(edge))
+                                    .map_err(|e| e.to_string())?;
+                            }
+                        } else if matches!(dock, "left" | "right" | "bottom" | "top") {
+                            self.dock_floating(&panel, dock)?;
+                        } else {
+                            return Err(format!("Unknown target dock: {dock}"));
+                        }
+                    }
+                } else {
+                    return Err("layout.movePanel requires target dock or targetPanel".into());
+                }
+                self.sync_active_record();
+                Ok(ExecuteOutput::mutated(self.layout_reply(host)))
+            }
+            "layout.tabWith" => {
+                let panel = ensure_mutable_panel(req_str_any(args, &["id", "panelId", "panel"])?)?
+                    .to_owned();
+                let target_id = ensure_mutable_panel(req_str_any(args, &["targetId", "target"])?)?
+                    .to_owned();
+                let index = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|i| i as usize);
+                let _ = self.chrome.floating_panels.remove(&panel);
+                if self.layout.find(&panel).is_none() {
+                    if self.layout.find(&target_id).is_none() {
+                        return Err(format!("Target panel {target_id} is not open"));
+                    }
+                    if crate::layout::PANELS.contains(&panel.as_str()) {
+                        self.layout
+                            .show_panel(&panel, &ctx.panels)
+                            .map_err(|e| e.to_string())?;
+                    } else if ctx.panels.contains(&panel)
+                        || ctx.extra_openable_panels.iter().any(|p| p == &panel)
+                    {
+                        self.dock_floating(&panel, "right")?;
+                    }
+                }
+                self.layout.tab_with(&panel, &target_id, index)?;
+                self.sync_active_record();
+                Ok(ExecuteOutput::mutated(self.layout_reply(host)))
+            }
+            "layout.setSizes" => {
+                if let Some(dock_id) = args
+                    .get("dockId")
+                    .or_else(|| args.get("dock"))
+                    .and_then(Value::as_str)
+                {
+                    if let Some(size_val) = args.get("dockSize").or_else(|| args.get("size")) {
+                        let size = if size_val.is_null() {
+                            None
+                        } else {
+                            Some(
+                                size_val
+                                    .as_f64()
+                                    .filter(|n| n.is_finite() && *n > 0.0)
+                                    .ok_or_else(|| {
+                                        "dockSize must be a positive number or null".to_owned()
+                                    })? as f32,
+                            )
+                        };
+                        self.layout.set_dock_size(dock_id, size)?;
+                    }
+                    if let Some(groups_val) = args.get("groupSizes").or_else(|| args.get("sizes")) {
+                        let arr = groups_val
+                            .as_array()
+                            .ok_or_else(|| "groupSizes/sizes must be an array".to_owned())?;
+                        let sizes = arr
+                            .iter()
+                            .map(|v| {
+                                if v.is_null() {
+                                    Ok(None)
+                                } else {
+                                    v.as_f64()
+                                        .filter(|n| n.is_finite() && *n > 0.0)
+                                        .map(|f| Some(f as f32))
+                                        .ok_or_else(|| {
+                                            "Group sizes must be positive numbers or null"
+                                                .to_owned()
+                                        })
+                                }
+                            })
+                            .collect::<Result<Vec<Option<f32>>, String>>()?;
+                        self.layout.set_group_sizes(dock_id, &sizes)?;
+                    }
+                } else {
+                    let map = args
+                        .get("sizesByDock")
+                        .or_else(|| args.get("sizes"))
+                        .unwrap_or(args)
+                        .as_object()
+                        .ok_or_else(|| {
+                            "layout.setSizes expects { dockId, sizes } or { left?, right?, bottom?, top? }"
+                                .to_owned()
+                        })?;
+                    for (dock_id, v) in map {
+                        let size = v
+                            .as_f64()
+                            .filter(|n| n.is_finite() && *n > 0.0)
+                            .ok_or_else(|| format!("Invalid dock size for {dock_id}"))?
+                            as f32;
+                        if self.layout.docks.iter().any(|d| d.id == *dock_id) {
+                            self.layout.set_dock_size(dock_id, Some(size))?;
+                        }
+                    }
+                }
+                self.sync_active_record();
+                Ok(ExecuteOutput::mutated(self.layout_reply(host)))
+            }
+            "layout.collapse" => {
+                let target_id = ensure_mutable_panel(req_str_any(
+                    args,
+                    &["id", "panelId", "dockId", "target"],
+                )?)?
+                .to_owned();
+                let collapsed = args
+                    .get("collapsed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if self.layout.docks.iter().any(|d| d.id == target_id) {
+                    self.layout.set_dock_collapsed(&target_id, collapsed)?;
+                } else {
+                    self.layout.set_panel_collapsed(&target_id, collapsed)?;
+                }
+                self.sync_active_record();
+                Ok(ExecuteOutput::mutated(self.layout_reply(host)))
+            }
+            "layout.maximize" => {
+                let panel = args
+                    .get("id")
+                    .or_else(|| args.get("panelId"))
+                    .or_else(|| args.get("panel"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                if let Some(id) = panel {
+                    ensure_mutable_panel(id)?;
+                }
+                self.maximize_panel(panel)?;
+                Ok(ExecuteOutput::mutated(self.layout_reply(host)))
+            }
+            "layout.open" => {
+                let panel = ensure_mutable_panel(req_str_any(args, &["id", "panelId", "panel"])?)?
+                    .to_owned();
+                let _ = self.chrome.floating_panels.remove(&panel);
+                if self.layout.find(&panel).is_some() {
+                    self.layout
+                        .set_active_tab(&panel)
+                        .map_err(|e| e.to_string())?;
+                } else if crate::layout::PANELS.contains(&panel.as_str())
+                    || (self.layout.closed.contains_key(&panel) && ctx.panels.contains(&panel))
+                {
+                    self.layout
+                        .show_panel(&panel, &ctx.panels)
+                        .map_err(|e| e.to_string())?;
+                } else if host.allow_unknown_open
+                    || ctx.panels.contains(&panel)
+                    || ctx.extra_openable_panels.iter().any(|p| p == &panel)
+                {
+                    self.dock_floating(&panel, "right")?;
+                } else {
+                    return Err(format!("Unknown panel: {panel}"));
+                }
+                self.sync_active_record();
+                Ok(ExecuteOutput::mutated(self.layout_reply(host)))
+            }
+            "layout.close" => {
+                let panel = ensure_mutable_panel(req_str_any(args, &["id", "panelId", "panel"])?)?
+                    .to_owned();
+                let was_floating = self.chrome.floating_panels.remove(&panel).is_some();
+                if self.layout.find(&panel).is_some() {
+                    self.layout
+                        .close_panel(&panel)
+                        .map_err(|e| e.to_string())?;
+                } else if host.strict_close && !was_floating {
+                    return Err(format!("Panel is not open: {panel}"));
+                }
+                if self.maximized_panel.as_deref() == Some(panel.as_str()) {
+                    self.maximized_panel = None;
+                }
+                self.sync_active_record();
+                Ok(ExecuteOutput::mutated(self.layout_reply(host)))
+            }
+            "layout.popout" => {
+                let panel = ensure_mutable_panel(req_str_any(args, &["id", "panelId", "panel"])?)?
+                    .to_owned();
+                let r = args.get("rect").unwrap_or(args);
+                let [dx, dy, dw, dh] = host.popout_default;
+                let rect = FloatingPanelRect {
+                    x: r.get("x").and_then(Value::as_f64).map(|v| v as f32).unwrap_or(dx),
+                    y: r.get("y").and_then(Value::as_f64).map(|v| v as f32).unwrap_or(dy),
+                    width: r.get("width").and_then(Value::as_f64).map(|v| v as f32).unwrap_or(dw),
+                    height: r.get("height").and_then(Value::as_f64).map(|v| v as f32).unwrap_or(dh),
+                    visible: r.get("visible").and_then(Value::as_bool).unwrap_or(true),
+                };
+                let stored = self.popout_panel(&panel, rect)?;
+                let mut out = json!({
+                    "x": stored.x,
+                    "y": stored.y,
+                    "width": stored.width,
+                    "height": stored.height,
+                    "visible": stored.visible,
+                });
+                if host.popout_include_id {
+                    out["id"] = json!(panel);
+                }
+                Ok(ExecuteOutput::mutated(out))
+            }
+            "layout.dockFloating" => {
+                let panel = ensure_mutable_panel(req_str_any(args, &["id", "panelId", "panel"])?)?
+                    .to_owned();
+                let dock_id = args
+                    .get("dockId")
+                    .or_else(|| args.get("dock"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(host.dock_floating_default)
+                    .ok_or_else(|| "Missing required string field: dockId".to_owned())?;
+                self.dock_floating(&panel, dock_id)?;
+                Ok(ExecuteOutput::mutated(self.layout_reply(host)))
+            }
+
+            // ---- Workspaces -------------------------------------------------
+            "workspace.list" => {
+                let list = self.list_workspaces();
+                let val = if host.wrap_workspace_list {
+                    json!({
+                        "activeWorkspaceId": self.active_workspace_id,
+                        "workspaces": list,
+                    })
+                } else {
+                    json!(list)
+                };
+                Ok(ExecuteOutput::read_only(val))
+            }
+            "workspace.get" => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&self.active_workspace_id)
+                    .to_owned();
+                let val = if host.enriched_layout && id == self.active_workspace_id {
+                    let mut rec = self.export_workspace_json(Some(&id))?;
+                    rec["active"] = json!(true);
+                    rec["layout"] = self.enriched_layout_json();
+                    rec
+                } else {
+                    self.get_workspace(&id)
+                        .ok_or_else(|| format!("Unknown workspace: {id}"))?
+                };
+                Ok(ExecuteOutput::read_only(val))
+            }
+            "workspace.activate" => {
+                let id = req_str_any(args, &["id"])?.to_owned();
+                let prev_km = self.keymap.clone();
+                let activated = self.activate_workspace(&id)?;
+                let mut out = ExecuteOutput::mutated(activated);
+                out.keymap_changed = self.keymap != prev_km;
+                Ok(out)
+            }
+            "workspace.create" => {
+                let spec = args.get("spec").unwrap_or(args);
+                let name = spec
+                    .get("name")
+                    .or_else(|| args.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let name = match name {
+                    Some(n) => n,
+                    None if !host.workspace_return_id => {
+                        return Err("Missing required string field: name".into());
+                    }
+                    None => "Workspace",
+                };
+                let activate = spec
+                    .get("activate")
+                    .or_else(|| args.get("activate"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let custom_layout = if let Some(lval) = spec
+                    .get("layout")
+                    .or_else(|| args.get("layout"))
+                    .filter(|v| !v.is_null())
+                {
+                    let mut layout = self.layout.clone();
+                    layout.apply_full_spec(lval)?;
+                    Some(layout)
+                } else {
+                    None
+                };
+                let prev_km = self.keymap.clone();
+                let mut created = self.create_workspace(name, custom_layout)?;
+                if activate
+                    && let Some(new_id) =
+                        created.get("id").and_then(Value::as_str).map(str::to_owned)
+                {
+                    created = self.activate_workspace(&new_id)?;
+                }
+                let val = if host.workspace_return_id {
+                    json!(created["id"].as_str().unwrap_or_default())
+                } else {
+                    created
+                };
+                let mut out = ExecuteOutput::mutated(val);
+                out.keymap_changed = self.keymap != prev_km;
+                Ok(out)
+            }
+            "workspace.update" => {
+                let id = req_str_any(args, &["id"])?.to_owned();
+                let patch = args.get("patch").unwrap_or(args);
+                let updated = self.update_workspace(&id, patch)?;
+                Ok(ExecuteOutput::mutated(updated))
+            }
+            "workspace.rename" => {
+                let id = req_str_any(args, &["id"])?.to_owned();
+                let new_name = req_str_any(args, &["newName", "name", "new_name"])?.to_owned();
+                let renamed = self.rename_workspace(&id, &new_name)?;
+                Ok(ExecuteOutput::mutated(renamed))
+            }
+            "workspace.duplicate" => {
+                let id = req_str_any(args, &["id"])?.to_owned();
+                let new_name = args
+                    .get("newName")
+                    .or_else(|| args.get("name"))
+                    .or_else(|| args.get("new_name"))
+                    .and_then(Value::as_str);
+                let copy = self.duplicate_workspace(&id, new_name)?;
+                let val = if host.workspace_return_id {
+                    json!(copy["id"].as_str().unwrap_or_default())
+                } else {
+                    copy
+                };
+                Ok(ExecuteOutput::mutated(val))
+            }
+            "workspace.delete" => {
+                let id = req_str_any(args, &["id"])?.to_owned();
+                self.delete_workspace(&id)?;
+                let val = if host.workspace_delete_bool {
+                    json!({ "deleted": true, "id": id })
+                } else {
+                    json!({ "deleted": id })
+                };
+                Ok(ExecuteOutput::mutated(val))
+            }
+            "workspace.reset" => {
+                let target = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&self.active_workspace_id)
+                    .to_owned();
+                let reset = self.reset_workspace(&target)?;
+                Ok(ExecuteOutput::mutated(reset))
+            }
+            "workspace.export" | "workspace.exportJson" => {
+                let val = self.export_workspace_json(args.get("id").and_then(Value::as_str))?;
+                let val = if host.workspace_export_string {
+                    json!(val.to_string())
+                } else {
+                    val
+                };
+                Ok(ExecuteOutput::read_only(val))
+            }
+            "workspace.import" | "workspace.importJson" => {
+                let raw = args
+                    .get("json")
+                    .or_else(|| args.get("workspace"))
+                    .or_else(|| args.get("record"))
+                    .unwrap_or(args);
+                let parsed: Value = if let Some(s) = raw.as_str() {
+                    serde_json::from_str(s).map_err(|e| format!("Invalid JSON: {e}"))?
+                } else {
+                    raw.clone()
+                };
+                let activate = args
+                    .get("activate")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let prev_km = self.keymap.clone();
+                let imported = self.import_workspace_json(&parsed, activate)?;
+                let val = if host.workspace_return_id {
+                    json!(imported["id"].as_str().unwrap_or_default())
+                } else {
+                    imported
+                };
+                let mut out = ExecuteOutput::mutated(val);
+                out.keymap_changed = self.keymap != prev_km;
+                Ok(out)
+            }
+            "workspace.applyPreset" => {
+                let preset_id = req_str_any(args, &["id", "presetId", "preset"])?.to_owned();
+                let prev_km = self.keymap.clone();
+                if self.apply_named_preset(&preset_id).is_err() {
+                    self.activate_workspace(&preset_id)?;
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert("preset".into(), json!(preset_id));
+                if host.preset_include_active_id {
+                    obj.insert("activeWorkspaceId".into(), json!(self.active_workspace_id));
+                }
+                if host.preset_include_workspace_id {
+                    obj.insert("workspaceId".into(), json!(self.active_workspace_id));
+                }
+                obj.insert("layout".into(), self.layout_reply(host));
+                if host.preset_include_theme {
+                    obj.insert("keymapPreset".into(), json!(self.keymap.preset));
+                    obj.insert("theme".into(), self.theme_reply("theme.get", ctx, host)?);
+                }
+                let mut out = ExecuteOutput::mutated(Value::Object(obj));
+                out.keymap_changed = self.keymap != prev_km;
+                Ok(out)
+            }
+
+            // ---- Theme ------------------------------------------------------
+            "theme.get" => Ok(ExecuteOutput::read_only(
+                self.theme_reply(op, ctx, host)?,
+            )),
+            "theme.setMode" => {
+                let mode = args
+                    .get("mode")
+                    .and_then(|v| if v.is_null() { None } else { v.as_str() });
+                self.set_theme_mode(mode)?;
+                Ok(ExecuteOutput::mutated(self.theme_reply(op, ctx, host)?))
+            }
+            "theme.patch" => {
+                let scheme = parse_scheme_opt(args.get("scheme").and_then(Value::as_str))?;
+                let mut str_entries: Vec<(String, String)> = Vec::new();
+                let mut num_entries: Vec<(String, f64)> = Vec::new();
+                let mut collect = |map: &serde_json::Map<String, Value>, skip_meta: bool| -> Result<(), String> {
+                    for (k, v) in map {
+                        if skip_meta && matches!(k.as_str(), "scheme" | "numeric") {
+                            continue;
+                        }
+                        if let Some(s) = v.as_str() {
+                            str_entries.push((k.clone(), s.to_owned()));
+                        } else if let Some(n) = v.as_f64().filter(|n| n.is_finite()) {
+                            num_entries.push((k.clone(), n));
+                        } else {
+                            return Err(format!("Unsupported theme token value for {k}"));
+                        }
+                    }
+                    Ok(())
+                };
+                if let Some(tokens) = args
+                    .get("tokens")
+                    .or_else(|| args.get("patch"))
+                    .and_then(Value::as_object)
+                {
+                    collect(tokens, false)?;
+                } else if args.get("tokens").is_none()
+                    && args.get("patch").is_none()
+                    && args.get("numeric").is_none()
+                {
+                    let obj = args
+                        .as_object()
+                        .ok_or_else(|| "theme.patch expects a tokens object".to_owned())?;
+                    collect(obj, true)?;
+                }
+                if let Some(numeric) = args.get("numeric").and_then(Value::as_object) {
+                    for (k, v) in numeric {
+                        let n = v
+                            .as_f64()
+                            .filter(|n| n.is_finite())
+                            .ok_or_else(|| format!("Numeric token {k} must be a finite number"))?;
+                        num_entries.push((k.clone(), n));
+                    }
+                }
+                if !str_entries.is_empty() {
+                    self.patch_theme_tokens(scheme, str_entries)?;
+                }
+                if !num_entries.is_empty() {
+                    let refs: Vec<(&str, f64)> =
+                        num_entries.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                    self.patch_theme_numeric(scheme, refs)?;
+                }
+                Ok(ExecuteOutput::mutated(self.theme_reply(op, ctx, host)?))
+            }
+            "theme.applyCss" => {
+                let css = args.get("css").and_then(|v| {
+                    if v.is_null() {
+                        None
+                    } else {
+                        v.as_str().map(str::to_owned)
+                    }
+                });
+                self.set_theme_custom_css(css);
+                Ok(ExecuteOutput::mutated(self.theme_reply(op, ctx, host)?))
+            }
+            "theme.reset" => {
+                let keys: Option<Vec<String>> = args
+                    .get("keys")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    });
+                self.reset_theme(keys.as_deref());
+                Ok(ExecuteOutput::mutated(self.theme_reply(op, ctx, host)?))
+            }
+            "theme.schema" => {
+                let scheme = parse_scheme_opt(args.get("scheme").and_then(Value::as_str))?
+                    .unwrap_or(ctx.fallback_scheme);
+                let accessibility = parse_accessibility_opt(
+                    args.get("accessibility").and_then(Value::as_str),
+                    ctx.accessibility,
+                )?;
+                let entries = self.theme_schema(scheme, accessibility)?;
+                let val = serde_json::to_value(entries).map_err(|e| e.to_string())?;
+                Ok(ExecuteOutput::read_only(val))
+            }
+
+            // ---- Chrome -----------------------------------------------------
+            "chrome.get" => {
+                let val = serde_json::to_value(&self.chrome).map_err(|e| e.to_string())?;
+                Ok(ExecuteOutput::read_only(val))
+            }
+            "chrome.toolbar.get" => Ok(ExecuteOutput::read_only(
+                self.chrome.toolbar.to_camel_json(),
+            )),
+            "chrome.toolbar" | "chrome.toolbar.set" => {
+                let patch = args.get("patch").unwrap_or(args);
+                let reset = args
+                    .get("reset")
+                    .and_then(Value::as_bool)
+                    .or_else(|| patch.get("reset").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                let next = if reset {
+                    ToolbarOverride::default()
+                } else {
+                    let mut cur = if host.chrome_replace_overrides {
+                        ToolbarOverride::default()
+                    } else {
+                        self.chrome.toolbar.clone()
+                    };
+                    cur.apply_patch(patch)?;
+                    if host.preserve_raw_tool_segments
+                        && let Some(raw) = patch
+                            .get("toolSegments")
+                            .or_else(|| patch.get("tool_segments"))
+                            .filter(|v| !v.is_null())
+                    {
+                        cur.tool_segments = Some(parse_string_list(raw, "toolSegments")?);
+                    }
+                    if cur.hidden.iter().any(|id| is_protected_surface(id)) {
+                        return Err("settings cannot be hidden in the toolbar".into());
+                    }
+                    cur
+                };
+                self.chrome.set_toolbar(next)?;
+                let val = if op == "chrome.toolbar" {
+                    serde_json::to_value(&self.chrome.toolbar).unwrap_or(Value::Null)
+                } else {
+                    self.chrome.toolbar.to_camel_json()
+                };
+                Ok(ExecuteOutput::mutated(val))
+            }
+            "chrome.strings.get" => Ok(ExecuteOutput::read_only(json!(self.chrome.strings))),
+            "chrome.strings.set" | "chrome.strings.clear" => {
+                if op == "chrome.strings.clear" {
+                    self.chrome.strings.clear();
+                } else {
+                    let map = args
+                        .get("strings")
+                        .unwrap_or(args)
+                        .as_object()
+                        .ok_or_else(|| "strings is { word: replacement }".to_owned())?;
+                    let mut next = self.chrome.strings.clone();
+                    for (from, to) in map {
+                        match to {
+                            Value::Null => {
+                                next.remove(from);
+                            }
+                            Value::String(to) if from.len() <= 200 && to.len() <= 200 => {
+                                next.insert(from.clone(), to.clone());
+                            }
+                            _ => {
+                                return Err("Each rename is a word or phrase to a word or phrase (null removes it)".into());
+                            }
+                        }
+                    }
+                    if next.len() > 2000 {
+                        return Err("At most 2000 renames".into());
+                    }
+                    self.chrome.strings = next;
+                }
+                let mut out = ExecuteOutput::mutated(json!(self.chrome.strings));
+                out.strings_changed = true;
+                Ok(out)
+            }
+            "chrome.panelHeaders.get" => {
+                Ok(ExecuteOutput::read_only(json!(self.chrome.panel_headers)))
+            }
+            "chrome.panelHeaders" | "chrome.panelHeaders.set" | "chrome.panelHeaders.clear" => {
+                let clear = op == "chrome.panelHeaders.clear"
+                    || (op == "chrome.panelHeaders"
+                        && args.get("clear").and_then(Value::as_bool).unwrap_or(false));
+                let panel_id = args
+                    .get("panelId")
+                    .or_else(|| args.get("panel"))
+                    .or_else(|| args.get("id"))
+                    .and_then(Value::as_str);
+                if let Some(id) = panel_id {
+                    ensure_mutable_panel(id)?;
+                }
+                if clear {
+                    self.chrome.clear_panel_header(panel_id);
+                } else {
+                    let id = panel_id
+                        .ok_or_else(|| "Missing panelId".to_owned())?
+                        .to_owned();
+                    let p = args.get("patch").unwrap_or(args);
+                    let hdr = if host.chrome_replace_overrides {
+                        serde_json::from_value(p.clone())
+                            .map_err(|e| format!("Invalid panel header patch: {e}"))?
+                    } else {
+                        let mut hdr = self
+                            .chrome
+                            .panel_headers
+                            .get(&id)
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Some(t) = p.get("title") {
+                            hdr.title = t.as_str().map(str::to_owned);
+                        }
+                        if let Some(i) = p.get("icon") {
+                            hdr.icon = i.as_str().map(str::to_owned);
+                        }
+                        if let Some(b) = p.get("badge") {
+                            hdr.badge = b.as_str().map(str::to_owned);
+                        }
+                        if let Some(h) = p.get("hidden").and_then(Value::as_bool) {
+                            hdr.hidden = Some(h);
+                        }
+                        hdr
+                    };
+                    self.chrome.set_panel_header(&id, hdr)?;
+                }
+                Ok(ExecuteOutput::mutated(json!(self.chrome.panel_headers)))
+            }
+            "chrome.statusBar.get" => Ok(ExecuteOutput::read_only(
+                self.chrome.status_bar.to_camel_json(),
+            )),
+            "chrome.statusBar" | "chrome.statusBar.set" => {
+                let p = args.get("patch").unwrap_or(args);
+                let next = if host.chrome_replace_overrides {
+                    serde_json::from_value(p.clone())
+                        .map_err(|e| format!("Invalid status bar override: {e}"))?
+                } else {
+                    let mut cur = self.chrome.status_bar.clone();
+                    cur.apply_patch(p);
+                    cur
+                };
+                self.chrome.set_status_bar(next);
+                let val = if op == "chrome.statusBar" {
+                    serde_json::to_value(&self.chrome.status_bar).unwrap_or(Value::Null)
+                } else {
+                    self.chrome.status_bar.to_camel_json()
+                };
+                Ok(ExecuteOutput::mutated(val))
+            }
+            "chrome.timeline.get" => Ok(ExecuteOutput::read_only(
+                self.chrome.timeline.to_camel_json(),
+            )),
+            "chrome.timeline.set" => {
+                let p = args.get("patch").unwrap_or(args);
+                let mut tl = self.chrome.timeline.clone();
+                tl.apply_checked(p)?;
+                self.chrome.set_timeline(tl);
+                let mut out = ExecuteOutput::mutated(self.chrome.timeline.to_camel_json());
+                out.timeline_chrome_changed = true;
+                Ok(out)
+            }
+
+            // ---- Keymap -----------------------------------------------------
+            "keymap.get" => {
+                let mut val = self.export_keymap_json();
+                if host.unwrap_keymap_collections {
+                    val["conflicts"] = clashes_json(&self.keymap_conflicts());
+                }
+                Ok(ExecuteOutput::read_only(val))
+            }
+            "keymap.presets" => {
+                let (inc_label, inc_name) = host.keymap_preset_fields;
+                let presets: Vec<Value> = crate::keymap::list_presets()
+                    .into_iter()
+                    .map(|(id, label)| {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("id".into(), json!(id));
+                        if inc_label {
+                            obj.insert("label".into(), json!(label));
+                        }
+                        if inc_name {
+                            obj.insert("name".into(), json!(label));
+                        }
+                        Value::Object(obj)
+                    })
+                    .collect();
+                let val = if host.unwrap_keymap_collections {
+                    json!(presets)
+                } else {
+                    json!({ "presets": presets })
+                };
+                Ok(ExecuteOutput::read_only(val))
+            }
+            "keymap.setPreset" => {
+                let preset = req_str_any(args, &["id", "presetId", "preset"])?.to_owned();
+                let km = self.apply_keymap_preset(&preset)?;
+                let mut out = ExecuteOutput::mutated(crate::keymap::to_value(&km));
+                out.keymap_changed = true;
+                Ok(out)
+            }
+            "keymap.bind" => {
+                let command = req_str_any(args, &["command"])?.to_owned();
+                let keys = parse_key_list(args)?;
+                let cmd_args = args
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let km = self.bind_key(&command, &keys, cmd_args)?;
+                let mut out = ExecuteOutput::mutated(crate::keymap::to_value(&km));
+                out.keymap_changed = true;
+                Ok(out)
+            }
+            "keymap.unbind" => {
+                let command = req_str_any(args, &["command"])?.to_owned();
+                let keys = parse_key_list_optional(args);
+                let km = self.unbind_key(&command, &keys)?;
+                let mut out = ExecuteOutput::mutated(crate::keymap::to_value(&km));
+                out.keymap_changed = true;
+                Ok(out)
+            }
+            "keymap.conflicts" => {
+                let conflicts = clashes_json(&self.keymap_conflicts());
+                let val = if host.unwrap_keymap_collections {
+                    conflicts
+                } else {
+                    json!({ "conflicts": conflicts })
+                };
+                Ok(ExecuteOutput::read_only(val))
+            }
+            "keymap.set" => {
+                let val = args
+                    .get("keymap")
+                    .or_else(|| args.get("value"))
+                    .unwrap_or(args);
+                let km = self.import_keymap_json(val)?;
+                let mut out = ExecuteOutput::mutated(crate::keymap::to_value(&km));
+                out.keymap_changed = true;
+                Ok(out)
+            }
+
+            // ---- Controls & Liquid Glass ------------------------------------
+            "controls.inventory" => Ok(ExecuteOutput::read_only(self.controls_inventory())),
+            "controls.get" => {
+                let target = args.get("target").and_then(Value::as_str);
+                Ok(ExecuteOutput::read_only(self.controls_get(target)))
+            }
+            "controls.set" => {
+                let target = req_str_any(args, &["target"])?.to_owned();
+                let style = match args.get("style") {
+                    Some(Value::Null) => return Err("controls.set requires style object".into()),
+                    Some(s) => s,
+                    None if args
+                        .as_object()
+                        .is_some_and(|m| m.keys().any(|k| k != "target")) =>
+                    {
+                        args
+                    }
+                    None => return Err("controls.set requires style object".into()),
+                };
+                Ok(ExecuteOutput::mutated(self.controls_set(&target, style)?))
+            }
+            "controls.setMany" => {
+                let map = args
+                    .get("styles")
+                    .or_else(|| args.get("map"))
+                    .unwrap_or(args);
+                Ok(ExecuteOutput::mutated(self.controls_set_many(map)?))
+            }
+            "controls.preset" => {
+                let name = req_str_any(args, &["name", "preset", "id"])?.to_owned();
+                Ok(ExecuteOutput::mutated(self.controls_preset(&name)?))
+            }
+            "controls.mount" => {
+                let target = req_str_any(args, &["target"])?.to_owned();
+                let spec = args
+                    .get("spec")
+                    .or_else(|| args.get("component"))
+                    .filter(|v| !v.is_null())
+                    .ok_or_else(|| "Missing required field: spec".to_owned())?;
+                let mode = args.get("mode").and_then(Value::as_str);
+                Ok(ExecuteOutput::mutated(
+                    self.controls_mount(&target, spec, mode)?,
+                ))
+            }
+            "controls.unmount" => {
+                let target = req_str_any(args, &["target"])?.to_owned();
+                Ok(ExecuteOutput::mutated(self.controls_unmount(&target)?))
+            }
+            "controls.reset" => {
+                let target = args.get("target").and_then(Value::as_str);
+                Ok(ExecuteOutput::mutated(self.controls_reset(target)?))
+            }
+
+            _ => Err(format!("Unknown control plane op: {raw_op}")),
+        }
+    }
 }
 
 #[cfg(test)]

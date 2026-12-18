@@ -9,6 +9,7 @@ pub mod storage;
 pub mod store;
 pub mod surface_backing;
 pub mod surfaces;
+pub mod ticket;
 pub mod worker;
 
 #[cfg(test)]

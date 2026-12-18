@@ -524,9 +524,6 @@ impl NumberFacts {
     }
 }
 impl Prepared {
-    pub fn new(surface: Arc<Surface>, table: &TokenTable) -> Self {
-        Self::new_for_panel(surface, "", table)
-    }
     pub fn new_for_panel(surface: Arc<Surface>, panel_name: &str, table: &TokenTable) -> Self {
         // A conversation keeps its own words; every other panel shows the mod's.
         KEEP_WORDS.set(panel_name == "agent");

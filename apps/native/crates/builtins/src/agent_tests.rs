@@ -1139,23 +1139,26 @@ fn signing_in_from_settings_opens_the_browser_and_connects_the_panel() {
             .clone()
     };
     let before = publication(&panel);
-    assert_eq!(row(&before, "account.chatgpt")["actionLabel"], "Sign In…");
-    press(&panel, &before, "account.chatgpt", "account.connect");
+    assert_eq!(row(&before, "providers.openai")["actionLabel"], "Sign In…");
+    press(&panel, &before, "providers.openai", "providers.openai.sign-in");
     panel.connected(Provider::Chatgpt);
     assert_eq!(
         opened.lock().unwrap().as_slice(),
         ["https://chatgpt.com/auth"]
     );
     let after = publication(&panel);
-    let chatgpt = row(&after, "account.chatgpt");
+    let chatgpt = row(&after, "providers.openai");
     assert_eq!(chatgpt["actionLabel"], "Sign Out");
-    assert_eq!(chatgpt["detail"], "user@example.invalid · Plus");
+    assert_eq!(
+        chatgpt["detail"],
+        "Signed in as user@example.invalid · Plus. Used by Codex."
+    );
     assert!(!panel.text().contains("Connect ChatGPT"));
     panel.choose("agent-model", "model:fixture-5");
     panel.send("Hi");
     panel.wait(idle);
     assert!(panel.text().contains("Saw: Hi"));
-    press(&panel, &after, "account.chatgpt", "account.disconnect");
+    press(&panel, &after, "providers.openai", "providers.openai.sign-out");
     while read(&accounts).0 == "connected" {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));

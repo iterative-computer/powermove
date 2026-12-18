@@ -106,27 +106,6 @@ pub(crate) fn fixed_body_view(id: &str, view: &Entity<SurfaceView>) -> AnyElemen
     }
 }
 
-/// The scroll container owns input and offset; panels paint no scrollbar chrome.
-fn panel_scroll_body(
-    id: &str,
-    body: f32,
-    handle: &ScrollHandle,
-    content: AnyElement,
-) -> AnyElement {
-    div()
-        .relative()
-        .w_full()
-        .h(px(body))
-        .child(
-            div()
-                .id(SharedString::from(format!("panel-body-{id}")))
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(handle)
-                .child(content),
-        )
-        .into_any_element()
-}
 /// How long a panel's scroll thumb stays after the last scroll.
 const SCROLL_THUMB_HOLD: std::time::Duration = std::time::Duration::from_millis(900);
 /// The original app's scrollbar: 9 pt across, its thumb inset 2 pt within it.
@@ -3380,6 +3359,32 @@ impl Controller {
                 .into_any_element(),
         )
     }
+    /// Retries a background Agent panel request up to 50 times (100 ms apart)
+    /// while the panel's backing opens with its window.
+    fn retry_agent_panel<T>(
+        mut attempt: impl FnMut() -> std::result::Result<T, String>,
+    ) -> std::result::Result<T, String> {
+        let mut result = attempt();
+        for _ in 0..50 {
+            if result.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            result = attempt();
+        }
+        result
+    }
+    /// Opens Settings directly on `page` (e.g. `"project"`, `"account"`,
+    /// `"shortcuts"`, `"transcription"`).
+    pub(crate) fn open_settings(
+        &mut self,
+        page: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.builtins.settings_page = Some(page.into());
+        self.show_builtin("settings", window, cx);
+    }
     /// Settings › General › Bring My Workspace…: Settings gives way to the
     /// Agent panel, where a new thread asks for the After Effects workspace.
     pub(crate) fn bring_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3396,17 +3401,9 @@ impl Controller {
         };
         // The panel's backing opens with its window: wait for it off the
         // main thread, then start the thread there too (it saves).
-        let started = cx.background_executor().spawn(async move {
-            let mut result = runtime.bring_workspace();
-            for _ in 0..50 {
-                if result.is_ok() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                result = runtime.bring_workspace();
-            }
-            result
-        });
+        let started = cx
+            .background_executor()
+            .spawn(async move { Self::retry_agent_panel(|| runtime.bring_workspace()) });
         cx.spawn(async move |this, cx| {
             let result = started.await;
             let _ = this.update(cx, |v, cx| {
@@ -3456,15 +3453,7 @@ impl Controller {
         // The panel's backing opens with its window: wait for it off the
         // main thread, then start the thread there too (it saves).
         let started = cx.background_executor().spawn(async move {
-            let mut result = runtime.send_agent_request(&prompt, &provider, &model, &effort);
-            for _ in 0..50 {
-                if result.is_ok() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                result = runtime.send_agent_request(&prompt, &provider, &model, &effort);
-            }
-            result
+            Self::retry_agent_panel(|| runtime.send_agent_request(&prompt, &provider, &model, &effort))
         });
         cx.spawn(async move |this, cx| {
             let result = started.await;
@@ -3494,17 +3483,9 @@ impl Controller {
         let Some(runtime) = self.builtins.runtime.clone() else {
             return;
         };
-        let asked = cx.background_executor().spawn(async move {
-            let mut result = runtime.ask_agent(&prompt);
-            for _ in 0..50 {
-                if result.is_ok() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                result = runtime.ask_agent(&prompt);
-            }
-            result
-        });
+        let asked = cx
+            .background_executor()
+            .spawn(async move { Self::retry_agent_panel(|| runtime.ask_agent(&prompt)) });
         cx.spawn(async move |this, cx| {
             let result = asked.await;
             let _ = this.update(cx, |v, cx| {
@@ -3536,18 +3517,10 @@ impl Controller {
             if let Ok(ticket) = runtime.show("agent") {
                 let _ = ticket.await;
             }
-            let mut result = runtime.draft_agent_prompt(&prompt);
-            for _ in 0..50 {
-                if result.is_ok() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                if let Ok(ticket) = runtime.show("agent") {
-                    let _ = ticket.await;
-                }
-                result = runtime.draft_agent_prompt(&prompt);
-            }
-            result
+            Self::retry_agent_panel(|| {
+                let _ = runtime.show("agent");
+                runtime.draft_agent_prompt(&prompt)
+            })
         });
         cx.spawn(async move |this, cx| {
             let _ = prepared.await;
@@ -4251,7 +4224,59 @@ impl Controller {
                     }
                     Ok(Value::Null)
                 }
-                "timeline.effect" | "viewer.action" => {
+                "viewer.action" => {
+                    if let Some(pm_builtins::PlatformAction::Viewer(action)) = request.typed {
+                        use pm_panel_viewerchrome::{HostAction, TransportAction};
+                        match action {
+                            HostAction::Transport(TransportAction::Seek(time)) => self.seek(time),
+                            HostAction::Transport(TransportAction::Pause) => {
+                                if let Some(viewer) = &self.viewer {
+                                    let _ = viewer.command(pm_protocol::clock::TransportCommand::Pause);
+                                }
+                            }
+                            HostAction::Transport(TransportAction::Step(frames)) => {
+                                self.host.borrow().send_command("stepFrames", vec![json!(frames)]);
+                            }
+                            HostAction::Transport(TransportAction::Toggle) => {
+                                self.host.borrow().send_command("play", vec![]);
+                            }
+                            HostAction::Transport(TransportAction::Start) => {
+                                self.host.borrow().send_command("gotoStart", vec![]);
+                            }
+                            HostAction::Transport(TransportAction::End) => {
+                                self.host.borrow().send_command("gotoEnd", vec![]);
+                            }
+                            HostAction::Transport(TransportAction::WorkIn) => {
+                                self.host.borrow().send_command("gotoWorkIn", vec![]);
+                            }
+                            HostAction::Transport(TransportAction::WorkOut) => {
+                                self.host.borrow().send_command("gotoWorkOut", vec![]);
+                            }
+                            HostAction::OpenComposition(id) => {
+                                self.open_builtin_composition(&id, cx);
+                            }
+                            HostAction::FocusGroup(group) => {
+                                let group = group.filter(|s| !s.is_empty());
+                                self.focus_builtin_group(group, true, cx);
+                            }
+                            HostAction::Command { id, args } => {
+                                let args = args
+                                    .iter()
+                                    .map(|v| {
+                                        serde_json::from_str(&pm_model::json::to_canonical_string(v))
+                                            .unwrap_or(Value::Null)
+                                    })
+                                    .collect();
+                                self.host.borrow().send_command(&id, args);
+                            }
+                            other => {
+                                self.message = format!("Native action unavailable: {other:?}");
+                            }
+                        }
+                    }
+                    Ok(Value::Null)
+                }
+                "timeline.effect" => {
                     match request.input["kind"].as_str() {
                         Some("seek") => {
                             if let Some(time) = request.input["time"].as_f64() {
@@ -4304,9 +4329,13 @@ impl Controller {
                     Ok(Value::Null)
                 }
                 "project.effect" => {
-                    match serde_json::from_value::<pm_panel_media::HostRequest>(
-                        request.input.clone(),
-                    ) {
+                    let effect = match request.typed {
+                        Some(pm_builtins::PlatformAction::Project(effect)) => Ok(effect),
+                        _ => serde_json::from_value::<pm_panel_media::HostRequest>(
+                            request.input.clone(),
+                        ),
+                    };
+                    match effect {
                         Ok(effect)
                             if self.published.as_ref().is_some_and(|p| {
                                 p.project == effect.owner.project
@@ -5316,139 +5345,156 @@ impl Controller {
                     self.host.borrow().send_command(&next, vec![]);
                     Ok(Value::Null)
                 }
-                "ext.dialogs.openFolder" | "ext.dialogs.openFiles" => {
-                    let folders_only = request.operation == "ext.dialogs.openFolder";
-                    let files = !folders_only;
-                    let folders = folders_only
-                        || request.input["canChooseDirectories"].as_bool().unwrap_or(false);
-                    let multiple = request.input["multiple"].as_bool().unwrap_or(!folders_only);
-                    let show_hidden = request.input["showHidden"].as_bool().unwrap_or(true);
-                    let extensions: Vec<String> = request.input["extensions"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect();
-                    let title = request.input["title"].as_str();
-                    let message = request.input["message"].as_str();
-                    let default_path = request.input["defaultPath"]
-                        .as_str()
-                        .and_then(|p| crate::ext_capabilities::expand_path(p).ok());
-                    let rx = crate::platform::ext_open_dialog(
-                        &self.host.borrow().window,
-                        files,
-                        folders,
-                        multiple,
-                        show_hidden,
-                        &extensions,
-                        title,
-                        message,
-                        default_path.as_deref(),
-                    );
+                "ext.dialogs.openFolder" | "ext.dialogs.openFiles"
+                | "ext.dialogs.saveFile" | "ext.dialogs.confirm" | "ext.dialogs.alert" => {
                     let runtime = runtime.clone();
-                    cx.spawn(async move |_, _| {
-                        let chosen = rx.recv().await.ok().flatten();
-                        let reply = match chosen {
-                            Some(paths) => Value::Array(
-                                paths
-                                    .into_iter()
-                                    .map(|p| json!(p.to_string_lossy()))
-                                    .collect(),
-                            ),
-                            None => Value::Null,
-                        };
-                        runtime.platform_reply(request.id, Ok(reply));
-                    })
-                    .detach();
-                    continue;
-                }
-                "ext.dialogs.saveFile" => {
-                    let extensions: Vec<String> = request.input["extensions"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect();
-                    let title = request.input["title"].as_str();
-                    let message = request.input["message"].as_str();
-                    let default_name = request.input["defaultName"].as_str();
-                    let default_path = request.input["defaultPath"]
-                        .as_str()
-                        .and_then(|p| crate::ext_capabilities::expand_path(p).ok());
-                    let rx = crate::platform::ext_save_dialog(
-                        &self.host.borrow().window,
-                        title,
-                        message,
-                        default_path.as_deref(),
-                        default_name,
-                        &extensions,
-                    );
-                    let runtime = runtime.clone();
-                    cx.spawn(async move |_, _| {
-                        let chosen = rx.recv().await.ok().flatten();
-                        let reply = chosen
-                            .map(|p| json!(p.to_string_lossy()))
-                            .unwrap_or(Value::Null);
-                        runtime.platform_reply(request.id, Ok(reply));
-                    })
-                    .detach();
-                    continue;
-                }
-                "ext.dialogs.confirm" => {
-                    use crate::alert::{Alert, Button};
-                    let title = request.input["title"]
-                        .as_str()
-                        .unwrap_or("Confirm")
-                        .to_owned();
-                    let message = request.input["message"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned();
-                    let confirm_label = request.input["confirmLabel"]
-                        .as_str()
-                        .unwrap_or("OK")
-                        .to_owned();
-                    let cancel_label = request.input["cancelLabel"]
-                        .as_str()
-                        .unwrap_or("Cancel")
-                        .to_owned();
-                    let mut confirm_btn = Button::new(confirm_label, true).default();
-                    if request.input["destructive"] == true {
-                        confirm_btn = confirm_btn.destructive();
+                    let req_id = request.id;
+                    let spawn_reply = |cx: &mut Context<Self>,
+                                       fut: std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Value> + 'static>,
+                    >| {
+                        cx.spawn(async move |_, _| {
+                            runtime.platform_reply(req_id, Ok(fut.await));
+                        })
+                        .detach();
+                    };
+                    let extensions = || -> Vec<String> {
+                        request.input["extensions"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    };
+                    let default_path = || {
+                        request.input["defaultPath"]
+                            .as_str()
+                            .and_then(|p| crate::ext_capabilities::expand_path(p).ok())
+                    };
+                    match request.operation.as_str() {
+                        "ext.dialogs.openFolder" | "ext.dialogs.openFiles" => {
+                            let folders_only = request.operation == "ext.dialogs.openFolder";
+                            let exts = extensions();
+                            let path = default_path();
+                            let rx = crate::platform::ext_open_dialog(
+                                &self.host.borrow().window,
+                                !folders_only,
+                                folders_only
+                                    || request.input["canChooseDirectories"]
+                                        .as_bool()
+                                        .unwrap_or(false),
+                                request.input["multiple"].as_bool().unwrap_or(!folders_only),
+                                request.input["showHidden"].as_bool().unwrap_or(true),
+                                &exts,
+                                request.input["title"].as_str(),
+                                request.input["message"].as_str(),
+                                path.as_deref(),
+                            );
+                            spawn_reply(
+                                cx,
+                                Box::pin(async move {
+                                    match rx.recv().await.ok().flatten() {
+                                        Some(paths) => Value::Array(
+                                            paths
+                                                .into_iter()
+                                                .map(|p| json!(p.to_string_lossy()))
+                                                .collect(),
+                                        ),
+                                        None => Value::Null,
+                                    }
+                                }),
+                            );
+                        }
+                        "ext.dialogs.saveFile" => {
+                            let exts = extensions();
+                            let path = default_path();
+                            let rx = crate::platform::ext_save_dialog(
+                                &self.host.borrow().window,
+                                request.input["title"].as_str(),
+                                request.input["message"].as_str(),
+                                path.as_deref(),
+                                request.input["defaultName"].as_str(),
+                                &exts,
+                            );
+                            spawn_reply(
+                                cx,
+                                Box::pin(async move {
+                                    rx.recv()
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .map(|p| json!(p.to_string_lossy()))
+                                        .unwrap_or(Value::Null)
+                                }),
+                            );
+                        }
+                        "ext.dialogs.confirm" => {
+                            use crate::alert::{Alert, Button};
+                            let mut confirm_btn = Button::new(
+                                request.input["confirmLabel"]
+                                    .as_str()
+                                    .unwrap_or("OK")
+                                    .to_owned(),
+                                true,
+                            )
+                            .default();
+                            if request.input["destructive"] == true {
+                                confirm_btn = confirm_btn.destructive();
+                            }
+                            let rx = Alert::new(
+                                request.input["title"]
+                                    .as_str()
+                                    .unwrap_or("Confirm")
+                                    .to_owned(),
+                                request.input["message"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                vec![
+                                    confirm_btn,
+                                    Button::new(
+                                        request.input["cancelLabel"]
+                                            .as_str()
+                                            .unwrap_or("Cancel")
+                                            .to_owned(),
+                                        false,
+                                    )
+                                    .cancel(),
+                                ],
+                            )
+                            .sheet(&self.host.borrow().window);
+                            spawn_reply(
+                                cx,
+                                Box::pin(async move { json!(rx.recv().await == Ok(Some(true))) }),
+                            );
+                        }
+                        _ => {
+                            use crate::alert::{Alert, Button};
+                            let rx = Alert::new(
+                                request.input["title"]
+                                    .as_str()
+                                    .unwrap_or("Powermove")
+                                    .to_owned(),
+                                request.input["message"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                vec![Button::new(
+                                    request.input["okLabel"].as_str().unwrap_or("OK").to_owned(),
+                                    true,
+                                )
+                                .default()],
+                            )
+                            .sheet(&self.host.borrow().window);
+                            spawn_reply(
+                                cx,
+                                Box::pin(async move {
+                                    let _ = rx.recv().await;
+                                    Value::Null
+                                }),
+                            );
+                        }
                     }
-                    let rx = Alert::new(
-                        title,
-                        message,
-                        vec![confirm_btn, Button::new(cancel_label, false).cancel()],
-                    )
-                    .sheet(&self.host.borrow().window);
-                    let runtime = runtime.clone();
-                    cx.spawn(async move |_, _| {
-                        let accepted = rx.recv().await == Ok(Some(true));
-                        runtime.platform_reply(request.id, Ok(json!(accepted)));
-                    })
-                    .detach();
-                    continue;
-                }
-                "ext.dialogs.alert" => {
-                    use crate::alert::{Alert, Button};
-                    let title = request.input["title"]
-                        .as_str()
-                        .unwrap_or("Powermove")
-                        .to_owned();
-                    let message = request.input["message"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned();
-                    let ok_label = request.input["okLabel"].as_str().unwrap_or("OK").to_owned();
-                    let rx = Alert::new(title, message, vec![Button::new(ok_label, true).default()])
-                        .sheet(&self.host.borrow().window);
-                    let runtime = runtime.clone();
-                    cx.spawn(async move |_, _| {
-                        let _ = rx.recv().await;
-                        runtime.platform_reply(request.id, Ok(Value::Null));
-                    })
-                    .detach();
                     continue;
                 }
                 // ---- Layer 6: Clipboard, Media, Shell, FS, Storage, Net ---------
@@ -5676,826 +5722,6 @@ impl Controller {
                 Ok(self.current_tool_state_json())
             }
 
-            // ---- Workspaces -------------------------------------------------
-            "ext.workspace.list" => {
-                let shell = self.shell_entity()?;
-                Ok(shell.read_with(cx, |editor, _| {
-                    let plane = editor.control_plane();
-                    json!({
-                        "activeWorkspaceId": plane.active_workspace_id,
-                        "workspaces": plane.list_workspaces(),
-                    })
-                }))
-            }
-            "ext.workspace.get" => {
-                let shell = self.shell_entity()?;
-                shell.read_with(cx, |editor, _| {
-                    let plane = editor.control_plane();
-                    let id = input
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&plane.active_workspace_id);
-                    plane
-                        .get_workspace(id)
-                        .ok_or_else(|| format!("Unknown workspace: {id}"))
-                })
-            }
-            "ext.workspace.activate" => {
-                let id = req_str(input, "id")?;
-                let shell = self.shell_entity()?;
-                let (result, changed_keymap) = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    let prev_km = plane.keymap.clone();
-                    let activated = plane.activate_workspace(id)?;
-                    let changed_km = (plane.keymap != prev_km).then(|| plane.keymap.clone());
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<(Value, Option<pm_shell::keymap::Keymap>), String>((activated, changed_km))
-                })?;
-                if let Some(km) = changed_keymap {
-                    self.persist_keymap_to_kernel(&km, cx);
-                }
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(result)
-            }
-            "ext.workspace.create" => {
-                let name = req_str(input, "name")?;
-                let activate = input.get("activate").and_then(Value::as_bool).unwrap_or(false);
-                let shell = self.shell_entity()?;
-                let result = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    let custom_layout = if let Some(spec) = input.get("layout").filter(|v| !v.is_null())
-                    {
-                        let mut layout = plane.layout.clone();
-                        layout.apply_full_spec(spec)?;
-                        Some(layout)
-                    } else {
-                        None
-                    };
-                    let mut created = plane.create_workspace(name, custom_layout)?;
-                    if activate
-                        && let Some(new_id) = created.get("id").and_then(Value::as_str).map(str::to_owned)
-                    {
-                        created = plane.activate_workspace(&new_id)?;
-                    }
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<Value, String>(created)
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(result)
-            }
-            "ext.workspace.update" => {
-                let id = req_str(input, "id")?;
-                let patch = input.get("patch").unwrap_or(input);
-                let shell = self.shell_entity()?;
-                let result = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    let updated = plane.update_workspace(id, patch)?;
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<Value, String>(updated)
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(result)
-            }
-            "ext.workspace.rename" => {
-                let id = req_str(input, "id")?;
-                let new_name = input
-                    .get("name")
-                    .or_else(|| input.get("newName"))
-                    .or_else(|| input.get("new_name"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Missing workspace name".to_owned())?;
-                let shell = self.shell_entity()?;
-                let result = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    let renamed = plane.rename_workspace(id, new_name)?;
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<Value, String>(renamed)
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(result)
-            }
-            "ext.workspace.duplicate" => {
-                let id = req_str(input, "id")?;
-                let new_name = input
-                    .get("name")
-                    .or_else(|| input.get("newName"))
-                    .or_else(|| input.get("new_name"))
-                    .and_then(Value::as_str);
-                let shell = self.shell_entity()?;
-                let result = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    let copy = plane.duplicate_workspace(id, new_name)?;
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<Value, String>(copy)
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(result)
-            }
-            "ext.workspace.delete" => {
-                let id = req_str(input, "id")?;
-                let shell = self.shell_entity()?;
-                shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    plane.delete_workspace(id)?;
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<(), String>(())
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(json!({ "deleted": id }))
-            }
-            "ext.workspace.reset" => {
-                let shell = self.shell_entity()?;
-                let result = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    let target = input
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&plane.active_workspace_id)
-                        .to_owned();
-                    let reset = plane.reset_workspace(&target)?;
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<Value, String>(reset)
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(result)
-            }
-            "ext.workspace.export" | "ext.workspace.exportJson" => {
-                let shell = self.shell_entity()?;
-                shell.read_with(cx, |editor, _| {
-                    let plane = editor.control_plane();
-                    plane.export_workspace_json(input.get("id").and_then(Value::as_str))
-                })
-            }
-            "ext.workspace.import" | "ext.workspace.importJson" => {
-                let activate = input.get("activate").and_then(Value::as_bool).unwrap_or(false);
-                let raw = input
-                    .get("workspace")
-                    .or_else(|| input.get("record"))
-                    .or_else(|| input.get("json"))
-                    .unwrap_or(input);
-                let parsed: Value = if let Some(s) = raw.as_str() {
-                    serde_json::from_str(s).map_err(|e| format!("Invalid JSON: {e}"))?
-                } else {
-                    raw.clone()
-                };
-                let shell = self.shell_entity()?;
-                let (result, changed_keymap) = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    let prev_km = plane.keymap.clone();
-                    let imported = plane.import_workspace_json(&parsed, activate)?;
-                    let changed_km = (plane.keymap != prev_km).then(|| plane.keymap.clone());
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<(Value, Option<pm_shell::keymap::Keymap>), String>((imported, changed_km))
-                })?;
-                if let Some(km) = changed_keymap {
-                    self.persist_keymap_to_kernel(&km, cx);
-                }
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(result)
-            }
-            "ext.workspace.applyPreset" => {
-                let preset_id = input
-                    .get("presetId")
-                    .or_else(|| input.get("preset"))
-                    .or_else(|| input.get("id"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Missing workspace presetId".to_owned())?;
-                let shell = self.shell_entity()?;
-                let keymap = shell.update(cx, |editor, cx| {
-                    editor.apply_named_preset(preset_id, cx)?;
-                    Ok::<pm_shell::keymap::Keymap, String>(editor.control_plane().keymap)
-                })?;
-                self.persist_keymap_to_kernel(&keymap, cx);
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(shell.read_with(cx, |editor, _| json!({
-                    "preset": preset_id,
-                    "workspaceId": editor.control_plane().active_workspace_id,
-                    "layout": editor.control_plane().layout_spec(),
-                })))
-            }
-
-            // ---- Layout -----------------------------------------------------
-            "ext.layout.get" => {
-                let shell = self.shell_entity()?;
-                Ok(shell.read_with(cx, |editor, _| editor.control_plane().layout_spec()))
-            }
-            "ext.layout.set" => {
-                let spec = input
-                    .get("spec")
-                    .or_else(|| input.get("layout"))
-                    .unwrap_or(input);
-                if let Some(max_panel) = spec
-                    .get("maximized_panel")
-                    .or_else(|| spec.get("maximizedPanel"))
-                    .and_then(Value::as_str)
-                {
-                    ensure_mutable_panel(max_panel)?;
-                }
-                let shell = self.shell_entity()?;
-                let out = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    plane.apply_layout_spec(spec)?;
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<Value, String>(editor.control_plane().layout_spec())
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(out)
-            }
-            "ext.layout.movePanel" => {
-                let panel = input
-                    .get("panelId")
-                    .or_else(|| input.get("panel"))
-                    .or_else(|| input.get("id"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Missing panelId".to_owned())?;
-                ensure_mutable_panel(panel)?;
-                let as_tab = input.get("asTab").and_then(Value::as_bool).unwrap_or(true);
-                let shell = self.shell_entity()?;
-                let out = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    if let Some(target_panel) = input
-                        .get("targetPanel")
-                        .or_else(|| input.get("target"))
-                        .and_then(Value::as_str)
-                        && as_tab
-                    {
-                        ensure_mutable_panel(target_panel)?;
-                        let index = input
-                            .get("index")
-                            .and_then(Value::as_u64)
-                            .map(|i| i as usize);
-                        plane.layout.tab_with(panel, target_panel, index)?;
-                    } else {
-                        let dock_idx = if let Some(dock_id) = input
-                            .get("dockId")
-                            .or_else(|| input.get("dock"))
-                            .and_then(Value::as_str)
-                        {
-                            plane
-                                .layout
-                                .docks
-                                .iter()
-                                .position(|d| d.id == dock_id)
-                                .ok_or_else(|| format!("Unknown dock: {dock_id}"))?
-                        } else if let Some(i) = input
-                            .get("dock")
-                            .or_else(|| input.get("toDock"))
-                            .and_then(Value::as_u64)
-                        {
-                            i as usize
-                        } else {
-                            return Err("Missing dockId or targetPanel".to_owned());
-                        };
-                        let group_idx = input
-                            .get("group")
-                            .or_else(|| input.get("toGroup"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as usize;
-                        plane
-                            .layout
-                            .move_panel(panel, dock_idx, group_idx, as_tab)
-                            .map_err(|e| e.to_string())?;
-                    }
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<Value, String>(editor.control_plane().layout_spec())
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(out)
-            }
-            "ext.layout.tabWith" => {
-                let panel = input
-                    .get("panelId")
-                    .or_else(|| input.get("panel"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Missing panelId".to_owned())?;
-                let target = input
-                    .get("targetId")
-                    .or_else(|| input.get("target"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Missing target panel".to_owned())?;
-                ensure_mutable_panel(panel)?;
-                ensure_mutable_panel(target)?;
-                let index = input
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .map(|i| i as usize);
-                let shell = self.shell_entity()?;
-                let out = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    plane.layout.tab_with(panel, target, index)?;
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<Value, String>(editor.control_plane().layout_spec())
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(out)
-            }
-            "ext.layout.setSizes" => {
-                let dock_id = input
-                    .get("dockId")
-                    .or_else(|| input.get("dock"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Missing dockId".to_owned())?;
-                let shell = self.shell_entity()?;
-                let out = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    if let Some(size_val) = input.get("dockSize").or_else(|| input.get("size")) {
-                        let size = if size_val.is_null() {
-                            None
-                        } else {
-                            Some(
-                                size_val
-                                    .as_f64()
-                                    .ok_or_else(|| "dockSize must be a number or null".to_owned())?
-                                    as f32,
-                            )
-                        };
-                        plane.layout.set_dock_size(dock_id, size)?;
-                    }
-                    if let Some(groups_val) =
-                        input.get("groupSizes").or_else(|| input.get("sizes"))
-                    {
-                        let arr = groups_val
-                            .as_array()
-                            .ok_or_else(|| "groupSizes must be an array".to_owned())?;
-                        let sizes = arr
-                            .iter()
-                            .map(|v| {
-                                if v.is_null() {
-                                    Ok(None)
-                                } else {
-                                    v.as_f64()
-                                        .map(|f| Some(f as f32))
-                                        .ok_or_else(|| "Group sizes must be numbers or null".to_owned())
-                                }
-                            })
-                            .collect::<Result<Vec<Option<f32>>, String>>()?;
-                        plane.layout.set_group_sizes(dock_id, &sizes)?;
-                    }
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<Value, String>(editor.control_plane().layout_spec())
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(out)
-            }
-            "ext.layout.collapse" => {
-                let target = input
-                    .get("target")
-                    .or_else(|| input.get("panelId"))
-                    .or_else(|| input.get("dockId"))
-                    .or_else(|| input.get("id"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Missing panel or dock id".to_owned())?;
-                ensure_mutable_panel(target)?;
-                let collapsed = input
-                    .get("collapsed")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                let shell = self.shell_entity()?;
-                let out = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    plane.layout.set_panel_collapsed(target, collapsed)?;
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<Value, String>(editor.control_plane().layout_spec())
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(out)
-            }
-            "ext.layout.maximize" => {
-                let panel = input
-                    .get("panel")
-                    .or_else(|| input.get("panelId"))
-                    .or_else(|| input.get("id"))
-                    .and_then(Value::as_str);
-                if let Some(id) = panel {
-                    ensure_mutable_panel(id)?;
-                }
-                let shell = self.shell_entity()?;
-                let out = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    plane.maximize_panel(panel)?;
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<Value, String>(editor.control_plane().layout_spec())
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(out)
-            }
-            "ext.layout.open" => {
-                let panel = input
-                    .get("panelId")
-                    .or_else(|| input.get("panel"))
-                    .or_else(|| input.get("id"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Missing panelId".to_owned())?;
-                ensure_mutable_panel(panel)?;
-                let shell = self.shell_entity()?;
-                let out = shell.update(cx, |editor, cx| {
-                    let panels = editor.panels(cx);
-                    let mut plane = editor.control_plane();
-                    plane
-                        .layout
-                        .show_panel(panel, &panels)
-                        .map_err(|e| e.to_string())?;
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<Value, String>(editor.control_plane().layout_spec())
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(out)
-            }
-            "ext.layout.close" => {
-                let panel = input
-                    .get("panelId")
-                    .or_else(|| input.get("panel"))
-                    .or_else(|| input.get("id"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Missing panelId".to_owned())?;
-                ensure_mutable_panel(panel)?;
-                let shell = self.shell_entity()?;
-                let out = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    plane
-                        .layout
-                        .close_panel(panel)
-                        .map_err(|e| e.to_string())?;
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<Value, String>(editor.control_plane().layout_spec())
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(out)
-            }
-            "ext.layout.popout" => {
-                let panel = input
-                    .get("panelId")
-                    .or_else(|| input.get("panel"))
-                    .or_else(|| input.get("id"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Missing panelId".to_owned())?;
-                ensure_mutable_panel(panel)?;
-                let rect = pm_shell::control_plane::FloatingPanelRect {
-                    x: input.get("x").and_then(Value::as_f64).unwrap_or(120.) as f32,
-                    y: input.get("y").and_then(Value::as_f64).unwrap_or(120.) as f32,
-                    width: input
-                        .get("width")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(320.) as f32,
-                    height: input
-                        .get("height")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(420.) as f32,
-                    visible: input
-                        .get("visible")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true),
-                };
-                let shell = self.shell_entity()?;
-                let stored = shell.update(cx, |editor, cx| editor.popout_panel(panel, rect, cx))?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                serde_json::to_value(stored).map_err(|e| e.to_string())
-            }
-            "ext.layout.dockFloating" => {
-                let panel = input
-                    .get("panelId")
-                    .or_else(|| input.get("panel"))
-                    .or_else(|| input.get("id"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Missing panelId".to_owned())?;
-                ensure_mutable_panel(panel)?;
-                let dock_id = input
-                    .get("dockId")
-                    .or_else(|| input.get("dock"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Missing dockId".to_owned())?;
-                let shell = self.shell_entity()?;
-                shell.update(cx, |editor, cx| editor.dock_floating(panel, dock_id, cx))?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(shell.read_with(cx, |editor, _| editor.control_plane().layout_spec()))
-            }
-
-            // ---- Theme ------------------------------------------------------
-            "ext.theme.get" => {
-                let shell = self.shell_entity()?;
-                Ok(shell.read_with(cx, |editor, _| {
-                    let plane = editor.control_plane();
-                    json!({
-                        "mode": plane.theme.mode,
-                        "scheme": match editor.tokens.scheme {
-                            pm_design::Scheme::Dark => "dark",
-                            pm_design::Scheme::Light => "light",
-                        },
-                        "override": plane.theme,
-                        "tokens": pm_shell::theme::native_tokens(&editor.tokens),
-                    })
-                }))
-            }
-            "ext.theme.setMode" => {
-                let mode = input
-                    .get("mode")
-                    .and_then(|v| if v.is_null() { None } else { v.as_str() });
-                let shell = self.shell_entity()?;
-                shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    plane.set_theme_mode(mode)?;
-                    editor.apply_control_plane(&plane, cx)
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(shell.read_with(cx, |editor, _| {
-                    json!({
-                        "mode": editor.control_plane().theme.mode,
-                        "tokens": pm_shell::theme::native_tokens(&editor.tokens),
-                    })
-                }))
-            }
-            "ext.theme.patch" => {
-                let scheme = input
-                    .get("scheme")
-                    .and_then(Value::as_str)
-                    .map(parse_scheme)
-                    .transpose()?;
-                let mut string_entries: Vec<(String, String)> = Vec::new();
-                let mut numeric_entries: Vec<(String, f64)> = Vec::new();
-                let collect = |map: &serde_json::Map<String, Value>,
-                               str_out: &mut Vec<(String, String)>,
-                               num_out: &mut Vec<(String, f64)>|
-                 -> Result<(), String> {
-                    for (k, v) in map {
-                        if let Some(s) = v.as_str() {
-                            str_out.push((k.clone(), s.to_owned()));
-                        } else if let Some(n) = v.as_f64() {
-                            num_out.push((k.clone(), n));
-                        } else {
-                            return Err(format!("Unsupported theme token value for {k}"));
-                        }
-                    }
-                    Ok(())
-                };
-                if let Some(tokens) = input
-                    .get("tokens")
-                    .or_else(|| input.get("patch"))
-                    .and_then(Value::as_object)
-                {
-                    collect(tokens, &mut string_entries, &mut numeric_entries)?;
-                }
-                if let Some(numeric) = input.get("numeric").and_then(Value::as_object) {
-                    for (k, v) in numeric {
-                        let n = v
-                            .as_f64()
-                            .ok_or_else(|| format!("Numeric token {k} must be a number"))?;
-                        numeric_entries.push((k.clone(), n));
-                    }
-                }
-                let shell = self.shell_entity()?;
-                shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    if !string_entries.is_empty() {
-                        plane.patch_theme_tokens(scheme, string_entries)?;
-                    }
-                    if !numeric_entries.is_empty() {
-                        let refs: Vec<(&str, f64)> =
-                            numeric_entries.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-                        plane.patch_theme_numeric(scheme, refs)?;
-                    }
-                    editor.apply_control_plane(&plane, cx)
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(shell.read_with(cx, |editor, _| {
-                    json!({
-                        "override": editor.control_plane().theme,
-                        "tokens": pm_shell::theme::native_tokens(&editor.tokens),
-                    })
-                }))
-            }
-            "ext.theme.applyCss" => {
-                let css = input
-                    .get("css")
-                    .and_then(|v| if v.is_null() { None } else { v.as_str().map(str::to_owned) });
-                let shell = self.shell_entity()?;
-                shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    plane.set_theme_custom_css(css);
-                    editor.apply_control_plane(&plane, cx)
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(shell.read_with(cx, |editor, _| {
-                    json!({ "customCss": editor.control_plane().theme.custom_css })
-                }))
-            }
-            "ext.theme.reset" => {
-                let keys = input
-                    .get("keys")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(str::to_owned))
-                            .collect::<Vec<_>>()
-                    });
-                let shell = self.shell_entity()?;
-                shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    plane.reset_theme(keys.as_deref());
-                    editor.apply_control_plane(&plane, cx)
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(shell.read_with(cx, |editor, _| {
-                    json!({
-                        "override": editor.control_plane().theme,
-                        "tokens": pm_shell::theme::native_tokens(&editor.tokens),
-                    })
-                }))
-            }
-            "ext.theme.schema" => {
-                let shell = self.shell_entity()?;
-                shell.read_with(cx, |editor, _| {
-                    let scheme = input
-                        .get("scheme")
-                        .and_then(Value::as_str)
-                        .map(parse_scheme)
-                        .transpose()?
-                        .unwrap_or(editor.tokens.scheme);
-                    let accessibility = input
-                        .get("accessibility")
-                        .and_then(Value::as_str)
-                        .map(parse_accessibility)
-                        .transpose()?
-                        .unwrap_or(editor.tokens.accessibility);
-                    let entries = editor.control_plane().theme_schema(scheme, accessibility)?;
-                    serde_json::to_value(entries).map_err(|e| e.to_string())
-                })
-            }
-
-            // ---- Chrome (Toolbar, Panel Headers, Status Bar) ----------------
-            "ext.chrome.get" => {
-                let shell = self.shell_entity()?;
-                shell.read_with(cx, |editor, _| {
-                    serde_json::to_value(&editor.chrome).map_err(|e| e.to_string())
-                })
-            }
-            "ext.chrome.toolbar" | "ext.chrome.toolbar.set" => {
-                let reset = input
-                    .get("reset")
-                    .and_then(Value::as_bool)
-                    .or_else(|| input.get("patch").and_then(|p| p.get("reset")).and_then(Value::as_bool))
-                    .unwrap_or(false);
-                let override_ = if reset {
-                    pm_shell::control_plane::ToolbarOverride::default()
-                } else {
-                    parse_toolbar_override(input)?
-                };
-                let shell = self.shell_entity()?;
-                shell.update(cx, |editor, cx| editor.set_toolbar_override(override_, cx))?;
-                Ok(shell.read_with(cx, |editor, _| {
-                    if operation == "ext.chrome.toolbar.set" {
-                        editor.chrome.toolbar.to_camel_json()
-                    } else {
-                        serde_json::to_value(&editor.chrome.toolbar).unwrap_or(Value::Null)
-                    }
-                }))
-            }
-            "ext.chrome.toolbar.get" => {
-                let shell = self.shell_entity()?;
-                Ok(shell.read_with(cx, |editor, _| editor.chrome.toolbar.to_camel_json()))
-            }
-            "ext.chrome.panelHeaders" => {
-                let clear = input.get("clear").and_then(Value::as_bool).unwrap_or(false);
-                let panel_id = input
-                    .get("panelId")
-                    .or_else(|| input.get("panel"))
-                    .or_else(|| input.get("id"))
-                    .and_then(Value::as_str);
-                if let Some(id) = panel_id {
-                    ensure_mutable_panel(id)?;
-                }
-                let shell = self.shell_entity()?;
-                if clear {
-                    shell.update(cx, |editor, cx| {
-                        editor.chrome.clear_panel_header(panel_id);
-                        editor.save();
-                        cx.notify();
-                    });
-                } else {
-                    let id = panel_id.ok_or_else(|| "Missing panelId".to_owned())?;
-                    let patch_val = input.get("patch").unwrap_or(input);
-                    let patch: pm_shell::control_plane::PanelHeaderOverride =
-                        serde_json::from_value(patch_val.clone())
-                            .map_err(|e| format!("Invalid panel header patch: {e}"))?;
-                    shell.update(cx, |editor, cx| {
-                        editor.set_panel_header_override(id, patch, cx)
-                    })?;
-                }
-                Ok(shell.read_with(cx, |editor, _| {
-                    serde_json::to_value(&editor.chrome.panel_headers).unwrap_or(Value::Null)
-                }))
-            }
-            "ext.chrome.statusBar" => {
-                let override_: pm_shell::control_plane::StatusBarOverride =
-                    serde_json::from_value(input.get("patch").unwrap_or(input).clone())
-                        .map_err(|e| format!("Invalid status bar override: {e}"))?;
-                let shell = self.shell_entity()?;
-                shell.update(cx, |editor, cx| {
-                    editor.set_status_bar_override(override_, cx);
-                });
-                Ok(shell.read_with(cx, |editor, _| {
-                    serde_json::to_value(&editor.chrome.status_bar).unwrap_or(Value::Null)
-                }))
-            }
-
-            // ---- Keymap -----------------------------------------------------
-            "ext.keymap.get" => {
-                let shell = self.shell_entity()?;
-                Ok(shell.read_with(cx, |editor, _| {
-                    let plane = editor.control_plane();
-                    plane.export_keymap_json()
-                }))
-            }
-            "ext.keymap.presets" => {
-                let presets: Vec<Value> = pm_shell::keymap::list_presets()
-                    .into_iter()
-                    .map(|(id, label)| json!({ "id": id, "label": label }))
-                    .collect();
-                Ok(json!({ "presets": presets }))
-            }
-            "ext.keymap.setPreset" => {
-                let preset = input
-                    .get("presetId")
-                    .or_else(|| input.get("preset"))
-                    .or_else(|| input.get("id"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Missing keymap preset id".to_owned())?;
-                let shell = self.shell_entity()?;
-                let km = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    let km = plane.apply_keymap_preset(preset)?;
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<pm_shell::keymap::Keymap, String>(km)
-                })?;
-                self.persist_keymap_to_kernel(&km, cx);
-                Ok(pm_shell::keymap::to_value(&km))
-            }
-            "ext.keymap.bind" => {
-                let command = req_str(input, "command")?;
-                let keys = parse_key_list(input)?;
-                let args = input
-                    .get("args")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let shell = self.shell_entity()?;
-                let km = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    let km = plane.bind_key(command, &keys, args)?;
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<pm_shell::keymap::Keymap, String>(km)
-                })?;
-                self.persist_keymap_to_kernel(&km, cx);
-                Ok(pm_shell::keymap::to_value(&km))
-            }
-            "ext.keymap.unbind" => {
-                let command = req_str(input, "command")?;
-                let keys = parse_key_list_optional(input);
-                let shell = self.shell_entity()?;
-                let km = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    let km = plane.unbind_key(command, &keys)?;
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<pm_shell::keymap::Keymap, String>(km)
-                })?;
-                self.persist_keymap_to_kernel(&km, cx);
-                Ok(pm_shell::keymap::to_value(&km))
-            }
-            "ext.keymap.conflicts" => {
-                let shell = self.shell_entity()?;
-                Ok(shell.read_with(cx, |editor, _| {
-                    let conflicts: Vec<Value> = editor
-                        .control_plane()
-                        .keymap_conflicts()
-                        .into_iter()
-                        .map(|c| {
-                            let cmds: Vec<Value> = c
-                                .commands
-                                .into_iter()
-                                .map(|(command, args)| json!({ "command": command, "args": args }))
-                                .collect();
-                            json!({
-                                "chord": c.chord,
-                                "menu": c.menu,
-                                "commands": cmds,
-                            })
-                        })
-                        .collect();
-                    json!({ "conflicts": conflicts })
-                }))
-            }
-            "ext.keymap.set" => {
-                let val = input.get("keymap").or_else(|| input.get("value")).unwrap_or(input);
-                let shell = self.shell_entity()?;
-                let km = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    let km = plane.import_keymap_json(val)?;
-                    editor.apply_control_plane(&plane, cx)?;
-                    Ok::<pm_shell::keymap::Keymap, String>(km)
-                })?;
-                self.persist_keymap_to_kernel(&km, cx);
-                Ok(pm_shell::keymap::to_value(&km))
-            }
-
             // ---- Panels & Inline Slots --------------------------------------
             "ext.panels.listRegistered" => Ok(self.list_registered_panels(cx)),
             "ext.panels.replace" => {
@@ -6527,115 +5753,62 @@ impl Controller {
                 "inspectorSections": self.active_inspector_section_slots(),
             })),
 
-            // ---- Control Styling, Liquid Glass & Component Mounts -----------
-            "ext.controls.inventory" => {
+            _ => {
                 let shell = self.shell_entity()?;
-                Ok(shell.read_with(cx, |editor, _| editor.control_plane().controls_inventory()))
+                let extra = self.extensions.owned_panel_ids();
+                let (out, keymap) = run_ext_editor_control_plane(&shell, operation, input, extra, cx)?;
+                if let Some(km) = keymap {
+                    self.persist_keymap_to_kernel(&km, cx);
+                }
+                if out.mutated {
+                    self.sync_shell_after_control_plane(&shell, cx);
+                }
+                if out.strings_changed {
+                    cx.refresh_windows();
+                }
+                Ok(out.value)
             }
-            "ext.controls.get" => {
-                let target = input.get("target").and_then(Value::as_str);
-                let shell = self.shell_entity()?;
-                Ok(shell.read_with(cx, |editor, _| editor.control_plane().controls_get(target)))
-            }
-            "ext.controls.set" => {
-                let target = req_str(input, "target")?;
-                let style = input.get("style").unwrap_or(input);
-                let shell = self.shell_entity()?;
-                let out = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    let res = plane.controls_set(target, style)?;
-                    editor.set_control_styles(plane.controls);
-                    cx.notify();
-                    Ok::<Value, String>(res)
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(out)
-            }
-            "ext.controls.setMany" => {
-                let map = input
-                    .get("styles")
-                    .or_else(|| input.get("map"))
-                    .unwrap_or(input);
-                let shell = self.shell_entity()?;
-                let out = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    let res = plane.controls_set_many(map)?;
-                    editor.set_control_styles(plane.controls);
-                    cx.notify();
-                    Ok::<Value, String>(res)
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(out)
-            }
-            "ext.controls.preset" => {
-                let name = input
-                    .get("name")
-                    .or_else(|| input.get("preset"))
-                    .or_else(|| input.get("id"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "Missing required string field: name".to_owned())?;
-                let shell = self.shell_entity()?;
-                let out = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    let res = plane.controls_preset(name)?;
-                    editor.set_control_styles(plane.controls);
-                    cx.notify();
-                    Ok::<Value, String>(res)
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(out)
-            }
-            "ext.controls.mount" => {
-                let target = req_str(input, "target")?;
-                let spec = input
-                    .get("spec")
-                    .or_else(|| input.get("component"))
-                    .ok_or_else(|| "Missing required field: spec".to_owned())?;
-                let mode = input.get("mode").and_then(Value::as_str);
-                let shell = self.shell_entity()?;
-                let out = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    let res = plane.controls_mount(target, spec, mode)?;
-                    editor.set_control_styles(plane.controls);
-                    cx.notify();
-                    Ok::<Value, String>(res)
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(out)
-            }
-            "ext.controls.unmount" => {
-                let target = req_str(input, "target")?;
-                let shell = self.shell_entity()?;
-                let out = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    let res = plane.controls_unmount(target)?;
-                    editor.set_control_styles(plane.controls);
-                    cx.notify();
-                    Ok::<Value, String>(res)
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(out)
-            }
-            "ext.controls.reset" => {
-                let target = input.get("target").and_then(Value::as_str);
-                let shell = self.shell_entity()?;
-                let out = shell.update(cx, |editor, cx| {
-                    let mut plane = editor.control_plane();
-                    let res = plane.controls_reset(target)?;
-                    editor.set_control_styles(plane.controls);
-                    cx.notify();
-                    Ok::<Value, String>(res)
-                })?;
-                self.sync_shell_after_control_plane(&shell, cx);
-                Ok(out)
-            }
-
-            _ => Err(format!("Native service unavailable: {operation}")),
         }
     }
+}
 
+pub(crate) fn dispatch_ext_editor_control_plane(
+    shell: &Entity<pm_shell::view::Editor>,
+    operation: &str,
+    input: &Value,
+    cx: &mut App,
+) -> Result<Value, String> {
+    run_ext_editor_control_plane(shell, operation, input, Vec::new(), cx).map(|(out, _)| out.value)
+}
+
+fn run_ext_editor_control_plane(
+    shell: &Entity<pm_shell::view::Editor>,
+    operation: &str,
+    input: &Value,
+    extra_openable_panels: Vec<String>,
+    cx: &mut App,
+) -> Result<(pm_shell::control_plane::ExecuteOutput, Option<pm_shell::keymap::Keymap>), String> {
+    if !pm_shell::control_plane::EditorControlPlane::handles_op(operation) {
+        return Err(format!("Native service unavailable: {operation}"));
+    }
+    shell.update(cx, |editor, cx| {
+        let mut plane = editor.control_plane();
+        let ctx = editor.execute_context(extra_openable_panels, cx);
+        let out = plane.execute(
+            operation,
+            input,
+            &ctx,
+            pm_shell::control_plane::HostProfile::EXTENSION,
+        )?;
+        let changed_km = out.keymap_changed.then(|| plane.keymap.clone());
+        if out.mutated {
+            editor.apply_control_plane(&plane, cx)?;
+        }
+        Ok((out, changed_km))
+    })
+}
+
+impl Controller {
     fn shell_entity(&self) -> Result<Entity<pm_shell::view::Editor>, String> {
         self.shell
             .as_ref()
@@ -6872,99 +6045,20 @@ pub(crate) fn ensure_mutable_panel(panel_id: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_toolbar_override(
     input: &Value,
 ) -> Result<pm_shell::control_plane::ToolbarOverride, String> {
-    let mut obj = input
-        .get("patch")
-        .unwrap_or(input)
-        .as_object()
-        .cloned()
-        .ok_or_else(|| "Toolbar override must be a JSON object".to_owned())?;
-    if let Some(v) = obj.remove("toolSegments") {
-        obj.entry("tool_segments").or_insert(v);
-    }
-    if let Some(v) = obj.remove("customItems") {
-        obj.entry("custom_items").or_insert(v);
-    }
-    if let Some(v) = obj.remove("displayMode") {
-        obj.entry("display_mode").or_insert(v);
-    }
-    let parsed: pm_shell::control_plane::ToolbarOverride =
-        serde_json::from_value(Value::Object(obj))
-            .map_err(|e| format!("Invalid toolbar override: {e}"))?;
-    if parsed
-        .hidden
-        .iter()
-        .any(|id| pm_builtins::is_protected_surface(id))
-    {
-        return Err("settings cannot be hidden in the toolbar".into());
-    }
-    parsed.validate()?;
-    Ok(parsed)
+    let mut plane = pm_shell::control_plane::EditorControlPlane::default();
+    plane.execute(
+        "ext.chrome.toolbar.set",
+        input,
+        &pm_shell::control_plane::ExecuteContext::default(),
+        pm_shell::control_plane::HostProfile::EXTENSION,
+    )?;
+    Ok(plane.chrome.toolbar)
 }
 
-fn req_str<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
-    input
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("Missing required string field: {key}"))
-}
-
-fn parse_scheme(raw: &str) -> Result<pm_design::Scheme, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "dark" => Ok(pm_design::Scheme::Dark),
-        "light" => Ok(pm_design::Scheme::Light),
-        _ => Err(format!("Invalid theme scheme: {raw}")),
-    }
-}
-
-fn parse_accessibility(raw: &str) -> Result<pm_design::Accessibility, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "standard" | "default" | "normal" => Ok(pm_design::Accessibility {
-            reduce_transparency: false,
-            increase_contrast: false,
-            reduce_motion: false,
-        }),
-        "highcontrast" | "high_contrast" | "high-contrast" => Ok(pm_design::Accessibility {
-            reduce_transparency: false,
-            increase_contrast: true,
-            reduce_motion: false,
-        }),
-        _ => Err(format!("Invalid theme accessibility: {raw}")),
-    }
-}
-
-fn parse_key_list(input: &Value) -> Result<Vec<String>, String> {
-    let keys = parse_key_list_optional(input);
-    if keys.is_empty() {
-        return Err("Missing key chord(s) in keys/key".into());
-    }
-    Ok(keys)
-}
-
-fn parse_key_list_optional(input: &Value) -> Vec<String> {
-    if let Some(arr) = input.get("keys").and_then(Value::as_array) {
-        arr.iter()
-            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
-            .collect()
-    } else if let Some(single) = input
-        .get("key")
-        .or_else(|| input.get("chord"))
-        .and_then(Value::as_str)
-    {
-        let trimmed = single.trim();
-        if trimmed.is_empty() {
-            vec![]
-        } else {
-            vec![trimmed.to_owned()]
-        }
-    } else {
-        vec![]
-    }
-}
 impl Controller {
     /// The highest zoom the display can show this composition at.
     pub(crate) fn zoom_limit(&self) -> f64 {

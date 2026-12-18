@@ -994,11 +994,29 @@ fn not_now_finishes_without_keychain_and_never_prompts_on_later_launch() {
         values: Vec::new(),
         fail: false,
     };
-    pm_first_launch::retry_secret_consent(&config, &mut access, |_| Ok(())).unwrap();
+    retry_in_attached_library(&config, &mut access);
     assert_eq!(access.reads, 1);
     assert_eq!(access.values.len(), 1);
     assert_eq!(source, files(&config.electron_profile));
 }
+fn retry_in_attached_library(
+    config: &pm_first_launch::Config,
+    access: &mut dyn SecretAccess,
+) -> pm_first_launch::SecretRetryOutcome {
+    let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+    let handle = actor.handle();
+    handle
+        .shell(pm_kernel::session::ShellCall::AttachLibrary {
+            profile: config.native_profile.clone(),
+            format: pm_kernel::persistence::DiskFormat::V1_2,
+            electron_profile: None,
+        })
+        .wait()
+        .unwrap()
+        .unwrap();
+    pm_first_launch::retry_secret_consent_in_library(config, &handle, access, |_| Ok(())).unwrap()
+}
+
 #[test]
 fn later_consent_reads_current_signout_and_keeps_old_ciphertext_archived() {
     let t = tempdir().unwrap();
@@ -1018,7 +1036,7 @@ fn later_consent_reads_current_signout_and_keeps_old_ciphertext_archived() {
         values: Vec::new(),
         fail: false,
     };
-    pm_first_launch::retry_secret_consent(&config, &mut access, |_| Ok(())).unwrap();
+    retry_in_attached_library(&config, &mut access);
     assert_eq!(access.reads, 0);
     assert!(access.values.is_empty());
     let old: Value = read(
@@ -1231,7 +1249,7 @@ fn declining_after_partial_secret_import_retains_receipts_and_retries_only_remai
     assert_eq!(state.imported_secrets.len(), 1);
     assert_eq!(state.secrets, SecretStep::Skipped);
     access.fail = false;
-    pm_first_launch::retry_secret_consent(&config, &mut access, |_| Ok(())).unwrap();
+    retry_in_attached_library(&config, &mut access);
     assert_eq!(access.ids.len(), 2);
     assert_eq!(access.reads, 2);
     assert_eq!(source, files(&config.electron_profile));

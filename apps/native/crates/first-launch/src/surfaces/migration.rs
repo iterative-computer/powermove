@@ -564,10 +564,3 @@ impl Report {
 pub fn about_native_files() -> View {
     View{surface:"N003",title:"Your original app still has everything from before.".into(),line:"Work you do in Powermove doesn’t move back to it. It can open a .pmv saved here only if it can read everything in the file. If it can’t, it refuses the file, and the file isn’t changed.".into(),status:None,buttons:vec![Button::new("ok","OK")],default:Some("ok")}
 }
-pub fn blocked_project_view(project: &str) -> View {
-    View{surface:"N003",title:format!("Media for “{project}” is missing."),line:"Powermove can’t open this copy until the media is found. The original project wasn’t changed.".into(),status:None,buttons:vec![Button::new("relink","Relink…"),Button::new("cancel","Cancel")],default:Some("relink")}
-}
-/// Offline and proxy-only inputs remain openable; only a blocked owner is gated.
-pub fn project_open_allowed(blocked_owner: bool) -> bool {
-    !blocked_owner
-}

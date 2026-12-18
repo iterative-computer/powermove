@@ -12,7 +12,7 @@
 //! before its extensions load) draw with the look an editor applied last
 //! ([`tokens`]), a copy derived from that one path.
 use pm_design::{
-    Accessibility, PatchError, Scheme, ThemeOverride, TokenSchemaEntry, Tokens,
+    Accessibility, PatchError, Scheme, ThemeOverride, Tokens,
     look::{Recipes, Scoped},
 };
 use serde_json::Value;
@@ -175,119 +175,29 @@ pub fn patch(tokens: &Value) -> Result<Patch, String> {
         .collect()
 }
 
-/// Makes `patch` the current theme override for both schemes. A patch that
-/// pm-design rejects changes nothing (the previous theme stays).
-pub fn set(patch: Patch) -> Result<(), PatchError> {
-    set_schemes(patch.clone(), patch)
-}
-
-/// Makes `dark` and `light` the current theme override, each used by windows
-/// in that appearance, so switching appearance needs no new theme.
-pub fn set_schemes(dark: Patch, light: Patch) -> Result<(), PatchError> {
-    for (scheme, patch) in [(Scheme::Dark, &dark), (Scheme::Light, &light)] {
-        Tokens::new(scheme, Accessibility::default())
-            .apply_patch(patch.iter().map(|(k, v)| (k.as_str(), *v)))?;
-    }
-    let mut synced = OVERRIDE.with(|o| o.borrow().clone());
-    synced.dark_tokens = dark
-        .iter()
-        .map(|(k, v)| (k.clone(), Tokens::format_token_value(k, *v)))
-        .collect();
-    synced.light_tokens = light
-        .iter()
-        .map(|(k, v)| (k.clone(), Tokens::format_token_value(k, *v)))
-        .collect();
-    THEME.with(|t| *t.borrow_mut() = [dark, light]);
-    OVERRIDE.with(|o| *o.borrow_mut() = synced);
-    Ok(())
-}
-
-/// Clears the runtime theme override (pm-design / Look defaults).
-pub fn clear() {
-    THEME.with(|t| *t.borrow_mut() = [Vec::new(), Vec::new()]);
-    OVERRIDE.with(|o| *o.borrow_mut() = ThemeOverride::default());
-}
-
 /// Returns the active [`ThemeOverride`] for this thread.
 pub fn current_override() -> ThemeOverride {
     OVERRIDE.with(|o| o.borrow().clone())
 }
 
-/// Replaces the active [`ThemeOverride`] atomically, validating all tokens first.
-pub fn set_override(override_state: ThemeOverride) -> Result<(), PatchError> {
+/// Validates a [`ThemeOverride`] without mutating thread-local state and
+/// returns its resolved `[dark, light]` token patches.
+pub fn validate_override(override_state: &ThemeOverride) -> Result<[Patch; 2], PatchError> {
     let dark = override_state.to_patch(Scheme::Dark)?;
     let light = override_state.to_patch(Scheme::Light)?;
     for (scheme, patch) in [(Scheme::Dark, &dark), (Scheme::Light, &light)] {
         Tokens::new(scheme, Accessibility::default())
             .apply_patch(patch.iter().map(|(k, v)| (k.as_str(), *v)))?;
     }
-    THEME.with(|t| *t.borrow_mut() = [dark, light]);
+    Ok([dark, light])
+}
+
+/// Replaces the active [`ThemeOverride`] atomically, validating all tokens first.
+pub fn set_override(override_state: ThemeOverride) -> Result<(), PatchError> {
+    let patches = validate_override(&override_state)?;
+    THEME.with(|t| *t.borrow_mut() = patches);
     OVERRIDE.with(|o| *o.borrow_mut() = override_state);
     Ok(())
-}
-
-/// Patches token overrides atomically and updates the live thread theme.
-pub fn patch_tokens<K, V>(
-    scheme: Option<Scheme>,
-    entries: impl IntoIterator<Item = (K, V)>,
-) -> Result<ThemeOverride, PatchError>
-where
-    K: Into<String>,
-    V: Into<String>,
-{
-    let mut next = current_override();
-    next.patch_tokens(scheme, entries)?;
-    set_override(next.clone())?;
-    Ok(next)
-}
-
-/// Patches numeric token overrides atomically and updates the live thread theme.
-pub fn patch_numeric<'a>(
-    scheme: Option<Scheme>,
-    entries: impl IntoIterator<Item = (&'a str, f64)>,
-) -> Result<ThemeOverride, PatchError> {
-    let mut next = current_override();
-    next.patch_numeric(scheme, entries)?;
-    set_override(next.clone())?;
-    Ok(next)
-}
-
-/// Sets the theme mode (`"system"`, `"light"`, `"dark"`, or `None`).
-pub fn set_mode(mode: Option<&str>) -> Result<ThemeOverride, PatchError> {
-    let mut next = current_override();
-    next.set_mode(mode)?;
-    set_override(next.clone())?;
-    Ok(next)
-}
-
-/// Sets or clears custom CSS on the active theme override.
-pub fn set_custom_css(css: Option<String>) -> ThemeOverride {
-    let mut next = current_override();
-    next.set_custom_css(css);
-    OVERRIDE.with(|o| *o.borrow_mut() = next.clone());
-    next
-}
-
-/// Resets specific token keys or all theme overrides when `keys` is `None`.
-pub fn reset_tokens(keys: Option<&[String]>) -> ThemeOverride {
-    let mut next = current_override();
-    next.reset_tokens(keys);
-    let _ = set_override(next.clone());
-    next
-}
-
-/// Applies a named theme preset (`"powermove"`, `"after-effects"`, `"premiere-pro"`, `"davinci-resolve"`).
-pub fn apply_preset(id: &str) -> Result<ThemeOverride, PatchError> {
-    let preset = ThemeOverride::preset(id)
-        .ok_or_else(|| PatchError(format!("unknown theme preset: {id}")))?;
-    set_override(preset.clone())?;
-    Ok(preset)
-}
-
-/// Lists all patchable tokens along with their current effective values.
-pub fn schema(scheme: Scheme, accessibility: Accessibility) -> Vec<TokenSchemaEntry> {
-    let resolved = tokens(scheme, accessibility);
-    resolved.schema()
 }
 
 /// Records the look an editor window just applied, for windows that are
@@ -330,6 +240,23 @@ fn still(motion: &mut pm_design::Motion) {
     motion.menu_fade = 0.001;
 }
 
+/// Pure token resolution for `look` + `override_state` without reading thread-local state.
+pub fn tokens_for_override(
+    look: &Look,
+    override_state: &ThemeOverride,
+    fallback: Scheme,
+    accessibility: Accessibility,
+) -> Tokens {
+    let scheme = override_state.effective_scheme(fallback);
+    let mut t = look.tokens(scheme, accessibility);
+    if let Ok(patch) = override_state.to_patch(scheme)
+        && !patch.is_empty()
+    {
+        let _ = t.apply_patch(patch.iter().map(|(k, v)| (k.as_str(), *v)));
+    }
+    hold_still(t)
+}
+
 /// Tokens for `look` using the active override's `mode` (`"dark"`/`"light"`),
 /// falling back to `fallback` when `mode` is unset or `"system"`, with any
 /// runtime token overrides layered on top.
@@ -340,13 +267,6 @@ pub fn effective_tokens_for_look(
 ) -> Tokens {
     let scheme = current_override().effective_scheme(fallback);
     apply_runtime_override(look.tokens(scheme, accessibility), scheme)
-}
-
-/// Tokens resolved using the active override's `mode` (`"dark"`/`"light"`),
-/// falling back to `fallback` when `mode` is unset or `"system"`.
-pub fn effective_tokens(fallback: Scheme, accessibility: Accessibility) -> Tokens {
-    let scheme = current_override().effective_scheme(fallback);
-    tokens(scheme, accessibility)
 }
 
 /// The current tokens as the theme pipeline's `environment.nativeTokens`

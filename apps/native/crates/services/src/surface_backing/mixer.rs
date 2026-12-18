@@ -243,14 +243,6 @@ impl LevelGesture {
         level_command(self.strip.as_ref(), gain, self.at)
     }
 }
-pub trait MixerHost {
-    /// Real kernel gesture lease; dispatch retunes live voices; commit is one
-    /// Undo entry, cancel rolls back selectively. Validate the session inside actor.
-    fn begin(&mut self, gesture: &LevelGesture) -> Result<()>;
-    fn dispatch(&mut self, gesture: &LevelGesture, command: Value) -> Result<()>;
-    fn finish(&mut self, gesture: &LevelGesture, commit: bool) -> Result<()>;
-    fn monitor_solo(&mut self, ids: &BTreeSet<String>) -> Result<()>;
-}
 #[derive(Default)]
 pub struct Listening {
     pub solo: BTreeSet<String>,

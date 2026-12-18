@@ -143,6 +143,7 @@ fn every_keymap_and_menu_command_has_an_owner(_: &mut TestAppContext) {
     let vector_panels = include_str!("vector_panels.rs");
     let known = |name: &str| {
         route(name, &[]).is_some()
+            || crate::viewer2::command_action(name).is_some()
             || UNAVAILABLE.contains(&name)
             || [session, view, native, surfaces, keyframes, vector_panels]
                 .iter()

@@ -4067,7 +4067,6 @@ const LIST_ROWS_SHOWN: usize = 4;
 /// The agent request card's inset from the stage's other half, at its sides
 /// and at its top and bottom.
 const REQUEST_INSET: f32 = 28.;
-const REQUEST_TOP: f32 = 48.;
 /// A floating window's shadow on the stage: the warm field's long drop,
 /// then a tight contact shadow.
 fn window_shadow() -> Vec<BoxShadow> {

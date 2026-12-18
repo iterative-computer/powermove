@@ -448,11 +448,6 @@ const BUILD_ROW: f32 = 32.;
 const BUILD_HEADER: f32 = 42.;
 const BUILD_INSET: f32 = 16.;
 
-fn slot_surface(t: &pm_design::Tokens, build: Option<&panel_build::State>) -> u32 {
-    let _ = build;
-    t.colors.panel
-}
-
 fn ground(t: &pm_design::Tokens, _build: Option<&panel_build::State>) -> Div {
     div()
         .absolute()

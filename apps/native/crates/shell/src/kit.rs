@@ -1259,21 +1259,6 @@ impl Kit {
             .rounded(px(t.radius.nested(outer_radius, t.space.xs)))
             .bg(highlight)
     }
-    /// A section heading in a menu: the caption role in the muted ink, at
-    /// the rows' text inset.
-    pub fn menu_heading(&self, label: impl Into<SharedString>) -> Div {
-        let t = &self.t;
-        div()
-            .flex()
-            .flex_none()
-            .items_end()
-            .h(px(t.metrics.row - t.space.xs))
-            .px(px(t.space.sm))
-            .pb(px(t.space.xs))
-            .text_role(t, Text::Caption)
-            .text_color(rgb(t.colors.muted))
-            .child(label.into())
-    }
     /// A menu row: 28 pt, concentric in the menu (`lg − xs`). It draws no
     /// highlight of its own: the menu's [`Kit::menu_light`] is lit behind
     /// the row the pointer or the keyboard is on. `checked` reserves the
@@ -1750,20 +1735,6 @@ pub struct SliderSpecRange {
 }
 
 impl Kit {
-    /// Renders a sanctioned [`UiComponentSpec`] tree into GPUI elements,
-    /// enforcing protected target/command rules, resolving `spec.style` over
-    /// `self.controls`, reading live values from `state` via `state_key`, and
-    /// dispatching commands through `on_command`.
-    pub fn render_component(
-        &self,
-        spec: &UiComponentSpec,
-        state: &serde_json::Value,
-        on_command: &Rc<dyn Fn(String, Option<serde_json::Value>)>,
-    ) -> AnyElement {
-        let interaction = ComponentInteraction::command_only(on_command.clone());
-        self.render_component_node(spec, state, &interaction, 1)
-    }
-
     /// Renders a sanctioned [`UiComponentSpec`] tree with interactive live
     /// state and focus callbacks.
     pub fn render_component_interactive(

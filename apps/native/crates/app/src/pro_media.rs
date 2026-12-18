@@ -2540,13 +2540,6 @@ fn preview_priorities(snapshot: &pm_kernel::Snapshot, time: f64) -> HashMap<Stri
     priorities
 }
 
-#[path = "cold_playback_bench.rs"]
-mod cold_playback_bench;
-
-pub(crate) fn cold_playback_bench() -> anyhow::Result<()> {
-    cold_playback_bench::run()
-}
-
 impl crate::session::Controller {
     /// Settings › Media, as this Mac keeps it.
     pub(crate) fn pro_media_preferences(&self) -> Preferences {
