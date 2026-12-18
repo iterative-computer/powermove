@@ -1,4 +1,4 @@
-import { accessibility, nativeExample } from "../../../eval/native-wire";
+import { nativeExample } from "../../../eval/native-wire";
 import { expect } from "bun:test";
 import {
   createRoot,
@@ -61,20 +61,6 @@ export async function event(
     detail,
   );
 }
-/** The accessibility facts the snapshots record. */
-export const ax = (report: any) =>
-  accessibility(
-    report,
-    "id",
-    "role",
-    "label",
-    "value",
-    "selected",
-    "disabled",
-    "rowCount",
-    "multiselectable",
-    "actions",
-  );
 export function find(root: SurfaceRoot, label: string) {
   return root.inspect().nodes.find((n) => n.props.label === label)!;
 }
@@ -84,27 +70,6 @@ export function card(root: SurfaceRoot, id: string) {
     .nodes.find(
       (n) => (n.props.attr as { item?: { Asset: string } })?.item?.Asset === id,
     )!;
-}
-export function treeSnapshot(
-  nodes: Record<
-    string,
-    {
-      id: number;
-      type: string;
-      props: object;
-      children: number[];
-      text: string;
-    }
-  >,
-) {
-  const build = (id: number): unknown => {
-    const n = nodes[id];
-    return [n.type, n.props, n.text, n.children.map(build)];
-  };
-  // Preact's useId counter is process-global. Normalize only generated IDs.
-  return JSON.parse(
-    JSON.stringify(build(0)).replace(/:P[0-9a-z]+:/gi, ":AUTO:"),
-  );
 }
 export async function model(
   project: unknown,

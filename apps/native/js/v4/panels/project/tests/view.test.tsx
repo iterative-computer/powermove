@@ -1,104 +1,176 @@
 import { expect, test } from "bun:test";
 import { replay } from "../../../eval/native-wire";
+import { read } from "../../../test/reader";
 import { ProjectView, type ProjectViewProps } from "../index";
 import { asset, comp, folder, projection } from "./fixtures";
 import {
-  ax,
   card,
   event,
   find,
   layout,
   native,
   recorder,
-  treeSnapshot,
 } from "./helpers";
 import { accessibleName, meta, status } from "../presentation";
 import type { Input, Projection } from "../contract";
 
-const selected = asset();
-selected.selected = true;
-const focused = asset();
-focused.focused = true;
 const multi = [asset("a"), asset("b")].map((r) => ({ ...r, selected: true }));
-const inFolder = projection([]);
-inFolder.folder = "f";
-inFolder.crumbs = [{ id: "f", name: "Shots", parent: null, items: 0 }];
-const dropping = projection([folder(), asset()]);
-dropping.external_drag = true;
-const folderDrop = projection([folder()]);
-folderDrop.drop_target = { folder: "f" };
-const rename = projection([folder()]);
-rename.renaming = { Folder: "f" };
-const drag = projection([selected]);
-drag.drag = {
-  primary: { Asset: "a" },
-  assets: ["a"],
-  name: "a.mov",
-  kind: "video",
-  duration: 12,
-  copy_to_timeline: true,
-  move_to_bin: true,
-};
 const huge = projection(Array.from({ length: 12 }, (_, i) => asset(`a${i}`)));
 huge.page.total = 60_000;
 huge.page.next = 12;
-const cases: [string, Projection | null, Partial<ProjectViewProps>?][] = [
-  ...(["Synced", "Syncing", "NotFound"] as const).flatMap((sync) => {
-    const row = folder();
-    if ("Folder" in row.data) {
-      row.data.Folder.link = { path: "/synthetic/Finder" };
-      row.data.Folder.sync = sync;
-    }
-    const grid = projection([row]);
-    const list = projection([row]);
-    return [
-      [`linked-${sync}-grid`, grid, { viewMode: "grid" }],
-      [`linked-${sync}-list`, list, { viewMode: "list" }],
-    ] as [string, Projection, Partial<ProjectViewProps>][];
-  }),
-  ["no-project", null],
-  ["empty-project", projection()],
-  ["empty-folder", inFolder],
-  ["restoring-before-delay", projection(), { restoring: true }],
+async function show(
+  view: Projection | null,
+  extra: Partial<ProjectViewProps> = {},
+) {
+  const { root, commits } = recorder();
+  await root.render(
+    <ProjectView
+      view={view}
+      input={() => {}}
+      menu={() => {}}
+      page={() => {}}
+      native={native}
+      layout={layout}
+      {...extra}
+    />,
+  );
+  const reading = read(commits);
+  const { nodes } = root.inspect();
+  await root.dispose();
+  return { ...reading, nodes };
+}
+/** The panel around its items: the same in every state with a project. */
+const HEADER = [
+  'Group "Project"',
+  'Button "Search Media" off',
+  'Button "Add"',
+  'List "Project media"',
+];
+const A = "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes";
+const DETAIL = "MOV · 1920×1080 · 0:12 · 48 MB";
+const item = (name: string, ...rest: string[]) => [
+  `GenericContainer ${name}`,
+  ...rest,
+];
+
+test.each<[string, Projection, string[], Partial<ProjectViewProps>?]>([
   [
-    "restoring-after-delay",
-    projection(),
-    { restoring: true, restoringEmptyAfterDelay: true },
+    "a video",
+    projection([asset()]),
+    item(`"${A}"`, '"0:12"', '"a.mov"', `"${DETAIL}"`),
   ],
-  ["loading-cards", projection([asset("a", "Loading")])],
-  ["importing-cards", projection([asset(), asset("b", "Loading")])],
-  ["selected", projection([selected])],
-  ["focus", projection([focused])],
-  ["multi-select", projection(multi)],
-  ["disabled-composition", projection([{ ...comp(), focused: true }])],
-  ["offline", projection([asset("a", "Offline")])],
   [
-    "unavailable",
-    projection([asset("a", { Failed: "Synthetic decode failure" })]),
+    "two selected videos, with what can be done to both",
+    projection(multi),
+    [
+      ...item(`"${A}, selected" selected`, '"0:12"', '"a.mov"', `"${DETAIL}"`),
+      ...item(
+        `"${A.replace("a.mov", "b.mov")}, selected" selected`,
+        '"0:12"',
+        '"b.mov"',
+        `"${DETAIL}"`,
+      ),
+      'Group "2 selected"',
+      'Button "Delete selected media" (Delete Selected Media…)',
+    ],
   ],
-  ["unknown-original", projection([asset("a", "Unknown")])],
   [
-    "unknown-after-delay",
+    "the card the keyboard is on offers its actions",
+    projection([{ ...asset(), focused: true }]),
+    item(
+      `"${A}"`,
+      'Button "Show in Finder"',
+      'Button "Add Layer from Asset"',
+      'Button "Delete Media"',
+      '"a.mov"',
+      `"${DETAIL}"`,
+    ),
+  ],
+  [
+    "the open composition cannot be added to itself or deleted",
+    projection([{ ...comp(), focused: true }]),
+    item(
+      '"Launch Film, composition, 1920 by 1080, 20 seconds, open in the timeline"',
+      'GenericContainer "Open in the timeline"',
+      'Button "Add Composition to Timeline" disabled',
+      'Button "Delete Composition…" disabled',
+      '"Launch Film"',
+      '"1920×1080 · 30 fps · 0:20"',
+    ),
+  ],
+  [
+    "a video still loading",
+    projection([asset("a", "Loading")]),
+    item(`"${A}, loading"`, '"Loading…"', '"a.mov"', '"Loading media…"'),
+  ],
+  [
+    "an import beside ready media",
+    projection([asset(), asset("b", "Loading")]),
+    [
+      ...item(`"${A}"`, '"0:12"', '"a.mov"', `"${DETAIL}"`),
+      ...item(
+        `"${A.replace("a.mov", "b.mov")}, loading"`,
+        '"Loading…"',
+        '"b.mov"',
+        '"Loading media…"',
+      ),
+    ],
+  ],
+  [
+    "an original not yet checked reads as ready",
     projection([asset("a", "Unknown")]),
+    item(`"${A}"`, '"0:12"', '"a.mov"', `"${DETAIL}"`),
+  ],
+  [
+    "and as loading once checking takes long",
+    projection([asset("a", "Unknown")]),
+    item(`"${A}"`, '"Loading…"', '"a.mov"', '"Loading media…"'),
     { unknownLoading: new Set(["a"]) },
   ],
   [
-    "transport-error",
-    projection([{ ...asset(), focused: true }]),
-    { transportFailed: true, errorSequence: 1 },
+    "offline media says where it was",
+    projection([asset("a", "Offline")]),
+    item(
+      `"${A}, offline"`,
+      '"Missing"',
+      '"a.mov"',
+      '"Missing · /synthetic/a.mov"',
+    ),
   ],
   [
-    "changed-source",
+    "media that will not decode says why",
+    projection([asset("a", { Failed: "Synthetic decode failure" })]),
+    item(
+      `"${A}"`,
+      '"Media unavailable"',
+      '"a.mov"',
+      '"Couldn’t load · Synthetic decode failure"',
+    ),
+  ],
+  [
+    "media whose file changed",
     projection([asset("a", { Changed: { source: "/synthetic/changed.mov" } })]),
+    item(
+      `"${A}, changed"`,
+      '"0:12"',
+      '"a.mov"',
+      '"Changed · /synthetic/changed.mov"',
+    ),
   ],
   [
-    "cloud-stored",
+    "media kept in the cloud",
     projection([
       asset("a", { Cloud: { provider: "Fixture", download: "Stored" } }),
     ]),
+    item(
+      `"${A}, in cloud"`,
+      '"In cloud"',
+      '"a.mov"',
+      '"Stored in Fixture · /synthetic/a.mov"',
+    ),
   ],
   [
-    "cloud-downloading",
+    "media coming down from the cloud cannot be asked for again",
     projection([
       {
         ...asset("a", {
@@ -107,9 +179,17 @@ const cases: [string, Projection | null, Partial<ProjectViewProps>?][] = [
         focused: true,
       },
     ]),
+    item(
+      `"${A}, in cloud"`,
+      '"Downloading…"',
+      'Button "Download from Cloud" disabled',
+      'Button "Delete Media"',
+      '"a.mov"',
+      '"Downloading from Fixture…"',
+    ),
   ],
   [
-    "cloud-error",
+    "a download that failed says why",
     projection([
       asset("a", {
         Cloud: {
@@ -118,76 +198,161 @@ const cases: [string, Projection | null, Partial<ProjectViewProps>?][] = [
         },
       }),
     ]),
+    item(
+      `"${A}, in cloud"`,
+      '"In cloud"',
+      '"a.mov"',
+      '"Download failed · Synthetic failure"',
+    ),
   ],
-  ["drag-source", drag],
-  ["external-drop", dropping],
-  ["folder-drop", folderDrop],
-  ["rename", rename],
-  ["60000-items", huge],
-];
-for (const [state, view, extra] of cases)
-  test(`${state}: op tree, real validator and AX projection`, async () => {
-    const { root, commits } = recorder();
-    await root.render(
-      <ProjectView
-        view={view}
-        input={() => {}}
-        menu={() => {}}
-        page={() => {}}
-        native={native}
-        layout={layout}
-        {...extra}
-      />,
-    );
-    const reports = replay(commits);
-    for (const report of reports) {
-      expect(report.accepted).toBe(true);
-      expect(report.diagnostics).toEqual([]);
-      expect(report.wireDiagnostics).toEqual([]);
+  [
+    "files dragged over the panel",
+    { ...projection([folder(), asset()]), external_drag: true },
+    [
+      ...item('"Shots, folder, 4 items"', '"Shots"', '"4 items"'),
+      ...item(`"${A}"`, '"0:12"', '"a.mov"', `"${DETAIL}"`),
+      'Group "Add to Project Media"',
+      '"Drops here don’t touch the timeline."',
+    ],
+  ],
+  [
+    "a folder being renamed",
+    { ...projection([folder()]), renaming: { Folder: "f" } },
+    item(
+      '"Shots, folder, 4 items"',
+      'TextInput "Shots" = "Shots"',
+      '"4 items"',
+    ),
+  ],
+  [
+    "an empty project",
+    projection(),
+    ['Group "Add media"', '"Drag files here or import from your computer."'],
+  ],
+  ["a project being restored", projection(), [], { restoring: true }],
+  [
+    "a project slow to restore",
+    projection(),
+    ['"Loading media…"'],
+    { restoring: true, restoringEmptyAfterDelay: true },
+  ],
+])("%s", async (_, view, items, extra) => {
+  expect((await show(view, extra)).lines).toEqual([...HEADER, ...items]);
+});
+
+test("linked folders say how their link stands, in both views", async () => {
+  const link =
+    "(Linked to /synthetic/Finder. Changes in Finder appear here. Renaming it here doesn't rename the folder on disk.)";
+  for (const [sync, viewMode, says] of [
+    ["Synced", "grid", "4 items"],
+    ["Synced", "list", "4"],
+    ["Syncing", "grid", "Syncing…"],
+    ["Syncing", "list", "Syncing…"],
+    ["NotFound", "grid", "Folder not found"],
+    ["NotFound", "list", "Folder not found"],
+  ] as const) {
+    const row = folder();
+    if ("Folder" in row.data) {
+      row.data.Folder.link = { path: "/synthetic/Finder" };
+      row.data.Folder.sync = sync;
     }
-    const report = reports.at(-1)!;
-    if (state.startsWith("linked-Syncing")) {
-      expect(
-        Object.values(report.nodes).some(
-          // The quiet line says it (no glyph: lists are quiet text).
-          (node: any) =>
-            node.text === "Syncing…" ||
-            node.props?.text === "Syncing…" ||
-            node.props?.label === "Syncing…",
-        ),
-      ).toBe(true);
-    }
-    expect({
-      tree: treeSnapshot(report.nodes),
-      ax: ax(report),
-      focusOrder: report.focusOrder,
-    }).toMatchSnapshot();
-    expect(report.accessibility.length).toBe(Object.keys(report.nodes).length);
-    const grid = report.accessibility.find(
-      (n: any) => n.label === "Project media",
-    );
-    expect(grid.role).toBe("List");
-    if (view) {
-      const cards = root
-        .inspect()
-        .nodes.filter((n) => (n.props.attr as any)?.item);
-      expect(cards.length).toBe(view.page.rows.length);
-      expect(find(root, "Project media").props.attr).toEqual({
-        rowCount: view.page.total,
-        multiselectable: true,
-      });
-    }
-    if (state === "transport-error")
-      expect(find(root, "Add").props.disabled).toBe(true);
-    if (state === "60000-items") {
-      expect(Object.keys(report.nodes).length).toBeLessThan(200);
-      expect(find(root, "Project media").props.attr).toEqual({
-        rowCount: 60_000,
-        multiselectable: true,
-      });
-    }
-    await root.dispose();
+    expect((await show(projection([row]), { viewMode })).lines).toEqual([
+      ...HEADER,
+      ...item(`"Shots, folder, 4 items" ${link}`, '"Shots"', `"${says}"`),
+    ]);
+  }
+});
+
+test("without a project nothing can be searched or added", async () => {
+  const { lines, tabStops } = await show(null);
+  expect(lines).toEqual([
+    'Group "Project"',
+    'Button "Search Media" off disabled',
+    'Button "Add" disabled',
+    'List "Project media"',
+    'Group "No Project"',
+    '"Open a project to see its media."',
+  ]);
+  expect(tabStops).toEqual(["Project media"]);
+});
+
+test("an empty folder shows the way back", async () => {
+  const view = projection([]);
+  view.folder = "f";
+  view.crumbs = [{ id: "f", name: "Shots", parent: null, items: 0 }];
+  expect((await show(view)).lines).toEqual([
+    ...HEADER.slice(0, 3),
+    'GenericContainer "Folder path"',
+    'Button "Media"',
+    '" / "',
+    'Button "Shots" = "current location"',
+    'List "Project media"',
+    'Group "This folder is empty"',
+    '"Drag media or files here."',
+  ]);
+});
+
+test("when the panel stops hearing from the host, it says so and locks changes", async () => {
+  const { lines } = await show(projection([{ ...asset(), focused: true }]), {
+    transportFailed: true,
+    errorSequence: 1,
   });
+  expect(lines).toEqual([
+    'Group "Project"',
+    'Button "Search Media" off',
+    'Button "Add" disabled',
+    'Status "Error"',
+    '"Project media isn’t updating right now."',
+    'List "Project media"',
+    ...item(
+      `"${A}"`,
+      'Button "Show in Finder" disabled',
+      'Button "Add Layer from Asset" disabled',
+      'Button "Delete Media" disabled',
+      '"a.mov"',
+      `"${DETAIL}"`,
+    ),
+  ]);
+});
+
+test("the dragged card and the folder under it are marked for the native drag", async () => {
+  const drag: Projection = {
+    ...projection([{ ...asset(), selected: true }]),
+    drag: {
+      primary: { Asset: "a" },
+      assets: ["a"],
+      name: "a.mov",
+      kind: "video",
+      duration: 12,
+      copy_to_timeline: true,
+      move_to_bin: true,
+    },
+  };
+  const state = async (view: Projection) =>
+    (await show(view)).nodes.find((n) => (n.props.attr as any)?.item)!.props
+      .state;
+  expect(await state(drag)).toMatchObject({ dragging: true });
+  expect(await state({ ...drag, drag: null })).toMatchObject({
+    dragging: false,
+  });
+  const onto = { ...projection([folder()]), drop_target: { folder: "f" } };
+  expect(await state(onto)).toMatchObject({ dropTarget: true });
+  expect(await state({ ...onto, drop_target: null })).toMatchObject({
+    dropTarget: false,
+  });
+});
+
+test("60,000 items draw one page, and the list knows its full length", async () => {
+  const { lines, nodes } = await show(huge);
+  expect(lines.filter((l) => /^"a\d+\.mov"$/.test(l))).toEqual(
+    Array.from({ length: 12 }, (_, i) => `"a${i}.mov"`),
+  );
+  expect(nodes.length).toBeLessThan(200);
+  expect(
+    nodes.find((n) => n.props.label === "Project media")!.props.attr,
+  ).toEqual({ rowCount: 60_000, multiselectable: true });
+});
+
 test("hover actions appear, never become Tab stops and disappear during a drag", async () => {
   const { root, commits } = recorder();
   let view = projection([asset()]);
@@ -205,15 +370,31 @@ test("hover actions appear, never become Tab stops and disappear during a drag",
   await render();
   expect(find(root, "Show in Finder")).toBeUndefined();
   await event(root, card(root, "a").id, "pointermove");
-  const reports = replay(commits);
-  const report = reports.at(-1)!;
-  expect(find(root, "Show in Finder").props.tabIndex).toBe(-1);
-  expect({
-    tree: treeSnapshot(report.nodes),
-    ax: ax(report),
-    focusOrder: report.focusOrder,
-  }).toMatchSnapshot("hover");
-  view = { ...view, drag: drag.drag };
+  const hovered = read(commits);
+  expect(hovered.lines).toEqual([
+    ...HEADER,
+    ...item(
+      `"${A}"`,
+      'Button "Show in Finder"',
+      'Button "Add Layer from Asset"',
+      'Button "Delete Media"',
+      '"a.mov"',
+      `"${DETAIL}"`,
+    ),
+  ]);
+  expect(hovered.tabStops).toEqual(["Search Media", "Add", "Project media"]);
+  view = {
+    ...view,
+    drag: {
+      primary: { Asset: "a" },
+      assets: ["a"],
+      name: "a.mov",
+      kind: "video",
+      duration: 12,
+      copy_to_timeline: true,
+      move_to_bin: true,
+    },
+  };
   await render();
   expect(find(root, "Show in Finder")).toBeUndefined();
   await root.dispose();
@@ -242,13 +423,18 @@ test("search Escape clears, then closes; no-results copy uses exact query", asyn
   expect(inputs.at(-1)).toEqual({
     Filter: { query: "not here", kind: null, missing_only: false, proxy: null },
   });
-  view = projection();
+  view = { ...projection(), query: "not here" };
   await render();
-  const report = replay(commits).at(-1)!;
-  expect({
-    tree: treeSnapshot(report.nodes),
-    ax: ax(report),
-  }).toMatchSnapshot("no search results");
+  // Typed text stays in the native field; the panel never sends it back.
+  expect(find(root, "Search media").props.value).toBe("not here");
+  expect(read(commits).lines).toEqual([
+    'Group "Project"',
+    'Button "Search Media" on',
+    'Button "Add"',
+    'TextInput "Search media" = ""',
+    'List "Project media"',
+    '"No media matches “not here”"',
+  ]);
   await event(root, find(root, "Search media").id, "keydown", {
     key: "Escape",
   });
@@ -322,7 +508,9 @@ test("exact asset, composition and folder spoken values", () => {
     "Launch Film, composition, 1920 by 1080, 20 seconds, open in the timeline",
   );
   expect(accessibleName(folder())).toBe("Shots, folder, 4 items");
-  expect(accessibleName(selected)).toEndWith(", selected");
+  expect(accessibleName({ ...asset(), selected: true })).toEndWith(
+    ", selected",
+  );
   expect(meta(asset())).toBe("MOV · 1920×1080 · 0:12 · 48 MB");
   // A still shows no running time, as its tile's badge.
   const still = asset("s");
