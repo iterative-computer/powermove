@@ -159,7 +159,6 @@ fn fails(c: &Case, task: &str, what: &str) {
     assert!(!bad.is_empty(), "{task}: {what} passed: {v:#?}");
 }
 
-// ---------------------------------------------------------------- cuts
 
 const TAKES: [(&str, [u8; 3]); 5] = [
     ("take-1", [198, 59, 59]),
@@ -287,7 +286,6 @@ fn cut_tighten_takes() {
     );
 }
 
-// ---------------------------------------------------------------- grades
 
 fn ramp(x: u32) -> f64 {
     20.0 + 210.0 * x as f64 / (W - 1) as f64
@@ -377,7 +375,6 @@ fn grade_match_reference() {
     );
 }
 
-// ---------------------------------------------------------------- effects
 
 /// A dusk-like plate: a sky gradient, a sun, a paved ground of 4-pixel
 /// squares, and an irregular white title block (letter strokes).
@@ -628,7 +625,6 @@ fn new_effect_halftone() {
     );
 }
 
-// ---------------------------------------------------------------- transitions
 
 const DAWN: [u8; 3] = [232, 116, 59];
 const DUSK: [u8; 3] = [31, 138, 138];
@@ -775,7 +771,6 @@ fn transition_iris() {
     fails(&transition_case("iris.transition", 1.0, &wipe), t, "a wipe");
 }
 
-// ---------------------------------------------------------------- panels
 
 fn panel_case(project: &str, panel: &str, probes: Vec<ProbeObservation>) -> Case {
     let mut c = Case::new(fixture(project));
@@ -1038,7 +1033,6 @@ fn tool_lower_third_kit() {
     );
 }
 
-// ---------------------------------------------------------------- fixes
 
 #[test]
 fn fix_softglow_compile() {
@@ -1165,7 +1159,6 @@ fn fix_mono_negative() {
     fails(&case(&chart, 0.0), t, "amount zero");
 }
 
-// ---------------------------------------------------------------- restyles
 
 fn theme_case(tokens: &[(&str, &str)]) -> Case {
     let mut c = Case::new(fixture("promo.pmv"));

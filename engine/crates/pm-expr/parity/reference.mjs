@@ -83,7 +83,6 @@ function runCases(casesPath, outPath) {
   writeFileSync(outPath, out.join('\n') + '\n');
 }
 
-// ── math sweep ─────────────────────────────────────────────────────────────
 
 function runMath(outDir, count, seed) {
   const random = compileExpression('random(value)');

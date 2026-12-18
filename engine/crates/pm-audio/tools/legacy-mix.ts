@@ -42,7 +42,6 @@ const DEFAULT_ROOT = path.join(os.homedir(), 'Library/Application Support/Powerm
 
 interface AudioProject { name: string; doc: Doc; notes: string; after?: string; clicks?: Array<{ media: string; frames: number[]; fps: [number, number]; from: number; trim: number; rate: number }> }
 
-// ── media ────────────────────────────────────────────────────────────────
 
 /** A WAV (WAVE_FORMAT_EXTENSIBLE, 32-bit float) from planar channels. */
 function wav(rate: number, channels: Float32Array[], mask: number): Uint8Array {
@@ -164,7 +163,6 @@ function generateMedia(dir: string): Record<string, string> {
   return out;
 }
 
-// ── projects ─────────────────────────────────────────────────────────────
 
 function audioLayer(b: Builder, media: string, d: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) {
   return b.layer('audio', { name: media, d: { asset: ref(media), gain: 1, trim: 0, fadeIn: 0, fadeOut: 0, ...d }, ...extra });
@@ -314,7 +312,6 @@ function projects(): AudioProject[] {
   return out;
 }
 
-// ── capture ──────────────────────────────────────────────────────────────
 
 function mediaRefs(value: unknown, out = new Set<string>()): Set<string> {
   if (typeof value === 'string') { if (value.startsWith('media:')) out.add(value.slice(6)); }

@@ -422,13 +422,11 @@ impl Engine {
         }
     }
 
-    // ── the document ──────────────────────────────────────────────────────
 
     pub fn revision(&self) -> u64 {
         self.doc.revision()
     }
 
-    // ── 3D model assets ───────────────────────────────────────────────────
 
     /// Adds or replaces model asset `id` for 3D picks and bounds
     /// ([`crate::geometry::Models::set`]).
@@ -538,7 +536,6 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    // ── the fast path ─────────────────────────────────────────────────────
 
     /// Interns `{comp, layer, key, via}` (`via`: `"channel"`, `"find"`, or a
     /// member path of strings inside the layer).
@@ -632,7 +629,6 @@ impl Engine {
         self.ev.expression_error_at(a)
     }
 
-    // ── fonts ─────────────────────────────────────────────────────────────
 
     /// Merges registry answers (`{ faces, answers }` JSON from main).
     pub fn add_font_answers(&mut self, json: &[u8]) -> Result<(), String> {
@@ -719,7 +715,6 @@ impl Engine {
         self.fonts.outlines = outlines;
     }
 
-    // ── queries ───────────────────────────────────────────────────────────
 
     /// Sets the labels `allProps` reports for an extension definition.
     pub fn set_definition(&mut self, request: &Value) {

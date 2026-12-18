@@ -35,7 +35,6 @@ impl FallbackPriority {
     }
 }
 
-// ---------------------------------------------------------------- emoji scanner
 
 fn cats(s: &[u16]) -> (Vec<EmojiCat>, Vec<usize>) {
     let mut cats = Vec::new();
@@ -242,7 +241,6 @@ pub fn symbol_runs(s: &[u16]) -> Vec<(usize, FallbackPriority)> {
     out
 }
 
-// ---------------------------------------------------------------- script runs
 
 const MAX_SCRIPT_COUNT: usize = 32;
 const MAX_BRACKETS: usize = 32;

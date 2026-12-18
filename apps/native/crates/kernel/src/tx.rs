@@ -1482,7 +1482,6 @@ impl Project {
         }
     }
 
-    // ── writes ──────────────────────────────────────────────────────────────
 
     /// Applies one short write: folds into the open entry, or records it as
     /// its own step. Returns `(changed, folded)`.
@@ -1802,7 +1801,6 @@ impl Project {
         }
     }
 
-    // ── history.* ───────────────────────────────────────────────────────────
 
     fn history(&mut self, caller: Caller, txid: Option<TxId>, call: HistoryCall) -> Handled {
         let writer = caller.writer;
@@ -2333,7 +2331,6 @@ impl Project {
         }
     }
 
-    // ── edit.* ──────────────────────────────────────────────────────────────
 
     fn edit_ok(&self, txid: Option<TxId>, folded: Option<u64>, message: &str) -> Ack {
         self.ack(
@@ -2595,7 +2592,6 @@ impl Project {
         }
     }
 
-    // ── gestures ────────────────────────────────────────────────────────────
 
     fn gesture(&mut self, caller: Caller, txid: Option<TxId>, call: GestureCall) -> Ack {
         match call {
@@ -2701,7 +2697,6 @@ impl Project {
         Ok(())
     }
 
-    // ── others ──────────────────────────────────────────────────────────────
 
     fn workspace_call(&mut self, txid: Option<TxId>, call: WorkspaceCall) -> Ack {
         match call {

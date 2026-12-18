@@ -231,7 +231,6 @@ pub fn mentions_frame(source: &[u16]) -> bool {
         .any(|(i, _)| (i == 0 || !word(b[i - 1])) && b.get(i + 5).is_none_or(|&c| !word(c)))
 }
 
-// ── Math sweep inputs ───────────────────────────────────────────────────────
 
 pub struct Mulberry32(pub u32);
 

@@ -1279,7 +1279,6 @@ impl SceneBuilder {
             });
         }
         lights.append(&mut embedded);
-        // Camera.
         let camera = obj(scene, "camera").ok_or("the 3D camera")?;
         let c = values(obj(camera, "p"), "camera", channels);
         let g = |k: &str, d: f64| num(&c, k).unwrap_or(d);

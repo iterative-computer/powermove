@@ -91,7 +91,6 @@ function applyCase(name: string, doc: unknown, ops: PatchOp[]): ApplyCase {
   return { name, doc: text(doc), ops, hex: hex(encodePatchOps(ops)), result: text(root), error };
 }
 
-// ── Documents ───────────────────────────────────────────────────────────────
 
 const layer = (id: string, extra: Record<string, unknown> = {}) => ({ id, name: `Layer ${id}`, from: 0, p: { 'position.x': { v: 0, kf: [] } }, ...extra });
 const project = (layers: unknown[]) => ({ id: 'P', compId: 'c1', comps: { c1: { id: 'c1', fps: 30, layers } }, assets: [] });
@@ -201,7 +200,6 @@ function invalid(): InvalidCase[] {
   return cases.map(([name, bytes]) => ({ name, hex: hex(Uint8Array.from(bytes)) }));
 }
 
-// ── Random documents ──────────────────────────────────────────────────────
 
 function prng(seed: number) {
   let s = seed | 0;

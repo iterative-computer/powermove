@@ -141,7 +141,6 @@ impl Kernel {
         })
     }
 
-    /// The identity.
     pub fn identity() -> Kernel {
         Kernel {
             step: 1,

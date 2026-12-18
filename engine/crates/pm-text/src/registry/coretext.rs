@@ -386,7 +386,6 @@ impl CoreTextRegistry {
         self.manifests.clear();
     }
 
-    // ------------------------------------------------------------ project fonts
 
     /// Registers a project font face under `family` (a `FontFace(family,
     /// data, descriptors)` added to the document). Project families take
@@ -466,7 +465,6 @@ impl CoreTextRegistry {
         ))
     }
 
-    // ------------------------------------------------------------ enumeration
 
     /// Installed families (`CTFontManagerCopyAvailableFontFamilyNames`)
     /// followed by project families not already listed, in order.
@@ -676,7 +674,6 @@ impl CoreTextRegistry {
         manifest
     }
 
-    // ------------------------------------------------------------ answers
 
     /// Answers a batch of resolver queries (a replay's misses, or the
     /// families a document names on open) with the records of every face
@@ -700,7 +697,6 @@ impl CoreTextRegistry {
         Ok(crate::answers::answer_batch(self, queries))
     }
 
-    // ------------------------------------------------------------ bytes and subsets
 
     /// The bytes of a blob a face reads.
     pub fn blob(&self, key: &str) -> Option<FontBytes> {
@@ -743,7 +739,6 @@ impl CoreTextRegistry {
         })
     }
 
-    // ------------------------------------------------------------ faces
 
     fn file_bytes(&mut self, path: &std::path::Path) -> Option<(FontBytes, String)> {
         if let Some(f) = self.files.get(path) {
@@ -964,7 +959,6 @@ impl CoreTextRegistry {
         None
     }
 
-    // ------------------------------------------------------------ matching
 
     /// `BestStyleMatchForFamilyNS`.
     fn best_style_match_ns(

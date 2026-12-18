@@ -67,7 +67,7 @@ const HIT_SLACK: f64 = 6.;
 /// Narrower Text tool drags make point text.
 const PARAGRAPH_MIN: f64 = 8.;
 
-// ── caret geometry (text-geometry.ts) ─────────────────────────────────────
+// caret geometry (text-geometry.ts)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Align {
@@ -403,7 +403,6 @@ pub fn first_line(text: &str) -> String {
     }
 }
 
-// ── session ───────────────────────────────────────────────────────────────
 
 /// The edited layer as the kernel has it, read off the main thread.
 #[derive(Clone, Debug)]

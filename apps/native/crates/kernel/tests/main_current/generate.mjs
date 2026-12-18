@@ -1,6 +1,5 @@
 // Writes projects and profile records exactly as the shipped app at current
 // main saves them (see main-ref.mjs). Usage: bun generate.mjs [--check]
-// --check regenerates into a scratch folder and fails on any byte drift.
 // Content is synthetic: invented names, a generated 2x2 PNG, no user data.
 import {mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';

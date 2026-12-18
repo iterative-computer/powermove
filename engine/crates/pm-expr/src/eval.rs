@@ -359,7 +359,6 @@ impl<'a, H: Host> Evaluator<'a, H> {
         }
     }
 
-    // ── document reads ──────────────────────────────────────────────────
 
     fn root(&mut self, root: Root) -> V<H::Obj> {
         let value = match root {
@@ -425,7 +424,6 @@ impl<'a, H: Host> Evaluator<'a, H> {
         }
     }
 
-    // ── conversions ─────────────────────────────────────────────────────
 
     /// `String(value)` for a value from outside an evaluation.
     pub fn string_of(&mut self, value: &Value<H::Obj>) -> R<JsStr> {
@@ -557,7 +555,6 @@ impl<'a, H: Host> Evaluator<'a, H> {
         })
     }
 
-    // ── evaluation ──────────────────────────────────────────────────────
 
     pub fn run(&mut self, program: &Program) -> R<V<H::Obj>> {
         // The compiler computes the maximum active stack, bounded by the parser.

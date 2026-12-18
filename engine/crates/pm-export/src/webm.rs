@@ -704,9 +704,6 @@ impl Sink for WebmSink {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Verification
-// ---------------------------------------------------------------------------
 
 /// An open input, freed on drop.
 struct Demuxer(*mut ff::AVFormatContext);
@@ -1084,7 +1081,6 @@ pub fn verify_webm(
             "frames off their timestamps (frame, pts, expected): {late:?}"
         ));
     }
-    // Audio.
     let audio = match (spec.audio, ast) {
         (None, None) => None,
         (None, Some(_)) => {

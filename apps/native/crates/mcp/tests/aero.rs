@@ -1102,7 +1102,6 @@ fn a_turn_resumes_after_its_host_is_killed_mid_edit_without_rerunning_it() {
     assert!(bodies[1].contains("Cut the flubbed take."));
 }
 
-// ---- Sol's handback review, P1-1 to P1-6 -----------------------------------
 
 struct Extensions(std::path::PathBuf);
 impl pm_mcp::extensions::ExtensionHost for Extensions {

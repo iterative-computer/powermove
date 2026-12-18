@@ -3930,7 +3930,7 @@ fn fly_needs_a_3d_composition(cx: &mut TestAppContext) {
     assert!(!s.surface.read_with(&s.vcx, |g, _| g.studio_flying()));
 }
 
-// ── Blender's default 3D navigation ─────────────────────────────────────
+// Blender's default 3D navigation
 fn in_3d(s: &mut Stage, cx: &mut TestAppContext) {
     s.surface
         .update(&mut s.vcx, |g, cx| g.studio_setting("look", "free", cx));

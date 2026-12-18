@@ -512,7 +512,6 @@ fn aero_runs_only_on_the_powermove_session_and_follows_its_plan() {
     accounts.close();
 }
 
-// ---- Fix round 1: one regression test per P1 (Sol's review) ----
 
 fn read_store(f: &Fakes) -> String {
     std::fs::read_to_string(&f.keychain).unwrap_or_default()

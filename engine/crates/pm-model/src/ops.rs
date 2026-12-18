@@ -208,7 +208,6 @@ pub fn ops_to_value(ops: &[Op]) -> Value {
     Value::Array(ops.iter().map(Op::to_value).collect())
 }
 
-// ── Applying ────────────────────────────────────────────────────────────────
 
 /// Applies operations in place to a plain document (`None` is `undefined`).
 /// Returns whether the JSON-visible document changed.
@@ -387,7 +386,6 @@ fn apply_to_array<T: Tree>(
     }
 }
 
-// ── The generator ───────────────────────────────────────────────────────────
 
 /// A tree [`diff_ops`] can compare: plain [`Value`]s, and the revisioned
 /// document tree ([`crate::doc::Node`]), whose untouched subtrees two

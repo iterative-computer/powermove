@@ -33,7 +33,6 @@ const here = import.meta.dir;
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 const text = (value: unknown) => canonicalStringify(value) ?? null;
 
-// ── Serialization vectors ────────────────────────────────────────────────────
 const tricky = [
   '{"b":1,"a":2,"10":3,"2":4,"":5,"A":6,"é":7,"😀":8,"￿":9}',
   '[0,-0,1,-1,0.1,1e21,1e-7,1.5e-7,123456789012345680000,5e-324,1.7976931348623157e308,0.30000000000000004,656607186168349.2,96197621992425.12,-635542944025049.2,9007199254740993,1e400]',
@@ -49,7 +48,6 @@ const serialization = tricky.map(source => {
   return { source, canonical, hash: canonicalHash(value) };
 });
 
-// ── Projects ─────────────────────────────────────────────────────────────────
 const corpusDir = path.join(here, '..', 'fixtures', 'corpus');
 const corpus = readdirSync(corpusDir).filter(name => name.endsWith('.json')).sort()
   .map(name => ({ name, project: JSON.parse(readFileSync(path.join(corpusDir, name), 'utf8')) }));
@@ -98,7 +96,6 @@ const projectVectors = projects.map(({ name, project }) => {
   };
 });
 
-// ── Auditor sessions ─────────────────────────────────────────────────────────
 let seed = 0xc0ffee;
 const rand = () => { seed |= 0; seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 const pick = <T>(items: readonly T[]): T => items[Math.floor(rand() * items.length)]!;

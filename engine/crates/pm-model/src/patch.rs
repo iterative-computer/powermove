@@ -279,7 +279,6 @@ pub fn clone_patch_value(value: Option<&Value>) -> Option<Value> {
     value.map(Value::json_normalized)
 }
 
-// ── The tree the semantics run on ───────────────────────────────────────────
 
 /// One node of a patchable tree, as navigation sees it.
 pub(crate) enum NodeMut<'a, T> {
@@ -662,7 +661,6 @@ fn finish<T: Tree>(
     }
 }
 
-// ── diffPatches and isPatchList ─────────────────────────────────────────────
 
 /// `diffPatches(before, after)`: leaf patches turning `before` into `after`
 /// (`forward`) and back (`backward`). Arrays whose length or object-`id` order

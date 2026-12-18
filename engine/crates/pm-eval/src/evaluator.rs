@@ -800,7 +800,6 @@ impl Evaluator {
         self.clear_error(cx, layer, &JsString::from(key));
     }
 
-    // ── by node ──────────────────────────────────────────────────────────
 
     /// `evalKfs(kf, t, interpolateColor)`.
     pub fn eval_keyframes(
@@ -1639,7 +1638,6 @@ impl Evaluator {
         address::all_props(layer, &HookLabels(self.hooks.as_ref()))
     }
 
-    // ── by id ────────────────────────────────────────────────────────────
 
     /// The id of an address, interning it on first use.
     pub fn intern(&mut self, address: PropAddress) -> PropId {

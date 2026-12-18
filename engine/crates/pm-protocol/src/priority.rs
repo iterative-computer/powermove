@@ -142,9 +142,6 @@ pub struct JobPreview {
 /// The longest edge of a job preview.
 pub const JOB_PREVIEW_MAX_EDGE: u32 = 640;
 
-// ---------------------------------------------------------------------------
-// Jobs: exports, agent exports, generated media
-// ---------------------------------------------------------------------------
 
 /// ProRes profiles (VideoToolbox on macOS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
