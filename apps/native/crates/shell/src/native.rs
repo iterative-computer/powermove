@@ -4250,6 +4250,32 @@ fn tool_ax_suffix(command: &str) -> &str {
     }
 }
 
+/// One tool of the flat tools row, as wide as a segment of the native one.
+fn flat_tool_button(
+    mtm: MainThreadMarker,
+    (command, glyph, label): (&str, &str, &str),
+    index: usize,
+    tokens: &Tokens,
+    style: &ResolvedControlStyle,
+    target: &Target,
+) -> Retained<PMFlatToolbarButton> {
+    let btn = PMFlatToolbarButton::new(mtm, tokens, style);
+    let img = toolbar_symbol(glyph, label, tokens);
+    img.setTemplate(true);
+    btn.setImage(Some(&img));
+    btn.setTag(index as isize);
+    unsafe { btn.setTarget(Some(target)) };
+    let label = NSString::from_str(label);
+    btn.setToolTip(Some(&label));
+    btn.setAccessibilityLabel(Some(&label));
+    btn.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
+        "shell.toolbar.tools.{}",
+        tool_ax_suffix(command)
+    ))));
+    btn.set_fixed_width(TOOL_SEGMENT);
+    btn
+}
+
 impl PMFlatToolsView {
     fn new(
         mtm: MainThreadMarker,
@@ -4265,23 +4291,10 @@ impl PMFlatToolsView {
         vector_stack.setHidden(true);
 
         let mut vec_btns = Vec::with_capacity(VECTOR_TOOLS.len());
-        for (index, (command, glyph, label)) in VECTOR_TOOLS.iter().enumerate() {
-            let btn = PMFlatToolbarButton::new(mtm, tokens, style);
-            let img = toolbar_symbol(glyph, label, tokens);
-            img.setTemplate(true);
-            btn.setImage(Some(&img));
-            btn.setTag(index as isize);
-            unsafe {
-                btn.setTarget(Some(&target));
-                btn.setAction(Some(sel!(flatVectorTool:)));
-            }
-            btn.setToolTip(Some(&NSString::from_str(label)));
-            btn.setAccessibilityLabel(Some(&NSString::from_str(label)));
-            btn.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
-                "shell.toolbar.tools.{}",
-                tool_ax_suffix(command)
-            ))));
-            btn.set_fixed_width(TOOL_SEGMENT);
+        for (index, &(command, glyph, label)) in VECTOR_TOOLS.iter().enumerate() {
+            let btn =
+                flat_tool_button(mtm, (command, glyph, label), index, tokens, style, &target);
+            unsafe { btn.setAction(Some(sel!(flatVectorTool:))) };
             vector_stack.addArrangedSubview(&btn);
             vec_btns.push((index, btn));
         }
@@ -4296,7 +4309,6 @@ impl PMFlatToolsView {
         done_button.setToolTip(Some(&NSString::from_str("Done")));
         done_button.setAccessibilityLabel(Some(&NSString::from_str("Done")));
         done_button.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.tools.done")));
-        done_button.update_metrics();
         vector_stack.addArrangedSubview(&done_button);
 
         let view: Retained<Self> = unsafe {
@@ -4342,28 +4354,15 @@ impl PMFlatToolsView {
         }
         let mut next = Vec::with_capacity(tool_segments.len());
         for &tool_idx in tool_segments {
-            let Some((command, symbol_name, label)) = TOOLS.get(tool_idx) else {
+            let Some(&tool) = TOOLS.get(tool_idx) else {
                 continue;
             };
-            let btn = PMFlatToolbarButton::new(mtm, &tokens, &style);
-            let img = toolbar_symbol(symbol_name, label, &tokens);
-            img.setTemplate(true);
-            btn.setImage(Some(&img));
-            btn.setTag(tool_idx as isize);
-            unsafe {
-                btn.setTarget(Some(&state.target));
-                btn.setAction(Some(sel!(flatTool:)));
-            }
-            btn.setToolTip(Some(&NSString::from_str(label)));
-            btn.setAccessibilityLabel(Some(&NSString::from_str(label)));
-            btn.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
-                "shell.toolbar.tools.{}",
-                tool_ax_suffix(command)
-            ))));
+            let btn = flat_tool_button(mtm, tool, tool_idx, &tokens, &style, &state.target);
+            unsafe { btn.setAction(Some(sel!(flatTool:))) };
             let has_variants = VARIANT_SEGMENTS.contains(&(tool_idx as isize));
-            btn.set_fixed_width(
-                TOOL_SEGMENT + if has_variants { SEGMENT_MENU_INDICATOR } else { 0.0 },
-            );
+            if has_variants {
+                btn.set_fixed_width(TOOL_SEGMENT + SEGMENT_MENU_INDICATOR);
+            }
             if tool_idx as isize == SELECT_SEGMENT {
                 btn.set_variant_menu(state.select_menu.borrow().as_deref());
             } else if tool_idx as isize == SHAPE_SEGMENT {
@@ -4609,6 +4608,22 @@ fn build_native_component_view(
         .as_deref()
         .or(spec.label.as_deref())
         .unwrap_or(&a11y_label);
+    let flat_button = |title: Option<&str>, icon: Option<&str>, name: &str, id: &str, tip: &str| {
+        let btn = PMFlatToolbarButton::new(mtm, tokens, &resolved);
+        let title = title.unwrap_or("");
+        btn.setTitle(&NSString::from_str(title));
+        let image = icon.and_then(|icon| extension_toolbar_image(icon, name, tokens));
+        btn.setImagePosition(match (&image, title.is_empty()) {
+            (Some(_), true) => NSCellImagePosition::ImageOnly,
+            (Some(_), false) => NSCellImagePosition::ImageLeading,
+            (None, _) => NSCellImagePosition::NoImage,
+        });
+        btn.setImage(image.as_deref());
+        btn.setToolTip(Some(&NSString::from_str(tip)));
+        btn.setAccessibilityLabel(Some(&NSString::from_str(name)));
+        btn.setAccessibilityIdentifier(Some(&NSString::from_str(id)));
+        btn
+    };
 
     match spec.kind {
         UiComponentKind::Row
@@ -4656,25 +4671,8 @@ fn build_native_component_view(
             Retained::into_super(stack)
         }
         UiComponentKind::Button | UiComponentKind::IconButton | UiComponentKind::Toggle => {
-            let btn = PMFlatToolbarButton::new(mtm, tokens, &resolved);
-            let title = if spec.kind == UiComponentKind::IconButton {
-                ""
-            } else {
-                spec.label.as_deref().unwrap_or("")
-            };
-            btn.setTitle(&NSString::from_str(title));
-            if let Some(icon) = spec.icon.as_deref()
-                && let Some(img) = extension_toolbar_image(icon, &a11y_label, tokens)
-            {
-                btn.setImage(Some(&img));
-                btn.setImagePosition(if title.is_empty() {
-                    NSCellImagePosition::ImageOnly
-                } else {
-                    NSCellImagePosition::ImageLeading
-                });
-            } else if !title.is_empty() {
-                btn.setImagePosition(NSCellImagePosition::NoImage);
-            }
+            let title = spec.label.as_deref().filter(|_| spec.kind != UiComponentKind::IconButton);
+            let btn = flat_button(title, spec.icon.as_deref(), &a11y_label, &spec.id, tip);
             if spec.kind == UiComponentKind::Toggle {
                 btn.set_toggles_on_click(true);
                 btn.set_selected(spec.value.as_ref().and_then(|v| v.as_bool()).unwrap_or(false));
@@ -4682,41 +4680,23 @@ fn build_native_component_view(
                 // A switch bound to state (a panel's docked or not) shows it.
                 btn.set_selected(on);
             }
-            btn.setToolTip(Some(&NSString::from_str(tip)));
-            btn.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
-            btn.setAccessibilityIdentifier(Some(&NSString::from_str(&spec.id)));
             wire_component_command_with(&btn, target, spec.command.as_deref(), &spec.id, spec.command_args.as_ref());
-            btn.update_metrics();
-            btn.paint_layer();
             Retained::into_super(Retained::into_super(Retained::into_super(btn)))
         }
         UiComponentKind::Segmented | UiComponentKind::TabBar => {
             let stack = toolbar_stack(mtm, f64::from(resolved.gap.unwrap_or(2.0)));
             let selected_val = spec.value.as_ref().and_then(|v| v.as_str());
             for opt in &spec.options {
-                let btn = PMFlatToolbarButton::new(mtm, tokens, &resolved);
-                btn.setTitle(&NSString::from_str(&opt.label));
-                if let Some(icon) = opt.icon.as_deref()
-                    && let Some(img) = extension_toolbar_image(icon, &opt.label, tokens)
-                {
-                    btn.setImage(Some(&img));
-                    btn.setImagePosition(NSCellImagePosition::ImageLeading);
-                } else {
-                    btn.setImagePosition(NSCellImagePosition::NoImage);
-                }
-                let is_sel = opt.active.unwrap_or(false) || selected_val == Some(opt.id.as_str());
-                btn.set_selected(is_sel);
-                let opt_tip = opt.tooltip.as_deref().unwrap_or(&opt.label);
-                btn.setToolTip(Some(&NSString::from_str(opt_tip)));
-                btn.setAccessibilityLabel(Some(&NSString::from_str(&opt.label)));
-                btn.setAccessibilityIdentifier(Some(&NSString::from_str(&opt.id)));
+                let (name, tip) = (&opt.label, opt.tooltip.as_deref().unwrap_or(&opt.label));
+                let btn = flat_button(Some(name), opt.icon.as_deref(), name, &opt.id, tip);
+                btn.set_selected(
+                    opt.active.unwrap_or(false) || selected_val == Some(opt.id.as_str()),
+                );
                 let cmd = opt.command.as_deref().or(spec.command.as_deref());
                 // A tab or segment runs its command with the spec's
                 // arguments, else its own id (a page bar's page).
                 let args = spec.command_args.clone().unwrap_or_else(|| serde_json::json!(opt.id));
                 wire_component_command_with(&btn, target, cmd, &opt.id, Some(&args));
-                btn.update_metrics();
-                btn.paint_layer();
                 stack.addArrangedSubview(&btn);
             }
             stack.setHidden(resolved.hidden);
@@ -4726,21 +4706,8 @@ fn build_native_component_view(
             Retained::into_super(stack)
         }
         UiComponentKind::MenuButton => {
-            let btn = PMFlatToolbarButton::new(mtm, tokens, &resolved);
-            let title = spec.label.as_deref().unwrap_or("");
-            btn.setTitle(&NSString::from_str(title));
-            if let Some(icon) = spec.icon.as_deref()
-                && let Some(img) = extension_toolbar_image(icon, &a11y_label, tokens)
-            {
-                btn.setImage(Some(&img));
-                btn.setImagePosition(if title.is_empty() {
-                    NSCellImagePosition::ImageOnly
-                } else {
-                    NSCellImagePosition::ImageLeading
-                });
-            } else {
-                btn.setImagePosition(NSCellImagePosition::NoImage);
-            }
+            let (title, icon) = (spec.label.as_deref(), spec.icon.as_deref());
+            let btn = flat_button(title, icon, &a11y_label, &spec.id, tip);
             let menu = NSMenu::new(mtm);
             menu.setAutoenablesItems(false);
             for opt in &spec.options {
@@ -4766,12 +4733,7 @@ fn build_native_component_view(
                 menu.addItem(&row);
             }
             btn.set_click_menu(Some(&menu), true);
-            btn.setToolTip(Some(&NSString::from_str(tip)));
-            btn.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
-            btn.setAccessibilityIdentifier(Some(&NSString::from_str(&spec.id)));
             wire_component_command_with(&btn, target, spec.command.as_deref(), &spec.id, spec.command_args.as_ref());
-            btn.update_metrics();
-            btn.paint_layer();
             Retained::into_super(Retained::into_super(Retained::into_super(btn)))
         }
         UiComponentKind::Select => {
@@ -5092,7 +5054,6 @@ fn sync_flat_button_from_toolbar_item(
     name: &str,
     item: &NSToolbarItem,
     base: Option<&ToolbarAppearance>,
-    tokens: &Tokens,
     target: &Target,
     export_activity: Option<ExportActivity>,
     shown_task_status: Option<&TaskStatus>,
@@ -5100,75 +5061,37 @@ fn sync_flat_button_from_toolbar_item(
 ) {
     let image = item.image().or_else(|| base.and_then(|b| b.image.clone()));
     btn.setImage(image.as_deref());
-    match name {
-        "add" => {
-            btn.setTitle(&NSString::from_str(""));
-            btn.setImagePosition(NSCellImagePosition::ImageOnly);
-            let fallback = if canonical_menu.is_none() {
-                item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>()
-                    .map(|m| m.menu())
-            } else {
-                None
-            };
-            btn.set_click_menu(canonical_menu.or(fallback.as_deref()), true);
-            btn.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.add")));
+    let title = match name {
+        "export" => export_activity.map_or_else(|| item.title().to_string(), |a| a.title()),
+        "tasks" => shown_task_status.map_or_else(|| item.title().to_string(), |t| t.pill()),
+        _ => String::new(),
+    };
+    btn.setTitle(&NSString::from_str(&title));
+    btn.setImagePosition(if title.is_empty() {
+        NSCellImagePosition::ImageOnly
+    } else {
+        NSCellImagePosition::ImageLeading
+    });
+    if matches!(name, "add" | "tasks") {
+        let own = item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>().map(|m| m.menu());
+        btn.set_click_menu(canonical_menu.or(own.as_deref()), name == "add");
+    } else {
+        btn.setTag(TOOLBAR.iter().position(|n| *n == name).unwrap() as isize);
+        unsafe {
+            btn.setTarget(Some(target));
+            btn.setAction(Some(sel!(act:)));
         }
-        "export" => {
-            let title = export_activity
-                .map(|a| a.title())
-                .unwrap_or_else(|| item.title().to_string());
-            btn.setTitle(&NSString::from_str(&title));
-            btn.setImagePosition(if title.is_empty() {
-                NSCellImagePosition::ImageOnly
-            } else {
-                NSCellImagePosition::ImageLeading
-            });
-            btn.set_is_accent(true);
-            btn.setTag(TOOLBAR.iter().position(|n| *n == "export").unwrap() as isize);
-            unsafe {
-                btn.setTarget(Some(target));
-                btn.setAction(Some(sel!(act:)));
-            }
-            btn.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.export")));
-        }
-        "panelLibrary" => {
-            btn.setTitle(&NSString::from_str(""));
-            btn.setImagePosition(NSCellImagePosition::ImageOnly);
-            btn.setTag(TOOLBAR.iter().position(|n| *n == "panelLibrary").unwrap() as isize);
-            unsafe {
-                btn.setTarget(Some(target));
-                btn.setAction(Some(sel!(act:)));
-            }
-            btn.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.panelLibrary")));
-        }
-        "tasks" => {
-            let title = shown_task_status
-                .map(|t| t.pill())
-                .unwrap_or_else(|| item.title().to_string());
-            btn.setTitle(&NSString::from_str(&title));
-            btn.setImagePosition(if title.is_empty() {
-                NSCellImagePosition::ImageOnly
-            } else {
-                NSCellImagePosition::ImageLeading
-            });
-            let fallback = if canonical_menu.is_none() {
-                item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>()
-                    .map(|m| m.menu())
-            } else {
-                None
-            };
-            btn.set_click_menu(canonical_menu.or(fallback.as_deref()), false);
-            btn.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.tasks")));
-        }
-        _ => {}
     }
+    if name == "export" {
+        btn.set_is_accent(true);
+    }
+    btn.setAccessibilityIdentifier(Some(&NSString::from_str(&format!("shell.toolbar.{name}"))));
     let tip = item
         .toolTip()
         .or_else(|| base.and_then(|b| b.tooltip.clone()))
         .unwrap_or_else(|| item.label());
     btn.setToolTip(Some(&tip));
     btn.setAccessibilityLabel(Some(&item.label()));
-    let _ = tokens;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5441,7 +5364,6 @@ fn apply_toolbar_controls_on_delegate(
                     &name,
                     &item,
                     base.as_ref(),
-                    tokens,
                     target,
                     export_activity,
                     shown_task_status,
@@ -6166,14 +6088,11 @@ impl Host {
                     "export",
                     &item,
                     base.as_ref(),
-                    &self.tokens,
                     &self._target,
                     Some(activity),
                     None,
                     None,
                 );
-                btn.update_metrics();
-                btn.paint_layer();
             }
         } else {
             self.apply_toolbar_appearance(&item);
@@ -6544,8 +6463,6 @@ impl Host {
                         }
                         btn.set_click_menu(Some(&menu), false);
                     }
-                    btn.update_metrics();
-                    btn.paint_layer();
                     stack.addArrangedSubview(&btn);
                     continue;
                 }
@@ -7052,14 +6969,11 @@ impl Host {
                 &target,
                 item,
                 Some(base),
-                &self.tokens,
                 &self._target,
                 self.export_activity,
                 task,
                 canonical_menu.as_deref(),
             );
-            flat_btn.update_metrics();
-            flat_btn.paint_layer();
         }
         if target == "title"
             && let Ok(button) = state.home.ivars().label.clone().downcast::<NSButton>()
@@ -8404,7 +8318,6 @@ impl Host {
                     }
                     if let Some(btn) = delegate.ivars().flat_items.borrow().get("tasks").cloned() {
                         btn.setImage(Some(&img));
-                        btn.paint_layer();
                     }
                 });
             let timer = unsafe {
