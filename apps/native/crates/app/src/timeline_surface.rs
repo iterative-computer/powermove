@@ -841,6 +841,7 @@ impl TimelineSurface {
             f32::from(self.bounds.size.width) as f64, self.view.layer_column, self.model.index.duration)
     }
 
+    #[cfg(test)]
     pub fn new(
         kernel: KernelHandle,
         project: String,
@@ -1373,6 +1374,7 @@ impl TimelineSurface {
         )
     }
     /// The edit tool a clip drag uses (View menu checkmarks).
+    #[cfg(test)]
     pub fn edit_tool(&self) -> pm_panel_timeline::EditTool {
         self.tool.get()
     }
@@ -6461,6 +6463,7 @@ impl TimelineSurface {
         ))
     }
     /// The layer bar hovered now (tests).
+    #[cfg(test)]
     pub fn hovered_clip(&self) -> Option<String> {
         self.hover_clip.as_ref().map(|(id, _)| id.clone())
     }

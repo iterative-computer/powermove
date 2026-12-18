@@ -3313,6 +3313,7 @@ fn dispatch_plane_control(
     Ok(out.value)
 }
 
+#[cfg(test)]
 pub(crate) fn dispatch_live_editor_control_plane(
     editor: &Entity<Editor>,
     op: &str,

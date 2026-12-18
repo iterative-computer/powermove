@@ -710,6 +710,7 @@ impl Picker {
     }
     /// Numeric field pathway. sRGB fields: OKLCH 0..2, HSL 3..5,
     /// RGB 6..8 (0..255, fractional values accepted), value/opacity text 9.
+    #[cfg(test)]
     pub fn input_numeric(&mut self, index: usize, text: &str, cx: &mut Context<Self>) {
         if index <= 9 {
             self.input(index, text, cx);
