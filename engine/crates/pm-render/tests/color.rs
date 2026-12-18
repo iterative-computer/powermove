@@ -202,7 +202,7 @@ fn invariant_2(linear_light: bool) {
                     for bits in [10u8, 16] {
                         for k in 0..3 {
                             let d = unit_to_code(f64::from(working[k]), bits)
-                                .abs_diff(pm_color::standard::ideal_code(c[k], bits));
+                                .abs_diff(ideal_code(c[k], bits));
                             worst[0] = worst[0].max(d);
                             assert!(d <= 1, "{c:?} {bits}-bit RGB off by {d}");
                         }
@@ -246,8 +246,7 @@ fn invariant_2(linear_light: bool) {
                         (f64::from(cr) - 32768.0) / 57344.0,
                     ]);
                     for k in 0..3 {
-                        let d = unit_to_code(back[k], 10)
-                            .abs_diff(pm_color::standard::ideal_code(c[k], 10));
+                        let d = unit_to_code(back[k], 10).abs_diff(ideal_code(c[k], 10));
                         worst[2] = worst[2].max(d);
                         assert!(d <= 1, "{c:?} 10-bit Y′CbCr off by {d}");
                     }
@@ -270,8 +269,7 @@ fn invariant_2(linear_light: bool) {
                         (f64::from(cr) - 32768.0) / 57344.0,
                     ]);
                     for k in 0..3 {
-                        let d = unit_to_code(back[k], 12)
-                            .abs_diff(pm_color::standard::ideal_code(c[k], 12));
+                        let d = unit_to_code(back[k], 12).abs_diff(ideal_code(c[k], 12));
                         worst[3] = worst[3].max(d);
                         assert!(d <= 1, "{c:?} 12-bit Y′CbCr off by {d}");
                     }
@@ -283,6 +281,10 @@ fn invariant_2(linear_light: bool) {
         "worst code differences: RGB 10/16-bit {}, 8-bit Y′CbCr {}, 10-bit Y′CbCr {}, 12-bit Y′CbCr {}",
         worst[0], worst[1], worst[2], worst[3]
     );
+}
+
+fn ideal_code(code8: u8, bits: u8) -> u32 {
+    (f64::from(code8) * pm_color::transfer::code_max(bits) as f64 / 255.0 + 0.5).floor() as u32
 }
 
 fn media(name: &str) -> Option<std::path::PathBuf> {
