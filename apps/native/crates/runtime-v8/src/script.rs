@@ -472,19 +472,6 @@ const WATCH: Duration = Duration::from_millis(5);
 const MAX_NESTING: usize = 256;
 const SCRIPT_STACK: usize = 64 * MIB;
 
-fn fast_hash(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0x517c_c1b7_2722_0a95 ^ (bytes.len() as u64);
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let k = u64::from_le_bytes(chunk.try_into().unwrap());
-        h = (h.rotate_left(5) ^ k).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    for &b in chunks.remainder() {
-        h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    h ^ (h >> 32)
-}
-
 struct InternedLib {
     id: u64,
     text: Arc<str>,
@@ -556,7 +543,7 @@ fn strip_script_cached(source: &str) -> std::result::Result<TranspiledArc, Scrip
             entries: Vec::with_capacity(CAP),
         })
     });
-    let hash = fast_hash(source.as_bytes());
+    let hash = crate::checker::fast_hash(source.as_bytes());
     {
         let mut guard = cache.lock().unwrap();
         guard.tick += 1;

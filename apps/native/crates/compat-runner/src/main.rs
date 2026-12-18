@@ -1,14 +1,60 @@
 //! One JSON request, one JSON result. The parent owns temp inputs and wall timeout.
-use pm_compat_runner::{CompatRunner, initial};
+use pm_compat_runner::{
+    CompatRunner,
+    host::{ExtensionHost, HostConfig},
+    initial,
+};
 use serde_json::{Value, json};
 use std::{
     fs,
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::Arc,
     thread,
+    time::{Duration, Instant},
 };
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn untitled() -> Result<pm_kernel::OpenSource> {
+    Ok(pm_kernel::OpenSource::Untitled(pm_model::json::parse(
+        &initial()["document"].to_string(),
+    )?))
+}
+/// One project open in a fresh kernel, and the production host over `roots`,
+/// waited for until it is ready or `seconds` pass.
+fn start(
+    source: pm_kernel::OpenSource,
+    roots: Vec<PathBuf>,
+    work: &Path,
+    seconds: u64,
+) -> Result<(pm_kernel::KernelActor, ExtensionHost)> {
+    let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+    let kernel = actor.handle();
+    kernel
+        .open("window", source)
+        .wait()
+        .ok_or("kernel stopped")??;
+    let host = ExtensionHost::start(HostConfig {
+        kernel,
+        project: "window".into(),
+        roots,
+        cache: work.join("cache"),
+        owner: None,
+        text: None,
+        wake: Arc::new(|| ()),
+        frames: None,
+        rasters: None,
+        clipboard: None,
+        vars: None,
+    });
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while !host.is_ready() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok((actor, host))
+}
 /// A Store release through the production host: admitted, confined, activated.
-fn store(input: &Value) -> std::result::Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+fn store(input: &Value) -> Result<Value> {
     fn copy(from: &Path, to: &Path) -> io::Result<()> {
         fs::create_dir_all(to)?;
         for entry in fs::read_dir(from)? {
@@ -37,30 +83,7 @@ fn store(input: &Value) -> std::result::Result<Value, Box<dyn std::error::Error 
             .join(pm_compat_runner::store_host::STORE_MARKER),
         json!({"repoId":id,"releaseId":input["release"]}).to_string(),
     )?;
-    let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
-    let kernel = actor.handle();
-    let document = pm_model::json::parse(&initial()["document"].to_string())?;
-    kernel
-        .open("window", pm_kernel::OpenSource::Untitled(document))
-        .wait()
-        .ok_or("kernel stopped")??;
-    let host = pm_compat_runner::host::ExtensionHost::start(pm_compat_runner::host::HostConfig {
-        kernel,
-        project: "window".into(),
-        roots: vec![extensions],
-        cache: root.join("cache"),
-        owner: None,
-        text: None,
-        wake: std::sync::Arc::new(|| ()),
-        frames: None,
-        rasters: None,
-        clipboard: None,
-        vars: None,
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !host.is_ready() && std::time::Instant::now() < deadline {
-        thread::sleep(std::time::Duration::from_millis(5));
-    }
+    let (actor, host) = start(untitled()?, vec![extensions], root, 30)?;
     let record = host.records().into_iter().find(|r| r["id"] == id);
     let health = record.as_ref().map(|r| r["health"].clone());
     let definitions = host
@@ -75,39 +98,14 @@ fn store(input: &Value) -> std::result::Result<Value, Box<dyn std::error::Error 
 }
 /// The definition set a folder of installed extensions contributes, as the
 /// app's viewer and exports receive it (`pm-cli render --definitions`).
-fn definitions(
-    input: &Value,
-) -> std::result::Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+fn definitions(input: &Value) -> Result<Value> {
     let roots = Path::new(
         input["extensions"]
             .as_str()
             .ok_or("extensions directory required")?,
     );
     let root = Path::new(input["work"].as_str().ok_or("work directory required")?);
-    let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
-    let kernel = actor.handle();
-    let document = pm_model::json::parse(&initial()["document"].to_string())?;
-    kernel
-        .open("window", pm_kernel::OpenSource::Untitled(document))
-        .wait()
-        .ok_or("kernel stopped")??;
-    let host = pm_compat_runner::host::ExtensionHost::start(pm_compat_runner::host::HostConfig {
-        kernel,
-        project: "window".into(),
-        roots: vec![roots.to_path_buf()],
-        cache: root.join("cache"),
-        owner: None,
-        text: None,
-        wake: std::sync::Arc::new(|| ()),
-        frames: None,
-        rasters: None,
-        clipboard: None,
-        vars: None,
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    while !host.is_ready() && std::time::Instant::now() < deadline {
-        thread::sleep(std::time::Duration::from_millis(5));
-    }
+    let (actor, host) = start(untitled()?, vec![roots.to_path_buf()], root, 120)?;
     // A partial set would draw a project without some of its effects.
     if !host.is_ready() {
         return Err("the extensions did not finish loading within 120 s".into());
@@ -126,49 +124,29 @@ fn definitions(
 /// A whole profile through the production host, as a project window starts it:
 /// every root, one shared realm, against a real project. Reports each record and
 /// what reached the kernel.
-fn profile(input: &Value) -> std::result::Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-    let roots: Vec<std::path::PathBuf> = input["roots"]
+fn profile(input: &Value) -> Result<Value> {
+    let roots: Vec<PathBuf> = input["roots"]
         .as_array()
         .ok_or("roots required")?
         .iter()
         .filter_map(|r| r.as_str().map(Into::into))
         .collect();
     let root = Path::new(input["work"].as_str().ok_or("work directory required")?);
-    let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
-    let kernel = actor.handle();
     let source = match input["project"].as_str() {
         Some(path) => pm_kernel::OpenSource::File(pm_kernel::open_project(
             Path::new(path),
             Default::default(),
         )?),
-        None => pm_kernel::OpenSource::Untitled(pm_model::json::parse(
-            &initial()["document"].to_string(),
-        )?),
+        None => untitled()?,
     };
-    kernel
-        .open("window", source)
-        .wait()
-        .ok_or("kernel stopped")??;
-    let host = pm_compat_runner::host::ExtensionHost::start(pm_compat_runner::host::HostConfig {
-        kernel,
-        project: "window".into(),
+    let (actor, host) = start(
+        source,
         roots,
-        cache: root.join("cache"),
-        owner: None,
-        text: None,
-        wake: std::sync::Arc::new(|| ()),
-        frames: None,
-        rasters: None,
-        clipboard: None,
-        vars: None,
-    });
-    let wait = input["seconds"].as_u64().unwrap_or(120);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
-    while !host.is_ready() && std::time::Instant::now() < deadline {
-        thread::sleep(std::time::Duration::from_millis(5));
-    }
+        root,
+        input["seconds"].as_u64().unwrap_or(120),
+    )?;
     // Late registrations (timers, promises) settle shortly after activation.
-    thread::sleep(std::time::Duration::from_millis(500));
+    thread::sleep(Duration::from_millis(500));
     let records = host.records();
     let contributions = host.contributions().map(|c| (*c).clone());
     let ready = host.is_ready();
@@ -179,7 +157,7 @@ fn profile(input: &Value) -> std::result::Result<Value, Box<dyn std::error::Erro
         json!({"version":1,"ready":ready,"records":records,"contributions":contributions,"toasts":toasts}),
     )
 }
-fn run() -> std::result::Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+fn run() -> Result<Value> {
     let mut input = String::new();
     io::stdin()
         .take(16 * 1024 * 1024 + 1)

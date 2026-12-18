@@ -57,7 +57,7 @@ pub struct Diagnostic {
     pub message: String,
 }
 
-fn fast_hash(bytes: &[u8]) -> u64 {
+pub(crate) fn fast_hash(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0x517c_c1b7_2722_0a95 ^ (bytes.len() as u64);
     let mut chunks = bytes.chunks_exact(8);
     for chunk in &mut chunks {

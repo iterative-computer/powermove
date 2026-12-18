@@ -237,37 +237,22 @@ fn promises_timers_and_microtasks() {
 }
 
 #[test]
-fn cluster_routing_preserves_sync_closure_and_compat_identity() {
+fn one_kind_is_one_realm_and_compat_shares_nothing_with_extensions() {
     let f = fixture();
-    let a = f.pool.builtin("timeline", false).unwrap();
-    let b = f.pool.builtin("inspector", false).unwrap();
+    let panel = || f.pool.realm(RealmKind::V4Extension("timeline".into()));
+    let (a, b) = (panel().unwrap(), panel().unwrap());
     assert_eq!(
         eval(&a, "globalThis.liveProvider={value:19}; liveProvider.value"),
         "19"
     );
     assert_eq!(eval(&b, "liveProvider.value"), "19");
-    for id in [
-        "viewer",
-        "toolbar",
-        "captions",
-        "layers-3d",
-        "assets",
-        "settings",
-        "mods",
-        "unknown-callback",
-    ] {
-        assert_eq!(builtin_cluster(id), RealmKind::BuiltinEditor);
-    }
-    let c = f.pool.builtin("timeline", true).unwrap();
-    let d = f.pool.builtin("viewer", true).unwrap();
+    let c = f.pool.realm(RealmKind::Compat).unwrap();
+    let d = f.pool.realm(RealmKind::Compat).unwrap();
     eval(&c, "globalThis.compatOnly=23");
     assert_eq!(eval(&d, "compatOnly"), "23");
     assert_eq!(eval(&a, "typeof compatOnly"), "undefined");
-    let rest = f.pool.builtin("effects", false).unwrap();
-    assert_eq!(eval(&rest, "__kind"), "rest");
     close(&a);
     close(&c);
-    close(&rest);
 }
 #[test]
 fn one_isolate_per_extension_and_all_snapshot_kinds() {
@@ -277,7 +262,7 @@ fn one_isolate_per_extension_and_all_snapshot_kinds() {
     eval(&a, "globalThis.privateValue=13");
     assert_eq!(eval(&b, "typeof privateValue"), "undefined");
     for (kind, name) in [
-        (RealmKind::BuiltinAgent, "agent"),
+        (RealmKind::V4Extension("three".into()), "extension"),
         (RealmKind::Compiler, "compiler"),
     ] {
         let r = f.pool.realm(kind).unwrap();

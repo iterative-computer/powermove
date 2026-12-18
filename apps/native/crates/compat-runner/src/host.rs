@@ -2140,24 +2140,10 @@ impl Owner {
         let Some(router) = &mut self.router else {
             return;
         };
-        struct Realmward(Vec<Value>);
-        impl TrySink<pm_remote_dom::protocol::PageMessage> for Realmward {
-            fn try_send(
-                &mut self,
-                message: pm_remote_dom::protocol::PageMessage,
-            ) -> std::result::Result<(), pm_remote_dom::Error> {
-                self.0.push(
-                    serde_json::to_value(message)
-                        .map_err(|_| pm_remote_dom::Error::Invalid("page message"))?,
-                );
-                Ok(())
-            }
-        }
-        let mut delivered = Realmward(vec![]);
-        if router.receive(message, &mut delivered).is_err() {
+        let Ok(delivered) = router.received(message) else {
             return;
-        }
-        for message in &delivered.0 {
+        };
+        for message in &delivered {
             // The page could not apply a batch: its extension panels stop
             // drawing. Say which batch and why.
             if message["kind"] == "fault" {
@@ -2180,9 +2166,9 @@ impl Owner {
         }
         // The realm takes them as data, all that came meanwhile in one task
         // and one flush, not each as a script it compiles.
-        if !delivered.0.is_empty()
+        if !delivered.is_empty()
             && let Some(live) = &self.realm
-            && live.host.push_page_messages(delivered.0)
+            && live.host.push_page_messages(delivered)
         {
             self.eval("__compat.receivePage()");
         }
