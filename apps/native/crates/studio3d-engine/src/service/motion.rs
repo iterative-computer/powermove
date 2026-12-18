@@ -119,6 +119,35 @@ impl Illumination {
         }
     }
 
+    pub(super) fn changed(self, prev: Self) -> bool {
+        if self.shadows != prev.shadows
+            || self.exposure != prev.exposure
+            || self.ambient != prev.ambient
+        {
+            return true;
+        }
+        use PreviewSky::*;
+        match (self.sky, prev.sky) {
+            (Gradient(a), Gradient(b)) => a != b,
+            (
+                Image { generation: ga, rotation: ra, intensity: ia, visible: va },
+                Image { generation: gb, rotation: rb, intensity: ib, visible: vb },
+            ) => ga != gb || ra != rb || ia != ib || va != vb,
+            (Procedural(a), Procedural(b)) => {
+                a.elevation != b.elevation
+                    || a.azimuth != b.azimuth
+                    || a.turbidity != b.turbidity
+                    || a.ground_albedo != b.ground_albedo
+                    || a.intensity != b.intensity
+                    || a.sun_intensity != b.sun_intensity
+                    || a.sun_radius != b.sun_radius
+                    || a.overcast != b.overcast
+                    || a.visible != b.visible
+            }
+            _ => true,
+        }
+    }
+
     pub(super) fn follows(self, prev: Self) -> bool {
         if self.shadows != prev.shadows
             || (self.exposure - prev.exposure).abs() > 0.5 * self.exposure.max(prev.exposure)

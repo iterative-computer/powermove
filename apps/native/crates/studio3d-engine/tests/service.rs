@@ -1069,7 +1069,7 @@ fn instant_metalfx_export_is_deterministic_and_fast_across_animated_1080p_frames
     let source = AnimatedProduction {
         mesh: Arc::new(mesh::sphere(Vec3::ZERO, 0.7, 24, 48)),
     };
-    let mut service = StudioService::default();
+    let mut service = StudioService::for_image_comparison();
     let req0 = SceneRequest {
         composition: "export".into(),
         revision: 1,
@@ -2008,12 +2008,12 @@ fn export_reprojects_smooth_softbox_motion_but_relights_every_frame() {
     let tier = Tier::Final { samples: 32, salt: 1, denoise: Denoise::Oidn };
     let mut last = None;
     for (frame, reuse) in [false, true, true, false, true, false, false].into_iter().enumerate() {
-        // Non-16-aligned width exercises the MetalFX temporal motion export
-        // path even when Metal zero-copy OIDN is installed for combined scenes.
+        // Multi-layer render exercises the MetalFX temporal motion export
+        // path even when Metal zero-copy OIDN is enabled for combined scenes.
         let req = SceneRequest {
             width: 648, height: 360, ticks: frame as i64 * FRAME_30, ..request()
         };
-        let result = service.render_bottom_up_combined(&source, req, tier, &["left", "right"]).unwrap();
+        let result = service.render(&source, req, tier).unwrap();
         assert_eq!(result.timings.reused_history, reuse, "frame {frame}");
         if reuse {
             assert_eq!(result.samples, 6, "moving lights need fresh shadow samples");

@@ -207,30 +207,21 @@ fn prepare_adaptive(@builtin(global_invocation_id) g: vec3u) {
   }
 }
 
+// Horizontal separable DoF-aware aux smooth: reads ONLY bgsum/gbuf, writes ONLY accum (scratch).
 @compute @workgroup_size(8, 8)
-fn smooth_dof_aux(@builtin(global_invocation_id) g: vec3u) {
+fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let w = i32(Q.dims.x);
-  let h = i32(Q.dims.y);
   let x = i32(g.x);
   let y = i32(g.y);
   let idx = u32(y * w + x);
-  // Q.dims.z bit 0: 0 = albedo (bgsum), 1 = normal (gbuf)
-  // Q.dims.z bit 1: 0 = horizontal pass (src -> accum), 1 = vertical pass (accum -> dst)
   let is_normal = (Q.dims.z & 1u) != 0u;
-  let is_vert = (Q.dims.z & 2u) != 0u;
-  let b0 = select(gbuf[idx].w, accum[idx].w, is_vert);
+  let b0 = gbuf[idx].w;
   if (b0 <= 1.25) {
-    if (is_vert) {
-      let v = accum[idx];
-      if (is_normal) {
-        gbuf[idx] = vec4f(v.xyz, b0);
-      } else {
-        bgsum[idx] = vec4f(v.xyz, 0.0);
-      }
+    if (is_normal) {
+      accum[idx] = vec4f(gbuf[idx].xyz, b0);
     } else {
-      let v = select(bgsum[idx].xyz, gbuf[idx].xyz, is_normal);
-      accum[idx] = vec4f(v, b0);
+      accum[idx] = vec4f(bgsum[idx].xyz, b0);
     }
     return;
   }
@@ -239,30 +230,63 @@ fn smooth_dof_aux(@builtin(global_invocation_id) g: vec3u) {
   var sum = vec3f(0.0);
   var wsum = 0.0;
   for (var d = -radius; d <= radius; d++) {
-    let nx = select(clamp(x + d, 0, w - 1), x, is_vert);
-    let ny = select(y, clamp(y + d, 0, h - 1), is_vert);
-    let nidx = u32(ny * w + nx);
-    let nb = select(gbuf[nidx].w, accum[nidx].w, is_vert);
+    let nx = clamp(x + d, 0, w - 1);
+    let nidx = u32(y * w + nx);
+    let nb = gbuf[nidx].w;
     let ws = exp(-f32(d * d) * inv_2s2);
     let wd = select(smoothstep(0.6, 1.5, nb), 1.0, d == 0);
     let wt = ws * wd;
-    let val = select(
-      select(bgsum[nidx].xyz, gbuf[nidx].xyz, is_normal),
-      accum[nidx].xyz,
-      is_vert,
-    );
+    var val = vec3f(0.0);
+    if (is_normal) {
+      val = gbuf[nidx].xyz;
+    } else {
+      val = bgsum[nidx].xyz;
+    }
     sum += val * wt;
     wsum += wt;
   }
-  let avg = sum / max(wsum, 1e-6);
-  if (is_vert) {
+  accum[idx] = vec4f(sum / max(wsum, 1e-6), b0);
+}
+
+// Vertical separable DoF-aware aux smooth: reads ONLY accum (scratch), writes ONLY bgsum or gbuf.
+@compute @workgroup_size(8, 8)
+fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let w = i32(Q.dims.x);
+  let h = i32(Q.dims.y);
+  let x = i32(g.x);
+  let y = i32(g.y);
+  let idx = u32(y * w + x);
+  let is_normal = (Q.dims.z & 1u) != 0u;
+  let center = accum[idx];
+  let b0 = center.w;
+  if (b0 <= 1.25) {
     if (is_normal) {
-      gbuf[idx] = vec4f(safe_normalize(avg), b0);
+      gbuf[idx] = vec4f(center.xyz, b0);
     } else {
-      bgsum[idx] = vec4f(clamp(avg, vec3f(0.0), vec3f(1.0)), 0.0);
+      bgsum[idx] = vec4f(center.xyz, 0.0);
     }
+    return;
+  }
+  let radius = clamp(i32(b0 * 0.6), 1, 6);
+  let inv_2s2 = 1.0 / (2.0 * f32(radius) * f32(radius) * 0.25);
+  var sum = vec3f(0.0);
+  var wsum = 0.0;
+  for (var d = -radius; d <= radius; d++) {
+    let ny = clamp(y + d, 0, h - 1);
+    let nidx = u32(ny * w + x);
+    let tap = accum[nidx];
+    let ws = exp(-f32(d * d) * inv_2s2);
+    let wd = select(smoothstep(0.6, 1.5, tap.w), 1.0, d == 0);
+    let wt = ws * wd;
+    sum += tap.xyz * wt;
+    wsum += wt;
+  }
+  let avg = sum / max(wsum, 1e-6);
+  if (is_normal) {
+    gbuf[idx] = vec4f(safe_normalize(avg), b0);
   } else {
-    accum[idx] = vec4f(avg, b0);
+    bgsum[idx] = vec4f(clamp(avg, vec3f(0.0), vec3f(1.0)), 0.0);
   }
 }
 "#;
@@ -290,7 +314,8 @@ pub(super) struct ZeroCopyOidn {
     horizontal: wgpu::ComputePipeline,
     pack: wgpu::ComputePipeline,
     prepare: wgpu::ComputePipeline,
-    smooth_dof_aux: wgpu::ComputePipeline,
+    smooth_dof_aux_h: wgpu::ComputePipeline,
+    smooth_dof_aux_v: wgpu::ComputePipeline,
     prepare_layout: wgpu::BindGroupLayout,
     prepare_params: wgpu::Buffer,
     pack_layout: wgpu::BindGroupLayout,
@@ -457,11 +482,19 @@ impl ZeroCopyOidn {
             compilation_options: Default::default(),
             cache: None,
         });
-        let smooth_dof_aux = r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("oidn-smooth-dof-aux"),
+        let smooth_dof_aux_h = r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("oidn-smooth-dof-aux-h"),
             layout: Some(&prepare_pl),
             module: &prepare_module,
-            entry_point: Some("smooth_dof_aux"),
+            entry_point: Some("smooth_dof_aux_h"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let smooth_dof_aux_v = r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("oidn-smooth-dof-aux-v"),
+            layout: Some(&prepare_pl),
+            module: &prepare_module,
+            entry_point: Some("smooth_dof_aux_v"),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -486,7 +519,8 @@ impl ZeroCopyOidn {
             horizontal,
             pack,
             prepare,
-            smooth_dof_aux,
+            smooth_dof_aux_h,
+            smooth_dof_aux_v,
             prepare_layout,
             prepare_params,
             pack_layout,
@@ -676,7 +710,8 @@ impl ZeroCopyOidn {
                         self.normal_filter = std::ptr::null_mut();
                     }
                 }
-                let max_mem = if use_neural_aux { 128 } else { 256 };
+                let high_res = u64::from(w) * u64::from(h) > 2_500_000;
+                let max_mem = if use_neural_aux || high_res { 128 } else { 256 };
                 oidnSetFilterBool(self.filter, cname("hdr").as_ptr(), true);
                 oidnSetFilterBool(self.filter, cname("cleanAux").as_ptr(), true);
                 oidnSetFilterInt(self.filter, cname("quality").as_ptr(), quality);
@@ -759,10 +794,34 @@ impl ZeroCopyOidn {
     }
 }
 
+/// Policy for stream-compacted adaptive zero-copy Metal GPU OIDN stills.
+#[derive(Clone, Copy, Debug)]
+pub struct AdaptiveConfig {
+    pub min_samples: u32,
+    pub max_samples: u32,
+    pub relative_error: f32,
+    pub absolute_error: f32,
+    /// Optional wall-clock tracing ceiling in ms (0 = run deterministically to
+    /// convergence or `max_samples`).
+    pub budget_ms: u64,
+}
+
+impl Default for AdaptiveConfig {
+    fn default() -> Self {
+        Self {
+            min_samples: 8,
+            max_samples: 128,
+            relative_error: 0.09,
+            absolute_error: 0.010,
+            budget_ms: 0,
+        }
+    }
+}
+
 impl Renderer {
     /// Returns true if native zero-copy Metal GPU OIDN is available on this Mac.
     pub fn has_zero_copy_oidn(&mut self) -> bool {
-        if self.oidn_mtl.iter().any(Option::is_none) {
+        if self.oidn_zc_failed || self.oidn_mtl.iter().any(Option::is_none) {
             return false;
         }
         if self.oidn_zc.is_some() {
@@ -773,7 +832,11 @@ impl Renderer {
                 self.oidn_zc = Some(zc);
                 true
             }
-            Err(_) => false,
+            Err(error) => {
+                self.oidn_zc_failed = true;
+                eprintln!("Studio zero-copy Metal OIDN unavailable: {error}");
+                false
+            }
         }
     }
 
@@ -785,7 +848,7 @@ impl Renderer {
         bounces: u32,
         quality: crate::oidn::Quality,
     ) -> Result<(Vec<u8>, f64), String> {
-        let (bytes, _, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, false, false, false, None)?;
+        let (bytes, _, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, false, false, None, None)?;
         Ok((bytes, ms))
     }
 
@@ -797,7 +860,7 @@ impl Renderer {
         quality: crate::oidn::Quality,
         flip_y: bool,
     ) -> Result<(wgpu::Texture, f64), String> {
-        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, false, None)?;
+        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, None, None)?;
         Ok((tex.unwrap(), ms))
     }
 
@@ -811,23 +874,23 @@ impl Renderer {
         flip_y: bool,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<(wgpu::Texture, f64), String> {
-        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, false, cancelled)?;
+        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, None, cancelled)?;
         Ok((tex.unwrap(), ms))
     }
 
-    /// Variable stream-compacted adaptive (8 -> 1024 spp) zero-copy Metal GPU
-    /// OIDN still renderer for Full Quality viewer frames and offline stills.
-    /// Smooth areas stop at 8 spp while high-variance close-up detail climbs up
-    /// to 1024 spp within the same render-time budget.
+    /// Variable stream-compacted adaptive zero-copy Metal GPU OIDN still renderer
+    /// for Full Quality viewer frames and offline stills, honoring caller sample
+    /// bounds and noise threshold.
     pub fn render_instant_cycles_adaptive_texture_interruptible(
         &mut self,
         sample_scale: u32,
         bounces: u32,
         quality: crate::oidn::Quality,
         flip_y: bool,
+        adaptive: AdaptiveConfig,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<(wgpu::Texture, f64), String> {
-        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, true, cancelled)?;
+        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, Some(adaptive), cancelled)?;
         Ok((tex.unwrap(), ms))
     }
 
@@ -838,7 +901,7 @@ impl Renderer {
         quality: crate::oidn::Quality,
         texture_only: bool,
         flip_y: bool,
-        allow_adaptive: bool,
+        adaptive_cfg: Option<AdaptiveConfig>,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<(Vec<u8>, Option<wgpu::Texture>, f64), String> {
         let start = Instant::now();
@@ -858,38 +921,57 @@ impl Renderer {
         }
         let ic_timings = std::env::var_os("STUDIO_IC_TIMINGS").is_some();
         let gpu_before_oidn = ic_timings.then(|| self.allocated_gpu_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0));
+        if self.oidn_zc_failed {
+            return Err("Studio zero-copy Metal OIDN previously failed to initialize".into());
+        }
         if self.oidn_zc.is_none() {
-            self.oidn_zc = Some(ZeroCopyOidn::new(self)?);
+            match ZeroCopyOidn::new(self) {
+                Ok(zc) => self.oidn_zc = Some(zc),
+                Err(error) => {
+                    self.oidn_zc_failed = true;
+                    return Err(error);
+                }
+            }
         }
         if cancelled.is_some_and(|c| c()) {
             return Err("Studio refinement superseded".into());
         }
-        // 1. Variable stream-compacted adaptive tracing (8 -> 1024 spp) fed into
-        //    zero-copy Metal GPU OIDN. Smooth surfaces converge at 8 spp while
-        //    high-variance detail (knurled metal, bevels, grilles, sharp shadows)
-        //    climbs to 1024 spp within the same render-time budget.
+        // 1. Variable stream-compacted adaptive tracing fed into zero-copy Metal
+        //    GPU OIDN, honoring authored sample bounds and convergence criteria.
         let use_guides = self.use_native_guides();
         let separate_dof_catcher = use_guides && self.base.backdrop[3] > 0.0 && self.backdrop[3] > 0.5;
-        let use_adaptive = allow_adaptive
-            && self.uses_hardware_rt()
-            && !separate_dof_catcher
-            && std::env::var_os("STUDIO_NO_ADAPTIVE_IC").is_none();
+        let active_adaptive = adaptive_cfg.filter(|_| {
+            self.uses_hardware_rt()
+                && !separate_dof_catcher
+                && std::env::var_os("STUDIO_NO_ADAPTIVE_IC").is_none()
+        });
+        let use_adaptive = active_adaptive.is_some();
         let prev_live = self.live;
         let prev_instant = self.instant_neural;
         let prev_cycles = self.instant_cycles;
         let t_trace = Instant::now();
         let stop = || cancelled.is_some_and(|c| c());
         let mut adaptive_stats: Option<(u32, f64, u32)> = None;
-        let trace_gpu_ms = if use_adaptive {
+        let trace_gpu_ms = if let Some(cfg) = active_adaptive {
             self.live = false;
             self.instant_neural = false;
             self.instant_cycles = false;
-            let default_budget = 2600u64 * u64::from(sample_scale.clamp(1, 2));
             let budget_ms = std::env::var("STUDIO_ADAPTIVE_BUDGET_MS")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(default_budget);
-            let res = self.trace_adaptive_variable(8, 1024, bounces, 64, 0.09, 0.010, budget_ms, &stop);
+                .unwrap_or(cfg.budget_ms);
+            let min_spp = cfg.min_samples.max(1);
+            let max_spp = cfg.max_samples.max(min_spp);
+            let res = self.trace_adaptive_variable(
+                min_spp,
+                max_spp,
+                bounces,
+                64,
+                cfg.relative_error,
+                cfg.absolute_error,
+                budget_ms,
+                &stop,
+            );
             self.live = prev_live;
             self.instant_neural = prev_instant;
             self.instant_cycles = prev_cycles;
@@ -995,11 +1077,12 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 5, resource: self.aov.as_entire_binding() },
                 ],
             });
-            // Separable dense H + V Gaussian smooth on defocused pixels (blur_px > 1.25):
-            // 0 = albedo H, 2 = albedo V, 1 = normal H, 3 = normal V.
-            for mode_bits in [0u32, 2u32, 1u32, 3u32] {
+            // Separable dense H + V Gaussian smooth on defocused pixels (blur_px > 1.25)
+            // using distinct H (reads src, writes scratch) and V (reads scratch, writes src)
+            // entry points so no buffer is both read and written in the same dispatch.
+            for (is_normal, is_vert) in [(0u32, false), (0u32, true), (1u32, false), (1u32, true)] {
                 let prep = AdaptivePrepare {
-                    dims: [w, h, mode_bits, 0],
+                    dims: [w, h, is_normal, 0],
                     backdrop: [0.0; 4],
                     exposure: [0.0; 4],
                 };
@@ -1007,7 +1090,7 @@ impl Renderer {
                 let mut enc = self.device.create_command_encoder(&Default::default());
                 {
                     let mut pass = enc.begin_compute_pass(&Default::default());
-                    pass.set_pipeline(&zc.smooth_dof_aux);
+                    pass.set_pipeline(if is_vert { &zc.smooth_dof_aux_v } else { &zc.smooth_dof_aux_h });
                     pass.set_bind_group(0, &smooth_group, &[]);
                     pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
                 }
@@ -1021,8 +1104,9 @@ impl Renderer {
         let guides_gpu_ms = t_guides.elapsed().as_secs_f64() * 1000.0;
         let t_oidn = Instant::now();
 
-        // 3. Execute Intel OIDN directly on wgpu's Metal command queue.
-        // Prefilter noisy inline albedo & normal guides in-place on stills.
+        // 3. Execute Intel OIDN directly on wgpu's Metal command queue and sync
+        //    before checking device errors so runtime Metal/OIDN failures are
+        //    always surfaced rather than silently packing stale output buffers.
         let zc = self.oidn_zc.as_ref().unwrap();
         if use_neural_aux && !zc.albedo_filter.is_null() && !zc.normal_filter.is_null() {
             unsafe {
@@ -1030,11 +1114,22 @@ impl Renderer {
                 oidnExecuteFilterAsync(zc.normal_filter);
             }
         }
-        unsafe { oidnExecuteFilterAsync(zc.filter) };
+        unsafe {
+            oidnExecuteFilterAsync(zc.filter);
+            oidnSyncDevice(zc.device);
+        }
         ZeroCopyOidn::check_device(zc.device)?;
 
-        if ic_timings { unsafe { oidnSyncDevice(zc.device) }; }
         let oidn_gpu_ms = t_oidn.elapsed().as_secs_f64() * 1000.0;
+        self.last_zc_oidn_timings = Some(crate::oidn::FilterTimings {
+            backend: crate::oidn::Backend::Metal,
+            cpu_fallback: false,
+            guide_scale: 1,
+            beauty_ms: oidn_gpu_ms,
+            total_ms: oidn_gpu_ms,
+            beauty_pixels: u64::from(w) * u64::from(h),
+            ..Default::default()
+        });
         if ic_timings {
             let gpu_after_oidn = self.allocated_gpu_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0);
             if let Some((max_spp, mean_spp, final_active)) = adaptive_stats {
@@ -1334,4 +1429,118 @@ fn native_planes_survive_resize_and_texture_output_without_changing_raw_samples(
     assert_eq!(render(&mut r).len(), 128 * 72 * 4);
     r.resize(w, h).unwrap();
     assert!(render(&mut r) == original, "resize changed the image");
+}
+
+#[cfg(test)]
+#[test]
+fn smooth_dof_aux_preserves_in_focus_and_smooths_defocused_without_race() {
+    let (w, h) = (32u32, 32u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_zero_copy_oidn() {
+        return;
+    }
+    r.oidn_zc
+        .as_mut()
+        .unwrap()
+        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_mtl)
+        .expect("bind");
+    let pixels = (w * h) as usize;
+    let mut alb = vec![0.0f32; pixels * 4];
+    let mut nrm = vec![0.0f32; pixels * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) as usize;
+            let checker = if (x + y) % 2 == 0 { 1.0f32 } else { 0.0f32 };
+            let defocused = x >= w / 2;
+            let blur = if defocused { 6.0 } else { 0.0 };
+            alb[idx * 4..idx * 4 + 4].copy_from_slice(&[checker, 1.0 - checker, 0.5, 0.0]);
+            let nx = if checker > 0.5 { 0.6 } else { -0.6 };
+            nrm[idx * 4..idx * 4 + 4].copy_from_slice(&[nx, 0.0, 0.8, blur]);
+        }
+    }
+    r.queue.write_buffer(&r.bgsum, 0, bytemuck::cast_slice(&alb));
+    r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&nrm));
+    let zc = r.oidn_zc.as_ref().unwrap();
+    let output_buf = zc.output.as_ref().unwrap();
+    let smooth_group = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("test smooth dof aux"),
+        layout: &zc.prepare_layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: output_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: r.bgsum.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: r.gbuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: r.ebuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 5, resource: r.aov.as_entire_binding() },
+        ],
+    });
+    for (is_normal, is_vert) in [(0u32, false), (0u32, true), (1u32, false), (1u32, true)] {
+        let prep = AdaptivePrepare {
+            dims: [w, h, is_normal, 0],
+            backdrop: [0.0; 4],
+            exposure: [0.0; 4],
+        };
+        r.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&prep));
+        let mut enc = r.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(if is_vert { &zc.smooth_dof_aux_v } else { &zc.smooth_dof_aux_h });
+            pass.set_bind_group(0, &smooth_group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        r.queue.submit([enc.finish()]);
+    }
+    let out_alb = r.read_f32(&r.bgsum, (pixels * 16) as u64);
+    let out_nrm = r.read_f32(&r.gbuf, (pixels * 16) as u64);
+    // In-focus left half must remain bit-exact untouched.
+    for y in 2..h - 2 {
+        for x in 2..(w / 2 - 2) {
+            let idx = (y * w + x) as usize * 4;
+            assert_eq!(out_alb[idx..idx + 3], alb[idx..idx + 3], "in-focus albedo altered at ({x},{y})");
+            assert_eq!(out_nrm[idx..idx + 3], nrm[idx..idx + 3], "in-focus normal altered at ({x},{y})");
+        }
+    }
+    // Defocused right half interior must converge close to the checkerboard mean (0.5, 0.5, 0.5)
+    // and unit normal (0, 0, 1).
+    for y in 6..h - 6 {
+        for x in (w / 2 + 6)..(w - 6) {
+            let idx = (y * w + x) as usize * 4;
+            assert!((out_alb[idx] - 0.5).abs() < 0.08, "defocused albedo not smoothed at ({x},{y}): {:?}", &out_alb[idx..idx + 3]);
+            assert!((out_nrm[idx]).abs() < 0.08 && out_nrm[idx + 2] > 0.99, "defocused normal not smoothed at ({x},{y}): {:?}", &out_nrm[idx..idx + 3]);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn adaptive_still_honors_custom_sample_bounds_and_reports_metal_timings() {
+    use crate::{oidn::{Backend, Quality}, scene};
+    let (w, h) = (128, 72);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_hardware_rt() || !r.has_zero_copy_oidn() {
+        return;
+    }
+    let scene = scene::preset("hero", "blue", 0.).unwrap();
+    r.set_scene(&scene, &scene.prepare());
+    r.caustics_enabled = false;
+    let cfg = AdaptiveConfig {
+        min_samples: 12,
+        max_samples: 20,
+        relative_error: 0.01,
+        absolute_error: 0.002,
+        budget_ms: 0,
+    };
+    let (tex, _) = r
+        .render_instant_cycles_adaptive_texture_interruptible(1, 4, Quality::High, false, cfg, None)
+        .expect("adaptive render");
+    assert_eq!((tex.width(), tex.height()), (w, h));
+    assert!(
+        (12..=20).contains(&r.samples),
+        "adaptive still violated custom [12, 20] sample bounds: got {}",
+        r.samples
+    );
+    let timings = r.last_zc_oidn_timings.expect("zero-copy Metal OIDN timings recorded");
+    assert_eq!(timings.backend, Backend::Metal);
+    assert_eq!(timings.beauty_pixels, u64::from(w) * u64::from(h));
+    assert!(timings.total_ms > 0.0);
 }

@@ -144,12 +144,13 @@ fn shared_blas_and_displacement_render_in_both_traversal_paths() {
             ..Default::default()
         },
     ];
-    r.set_scene(&s, &s.prepare());
+    let prepared = s.prepare();
+    r.set_scene(&s, &prepared);
     r.hardware_rt = true;
-    r.trace(64, 3, true, 1000000);
+    r.trace(256, 3, true, 1000000);
     let native = r.radiance();
     r.hardware_rt = false;
-    r.trace(64, 3, true, 1000000);
+    r.trace(256, 3, true, 1000000);
     let portable = r.radiance();
     let max = native
         .iter()

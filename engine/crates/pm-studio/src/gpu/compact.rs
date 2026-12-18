@@ -243,6 +243,7 @@ impl Compaction {
 }
 
 impl Renderer {
+    #[cfg_attr(not(all(feature = "oidn", target_os = "macos")), allow(dead_code))]
     pub(super) fn ensure_compact_pipeline(
         &mut self,
         specialize_mask: Option<u32>,
@@ -341,18 +342,30 @@ impl Renderer {
         }
     }
 
-    pub(super) fn read_compact_active_count(&self) -> u32 {
-        let Some(compact) = self.compaction.as_ref() else { return 0; };
+    #[cfg_attr(not(all(feature = "oidn", target_os = "macos")), allow(dead_code))]
+    pub(super) fn read_compact_active_count(&self) -> Result<u32, String> {
+        let Some(compact) = self.compaction.as_ref() else { return Ok(0); };
         let slice = compact.count_readback.slice(..16);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let status = std::sync::Arc::new(std::sync::Mutex::new(None::<Result<(), wgpu::BufferAsyncError>>));
+        let status_cb = status.clone();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            *status_cb.lock().unwrap() = Some(res);
+        });
         self.wait();
+        match status.lock().unwrap().take() {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Err(format!("GPU compaction readback failed: {e}")),
+            None => return Err("GPU compaction readback did not complete".into()),
+        }
         let count = {
-            let mapped = slice.get_mapped_range().expect("mapped compact count");
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|e| format!("GPU compaction range error: {e}"))?;
             let words: &[u32] = bytemuck::cast_slice(&mapped);
             words[3]
         };
         compact.count_readback.unmap();
-        count
+        Ok(count)
     }
 
     pub(super) fn encode_compact_step(

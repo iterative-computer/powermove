@@ -33,6 +33,8 @@ pub use query::SurfacePick;
 mod metalfx;
 #[cfg(all(feature="oidn",target_os="macos"))]
 mod oidn_zero_copy;
+#[cfg(all(feature="oidn",target_os="macos"))]
+pub use oidn_zero_copy::AdaptiveConfig;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -374,6 +376,7 @@ const NATIVE_GUIDES: u32 = 1 << 13;
 const EMITTER_BOUNDS: u32 = 1 << 14;
 const LEAN_PATHS: u32 = 1 << 15;
 const PATH_GUIDING: u32 = 1 << 16;
+#[cfg_attr(not(all(feature = "oidn", target_os = "macos")), allow(dead_code))]
 pub(super) const FAST_ADAPTIVE: u32 = 1 << 17;
 const GUIDE_GRID_BYTES: u64 = 16384 * 16 * 4;
 /// The largest rig trace.wgsl weighs in full at a visible surface.
@@ -1193,43 +1196,43 @@ const FLOOR_A = vec3i(414, 0, 332);
 const FLOOR_B = vec3i(-142, 0, -298);
 @compute @workgroup_size(1)
 fn seed_grid() {
-  if (cell_hash(ZERO_HASH, 1) != 0u || photon_key(ZERO_HASH, 1) == 0u) { return; }
-  let b = cell_hash(ALIAS_B, 1);
-  atomicStore(&grid[photon_slot(b, 0u) * 8u + 3u], photon_key(ALIAS_B, 1) ^ 2u);
-  let first = claim_cell(ALIAS_A, 1);
-  let second = claim_cell(ALIAS_B, 1);
-  let zero = claim_cell(ZERO_HASH, 1);
+  if (cell_hash(ZERO_HASH, 1, 0u) != 0u || photon_key(ZERO_HASH, 1, 0u) == 0u) { return; }
+  let b = cell_hash(ALIAS_B, 1, 0u);
+  atomicStore(&grid[photon_slot(b, 0u) * 8u + 3u], photon_key(ALIAS_B, 1, 0u) ^ 2u);
+  let first = claim_cell(ALIAS_A, 1, 0u);
+  let second = claim_cell(ALIAS_B, 1, 0u);
+  let zero = claim_cell(ZERO_HASH, 1, 0u);
   if (first == second || min(min(first, second), zero) < 0) { return; }
-  let mesh_a = claim_cell(MESH_A, 0);
-  let mesh_b = claim_cell(MESH_B, 0);
-  let floor_a = claim_cell(FLOOR_A, 2);
-  let floor_b = claim_cell(FLOOR_B, 2);
+  let mesh_a = claim_cell(MESH_A, 0, 0u);
+  let mesh_b = claim_cell(MESH_B, 0, 0u);
+  let floor_a = claim_cell(FLOOR_A, 2, 0u);
+  let floor_b = claim_cell(FLOOR_B, 2, 0u);
   if (min(min(mesh_a, mesh_b), min(floor_a, floor_b)) < 0) { return; }
   atomicStore(&grid[u32(mesh_a)], 11u);
   atomicStore(&grid[u32(mesh_b)], 12u);
   atomicStore(&grid[u32(floor_a)], 13u);
   atomicStore(&grid[u32(floor_b)], 14u);
-  let h = cell_hash(TEST_CELL, 1);
+  let h = cell_hash(TEST_CELL, 1, 0u);
   for (var k = 0u; k + 1u < PHOTON_PROBES; k++) {
-    atomicStore(&grid[photon_slot(h, k) * 8u + 3u], photon_key(TEST_CELL, 1) ^ 2u);
+    atomicStore(&grid[photon_slot(h, k) * 8u + 3u], photon_key(TEST_CELL, 1, 0u) ^ 2u);
   }
-  let i = u32(claim_cell(TEST_CELL, 1));
+  let i = u32(claim_cell(TEST_CELL, 1, 0u));
   for (var lane = 0u; lane < 8u; lane++) {
     if (lane != 3u) { atomicStore(&grid[i + lane], lane + 1u); }
   }
 }
 @compute @workgroup_size(1)
 fn read_grid() {
-  let first = find_cell(ALIAS_A, 1);
-  let second = find_cell(ALIAS_B, 1);
-  if (first < 0 || second < 0 || first == second || find_cell(ZERO_HASH, 1) < 0) { return; }
-  let slot = find_cell(TEST_CELL, 1);
+  let first = find_cell(ALIAS_A, 1, 0u);
+  let second = find_cell(ALIAS_B, 1, 0u);
+  if (first < 0 || second < 0 || first == second || find_cell(ZERO_HASH, 1, 0u) < 0) { return; }
+  let slot = find_cell(TEST_CELL, 1, 0u);
   if (slot < 0) { return; }
   let cell = load_photon_cell(u32(slot));
-  accum[0] = vec4f(vec3f(cell.power_key.xyz), f32(find_cell(TEST_CELL, 0)));
+  accum[0] = vec4f(vec3f(cell.power_key.xyz), f32(find_cell(TEST_CELL, 0, 0u)));
   accum[1] = vec4f(cell.count_moment);
-  let slots = vec4i(find_cell(MESH_A, 0), find_cell(MESH_B, 0),
-                    find_cell(FLOOR_A, 2), find_cell(FLOOR_B, 2));
+  let slots = vec4i(find_cell(MESH_A, 0, 0u), find_cell(MESH_B, 0, 0u),
+                    find_cell(FLOOR_A, 2, 0u), find_cell(FLOOR_B, 2, 0u));
   if (any(slots < vec4i(0))) { return; }
   let s = vec4u(slots);
   accum[2] = vec4f(vec4u(load_photon_cell(s.x).power_key.x, load_photon_cell(s.y).power_key.x,
@@ -1240,7 +1243,7 @@ fn read_grid() {
 @compute @workgroup_size(8, 8)
 fn seed_floor(@builtin(global_invocation_id) g: vec3u) {
   let cell = vec3i(i32(g.x) - 256, 0, i32(g.y) - 256);
-  let i = claim_cell(cell, 2);
+  let i = claim_cell(cell, 2, 0u);
   if (i >= 0) { atomicStore(&grid[u32(i) + 4u], g.y * 512u + g.x + 1u); }
 }
 "#;
@@ -1928,6 +1931,10 @@ pub struct Renderer {
     oidn_mtl: [Option<oidn_zero_copy::SharedMetalBuffer>; 3],
     #[cfg(all(feature="oidn",target_os="macos"))]
     oidn_zc:Option<oidn_zero_copy::ZeroCopyOidn>,
+    #[cfg(all(feature="oidn",target_os="macos"))]
+    oidn_zc_failed: bool,
+    #[cfg(all(feature="oidn",target_os="macos"))]
+    pub last_zc_oidn_timings: Option<crate::oidn::FilterTimings>,
     pub metalfx_enabled:bool,
     /// Set before the first frame for pixel comparisons across independent
     /// renderers. Interactive sessions use the interim scaler during startup.
@@ -2256,6 +2263,8 @@ impl Renderer {
             #[cfg(all(feature="metalfx",target_os="macos"))] parked_fx:None,
             #[cfg(all(feature="oidn",target_os="macos"))] oidn_mtl:[accum_mtl,bgsum_mtl,gbuf_mtl],
             #[cfg(all(feature="oidn",target_os="macos"))] oidn_zc:None,
+            #[cfg(all(feature="oidn",target_os="macos"))] oidn_zc_failed: false,
+            #[cfg(all(feature="oidn",target_os="macos"))] last_zc_oidn_timings: None,
             last_surface:None,
             metalfx_enabled:metalfx_ok&&cfg!(all(feature="metalfx",target_os="macos"))&&std::env::var_os("STUDIO_NO_METALFX").is_none(),
             synchronous_metalfx_init: false,
@@ -5372,6 +5381,9 @@ impl Renderer {
 
         let opaque_native = self.can_trace_opaque_native() && !self.samples_glow_inline(0);
         let specialize_mask = self.trace_mask(photons, 0);
+        if cancelled() {
+            return Err("Studio refinement superseded".into());
+        }
         if use_rt && photons {
             self.ensure_rt_photons(None);
         }
@@ -5410,6 +5422,8 @@ impl Renderer {
         }
 
         // 1. Optional precomputed caustic photon pass (exact same physics as Path::Adaptive).
+        //    Chunk large photon passes (<= ~2.1M photons per submit) so slower Macs
+        //    stay well under the macOS GPU watchdog and stay cancellable mid-pass.
         if mapped && (!self.precompute_caustics || self.photons_emitted == 0.0) {
             let photon_start = Instant::now();
             let mut photon_count = if self.precompute_caustics {
@@ -5421,32 +5435,51 @@ impl Renderer {
             if self.coarse_photons {
                 photon_count /= self.photon_budget.divisor();
             }
-            let mut p = self.base;
-            p.dims = [w, h, if self.precompute_caustics { 1 } else { self.frame.wrapping_add(1) }, 4];
-            p.ambient[3] = self.sampling_policy.packed() as f32;
-            p.counts = [self.light_count, bounces, 1, clamp];
-            p.opts = [0, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
-            p.caustic = [self.bounds[3] / 160.0, self.photons_emitted, if self.precompute_caustics { 2.0 } else { 1.0 }, photon_count as f32];
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            enc.clear_buffer(&self.grid, 0, None);
-            self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
-            let group = self.trace_group().clone();
-            {
-                let mut pass = enc.begin_compute_pass(&named_pass("studio photons"));
-                if use_rt {
-                    let rt = self.rt.as_ref().unwrap();
-                    pass.set_pipeline(&rt.photons[&None]);
-                    pass.set_bind_group(1, rt.group.as_ref(), &[]);
-                } else {
-                    pass.set_pipeline(&self.sw.as_ref().unwrap().photons);
+            let chunk_limit = PHOTONS_PER_PASS * 8;
+            let mut remaining = photon_count;
+            let mut chunk_idx = 0u32;
+            while remaining > 0 {
+                if cancelled() {
+                    restore(self);
+                    return Err("Studio refinement superseded".into());
                 }
-                pass.set_bind_group(0, &group, &[]);
-                pass.dispatch_workgroups(photon_count.div_ceil(64).min(4096), photon_count.div_ceil(64 * 4096), 1);
+                let batch_photons = remaining.min(chunk_limit);
+                let mut p = self.base;
+                let seed_frame = if self.precompute_caustics {
+                    chunk_idx.wrapping_add(1)
+                } else {
+                    self.frame.wrapping_add(chunk_idx).wrapping_add(1)
+                };
+                p.dims = [w, h, seed_frame, 4];
+                p.ambient[3] = self.sampling_policy.packed() as f32;
+                p.counts = [self.light_count, bounces, 1, clamp];
+                p.opts = [0, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
+                p.caustic = [self.bounds[3] / 160.0, self.photons_emitted, if self.precompute_caustics { 2.0 } else { 1.0 }, batch_photons as f32];
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                if chunk_idx == 0 {
+                    enc.clear_buffer(&self.grid, 0, None);
+                }
+                self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
+                let group = self.trace_group().clone();
+                {
+                    let mut pass = enc.begin_compute_pass(&named_pass("studio photons"));
+                    if use_rt {
+                        let rt = self.rt.as_ref().unwrap();
+                        pass.set_pipeline(&rt.photons[&None]);
+                        pass.set_bind_group(1, rt.group.as_ref(), &[]);
+                    } else {
+                        pass.set_pipeline(&self.sw.as_ref().unwrap().photons);
+                    }
+                    pass.set_bind_group(0, &group, &[]);
+                    pass.dispatch_workgroups(batch_photons.div_ceil(64).min(4096), batch_photons.div_ceil(64 * 4096), 1);
+                }
+                self.queue.submit([enc.finish()]);
+                self.wait();
+                self.photons_emitted += batch_photons as f32;
+                remaining -= batch_photons;
+                chunk_idx += 1;
             }
-            self.queue.submit([enc.finish()]);
-            self.wait();
             self.timings.photon_setup_ms += photon_start.elapsed().as_secs_f64() * 1000.0;
-            self.photons_emitted += photon_count as f32;
         }
 
         if cancelled() {
@@ -5533,30 +5566,35 @@ impl Renderer {
             let mut enc = self.device.create_command_encoder(&Default::default());
             self.encode_compact_prepare(&mut enc, true);
             self.queue.submit([enc.finish()]);
-            let active = self.read_compact_active_count();
+            let active = match self.read_compact_active_count() {
+                Ok(n) => n,
+                Err(e) => {
+                    restore(self);
+                    return Err(e);
+                }
+            };
             last_active = active;
             if active == 0 {
                 break;
             }
 
+            // Cap per-dispatch adaptive batches at 16 spp so every Metal command
+            // buffer completes well inside the GPU watchdog limit and remains
+            // promptly cancellable even on slower Apple Silicon GPUs or at 4K.
             let active_frac = active as f64 / total_pixels as f64;
             let est_ms_per_spp = (base_ms_per_full_spp * active_frac).max(0.05);
             let mut batch = if samples_done < 16 {
                 4
             } else if samples_done < 32 {
                 8
-            } else if samples_done < 64 {
-                if active_frac < 0.15 { 16 } else { 8 }
-            } else if samples_done < 256 {
-                if active_frac < 0.08 { 32 } else { 16 }
-            } else if active_frac < 0.04 {
-                64
+            } else if active_frac < 0.15 {
+                16
             } else {
-                32
+                8
             };
             if trace_budget_ms > 0 {
                 let remaining_ms = (trace_budget_ms as f64 - budget_start.elapsed().as_secs_f64() * 1000.0).max(20.0);
-                let fit = (remaining_ms / est_ms_per_spp).floor().clamp(4.0, 64.0) as u32;
+                let fit = (remaining_ms / est_ms_per_spp).floor().clamp(4.0, 16.0) as u32;
                 let fit_aligned = (fit / 4).max(1) * 4;
                 batch = batch.min(fit_aligned);
             }

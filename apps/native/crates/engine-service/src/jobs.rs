@@ -1442,9 +1442,13 @@ pub fn run_child() -> Result<()> {
             anyhow::bail!("{}", failure.message);
         }
         #[cfg(feature = "kernel")]
-        crate::studio::attach_with_export_options_fonts(
+        let is_video_sequence = still_times.is_none()
+            && !matches!(settings.format, pm_protocol::priority::ExportFormat::PngStill { .. });
+        #[cfg(feature = "kernel")]
+        crate::studio::attach_with_export_options_fonts_sequence(
             &mut renderer,Arc::new(doc.clone()),&media,composition.as_str(),
             request.studio_quality,request.studio_render_scale.unwrap_or(1.),Some(&fonts),
+            is_video_sequence,
         ).map_err(anyhow::Error::msg)?;
         fonts.sync(&mut renderer, &mut None);
         if let Some(fill) = fill {

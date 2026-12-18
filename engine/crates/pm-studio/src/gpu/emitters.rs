@@ -208,7 +208,9 @@ mod tests {
         scene.materials = vec![
             matte.clone(),
             Material {
-                emission: Vec3::splat(1.),
+                // Keep luminance below glow::LIMIT (0.5) so the scene stays on
+                // the stripped opaque_native path and exercises EMITTER_BOUNDS.
+                emission: Vec3::splat(0.4),
                 ..matte
             },
         ];
@@ -234,7 +236,7 @@ mod tests {
             r.trace(1, 1, true, 64);
             let emission = r.read_f32(&r.ebuf, 32 * 32 * 16);
             for (i, p) in emission.chunks_exact(4).enumerate() {
-                let want = if Some(i) == expected { 1. / 16. } else { 0. };
+                let want = if Some(i) == expected { 0.4 / 16. } else { 0. };
                 assert!(
                     (p[0] - want).abs() < 1e-5,
                     "pixel {i}: {p:?}, expected {want}"
@@ -272,6 +274,6 @@ mod tests {
         renderer.trace(1, 1, true, 64);
         let emission = renderer.read_f32(&renderer.ebuf, 32 * 32 * 16);
         let center = emission[4 * (16 * 32 + 16)];
-        assert!((center - 1. / 16.).abs() < 1e-5, "diagonal: {center}");
+        assert!((center - 0.4 / 16.).abs() < 1e-5, "diagonal: {center}");
     }
 }

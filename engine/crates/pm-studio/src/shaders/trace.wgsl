@@ -3191,9 +3191,10 @@ fn draw_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> RigDraw {
   var total = 0.;
   // Stratify light selection across samples in mode=3 so every dominant lamp
   // in a 4..32-light rig is sampled proportionally with minimal variance.
+  // Mix the frame seed so selection never locks to screen coordinates in motion.
   var pick = select(
     rnd(),
-    fract(f32(pcg(cur_pixel_idx ^ pcg(0x9e3779b9u)) >> 8u) * (1. / 16777216.) + f32(cur_sample_idx) * 0.61803399),
+    fract(f32(pcg(cur_pixel_idx ^ pcg(P.dims.z * 0x9e3779b9u + 0x85ebca6bu)) >> 8u) * (1. / 16777216.) + f32(cur_sample_idx) * 0.61803399),
     mode() == 3u,
   );
   var score = 0.;
@@ -5257,7 +5258,8 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   var albedo_sum = vec3f(0.0);
   var normal_sum = vec3f(0.0);
   var pixel_dispersive = false;
-  var max_blur_px = 0.0;
+  var blur_sum = 0.0;
+  var blur_n = 0.0;
   var receiver = vec2f(0.);
   var receiver_count = 0.;
   var receiver_sum = vec3f(0.);
@@ -5333,7 +5335,8 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       let dof_inline = spec_on(32768u) && P.cam_pos.w > 0.;
       pixel_dispersive = pixel_dispersive || (hard_pixel_spp == 6u * max(P.dims.w, 1u));
       if (dof_inline && smp.depth > 0.) {
-        max_blur_px = max(max_blur_px, blur_radius_pixels(smp.depth) * max(1., P.iris.w));
+        blur_sum += blur_radius_pixels(smp.depth) * max(1., P.iris.w);
+        blur_n += 1.0;
       }
       if (i == 0u) {
         first_object = smp.object;
@@ -5352,7 +5355,8 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
           }
         }
       } else {
-        let heavy_bokeh = dof_inline && max_blur_px > 3.5;
+        let mean_blur = select(0.0, blur_sum / blur_n, blur_n > 0.0);
+        let heavy_bokeh = dof_inline && mean_blur > 3.5;
         let albedo_edge = !native_guides() && !heavy_bokeh && i > 0u
           && dot(abs(sample_albedo - albedo_sum / f32(i)), vec3f(1.0)) > 0.35;
         let sample_l = dot(smp.radiance, vec3f(0.2126, 0.7152, 0.0722)) * P.env_zenith.w;
@@ -5509,13 +5513,14 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     } else {
       cur_accum = vec4f(min(max(scene_lin, vec3f(0.0)), vec3f(60000.0)), coverage);
     }
+    let mean_blur_px = select(0.0, blur_sum / blur_n, blur_n > 0.0);
     let cur_alb = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), 0.0);
-    let cur_nrm = vec4f(safe_normalize(normal_sum), max_blur_px);
+    let cur_nrm = vec4f(safe_normalize(normal_sum), mean_blur_px);
     if (prev_steps > 0.0) {
       ebuf[idx] = mix(ebuf[idx], cur_ebuf, blend);
       accum[idx] = mix(accum[idx], cur_accum, blend);
       bgsum[idx] = mix(bgsum[idx], cur_alb, blend);
-      gbuf[idx] = vec4f(safe_normalize(mix(gbuf[idx].xyz, cur_nrm.xyz, blend)), max(gbuf[idx].w, max_blur_px));
+      gbuf[idx] = vec4f(safe_normalize(mix(gbuf[idx].xyz, cur_nrm.xyz, blend)), mix(gbuf[idx].w, mean_blur_px, blend));
     } else {
       ebuf[idx] = cur_ebuf;
       accum[idx] = cur_accum;

@@ -417,8 +417,16 @@ impl SceneSource for ViewerSource {
         self.read(|s| Ok(s.is_interactive_preview())).unwrap_or(false)
     }
 
+    fn is_cancellable_preview(&self) -> bool {
+        self.read(|s| Ok(s.is_cancellable_preview())).unwrap_or(false)
+    }
+
     fn preview_cancelled(&self, request: &SceneRequest) -> bool {
         self.read(|s| Ok(s.preview_cancelled(request))).unwrap_or(true)
+    }
+
+    fn is_video_sequence(&self) -> bool {
+        self.read(|s| Ok(s.is_video_sequence())).unwrap_or(false)
     }
 
     fn layer_failures(
@@ -497,8 +505,23 @@ pub fn attach_with_export_options_fonts(
     quality:Option<serde_json::Value>, scale:f32,
     fonts:Option<&pm_render::text::host::RenderFonts>,
 )->Result<(),String>{
+    attach_with_export_options_fonts_sequence(renderer, doc, media, composition, quality, scale, fonts, false)
+}
+/// Frozen export options with explicit multi-frame video sequence flag so Frame 0
+/// uses the exact same video pipeline as Frames 1+.
+#[cfg(feature="kernel")]
+pub fn attach_with_export_options_fonts_sequence(
+    renderer:&mut pm_render::Renderer, doc:std::sync::Arc<pm_model::Document>,
+    media:&pm_export::render::MediaPaths, composition:&str,
+    quality:Option<serde_json::Value>, scale:f32,
+    fonts:Option<&pm_render::text::host::RenderFonts>,
+    video_sequence: bool,
+)->Result<(),String>{
     if keep_electron_renderer(renderer, &doc) { return Ok(()); }
-    let mut source=DocumentSource::new(doc,media.clone()).with_native_fonts(fonts).with_export_render_scale(scale)?;
+    let mut source=DocumentSource::new(doc,media.clone())
+        .with_native_fonts(fonts)
+        .with_export_render_scale(scale)?
+        .with_video_sequence(video_sequence);
     if let Some(quality)=quality {source=source.with_quality_override(composition,quality)?;}
     attach_source(renderer,source,Tier::QualityLive);Ok(())
 }

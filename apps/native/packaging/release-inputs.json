@@ -3,5 +3,10 @@
   "transcribe": {
     "spec": "@transcribe-cpp/darwin-arm64-metal@0.6.0",
     "integrity": "sha512-T0hXEe/osxe6WVkWGEwyQbCvWy78rJrvEa+iKuvPldSvuWocBFb97kfs7BB+h888kSLovL+ElW/lKuC5UIm6Uw=="
+  },
+  "oidn": {
+    "version": "2.5.1",
+    "archiveURL": "https://github.com/RenderKit/oidn/releases/download/v2.5.1/oidn-2.5.1.arm64.macos.tar.gz",
+    "sha256": "98e0aca8e7ab69e9f4f0191582a500fd8b0d9085d68662f18ab6469e934a6efd"
   }
 }

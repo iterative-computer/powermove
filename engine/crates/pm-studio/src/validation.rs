@@ -13,7 +13,10 @@ pub fn target_bytes(width: u32, height: u32, max_binding: u64) -> Result<u64, St
     if width == 0 || height == 0 || width > 4096 || height > 4096 || pixels > 8_847_360 {
         return Err("Studio output exceeds the GPU memory budget; reduce the output size".into());
     }
-    let bytes = pixels * 336 + 4096 + 16 * 1024 * 1024;
+    // Active working buffers (accum/bgsum/gbuf/ebuf/aov/oidn/packed) are lazily
+    // allocated and shrink between modes, fitting UHD 4K (3840x2160) cleanly
+    // inside the 2 GiB ceiling while rejecting larger allocations.
+    let bytes = pixels * 248 + 4096 + 16 * 1024 * 1024;
     if pixels * 32 + 4096 > max_binding || bytes > SESSION_BUDGET_BYTES {
         return Err("Studio output exceeds the GPU memory budget; reduce the output size".into());
     }
@@ -331,6 +334,7 @@ mod tests {
     #[test]
     fn oversized_targets_fail_before_creating_a_device() {
         assert!(target_bytes(1920, 1080, u64::MAX).is_ok());
+        assert!(target_bytes(3840, 2160, u64::MAX).is_ok());
         assert!(target_bytes(0, 1080, u64::MAX).is_err());
         assert!(target_bytes(u32::MAX, u32::MAX, u64::MAX).is_err());
         assert!(target_bytes(4096, 2160, u64::MAX).is_err());

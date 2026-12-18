@@ -585,6 +585,7 @@ releaseDate: '2026-11-27T09:30:00.000Z'
         env = {
             "PATH": os.environ.get("PATH", ""),
             "CARGO_TARGET_DIR": str(self.root / "target"),
+            "OIDN_DIR": str(self.root / "oidn"),
             "PM_CARGO": str(fake_cargo),
             "PM_BUILD_COMMIT": "0123456789",
         }
@@ -592,6 +593,7 @@ releaseDate: '2026-11-27T09:30:00.000Z'
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = log.read_text().splitlines()
         self.assertEqual(len(lines), 3)
+        self.assertIn("pm-engine-service/studio-oidn", lines[0])
         for line in lines:
             self.assertIn("--profile dist", line)
             self.assertNotIn("--release", line)

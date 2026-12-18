@@ -17,10 +17,15 @@ pub use pm_render::scene3d::provider::SceneRequest;
 pub trait SceneSource: Send + Sync {
     /// False cancels a superseded viewer refinement between GPU submissions.
     fn refine_progress(&self, _request: &SceneRequest, _progress: crate::status::RefineProgress) -> bool { true }
-    /// Interactive viewport preview (never exports, captures, or offline stills).
+    /// Interactive fast viewport preview (Auto mode; never Full Quality, captures, or exports).
     fn is_interactive_preview(&self) -> bool { false }
+    /// Any viewer preview (both Auto and Full Quality) that should cancel cleanly on user input.
+    fn is_cancellable_preview(&self) -> bool { self.is_interactive_preview() }
     /// True cancels a superseded interactive preview without emitting refine_progress.
     fn preview_cancelled(&self, _request: &SceneRequest) -> bool { false }
+    /// True when rendering a multi-frame video export sequence so Frame 0 uses
+    /// the exact same video pipeline as Frames 1+.
+    fn is_video_sequence(&self) -> bool { false }
     fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String>;
     /// Optional layer transforms before rounding for the GPU. They only hint
     /// which layers to guard when capturing light paths for moving objects.

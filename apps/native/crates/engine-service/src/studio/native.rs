@@ -196,6 +196,7 @@ pub struct DocumentSource {
     quality_override: Option<(String, Value)>,
     // Only frozen export sources set this, including full-size (1.0) jobs.
     export_render_scale: Option<f32>,
+    video_sequence: bool,
     camera: super::ViewCamera,
     view_composition: Option<String>,
     environment_maps: Mutex<Vec<(String, Arc<pm_studio3d_engine::environment::EnvironmentMap>)>>,
@@ -274,6 +275,7 @@ impl DocumentSource {
             resolved: Mutex::default(),
             quality_override: None,
             export_render_scale: None,
+            video_sequence: false,
             camera: super::ViewCamera::Active,
             view_composition: None,
             environment_maps: Mutex::default(),
@@ -296,6 +298,10 @@ impl DocumentSource {
     }
     pub fn with_preview_cancel(mut self, cancel: Option<super::PreviewCancel>) -> Self {
         self.preview_cancel = cancel;
+        self
+    }
+    pub fn with_video_sequence(mut self, video_sequence: bool) -> Self {
+        self.video_sequence = video_sequence;
         self
     }
     pub fn with_resource_cache(mut self, cache: StudioResourceCache) -> Self {
@@ -988,8 +994,14 @@ impl SceneSource for DocumentSource {
     fn is_interactive_preview(&self) -> bool {
         self.preview_cancel.as_ref().is_some_and(|f| matches!(f(), Some((true, _))))
     }
+    fn is_cancellable_preview(&self) -> bool {
+        self.preview_cancel.as_ref().is_some_and(|f| f().is_some())
+    }
     fn preview_cancelled(&self, _request: &SceneRequest) -> bool {
         self.preview_cancel.as_ref().is_some_and(|f| matches!(f(), Some((_, true))))
+    }
+    fn is_video_sequence(&self) -> bool {
+        self.video_sequence
     }
     fn layer_failures(
         &self,

@@ -223,6 +223,7 @@ struct HeldFrame {
     height: u32,
     flip_y: bool,
     combined: bool,
+    interactive_preview: bool,
     tier: Tier,
     quality: Option<crate::extract::FinalQuality>,
     key: Vec<u8>,
@@ -239,6 +240,7 @@ impl HeldFrame {
         tier: Tier,
         flip_y: bool,
         combined: bool,
+        interactive_preview: bool,
         quality: Option<crate::extract::FinalQuality>,
         key: &[u8],
     ) -> bool {
@@ -248,6 +250,7 @@ impl HeldFrame {
             || self.height != request.height
             || self.flip_y != flip_y
             || self.combined != combined
+            || self.interactive_preview != interactive_preview
             || self.quality != quality
             || self.key.as_slice() != key
         {
@@ -519,6 +522,12 @@ impl StudioService {
         if request.width == 0 || request.height == 0 {
             return Err("Studio output is empty".into());
         }
+        if !matches!(tier, Tier::QualityLive | Tier::QualityPlayback)
+            && source.is_cancellable_preview()
+            && source.preview_cancelled(&request)
+        {
+            return Err("Studio refinement superseded".into());
+        }
         let mut quality = if matches!(tier, Tier::Final { .. }) {
             source
                 .final_quality(&request)?
@@ -726,7 +735,7 @@ impl StudioService {
             && let Some(r) = self.renderer.as_ref()
             && let Some(held) = self.held_frame.as_mut()
             && has_separate_backdrop(&held.layers) == separate_backdrop
-            && held.try_reuse(&request, tier, flip_y, combined_all, effective_quality, &key)
+            && held.try_reuse(&request, tier, flip_y, combined_all, interactive_preview, effective_quality, &key)
         {
             let layers = held.layers.clone();
             let samples = held.samples;
@@ -1281,8 +1290,9 @@ impl StudioService {
         let r = self.renderer.as_mut().unwrap();
         let live = matches!(tier, Tier::QualityLive | Tier::QualityPlayback);
         let interactive_preview = source.is_interactive_preview();
+        let cancellable_preview = source.is_cancellable_preview();
         let preview_final = interactive_preview && !live;
-        if !live && source.preview_cancelled(&request) {
+        if !live && cancellable_preview && source.preview_cancelled(&request) {
             return Err("Studio refinement superseded".into());
         }
         r.lean_paths = false;
@@ -1306,8 +1316,7 @@ impl StudioService {
                             != bytemuck::cast_slice::<_, u8>(&next.motion.lights)
                         || bytemuck::cast_slice::<_, u8>(&old.motion.materials)
                             != bytemuck::cast_slice::<_, u8>(&next.motion.materials)
-                        || old_key.get(..old.motion.stable.start)
-                            != key.get(..next.motion.stable.start));
+                        || old.motion.illumination.changed(next.motion.illumination));
                 // Freeze the last resolved frame on a hold, including the first
                 // frame after motion. Advancing jitter or switching denoisers
                 // here would make an otherwise stationary image shimmer.
@@ -1328,6 +1337,7 @@ impl StudioService {
                         height: request.height,
                         flip_y,
                         combined: combined_all,
+                        interactive_preview,
                         tier,
                         quality,
                         key: key.clone(),
@@ -1352,19 +1362,29 @@ impl StudioService {
             }
         }
         drop(prior_export);
-        // Detect consecutive advancing frames of a video export even when
-        // lights animate (e.g. moving sunrise) or cameras cut between shots.
+        let high_sample_custom = quality.is_some_and(|q| {
+            !q.fast_denoise
+                && (q.min_samples >= 32
+                    || (q.max_samples >= 256 && q.noise_threshold <= 0.03))
+        });
+        // Detect multi-frame video exports explicitly from Frame 0 (via
+        // source.is_video_sequence()) so Frame 0 uses the exact same pipeline as
+        // Frames 1+, or via consecutive advancing ticks on non-preview sweeps.
+        // Paused Full Quality viewer frames (cancellable_preview) and explicit
+        // custom high-sample stills never enter video-sequence mode.
         let sequence_export = matches!(tier, Tier::Final { .. })
-            && !preview_final
-            && self.previous_tier == Some(tier)
-            && self.previous.as_ref().is_some_and(|(prev, _)| {
-                prev.composition == request.composition
-                    && prev.revision == request.revision
-                    && prev.width == request.width
-                    && prev.height == request.height
-                    && (1..=(pm_protocol::common::TICKS_PER_SECOND / 8))
-                        .contains(&request.ticks.saturating_sub(prev.ticks))
-            });
+            && !cancellable_preview
+            && !high_sample_custom
+            && (source.is_video_sequence()
+                || (self.previous_tier == Some(tier)
+                    && self.previous.as_ref().is_some_and(|(prev, _)| {
+                        prev.composition == request.composition
+                            && prev.revision == request.revision
+                            && prev.width == request.width
+                            && prev.height == request.height
+                            && (1..=(pm_protocol::common::TICKS_PER_SECOND / 8))
+                                .contains(&request.ticks.saturating_sub(prev.ticks))
+                    })));
         // Lamps or objects that move retrace the caustic map on every frame of an
         // export. History averages an eighth of the photons to the same picture.
         // A map that can be kept is refined to the full count once.
@@ -1431,11 +1451,12 @@ impl StudioService {
                 Tier::Final { salt, .. } => salt,
                 _ => 0,
             };
-            // Use variable 8 -> 1024 spp stream-compacted adaptive tracing and
-            // Quality::High OIDN on stills and Full Quality viewer frames; keep
-            // multi-frame video exports on fast single-pass native tracing with
-            // Quality::Balanced OIDN (~85 ms) and GPU DoF-aware aux smoothing.
-            let adaptive_still = !moving && !sequence_export && q.max_samples >= 32;
+            // Use variable stream-compacted adaptive tracing and Quality::High
+            // OIDN on stills and Full Quality viewer frames, honoring authored
+            // sample bounds and noise thresholds. Keep multi-frame video exports
+            // (starting at Frame 0 via sequence_export) on consistent single-pass
+            // native tracing with Quality::Balanced OIDN (~58 ms) + GPU DoF aux smooth.
+            let adaptive_still = !sequence_export && (!moving || high_sample_custom || cancellable_preview) && q.max_samples >= 32;
             let oidn_q = if adaptive_still {
                 pm_studio::oidn::Quality::High
             } else {
@@ -1445,6 +1466,43 @@ impl StudioService {
                 1
             } else {
                 features.native_scale(q.max_samples)
+            };
+            let adaptive_cfg = if high_sample_custom || q.max_samples < 128 {
+                // Honor explicit custom minSamples, maxSamples, and noiseThreshold
+                // deterministically with no wall-clock cutoff.
+                let min_spp = q.min_samples.max(4);
+                let max_spp = q.max_samples.max(min_spp);
+                pm_studio::gpu::AdaptiveConfig {
+                    min_samples: min_spp,
+                    max_samples: max_spp,
+                    relative_error: q.noise_threshold.clamp(0.005, 0.25),
+                    absolute_error: (q.noise_threshold * 0.35).clamp(0.002, 0.02),
+                    budget_ms: 0,
+                }
+            } else if cancellable_preview {
+                // Interactive Full Quality viewer stays responsive & cancellable
+                // while climbing up to 1024 spp on high-variance close-up detail.
+                let min_spp = q.min_samples.max(8);
+                let max_spp = q.max_samples.max(256).min(1024);
+                pm_studio::gpu::AdaptiveConfig {
+                    min_samples: min_spp,
+                    max_samples: max_spp,
+                    relative_error: (q.noise_threshold * 2.5).clamp(0.02, 0.10),
+                    absolute_error: 0.010,
+                    budget_ms: 2600u64 * u64::from(scale.clamp(1, 2)),
+                }
+            } else {
+                // Offline Production stills run deterministically to convergence
+                // within authored sample bounds (no machine-speed cutoff).
+                let min_spp = q.min_samples.max(8);
+                let max_spp = q.max_samples.max(min_spp);
+                pm_studio::gpu::AdaptiveConfig {
+                    min_samples: min_spp,
+                    max_samples: max_spp,
+                    relative_error: (q.noise_threshold * 2.5).clamp(0.02, 0.12),
+                    absolute_error: 0.010,
+                    budget_ms: 0,
+                }
             };
             let r = self.renderer.as_mut().unwrap();
             r.live = false;
@@ -1458,9 +1516,9 @@ impl StudioService {
             }
             timings.prepare_ms = frame_start.elapsed().as_secs_f64() * 1000.;
             let cancel_check = || source.preview_cancelled(&request);
-            let cancel_opt = Some(&cancel_check as &dyn Fn() -> bool);
+            let cancel_opt = cancellable_preview.then_some(&cancel_check as &dyn Fn() -> bool);
             let ic_result = if adaptive_still {
-                r.render_instant_cycles_adaptive_texture_interruptible(scale, bounces, oidn_q, flip_y, cancel_opt)
+                r.render_instant_cycles_adaptive_texture_interruptible(scale, bounces, oidn_q, flip_y, adaptive_cfg, cancel_opt)
             } else {
                 r.render_instant_cycles_texture_interruptible(scale, bounces, oidn_q, flip_y, cancel_opt)
             };
@@ -1472,6 +1530,9 @@ impl StudioService {
                         outputs[0].0.clone()
                     };
                     timings.pipeline = r.timings;
+                    if let Some(zc_oidn) = r.last_zc_oidn_timings.take() {
+                        timings.oidn = zc_oidn;
+                    }
                     timings.total_ms = frame_start.elapsed().as_secs_f64() * 1000.;
                     let samples_done = r.samples;
                     let adapter = r.adapter.clone();
@@ -1493,6 +1554,7 @@ impl StudioService {
                             height: request.height,
                             flip_y,
                             combined: combined_all,
+                            interactive_preview,
                             tier,
                             quality,
                             key,
@@ -1516,7 +1578,11 @@ impl StudioService {
                 Err(error) if error == "Studio refinement superseded" => {
                     return Err(error);
                 }
-                Err(_) => {}
+                Err(error) => {
+                    eprintln!(
+                        "Studio zero-copy Metal OIDN failed; falling back: {error}"
+                    );
+                }
             }
         }
         // Run the export shader, jitter and denoiser on the viewer's working
@@ -1681,7 +1747,7 @@ impl StudioService {
             let mut layers = Vec::with_capacity(if combined_all { 1 } else { outputs.len() });
             let mut metalfx_ok = true;
             let cancel_check = || source.preview_cancelled(&request);
-            let cancel_opt = preview_final.then_some(&cancel_check as &dyn Fn() -> bool);
+            let cancel_opt = cancellable_preview.then_some(&cancel_check as &dyn Fn() -> bool);
             if combined_all {
                 let include_void = outputs.iter().any(|(_, _, v)| *v);
                 r.set_output_all_objects(include_void);
@@ -1815,6 +1881,7 @@ impl StudioService {
                         height: request.height,
                         flip_y,
                         combined: combined_all,
+                        interactive_preview,
                         tier,
                         quality: quality.or(live_quality),
                         key,
@@ -1906,14 +1973,14 @@ impl StudioService {
             keep
         };
         if refining { r.trace_with_progress(samples, bounces, reset, 0, &progress); }
-        else if preview_final {
+        else if cancellable_preview {
             let stop = || source.preview_cancelled(&request);
             r.trace_interruptible(samples, bounces, reset, 0, &stop);
             if stop() { cancelled.set(true); }
         }
         else if r.live && metalfx { r.queue_live_trace(bounces,6)?; }
         else { r.trace(samples, bounces, reset, if r.live { 6 } else { 0 }); }
-        if cancelled.get() || (preview_final && source.preview_cancelled(&request)) {
+        if cancelled.get() || (cancellable_preview && source.preview_cancelled(&request)) {
             return Err("Studio refinement superseded".into());
         }
         if refining && !source.refine_progress(&request, RefineProgress {
@@ -1930,6 +1997,9 @@ impl StudioService {
             let half_guides = quality.is_some_and(|q| q.half_resolution_guides)
                 || matches!(tier, Tier::QualityRefine { .. });
             prepare_oidn(r, width, height, half_guides, &mut timings)?;
+            if cancellable_preview && source.preview_cancelled(&request) {
+                return Err("Studio refinement superseded".into());
+            }
         } else if !metalfx {
             r.prepare_frame(passes, None)?;
         }
@@ -2092,6 +2162,7 @@ impl StudioService {
                 height: request.height,
                 flip_y,
                 combined: combined_done,
+                interactive_preview,
                 tier,
                 quality,
                 key: key.clone(),
@@ -2477,6 +2548,7 @@ mod tests {
             height: req.height,
             flip_y: true,
             combined: false,
+            interactive_preview: false,
             tier: Tier::QualityPlayback,
             quality: Some(q),
             key: vec![1, 2, 3, 4],
@@ -2486,32 +2558,66 @@ mod tests {
             preview_camera: None,
         };
         let next_tick = SceneRequest { ticks: 23_520_000, ..req.clone() };
-        assert!(held.try_reuse(&next_tick, Tier::QualityPlayback, true, false, Some(q), &[1, 2, 3, 4]));
+        assert!(held.try_reuse(&next_tick, Tier::QualityPlayback, true, false, false, Some(q), &[1, 2, 3, 4]));
+        // Interactive preview mode change (Auto <-> Full Quality) invalidates immediately.
+        assert!(!held.try_reuse(&next_tick, Tier::QualityPlayback, true, false, true, Some(q), &[1, 2, 3, 4]));
         // Combined-mode mismatch invalidates immediately.
-        assert!(!held.try_reuse(&next_tick, Tier::QualityPlayback, true, true, Some(q), &[1, 2, 3, 4]));
+        assert!(!held.try_reuse(&next_tick, Tier::QualityPlayback, true, true, false, Some(q), &[1, 2, 3, 4]));
         // Key change (camera or scene edit) invalidates immediately.
-        assert!(!held.try_reuse(&next_tick, Tier::QualityPlayback, true, false, Some(q), &[1, 2, 3, 5]));
+        assert!(!held.try_reuse(&next_tick, Tier::QualityPlayback, true, false, false, Some(q), &[1, 2, 3, 5]));
         // Quality change invalidates immediately.
         let mut q2 = q;
         q2.max_bounces = 6;
-        assert!(!held.try_reuse(&next_tick, Tier::QualityPlayback, true, false, Some(q2), &[1, 2, 3, 4]));
+        assert!(!held.try_reuse(&next_tick, Tier::QualityPlayback, true, false, false, Some(q2), &[1, 2, 3, 4]));
         // Flip / size / revision mismatch invalidates immediately.
-        assert!(!held.try_reuse(&next_tick, Tier::QualityPlayback, false, false, Some(q), &[1, 2, 3, 4]));
-        assert!(!held.try_reuse(&SceneRequest { width: 1920, ..next_tick.clone() }, Tier::QualityPlayback, true, false, Some(q), &[1, 2, 3, 4]));
-        assert!(!held.try_reuse(&SceneRequest { revision: 4, ..next_tick.clone() }, Tier::QualityPlayback, true, false, Some(q), &[1, 2, 3, 4]));
+        assert!(!held.try_reuse(&next_tick, Tier::QualityPlayback, false, false, false, Some(q), &[1, 2, 3, 4]));
+        assert!(!held.try_reuse(&SceneRequest { width: 1920, ..next_tick.clone() }, Tier::QualityPlayback, true, false, false, Some(q), &[1, 2, 3, 4]));
+        assert!(!held.try_reuse(&SceneRequest { revision: 4, ..next_tick.clone() }, Tier::QualityPlayback, true, false, false, Some(q), &[1, 2, 3, 4]));
         // Never downgrade Final or progressive QualityRefine to a QualityPlayback hold.
         let final_tier = Tier::Final { samples: 32, salt: 1, denoise: Denoise::Oidn };
-        assert!(!held.try_reuse(&next_tick, final_tier, true, false, Some(q), &[1, 2, 3, 4]));
-        assert!(!held.try_reuse(&next_tick, Tier::QualityRefine { samples: 32 }, true, false, Some(q), &[1, 2, 3, 4]));
+        assert!(!held.try_reuse(&next_tick, final_tier, true, false, false, Some(q), &[1, 2, 3, 4]));
+        assert!(!held.try_reuse(&next_tick, Tier::QualityRefine { samples: 32 }, true, false, false, Some(q), &[1, 2, 3, 4]));
         // A scrub to a different tick can reuse the image once. Repeating
         // that tick must resume Live accumulation even after switching tiers.
         let scrub = SceneRequest { ticks: 47_040_000, ..req.clone() };
-        assert!(!held.try_reuse(&next_tick, Tier::QualityLive, true, false, Some(q), &[1, 2, 3, 4]));
-        assert!(held.try_reuse(&scrub, Tier::QualityLive, true, false, Some(q), &[1, 2, 3, 4]));
-        assert!(!held.try_reuse(&scrub, Tier::QualityLive, true, false, Some(q), &[1, 2, 3, 4]));
+        assert!(!held.try_reuse(&next_tick, Tier::QualityLive, true, false, false, Some(q), &[1, 2, 3, 4]));
+        assert!(held.try_reuse(&scrub, Tier::QualityLive, true, false, false, Some(q), &[1, 2, 3, 4]));
+        assert!(!held.try_reuse(&scrub, Tier::QualityLive, true, false, false, Some(q), &[1, 2, 3, 4]));
         // A converged Final hold can serve an identical QualityPlayback static interval.
         let mut final_held = HeldFrame { tier: final_tier, ..held };
-        assert!(final_held.try_reuse(&next_tick, Tier::QualityPlayback, true, false, Some(q), &[1, 2, 3, 4]));
+        assert!(final_held.try_reuse(&next_tick, Tier::QualityPlayback, true, false, false, Some(q), &[1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn full_quality_cancellable_preview_aborts_before_scene_extraction() {
+        struct CancelledFullQuality;
+        impl SceneSource for CancelledFullQuality {
+            fn is_interactive_preview(&self) -> bool { false }
+            fn is_cancellable_preview(&self) -> bool { true }
+            fn preview_cancelled(&self, _request: &SceneRequest) -> bool { true }
+            fn scene(&self, _request: &SceneRequest) -> Result<crate::extract::SceneInput, String> {
+                panic!("scene() must not be invoked after cancellation")
+            }
+        }
+        let mut service = StudioService::for_image_comparison();
+        let req = SceneRequest {
+            composition: "main".into(),
+            revision: 1,
+            ticks: 0,
+            width: 320,
+            height: 180,
+        };
+        let err = service
+            .prepare_scene(
+                &CancelledFullQuality,
+                req,
+                Tier::Final { samples: 128, salt: 1, denoise: Denoise::Oidn },
+                Some(true),
+                None,
+            )
+            .err()
+            .expect("cancelled Full Quality preview must abort");
+        assert_eq!(err, "Studio refinement superseded");
     }
 
     #[test]

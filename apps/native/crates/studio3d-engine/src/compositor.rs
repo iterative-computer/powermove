@@ -43,7 +43,7 @@ pub trait Source: SceneSource {
 struct Pass {
     source: Arc<dyn Source>,
     service: Option<StudioService>,
-    cached: Option<(Tier, RenderedScene)>,
+    cached: Option<(Tier, bool, RenderedScene)>,
     cached_group: Vec<String>,
     traces: u64,
     splats: Option<crate::splats::Rasterizer>,
@@ -80,14 +80,14 @@ impl Pass {
         if self
             .cached
             .as_ref()
-            .is_some_and(|(tier, _)| matches!(tier, Tier::QualityRefine { .. }))
+            .is_some_and(|(tier, _, _)| matches!(tier, Tier::QualityRefine { .. }))
         {
             self.cached = None;
         }
     }
     pub fn counters(&self) -> Counters {
         Counters {
-            samples: self.cached.as_ref().map_or(0, |(_, scene)| scene.samples),
+            samples: self.cached.as_ref().map_or(0, |(_, _, scene)| scene.samples),
             traces: self.traces,
             geometry_uploads: self
                 .service
@@ -197,11 +197,13 @@ impl Pass {
                 .record(device, queue, encoder, splat, &color)?;
             return Ok(color);
         }
+        let interactive_preview = self.source.is_interactive_preview();
         if self
             .cached
             .as_ref()
-            .is_none_or(|(t, s)| {
+            .is_none_or(|(t, ip, s)| {
                 *t != tier
+                    || *ip != interactive_preview
                     || s.request != *request
                     || (s.layers.first().is_some_and(|l| l.layer.is_empty())
                         && !s.layers.iter().any(|l| l.layer == layer))
@@ -234,10 +236,10 @@ impl Pass {
                 #[cfg(feature="oidn")]
                 eprintln!("STUDIO_OIDN_TIMING ticks={} filter={:?} init_ms={:.3} reused={}",request.ticks,rendered.timings.oidn,rendered.timings.oidn_init_ms,rendered.timings.oidn_reused);
             }
-            self.cached = Some((tier, rendered));
+            self.cached = Some((tier, interactive_preview, rendered));
             self.traces += 1;
         }
-        let scene = &self.cached.as_ref().unwrap().1;
+        let scene = &self.cached.as_ref().unwrap().2;
         for failure in &scene.failures {
             if !self
                 .failures
@@ -291,10 +293,11 @@ impl Pass {
         {
             return Ok(None);
         }
+        let interactive_preview = self.source.is_interactive_preview();
         if self
             .cached
             .as_ref()
-            .is_none_or(|(t, s)| *t != tier || s.request != *request)
+            .is_none_or(|(t, ip, s)| *t != tier || *ip != interactive_preview || s.request != *request)
         {
             let rendered = self.service.as_mut().unwrap().render_bottom_up_combined(
                 self.source.as_ref(),
@@ -334,10 +337,10 @@ impl Pass {
             if rendered.layers.first().is_some_and(|l| l.layer.is_empty()) {
                 self.cached_group.extend(layers.iter().map(|id| (*id).to_owned()));
             }
-            self.cached = Some((tier, rendered));
+            self.cached = Some((tier, interactive_preview, rendered));
             self.traces += 1;
         }
-        let scene = &self.cached.as_ref().unwrap().1;
+        let scene = &self.cached.as_ref().unwrap().2;
         for failure in &scene.failures {
             if !self
                 .failures
