@@ -5,7 +5,7 @@
 use pm_model::Document;
 use pm_model::json::{self, Value, parse};
 use pm_model::patch::{
-    Patch, PatchErrorKind, PathPart, apply_patches, diff_patches, is_patch_list, patches_from_value,
+    Patch, PatchErrorKind, PathPart, apply_patches, diff_patches, patches_from_value,
 };
 
 fn vectors() -> Value {
@@ -114,22 +114,6 @@ fn check_cases(cases: &[Value]) {
         cases.len(),
         failures[..failures.len().min(20)].join("\n")
     );
-}
-
-#[test]
-fn is_patch_list_matches_patch_ts() {
-    let vectors = vectors();
-    for case in vectors.get("patchLists").unwrap().as_array().unwrap() {
-        let value = case.get("value").unwrap();
-        let max = case.get("maxBytes").unwrap().as_f64().unwrap() as usize;
-        let ok = case.get("ok").unwrap().as_bool().unwrap();
-        assert_eq!(
-            is_patch_list(value, max),
-            ok,
-            "{}",
-            json::to_canonical_string(value)
-        );
-    }
 }
 
 #[test]

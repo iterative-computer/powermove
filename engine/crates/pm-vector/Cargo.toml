@@ -14,9 +14,10 @@ conformance = []
 # The rendering side (docs/engine/vector.md): coverage scenes
 # and SVG through usvg with filters through resvg. Off for pm-eval and
 # pm-wasm, which need geometry only.
-render = ["dep:i_overlay", "usvg/text", "usvg/system-fonts", "dep:usvg", "dep:resvg", "dep:tiny-skia"]
+render = ["dep:pm-color", "dep:i_overlay", "usvg/text", "usvg/system-fonts", "dep:usvg", "dep:resvg", "dep:tiny-skia"]
 
 [dependencies]
+pm-color = { path = "../pm-color", optional = true }
 pm-model = { path = "../pm-model" }
 kurbo = "0.13.1"
 libm.workspace = true

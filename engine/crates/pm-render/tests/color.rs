@@ -24,7 +24,7 @@
 mod support;
 
 use pm_color::transfer::unit_to_code;
-use pm_export::convert::{ConvertParams, EncoderInput, WorkingFrame, convert, ycbcr_to_rgb};
+use pm_export::convert::{ConvertParams, EncoderInput, WorkingFrame, convert};
 use pm_export::settings::{AlphaOutput, ColorTags, InputFormat, WorkingEncoding};
 use pm_protocol::color::{MatrixCoefficients, Precision};
 use pm_protocol::common::Size;
@@ -214,11 +214,11 @@ fn invariant_2(linear_light: bool) {
                 if c[0] == c[1] && c[1] == c[2] {
                     assert_eq!((cb, cr), (128, 128), "grey {c:?} not neutral at 8 bits");
                 }
-                let back = ycbcr_to_rgb(
+                let back = pm_color::ycbcr::Matrix::BT709.ycbcr_to_rgb([
                     (f64::from(cy) - 16.0) / 219.0,
                     (f64::from(cb) - 128.0) / 224.0,
                     (f64::from(cr) - 128.0) / 224.0,
-                );
+                ]);
                 for k in 0..3 {
                     let d = unit_to_code(back[k], 8).abs_diff(u32::from(c[k]));
                     worst[1] = worst[1].max(d);
@@ -240,11 +240,11 @@ fn invariant_2(linear_light: bool) {
                             "grey {c:?} not neutral at 10 bits"
                         );
                     }
-                    let back = ycbcr_to_rgb(
+                    let back = pm_color::ycbcr::Matrix::BT709.ycbcr_to_rgb([
                         (f64::from(yy) - 4096.0) / 56064.0,
                         (f64::from(cb) - 32768.0) / 57344.0,
                         (f64::from(cr) - 32768.0) / 57344.0,
-                    );
+                    ]);
                     for k in 0..3 {
                         let d = unit_to_code(back[k], 10)
                             .abs_diff(pm_color::standard::ideal_code(c[k], 10));
@@ -264,11 +264,11 @@ fn invariant_2(linear_light: bool) {
                             "grey {c:?} not neutral at 12 bits"
                         );
                     }
-                    let back = ycbcr_to_rgb(
+                    let back = pm_color::ycbcr::Matrix::BT709.ycbcr_to_rgb([
                         (f64::from(yy) - 4096.0) / 56064.0,
                         (f64::from(cb) - 32768.0) / 57344.0,
                         (f64::from(cr) - 32768.0) / 57344.0,
-                    );
+                    ]);
                     for k in 0..3 {
                         let d = unit_to_code(back[k], 12)
                             .abs_diff(pm_color::standard::ideal_code(c[k], 12));

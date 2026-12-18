@@ -361,14 +361,6 @@ impl FrameIndex {
         shown.iter().filter(|s| !**s).count()
     }
 
-    /// Duplicate presentation timestamps make "frame N" ambiguous.
-    pub fn duplicate_pts(&self) -> usize {
-        self.frames
-            .windows(2)
-            .filter(|w| w[0].pts == w[1].pts)
-            .count()
-    }
-
     /// The sync sample decoding starts at for sample `s`: the last sync
     /// sample at or before it in decode order whose own composition time is
     /// not after `s`'s (so `s` is never a leading picture of the chosen sync

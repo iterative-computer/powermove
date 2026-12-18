@@ -162,31 +162,6 @@ fn keep_failed(temp: &std::path::Path, problems: &[String]) {
     }
 }
 
-/// Holds a written QuickTime-family file to what the export asked for and
-/// to the `evidence` of the frames its encoder was handed: the container,
-/// the tags, the sound, the timecode, and every frame's picture.
-pub fn verify_file(
-    path: &std::path::Path,
-    spec: &ExportSpec,
-    evidence: Evidence,
-    audio_frames: u64,
-    cancel: Option<&AtomicBool>,
-) -> Result<verify::VerifyReport, Error> {
-    let (report, problems) = examine(
-        path,
-        spec,
-        evidence,
-        audio_frames,
-        cancel,
-        &AtomicU64::new(0),
-    )?;
-    if problems.is_empty() {
-        Ok(report)
-    } else {
-        Err(Error::Verify(problems.join("; ")))
-    }
-}
-
 /// [`verify_file`], with what was measured and every problem found.
 pub fn examine_file(
     path: &std::path::Path,

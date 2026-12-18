@@ -66,7 +66,7 @@ pub const CUT_RATE: f64 = 32.0;
 /// not re-analyse and its output follows the speed (`pm-stretch` tests),
 /// and the pitch moves by at most 2.4 cents (at 48 kHz), below hearing.
 pub fn unity_band(sample_rate: u32) -> f64 {
-    2.0 / (sample_rate as f64 * pm_stretch::DEFAULT_INTERVAL_SECONDS).floor()
+    2.0 / pm_stretch::default_sizes(sample_rate).1 as f64
 }
 
 /// Whether a constant rate is stretched (else resampled).
@@ -79,7 +79,7 @@ pub fn stretches_constant(rate: f64, sample_rate: u32) -> bool {
 /// analysis block plus the output latency, so the vocoder has heard a whole
 /// block before the first sample kept.
 pub fn preroll(sample_rate: u32) -> i64 {
-    let block = (sample_rate as f64 * pm_stretch::DEFAULT_BLOCK_SECONDS) as i64;
+    let block = pm_stretch::default_sizes(sample_rate).0 as i64;
     // Output latency of the default preset is under one block.
     let p = 2 * block;
     (p + CONTROL - 1) / CONTROL * CONTROL

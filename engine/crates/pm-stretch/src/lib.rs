@@ -87,6 +87,14 @@ pub const SEED: i64 = 0x504d_5354;
 pub const DEFAULT_BLOCK_SECONDS: f64 = 0.12;
 pub const DEFAULT_INTERVAL_SECONDS: f64 = 0.03;
 
+/// (Analysis block, interval) in whole samples at the device rate.
+pub fn default_sizes(sample_rate: u32) -> (usize, usize) {
+    (
+        (sample_rate as f64 * DEFAULT_BLOCK_SECONDS) as usize,
+        (sample_rate as f64 * DEFAULT_INTERVAL_SECONDS) as usize,
+    )
+}
+
 /// The most channels one stretcher processes (the widest layout pm-media
 /// reports is 24 channels, 22.2).
 pub const MAX_CHANNELS: usize = 32;
@@ -186,8 +194,7 @@ fn status(code: c_int) -> Result<()> {
 impl Stretcher {
     /// The library's default preset for `sample_rate`.
     pub fn new(channels: usize, sample_rate: u32) -> Result<Stretcher> {
-        let block = (sample_rate as f64 * DEFAULT_BLOCK_SECONDS) as usize;
-        let interval = (sample_rate as f64 * DEFAULT_INTERVAL_SECONDS) as usize;
+        let (block, interval) = default_sizes(sample_rate);
         Stretcher::with_config(channels, block, interval, SEED)
     }
 
@@ -198,8 +205,7 @@ impl Stretcher {
         sample_rate: u32,
         checkpoint: extern "C" fn(),
     ) -> Result<Stretcher> {
-        let block = (sample_rate as f64 * DEFAULT_BLOCK_SECONDS) as usize;
-        let interval = (sample_rate as f64 * DEFAULT_INTERVAL_SECONDS) as usize;
+        let (block, interval) = default_sizes(sample_rate);
         Self::with_config_inner(channels, block, interval, SEED, Some(checkpoint))
     }
 
@@ -626,6 +632,8 @@ mod tests {
 
     #[test]
     fn reports_the_default_preset() {
+        assert_eq!(default_sizes(44_101), (5292, 1323));
+        assert_eq!(default_sizes(48_000), (5760, 1440));
         let s = Stretcher::new(2, 48_000).unwrap();
         assert_eq!(s.block_samples(), 5760);
         assert_eq!(s.interval_samples(), 1440);

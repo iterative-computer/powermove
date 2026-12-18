@@ -3,7 +3,7 @@
 //! * [`settings`]: what an export produces (codec, container, tags, alpha, dither,
 //!   audio, timecode, destination).
 //! * [`convert`]: the encoder input on the CPU — matrix, siting-aware chroma,
-//!   deterministic [`dither`], codable-range clipping — into `y416`, `v216`, `420v`.
+//!   deterministic [`pm_color::dither`], codable-range clipping — into `y416`, `v216`, `420v`.
 //! * [`pipeline`]: frames and audio into a [`pipeline::Sink`]; test-only sinks capture
 //!   encoder input (`test-sinks` feature).
 //! * `mac` (macOS): VideoToolbox ProRes, H.264, and HEVC with session-property color
@@ -11,7 +11,6 @@
 //!   [`verify`] and an [`atomic`] move into place.
 //! * `webm` (macOS engine integration): VP9 and VP8 (with alpha) through libvpx and Opus through libopus,
 //!   muxed by FFmpeg, verified by demuxing and decoding.
-//! * `stills` (macOS engine integration): Import Image Sequence's lossless VP9 WebM.
 //! * [`png`]: PNG sequences and stills, 8 or 16-bit, verified losslessly.
 //! * [`software`]: headless FFmpeg software codecs through the same [`Sink`] trait.
 //! * [`export`]: platform delivery for every format ([`OutputSink`]).
@@ -24,7 +23,6 @@ pub mod atomic;
 #[cfg(all(feature = "engine", target_os = "macos"))]
 pub mod chroma_policy;
 pub mod convert;
-pub mod dither;
 pub mod evidence;
 #[cfg(all(feature = "engine", target_os = "macos"))]
 pub mod gpu_convert;
@@ -39,12 +37,11 @@ pub mod png;
 pub mod raster;
 #[cfg(all(feature = "engine", target_os = "macos"))]
 mod readback;
+#[cfg(all(feature = "engine", target_os = "macos"))]
 pub mod render;
 pub mod schedule;
 pub mod settings;
 pub mod software;
-#[cfg(all(feature = "engine", target_os = "macos"))]
-pub mod stills;
 pub mod timescale;
 pub mod verify;
 #[cfg(all(feature = "engine", target_os = "macos"))]

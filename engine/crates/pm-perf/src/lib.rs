@@ -49,12 +49,6 @@ macro_rules! counters {
                 }
             }
 
-            /// Whether more is better (a cache hit): reported, never an
-            /// upper bound.
-            pub fn is_benefit(self) -> bool {
-                self.name().ends_with(".hits")
-            }
-
             /// The counter with this name.
             pub fn from_name(name: &str) -> Option<Counter> {
                 match name {
@@ -245,11 +239,6 @@ pub fn count_globally(on: bool) {
     GLOBAL_ON.store(on, Ordering::Relaxed);
 }
 
-/// Whether the process-wide totals are being counted.
-pub fn counting_globally() -> bool {
-    GLOBAL_ON.load(Ordering::Relaxed)
-}
-
 /// Adds `n` to `counter` on this thread (and to the process's total while
 /// [`count_globally`] is on).
 #[inline]
@@ -422,24 +411,7 @@ impl Scope {
 /// #[global_allocator]
 /// static ALLOC: pm_perf::CountingAlloc = pm_perf::CountingAlloc;
 /// ```
-///
-/// [`alloc_counting_installed`] tells a report whether the heap counters
-/// are real.
 pub struct CountingAlloc;
-
-thread_local! {
-    static INSTALLED: Cell<bool> = const { Cell::new(false) };
-}
-
-static ALLOC_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether a [`CountingAlloc`] has allocated in this process (so the heap
-/// counters are counted, not just zero).
-pub fn alloc_counting_installed() -> bool {
-    // Allocating once makes sure an installed allocator has run.
-    drop(std::hint::black_box(Box::new(0u8)));
-    ALLOC_INSTALLED.load(std::sync::atomic::Ordering::Relaxed)
-}
 
 /// Counts one heap allocation of `bytes` on this thread: what
 /// [`CountingAlloc`] does, for allocators that wrap their own (profilers).
@@ -447,12 +419,6 @@ pub fn alloc_counting_installed() -> bool {
 pub fn count_alloc(bytes: usize) {
     add(Counter::HeapAllocs, 1);
     add(Counter::HeapAllocBytes, bytes as u64);
-    let _ = INSTALLED.try_with(|i| {
-        if !i.get() {
-            i.set(true);
-            ALLOC_INSTALLED.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    });
 }
 
 // SAFETY: every call is forwarded to `System` unchanged; counting touches

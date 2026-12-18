@@ -20,7 +20,7 @@ mod three_mf;
 mod usd_mtlx;
 mod xml;
 use crate::{Error, Result, fail};
-pub use obj::ImportFile;
+pub use pm_geom3d::obj::ImportFile;
 use pm_geom3d::{gltf, model_import::glb::GlbWriter};
 use serde_json::json;
 type ResolveCompanion<'a> = dyn FnMut(&str) -> Result<Option<Vec<u8>>> + Send + 'a;
@@ -181,11 +181,11 @@ fn prepare_model(
         (replace_ext(&f.name, "glb"), converted)
     } else if e == "obj" && files.len() > 1 {
         match obj::prepare_import(&files).map_err(|e| Error(e.to_string()))? {
-            obj::Prepared::Glb { name, bytes } => {
+            pm_geom3d::obj::Prepared::Glb { name, bytes } => {
                 load(&name, &bytes)?;
                 (name, bytes)
             }
-            obj::Prepared::Unchanged(_) => (f.name.clone(), f.bytes.clone()),
+            pm_geom3d::obj::Prepared::Unchanged(_) => (f.name.clone(), f.bytes.clone()),
         }
     } else {
         load(&f.name, &f.bytes)?;
@@ -327,19 +327,31 @@ pub fn material_slots_json(model: &Model) -> serde_json::Value {
             .collect::<Vec<_>>()
     )
 }
+
+fn material_json<'a>(name: &str, bytes: &'a [u8]) -> Option<&'a [u8]> {
+    match ext(name).as_str() {
+        "gltf" => Some(bytes),
+        "glb" if bytes.get(..4)? == b"glTF" && bytes.get(16..20)? == b"JSON" => {
+            let len = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+            bytes.get(20..)?.get(..len)
+        }
+        _ => None,
+    }
+}
+
+fn material_label(index: usize, material: &serde_json::Value) -> String {
+    material["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map_or_else(|| format!("Material {}", index + 1), str::to_owned)
+}
+
 /// Slots of an asset imported before `native3dMaterials` was recorded, read
 /// from its file: a GLB's or glTF's JSON material names (cheap: no geometry),
 /// else a full load (FBX).
 pub fn material_slots_from_file(name: &str, bytes: &[u8]) -> Vec<(usize, String)> {
-    let json_text: Option<&[u8]> = match ext(name).as_str() {
-        "gltf" => Some(bytes),
-        "glb" if bytes.len() >= 20 && &bytes[0..4] == b"glTF" => {
-            let len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
-            (&bytes[16..20] == b"JSON" && bytes.len() >= 20 + len).then(|| &bytes[20..20 + len])
-        }
-        _ => None,
-    };
-    if let Some(text) = json_text {
+    if let Some(text) = material_json(name, bytes) {
         let Ok(doc) = serde_json::from_slice::<serde_json::Value>(text) else {
             return vec![];
         };
@@ -348,13 +360,7 @@ pub fn material_slots_from_file(name: &str, bytes: &[u8]) -> Vec<(usize, String)
             .into_iter()
             .flatten()
             .enumerate()
-            .map(|(i, m)| {
-                let name = m["name"].as_str().map(str::trim).filter(|n| !n.is_empty());
-                (
-                    i,
-                    name.map_or_else(|| format!("Material {}", i + 1), str::to_owned),
-                )
-            })
+            .map(|(i, m)| (i, material_label(i, m)))
             .collect();
     }
     load(name, bytes)
@@ -367,21 +373,16 @@ pub fn material_slots_from_file(name: &str, bytes: &[u8]) -> Vec<(usize, String)
 /// `[{index, name, values:{color, metallic, roughness, clearcoat,
 /// transmission, ior, emissionColor, emissionIntensity, iridescence}}]`.
 pub fn material_slot_values_from_file(name: &str, bytes: &[u8]) -> Vec<serde_json::Value> {
-    let doc: Option<serde_json::Value> = match ext(name).as_str() {
-        "gltf" => serde_json::from_slice(bytes).ok(),
-        "glb" if bytes.len() >= 20 && &bytes[0..4] == b"glTF" => {
-            let len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
-            (&bytes[16..20] == b"JSON" && bytes.len() >= 20 + len)
-                .then(|| serde_json::from_slice(&bytes[20..20 + len]).ok())
-                .flatten()
-        }
-        _ => None,
-    };
-    let Some(doc) = doc else {
-        return material_slots_from_file(name, bytes)
+    let Some(text) = material_json(name, bytes) else {
+        return load(name, bytes)
+            .map(|model| material_slots(&model))
+            .unwrap_or_default()
             .into_iter()
             .map(|(index, name)| json!({"index": index, "name": name, "values": {}}))
             .collect();
+    };
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(text) else {
+        return vec![];
     };
     let hex = |c: &serde_json::Value| {
         let channel = |i: usize| {
@@ -413,10 +414,9 @@ pub fn material_slot_values_from_file(name: &str, bytes: &[u8]) -> Vec<serde_jso
             } else {
                 0.
             };
-            let name = m["name"].as_str().map(str::trim).filter(|n| !n.is_empty());
             json!({
                 "index": i,
-                "name": name.map_or_else(|| format!("Material {}", i + 1), str::to_owned),
+                "name": material_label(i, m),
                 "values": {
                     "color": if pbr["baseColorFactor"].is_array() { hex(&pbr["baseColorFactor"]) } else { "#FFFFFF".into() },
                     "metallic": f(&pbr["metallicFactor"], 1.),

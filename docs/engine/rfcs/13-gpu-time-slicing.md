@@ -1,5 +1,7 @@
 # RFC 13: GPU time slicing and deadline signals
 
+> Historical design. The native engine runs in process. The message protocol described here was retired.
+
 Status: draft, version 0. Module: `pm_protocol::slicing`. Gates Phase 2;
 freezes when Phase 2 starts. Owner: Engine and platform (priority and
 slicing, section 27). Producers: the interactive engine (signals), host

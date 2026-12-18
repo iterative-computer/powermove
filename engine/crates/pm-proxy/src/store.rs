@@ -211,7 +211,13 @@ impl ProxyStore {
             Err(e) => return Err(e.into()),
         };
         if file.metadata()?.len() != record.byte_size
-            || hash_reader_cancel(&mut file, cancelled)? != record.blake3
+            || hash_reader(&mut file, &mut [0; 1 << 20], || {
+                if cancelled() {
+                    Err(ProxyError::Cancelled)
+                } else {
+                    Ok(())
+                }
+            })? != record.blake3
         {
             return Err(ProxyError::CorruptStore(
                 "generated media checksum mismatch".into(),
@@ -314,7 +320,7 @@ impl ProxyStore {
         fs::create_dir_all(destination.parent().expect("parent"))?;
         let mut src = File::open(media.path())?;
         let byte_size = src.metadata()?.len();
-        let blake3 = hash_reader(&mut src)?;
+        let blake3 = hash_reader(&mut src, &mut [0; 1 << 20], || Ok(()))?;
         let record = StoredRecord {
             source_hash: source_hash.to_ascii_lowercase(),
             recipe: recipe.clone(),
@@ -355,18 +361,31 @@ impl ProxyStore {
     }
 }
 
-pub(crate) fn hash_reader(reader: &mut impl Read) -> Result<String> {
-    hash_reader_cancel(reader, &|| false)
+pub(crate) fn hash_file(
+    path: &Path,
+    buffer: &mut [u8],
+    changed: &str,
+    checkpoint: impl FnMut() -> Result<()>,
+) -> Result<String> {
+    let mut file = File::open(path)?;
+    let before = file.metadata()?;
+    let hash = hash_reader(&mut file, buffer, checkpoint)?;
+    let after = std::fs::metadata(path)?;
+    if before.len() != after.len() || before.modified()? != after.modified()? {
+        return Err(ProxyError::InvalidMedia(changed.into()));
+    }
+    Ok(hash)
 }
 
-fn hash_reader_cancel(reader: &mut impl Read, cancelled: &impl Fn() -> bool) -> Result<String> {
+fn hash_reader(
+    reader: &mut impl Read,
+    buffer: &mut [u8],
+    mut checkpoint: impl FnMut() -> Result<()>,
+) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
-    let mut buffer = [0_u8; 1024 * 1024];
     loop {
-        if cancelled() {
-            return Err(ProxyError::Cancelled);
-        }
-        let read = reader.read(&mut buffer)?;
+        checkpoint()?;
+        let read = reader.read(buffer)?;
         if read == 0 {
             break;
         }
@@ -493,9 +512,13 @@ mod cancel_tests {
         let bytes = vec![7_u8; 3 * 1024 * 1024];
         let mut input = std::io::Cursor::new(bytes);
         let checks = Cell::new(0);
-        let result = hash_reader_cancel(&mut input, &|| {
+        let result = hash_reader(&mut input, &mut [0; 1 << 20], || {
             checks.set(checks.get() + 1);
-            checks.get() > 1
+            if checks.get() > 1 {
+                Err(ProxyError::Cancelled)
+            } else {
+                Ok(())
+            }
         });
         assert!(matches!(result, Err(ProxyError::Cancelled)));
         assert!(input.position() < 3 * 1024 * 1024);

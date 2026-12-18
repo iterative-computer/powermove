@@ -3,10 +3,11 @@
 //! the vertex and triangle counts it reports, and the normalization that
 //! centers the model on its bounds and scales it to unit radius.
 
-use super::math::{self, Box3, Mat4};
+use super::math::Box3;
 use super::{Error, Model, Result, Topology, err};
+use crate::gltf::Names;
+use crate::gltf::math::{self, Mat4};
 use serde_json::Value;
-use std::collections::HashMap;
 
 /// What three.js makes of a glTF object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,37 +103,6 @@ pub struct ImportFacts {
     pub radius: f64,
 }
 
-/// `PropertyBinding.sanitizeNodeName`: whitespace becomes `_`; `[ ] . : /`
-/// are removed.
-pub fn sanitize(name: &str) -> String {
-    name.chars()
-        .filter_map(|c| match c {
-            c if c.is_whitespace() => Some('_'),
-            '[' | ']' | '.' | ':' | '/' => None,
-            c => Some(c),
-        })
-        .collect()
-}
-
-struct Names(HashMap<String, usize>);
-
-impl Names {
-    /// `createUniqueName`.
-    fn unique(&mut self, name: &str) -> String {
-        let s = sanitize(name);
-        match self.0.get_mut(&s) {
-            Some(n) => {
-                *n += 1;
-                format!("{s}_{n}")
-            }
-            None => {
-                self.0.insert(s.clone(), 0);
-                s
-            }
-        }
-    }
-}
-
 struct Builder<'m> {
     model: &'m Model,
     objects: Vec<Object>,
@@ -161,7 +131,7 @@ struct ResolvedNames {
 
 impl ResolvedNames {
     fn resolve(model: &Model) -> ResolvedNames {
-        let mut names = Names(HashMap::new());
+        let mut names = Names::default();
         let mut refs = [
             vec![0; model.meshes.len()],
             vec![0; model.cameras.len()],
@@ -922,12 +892,13 @@ mod tests {
 
     #[test]
     fn names_sanitize_and_stay_unique() {
+        use crate::gltf::sanitize;
         assert_eq!(
             sanitize("Transmission, volume, IOR"),
             "Transmission,_volume,_IOR"
         );
         assert_eq!(sanitize("a.b[c]:d/e"), "abcde");
-        let mut n = Names(HashMap::new());
+        let mut n = Names::default();
         assert_eq!(n.unique("Points and lines"), "Points_and_lines");
         assert_eq!(n.unique("Points and lines"), "Points_and_lines_1");
         assert_eq!(n.unique("Points and lines"), "Points_and_lines_2");

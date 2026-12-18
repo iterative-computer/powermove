@@ -303,12 +303,10 @@ impl SoftwareSink {
                     "-c:v",
                     "copy",
                     "-c:a",
-                    match audio.codec {
-                        AudioCodec::Pcm16 => "pcm_s16le",
-                        AudioCodec::Pcm24 => "pcm_s24le",
-                        AudioCodec::PcmF32 => "pcm_f32le",
-                        AudioCodec::Aac => "aac",
-                        AudioCodec::Opus => "libopus",
+                    if audio.codec == AudioCodec::Opus {
+                        "libopus"
+                    } else {
+                        audio_codec_name(audio.codec)
                     },
                 ]);
             if audio.codec == AudioCodec::Aac {
@@ -400,6 +398,19 @@ impl Sink for SoftwareSink {
     }
 }
 
+#[path = "../../../shared/pcm.rs"]
+mod pcm;
+
+fn audio_codec_name(codec: AudioCodec) -> &'static str {
+    match codec {
+        AudioCodec::Aac => "aac",
+        AudioCodec::Opus => "opus",
+        AudioCodec::Pcm16 => "pcm_s16le",
+        AudioCodec::Pcm24 => "pcm_s24le",
+        AudioCodec::PcmF32 => "pcm_f32le",
+    }
+}
+
 fn audio_input(codec: AudioCodec) -> &'static str {
     match codec {
         AudioCodec::Pcm16 => "s16le",
@@ -417,12 +428,7 @@ fn audio_bytes(samples: &[f32], spec: AudioSpec, first: u64) -> Vec<u8> {
             AudioCodec::Pcm16 => {
                 let channels = usize::from(spec.channels);
                 let frame = first.wrapping_add((k / channels) as u64);
-                let mut z =
-                    frame.wrapping_mul(64).wrapping_add((k % channels) as u64) ^ 0x5EED_D17E;
-                z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                z ^= z >> 31;
+                let z = pcm::dither_bits(frame, k % channels);
                 let noise =
                     ((z >> 40) as f64 - ((z >> 16) & 0xFF_FFFF) as f64) / (1u64 << 24) as f64;
                 let value = (f64::from(v) * 32768.0 + noise)
@@ -431,10 +437,7 @@ fn audio_bytes(samples: &[f32], spec: AudioSpec, first: u64) -> Vec<u8> {
                 out.extend(value.to_le_bytes());
             }
             AudioCodec::Pcm24 => {
-                let value = (f64::from(v) * 8_388_608.0)
-                    .round()
-                    .clamp(-8_388_608.0, 8_388_607.0) as i32;
-                out.extend(&value.to_le_bytes()[..3]);
+                out.extend(pcm::pcm24(v).0);
             }
             _ => out.extend(v.to_le_bytes()),
         }
@@ -869,13 +872,7 @@ fn probe_and_verify(
     }
     let audio = streams.iter().find(|s| s["codec_type"] == "audio");
     let audio_report = if let (Some(want), Some(got)) = (spec.audio, audio) {
-        let name = match want.codec {
-            AudioCodec::Aac => "aac",
-            AudioCodec::Opus => "opus",
-            AudioCodec::Pcm16 => "pcm_s16le",
-            AudioCodec::Pcm24 => "pcm_s24le",
-            AudioCodec::PcmF32 => "pcm_f32le",
-        };
+        let name = audio_codec_name(want.codec);
         if got["codec_name"] != name
             || number(got, "sample_rate") != u64::from(want.sample_rate)
             || number(got, "channels") != u64::from(want.channels)

@@ -18,9 +18,9 @@ level2 = ["dep:parley", "dep:parlance"]
 corpus-tools = ["system", "level2", "dep:flate2"]
 # Where color glyphs (COLR paint graphs, bitmap strikes) draw, without the
 # painter: pm-eval's text ink bounds, also in pm-wasm.
-ink = ["dep:kurbo", "dep:skrifa", "dep:png"]
+ink = ["dep:kurbo", "dep:skrifa", "dep:png", "dep:pm-color"]
 # Unhinted outline coverage, float paint and color glyphs. Off for layout-only users.
-render = ["ink", "dep:vello_cpu", "dep:libm", "dep:pm-color", "dep:i_overlay"]
+render = ["ink", "dep:vello_cpu", "dep:libm", "dep:i_overlay"]
 # The CoreText reference rasterizer (macOS; level 2 gate and review sheets).
 coretext-reference = ["render", "system", "objc2-core-graphics/CGContext", "objc2-core-graphics/CGBitmapContext", "objc2-core-graphics/CGColorSpace", "objc2-core-graphics/CGDataProvider"]
 # Chromium-compatible glyph masks for the native macOS legacy raster path.

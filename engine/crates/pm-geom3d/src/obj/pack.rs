@@ -35,7 +35,6 @@ pub enum Prepared {
 }
 
 const MAX_FILES: usize = 128;
-const MAX_TOTAL: usize = 128 * 1024 * 1024;
 /// `bumpNormals` draws the bump image at most this size.
 const MAX_BUMP: u32 = 2048;
 
@@ -96,6 +95,12 @@ pub fn bump_normals(img: &image::RgbaImage, strength: f64) -> image::RgbaImage {
     } else {
         image::imageops::resize(img, w, h, image::imageops::FilterType::Triangle)
     };
+    bump_normal_map(&src, strength)
+}
+
+/// Central differences on the image after the importer applies its size limit.
+pub fn bump_normal_map(src: &image::RgbaImage, strength: f64) -> image::RgbaImage {
+    let (w, h) = src.dimensions();
     let (wi, hi) = (i64::from(w), i64::from(h));
     let sample = |x: i64, y: i64| -> f64 {
         let p = src.get_pixel(
@@ -303,7 +308,7 @@ impl Exporter<'_> {
 }
 
 /// Float32BufferAttribute: f64 values stored as f32, `N` per item.
-fn items<const N: usize>(flat: &[f64]) -> Vec<[f32; N]> {
+pub fn items<const N: usize>(flat: &[f64]) -> Vec<[f32; N]> {
     flat.chunks_exact(N)
         .map(|c| std::array::from_fn(|i| c[i] as f32))
         .collect()
@@ -311,7 +316,7 @@ fn items<const N: usize>(flat: &[f64]) -> Vec<[f32; N]> {
 
 /// GLTFExporter's normal check: when any normal is more than 0.0005 from
 /// unit length, every normal is normalized ((1, 0, 0) for zero).
-fn export_normals(normals: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
+pub fn export_normals(normals: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
     let len = |v: &[f32; 3]| {
         let [x, y, z] = v.map(f64::from);
         (x * x + y * y + z * z).sqrt()
@@ -334,13 +339,32 @@ fn export_normals(normals: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
         .collect()
 }
 
-/// `prepareModelImport(files)`.
-pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
+/// A lone model passes through. Bundles have validated geometry and resolved textures.
+pub enum Selection {
+    Unchanged(usize),
+    Bundle(Bundle),
+}
+
+pub struct Bundle {
+    pub model: usize,
+    pub objects: Vec<loader::Object>,
+    pub phongs: Vec<Phong>,
+    pub texture_files: HashMap<String, usize>,
+    pub decoded: HashMap<usize, image::RgbaImage>,
+}
+
+pub fn select(
+    files: &[ImportFile],
+    max_mib: usize,
+    decode: fn(&[u8]) -> Option<image::RgbaImage>,
+) -> Result<Selection> {
     if files.is_empty() || files.len() > MAX_FILES {
         return err("Choose a model and its material/texture files");
     }
-    if files.iter().map(|f| f.bytes.len()).sum::<usize>() > MAX_TOTAL {
-        return err("Model files must be smaller than 128 MB in total");
+    if files.iter().map(|f| f.bytes.len()).sum::<usize>() > max_mib * 1024 * 1024 {
+        return err(format!(
+            "Model files must be smaller than {max_mib} MB in total"
+        ));
     }
     let models: Vec<usize> = (0..files.len())
         .filter(|&i| ends_with_ci(&files[i].name, &[".obj", ".glb", ".gltf"]))
@@ -350,7 +374,7 @@ pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
     }
     let model = models[0];
     if !ends_with_ci(&files[model].name, &[".obj"]) || files.len() == 1 {
-        return Ok(Prepared::Unchanged(model));
+        return Ok(Selection::Unchanged(model));
     }
     let source = text(&files[model].bytes);
     // Validate geometry before allocating it.
@@ -396,6 +420,27 @@ pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
         }
     }
     let objects = loader::parse_obj(&source);
+    Ok(Selection::Bundle(Bundle {
+        model,
+        objects,
+        phongs,
+        texture_files,
+        decoded,
+    }))
+}
+
+/// `prepareModelImport(files)`.
+pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
+    let Bundle {
+        model,
+        objects,
+        phongs,
+        texture_files,
+        decoded,
+    } = match select(files, 128, decode)? {
+        Selection::Unchanged(index) => return Ok(Prepared::Unchanged(index)),
+        Selection::Bundle(bundle) => bundle,
+    };
     let create = |name: &str| -> Phong {
         phongs
             .iter()

@@ -28,8 +28,8 @@ pub use scene::{
     ImportFacts, MaterialFacts, Object, ObjectKind, Scene, geometry_box, import, material_facts,
 };
 
+use crate::gltf::math::{IDENTITY, Mat4, compose};
 use accessor::Data;
-use math::Mat4;
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,7 +239,7 @@ pub struct Node {
 
 impl Node {
     pub fn matrix(&self) -> Mat4 {
-        math::compose(self.translation, self.rotation, self.scale)
+        compose(self.translation, self.rotation, self.scale)
     }
 }
 
@@ -784,7 +784,7 @@ fn load_nodes(raw: &Value, data: &Data<'_>, model: &mut Model) -> Result<()> {
                     let sc = s.as_ref().map_or([1.0; 3], |v| {
                         [q(v[3 * k]), q(v[3 * k + 1]), q(v[3 * k + 2])]
                     });
-                    let m = math::compose(tr, ro, sc);
+                    let m = compose(tr, ro, sc);
                     list.push(std::array::from_fn(|i| m[i] as f32));
                 }
                 Some(list)
@@ -860,7 +860,7 @@ fn load_skins(raw: &Value, data: &Data<'_>, model: &mut Model) -> Result<()> {
                     })
                     .collect()
             }
-            None => vec![math::IDENTITY; joints.len()],
+            None => vec![IDENTITY; joints.len()],
         };
         model.skins.push(Skin {
             joints,

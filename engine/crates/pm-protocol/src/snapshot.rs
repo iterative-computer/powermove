@@ -31,8 +31,7 @@ use crate::frame::{
     FrameQuality, MAX_OUTPUT_DIMENSION, Projection, Shading3d, ViewOverride, ViewerCanvas,
 };
 use crate::host::PortId;
-use crate::validate::{Validate, Violation, ensure};
-use crate::version::ContractId;
+use crate::validate::{ContractId, Validate, Violation, ensure};
 use serde::{Deserialize, Serialize};
 
 /// Results at or below this size travel inline; larger ones in shared memory.

@@ -728,20 +728,12 @@ impl ErrorLog {
 
 /// A read-only view of a [`Playback`]'s clock, for another thread.
 #[derive(Clone)]
-pub struct ClockHandle(Arc<Shared>, Arc<Ring>);
+pub struct ClockHandle(Arc<Shared>);
 
 impl ClockHandle {
     /// The latest clock sample.
     pub fn latest(&self) -> Option<ClockSample> {
         self.0.clock.latest()
-    }
-
-    /// How far ahead of now a Play's first frame can be presented: the
-    /// device's presentation latency and one of its buffers (the callback
-    /// that plays it must find the run's audio queued).
-    pub fn start_lead_us(&self) -> u64 {
-        let callback = self.1.callback_frames() as f64 * 1e6 / f64::from(self.0.device_rate.max(1));
-        u64::from(self.0.latency_us.load(Ordering::Relaxed)) + callback.ceil() as u64
     }
 
     /// Bumped whenever a new clock sample is published.
@@ -1214,7 +1206,7 @@ impl Playback {
     /// The clock for another thread (the viewer presenter follows it while
     /// a control thread owns the playback).
     pub fn clock_handle(&self) -> ClockHandle {
-        ClockHandle(self.shared.clone(), self.ring.clone())
+        ClockHandle(self.shared.clone())
     }
 
     /// Bumped whenever a new clock sample is published.
@@ -3303,17 +3295,7 @@ impl RenderThread {
                     den: 1,
                 },
             };
-            if self.startup.is_some() {
-                self.shared.start_timing.queued();
-            }
-            while !self.ring.push(tag, &inter) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            self.published_audio(n as u64);
-            // Stateful DSP can consume many input segments before emitting
-            // a device frame. Keep the cold-start hold until output exists.
-            self.preroll_hold = None;
-            self.startup = None;
+            self.push_chunk(tag, &inter, n as u64);
             done += n;
         }
     }
@@ -3346,16 +3328,22 @@ impl RenderThread {
 
     fn push_chunks(&mut self, chunks: Vec<(Tag, Vec<f32>)>) {
         for (tag, inter) in chunks {
-            if self.startup.is_some() {
-                self.shared.start_timing.queued();
-            }
-            while !self.ring.push(tag, &inter) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            self.published_audio(u64::from(tag.frames));
-            self.preroll_hold = None;
-            self.startup = None;
+            self.push_chunk(tag, &inter, u64::from(tag.frames));
         }
+    }
+
+    fn push_chunk(&mut self, tag: Tag, inter: &[f32], frames: u64) {
+        if self.startup.is_some() {
+            self.shared.start_timing.queued();
+        }
+        while !self.ring.push(tag, inter) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.published_audio(frames);
+        // Stateful DSP can consume many input segments before emitting
+        // a device frame. Keep the cold-start hold until output exists.
+        self.preroll_hold = None;
+        self.startup = None;
     }
 }
 

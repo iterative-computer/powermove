@@ -264,18 +264,6 @@ impl InputFormat {
                 | InputFormat::Rgba16
         )
     }
-
-    /// Whether CoreVideo pools and VideoToolbox take this format.
-    pub fn is_core_video(self) -> bool {
-        matches!(
-            self,
-            InputFormat::Y416
-                | InputFormat::V216
-                | InputFormat::V420
-                | InputFormat::X420
-                | InputFormat::V0a8
-        )
-    }
 }
 
 /// Output color tags (section 9, "Output tags"; amendment 7).
@@ -372,14 +360,17 @@ impl ColorTags {
 
     /// (colour primaries, transfer characteristics, matrix coefficients).
     pub fn cicp(self) -> (u16, u16, u16) {
-        match self {
-            ColorTags::Rec709Broadcast => (1, 1, 1),
-            ColorTags::Rec2100Pq { .. } => (9, 16, 9),
-            ColorTags::Rec2100Hlg { .. } => (9, 18, 9),
-            ColorTags::Rec709QuickTime => (1, 13, 1),
-            ColorTags::SrgbImage => (1, 13, 0),
-            ColorTags::Rec709Image => (1, 1, 0),
-        }
+        use pm_color::contract::OutputColor;
+        let output = match self {
+            Self::Rec709Broadcast => OutputColor::Rec709Broadcast,
+            Self::Rec2100Pq { .. } => OutputColor::Rec2100Pq,
+            Self::Rec2100Hlg { .. } => OutputColor::Rec2100Hlg,
+            Self::Rec709QuickTime => pm_color::cicp::quicktime_output(),
+            Self::SrgbImage => OutputColor::SrgbImage,
+            Self::Rec709Image => OutputColor::Rec709Image,
+        };
+        let tag = output.cicp().expect("delivery outputs have CICP tags");
+        (tag.primaries.into(), tag.transfer.into(), tag.matrix.into())
     }
 
     pub fn is_hdr(self) -> bool {
@@ -503,10 +494,17 @@ pub enum AudioCodec {
 
 impl AudioCodec {
     pub fn is_pcm(self) -> bool {
-        matches!(
-            self,
-            AudioCodec::Pcm16 | AudioCodec::Pcm24 | AudioCodec::PcmF32
-        )
+        self.pcm_layout().is_some()
+    }
+
+    /// Bits per channel and floating-point flag for uncompressed output.
+    pub(crate) fn pcm_layout(self) -> Option<(u32, bool)> {
+        match self {
+            Self::Pcm16 => Some((16, false)),
+            Self::Pcm24 => Some((24, false)),
+            Self::PcmF32 => Some((32, true)),
+            Self::Aac | Self::Opus => None,
+        }
     }
 
     pub fn name(self) -> &'static str {

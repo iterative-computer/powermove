@@ -166,7 +166,7 @@ pub use super::effect_reference::{
 
 /// `#RRGGBB` or `#RRGGBBAA` as straight E values; `None` for anything the
 /// reference does not read.
-fn hex(s: &str) -> Option<[f64; 4]> {
+pub(super) fn hex(s: &str) -> Option<[f64; 4]> {
     let d = s.strip_prefix('#')?;
     if !(d.len() == 6 || d.len() == 8) || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -179,7 +179,7 @@ fn hex(s: &str) -> Option<[f64; 4]> {
 /// along the angle (or the radius × 1.4142) from the pixel center with y up,
 /// colors mixed stop by stop with `smoothstep` (a hard step where two stops
 /// coincide), in E.
-fn gradient(
+pub(super) fn gradient(
     fill: &pm_render::plan::Fill,
     x: usize,
     y: usize,
@@ -219,7 +219,7 @@ fn gradient(
     Some(color)
 }
 
-fn reference_blend(mode: BlendMode) -> Blend {
+pub(super) fn reference_blend(mode: BlendMode) -> Blend {
     match mode {
         BlendMode::Normal => Blend::Normal,
         BlendMode::Add => Blend::LinearDodge,
@@ -1016,7 +1016,7 @@ fn layer_pixels(
     Ok(px)
 }
 
-struct SvgSource {
+pub(super) struct SvgSource {
     tree: usvg::Tree,
     /// Natural image size saved with the asset, used by the authored fit.
     natural: (f64, f64),
@@ -1048,7 +1048,7 @@ fn svg_fit_window(fit: &str, sw: f64, sh: f64, bw: f64, bh: f64) -> [f64; 4] {
     }
 }
 
-fn svg_source(
+pub(super) fn svg_source(
     root: &Node,
     content: &pm_eval::Content,
     assets: &dyn AssetResolver,
@@ -1082,7 +1082,7 @@ fn svg_source(
 /// averaged in f64, with a half-CV paint quantization limitation. Placement,
 /// fit, crop and layer compositing are independent f64 math in both paths.
 #[allow(clippy::too_many_arguments)]
-fn svg_pixels<'d>(
+pub(super) fn svg_pixels<'d>(
     scope: &mut Scope<'_, 'd>,
     layer: &'d Node,
     time: f64,
@@ -1225,7 +1225,7 @@ fn svg_pixels<'d>(
 
 /// A solid or shape layer's own pixels at `time` (premultiplied, before
 /// opacity and masks), and where they are partially covered.
-fn content_pixels<'d>(
+pub(super) fn content_pixels<'d>(
     scope: &mut Scope<'_, 'd>,
     layer: &'d Node,
     ty: &str,
@@ -1300,7 +1300,7 @@ fn content_pixels<'d>(
 
 /// Marks the pixels `outline` (output pixels) touches, grown by `grow`
 /// pixels, unreferenced.
-fn unreference(out: &mut Reference, outline: &kurbo::BezPath, grow: usize) {
+pub(super) fn unreference(out: &mut Reference, outline: &kurbo::BezPath, grow: usize) {
     let (w, h) = (out.width, out.height);
     let c = fill(outline, FillRule::NonZero, 1, w, h);
     let mut inside = vec![false; w * h];
@@ -1326,7 +1326,7 @@ fn unreference(out: &mut Reference, outline: &kurbo::BezPath, grow: usize) {
 /// unreferenced. A footprint this cannot bound (groups, precomps, 2.5D
 /// planes, transitions, which move content) is the whole frame.
 #[allow(clippy::too_many_arguments)]
-fn footprint<'d>(
+pub(super) fn footprint<'d>(
     scope: &mut Scope<'_, 'd>,
     effects: &pm_render::effects::Effects,
     layer: &'d Node,

@@ -7,8 +7,7 @@
 
 use crate::common::{ByteSize, Seq};
 use crate::error::EngineProcess;
-use crate::validate::{Validate, Violation, ensure};
-use crate::version::ContractId;
+use crate::validate::{ContractId, Validate, Violation, ensure};
 use serde::{Deserialize, Serialize};
 
 /// Why a lease changed.

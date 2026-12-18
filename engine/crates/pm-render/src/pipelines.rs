@@ -46,7 +46,7 @@ impl<P> LazyPipeline<P> {
 /// Dynamic uniform offsets are aligned to this (Metal's 256-byte rule).
 pub const UNIFORM_STRIDE: u64 = 256;
 
-/// `Quad` in `composite.wgsl`.
+/// `Quad` in `quad.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct QuadUniform {
@@ -156,44 +156,14 @@ fn format_index(format: wgpu::TextureFormat) -> usize {
 
 impl Pipelines {
     pub fn new(device: &wgpu::Device) -> Pipelines {
-        // Keep the analytic solid functions out of the module compiled for
-        // texture, background and flip pipelines. Their first use otherwise
-        // clones the entire solid WGSL AST for unrelated draws.
-        let (shared, tail) = include_str!("shaders/composite.wgsl")
-            .split_once("// Solid layers:")
-            .expect("solid shader section");
-        // Solid pipelines need only the quad uniform and vertex output from
-        // the shared section. Texture sampling and color conversion belong
-        // to the compositing module; parsing/cloning them here costs cold
-        // renderer allocations even for an ordinary rectangle.
-        let (solid_header, _) = shared
-            .split_once("// Solid module header ends here.")
-            .expect("solid module header");
-        let (_, vertex_output_tail) = shared
-            .split_once("// Vertex output starts.")
-            .expect("vertex output section");
-        let (vertex_output, _) = vertex_output_tail
-            .split_once("// Vertex output ends.")
-            .expect("vertex output end");
-        let solid_shared = format!("{solid_header}\n{vertex_output}");
-        let (solid_body, other_body) = tail
-            .split_once("// `FRAG_BACKGROUND_FILL`")
-            .expect("background shader section");
-        let (rect_common, rounded_tail) = solid_body
-            .split_once("// Rounded-only circle helpers.")
-            .expect("rounded shader section");
-        let (rect_vertex, polygon_tail) = rect_common
-            .split_once("struct Poly {")
-            .expect("rectangle polygon section");
-        let (_, from_inverse) = rounded_tail
-            .split_once("// The inverse")
-            .expect("shared inverse section");
-        let (inverse_and_round, rect_fragment) = from_inverse
-            .split_once("// Rect-only fragment.")
-            .expect("rectangle shader section");
-        let (inverse, _) = inverse_and_round
-            .split_once("@fragment\nfn fs_solid")
-            .expect("rounded fragment section");
+        // Keep polygon coverage out of textured draws and circle math out of rectangles.
+        const QUAD: &str = include_str!("shaders/quad.wgsl");
+        const SAMPLE: &str = include_str!("shaders/sample_quad.wgsl");
+        const VERTEX: &str = include_str!("shaders/solid_vertex.wgsl");
+        const POLYGON: &str = include_str!("shaders/polygon.wgsl");
+        const FULL: &str = "fn store_color(c: vec4<f32>) -> vec4<f32> { return c; }";
+        const HALF: &str =
+            "fn store_color(c: vec4<f32>) -> vec4<f32> { return pm_scene_half_color(c); }";
         let lazy_module = |label: &'static str, code: String| {
             let device = device.clone();
             Arc::new(LazyShaderModule::new(move || {
@@ -203,30 +173,35 @@ impl Pipelines {
                 })
             }))
         };
-        let composite = lazy_module(
-            "pm-render composite",
-            format!(
-                "{}\n{}// `FRAG_BACKGROUND_FILL`{}",
-                pm_color::wgsl::COLOR,
-                shared,
-                other_body,
-            ),
+        let composite = format!(
+            "{}\n{QUAD}{SAMPLE}{}",
+            pm_color::wgsl::COLOR,
+            include_str!("shaders/composite.wgsl")
         );
-        let solid_shader = lazy_module(
-            "pm-render analytic solid",
-            format!("{solid_shared}\n// Solid layers:{solid_body}"),
+        let solid = format!(
+            "{QUAD}{VERTEX}{POLYGON}{}",
+            include_str!("shaders/rounded.wgsl")
         );
-        let rect_vertex_shader = lazy_module(
-            "pm-render rectangle vertex",
-            format!("{solid_shared}\n// Solid layers:{rect_vertex}"),
-        );
-        let rect_fragment_shader = lazy_module(
-            "pm-render rectangle fragment",
-            format!(
-                "{}\nstruct Poly {{{}// The inverse{}// Rect-only fragment.{}",
-                solid_shared, polygon_tail, inverse, rect_fragment,
-            ),
-        );
+        let rect = format!("{QUAD}{POLYGON}{}", include_str!("shaders/rect.wgsl"));
+        let rect_vertex = lazy_module("pm-render rectangle vertex", format!("{QUAD}{VERTEX}"));
+        let variants = |label, source: String| {
+            let full = lazy_module(label, format!("{source}\n{FULL}"));
+            let device = device.clone();
+            let half = Arc::new(LazyShaderModule::new(move || {
+                let code = format!(
+                    "{}\n{source}\n{HALF}",
+                    crate::nearest_half::NEAREST_HALF_WGSL
+                );
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("pm-render half-float 2D"),
+                    source: wgpu::ShaderSource::Wgsl(code.into()),
+                })
+            }));
+            [full, half]
+        };
+        let [composite, composite_half] = variants("pm-render composite", composite);
+        let [solid, solid_half] = variants("pm-render analytic solid", solid);
+        let [rect, rect_half] = variants("pm-render rectangle fragment", rect);
         let uniform = |binding, visibility, dynamic, size: u64| wgpu::BindGroupLayoutEntry {
             binding,
             visibility,
@@ -308,27 +283,28 @@ impl Pipelines {
             },
         };
         let scene_module = Arc::new(OnceLock::<wgpu::ShaderModule>::new());
-        let half_modules = Arc::new(HalfModules::new(
-            format!("{}\n// `FRAG_BACKGROUND_FILL`{}", shared, other_body),
-            format!("{solid_shared}\n// Solid layers:{solid_body}"),
-            format!(
-                "{}\nstruct Poly {{{}// The inverse{}// Rect-only fragment.{}",
-                solid_shared, polygon_tail, inverse, rect_fragment,
-            ),
-        ));
         let blended = |layout: &wgpu::PipelineLayout,
                        entry: &'static str,
                        format: wgpu::TextureFormat,
                        blend: wgpu::BlendState| {
             let device = device.clone();
-            let (vertex_shader, fragment_shader) = match entry {
-                "fs_solid" => (solid_shader.clone(), solid_shader.clone()),
-                "fs_rect" => (rect_vertex_shader.clone(), rect_fragment_shader.clone()),
-                _ => (composite.clone(), composite.clone()),
+            let half = format == wgpu::TextureFormat::Rgba16Float;
+            let (vertex_shader, fragment_shader, vertex_entry) = match entry {
+                "fs_solid" => (&solid, if half { &solid_half } else { &solid }, "vs_solid"),
+                "fs_rect" => (
+                    &rect_vertex,
+                    if half { &rect_half } else { &rect },
+                    "vs_solid",
+                ),
+                _ => (
+                    &composite,
+                    if half { &composite_half } else { &composite },
+                    "vs",
+                ),
             };
+            let (vertex_shader, fragment_shader) = (vertex_shader.clone(), fragment_shader.clone());
             let layout = layout.clone();
             let scene_module = scene_module.clone();
-            let half_modules = half_modules.clone();
             LazyRenderPipeline::new(move || {
                 // A linear 3D source compiles the scene output curve; an
                 // RGBA16F target stores the nearest half of each value.
@@ -339,14 +315,12 @@ impl Pipelines {
                                 label: Some("pm-render scene composite"),
                                 source: wgpu::ShaderSource::Wgsl(
                                     format!(
-                                        "{}\n{}\n{}\n{}\n{}",
+                                        "{}\n{}\n{}\n{}{}\n{}",
                                         pm_color::wgsl::COLOR,
                                         crate::nearest_half::NEAREST_HALF_WGSL,
                                         include_str!("shaders/scene_output.wgsl"),
-                                        include_str!("shaders/composite.wgsl")
-                                            .split_once("// Solid layers:")
-                                            .expect("scene quad header")
-                                            .0,
+                                        QUAD,
+                                        SAMPLE,
                                         include_str!("shaders/scene_quad.wgsl")
                                     )
                                     .into(),
@@ -354,8 +328,6 @@ impl Pipelines {
                             })
                         })
                         .clone()
-                } else if format == wgpu::TextureFormat::Rgba16Float {
-                    half_modules.module(&device, entry)
                 } else {
                     fragment_shader.get().clone()
                 };
@@ -369,12 +341,7 @@ impl Pipelines {
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
                         module: &vertex_shader,
-                        // Solids grow by their antialiased fringe.
-                        entry_point: Some(if entry == "fs_solid" || entry == "fs_rect" {
-                            "vs_solid"
-                        } else {
-                            "vs"
-                        }),
+                        entry_point: Some(vertex_entry),
                         compilation_options: Default::default(),
                         buffers: &[],
                     },
@@ -387,10 +354,10 @@ impl Pipelines {
                     multisample: wgpu::MultisampleState::default(),
                     fragment: Some(wgpu::FragmentState {
                         module: &fragment_shader,
-                        entry_point: Some(&if format == wgpu::TextureFormat::Rgba16Float {
-                            format!("{entry}_half")
+                        entry_point: Some(if half && entry == "fs_scene" {
+                            "fs_scene_half"
                         } else {
-                            entry.to_owned()
+                            entry
                         }),
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
@@ -553,10 +520,7 @@ impl Pipelines {
             })
         });
         // The depth and id surface (compiled lazily on first depth_id request).
-        let id_module = lazy_module(
-            "pm-render id",
-            include_str!("shaders/id.wgsl").to_owned(),
-        );
+        let id_module = lazy_module("pm-render id", include_str!("shaders/id.wgsl").to_owned());
         let depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pm depth"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -736,10 +700,19 @@ impl Pipelines {
     ) -> impl FnOnce() + Send + use<> {
         let i = format_index(format);
         let pipelines = [
-            &self.draw[i], &self.rect[i], &self.flip[i], &self.background[i],
-            &self.draw_bounded[i], &self.draw_add[i], &self.solid[i],
-            &self.solid_add[i], &self.rect_add[i], &self.scene[i], &self.scene_add[i],
-        ].map(Arc::clone);
+            &self.draw[i],
+            &self.rect[i],
+            &self.flip[i],
+            &self.background[i],
+            &self.draw_bounded[i],
+            &self.draw_add[i],
+            &self.solid[i],
+            &self.solid_add[i],
+            &self.rect_add[i],
+            &self.scene[i],
+            &self.scene_add[i],
+        ]
+        .map(Arc::clone);
         move || {
             for pipeline in pipelines {
                 pipeline.get();
@@ -784,53 +757,6 @@ impl Pipelines {
         .flat_map(|variants| variants.iter())
         .filter(|pipeline| pipeline.is_built())
         .count()
-    }
-}
-
-/// The 2D shader modules for RGBA16F targets: each fragment entry `fs_x`
-/// becomes `fs_x_value`, wrapped by `fs_x` and by `fs_x_half`, which stores
-/// the nearest half (Metal's render-target conversion truncates). Compiled on
-/// first use of a half-float target.
-struct HalfModules {
-    sources: [(String, OnceLock<wgpu::ShaderModule>); 3],
-}
-
-impl HalfModules {
-    fn new(composite: String, solid: String, rect: String) -> HalfModules {
-        HalfModules {
-            sources: [composite, solid, rect].map(|s| (s, OnceLock::new())),
-        }
-    }
-
-    fn module(&self, device: &wgpu::Device, entry: &str) -> wgpu::ShaderModule {
-        let (source, module) = &self.sources[match entry {
-            "fs_solid" => 1,
-            "fs_rect" => 2,
-            _ => 0,
-        }];
-        module
-            .get_or_init(|| {
-                let mut wgsl = format!(
-                    "{}\n{}\n{}",
-                    if matches!(entry, "fs_solid" | "fs_rect") { "" } else { pm_color::wgsl::COLOR },
-                    crate::nearest_half::NEAREST_HALF_WGSL,
-                    source
-                );
-                for name in ["fs_draw", "fs_draw_bounded", "fs_background", "fs_solid", "fs_rect"] {
-                    let entry = format!("@fragment\nfn {name}(in: VsOut) -> @location(0) vec4<f32> {{");
-                    if wgsl.contains(&entry) {
-                        wgsl = wgsl.replace(&entry, &format!("fn {name}_value(in: VsOut) -> vec4<f32> {{"));
-                        wgsl.push_str(&format!(
-                            "\n@fragment fn {name}_half(in: VsOut) -> @location(0) vec4<f32> {{ return pm_scene_half_color({name}_value(in)); }}\n"
-                        ));
-                    }
-                }
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("pm-render half-float 2D"),
-                    source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-                })
-            })
-            .clone()
     }
 }
 

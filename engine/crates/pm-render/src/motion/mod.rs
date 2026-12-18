@@ -167,7 +167,52 @@ pub fn level_fps(comp: &Comp<'_>) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_protocol::scene::Shutter;
+
+    /// The composition shutter (section 5 rule 8): motion-blur sample `i` of
+    /// `n` is evaluated at t + (phase + (i + ½)/n × angle) / 360 frames. The
+    /// render graph evaluates one scene per sample; this scene is the center
+    /// time.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Shutter {
+        angle_degrees: f64,
+        phase_degrees: f64,
+    }
+
+    impl Shutter {
+        /// Today's `composition.shutter` (0 to 2 frames, centered): 0.5 frame is
+        /// 180° at −90°.
+        fn from_frames(frames: f64) -> Self {
+            let angle_degrees = frames * 360.0;
+            Self {
+                angle_degrees,
+                phase_degrees: -angle_degrees / 2.0,
+            }
+        }
+
+        /// Sample offsets in frames for `n` samples.
+        fn sample_offsets(&self, n: u32) -> Vec<f64> {
+            (0..n)
+                .map(|i| {
+                    (self.phase_degrees + (i as f64 + 0.5) / n as f64 * self.angle_degrees) / 360.0
+                })
+                .collect()
+        }
+    }
+    #[test]
+    fn shutter_matches_todays_centered_samples() {
+        // compositor.ts: dt = ((s + .5) / n − .5) × shutter, shutter in frames.
+        let shutter = Shutter::from_frames(0.5);
+        assert_eq!(
+            (shutter.angle_degrees, shutter.phase_degrees),
+            (180.0, -90.0)
+        );
+        for n in [1u32, 6, 10, 16, 20] {
+            for (s, offset) in shutter.sample_offsets(n).iter().enumerate() {
+                let today = ((s as f64 + 0.5) / n as f64 - 0.5) * 0.5;
+                assert!((offset - today).abs() < 1e-15, "n={n} s={s}");
+            }
+        }
+    }
 
     fn parse(s: &str) -> Node {
         Node::from_value(pm_model::json::parse(s).unwrap(), 0)

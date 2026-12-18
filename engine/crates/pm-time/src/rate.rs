@@ -105,11 +105,6 @@ impl Rate {
     pub fn is_supported(self) -> bool {
         SUPPORTED_RATES.contains(&self)
     }
-
-    /// Whether this is an NTSC rate (`k × 1000/1001`).
-    pub const fn is_ntsc(self) -> bool {
-        self.den() == 1001
-    }
 }
 
 impl fmt::Display for Rate {

@@ -131,7 +131,7 @@ impl Scene3dRenderer {
         transform[5] = rect[3] / f64::from(h);
         transform[12] = (2.0 * rect[0] + rect[2] - f64::from(w)) / f64::from(w);
         transform[13] = (f64::from(h) - 2.0 * rect[1] - rect[3]) / f64::from(h);
-        let projection = crate::three::math::multiply(
+        let projection = pm_geom3d::gltf::math::multiply(
             &transform,
             &scene.camera.projection_matrix(scene.width, scene.height),
         );

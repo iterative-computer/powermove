@@ -273,7 +273,85 @@ fn layout_entries(
     entries
 }
 
+struct Bindings {
+    fragment_block: Option<Block>,
+    vertex_block: Option<Block>,
+    samplers: Vec<(String, u32)>,
+    fragment_entries: Vec<crate::glsl::Entry>,
+    vertex_entries: Vec<crate::glsl::Entry>,
+}
+
 impl GpuProgram {
+    fn bindings(
+        fragment: &pm_glsl::reflect::Reflection,
+        vertex: &pm_glsl::reflect::Reflection,
+        splits: &[pm_glsl::rewrite::SplitBinding],
+    ) -> Result<Bindings, Failure> {
+        let fragment_block = fragment.block.clone();
+        let vertex_block = vertex.block.clone();
+        let mut samplers: Vec<(String, u32)> = fragment
+            .samplers
+            .iter()
+            .map(|s| (s.name.clone(), s.binding))
+            .collect();
+        samplers.sort_by_key(|s| s.1);
+        for split in splits {
+            let known = samplers
+                .iter()
+                .any(|(name, binding)| *name == split.name && *binding == split.image_binding);
+            if !known
+                || split.set != FRAGMENT_SET
+                || split.sampler_binding != split.image_binding + SAMPLER_BINDING_OFFSET
+            {
+                return Err(Failure::new(
+                    FailureStage::Rewrite,
+                    format!("sampler split {split:?} does not match the bind group layout"),
+                ));
+            }
+        }
+        if splits.len() != samplers.len() {
+            return Err(Failure::new(
+                FailureStage::Rewrite,
+                format!(
+                    "{} sampler2D uniforms but {} splits",
+                    samplers.len(),
+                    splits.len()
+                ),
+            ));
+        }
+        let mut fragment_entries = Vec::new();
+        if let Some(b) = &fragment_block {
+            fragment_entries.push(crate::glsl::Entry::Buffer {
+                group: FRAGMENT_SET,
+                binding: b.binding,
+            });
+        }
+        for (_, binding) in &samplers {
+            fragment_entries.push(crate::glsl::Entry::Texture {
+                group: FRAGMENT_SET,
+                binding: *binding,
+            });
+            fragment_entries.push(crate::glsl::Entry::Sampler {
+                group: FRAGMENT_SET,
+                binding: binding + SAMPLER_BINDING_OFFSET,
+            });
+        }
+        let vertex_entries: Vec<_> = vertex_block
+            .iter()
+            .map(|b| crate::glsl::Entry::Buffer {
+                group: VERTEX_SET,
+                binding: b.binding,
+            })
+            .collect();
+        Ok(Bindings {
+            fragment_block,
+            vertex_block,
+            samplers,
+            fragment_entries,
+            vertex_entries,
+        })
+    }
+
     /// Creates the shader modules and layouts. Errors are engine-only
     /// failures (the program passed WebGL's rules): `FailureStage::Metal`
     /// is not a pipeline stage of `pm_glsl`, so they are reported as
@@ -314,64 +392,17 @@ impl GpuProgram {
             let program = prepared.finish()?;
             return Self::new_with_trust(device, program, label, false);
         }
-        let fragment_block = prepared.fragment.reflection.block.clone();
-        let vertex_block = prepared.vertex.reflection.block.clone();
-        let mut samplers: Vec<(String, u32)> = prepared
-            .fragment
-            .reflection
-            .samplers
-            .iter()
-            .map(|s| (s.name.clone(), s.binding))
-            .collect();
-        samplers.sort_by_key(|s| s.1);
-        for split in &prepared.fragment.splits {
-            let known = samplers
-                .iter()
-                .any(|(name, binding)| *name == split.name && *binding == split.image_binding);
-            if !known
-                || split.set != FRAGMENT_SET
-                || split.sampler_binding != split.image_binding + SAMPLER_BINDING_OFFSET
-            {
-                return Err(Failure::new(
-                    FailureStage::Rewrite,
-                    format!("sampler split {split:?} does not match the bind group layout"),
-                ));
-            }
-        }
-        if prepared.fragment.splits.len() != samplers.len() {
-            return Err(Failure::new(
-                FailureStage::Rewrite,
-                format!(
-                    "{} sampler2D uniforms but {} splits",
-                    samplers.len(),
-                    prepared.fragment.splits.len()
-                ),
-            ));
-        }
-        let mut fragment_entries = Vec::new();
-        if let Some(b) = &fragment_block {
-            fragment_entries.push(crate::glsl::Entry::Buffer {
-                group: FRAGMENT_SET,
-                binding: b.binding,
-            });
-        }
-        for (_, binding) in &samplers {
-            fragment_entries.push(crate::glsl::Entry::Texture {
-                group: FRAGMENT_SET,
-                binding: *binding,
-            });
-            fragment_entries.push(crate::glsl::Entry::Sampler {
-                group: FRAGMENT_SET,
-                binding: binding + SAMPLER_BINDING_OFFSET,
-            });
-        }
-        let vertex_entries: Vec<_> = vertex_block
-            .iter()
-            .map(|b| crate::glsl::Entry::Buffer {
-                group: VERTEX_SET,
-                binding: b.binding,
-            })
-            .collect();
+        let Bindings {
+            fragment_block,
+            vertex_block,
+            samplers,
+            fragment_entries,
+            vertex_entries,
+        } = Self::bindings(
+            &prepared.fragment.reflection,
+            &prepared.vertex.reflection,
+            &prepared.fragment.splits,
+        )?;
         let vertex_slots = crate::glsl::compiler_slots(&vertex_entries);
         let Some((vertex_raw_msl, vertex_entry)) =
             pm_glsl::compiler::standard_vertex_msl(&prepared.vertex, &vertex_slots)?
@@ -472,67 +503,17 @@ impl GpuProgram {
         label: &str,
         trusted: bool,
     ) -> Result<GpuProgram, Failure> {
-        let fragment_block = program.fragment.reflection.block.clone();
-        let vertex_block = program.vertex.reflection.block.clone();
-        let mut samplers: Vec<(String, u32)> = program
-            .fragment
-            .reflection
-            .samplers
-            .iter()
-            .map(|s| (s.name.clone(), s.binding))
-            .collect();
-        samplers.sort_by_key(|s| s.1);
-        for split in &program.fragment.splits {
-            let known = samplers
-                .iter()
-                .any(|(name, binding)| *name == split.name && *binding == split.image_binding);
-            if !known
-                || split.set != FRAGMENT_SET
-                || split.sampler_binding != split.image_binding + SAMPLER_BINDING_OFFSET
-            {
-                return Err(Failure::new(
-                    FailureStage::Rewrite,
-                    format!("sampler split {split:?} does not match the bind group layout"),
-                ));
-            }
-        }
-        if program.fragment.splits.len() != samplers.len() {
-            return Err(Failure::new(
-                FailureStage::Rewrite,
-                format!(
-                    "{} sampler2D uniforms but {} splits",
-                    samplers.len(),
-                    program.fragment.splits.len()
-                ),
-            ));
-        }
-        // Each stage sees its own group: the fragment's block and samplers
-        // (set 0), the vertex stage's block (set 1). Metal compiles the MSL
-        // with the built-in calls ANGLE makes (`crate::glsl`).
-        let mut fragment_entries = Vec::new();
-        if let Some(b) = &fragment_block {
-            fragment_entries.push(crate::glsl::Entry::Buffer {
-                group: FRAGMENT_SET,
-                binding: b.binding,
-            });
-        }
-        for (_, binding) in &samplers {
-            fragment_entries.push(crate::glsl::Entry::Texture {
-                group: FRAGMENT_SET,
-                binding: *binding,
-            });
-            fragment_entries.push(crate::glsl::Entry::Sampler {
-                group: FRAGMENT_SET,
-                binding: binding + SAMPLER_BINDING_OFFSET,
-            });
-        }
-        let vertex_entries: Vec<_> = vertex_block
-            .iter()
-            .map(|b| crate::glsl::Entry::Buffer {
-                group: VERTEX_SET,
-                binding: b.binding,
-            })
-            .collect();
+        let Bindings {
+            fragment_block,
+            vertex_block,
+            samplers,
+            fragment_entries,
+            vertex_entries,
+        } = Self::bindings(
+            &program.fragment.reflection,
+            &program.vertex.reflection,
+            &program.fragment.splits,
+        )?;
         let output_cache_safe = samplers.is_empty()
             && [
                 (&program.fragment.module, fragment_block.as_ref()),

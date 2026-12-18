@@ -421,12 +421,6 @@ impl SourceCache {
         }
     }
 
-    /// Whether background decode workers run. Playback starts one if the
-    /// cache was created without any; offline reads may decode inline.
-    pub fn has_workers(&self) -> bool {
-        !lock(&self.workers).is_empty()
-    }
-
     /// Injects decoder latency for loaded-machine diagnostics. Applies to
     /// cache misses only, on both the calling thread and decode workers.
     #[cfg(feature = "test-hooks")]
@@ -489,7 +483,7 @@ impl SourceCache {
 
     /// Exports wait for today's decoded length of an AAC or Opus file when
     /// they open it (a job, off any interactive path); playback counts it in
-    /// the background ([`crate::chromium::count_length`]).
+    /// the background.
     pub fn set_blocking_lengths(&self, blocking: bool) {
         self.blocking_lengths.store(blocking, Ordering::Relaxed);
     }

@@ -1209,44 +1209,6 @@ fn source_uniform(
     u
 }
 
-/// The source pass into `format` storage, which may be deeper than the
-/// working precision ([`video_storage`]).
-#[allow(clippy::too_many_arguments)]
-fn convert_format(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    pipelines: &Pipelines,
-    encoder: &mut wgpu::CommandEncoder,
-    uniforms: &mut crate::exec::UniformPool,
-    normalized: &Normalized,
-    color: &SourceColor,
-    working: WorkingEncoding,
-    precision: Precision,
-    factors: Factors,
-    reuse: Option<Target>,
-    format: wgpu::TextureFormat,
-    still_chroma: bool,
-    packed: Option<&pm_media::frame::PixelFormat>,
-) -> Target {
-    convert_format_scaled(
-        device,
-        queue,
-        pipelines,
-        encoder,
-        uniforms,
-        SourcePlanes::Normalized(normalized),
-        color,
-        working,
-        precision,
-        factors,
-        reuse,
-        format,
-        still_chroma,
-        packed,
-        None,
-    )
-}
-
 enum SourcePlanes<'a> {
     Normalized(&'a Normalized),
     ProgressiveYuv(&'a ImportedFrame, [f32; 5]),
@@ -1831,13 +1793,13 @@ impl MediaCache {
         } else {
             video_storage(precision, if deep { 16 } else { 8 }, false)
         };
-        let mut target = convert_format(
+        let mut target = convert_format_scaled(
             device,
             queue,
             pipelines,
             encoder,
             &mut self.source_uniforms,
-            &normalized,
+            SourcePlanes::Normalized(&normalized),
             &read.color,
             working,
             precision,
@@ -1856,6 +1818,7 @@ impl MediaCache {
             format,
             true,
             packed,
+            None,
         );
         // The normalization is scratch. Reuse it for the next source only
         // after these reads; the queue preserves command order.

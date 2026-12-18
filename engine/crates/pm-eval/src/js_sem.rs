@@ -337,11 +337,6 @@ pub fn math_round(x: f64) -> f64 {
     if x - floor >= 0.5 { floor + 1.0 } else { floor }
 }
 
-/// `Number.isFinite(x)` on a value (no coercion).
-pub fn number_is_finite(v: &JsValue) -> bool {
-    v.is_finite_number()
-}
-
 /// `parseInt(string, radix)` for radix 2 to 36 (other radices answer NaN;
 /// radix 0 or `undefined` is 10 with `0x` detection).
 pub fn parse_int(input: &JsString, radix: i32) -> f64 {

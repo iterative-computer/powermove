@@ -8,31 +8,11 @@ use pm_gpu::decode_in::{DecodeImporter, Normalized, required_features};
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::probe::FieldOrder;
 use pm_media::vt::DecodePurpose;
-use std::path::PathBuf;
-
-fn corpus() -> PathBuf {
-    let d = std::env::var_os("PM_MEDIA_CORPUS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/media-corpus")
-        });
-    assert!(
-        d.is_dir(),
-        "run engine/crates/pm-media/tests/corpus/gen.sh first"
-    );
-    d
-}
-
-fn ffmpeg() -> PathBuf {
-    std::env::var_os("PM_FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg")
-}
+#[path = "../../../test_support/media.rs"]
+mod media;
+mod support;
+use media::ffmpeg;
+use support::corpus;
 
 fn device() -> (wgpu::Device, wgpu::Queue) {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();

@@ -1,5 +1,7 @@
 # RFC 05: Patches (message envelope)
 
+> Historical design. The native engine runs in process. The message protocol described here was retired.
+
 Status: draft, version 0 for the envelope; the body format `canonicalV1`
 is final (2026-10-12). Modules: `pm_protocol::patch` (envelope),
 `pm_model::ops` and `pm_model::binary` (bodies), and on the renderer

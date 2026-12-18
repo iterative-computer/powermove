@@ -145,21 +145,6 @@ pub fn asset_ids(document: &Document) -> Vec<String> {
     }
 }
 
-/// Each asset of `document` with the digest of its record (canonical JSON):
-/// a relink or a replaced file changes the record, so hosts that keep
-/// resolved paths can tell when to resolve an asset again.
-pub fn asset_records(document: &Document) -> Vec<(String, [u8; 32])> {
-    let assets = pm_eval::node::member(document.root(), "assets");
-    asset_ids(document)
-        .into_iter()
-        .map(|asset| {
-            let digest = pm_eval::node::member(assets, &asset)
-                .map_or([0; 32], pm_model::hash::canonical_digest);
-            (asset, digest)
-        })
-        .collect()
-}
-
 // ---------------------------------------------------------------------------
 // GPU time slicing
 // ---------------------------------------------------------------------------
@@ -210,12 +195,6 @@ pub trait GpuGate: Send + Sync {
     fn overlaps(&self) -> bool {
         false
     }
-}
-
-/// Refreshes export QoS while an encoder waits for a host reply. Callers
-/// outside a playback-aware export have no installed callback.
-pub fn refresh_current_worker_qos() {
-    crate::par::refresh_current_qos();
 }
 
 thread_local! {
@@ -730,41 +709,43 @@ pub fn codec_of(settings: &ExportSettings) -> Result<(Codec, Container), JobErro
         .delivery
         .bitrate_kbps
         .map_or(settings.quality.bitrate_mbps() * 1_000_000, |k| k.max(100) * 1000);
-    Ok(match settings.format {
-        ExportFormat::ProRes { profile } => (
-            Codec::ProRes(match profile {
-                WireProRes::Proxy => ProResProfile::Proxy,
-                WireProRes::Lt => ProResProfile::Lt,
-                WireProRes::Standard => ProResProfile::Standard,
-                WireProRes::Hq => ProResProfile::Hq,
-                WireProRes::P4444 => ProResProfile::P4444,
-                WireProRes::P4444Xq => ProResProfile::P4444Xq,
-            }),
-            Container::Mov,
-        ),
-        ExportFormat::H264 => (Codec::H264 { bitrate_bps }, Container::Mp4),
-        ExportFormat::Hevc { ten_bit, container } => (
-            Codec::Hevc {
-                bitrate_bps,
-                ten_bit,
-            },
-            match container {
-                WireContainer::Mp4 => Container::Mp4,
-                WireContainer::Mov => Container::Mov,
-            },
-        ),
-        ExportFormat::Webm { codec } => (
-            match codec {
-                WebmCodec::Vp9 => Codec::Vp9 { bitrate_bps },
-                WebmCodec::Vp8 => Codec::Vp8 { bitrate_bps },
-            },
-            Container::Webm,
-        ),
-        ExportFormat::PngSequence { sixteen_bit } => {
-            (Codec::Png { sixteen_bit }, Container::PngSequence)
+    let codec = match settings.format {
+        ExportFormat::ProRes { profile } => Codec::ProRes(match profile {
+            WireProRes::Proxy => ProResProfile::Proxy,
+            WireProRes::Lt => ProResProfile::Lt,
+            WireProRes::Standard => ProResProfile::Standard,
+            WireProRes::Hq => ProResProfile::Hq,
+            WireProRes::P4444 => ProResProfile::P4444,
+            WireProRes::P4444Xq => ProResProfile::P4444Xq,
+        }),
+        ExportFormat::H264 => Codec::H264 { bitrate_bps },
+        ExportFormat::Hevc { ten_bit, .. } => Codec::Hevc {
+            bitrate_bps,
+            ten_bit,
+        },
+        ExportFormat::Webm { codec } => match codec {
+            WebmCodec::Vp9 => Codec::Vp9 { bitrate_bps },
+            WebmCodec::Vp8 => Codec::Vp8 { bitrate_bps },
+        },
+        ExportFormat::PngSequence { sixteen_bit } | ExportFormat::PngStill { sixteen_bit } => {
+            Codec::Png { sixteen_bit }
         }
-        ExportFormat::PngStill { sixteen_bit } => (Codec::Png { sixteen_bit }, Container::PngStill),
-    })
+    };
+    Ok((codec, container_of(settings.format)))
+}
+
+pub fn container_of(format: ExportFormat) -> Container {
+    match format {
+        ExportFormat::ProRes { .. } => Container::Mov,
+        ExportFormat::H264 => Container::Mp4,
+        ExportFormat::Hevc { container, .. } => match container {
+            WireContainer::Mp4 => Container::Mp4,
+            WireContainer::Mov => Container::Mov,
+        },
+        ExportFormat::Webm { .. } => Container::Webm,
+        ExportFormat::PngSequence { .. } => Container::PngSequence,
+        ExportFormat::PngStill { .. } => Container::PngStill,
+    }
 }
 
 /// HDR reference white in delivered light (BT.2408).

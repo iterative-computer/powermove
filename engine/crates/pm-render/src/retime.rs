@@ -22,28 +22,7 @@ use pm_eval::node;
 use pm_model::Node;
 use pm_time::{Rate, TICKS_PER_SECOND, Tick};
 
-/// The Interpret Footage frame-rate override of an asset record:
-/// `interpret.frameRate` as `[num, den]` or a positive number (a float
-/// within 0.02% of an NTSC or integer rate maps to it, as composition
-/// rates do), or the sheet's `frameRateRational` beside its float. One
-/// reading for the renderer and the sheet: `pm_media::interpret`.
-pub fn rate_override(record: &Node) -> Option<Rate> {
-    crate::footage::interpretation(record).and_then(|i| i.frame_rate)
-}
-
-/// The frame showing at source time `seconds` when frame n is shown at n /
-/// `rate`: the last n with n / rate ≤ t + q/2, q = 1 / (4 · rate), so n =
-/// ⌊t · rate + 1/8⌋ in exact arithmetic; `None` before the first frame.
-/// The caller clamps to the file's last frame.
-pub fn override_frame(seconds: f64, rate: Rate) -> Option<usize> {
-    let ticks = (seconds * TICKS_PER_SECOND as f64).round();
-    if !ticks.is_finite() {
-        return None;
-    }
-    override_frame_at(ticks as Tick, rate)
-}
-
-/// [`override_frame`] at a tick.
+/// The frame at a source tick, with a one-eighth frame tolerance.
 pub fn override_frame_at(ticks: Tick, rate: Rate) -> Option<usize> {
     let t = i128::from(ticks);
     // n ≤ (t / TICKS + 1 / (8 · rate)) · rate
@@ -92,43 +71,6 @@ mod tests {
 
     fn parse(s: &str) -> Node {
         Node::from_value(pm_model::json::parse(s).unwrap(), 0)
-    }
-
-    #[test]
-    fn rate_overrides_read_fractions_and_floats() {
-        let r = |s: &str| rate_override(&parse(s)).map(|r| (r.num(), r.den()));
-        assert_eq!(
-            r(r#"{"interpret":{"frameRate":[24000,1001]}}"#),
-            Some((24000, 1001))
-        );
-        assert_eq!(r(r#"{"interpret":{"frameRate":25}}"#), Some((25, 1)));
-        assert_eq!(
-            r(r#"{"interpret":{"frameRate":29.97}}"#),
-            Some((30000, 1001))
-        );
-        assert_eq!(r(r#"{"interpret":{"frameRate":[0,1]}}"#), None);
-        assert_eq!(r(r#"{"interpret":{"frameRate":[24.5,1]}}"#), None);
-        assert_eq!(r(r#"{"interpret":{"frameRate":"24"}}"#), None);
-        assert_eq!(r(r#"{"interpret":{}}"#), None);
-        assert_eq!(r(r#"{}"#), None);
-    }
-
-    #[test]
-    fn override_frames_follow_rule_seven() {
-        let r24 = Rate::new(24, 1).unwrap();
-        assert_eq!(override_frame(0.0, r24), Some(0));
-        // Frame 1 starts at 1/24; a time a hair before it still shows it
-        // (the q/2 tolerance), a quarter frame before shows frame 0.
-        assert_eq!(override_frame(1.0 / 24.0 - 1e-9, r24), Some(1));
-        assert_eq!(override_frame(1.0 / 24.0 - 0.25 / 24.0, r24), Some(0));
-        assert_eq!(override_frame(10.0, r24), Some(240));
-        assert_eq!(override_frame(-0.001, r24), Some(0));
-        assert_eq!(override_frame(-0.01, r24), None);
-        let ntsc = Rate::new(30000, 1001).unwrap();
-        for n in [0usize, 1, 29, 30, 1799, 1800, 107_892] {
-            let t = n as f64 * 1001.0 / 30000.0;
-            assert_eq!(override_frame(t, ntsc), Some(n), "frame {n}");
-        }
     }
 
     #[test]

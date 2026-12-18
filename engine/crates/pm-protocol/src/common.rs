@@ -356,7 +356,7 @@ pub struct ContentHash(#[serde(with = "serde_bytes")] pub [u8; 32]);
 
 /// Bytes carried inline. Bulk data never travels inline: frames and surfaces
 /// use shared surfaces, large payloads use cache files behind capability
-/// handles. [`crate::codec::MAX_MESSAGE_BYTES`] bounds every message.
+/// handles.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Bytes(#[serde(with = "serde_bytes")] pub Vec<u8>);

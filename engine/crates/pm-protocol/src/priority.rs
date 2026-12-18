@@ -1,21 +1,13 @@
-//! Priority classes and agent frame requests (contract 12).
-//!
-//! Interactive frames come first, then agent snapshots, then jobs (section 4,
-//! principle 7). Agent exports run in their own lane ahead of user batch jobs
-//! (section 17). Agent frame requests are batched, carry the agent's revision
-//! for read-your-writes, queue instead of failing, and never pause playback.
+//! Job priorities, export settings and submission validation.
 
 use crate::color::{OutputColor, Precision};
 use crate::common::{
-    AgentRunId, AssetId, ByteSize, Bytes, CompositionId, FrameRate, JobId, Revision, SessionId,
-    Size, TickRange, Ticks,
+    AgentRunId, AssetId, CompositionId, FrameRate, JobId, SessionId, Size, TickRange, Ticks,
 };
 use crate::error::EngineError;
-use crate::host::CapabilityHandle;
 use crate::host::OutputChoice;
 use crate::snapshot::{SourceColor, SourceFit};
-use crate::validate::{Validate, Violation, ensure};
-use crate::version::ContractId;
+use crate::validate::{ContractId, Validate, Violation, ensure};
 use serde::{Deserialize, Serialize};
 
 /// Scheduling class, highest first. The derived order puts the most urgent
@@ -52,12 +44,6 @@ impl PriorityClass {
         matches!(self, PriorityClass::Generation | PriorityClass::Background)
     }
 
-    /// Whether work of this class is sliced into short command buffers during
-    /// playback (contract 13). Everything outside the interactive engine is.
-    pub const fn sliced_during_playback(self) -> bool {
-        !matches!(self, PriorityClass::Interactive)
-    }
-
     /// Whether a job of this class persists and resumes after a relaunch.
     /// User queue and generation jobs do; agent jobs never resume (section 17).
     pub const fn persists_across_relaunch(self) -> bool {
@@ -73,116 +59,6 @@ impl PriorityClass {
             self,
             PriorityClass::Interactive | PriorityClass::AgentSnapshot
         )
-    }
-}
-
-/// `render_frames` default longest edge (section 20).
-pub const RENDER_FRAMES_DEFAULT_PX: u32 = 720;
-/// `observeVisual` default longest edge.
-pub const OBSERVE_VISUAL_DEFAULT_PX: u32 = 480;
-/// Agent JPEG quality default.
-pub const AGENT_JPEG_QUALITY: f32 = 0.74;
-
-/// How agent frames treat Blender-rendered compositions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum BlenderPolicy {
-    /// Use cached surfaces, else native shading reported as `pending` (default).
-    CachedOrPending,
-    /// Render with Blender and wait.
-    Render,
-}
-
-/// Image encoding for agent frames.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    tag = "kind"
-)]
-pub enum AgentImageFormat {
-    Jpeg { quality: f32 },
-    Png,
-}
-
-/// One frame an agent wants.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentFrame {
-    pub composition: CompositionId,
-    pub time: Ticks,
-}
-
-/// A batch of agent frames. The envelope's revision is the agent's last write;
-/// the engine answers at that revision or later (read-your-writes).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentFrameRequest {
-    pub run: AgentRunId,
-    pub frames: Vec<AgentFrame>,
-    /// Longest edge in pixels; the frame keeps its aspect.
-    pub max_dimension: u32,
-    pub format: AgentImageFormat,
-    /// Off by default for agents.
-    pub motion_blur: bool,
-    pub blender: BlenderPolicy,
-}
-
-/// Most frames in one agent batch.
-pub const AGENT_FRAMES_MAX_BATCH: usize = 64;
-
-impl AgentFrameRequest {
-    pub fn render_frames_default(run: AgentRunId, frames: Vec<AgentFrame>) -> Self {
-        Self {
-            run,
-            frames,
-            max_dimension: RENDER_FRAMES_DEFAULT_PX,
-            format: AgentImageFormat::Jpeg {
-                quality: AGENT_JPEG_QUALITY,
-            },
-            motion_blur: false,
-            blender: BlenderPolicy::CachedOrPending,
-        }
-    }
-}
-
-impl Validate for AgentFrameRequest {
-    fn validate(&self) -> Result<(), Violation> {
-        const C: ContractId = ContractId::Priority;
-        ensure(self.run.is_valid(), C, || {
-            "agent run id is empty or too long".into()
-        })?;
-        ensure(
-            !self.frames.is_empty() && self.frames.len() <= AGENT_FRAMES_MAX_BATCH,
-            C,
-            || {
-                format!(
-                    "an agent batch has 1 to {AGENT_FRAMES_MAX_BATCH} frames, got {}",
-                    self.frames.len()
-                )
-            },
-        )?;
-        ensure(
-            self.frames.iter().all(|f| f.composition.is_valid()),
-            C,
-            || "invalid composition id".into(),
-        )?;
-        ensure(
-            self.max_dimension > 0 && self.max_dimension <= 8192,
-            C,
-            || {
-                format!(
-                    "max dimension must be 1 to 8192 px, got {}",
-                    self.max_dimension
-                )
-            },
-        )?;
-        if let AgentImageFormat::Jpeg { quality } = self.format {
-            ensure(quality > 0.0 && quality <= 1.0, C, || {
-                format!("JPEG quality must be in (0, 1], got {quality}")
-            })?;
-        }
-        Ok(())
     }
 }
 
@@ -211,68 +87,6 @@ impl Validate for JobStatus {
             || "only a failed job has an error".into(),
         )
     }
-}
-
-/// How the Blender surface for a frame was produced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum BlenderUse {
-    /// The composition does not render with Blender.
-    NotUsed,
-    /// Cached Blender surfaces were used.
-    Cached,
-    /// Native shading stood in; reported to the agent as `blender: "pending"`.
-    Pending,
-    /// Blender rendered for this request.
-    Rendered,
-}
-
-/// Where the encoded image is.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    tag = "kind"
-)]
-pub enum ImagePayload {
-    /// Small images inline (under the message limit).
-    Inline { bytes: Bytes },
-    /// Larger images in a cache file behind a capability handle.
-    CacheFile {
-        handle: CapabilityHandle,
-        length: ByteSize,
-    },
-}
-
-/// The result for one requested frame.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    tag = "status"
-)]
-pub enum AgentFrameOutcome {
-    Rendered {
-        index: u32,
-        revision: Revision,
-        width: u32,
-        height: u32,
-        image: ImagePayload,
-        blender: BlenderUse,
-    },
-    Failed {
-        index: u32,
-        error: EngineError,
-    },
-}
-
-/// Response to [`AgentFrameRequest`], one outcome per frame in request order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentFrameResult {
-    pub outcomes: Vec<AgentFrameOutcome>,
-    /// Time spent queued behind higher classes, for the latency bound.
-    pub queued_ms: u32,
 }
 
 /// Job states as `get_render_status` reports them.
@@ -426,14 +240,6 @@ impl ExportFormat {
             | ExportFormat::PngSequence { .. }
             | ExportFormat::PngStill { .. } => true,
         }
-    }
-
-    /// Whether the quality tier (bitrate) applies.
-    pub const fn uses_bitrate(self) -> bool {
-        matches!(
-            self,
-            ExportFormat::H264 | ExportFormat::Hevc { .. } | ExportFormat::Webm { .. }
-        )
     }
 }
 
@@ -896,88 +702,10 @@ pub struct JobsCancelled {
     pub jobs: Vec<JobId>,
 }
 
-/// `export_video` `mode` (section 17): `wait` (default) or `async`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AgentExportMode {
-    #[default]
-    Wait,
-    Async,
-}
-
-/// What `export_video` returns to the agent.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    tag = "status"
-)]
-pub enum AgentExportReply {
-    /// The real path after encoding, verification, and the move into place.
-    Done {
-        job: JobId,
-        path: String,
-    },
-    /// `{status: "queued", jobId}`: read progress with `get_render_status`.
-    Queued {
-        job: JobId,
-    },
-    Failed {
-        job: JobId,
-        error: EngineError,
-    },
-    Cancelled {
-        job: JobId,
-    },
-}
-
-/// Decides whether `export_video` answers now. `None` means keep waiting.
-/// In `wait` mode a job that has waited in the queue longer than
-/// `queue_bound_ms` answers `queued`; tool timeouts count from job start.
-pub fn agent_export_reply(
-    mode: AgentExportMode,
-    status: &JobStatus,
-    queued_ms: u32,
-    queue_bound_ms: u32,
-) -> Option<AgentExportReply> {
-    let job = status.job.clone();
-    match status.state {
-        JobState::Done => Some(match &status.path {
-            Some(path) => AgentExportReply::Done {
-                job,
-                path: path.clone(),
-            },
-            None => AgentExportReply::Failed {
-                job: job.clone(),
-                error: EngineError::new(
-                    crate::error::ErrorCode::Internal,
-                    crate::error::ErrorScope::Job { job },
-                    "The export finished without a path.",
-                ),
-            },
-        }),
-        JobState::Failed => Some(AgentExportReply::Failed {
-            job: job.clone(),
-            error: status.error.clone().unwrap_or_else(|| {
-                EngineError::new(
-                    crate::error::ErrorCode::ExportFailed,
-                    crate::error::ErrorScope::Job { job },
-                    "The export failed.",
-                )
-            }),
-        }),
-        JobState::Cancelled => Some(AgentExportReply::Cancelled { job }),
-        _ if mode == AgentExportMode::Async => Some(AgentExportReply::Queued { job }),
-        JobState::Queued | JobState::WaitingForMedia if queued_ms > queue_bound_ms => {
-            Some(AgentExportReply::Queued { job })
-        }
-        JobState::Queued | JobState::WaitingForMedia | JobState::Running => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::CapabilityHandle;
 
     #[test]
     fn source_jobs_validate_and_round_trip() {
@@ -1049,26 +777,6 @@ mod tests {
         );
         assert_eq!(AgentSnapshot.process(), crate::error::EngineProcess::Job);
         assert!(Generation.pauses_during_playback() && !AgentSnapshot.pauses_during_playback());
-    }
-
-    #[test]
-    fn render_frames_defaults() {
-        let request = AgentFrameRequest::render_frames_default(
-            "run".into(),
-            vec![AgentFrame {
-                composition: "c".into(),
-                time: Ticks::ZERO,
-            }],
-        );
-        assert_eq!(request.max_dimension, 720);
-        assert_eq!(request.format, AgentImageFormat::Jpeg { quality: 0.74 });
-        assert!(!request.motion_blur);
-        assert!(request.validate().is_ok());
-        let empty = AgentFrameRequest {
-            frames: vec![],
-            ..request
-        };
-        assert!(empty.validate().is_err());
     }
 
     pub(crate) fn export_settings() -> ExportSettings {
@@ -1293,67 +1001,5 @@ mod tests {
             PriorityClass::UserJob.persists_across_relaunch()
                 && !PriorityClass::AgentExport.persists_across_relaunch()
         );
-    }
-
-    #[test]
-    fn agent_export_replies() {
-        let status = |state, path: Option<&str>| JobStatus {
-            job: "job-1".into(),
-            class: PriorityClass::AgentExport,
-            state,
-            progress: 0.0,
-            path: path.map(str::to_owned),
-            error: None,
-            preview: None,
-            checking: None,
-            notes: vec![],
-        };
-        let wait = AgentExportMode::Wait;
-        assert_eq!(
-            agent_export_reply(wait, &status(JobState::Queued, None), 100, 5_000),
-            None
-        );
-        assert_eq!(
-            agent_export_reply(wait, &status(JobState::Queued, None), 5_001, 5_000),
-            Some(AgentExportReply::Queued {
-                job: "job-1".into()
-            })
-        );
-        assert_eq!(
-            agent_export_reply(wait, &status(JobState::Running, None), 60_000, 5_000),
-            None,
-            "timeouts count from job start"
-        );
-        assert_eq!(
-            agent_export_reply(
-                AgentExportMode::Async,
-                &status(JobState::Running, None),
-                0,
-                5_000
-            ),
-            Some(AgentExportReply::Queued {
-                job: "job-1".into()
-            })
-        );
-        assert_eq!(
-            agent_export_reply(
-                wait,
-                &status(JobState::Done, Some("/Users/x/Powermove/Launch cut.mov")),
-                0,
-                5_000
-            ),
-            Some(AgentExportReply::Done {
-                job: "job-1".into(),
-                path: "/Users/x/Powermove/Launch cut.mov".into()
-            })
-        );
-        assert!(matches!(
-            agent_export_reply(wait, &status(JobState::Done, None), 0, 5_000),
-            Some(AgentExportReply::Failed { .. })
-        ));
-        assert!(matches!(
-            agent_export_reply(wait, &status(JobState::Failed, None), 0, 5_000),
-            Some(AgentExportReply::Failed { .. })
-        ));
     }
 }

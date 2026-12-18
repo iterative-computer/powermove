@@ -1,10 +1,65 @@
 //! Contract invariants that types alone cannot express.
 //!
-//! Decoding checks structure and safe-integer ranges; [`Validate`] checks the
-//! rest (limits, cross-field rules, references). [`crate::codec::decode`]
-//! runs both, so a message that decodes is a message that obeys its contract.
+use serde::{Deserialize, Serialize};
 
-use crate::version::ContractId;
+/// Contract numbers in validation errors match the original RFCs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContractId {
+    /// 1. `EvaluatedScene`.
+    EvaluatedScene,
+    /// 2. `FrameRequest` and `FrameDescriptor`.
+    Frame,
+    /// 3. The `pm-gpu` interop trait.
+    GpuInterop,
+    /// 4. The color contract.
+    Color,
+    /// 5. Patches (message envelope; semantics in pm-model).
+    Patch,
+    /// 6. The playback clock.
+    Clock,
+    /// 7. Errors and isolation.
+    Errors,
+    /// 8. Budget leases.
+    Lease,
+    /// 9. Protocol codec and code generation.
+    Protocol,
+    /// 10. Definition snapshots and lifecycle.
+    Definitions,
+    /// 11. The Blender job protocol, snapshot, and surface format.
+    Blender,
+    /// 12. Priority classes and agent frame requests.
+    Priority,
+    /// 13. GPU time slicing and deadline signals.
+    Slicing,
+    /// 14. Host services.
+    HostServices,
+    /// 15. The headless document host interface.
+    DocumentHost,
+}
+
+impl ContractId {
+    /// The contract's number in section 27.
+    pub const fn number(self) -> u8 {
+        match self {
+            ContractId::EvaluatedScene => 1,
+            ContractId::Frame => 2,
+            ContractId::GpuInterop => 3,
+            ContractId::Color => 4,
+            ContractId::Patch => 5,
+            ContractId::Clock => 6,
+            ContractId::Errors => 7,
+            ContractId::Lease => 8,
+            ContractId::Protocol => 9,
+            ContractId::Definitions => 10,
+            ContractId::Blender => 11,
+            ContractId::Priority => 12,
+            ContractId::Slicing => 13,
+            ContractId::HostServices => 14,
+            ContractId::DocumentHost => 15,
+        }
+    }
+}
 
 /// A broken invariant.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

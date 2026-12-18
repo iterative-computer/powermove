@@ -321,19 +321,6 @@ fn progress_never_fabricates_samples_or_shows_live() {
     assert_eq!(s.fraction, Some(0.5));
 }
 #[test]
-fn newly_pointed_light_uses_source_power_and_aspect_ratio() {
-    let h = Hit {
-        point: [0.; 3],
-        normal: [0., 1., 0.],
-        eye: [0., 3., 4.],
-    };
-    let s = new_light(Kind::Area, Aim::Reflect, h).unwrap();
-    near(length(sub(s.position, s.target)), 4.5);
-    near(s.height / s.width, 0.62);
-    assert_eq!(s.intensity, 6.);
-    assert!(new_light(Kind::Sun, Aim::Orbit, h).is_err());
-}
-#[test]
 fn tuning_coalesces_and_cancel_retains_the_original_snapshot() {
     let mut t = Tuning::default();
     t.begin("key".into(), light()).unwrap();

@@ -8,8 +8,7 @@
 //! raw paths); the engine resolves it with `resolveHandle`.
 
 use crate::host::CapabilityHandle;
-use crate::validate::{Validate, Violation, ensure};
-use crate::version::ContractId;
+use crate::validate::{ContractId, Validate, Violation, ensure};
 use serde::{Deserialize, Serialize};
 
 /// Longest `interpret` member text a probe carries.

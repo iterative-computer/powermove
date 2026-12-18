@@ -6,8 +6,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::File,
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,21 +90,18 @@ impl Artifact {
     /// native worker adapter; callers keep source stable under their media lease.
     pub fn inspect(path: &Path, probe: &dyn MediaProbe) -> io::Result<Self> {
         regular(path)?;
-        let info = probe.probe(path)?;
+        Self::from_info(path, probe.probe(path)?, || Ok(()))
+    }
+
+    pub(crate) fn from_info(
+        path: &Path,
+        info: MediaInfo,
+        checkpoint: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<Self> {
         info.validate()?;
-        let mut file = File::open(path)?;
-        let mut hasher = blake3::Hasher::new();
-        let mut block = [0u8; 65536];
-        loop {
-            let n = file.read(&mut block)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&block[..n]);
-        }
         Ok(Self {
             path: path.to_owned(),
-            fingerprint: *hasher.finalize().as_bytes(),
+            fingerprint: *crate::storage::digest(path, checkpoint)?.as_bytes(),
             info,
         })
     }

@@ -2339,6 +2339,7 @@ mod tests {
     /// then 200 ms), not once per draw, and a build that works ends it.
     #[test]
     fn draws_during_a_busy_compiler_build_once_per_backoff_window() {
+        retry::advance(std::time::Duration::ZERO);
         use std::time::Duration;
         let gpu = pm_gpu::Gpu::new("build backoff test").unwrap();
         let format = wgpu::TextureFormat::Rgba16Float;
@@ -2364,13 +2365,13 @@ mod tests {
         };
         draw(&mut effects, 30);
         assert_eq!(effects.builds, 1, "one build in the first window");
-        std::thread::sleep(Duration::from_millis(120));
+        retry::advance(Duration::from_millis(120));
         draw(&mut effects, 30);
         assert_eq!(effects.builds, 2);
-        std::thread::sleep(Duration::from_millis(120));
+        retry::advance(Duration::from_millis(120));
         draw(&mut effects, 30);
         assert_eq!(effects.builds, 2, "the second window is 200 ms");
-        std::thread::sleep(Duration::from_millis(100));
+        retry::advance(Duration::from_millis(100));
         draw(&mut effects, 30);
         assert_eq!(effects.builds, 3);
         assert!(matches!(
@@ -2379,7 +2380,7 @@ mod tests {
         ));
         // The compiler is back: the next build after the window works.
         effects.fail_builds = None;
-        std::thread::sleep(Duration::from_millis(420));
+        retry::advance(Duration::from_millis(420));
         effects
             .program(&gpu.device, def.kind, def.id.as_str(), format)
             .unwrap();

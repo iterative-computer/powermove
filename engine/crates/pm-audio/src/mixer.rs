@@ -1761,13 +1761,6 @@ impl Mixer {
         }
     }
 
-    pub fn reset_meters(&mut self) {
-        for t in &mut self.taps {
-            t.clear();
-        }
-        self.master_tap.clear();
-    }
-
     /// Mixes project samples `[start, start + frames)` into `out` (one
     /// vector per bus channel, resized to `frames`).
     pub fn render(

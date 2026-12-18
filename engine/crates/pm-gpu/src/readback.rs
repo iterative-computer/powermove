@@ -889,6 +889,13 @@ mod tests {
             }
             assert_eq!(f32_to_half(f), h, "{h:#06x} {f}");
         }
+        assert_eq!(f32_to_half(-0.0), 0x8000);
+        assert_eq!(f32_to_half(2f32.powi(-25)), 0);
+        assert_eq!(f32_to_half(3.0 * 2f32.powi(-25)), 2);
+        assert_eq!(f32_to_half(f32::INFINITY), 0x7c00);
+        assert_eq!(f32_to_half(f32::NEG_INFINITY), 0xfc00);
+        assert_eq!(f32_to_half(f32::from_bits(0x7f80_0001)), 0x7e00);
+        assert_eq!(f32_to_half(f32::from_bits(0xffc0_0001)), 0xfe00);
         assert_eq!(f32_to_half(1.0), 0x3c00);
         assert_eq!(f32_to_half(65520.0), 0x7c00);
         // 1 + 2^-11 is halfway between 1 and the next half: ties to even (1).

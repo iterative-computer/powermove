@@ -39,16 +39,8 @@ pub fn temp_dir(tag: &str) -> TestDir {
     )
 }
 
-/// Our FFmpeg build's command-line tool (`PM_FFMPEG_DIR`, see engine/env.sh).
-pub fn ffmpeg() -> PathBuf {
-    std::env::var_os("PM_FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg")
-}
+#[path = "../../../../test_support/media.rs"]
+pub mod media;
 
 /// Encodes a `lavfi` source (`aevalsrc=…`) into `path` with `args`, unless
 /// the file is already there.
@@ -56,7 +48,7 @@ pub fn generate(path: &Path, source: &str, args: &[&str]) {
     if path.exists() {
         return;
     }
-    let status = std::process::Command::new(ffmpeg())
+    let status = std::process::Command::new(media::ffmpeg())
         .args([
             "-hide_banner",
             "-loglevel",

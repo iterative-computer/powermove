@@ -69,11 +69,6 @@ impl Rational {
         self.num as f64 / self.den as f64
     }
 
-    /// Whether the value is an integer.
-    pub const fn is_integer(self) -> bool {
-        self.den == 1
-    }
-
     /// `[num, den]`, the document's `fpsRational` shape.
     pub const fn to_pair(self) -> [i64; 2] {
         [self.num, self.den]

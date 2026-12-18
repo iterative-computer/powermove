@@ -564,7 +564,7 @@ impl Node {
     }
 
     /// [`Node::parse_bytes`] with units parsed as the text arrived
-    /// ([`Node::parse_unit`]; see [`crate::json::parse_bytes_parallel_prebuilt`]).
+    /// (see [`crate::json::parse_bytes_parallel_prebuilt`]).
     pub fn parse_bytes_prebuilt(
         bytes: &[u8],
         rev: u64,
@@ -579,12 +579,6 @@ impl Node {
         )
     }
 
-    /// One unit of a document's text (inside `depth` containers) at revision
-    /// `rev`, as [`Node::parse_bytes`] builds it.
-    pub fn parse_unit(text: &[u8], depth: usize, rev: u64) -> Option<Node> {
-        crate::json::parse_unit_with(text, depth, &mut NodeBuilder::new(rev))
-    }
-
     /// The revision at which this subtree last changed.
     pub fn rev(&self) -> u64 {
         self.rev
@@ -594,11 +588,6 @@ impl Node {
         #[cfg(feature = "read-tracking")]
         reads::record(self);
         &self.kind
-    }
-
-    /// Whether this subtree changed after revision `rev`.
-    pub fn changed_since(&self, rev: u64) -> bool {
-        self.rev > rev
     }
 
     /// The subtree as a plain JSON value.

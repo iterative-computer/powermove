@@ -24,8 +24,9 @@ use std::collections::HashMap;
 
 use pm_text::compat::{Compat, GlyphLayout, TextContent};
 use pm_text::font::{FaceId, FontResolver};
+use pm_text::measure::ink::ControlBox;
 use skrifa::instance::{Location, Size};
-use skrifa::outline::{DrawSettings, OutlinePen, pen::PathStyle};
+use skrifa::outline::{DrawSettings, pen::PathStyle};
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 
@@ -65,10 +66,7 @@ pub(crate) fn level2_ink(
         .iter()
         .map(|v| skrifa::instance::NormalizedCoord::from_bits(*v))
         .collect();
-    let mut pen = ControlBox {
-        b: [0.0; 4],
-        any: false,
-    };
+    let mut pen = ControlBox::default();
     if let Some(outline) = font.outline_glyphs().get(GlyphId::new(glyph)) {
         outline
             .draw(
@@ -77,15 +75,12 @@ pub(crate) fn level2_ink(
             )
             .ok()?;
     }
-    if !pen.any {
-        // Nothing is drawn for a glyph with neither outline nor color source.
-        return None;
-    }
+    let bounds = pen.bounds()?;
     let mut ink = [
-        f64::from(pen.b[0]),
-        -f64::from(pen.b[3]),
-        f64::from(pen.b[2]),
-        -f64::from(pen.b[1]),
+        f64::from(bounds[0]),
+        -f64::from(bounds[3]),
+        f64::from(bounds[2]),
+        -f64::from(bounds[1]),
     ];
     if run.synthetic_bold {
         // The CoreText profile's synthetic face is an outline dilation.
@@ -409,44 +404,6 @@ impl<R: FontResolver> CompatMeasure<R> {
     }
 }
 
-struct ControlBox {
-    b: [f32; 4],
-    any: bool,
-}
-
-impl ControlBox {
-    fn point(&mut self, x: f32, y: f32) {
-        if !self.any {
-            self.b = [x, y, x, y];
-            self.any = true;
-            return;
-        }
-        self.b[0] = self.b[0].min(x);
-        self.b[1] = self.b[1].min(y);
-        self.b[2] = self.b[2].max(x);
-        self.b[3] = self.b[3].max(y);
-    }
-}
-
-impl OutlinePen for ControlBox {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.point(x, y);
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.point(x, y);
-    }
-    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
-        self.point(cx0, cy0);
-        self.point(x, y);
-    }
-    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        self.point(cx0, cy0);
-        self.point(cx1, cy1);
-        self.point(x, y);
-    }
-    fn close(&mut self) {}
-}
-
 /// The control box of a glyph's outline at a variation location, in font
 /// units (y up), with the face's units per em.
 fn outline_box(data: &[u8], index: u32, glyph: u32, coords: &[(u32, f32)]) -> GlyphBox {
@@ -458,10 +415,7 @@ fn outline_box(data: &[u8], index: u32, glyph: u32, coords: &[(u32, f32)]) -> Gl
             .map(|(t, v)| (Tag::from_be_bytes(t.to_be_bytes()), *v)),
     );
     let outline = font.outline_glyphs().get(GlyphId::new(glyph))?;
-    let mut pen = ControlBox {
-        b: [0.0; 4],
-        any: false,
-    };
+    let mut pen = ControlBox::default();
     outline
         .draw(
             DrawSettings::unhinted(Size::unscaled(), &location)
@@ -469,7 +423,7 @@ fn outline_box(data: &[u8], index: u32, glyph: u32, coords: &[(u32, f32)]) -> Gl
             &mut pen,
         )
         .ok()?;
-    pen.any.then_some((pen.b, upem))
+    Some((pen.bounds()?, upem))
 }
 
 #[cfg(test)]

@@ -11,9 +11,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::Error;
-use crate::convert::{Chroma, ConvertParams, EncoderInput, FrameLight, Plane, PlaneData, WorkingFrame, convert_tagged};
-use crate::dither;
+use crate::convert::{
+    Chroma, ConvertParams, EncoderInput, FrameLight, Plane, PlaneData, WorkingFrame, convert_tagged,
+};
 use crate::settings::{AlphaOutput, ChromaLocation, ColorTags, InputFormat, WorkingEncoding};
+use pm_color::dither;
 
 /// Number of concurrent in-flight slots supported by [`GpuConverter`].
 pub const SLOTS: usize = 2;

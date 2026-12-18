@@ -270,11 +270,6 @@ impl ChainPlan {
             .find(|&c| c >= 1.0)
             .map(|c| c as usize - 1)
     }
-
-    /// Whether any effect is keyed by another layer.
-    pub fn sidechains(&self) -> impl Iterator<Item = &str> {
-        self.slots.iter().filter_map(|s| s.sidechain.as_deref())
-    }
 }
 
 #[derive(Clone, Debug)]

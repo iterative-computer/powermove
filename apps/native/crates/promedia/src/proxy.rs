@@ -332,17 +332,6 @@ impl SoftwareEncoder {
             digest: *digest.finalize().as_bytes(),
         })
     }
-    /// Decode one exact ordinal into straight RGB code values (no LUT/display
-    /// transform). This is a Linux worker adapter, not pm-render E readback.
-    pub fn rgba_frame(
-        &self,
-        path: &Path,
-        ordinal: u64,
-        width: u32,
-        height: u32,
-    ) -> io::Result<Vec<[f32; 4]>> {
-        self.rgba_selected(path, &format!("select=eq(n\\,{ordinal})"), width, height)
-    }
     /// Decode an exact native source PTS. Missing PTS refuses; no nearest-frame
     /// seek or rounded frame-rate substitution is permitted.
     pub fn rgba_at_pts(
@@ -352,15 +341,7 @@ impl SoftwareEncoder {
         width: u32,
         height: u32,
     ) -> io::Result<Vec<[f32; 4]>> {
-        self.rgba_selected(path, &format!("select=eq(pts\\,{pts})"), width, height)
-    }
-    fn rgba_selected(
-        &self,
-        path: &Path,
-        select: &str,
-        width: u32,
-        height: u32,
-    ) -> io::Result<Vec<[f32; 4]>> {
+        let select = format!("select=eq(pts\\,{pts})");
         let size = u64::from(width)
             .checked_mul(u64::from(height))
             .and_then(|n| n.checked_mul(16))
@@ -374,7 +355,7 @@ impl SoftwareEncoder {
                     "-map",
                     "0:v:0",
                     "-vf",
-                    select,
+                    &select,
                     "-frames:v",
                     "1",
                     "-pix_fmt",

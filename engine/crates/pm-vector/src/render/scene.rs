@@ -121,14 +121,6 @@ impl CoverageItem {
         self.device_outline_transformed(self.transform, scratch)
     }
 
-    /// Resolve after removing translation from the affine transform. A
-    /// caller may cache this outline for another position with identical
-    /// geometry, style, and linear transform.
-    pub fn device_outline_at_origin(&self, scratch: &mut OutlineScratch) -> BezPath {
-        let [a, b, c, d, _, _] = self.transform.as_coeffs();
-        self.device_outline_transformed(Affine::new([a, b, c, d, 0.0, 0.0]), scratch)
-    }
-
     /// Resolve the local outline at a conservative uniform device scale.
     /// The caller may apply any affine whose largest stretch is at most
     /// `scale`: flattening error after that transform remains at most the
@@ -867,14 +859,6 @@ impl AtlasLayout {
         }
         cells.sort_by_key(|c| c.item);
         Self { cells, pages }
-    }
-
-    /// Transform from an item's device pixels to its cell in the page.
-    pub fn cell_transform(cell: &Cell) -> Affine {
-        Affine::translate((
-            f64::from(cell.x) - f64::from(cell.device.x),
-            f64::from(cell.y) - f64::from(cell.device.y),
-        ))
     }
 
     /// Bytes of the `r32float` coverage pages.

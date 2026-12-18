@@ -21,6 +21,7 @@ use pm_model::json::{Map, Value};
 use crate::js;
 use crate::three::materials::Side;
 use crate::three::math::{self, Mat4, Vec3};
+use pm_geom3d::gltf::math as matrix;
 
 /// `THREE.MathUtils.degToRad`.
 pub fn deg_to_rad(d: f64) -> f64 {
@@ -75,7 +76,7 @@ impl Camera3d {
 
     /// `matrixWorldInverse`.
     pub fn view(&self) -> Mat4 {
-        math::invert(&self.world)
+        matrix::invert(&self.world)
     }
 }
 
@@ -732,7 +733,7 @@ pub fn uv_transform(tx: f64, ty: f64, sx: f64, sy: f64, rotation: f64) -> [f64; 
 /// The identity `texture.matrix` (no placement).
 pub const UV_IDENTITY: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
-fn sha_key(parts: &[&[u8]]) -> u64 {
+pub(super) fn sha_key(parts: &[&[u8]]) -> u64 {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     for p in parts {
@@ -1062,7 +1063,7 @@ impl SceneBuilder {
                 deg_to_rad(g("ry", 0.0)),
                 deg_to_rad(g("rz", 0.0)),
             );
-            let local = math::compose(
+            let local = matrix::compose(
                 [g("x", 0.0), g("y", 0.0), g("z", 0.0)],
                 q,
                 [g("sx", 1.0), g("sy", 1.0), g("sz", 1.0)],
@@ -1169,7 +1170,7 @@ impl SceneBuilder {
                         let Some((pm, pv, pp)) = locals.get(&p) else {
                             return Err(format!("Missing 3D parent: {p}"));
                         };
-                        m = math::multiply(pm, &m);
+                        m = matrix::multiply(pm, &m);
                         visible &= *pv;
                         chain.push(p);
                         parent = pp.clone();
@@ -1342,19 +1343,6 @@ impl SceneBuilder {
             look: Look::default(),
             warnings,
         })
-    }
-}
-
-/// An OBJ model asset's geometry (`new BufferGeometry()` with the parsed
-/// positions, normals, and texture coordinates; not indexed).
-pub fn obj_geometry(key: u64, mesh: &pm_geom3d::obj::ObjMesh) -> Geometry3d {
-    let g = obj_triangles(mesh);
-    let sphere = bounding_sphere(&g);
-    Geometry3d {
-        key,
-        geometry: GeometryPayload::Standard(Arc::new(g)),
-        sphere,
-        extra: None,
     }
 }
 

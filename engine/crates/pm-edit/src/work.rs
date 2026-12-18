@@ -190,19 +190,6 @@ impl<'o> Edit<'o> {
         Ok(())
     }
 
-    /// Applies operations (leaf patches or id-keyed operations).
-    pub fn write_ops(&mut self, ops: Vec<Op>) -> JsResult<()> {
-        if ops.is_empty() {
-            return Ok(());
-        }
-        for op in &ops {
-            self.note(op.path());
-        }
-        let revision = self.doc.revision() + 1;
-        self.doc.apply_ops_at(&ops, revision).map_err(internal)?;
-        Ok(())
-    }
-
     /// Sets one member (`None` is `undefined`).
     pub fn set(&mut self, path: Vec<PathPart>, value: Option<Value>) -> JsResult<()> {
         self.write(vec![Patch {

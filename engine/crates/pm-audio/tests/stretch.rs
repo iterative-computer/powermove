@@ -597,7 +597,7 @@ fn offline_stretch_mixes_against_references() {
         // (2) FFmpeg's atempo (chained for 0.5).
         let tempo = dir.join(format!("atempo-{speed}.wav"));
         let _ = std::fs::remove_file(&tempo);
-        let status = std::process::Command::new(ffmpeg())
+        let status = std::process::Command::new(common::media::ffmpeg())
             .args(["-hide_banner", "-loglevel", "error", "-y", "-t", "10", "-i"])
             .arg(&file)
             .args(["-af", &format!("atempo={speed}"), "-c:a", "pcm_f32le"])

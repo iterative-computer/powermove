@@ -31,6 +31,34 @@ pub(crate) use load::{container, js_number};
 
 use math::{Mat4, Quat, Vec3};
 
+/// `PropertyBinding.sanitizeNodeName`.
+pub(crate) fn sanitize(name: &str) -> String {
+    name.chars()
+        .filter(|c| !matches!(c, '[' | ']' | '.' | ':' | '/'))
+        .map(|c| if c.is_whitespace() { '_' } else { c })
+        .collect()
+}
+
+/// `parser.createUniqueName`.
+#[derive(Default)]
+pub(crate) struct Names(std::collections::HashMap<String, usize>);
+
+impl Names {
+    pub(crate) fn unique(&mut self, original: &str) -> String {
+        let s = sanitize(original);
+        match self.0.get_mut(&s) {
+            Some(n) => {
+                *n += 1;
+                format!("{s}_{n}")
+            }
+            None => {
+                self.0.insert(s.clone(), 0);
+                s
+            }
+        }
+    }
+}
+
 /// Why a model does not load (`loadGltf` throws; the asset stays without a
 /// scene, which renders as the missing-model box).
 #[derive(Debug, Clone, PartialEq, Eq)]

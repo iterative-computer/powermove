@@ -100,12 +100,6 @@ use pm_protocol::error::{EngineError, ErrorCode, ErrorScope, Retry};
 /// A frame seen still running this long after it could start is suspected.
 pub const HANG: Duration = Duration::from_secs(10);
 
-/// The interactive hang budget (the same as a job's: [`HANG`]).
-pub const DEFAULT_HANG: Duration = HANG;
-
-/// The job hang budget ([`HANG`]).
-pub const JOB_HANG: Duration = HANG;
-
 /// Timed programs per frame (two queries each).
 pub const CAPACITY: u32 = 64;
 
@@ -521,7 +515,6 @@ pub struct Watchdog {
     budget: Option<Duration>,
     /// Spans measured (a timed program's time read and recorded).
     measurements: u64,
-    hang: Duration,
     policy: Policy,
     disabled: BTreeMap<Subject, f64>,
     /// Shader-layer code disabled, oldest first (bounded).
@@ -564,7 +557,6 @@ impl Default for Watchdog {
         Watchdog {
             budget: None,
             measurements: 0,
-            hang: HANG,
             policy: Policy::Interactive,
             disabled: BTreeMap::new(),
             disabled_code: VecDeque::new(),
@@ -637,20 +629,13 @@ impl Watchdog {
         self.measurements
     }
 
-    /// The running time past which a frame seen still running is suspected.
-    pub fn set_hang(&mut self, hang: Duration) {
-        self.hang = hang;
-    }
-
     pub fn hang(&self) -> Duration {
-        self.hang
+        HANG
     }
 
-    /// How the renderer acts on overruns; [`Policy::Job`] also sets the
-    /// job hang budget ([`JOB_HANG`]).
+    /// How the renderer acts on overruns.
     pub fn set_policy(&mut self, policy: Policy) {
         self.policy = policy;
-        self.hang = HANG;
     }
 
     pub fn policy(&self) -> Policy {
@@ -753,25 +738,6 @@ impl Watchdog {
                 id: DefinitionId::from(id),
             })
             .copied()
-    }
-
-    /// The longest GPU time measured per definition (`kind:id`, ms): where a
-    /// frame's GPU time goes (the presenter reports it).
-    pub fn measured_definitions(&self) -> Vec<(String, f64)> {
-        self.measured
-            .iter()
-            .filter_map(|(subject, ms)| match subject {
-                Subject::Definition { kind, id } => {
-                    Some((format!("{kind:?}:{}", id.as_str()), *ms))
-                }
-                Subject::Code(_) => None,
-            })
-            .collect()
-    }
-
-    /// The longest GPU time measured for a shader layer's code.
-    pub fn measured_code_ms(&self, key: &pm_glsl::Key) -> Option<f64> {
-        self.measured.get(&Subject::Code(*key)).copied()
     }
 
     /// Overruns reported since the last call.
@@ -1041,7 +1007,7 @@ impl Watchdog {
                     .then(|| start.map_or(Duration::ZERO, |s| now.saturating_duration_since(s))),
             };
             if let Some(ran) = running {
-                if ran > self.hang && !frame.spans.is_empty() && !self.inflight[i].suspect {
+                if ran > HANG && !frame.spans.is_empty() && !self.inflight[i].suspect {
                     self.inflight[i].suspect = true;
                     progressed = true;
                 }
@@ -1061,7 +1027,7 @@ impl Watchdog {
             };
             if let Some(source) = source {
                 let frame = self.remove(i);
-                let suspect = frame.suspect || wall > self.hang;
+                let suspect = frame.suspect || wall > HANG;
                 let times: Vec<SpanTime> = frame.spans.iter().map(|s| source.span(s)).collect();
                 self.judge(&frame.spans, &times, suspect);
                 progressed = true;
@@ -1198,7 +1164,7 @@ impl Watchdog {
         for (span, time) in spans.iter().zip(times) {
             if let SpanTime::Measured(t) = time {
                 // It finished: earlier unexplained hangs are forgiven.
-                if *t <= self.hang {
+                if *t <= HANG {
                     self.strikes.remove(&span.subject);
                 }
                 self.record(span, t.as_secs_f64() * 1000.0);
@@ -1238,7 +1204,7 @@ impl Watchdog {
     /// inside it; with no timestamps for it, after [`STRIKES`] such frames.
     /// A program whose timestamps show it finished in time is cleared.
     fn attribute(&mut self, spans: &[Span], times: &[SpanTime]) {
-        let hang_ms = self.hang.as_secs_f64() * 1000.0;
+        let hang_ms = HANG.as_secs_f64() * 1000.0;
         let mut guilty: Vec<(Span, String)> = Vec::new();
         let mut struck = BTreeSet::new();
         for (span, time) in spans.iter().zip(times) {
@@ -1273,7 +1239,7 @@ impl Watchdog {
             let message = format!(
                 "{} {why} (limit {} s), so it is turned off until {}.",
                 span.name(),
-                self.hang.as_secs_f64(),
+                HANG.as_secs_f64(),
                 span.until(),
             );
             named.push(span.name());
@@ -1284,7 +1250,7 @@ impl Watchdog {
             self.stopped = Some(format!(
                 "The render stopped: {} did not finish within {} s of GPU time.",
                 named.join(", "),
-                self.hang.as_secs_f64()
+                HANG.as_secs_f64()
             ));
         }
     }
@@ -1306,7 +1272,7 @@ impl Watchdog {
                 "The render stopped: {name} did not finish in the WebGL fallback runner."
             ));
         }
-        self.disable(span, self.hang.as_secs_f64() * 1000.0, message);
+        self.disable(span, HANG.as_secs_f64() * 1000.0, message);
     }
 
     fn disable(&mut self, span: &Span, ms: f64, message: String) {
