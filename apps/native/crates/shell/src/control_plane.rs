@@ -9,7 +9,7 @@ use crate::{
 use pm_design::{
     Accessibility, ControlInventory, ControlStyle, ControlStyleRegistry, Scheme, ThemeOverride,
     TokenSchemaEntry, Tokens, UiComponentSpec, UiMountMode, is_protected_command,
-    is_protected_ui_target,
+    is_protected_ui_target, presets,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1621,19 +1621,8 @@ impl EditorControlPlane {
                 self.keymap = keymap::Keymap::default();
             }
             let reset_result = (|| -> Result<(), String> {
-                if matches!(
-                    resolved_id.as_str(),
-                    "after-effects" | "premiere-pro" | "davinci-resolve" | "final-cut-pro"
-                ) {
-                    let (theme_preset, controls, headers, toolbar, timeline) =
-                        preset_chrome_and_styles(&resolved_id)?;
-                    theme::validate_override(&theme_preset).map_err(|e| e.0)?;
-                    self.theme = theme_preset;
-                    self.controls = controls;
-                    self.chrome.panel_headers = headers;
-                    self.chrome.set_toolbar(toolbar)?;
-                    self.chrome.status_bar = StatusBarOverride::default();
-                    self.chrome.timeline = timeline;
+                if presets::EDITORS.contains(&resolved_id.as_str()) {
+                    self.wear_preset(&resolved_id)?;
                     self.chrome.floating_panels = workspace::floating_panels(&record);
                 } else {
                     self.theme = ThemeOverride::default();
@@ -1954,40 +1943,37 @@ impl EditorControlPlane {
         Ok(written)
     }
 
-    /// Atomically applies a complete named editor preset (`"after-effects"`,
-    /// `"premiere-pro"`, `"davinci-resolve"`, `"powermove"`): layout (with
-    /// `full_width_bottom: true` for AE/Resolve), theme tokens, keymap preset,
-    /// panel header titles, and toolbar order!
+    /// Puts on an editor preset's theme, control styles, panel headers,
+    /// toolbar and timeline. The caller restores its snapshot on an error.
+    fn wear_preset(&mut self, id: &str) -> Result<(), String> {
+        let theme =
+            ThemeOverride::preset(id).ok_or_else(|| format!("Unknown editor preset: {id}"))?;
+        theme::validate_override(&theme).map_err(|e| e.0)?;
+        self.theme = theme;
+        self.controls = ControlStyleRegistry::default();
+        self.controls.apply_preset(id)?;
+        self.chrome.panel_headers = presets::section(id, "headers").unwrap_or_default();
+        self.chrome.set_toolbar(presets::section(id, "toolbar").unwrap_or(ToolbarOverride {
+            hide_extension_items: Some(true),
+            ..ToolbarOverride::default()
+        }))?;
+        self.chrome.status_bar = StatusBarOverride::default();
+        self.chrome.timeline = presets::section(id, "timeline").unwrap_or_default();
+        Ok(())
+    }
+
+    /// Puts on a whole editor preset by id or short name, or `powermove`: its
+    /// layout, look and keys, all of it or none.
     pub fn apply_named_preset(&mut self, preset_id: &str) -> Result<(), String> {
-        let preset_id = match preset_id {
-            "fcp" | "fcpx" => "final-cut-pro",
-            other => other,
-        };
+        let preset_id = presets::canonical(preset_id);
         let snap = self.capture_ui_snapshot();
         let result = (|| -> Result<(), String> {
-            let layout = match preset_id {
-                "after-effects" => Layout::after_effects_preset(),
-                "premiere-pro" => Layout::premiere_pro_preset(),
-                "davinci-resolve" => Layout::davinci_resolve_preset(),
-                "final-cut-pro" => Layout::final_cut_pro_preset(),
-                "powermove" | "default" => Layout::preset(workspace::FALLBACK),
-                other => return Err(format!("Unknown editor preset: {other}")),
-            };
-            layout.validate().map_err(|e| e.to_string())?;
-            let (theme_preset, next_controls, headers, toolbar, timeline) =
-                preset_chrome_and_styles(preset_id)?;
-            theme::validate_override(&theme_preset).map_err(|e| e.0)?;
-            let km = keymap::from_preset(preset_id)?;
-
-            self.layout = layout;
+            self.wear_preset(preset_id)?;
+            self.keymap = keymap::from_preset(preset_id)?;
+            self.layout = presets::section(preset_id, "layout")
+                .unwrap_or_else(|| Layout::preset(workspace::FALLBACK));
+            self.layout.validate().map_err(|e| e.to_string())?;
             self.maximized_panel = None;
-            self.theme = theme_preset;
-            self.keymap = km;
-            self.controls = next_controls;
-            self.chrome.panel_headers = headers;
-            self.chrome.set_toolbar(toolbar)?;
-            self.chrome.status_bar = StatusBarOverride::default();
-            self.chrome.timeline = timeline;
             self.chrome.floating_panels.clear();
             self.active_workspace_id = self.layout.workspace.clone();
             if let Some(mut record) = workspace::named_preset_record(preset_id) {
@@ -2328,238 +2314,6 @@ fn validate_floating_target(panel_id: &str, rect: &FloatingPanelRect) -> Result<
     }
     Ok(())
 }
-
-fn preset_chrome_and_styles(
-    preset_id: &str,
-) -> Result<
-    (
-        ThemeOverride,
-        ControlStyleRegistry,
-        BTreeMap<String, PanelHeaderOverride>,
-        ToolbarOverride,
-        TimelineChromeOverride,
-    ),
-    String,
-> {
-    let preset_id = match preset_id {
-        "fcp" | "fcpx" => "final-cut-pro",
-        other => other,
-    };
-    let (headers, toolbar, timeline, control_preset) = match preset_id {
-        "after-effects" => (
-            after_effects_headers(),
-            after_effects_toolbar(),
-            TimelineChromeOverride::default(),
-            "after-effects",
-        ),
-        "premiere-pro" => (
-            premiere_pro_headers(),
-            premiere_pro_toolbar(),
-            TimelineChromeOverride::default(),
-            "premiere-pro",
-        ),
-        "davinci-resolve" => (
-            davinci_resolve_headers(),
-            davinci_resolve_toolbar(),
-            TimelineChromeOverride::default(),
-            "davinci-resolve",
-        ),
-        "final-cut-pro" => (
-            final_cut_pro_headers(),
-            final_cut_pro_toolbar(),
-            final_cut_pro_timeline(),
-            "final-cut-pro",
-        ),
-        "powermove" | "default" => (
-            BTreeMap::new(),
-            ToolbarOverride {
-                hide_extension_items: Some(true),
-                ..ToolbarOverride::default()
-            },
-            TimelineChromeOverride::default(),
-            "default",
-        ),
-        other => return Err(format!("Unknown editor preset: {other}")),
-    };
-    let theme_preset = ThemeOverride::preset(preset_id)
-        .ok_or_else(|| format!("Unknown theme preset: {preset_id}"))?;
-    let mut next_controls = ControlStyleRegistry::default();
-    next_controls.apply_preset(control_preset)?;
-    next_controls.clear_components();
-    Ok((theme_preset, next_controls, headers, toolbar, timeline))
-}
-
-fn header_title(title: &str) -> PanelHeaderOverride {
-    PanelHeaderOverride {
-        title: Some(title.to_owned()),
-        icon: None,
-        badge: None,
-        hidden: None,
-    }
-}
-
-fn after_effects_headers() -> BTreeMap<String, PanelHeaderOverride> {
-    BTreeMap::from([
-        ("assets".into(), header_title("Project")),
-        ("media".into(), header_title("Project")),
-        ("layer-effects".into(), header_title("Effect Controls")),
-        ("viewer".into(), header_title("Composition")),
-        ("timeline".into(), header_title("Timeline")),
-        ("inspector".into(), header_title("Properties / Info")),
-        ("fxbrowser".into(), header_title("Effects & Presets")),
-        ("easing".into(), header_title("Graph Editor")),
-        ("agent".into(), header_title("Agent")),
-    ])
-}
-
-fn after_effects_toolbar() -> ToolbarOverride {
-    ToolbarOverride {
-        order: Some(vec![
-            "tools".into(),
-            "add".into(),
-            "title".into(),
-            "flexibleSpace".into(),
-            "agent".into(),
-            "export".into(),
-            "panelLibrary".into(),
-            "settings".into(),
-        ]),
-        hidden: Vec::new(),
-        tool_segments: Some(vec![
-            "select".into(),
-            "anchor".into(),
-            "shape".into(),
-            "pen".into(),
-            "text".into(),
-        ]),
-        custom_items: Vec::new(),
-        centered: Some(Vec::new()),
-        style: Some("unifiedCompact".into()),
-        display_mode: None,
-        visible: None,
-        hide_extension_items: Some(true),
-        ..ToolbarOverride::default()
-    }
-}
-
-fn premiere_pro_headers() -> BTreeMap<String, PanelHeaderOverride> {
-    BTreeMap::from([
-        ("assets".into(), header_title("Project")),
-        ("viewer".into(), header_title("Program")),
-        ("timeline".into(), header_title("Timeline")),
-        ("fxbrowser".into(), header_title("Effects")),
-        ("inspector".into(), header_title("Effect Controls")),
-        ("color".into(), header_title("Lumetri Color")),
-    ])
-}
-
-fn premiere_pro_toolbar() -> ToolbarOverride {
-    ToolbarOverride {
-        order: Some(vec![
-            "title".into(),
-            "tools".into(),
-            "add".into(),
-            "export".into(),
-            "panelLibrary".into(),
-            "settings".into(),
-        ]),
-        hide_extension_items: Some(true),
-        ..ToolbarOverride::default()
-    }
-}
-
-fn davinci_resolve_headers() -> BTreeMap<String, PanelHeaderOverride> {
-    BTreeMap::from([
-        ("assets".into(), header_title("Media Pool")),
-        ("viewer".into(), header_title("Viewer")),
-        ("timeline".into(), header_title("Timeline")),
-        ("inspector".into(), header_title("Inspector")),
-        ("fxbrowser".into(), header_title("Effects")),
-        ("color".into(), header_title("Color")),
-        ("scopes".into(), header_title("Scopes")),
-    ])
-}
-
-fn davinci_resolve_toolbar() -> ToolbarOverride {
-    ToolbarOverride {
-        order: Some(vec![
-            "title".into(),
-            "tools".into(),
-            "add".into(),
-            "flexibleSpace".into(),
-            "agent".into(),
-            "export".into(),
-            "panelLibrary".into(),
-            "settings".into(),
-        ]),
-        centered: Some(Vec::new()),
-        style: Some("unifiedCompact".into()),
-        ..ToolbarOverride::default()
-    }
-}
-
-fn final_cut_pro_headers() -> BTreeMap<String, PanelHeaderOverride> {
-    BTreeMap::from([
-        ("assets".into(), header_title("Libraries")),
-        (
-            "viewer".into(),
-            PanelHeaderOverride {
-                hidden: Some(true),
-                ..PanelHeaderOverride::default()
-            },
-        ),
-        (
-            "timeline".into(),
-            PanelHeaderOverride {
-                hidden: Some(true),
-                ..PanelHeaderOverride::default()
-            },
-        ),
-        ("inspector".into(), header_title("Inspector")),
-    ])
-}
-
-fn final_cut_pro_toolbar() -> ToolbarOverride {
-    ToolbarOverride {
-        order: Some(vec![
-            "title".into(),
-            "flexibleSpace".into(),
-            "agent".into(),
-            "export".into(),
-            "panelLibrary".into(),
-            "settings".into(),
-        ]),
-        hidden: vec!["tools".into(), "add".into()],
-        centered: Some(Vec::new()),
-        style: Some("unifiedCompact".into()),
-        hide_extension_items: Some(true),
-        item_overrides: BTreeMap::from([(
-            "export".into(),
-            ToolbarItemOverride {
-                label: Some(String::new()),
-                icon: Some("square.and.arrow.up".into()),
-                tooltip: Some("Share".into()),
-                badge: None,
-                hidden: None,
-            },
-        )]),
-        ..ToolbarOverride::default()
-    }
-}
-
-fn final_cut_pro_timeline() -> TimelineChromeOverride {
-    TimelineChromeOverride {
-        gutter_width: Some(0.0),
-        show_headers: Some(false),
-        show_mode_switch: Some(false),
-        show_timecode: Some(false),
-        show_transport: Some(false),
-        show_comp_tabs: Some(false),
-        magnetic_style: Some(true),
-        ..TimelineChromeOverride::default()
-    }
-}
-
 
 /// A page's own Agent suggestions: up to three `{ label, prompt }`, a short
 /// label (at most 28 characters, it is a button) and the prompt it sends.

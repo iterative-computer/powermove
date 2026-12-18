@@ -290,146 +290,17 @@ fn dock(id: &str, size: Option<f32>, groups: Vec<Group>) -> Dock {
     }
 }
 impl Layout {
-    /// A built-in workspace's layout (the design one for any other id).
     /// Whether `id` is a workspace Powermove ships, with its own preset layout.
     pub fn has_preset(id: &str) -> bool {
-        matches!(id, "after-effects" | "premiere-pro" | "davinci-resolve" | "powermove")
-            || crate::workspace::preset(id).is_some()
+        id == "powermove" || crate::workspace::preset(id).is_some()
     }
+    /// A built-in workspace's layout (the design one for any other id).
     pub fn preset(id: &str) -> Self {
-        match id {
-            "after-effects" => return Self::after_effects_preset(),
-            "premiere-pro" => return Self::premiere_pro_preset(),
-            "davinci-resolve" => return Self::davinci_resolve_preset(),
-            "powermove" => return Self::preset(crate::workspace::FALLBACK),
-            _ => {}
-        }
         crate::workspace::layout(
             &crate::workspace::preset(id)
                 .or_else(|| crate::workspace::preset(crate::workspace::FALLBACK))
                 .unwrap_or_default(),
         )
-    }
-
-    /// Authentic Adobe After Effects workspace geometry:
-    /// - Full-width bottom timeline spanning under the right dock (`full_width_bottom: true`)
-    /// - Left column with Project (`assets`) tabbed with Effect Controls (`layer-effects`)
-    /// - Center Composition viewer (`viewer`)
-    /// - Right column with stacked Properties (`inspector`), Effects & Presets + Easing (`fxbrowser` + `easing`), and Agent (`agent`)
-    pub fn after_effects_preset() -> Self {
-        Self {
-            flex_bases: BTreeMap::new(),
-            version: 1,
-            workspace: "after-effects".into(),
-            full_width_bottom: true,
-            horizontal_docks: Vec::new(),
-            row_groups: BTreeMap::new(),
-            closed: BTreeMap::new(),
-            docks: vec![
-                dock(
-                    "left",
-                    Some(280.),
-                    vec![group(&["assets", "layer-effects"], None)],
-                ),
-                dock("center", None, vec![group(&[VIEWER], None)]),
-                dock(
-                    "right",
-                    Some(320.),
-                    vec![
-                        group(&["inspector"], None),
-                        group(&["fxbrowser", "easing"], Some(260.)),
-                        group(&["agent"], Some(280.)),
-                    ],
-                ),
-                dock("bottom", Some(260.), vec![group(&["timeline"], None)]),
-            ],
-        }
-    }
-
-    /// Adobe Premiere Pro workspace geometry.
-    pub fn premiere_pro_preset() -> Self {
-        Self {
-            flex_bases: BTreeMap::new(),
-            version: 1,
-            workspace: "premiere-pro".into(),
-            full_width_bottom: false,
-            horizontal_docks: Vec::new(),
-            row_groups: BTreeMap::new(),
-            closed: BTreeMap::new(),
-            docks: vec![
-                dock(
-                    "left",
-                    Some(260.),
-                    vec![group(&["assets", "fxbrowser"], None)],
-                ),
-                dock("center", None, vec![group(&[VIEWER], None)]),
-                dock("bottom", Some(320.), vec![group(&["timeline"], None)]),
-                dock(
-                    "right",
-                    Some(300.),
-                    vec![group(&["inspector", "layer-effects", "color"], None)],
-                ),
-            ],
-        }
-    }
-
-    /// DaVinci Resolve workspace geometry.
-    pub fn davinci_resolve_preset() -> Self {
-        Self {
-            flex_bases: BTreeMap::new(),
-            version: 1,
-            workspace: "davinci-resolve".into(),
-            full_width_bottom: true,
-            horizontal_docks: Vec::new(),
-            row_groups: BTreeMap::new(),
-            closed: BTreeMap::new(),
-            docks: vec![
-                dock(
-                    "left",
-                    Some(260.),
-                    vec![group(&["assets", "fxbrowser"], None)],
-                ),
-                dock("center", None, vec![group(&[VIEWER], None)]),
-                dock(
-                    "right",
-                    Some(320.),
-                    vec![
-                        group(&["inspector", "color"], None),
-                        group(&["scopes"], Some(220.)),
-                    ],
-                ),
-                dock("bottom", Some(280.), vec![group(&["timeline"], None)]),
-            ],
-        }
-    }
-
-    /// Final Cut Pro preset layout: Browser/Libraries on the left, Viewer in
-    /// the center, full-height Inspector on the right, and a full-width
-    /// magnetic-style Timeline across the bottom.
-    pub fn final_cut_pro_preset() -> Self {
-        Self {
-            flex_bases: BTreeMap::new(),
-            version: 1,
-            workspace: "final-cut-pro".into(),
-            full_width_bottom: true,
-            horizontal_docks: Vec::new(),
-            row_groups: BTreeMap::new(),
-            closed: BTreeMap::new(),
-            docks: vec![
-                dock(
-                    "left",
-                    Some(310.),
-                    vec![group(&["assets"], None)],
-                ),
-                dock("center", None, vec![group(&[VIEWER], None)]),
-                dock(
-                    "right",
-                    Some(320.),
-                    vec![group(&["inspector"], None)],
-                ),
-                dock("bottom", Some(260.), vec![group(&["timeline"], None)]),
-            ],
-        }
     }
 
     /// Exports the complete layout tree as JSON, preserving all docks,
@@ -4253,7 +4124,7 @@ mod control_plane_layout_tests {
 
     #[test]
     fn after_effects_preset_gives_full_width_bottom_timeline_and_stops_right_above_bottom() {
-        let layout = Layout::after_effects_preset();
+        let layout = Layout::preset("after-effects");
         assert!(layout.full_width_bottom);
         assert_eq!(layout.workspace, "after-effects");
         let tokens = pm_design::Tokens::new(

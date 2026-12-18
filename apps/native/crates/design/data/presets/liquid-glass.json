@@ -1,0 +1,6 @@
+{
+  "controls": {
+    "style": {"material": "liquidGlass", "shape": "capsule", "shadow": true},
+    "targets": ["toolbar.*", "glass.*", "surface:floating", "surface:popover"]
+  }
+}

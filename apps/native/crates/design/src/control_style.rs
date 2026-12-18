@@ -93,6 +93,26 @@ pub const VALID_CONTROL_PRESETS: &[&str] = &[
     "capcut",
 ];
 
+/// What a preset's style covers unless its file lists targets.
+const PRESET_TARGETS: [&str; 16] = [
+    "toolbar.*",
+    "glass.*",
+    "surface:panelHeader",
+    "surface:statusBar",
+    "surface:inspector",
+    "surface:timeline",
+    "surface:floating",
+    "surface:popover",
+    "surface:webkit",
+    "class:button",
+    "class:segmented",
+    "class:tab",
+    "class:input",
+    "class:select",
+    "class:popover",
+    "class:menu",
+];
+
 /// Valid target prefixes for mounting sanctioned [`UiComponentSpec`] trees.
 pub const VALID_MOUNT_PREFIXES: &[&str] = &[
     "toolbar.",
@@ -1464,215 +1484,44 @@ impl ControlStyleRegistry {
         }
     }
 
-    fn with_flat_preset_targets(
-        &self,
-        style: ControlStyle,
-        extra: &[(&str, ControlStyle)],
-    ) -> Result<Self, String> {
-        let mut next = Self {
-            components: self.components.clone(),
-            ..Self::default()
-        };
-        for target in [
-            "toolbar.*",
-            "glass.*",
-            "surface:panelHeader",
-            "surface:statusBar",
-            "surface:inspector",
-            "surface:timeline",
-            "surface:floating",
-            "surface:popover",
-            "surface:webkit",
-            "class:button",
-            "class:segmented",
-            "class:tab",
-            "class:input",
-            "class:select",
-            "class:popover",
-            "class:menu",
-        ] {
-            next.set(target, style.clone())?;
-        }
-        for (target, patch) in extra {
-            next.set(target, patch.clone())?;
-        }
-        next.validate()?;
-        Ok(next)
-    }
-
-    /// Atomically applies a built-in control style preset: `"default"`,
-    /// `"after-effects"`, `"flat-square"`, `"liquid-glass"`, `"davinci-resolve"`,
-    /// `"premiere-pro"`, `"blender"`, or `"capcut"`.
+    /// Puts on a built-in style by name ([`VALID_CONTROL_PRESETS`]), all of it
+    /// or none; mounted components stay.
     pub fn apply_preset(&mut self, name: &str) -> Result<(), String> {
-        match name.trim() {
+        #[derive(Deserialize)]
+        struct Styles {
+            style: ControlStyle,
+            /// Where `style` goes, when not on every control ([`PRESET_TARGETS`]).
+            targets: Option<Vec<String>>,
+            /// What else the preset styles, each its own way.
+            #[serde(default)]
+            also: BTreeMap<String, ControlStyle>,
+        }
+        let id = match name.trim() {
             "default" | "powermove" => {
                 *self = Self::default();
-                Ok(())
+                return Ok(());
             }
-            "after-effects" | "flat-square" => {
-                let ae_style = ControlStyle {
-                    material: Some(ControlMaterial::Flat),
-                    shape: Some(ControlShape::Square),
-                    radius: Some(2.0),
-                    fill: Some(0x232323),
-                    hover_fill: Some(0x2F2F2F),
-                    active_fill: Some(0x2D8CEB),
-                    selected_fill: Some(0x2D8CEB),
-                    text_color: Some(0xD4D4D4),
-                    active_text_color: Some(0xFFFFFF),
-                    border_color: Some(0x383838),
-                    border_width: Some(1.0),
-                    shadow: Some(false),
-                    ..ControlStyle::default()
-                };
-                *self = self.with_flat_preset_targets(ae_style, &[])?;
-                Ok(())
-            }
-            "davinci-resolve" => {
-                let resolve_style = ControlStyle {
-                    material: Some(ControlMaterial::Flat),
-                    shape: Some(ControlShape::Square),
-                    radius: Some(2.0),
-                    fill: Some(0x1F1F23),
-                    hover_fill: Some(0x2C2C32),
-                    active_fill: Some(0xE05252),
-                    selected_fill: Some(0xE05252),
-                    text_color: Some(0xD0D0D6),
-                    active_text_color: Some(0xFFFFFF),
-                    border_color: Some(0x34343B),
-                    border_width: Some(1.0),
-                    shadow: Some(false),
-                    ..ControlStyle::default()
-                };
-                let timeline_mode = ControlStyle {
-                    variant: Some("underline".into()),
-                    accent: Some(0xE05252),
-                    fill: Some(0x18181B),
-                    selected_fill: Some(0x26262C),
-                    ..ControlStyle::default()
-                };
-                *self = self.with_flat_preset_targets(
-                    resolve_style,
-                    &[("timeline:mode", timeline_mode)],
-                )?;
-                Ok(())
-            }
-            "premiere-pro" => {
-                let premiere_style = ControlStyle {
-                    material: Some(ControlMaterial::Flat),
-                    shape: Some(ControlShape::Square),
-                    radius: Some(2.0),
-                    fill: Some(0x202020),
-                    hover_fill: Some(0x2E2E2E),
-                    active_fill: Some(0x2D8CEB),
-                    selected_fill: Some(0x2D8CEB),
-                    text_color: Some(0xD4D4D4),
-                    active_text_color: Some(0xFFFFFF),
-                    border_color: Some(0x383838),
-                    border_width: Some(1.0),
-                    shadow: Some(false),
-                    ..ControlStyle::default()
-                };
-                *self = self.with_flat_preset_targets(premiere_style, &[])?;
-                Ok(())
-            }
-            "final-cut-pro" | "fcp" | "fcpx" => {
-                let fcp_style = ControlStyle {
-                    material: Some(ControlMaterial::Flat),
-                    shape: Some(ControlShape::Rounded),
-                    radius: Some(4.0),
-                    fill: Some(0x2A2A2D),
-                    hover_fill: Some(0x38383C),
-                    active_fill: Some(0x0A84FF),
-                    selected_fill: Some(0x0A84FF),
-                    text_color: Some(0xE0E0E5),
-                    active_text_color: Some(0xFFFFFF),
-                    border_color: Some(0x3A3A3D),
-                    border_width: Some(1.0),
-                    shadow: Some(false),
-                    ..ControlStyle::default()
-                };
-                let fcp_timeline_strip = ControlStyle {
-                    material: Some(ControlMaterial::Flat),
-                    radius: Some(4.0),
-                    fill: None,
-                    border_color: Some(0x1C1C1F),
-                    border_width: Some(1.0),
-                    shadow: Some(false),
-                    ..ControlStyle::default()
-                };
-                *self = self.with_flat_preset_targets(
-                    fcp_style,
-                    &[("glass.timelineStrip", fcp_timeline_strip)],
-                )?;
-                Ok(())
-            }
-            "blender" => {
-                let blender_style = ControlStyle {
-                    material: Some(ControlMaterial::Flat),
-                    shape: Some(ControlShape::Rounded),
-                    radius: Some(3.0),
-                    fill: Some(0x282828),
-                    hover_fill: Some(0x3A3A3A),
-                    active_fill: Some(0x4772B3),
-                    selected_fill: Some(0x4772B3),
-                    text_color: Some(0xE6E6E6),
-                    active_text_color: Some(0xFFFFFF),
-                    border_color: Some(0x3D3D3D),
-                    border_width: Some(1.0),
-                    shadow: Some(false),
-                    ..ControlStyle::default()
-                };
-                *self = self.with_flat_preset_targets(blender_style, &[])?;
-                Ok(())
-            }
-            "capcut" => {
-                let capcut_style = ControlStyle {
-                    material: Some(ControlMaterial::Flat),
-                    shape: Some(ControlShape::Rounded),
-                    radius: Some(8.0),
-                    fill: Some(0x1E1E22),
-                    hover_fill: Some(0x2B2B31),
-                    active_fill: Some(0x00D4C8),
-                    selected_fill: Some(0x00D4C8),
-                    text_color: Some(0xF0F0F4),
-                    active_text_color: Some(0x0D0D10),
-                    border_color: Some(0x32323A),
-                    border_width: Some(1.0),
-                    shadow: Some(false),
-                    ..ControlStyle::default()
-                };
-                *self = self.with_flat_preset_targets(capcut_style, &[])?;
-                Ok(())
-            }
-            "liquid-glass" => {
-                let mut next = Self {
-                    components: self.components.clone(),
-                    ..Self::default()
-                };
-                let glass_style = ControlStyle {
-                    material: Some(ControlMaterial::LiquidGlass),
-                    shape: Some(ControlShape::Capsule),
-                    shadow: Some(true),
-                    ..ControlStyle::default()
-                };
-                for target in [
-                    "toolbar.*",
-                    "glass.*",
-                    "surface:popover",
-                    "surface:floating",
-                ] {
-                    next.set(target, glass_style.clone())?;
-                }
-                next.validate()?;
-                *self = next;
-                Ok(())
-            }
-            other => Err(format!(
-                "Unknown control style preset {other:?}; valid presets: {}",
+            "flat-square" => "after-effects",
+            name => crate::presets::canonical(name),
+        };
+        let styles: Styles = crate::presets::section(id, "controls").ok_or_else(|| {
+            format!(
+                "Unknown control style preset {id:?}; valid presets: {}",
                 VALID_CONTROL_PRESETS.join(", ")
-            )),
+            )
+        })?;
+        let targets =
+            styles.targets.unwrap_or_else(|| PRESET_TARGETS.map(str::to_owned).to_vec());
+        let mut next = Self { components: self.components.clone(), ..Self::default() };
+        for target in &targets {
+            next.set(target, styles.style.clone())?;
         }
+        for (target, style) in styles.also {
+            next.set(&target, style)?;
+        }
+        next.validate()?;
+        *self = next;
+        Ok(())
     }
 
     /// [`resolve`](Self::resolve) for a control several ids name: the first

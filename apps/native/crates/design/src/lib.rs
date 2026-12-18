@@ -16,6 +16,7 @@ pub mod corner;
 pub mod dots;
 pub mod look;
 pub mod motion;
+pub mod presets;
 mod recipe;
 pub mod settings;
 pub mod sketch;

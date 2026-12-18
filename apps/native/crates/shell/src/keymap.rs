@@ -10,9 +10,11 @@
 //! each of those keys from whatever had it, as the other editors' shortcut
 //! editors do.
 use crate::keyboard::{Binding, shipped};
+use pm_design::presets;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::RefCell;
+use std::sync::LazyLock;
 
 /// One command's keys.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -30,8 +32,9 @@ pub struct Keymap {
     #[serde(default)]
     pub bindings: Vec<Assign>,
 }
+const DEFAULT: &str = presets::EDITORS[0];
 fn default_preset() -> String {
-    PRESETS[0].0.into()
+    DEFAULT.into()
 }
 impl Default for Keymap {
     fn default() -> Self {
@@ -42,33 +45,20 @@ impl Default for Keymap {
     }
 }
 /// Every preset, the default first: id and name.
-pub const PRESETS: [(&str, &str); 4] = [
-    ("after-effects", "After Effects"),
-    ("premiere-pro", "Premiere Pro"),
-    ("final-cut-pro", "Final Cut Pro"),
-    ("davinci-resolve", "DaVinci Resolve"),
-];
+pub static PRESETS: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
+    let name = |id| presets::section(id, "name").expect("shipped preset");
+    presets::EDITORS.iter().map(|&id| (id, name(id))).collect()
+});
 /// A preset's entries over the shipped table.
 pub fn preset(id: &str) -> Option<Vec<Assign>> {
-    let text = match id {
-        "powermove" | "after-effects" => include_str!("../data/presets/after-effects.json"),
-        "premiere-pro" => include_str!("../data/presets/premiere-pro.json"),
-        "final-cut-pro" => include_str!("../data/presets/final-cut-pro.json"),
-        "davinci-resolve" => include_str!("../data/presets/davinci-resolve.json"),
-        _ => return None,
-    };
-    let map: Keymap = serde_json::from_str(text).expect("shipped preset");
-    Some(map.bindings)
+    presets::section(if id == "powermove" { DEFAULT } else { id }, "bindings")
 }
-/// All supported keymap presets, including `"powermove"`, `"after-effects"`,
-/// `"premiere-pro"`, `"final-cut-pro"`, and `"davinci-resolve"`.
+/// Every preset a keymap can name: [`PRESETS`] after `powermove`.
 pub fn list_presets() -> Vec<(&'static str, &'static str)> {
-    let mut out = vec![("powermove", "Powermove")];
-    out.extend_from_slice(&PRESETS);
-    out
+    [("powermove", "Powermove")].into_iter().chain(PRESETS.iter().copied()).collect()
 }
 fn is_known_preset(id: &str) -> bool {
-    id == "powermove" || PRESETS.iter().any(|(known, _)| *known == id)
+    id == "powermove" || presets::EDITORS.contains(&id)
 }
 /// A keymap as stored or imported: a known preset, commands named, every key
 /// a valid chord (written the way `normalize` reads them).
@@ -544,7 +534,7 @@ mod tests {
                     .iter()
                     .any(|(_, c, _)| crate::menu::split_palette_command(c).0 == command)
         };
-        for (id, _) in PRESETS {
+        for &(id, _) in PRESETS.iter() {
             let entries = preset(id).unwrap();
             for e in &entries {
                 assert!(known(&e.command), "{id}: {} is not a command", e.command);
@@ -702,7 +692,7 @@ mod tests {
             ("viewer.rulers", "cmd+r"),
             ("viewer.grid", "cmd+'"),
         ];
-        for (id, _) in PRESETS {
+        for &(id, _) in PRESETS.iter() {
             let table = effective(&Keymap {
                 preset: id.into(),
                 bindings: vec![],

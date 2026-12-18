@@ -1,0 +1,133 @@
+{
+  "name": "Final Cut Pro",
+  "accent": "#0A84FF",
+  "theme": {
+    "mode": "dark",
+    "dark_tokens": {
+      "colors.accent": "#0A84FF",
+      "colors.accent_text": "#409CFF",
+      "colors.field": "#1A1A1A",
+      "colors.floating": "#323232",
+      "colors.focus": "#0A84FF",
+      "colors.labels.blue": "#3A6EC4",
+      "colors.labels.gray": "#456FA8",
+      "colors.labels.green": "#3C8F52",
+      "colors.labels.orange": "#C9752B",
+      "colors.labels.teal": "#2C8FA8",
+      "colors.labels.violet": "#6E4EA8",
+      "colors.panel": "#262626",
+      "colors.panel_secondary": "#1E1E1E",
+      "colors.separator": "#3A3A3D",
+      "colors.viewer": "#000000",
+      "colors.window": "#1E1E1E",
+      "metrics.control_radius": "4",
+      "metrics.gap": "2",
+      "metrics.panel_radius": "4"
+    }
+  },
+  "controls": {
+    "style": {
+      "material": "flat",
+      "shape": "rounded",
+      "radius": 4,
+      "fill": "#2A2A2D",
+      "hoverFill": "#38383C",
+      "activeFill": "#0A84FF",
+      "selectedFill": "#0A84FF",
+      "textColor": "#E0E0E5",
+      "activeTextColor": "#FFFFFF",
+      "borderColor": "#3A3A3D",
+      "borderWidth": 1,
+      "shadow": false
+    },
+    "also": {
+      "glass.timelineStrip": {
+        "material": "flat",
+        "radius": 4,
+        "borderColor": "#1C1C1F",
+        "borderWidth": 1,
+        "shadow": false
+      }
+    }
+  },
+  "layout": {
+    "version": 1,
+    "workspace": "final-cut-pro",
+    "docks": [
+      {"id": "left", "size": 310, "groups": [{"tabs": ["assets"], "active": 0}]},
+      {"id": "center", "groups": [{"tabs": ["viewer"], "active": 0}]},
+      {"id": "right", "size": 320, "groups": [{"tabs": ["inspector"], "active": 0}]},
+      {"id": "bottom", "size": 260, "groups": [{"tabs": ["timeline"], "active": 0}]}
+    ],
+    "full_width_bottom": true
+  },
+  "headers": {
+    "assets": {"title": "Libraries"},
+    "inspector": {"title": "Inspector"},
+    "timeline": {"hidden": true},
+    "viewer": {"hidden": true}
+  },
+  "toolbar": {
+    "order": ["title", "flexibleSpace", "agent", "export", "panelLibrary", "settings"],
+    "hidden": ["tools", "add"],
+    "centered": [],
+    "style": "unifiedCompact",
+    "hide_extension_items": true,
+    "item_overrides": {"export": {"label": "", "icon": "square.and.arrow.up", "tooltip": "Share"}}
+  },
+  "timeline": {
+    "gutter_width": 0,
+    "show_transport": false,
+    "show_timecode": false,
+    "show_mode_switch": false,
+    "show_comp_tabs": false,
+    "show_headers": false,
+    "magnetic_style": true
+  },
+  "bindings": [
+    {"command": "play", "keys": ["space"]},
+    {"command": "shuttleBackward", "keys": ["j"]},
+    {"command": "shuttleStop", "keys": ["k"]},
+    {"command": "shuttleForward", "keys": ["l"]},
+    {"command": "prevFrame", "keys": ["left"]},
+    {"command": "nextFrame", "keys": ["right"]},
+    {"command": "stepFrames", "args": [-10], "keys": ["shift+left"]},
+    {"command": "stepFrames", "args": [10], "keys": ["shift+right"]},
+    {"command": "prevEdge", "keys": ["up"]},
+    {"command": "nextEdge", "keys": ["down"]},
+    {"command": "workIn", "keys": ["i"]},
+    {"command": "workOut", "keys": ["o"]},
+    {"command": "gotoWorkIn", "keys": ["shift+i"]},
+    {"command": "gotoWorkOut", "keys": ["shift+o"]},
+    {"command": "timeline.addMarker", "keys": ["m"]},
+    {"command": "rippleTrimIn", "keys": ["alt+["]},
+    {"command": "rippleTrimOut", "keys": ["alt+]"]},
+    {"command": "extendEdit", "keys": ["shift+x"]},
+    {"command": "rippleDelete", "keys": ["backspace", "delete"]},
+    {"command": "delete", "keys": ["shift+backspace", "shift+delete"]},
+    {"command": "nudgeLayerTime", "args": [-1], "keys": [","]},
+    {"command": "nudgeLayerTime", "args": [1], "keys": ["."]},
+    {"command": "nudgeLayerTime", "args": [-10], "keys": ["shift+,"]},
+    {"command": "nudgeLayerTime", "args": [10], "keys": ["shift+."]},
+    {"command": "toolSelect", "keys": ["a"]},
+    {"command": "timeline.tool:ripple", "keys": ["t"]},
+    {"command": "toolHand", "keys": ["h"]},
+    {"command": "toolZoom", "keys": ["z"]},
+    {"command": "timeline.toggleSnapping", "keys": ["n"]},
+    {"command": "toggleSkimming", "keys": ["s"]},
+    {"command": "toggleAudioSkimming", "keys": ["shift+s"]},
+    {"command": "freezeFrame", "keys": ["alt+f"]},
+    {"command": "fitView", "keys": ["shift+z"]},
+    {"command": "prevSelectedEvent", "keys": ["alt+shift+up"]},
+    {"command": "nextSelectedEvent", "keys": ["alt+shift+down"]},
+    {"command": "keyboardShortcuts", "keys": ["cmd+alt+k"]},
+    {"command": "compositionSettings", "keys": ["cmd+alt+shift+k", "ctrl+alt+k"]},
+    {"command": "timeline.toggleLink", "keys": ["ctrl+shift+s"]},
+    {"command": "timeline.insertClip", "keys": ["w"]},
+    {"command": "timeline.overwriteClip", "keys": ["d"]},
+    {"command": "timeline.appendClip", "keys": ["e"]},
+    {"command": "timeline.tool:split", "keys": ["b"]},
+    {"command": "timeline.zoomIn", "keys": ["cmd+="]},
+    {"command": "timeline.zoomOut", "keys": ["cmd+-"]}
+  ]
+}
