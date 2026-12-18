@@ -564,9 +564,6 @@ impl Extensions {
     pub fn owns_panel(&self, id: &str) -> bool {
         self.known_panels.contains(id)
     }
-    pub fn owned_panel_ids(&self) -> Vec<String> {
-        self.known_panels.iter().cloned().collect()
-    }
     /// The WebKit page an extension panel draws in, when it is open there.
     pub(crate) fn page_of(&self, id: &str) -> Option<Rc<RefCell<MacDomHost>>> {
         if !self.open_panels.contains(id) {

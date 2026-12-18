@@ -5755,13 +5755,15 @@ impl Controller {
 
             _ => {
                 let shell = self.shell_entity()?;
-                let extra = self.extensions.owned_panel_ids();
-                let (out, keymap) = run_ext_editor_control_plane(&shell, operation, input, extra, cx)?;
+                let (out, keymap) = run_ext_editor_control_plane(&shell, operation, input, cx)?;
                 if let Some(km) = keymap {
                     self.persist_keymap_to_kernel(&km, cx);
                 }
                 if out.mutated {
-                    self.sync_shell_after_control_plane(&shell, cx);
+                    if sets_project_timeline(operation, &out) {
+                        self.persist_timeline_chrome(&shell, cx);
+                    }
+                    self.sync_from_shell(&shell, cx);
                 }
                 if out.strings_changed {
                     cx.refresh_windows();
@@ -5773,20 +5775,69 @@ impl Controller {
 }
 
 #[cfg(test)]
+mod extension_edit_tests {
+    use super::{run_ext_editor_control_plane, sets_project_timeline};
+    use serde_json::{Value, json};
+
+    #[gpui::test]
+    fn extension_edits_touch_only_the_state_they_name(cx: &mut gpui::TestAppContext) {
+        use pm_shell::view::Editor;
+        let (editor, _) = cx.add_window_view(|_, cx| {
+            Editor::new(crate::v4_view_tests::tokens(), None, cx)
+        });
+        let mut run = |op: &str, input: Value| {
+            cx.update(|cx| run_ext_editor_control_plane(&editor, op, &input, cx))
+                .map(|(out, _)| sets_project_timeline(op, &out))
+                .unwrap_or_else(|e| panic!("{op}: {e}"))
+        };
+        // A key binding or a toolbar edit never rewrites the project's timeline look.
+        assert!(!run("ext.keymap.bind", json!({"command": "toolText", "keys": ["cmd+shift+9"]})));
+        assert!(!run("ext.keymap.setPreset", json!({"preset": "premiere-pro"})));
+        assert!(!run("ext.chrome.toolbar", json!({"hidden": ["share"]})));
+        assert!(!run("ext.chrome.panelHeaders", json!({"panelId": "timeline", "title": "Tracks"})));
+        assert!(!run("ext.chrome.statusBar", json!({"visible": false})));
+        assert!(run("ext.layout.set", json!({"spec": {"fullWidthBottom": true}})));
+        assert!(run("ext.theme.setMode", json!({"mode": "dark"})));
+
+        editor.update(cx, |e, _| {
+            e.suspended_mods.insert("mod.theme".into(), json!({}));
+            e.studio_name = Some("Mine".into());
+        });
+        cx.update(|cx| {
+            run_ext_editor_control_plane(&editor, "ext.workspace.applyPreset", &json!({"presetId": "after-effects"}), cx)
+        })
+        .unwrap();
+        editor.read_with(cx, |e, _| {
+            assert!(e.suspended_mods.is_empty(), "a preset is a fresh start");
+            assert_eq!(e.studio_name, None);
+        });
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn dispatch_ext_editor_control_plane(
     shell: &Entity<pm_shell::view::Editor>,
     operation: &str,
     input: &Value,
     cx: &mut App,
 ) -> Result<Value, String> {
-    run_ext_editor_control_plane(shell, operation, input, Vec::new(), cx).map(|(out, _)| out.value)
+    run_ext_editor_control_plane(shell, operation, input, cx).map(|(out, _)| out.value)
+}
+
+/// Whether the project's saved timeline look follows the window's after
+/// `operation`: chrome and key edits leave it alone unless they set it.
+fn sets_project_timeline(
+    operation: &str,
+    out: &pm_shell::control_plane::ExecuteOutput,
+) -> bool {
+    out.timeline_chrome_changed
+        || !(out.chrome_only || operation.starts_with("ext.keymap."))
 }
 
 fn run_ext_editor_control_plane(
     shell: &Entity<pm_shell::view::Editor>,
     operation: &str,
     input: &Value,
-    extra_openable_panels: Vec<String>,
     cx: &mut App,
 ) -> Result<(pm_shell::control_plane::ExecuteOutput, Option<pm_shell::keymap::Keymap>), String> {
     if !pm_shell::control_plane::EditorControlPlane::handles_op(operation) {
@@ -5794,7 +5845,7 @@ fn run_ext_editor_control_plane(
     }
     shell.update(cx, |editor, cx| {
         let mut plane = editor.control_plane();
-        let ctx = editor.execute_context(extra_openable_panels, cx);
+        let ctx = editor.execute_context(cx);
         let out = plane.execute(
             operation,
             input,
@@ -5802,8 +5853,12 @@ fn run_ext_editor_control_plane(
             pm_shell::control_plane::HostProfile::EXTENSION,
         )?;
         let changed_km = out.keymap_changed.then(|| plane.keymap.clone());
-        if out.mutated {
-            editor.apply_control_plane(&plane, cx)?;
+        editor.apply_executed(&out, &plane, cx)?;
+        if operation == "ext.workspace.applyPreset" {
+            // A preset is a fresh start: nothing turned off comes back.
+            editor.suspended_mods.clear();
+            editor.studio_name = None;
+            editor.persist_interface_mod();
         }
         Ok((out, changed_km))
     })
@@ -5957,42 +6012,52 @@ impl Controller {
         cx.notify();
     }
 
+    /// The project's workspace takes the timeline chrome the window shows.
+    fn persist_timeline_chrome(
+        &self,
+        shell: &Entity<pm_shell::view::Editor>,
+        cx: &mut Context<Self>,
+    ) {
+        let timeline = shell.read_with(cx, |editor, _| {
+            let timeline = &editor.chrome.timeline;
+            if timeline.is_empty() { Value::Null } else { timeline.to_camel_json() }
+        });
+        let _ = crate::panel_bridge::write_kernel_timeline_chrome(self, &timeline, cx);
+    }
+
+    /// The panels take the look, control styles and chrome the window shows.
+    pub(crate) fn sync_from_shell(
+        &mut self,
+        shell: &Entity<pm_shell::view::Editor>,
+        cx: &mut Context<Self>,
+    ) {
+        let (tokens, controls, timeline_chrome, interface_mods, hidden_panel_headers) =
+            shell.read_with(cx, |editor, _| {
+                (
+                    editor.tokens.clone(),
+                    editor.controls.clone(),
+                    editor.chrome.timeline.clone(),
+                    editor.interface_mods_fact(),
+                    editor.hidden_panel_headers(),
+                )
+            });
+        self.sync_hydrated_shell(
+            tokens,
+            controls,
+            timeline_chrome,
+            interface_mods,
+            hidden_panel_headers,
+            cx,
+        );
+    }
+
     pub(crate) fn sync_shell_after_control_plane(
         &mut self,
         shell: &Entity<pm_shell::view::Editor>,
         cx: &mut Context<Self>,
     ) {
-        let (
-            next_tokens,
-            next_controls,
-            next_timeline_chrome,
-            next_interface_mods,
-            next_hidden_panel_headers,
-        ) = shell.read_with(cx, |editor, _| {
-            (
-                editor.tokens.clone(),
-                editor.controls.clone(),
-                editor.chrome.timeline.clone(),
-                editor.interface_mods_fact(),
-                editor.hidden_panel_headers(),
-            )
-        });
-        let desired_timeline = if next_timeline_chrome.is_empty() {
-            Value::Null
-        } else {
-            next_timeline_chrome.to_camel_json()
-        };
-        if self.session.is_some() {
-            let _ = crate::panel_bridge::write_kernel_timeline_chrome(self, &desired_timeline, cx);
-        }
-        self.sync_hydrated_shell(
-            next_tokens,
-            next_controls,
-            next_timeline_chrome,
-            next_interface_mods,
-            next_hidden_panel_headers,
-            cx,
-        );
+        self.persist_timeline_chrome(shell, cx);
+        self.sync_from_shell(shell, cx);
     }
 
     fn persist_keymap_to_kernel(

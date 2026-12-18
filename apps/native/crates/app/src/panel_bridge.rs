@@ -2968,33 +2968,9 @@ fn sync_editor_to_controller<'a>(
     editor: &Entity<Editor>,
     cx: &mut App,
 ) {
-    let Some(c) = c.into() else { return; };
-    let (
-        next_tokens,
-        next_controls,
-        next_timeline_chrome,
-        next_interface_mods,
-        next_hidden_panel_headers,
-    ) = {
-        let e = editor.read(cx);
-        (
-            e.tokens.clone(),
-            e.controls.clone(),
-            e.chrome.timeline.clone(),
-            e.interface_mods_fact(),
-            e.hidden_panel_headers(),
-        )
-    };
-    c.update(cx, |c, cx| {
-        c.sync_hydrated_shell(
-            next_tokens,
-            next_controls,
-            next_timeline_chrome,
-            next_interface_mods,
-            next_hidden_panel_headers,
-            cx,
-        );
-    });
+    if let Some(c) = c.into() {
+        c.update(cx, |c, cx| c.sync_from_shell(editor, cx));
+    }
 }
 
 fn editor_plane_with_controller<'a>(
@@ -3270,16 +3246,13 @@ fn dispatch_plane_control(
     }
 
     let mut plane = editor_plane_with_controller(c, editor, cx);
-    let extra_panels = c
-        .map(|c| c.read(cx).extensions.owned_panel_ids())
-        .unwrap_or_default();
-    let ctx = editor.read(cx).execute_context(extra_panels, cx);
+    let ctx = editor.read(cx).execute_context(cx);
     let out = plane
         .execute(op, args, &ctx, pm_shell::control_plane::HostProfile::LIVE_MCP)
         .map_err(Error::invalid)?;
     if out.mutated {
         editor
-            .update(cx, |e, cx| e.apply_control_plane(&plane, cx))
+            .update(cx, |e, cx| e.apply_executed(&out, &plane, cx))
             .map_err(Error::invalid)?;
         if out.keymap_changed {
             persist_keymap_sync(c, &plane.keymap, cx);

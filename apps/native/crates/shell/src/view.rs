@@ -966,12 +966,10 @@ impl Editor {
     /// Snapshots host facts needed by [`crate::control_plane::EditorControlPlane::execute`].
     pub fn execute_context(
         &self,
-        extra_openable_panels: Vec<String>,
         cx: &App,
     ) -> crate::control_plane::ExecuteContext {
         crate::control_plane::ExecuteContext {
             panels: self.panels(cx),
-            extra_openable_panels,
             look: self.look.clone(),
             fallback_scheme: self.tokens.scheme,
             accessibility: self.tokens.accessibility,
@@ -1289,107 +1287,73 @@ impl Editor {
         self.apply_control_plane(&plane, cx)
     }
 
-    /// Atomically applies a named editor preset (`"after-effects"`, `"premiere-pro"`,
-    /// `"davinci-resolve"`, `"final-cut-pro"`, `"powermove"`).
-    pub fn apply_named_preset(&mut self, preset_id: &str, cx: &mut Context<Self>) -> Result<(), String> {
-        self.suspended_mods.clear();
-        self.studio_name = None;
-        let mut plane = self.control_plane();
-        plane.apply_named_preset(preset_id)?;
-        self.apply_control_plane(&plane, cx)
-    }
-
-    /// Sets or updates a programmatic panel header override (protects `"settings"`).
-    pub fn set_panel_header_override(
+    /// Applies what [`crate::control_plane::EditorControlPlane::execute`] did
+    /// to `plane`: chrome edits at once, everything else through the re-ink.
+    pub fn apply_executed(
         &mut self,
-        panel_id: &str,
-        patch: crate::control_plane::PanelHeaderOverride,
+        out: &crate::control_plane::ExecuteOutput,
+        plane: &crate::control_plane::EditorControlPlane,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        self.chrome.set_panel_header(panel_id, patch.clone())?;
-        // A swap still waiting to show carries this too, or it would put
-        // back what was there before when it lands.
-        if let Some(pending) = self.ink.pending.as_mut() {
-            let _ = pending.chrome.set_panel_header(panel_id, patch);
+        if !out.mutated {
+            return Ok(());
         }
-        self.sync_hidden_panel_headers_from_chrome();
-        self.persist_interface_mod();
-        cx.notify();
-        Ok(())
+        if out.chrome_only {
+            self.apply_chrome(&plane.chrome, cx);
+            return Ok(());
+        }
+        self.apply_control_plane(plane, cx)
     }
 
-    /// Applies a programmatic toolbar override to this editor window.
-    pub fn set_toolbar_override(
+    /// Shows an edit to the toolbar, panel headers, status bar, timeline or
+    /// wording at once. A swap still waiting to show carries it too, or it
+    /// would put back what was there before when it lands.
+    pub fn apply_chrome(
         &mut self,
-        override_: crate::control_plane::ToolbarOverride,
+        next: &crate::control_plane::EditorChromeState,
         cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        self.chrome.set_toolbar(override_.clone())?;
-        if let Some(pending) = self.ink.pending.as_mut() {
-            let _ = pending.chrome.set_toolbar(override_);
+    ) {
+        let before = self.control_plane().chrome;
+        let timeline_changed = before.timeline != next.timeline;
+        for chrome in std::iter::once(&mut self.chrome)
+            .chain(self.ink.pending.as_mut().map(|pending| &mut pending.chrome))
+        {
+            if before.toolbar != next.toolbar {
+                chrome.toolbar = next.toolbar.clone();
+            }
+            if before.panel_headers != next.panel_headers {
+                chrome.panel_headers = next.panel_headers.clone();
+            }
+            if before.status_bar != next.status_bar {
+                chrome.status_bar = next.status_bar.clone();
+            }
+            if timeline_changed {
+                chrome.timeline = next.timeline.clone();
+            }
+            if before.strings != next.strings {
+                chrome.strings = next.strings.clone();
+            }
+        }
+        if timeline_changed {
+            // The window's workspace record keeps the timeline chrome it shows
+            // (`chrome.timeline`, which the timeline reads from the project's
+            // workspace): its next save writes these, never what it showed
+            // before.
+            workspace::write_timeline_chrome(&mut self.record, &next.timeline);
+            if let Some(pending) = self.ink.pending.as_mut()
+                && let Some(record) = pending.workspaces.iter_mut().find(|r| {
+                    workspace::record_id(r) == Some(pending.active_workspace_id.as_str())
+                })
+            {
+                workspace::write_timeline_chrome(record, &next.timeline);
+            }
         }
         if let Some(h) = &self.host {
             h.borrow_mut().apply_toolbar_override(&self.chrome.toolbar);
         }
-        self.persist_interface_mod();
+        self.sync_hidden_panel_headers_from_chrome();
+        self.save();
         cx.notify();
-        Ok(())
-    }
-
-    /// Applies a programmatic status bar override to this editor window.
-    pub fn set_status_bar_override(
-        &mut self,
-        override_: crate::control_plane::StatusBarOverride,
-        cx: &mut Context<Self>,
-    ) {
-        self.chrome.set_status_bar(override_.clone());
-        if let Some(pending) = self.ink.pending.as_mut() {
-            pending.chrome.set_status_bar(override_);
-        }
-        self.persist_interface_mod();
-        cx.notify();
-    }
-
-    /// Applies a programmatic timeline chrome override to this editor window.
-    pub fn set_timeline_chrome_override(
-        &mut self,
-        override_: crate::control_plane::TimelineChromeOverride,
-        cx: &mut Context<Self>,
-    ) {
-        self.chrome.set_timeline(override_.clone());
-        if let Some(pending) = self.ink.pending.as_mut() {
-            pending.chrome.set_timeline(override_);
-        }
-        // The window's workspace record keeps the timeline chrome it shows
-        // (`chrome.timeline`, which the timeline reads from the project's
-        // workspace): its next save writes these, never what it showed
-        // before.
-        let timeline = &self.chrome.timeline;
-        if timeline.is_empty() {
-            if let Some(chrome) = self.record.get_mut("chrome").and_then(|c| c.as_object_mut()) {
-                chrome.remove("timeline");
-            }
-        } else {
-            if !self.record["chrome"].is_object() {
-                self.record["chrome"] = serde_json::json!({});
-            }
-            self.record["chrome"]["timeline"] = timeline.to_camel_json();
-        }
-        self.persist_interface_mod();
-        cx.notify();
-    }
-
-    /// Pops out `panel_id` into a floating panel overlay.
-    pub fn popout_panel(
-        &mut self,
-        panel_id: &str,
-        rect: crate::control_plane::FloatingPanelRect,
-        cx: &mut Context<Self>,
-    ) -> Result<crate::control_plane::FloatingPanelRect, String> {
-        let mut plane = self.control_plane();
-        let stored = plane.popout_panel(panel_id, rect)?;
-        self.apply_control_plane(&plane, cx)?;
-        Ok(stored)
     }
 
     /// Docks a floating panel back into `dock_id`.
@@ -9324,18 +9288,57 @@ mod tests {
         window
             .update(cx, |v, _, cx| {
                 v.sync_workspaces(cx);
-                let mut timeline = v.chrome.timeline.clone();
-                timeline.apply_patch(&serde_json::json!({
+                let mut chrome = v.chrome.clone();
+                chrome.timeline.apply_patch(&serde_json::json!({
                     "columns": ["visibility", "solo", "blendMode"],
                     "showColumnHeaders": true,
                 }));
-                v.set_timeline_chrome_override(timeline, cx);
+                v.apply_chrome(&chrome, cx);
                 assert_eq!(
                     v.workspace_record()["chrome"]["timeline"]["columns"],
                     serde_json::json!(["visibility", "solo", "blendMode"])
                 );
-                v.set_timeline_chrome_override(Default::default(), cx);
+                v.apply_chrome(&Default::default(), cx);
                 assert!(v.workspace_record()["chrome"].get("timeline").is_none());
+            })
+            .unwrap();
+    }
+
+    /// A chrome edit shows at once, and survives a swap that was already on
+    /// its way when it came.
+    #[gpui::test]
+    fn chrome_edits_show_at_once_and_outlive_a_pending_swap(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| {
+            Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx)
+        });
+        window
+            .update(cx, |v, _, cx| {
+                let host = crate::control_plane::HostProfile::LIVE_MCP;
+                let mut plane = v.control_plane();
+                let ctx = v.execute_context(cx);
+                let wide = serde_json::json!({"spec": {"fullWidthBottom": true}});
+                plane.execute("layout.set", &wide, &ctx, host).unwrap();
+                v.ink.edit(plane, crate::ui_ink::Regions::All, std::time::Instant::now());
+
+                for (op, args) in [
+                    ("chrome.timeline.set", serde_json::json!({"rowHeight": 34})),
+                    ("chrome.toolbar.set", serde_json::json!({"hidden": ["share"]})),
+                    ("chrome.statusBar.set", serde_json::json!({"visible": false})),
+                ] {
+                    let mut plane = v.control_plane();
+                    let out = plane.execute(op, &args, &ctx, host).unwrap();
+                    v.apply_executed(&out, &plane, cx).unwrap();
+                }
+                assert!(!v.layout.full_width_bottom, "the layout still waits for its swap");
+                let pending = v.ink.pending.take().unwrap();
+                for _ in 0..2 {
+                    assert_eq!(v.chrome.timeline.row_height, Some(34.));
+                    assert!(v.chrome.toolbar.hidden.iter().any(|id| id == "share"));
+                    assert_eq!(v.chrome.status_bar.visible, Some(false));
+                    assert_eq!(v.workspace_record()["chrome"]["timeline"]["rowHeight"], 34.);
+                    v.apply_control_plane_now(&pending, cx).unwrap();
+                    assert!(v.layout.full_width_bottom);
+                }
             })
             .unwrap();
     }
@@ -11569,9 +11572,11 @@ mod tests {
             assert_eq!(v.geometry_with_painted_tabs().tabs[&(d,g)].len(), painted.len());
         });
         view.update(cx, |v, cx| {
-            v.set_panel_header_override("timeline", crate::control_plane::PanelHeaderOverride {
+            let mut chrome = v.chrome.clone();
+            chrome.set_panel_header("timeline", crate::control_plane::PanelHeaderOverride {
                 hidden: Some(true), ..Default::default()
-            }, cx).unwrap();
+            }).unwrap();
+            v.apply_chrome(&chrome, cx);
             // Floating chrome follows the same private-region lifecycle, but
             // retains its original native Dock button.
             v.chrome.floating_panels.insert("color".into(), crate::control_plane::FloatingPanelRect {

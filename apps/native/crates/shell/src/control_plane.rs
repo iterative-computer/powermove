@@ -2363,7 +2363,6 @@ pub struct HostProfile {
     /// opening a group of its own at that edge.
     pub move_into_dock_group: bool,
     pub strict_close: bool,
-    pub allow_unknown_open: bool,
     pub wrap_workspace_list: bool,
     pub workspace_return_id: bool,
     pub workspace_export_string: bool,
@@ -2386,7 +2385,6 @@ impl HostProfile {
         dock_floating_default: None,
         move_into_dock_group: true,
         strict_close: true,
-        allow_unknown_open: false,
         wrap_workspace_list: true,
         workspace_return_id: false,
         workspace_export_string: false,
@@ -2408,7 +2406,6 @@ impl HostProfile {
         dock_floating_default: Some("right"),
         move_into_dock_group: false,
         strict_close: false,
-        allow_unknown_open: false,
         wrap_workspace_list: false,
         workspace_return_id: true,
         workspace_export_string: true,
@@ -2430,7 +2427,6 @@ impl HostProfile {
         dock_floating_default: Some("right"),
         move_into_dock_group: false,
         strict_close: false,
-        allow_unknown_open: true,
         wrap_workspace_list: false,
         workspace_return_id: true,
         workspace_export_string: true,
@@ -2450,7 +2446,6 @@ impl HostProfile {
 #[derive(Clone, Debug)]
 pub struct ExecuteContext {
     pub panels: Panels,
-    pub extra_openable_panels: Vec<String>,
     pub look: crate::theme::Look,
     pub fallback_scheme: Scheme,
     pub accessibility: Accessibility,
@@ -2460,7 +2455,6 @@ impl Default for ExecuteContext {
     fn default() -> Self {
         Self {
             panels: Panels::default(),
-            extra_openable_panels: Vec::new(),
             look: crate::theme::Look::default(),
             fallback_scheme: Scheme::Dark,
             accessibility: Accessibility::default(),
@@ -2476,6 +2470,9 @@ pub struct ExecuteOutput {
     pub keymap_changed: bool,
     pub strings_changed: bool,
     pub timeline_chrome_changed: bool,
+    /// Only the window's chrome changed (`chrome.*`): it shows at once, and
+    /// never waits for a re-ink.
+    pub chrome_only: bool,
 }
 
 impl ExecuteOutput {
@@ -2486,7 +2483,12 @@ impl ExecuteOutput {
             keymap_changed: false,
             strings_changed: false,
             timeline_chrome_changed: false,
+            chrome_only: false,
         }
+    }
+
+    fn chrome(value: Value) -> Self {
+        Self { chrome_only: true, ..Self::mutated(value) }
     }
 
     fn mutated(value: Value) -> Self {
@@ -2496,6 +2498,7 @@ impl ExecuteOutput {
             keymap_changed: false,
             strings_changed: false,
             timeline_chrome_changed: false,
+            chrome_only: false,
         }
     }
 }
@@ -2756,12 +2759,11 @@ impl EditorControlPlane {
                 },
             })),
             ThemeReplyShape::HeadlessMcp => {
-                let dark = crate::theme::tokens_for_override(
-                    &crate::theme::Look::default(),
-                    &self.theme,
-                    Scheme::Dark,
-                    Accessibility::default(),
-                );
+                // The dark colours, whichever mode is on.
+                let dark = self
+                    .theme
+                    .resolve(Scheme::Dark, Accessibility::default())
+                    .map_err(|e| e.0)?;
                 let schema_count = self
                     .theme_schema(Scheme::Dark, Accessibility::default())
                     .map(|v| v.len())
@@ -2817,21 +2819,25 @@ impl EditorControlPlane {
                 let panel = ensure_mutable_panel(req_str_any(args, &["id", "panelId", "panel"])?)?
                     .to_owned();
                 let target = args.get("target");
-                let dock_str = target
-                    .and_then(Value::as_str)
+                let target_name = target.and_then(Value::as_str);
+                let is_dock = |name: &&str| {
+                    matches!(*name, "left" | "right" | "top" | "bottom" | "center")
+                        || self.layout.docks.iter().any(|d| d.id == *name)
+                };
+                // A target that names a panel leaves the dock to `dockId`.
+                let dock_str = target_name
+                    .filter(is_dock)
                     .or_else(|| target.and_then(|t| t.get("dock")).and_then(Value::as_str))
                     .or_else(|| target.and_then(|t| t.get("dockId")).and_then(Value::as_str))
                     .or_else(|| args.get("dockId").and_then(Value::as_str))
                     .or_else(|| args.get("dock").and_then(Value::as_str))
-                    .or_else(|| args.get("toDock").and_then(Value::as_str));
+                    .or_else(|| args.get("toDock").and_then(Value::as_str))
+                    .or(target_name);
                 let target_panel = args
                     .get("targetPanel")
                     .and_then(Value::as_str)
                     .or_else(|| {
-                        target.and_then(Value::as_str).filter(|s| {
-                            !matches!(*s, "left" | "right" | "top" | "bottom" | "center")
-                                && self.layout.find(s).is_some()
-                        })
+                        target_name.filter(|s| !is_dock(s) && self.layout.find(s).is_some())
                     })
                     .map(str::to_owned);
                 let as_tab = args
@@ -2903,13 +2909,12 @@ impl EditorControlPlane {
                     } else {
                         let _ = self.chrome.floating_panels.remove(&panel);
                         if self.layout.find(&panel).is_some() {
-                            if let Some(idx) = index {
-                                let dock_idx = self
-                                    .layout
-                                    .docks
-                                    .iter()
-                                    .position(|d| d.id == dock)
-                                    .ok_or_else(|| format!("Unknown target dock: {dock}"))?;
+                            // A dock that is not there yet has no places: the
+                            // move opens it at that edge.
+                            if let Some(idx) = index
+                                && let Some(dock_idx) =
+                                    self.layout.docks.iter().position(|d| d.id == dock)
+                            {
                                 self.layout
                                     .move_panel(&panel, dock_idx, idx, false)
                                     .map_err(|e| e.to_string())?;
@@ -2964,14 +2969,10 @@ impl EditorControlPlane {
                     if self.layout.find(&target_id).is_none() {
                         return Err(format!("Target panel {target_id} is not open"));
                     }
-                    if crate::layout::PANELS.contains(&panel.as_str()) {
+                    if ctx.panels.contains(&panel) {
                         self.layout
                             .show_panel(&panel, &ctx.panels)
                             .map_err(|e| e.to_string())?;
-                    } else if ctx.panels.contains(&panel)
-                        || ctx.extra_openable_panels.iter().any(|p| p == &panel)
-                    {
-                        self.dock_floating(&panel, "right")?;
                     }
                 }
                 self.layout.tab_with(&panel, &target_id, index)?;
@@ -3084,17 +3085,10 @@ impl EditorControlPlane {
                     self.layout
                         .set_active_tab(&panel)
                         .map_err(|e| e.to_string())?;
-                } else if crate::layout::PANELS.contains(&panel.as_str())
-                    || (self.layout.closed.contains_key(&panel) && ctx.panels.contains(&panel))
-                {
+                } else if ctx.panels.contains(&panel) {
                     self.layout
                         .show_panel(&panel, &ctx.panels)
                         .map_err(|e| e.to_string())?;
-                } else if host.allow_unknown_open
-                    || ctx.panels.contains(&panel)
-                    || ctx.extra_openable_panels.iter().any(|p| p == &panel)
-                {
-                    self.dock_floating(&panel, "right")?;
                 } else {
                     return Err(format!("Unknown panel: {panel}"));
                 }
@@ -3488,7 +3482,7 @@ impl EditorControlPlane {
                 } else {
                     self.chrome.toolbar.to_camel_json()
                 };
-                Ok(ExecuteOutput::mutated(val))
+                Ok(ExecuteOutput::chrome(val))
             }
             "chrome.strings.get" => Ok(ExecuteOutput::read_only(json!(self.chrome.strings))),
             "chrome.strings.set" | "chrome.strings.clear" => {
@@ -3519,7 +3513,7 @@ impl EditorControlPlane {
                     }
                     self.chrome.strings = next;
                 }
-                let mut out = ExecuteOutput::mutated(json!(self.chrome.strings));
+                let mut out = ExecuteOutput::chrome(json!(self.chrome.strings));
                 out.strings_changed = true;
                 Ok(out)
             }
@@ -3571,7 +3565,7 @@ impl EditorControlPlane {
                     };
                     self.chrome.set_panel_header(&id, hdr)?;
                 }
-                Ok(ExecuteOutput::mutated(json!(self.chrome.panel_headers)))
+                Ok(ExecuteOutput::chrome(json!(self.chrome.panel_headers)))
             }
             "chrome.statusBar.get" => Ok(ExecuteOutput::read_only(
                 self.chrome.status_bar.to_camel_json(),
@@ -3592,7 +3586,7 @@ impl EditorControlPlane {
                 } else {
                     self.chrome.status_bar.to_camel_json()
                 };
-                Ok(ExecuteOutput::mutated(val))
+                Ok(ExecuteOutput::chrome(val))
             }
             "chrome.timeline.get" => Ok(ExecuteOutput::read_only(
                 self.chrome.timeline.to_camel_json(),
@@ -3602,7 +3596,7 @@ impl EditorControlPlane {
                 let mut tl = self.chrome.timeline.clone();
                 tl.apply_checked(p)?;
                 self.chrome.set_timeline(tl);
-                let mut out = ExecuteOutput::mutated(self.chrome.timeline.to_camel_json());
+                let mut out = ExecuteOutput::chrome(self.chrome.timeline.to_camel_json());
                 out.timeline_chrome_changed = true;
                 Ok(out)
             }
@@ -3766,6 +3760,74 @@ mod tests {
         assert_eq!(groups(HostProfile::EXTENSION, json!({"dock": "index"})), (0, true));
         assert_eq!(groups(HostProfile::EXTENSION, json!({"dockId": "right", "asTab": false})).0, 1);
         assert_eq!(groups(HostProfile::LIVE_MCP, json!({"dockId": "right"})).0, 1);
+    }
+
+    #[test]
+    fn moving_a_panel_reads_the_dock_it_names() {
+        let ctx = ExecuteContext::default();
+        // A panel as `target` with `asTab: false` leaves the dock to `dockId`.
+        let mut plane = EditorControlPlane::default();
+        plane
+            .execute(
+                "layout.movePanel",
+                &json!({"panelId": "assets", "target": "timeline", "asTab": false, "dockId": "right"}),
+                &ctx,
+                HostProfile::EXTENSION,
+            )
+            .unwrap();
+        let (dock, ..) = plane.layout.find("assets").unwrap();
+        assert_eq!(plane.layout.docks[dock].id, "right");
+
+        // A dock nobody has opened yet opens at its edge, whatever the index.
+        let mut plane = EditorControlPlane::default();
+        assert!(!plane.layout.docks.iter().any(|d| d.id == "top"));
+        plane
+            .execute(
+                "layout.movePanel",
+                &json!({"panelId": "assets", "target": {"dock": "top", "index": 0}}),
+                &ctx,
+                HostProfile::LIVE_MCP,
+            )
+            .unwrap();
+        let (dock, ..) = plane.layout.find("assets").unwrap();
+        assert_eq!(plane.layout.docks[dock].id, "top");
+    }
+
+    #[test]
+    fn an_extensions_own_panel_opens_from_floating_or_closed() {
+        let ctx = ExecuteContext {
+            panels: Panels::new(vec![("mine.panel".into(), "Mine".into())]),
+            ..Default::default()
+        };
+        for host in [HostProfile::EXTENSION, HostProfile::LIVE_MCP] {
+            let mut plane = EditorControlPlane::default();
+            plane.chrome.floating_panels.insert(
+                "mine.panel".into(),
+                FloatingPanelRect { x: 0., y: 0., width: 300., height: 200., visible: true },
+            );
+            let open = json!({"panelId": "mine.panel"});
+            plane.execute("layout.open", &open, &ctx, host).unwrap();
+            assert!(plane.layout.find("mine.panel").is_some());
+            assert!(plane.chrome.floating_panels.is_empty());
+            plane.execute("layout.close", &open, &ctx, host).unwrap();
+            plane.execute("layout.open", &open, &ctx, host).unwrap();
+            assert!(plane.layout.find("mine.panel").is_some());
+            assert!(plane.execute("layout.open", &json!({"panelId": "nobodys"}), &ctx, host).is_err());
+        }
+    }
+
+    #[test]
+    fn resolved_dark_stays_dark_in_light_mode() {
+        let mut plane = EditorControlPlane::default();
+        let ctx = ExecuteContext::default();
+        let window = |plane: &mut EditorControlPlane, mode| {
+            plane
+                .execute("theme.setMode", &json!({"mode": mode}), &ctx, HostProfile::HEADLESS_MCP)
+                .unwrap()
+                .value["resolvedDark"]["window"]
+                .clone()
+        };
+        assert_eq!(window(&mut plane, "light"), window(&mut plane, "dark"));
     }
 
     #[test]
