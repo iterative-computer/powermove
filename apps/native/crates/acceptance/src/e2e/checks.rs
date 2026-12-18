@@ -96,15 +96,7 @@ fn document(store: &DocumentStore) -> Value {
     let value = pm_model::canonical::realize_project(store.snapshot().document.to_value().unwrap());
     serde_json::from_str(&pm_model::json::to_canonical_string(&value)).unwrap()
 }
-fn evaluate(doc: Value, id: &str, path: &str, time: f64) -> f64 {
-    let mut store = DocumentStore::new_untitled(pm_model::json::parse(&doc.to_string()).unwrap());
-    store
-        .queries()
-        .evaluate(None, id, path, time)
-        .unwrap()
-        .as_f64()
-        .unwrap()
-}
+use crate::curve_oracle::evaluate;
 
 /// Shared unchanged independent authored-curve oracle.
 fn easing(operation: &str) -> Check {

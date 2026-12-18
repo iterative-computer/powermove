@@ -723,17 +723,7 @@ pub fn run(
 }
 impl MainReport {
     pub fn counts(&self) -> (usize, usize, usize) {
-        let pass = self
-            .cases
-            .iter()
-            .filter(|c| c.status == Status::Pass)
-            .count();
-        let fail = self
-            .cases
-            .iter()
-            .filter(|c| c.status == Status::Fail)
-            .count();
-        (pass, fail, self.cases.len() - pass - fail)
+        crate::runner::case_counts(&self.cases)
     }
     pub fn exit_code(&self, strict: bool) -> u8 {
         let (_, fail, blocked) = self.counts();

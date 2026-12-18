@@ -1,5 +1,7 @@
 //! Suite 6: 14-scenario Editor Malleability Benchmark (`M01`–`M14`).
-use crate::harness::{BenchSession, repo_root};
+use crate::harness::{
+    BenchSession, ScenarioReport, check_ts, is_pm_call_declared, pm_call_paths, repo_root, scenario,
+};
 use pm_design::{
     ResolvedControlStyle, UiComponentKind, UiComponentSpec,
 };
@@ -9,53 +11,11 @@ use pm_mcp::{
     session::aero_tools::Tools,
 };
 use pm_shell::{PersistedInterfaceMod, layout::Layout};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
     sync::{Arc, Mutex},
 };
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MalleabilityScenario {
-    pub id: String,
-    pub name: String,
-    pub category: String,
-    pub passed: bool,
-    pub detail: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct MalleabilityReport {
-    pub passed: usize,
-    pub total: usize,
-    pub pass_rate_pct: f64,
-    pub scenarios: Vec<MalleabilityScenario>,
-}
-
-fn scenario(
-    id: &str,
-    name: &str,
-    category: &str,
-    result: Result<(), String>,
-) -> MalleabilityScenario {
-    match result {
-        Ok(()) => MalleabilityScenario {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            category: category.to_owned(),
-            passed: true,
-            detail: None,
-        },
-        Err(err) => MalleabilityScenario {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            category: category.to_owned(),
-            passed: false,
-            detail: Some(err),
-        },
-    }
-}
 
 fn run_ok(session: &mut BenchSession, script: &str) -> Result<Value, String> {
     let out = session.run_script(script);
@@ -63,16 +23,6 @@ fn run_ok(session: &mut BenchSession, script: &str) -> Result<Value, String> {
         return Err(out.error.unwrap_or_else(|| format!("script failed: {}", out.body)));
     }
     Ok(out.body["value"].clone())
-}
-
-fn check_ts(decls: &str, body: &str) -> Result<(), String> {
-    let wrapped = format!("async function __main() {{\n{body}\n}}");
-    let diags = pm_runtime_v8::type_check(decls, &wrapped)?;
-    if !diags.is_empty() {
-        let msgs: Vec<String> = diags.iter().map(|d| d.message.clone()).collect();
-        return Err(format!("TS diagnostics ({}): {}", diags.len(), msgs.join("; ")));
-    }
-    Ok(())
 }
 
 fn m01_resolve_to_ae_preset_switch() -> Result<(), String> {
@@ -911,35 +861,6 @@ fn m13_editor_only_access_gating() -> Result<(), String> {
     Ok(())
 }
 
-fn is_pm_call_declared(dts: &str, parts: &[&str]) -> Option<bool> {
-    if parts.is_empty() {
-        return None;
-    }
-    for ns in &parts[..parts.len() - 1] {
-        if !dts.contains(&format!("namespace {ns} {{")) && !dts.contains(&format!("const {ns}: {{")) {
-            return None;
-        }
-    }
-    let name = parts[parts.len() - 1];
-    if dts.contains(&format!("const {name}: NotYetBuilt")) {
-        return Some(false);
-    }
-    [
-        format!("function {name}("),
-        format!("function {name}<"),
-        format!("    {name}("),
-        format!("    {name}<"),
-        format!("    readonly {name}: "),
-        format!("    {name}: "),
-        format!("namespace {name} {{"),
-        format!("const {name}: {{"),
-        format!("const {name}: "),
-    ]
-    .iter()
-    .any(|form| dts.contains(form.as_str()))
-    .then_some(true)
-}
-
 fn m14_pm_help_and_customize_editor_skill(decls: &str) -> Result<(), String> {
     let mut s = BenchSession::new("bench-m14")?;
     let val = run_ok(
@@ -969,18 +890,7 @@ fn m14_pm_help_and_customize_editor_skill(decls: &str) -> Result<(), String> {
     if raw.contains("\"tabs\"") || raw.contains("kind: 'tabs'") || raw.contains("kind: \"tabs\"") {
         return Err("customize-editor/SKILL.md contains stale \"tabs\" kind".to_owned());
     }
-    for (at, _) in raw.match_indices("pm.") {
-        if at > 0 && raw.as_bytes()[at - 1].is_ascii_alphanumeric() {
-            continue;
-        }
-        let path: String = raw[at + 3..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '.')
-            .collect();
-        let trimmed = path.trim_end_matches('.');
-        if trimmed.is_empty() || trimmed == "*" {
-            continue;
-        }
+    for trimmed in pm_call_paths(&raw) {
         let parts: Vec<&str> = trimmed.split('.').collect();
         if is_pm_call_declared(decls, &parts).is_none() {
             return Err(format!("customize-editor/SKILL.md names undeclared pm.{trimmed}"));
@@ -989,7 +899,7 @@ fn m14_pm_help_and_customize_editor_skill(decls: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run() -> MalleabilityReport {
+pub fn run() -> ScenarioReport {
     let reg = registry(&pm_kernel::state::StateSnapshot::seeded(), None);
     let decls = declarations(&reg);
 
@@ -1080,20 +990,7 @@ pub fn run() -> MalleabilityReport {
         ),
     ];
 
-    let total = scenarios.len();
-    let passed = scenarios.iter().filter(|s| s.passed).count();
-    let pass_rate_pct = if total == 0 {
-        0.0
-    } else {
-        (passed as f64 / total as f64) * 100.0
-    };
-
-    MalleabilityReport {
-        passed,
-        total,
-        pass_rate_pct,
-        scenarios,
-    }
+    ScenarioReport::from_scenarios(scenarios)
 }
 
 #[cfg(test)]
