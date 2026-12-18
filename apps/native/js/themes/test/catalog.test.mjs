@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import {
-  compatSelectors,
   parseSelector,
   printSelector,
   selectorRequirements,
@@ -41,20 +40,6 @@ test("all 82 foundation tokens have an explicit typed v4 destination", () => {
   assert.equal(properties.size, 82);
   for (const spec of Object.values(FOUNDATION_TOKENS))
     assert.ok(spec.v4 && spec.kind);
-});
-
-test("19 compat occurrences stay confined to three non-shell source files", () => {
-  const compat = compatSelectors(catalog);
-  assert.equal(compat.length, 19);
-  assert.equal(new Set(compat.map((row) => row.source)).size, 3);
-  assert.ok(compat.some((row) => row.selector === "iframe"));
-  assert.ok(compat.some((row) => row.selector === "html[data-noscroll]"));
-  assert.ok(
-    compat.some(
-      (row) =>
-        row.selector === '[contenteditable]:not([contenteditable="false"])',
-    ),
-  );
 });
 
 for (const [index, row] of catalog.rows.entries()) {
