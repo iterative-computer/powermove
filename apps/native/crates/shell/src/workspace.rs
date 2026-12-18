@@ -361,6 +361,23 @@ pub(crate) fn floating_panels(
         .unwrap_or_default()
 }
 
+/// `record` with the timeline chrome its window shows.
+pub(crate) fn write_timeline_chrome(
+    record: &mut Value,
+    timeline: &crate::control_plane::TimelineChromeOverride,
+) {
+    if timeline.is_empty() {
+        if let Some(chrome) = record.get_mut("chrome").and_then(Value::as_object_mut) {
+            chrome.remove("timeline");
+        }
+        return;
+    }
+    if !record["chrome"].is_object() {
+        record["chrome"] = json!({});
+    }
+    record["chrome"]["timeline"] = timeline.to_camel_json();
+}
+
 pub(crate) fn write_floating_panels(
     record: &mut Value,
     floating: &std::collections::BTreeMap<String, crate::control_plane::FloatingPanelRect>,

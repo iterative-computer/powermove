@@ -2712,7 +2712,7 @@ impl Driver {
                 let image = cx
                     .background_executor()
                     .spawn(async move {
-                        let mut rgba = crate::platform::capture_window(number)?;
+                        let mut rgba = pm_shell::window_capture::capture(number, None, false)?;
                         // GPUI's sprites are BGRA.
                         for p in rgba.pixels_mut() {
                             p.0.swap(0, 2);
