@@ -23,11 +23,6 @@ bun run --cwd apps/www check  # svelte-check (alias: typecheck)
   the same class names. No Tailwind.
 - **Font**: Geist variable, self-hosted at `static/fonts/geist-latin-variable.woff2`
   and declared via `@font-face` in the layout as `--font-geist-sans`.
-- **Hero animation**: `src/lib/HeroAnimation.svelte` fetches `/hero/scene.json`
-  and drives it through `$lib/player`. That module is a one-line re-export and
-  is the only place the player implementation is referenced; today it points
-  at the local copy in `src/lib/powermove/`, and will point at
-  `@powermove/player/svg-player` once that package lands.
 
 ## Search and AI answer engines
 

@@ -174,8 +174,6 @@ engine/          The native engine (second Rust workspace): Metal render, media,
 packages/
   registry/      Store contract shared by the app and cloud: manifest, snapshots, wire schemas
   tokens/        Design tokens shared by the website and admin panel
-  player/        Web composition player package
-  macos-haptics/ Native macOS haptics addon
 tools/           Verification tooling: performance gates, visual parity, extension checks
 docs/            Design language, engine and native architecture notes, telemetry
 ```
