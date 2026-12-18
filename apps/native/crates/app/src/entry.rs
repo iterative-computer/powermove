@@ -45,8 +45,9 @@ impl Global for Entries {}
 pub fn receive(urls: Vec<String>, cx: &mut App) {
     for raw in urls {
         #[cfg(debug_assertions)]
-        if let Some(state) = raw.strip_prefix("powermove://review/billing/") {
-            crate::cloud::review_billing(state, cx);
+        if let Some(rest) = raw.strip_prefix("powermove://review/")
+            && receive_review(rest, cx)
+        {
             continue;
         }
         // Back from Stripe Checkout or the Portal (the billing return page).
@@ -70,62 +71,47 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
             }
             continue;
         }
-        // Development builds: on-screen reviews reach a menu command without
-        // pressing a menu item (which could bring the app forward);
-        // `review/command/<name>/<arg>/…` passes string arguments.
-        #[cfg(debug_assertions)]
-        if let Some(command) = raw.strip_prefix("powermove://review/command/") {
-            pm_shell::send_menu_command(command);
-            continue;
+        let failure = admit(&mut cx.default_global::<Entries>().queue, &raw);
+        if let Some(text) = failure {
+            crate::error_log::shared(cx).borrow_mut().push("Open", text);
         }
-        // `review/filedrop/<x,y;x,y;…>/<paths>`: files dragged in from
-        // Finder along a pointer path and dropped at its last point, as
-        // macOS delivers them (`FileDropEvent`), through the window's own
-        // hit testing (the drop as the release GPUI makes of Submit, never
-        // activating the app). `review/pointer/<x,y;x,y;…>`: a press at the first
-        // point, moves along the path, a release at the last (an in-app
-        // drag). Window points; one frame between steps.
-        #[cfg(debug_assertions)]
-        if let Some(rest) = raw.strip_prefix("powermove://review/filedrop/") {
-            if let Some((points, paths)) = rest.split_once('/') {
-                let paths: Vec<PathBuf> =
-                    url::form_urlencoded::parse(format!("x={paths}").as_bytes())
-                        .next()
-                        .map(|(_, v)| v.lines().map(PathBuf::from).collect())
-                        .unwrap_or_default();
+    }
+    drain(cx);
+}
+
+#[cfg(debug_assertions)]
+fn decode_percent(s: &str) -> String {
+    url::form_urlencoded::parse(format!("x={s}").as_bytes())
+        .next()
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default()
+}
+
+#[cfg(debug_assertions)]
+fn receive_review(rest: &str, cx: &mut App) -> bool {
+    let Some((kind, arg)) = rest.split_once('/') else {
+        return false;
+    };
+    match kind {
+        "billing" => crate::cloud::review_billing(arg, cx),
+        "command" => pm_shell::send_menu_command(arg),
+        "filedrop" => {
+            if let Some((points, paths)) = arg.split_once('/') {
+                let paths: Vec<PathBuf> = decode_percent(paths).lines().map(PathBuf::from).collect();
                 review_input(review_points(points), Some(paths), cx);
             }
-            continue;
         }
-        // `review/key/<keystroke>`: one key pressed and let go in the
-        // editor window (`space`, `escape`, `right`), where it has focus.
-        #[cfg(debug_assertions)]
-        if let Some(key) = raw.strip_prefix("powermove://review/key/") {
-            review_key(key, cx);
-            continue;
-        }
-        // `review/toolmenu/<segment>`: a toolbar tool segment's variants
-        // menu (0 Select, 2 Shape), as a press on its chevron opens it.
-        #[cfg(debug_assertions)]
-        if let Some(segment) = raw.strip_prefix("powermove://review/toolmenu/") {
-            if let Ok(segment) = segment.parse::<isize>() {
+        "key" => review_key(arg, cx),
+        "toolmenu" => {
+            if let Ok(segment) = arg.parse::<isize>() {
                 for controller in editors(cx) {
                     controller.read(cx).host.borrow().review_tool_menu(segment);
                 }
             }
-            continue;
         }
-        #[cfg(debug_assertions)]
-        if let Some(points) = raw.strip_prefix("powermove://review/pointer/") {
-            review_input(review_points(points), None, cx);
-            continue;
-        }
-        // `review/scroll/<built-in window>/<points>`: a sheet taller than
-        // its window, scrolled down by that much (a window in the background
-        // gets no wheel events, so reviews reach its lower rows here).
-        #[cfg(debug_assertions)]
-        if let Some(rest) = raw.strip_prefix("powermove://review/scroll/") {
-            if let Some((panel, by)) = rest.split_once('/')
+        "pointer" => review_input(review_points(arg), None, cx),
+        "scroll" => {
+            if let Some((panel, by)) = arg.split_once('/')
                 && let Ok(by) = by.parse::<f32>()
             {
                 for controller in editors(cx) {
@@ -134,14 +120,9 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
                     }
                 }
             }
-            continue;
         }
-        // `review/row/<n>` puts the pointer on row n's name, `review/row/<n>/<seconds>`
-        // on its bar, `review/row/none` takes it off: a background review
-        // cannot hover the window.
-        #[cfg(debug_assertions)]
-        if let Some(rest) = raw.strip_prefix("powermove://review/row/") {
-            let mut parts = rest.split('/');
+        "row" => {
+            let mut parts = arg.split('/');
             let row = parts.next().and_then(|r| r.parse::<usize>().ok());
             let seconds = parts.next().and_then(|t| t.parse::<f64>().ok());
             for controller in editors(cx) {
@@ -149,99 +130,45 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
                     timeline.update(cx, |t, cx| t.review_row(row.map(|r| (r, seconds)), cx));
                 }
             }
-            continue;
         }
-        #[cfg(debug_assertions)]
-        if let Some(rest) = raw.strip_prefix("powermove://review/skim/") {
+        "skim" => {
             let editors = cx.default_global::<Entries>().editors.clone();
             if let Some((editor, _)) = editors.first() {
-                crate::skimming::review_sweep(editor.clone(), rest, cx);
+                crate::skimming::review_sweep(editor.clone(), arg, cx);
             }
-            continue;
         }
-        // `review/cloud-code/<email>` sends a sign-in code, and
-        // `review/cloud-code/<email>/<code>` checks it: the sign-in sheet's
-        // two Continue steps (`cloud::send_code`, `cloud::verify_code`), for
-        // a background review that can't type into the sheet.
-        #[cfg(debug_assertions)]
-        if let Some(rest) = raw.strip_prefix("powermove://review/cloud-code/") {
-            let decode = |s: &str| {
-                url::form_urlencoded::parse(format!("x={s}").as_bytes())
-                    .next()
-                    .map(|(_, v)| v.into_owned())
-                    .unwrap_or_default()
-            };
-            match rest.split_once('/') {
-                Some((email, code)) => {
-                    crate::cloud::verify_code(decode(email), decode(code), cx, |result, _| {
-                        eprintln!("review: verify code: {:?}", result.map(|_| ()));
-                    })
-                }
-                None => crate::cloud::send_code(decode(rest), cx, |result, _| {
-                    eprintln!("review: send code: {result:?}");
-                }),
+        "cloud-code" => match arg.split_once('/') {
+            Some((email, code)) => {
+                crate::cloud::verify_code(decode_percent(email), decode_percent(code), cx, |result, _| {
+                    eprintln!("review: verify code: {:?}", result.map(|_| ()));
+                })
             }
-            continue;
-        }
-        // `review/account-menu/<label>`: Home's account menu item, as its
-        // NSMenu callback runs it (no menu item is pressed).
-        #[cfg(debug_assertions)]
-        if let Some(label) = raw.strip_prefix("powermove://review/account-menu/") {
-            let label = url::form_urlencoded::parse(format!("x={label}").as_bytes())
-                .next()
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_default();
-            let editors = editors(cx);
-            let library = editors
-                .iter()
-                .find(|e| e.read(cx).home_visible)
-                .or(editors.first())
-                .and_then(|e| e.read(cx).library.clone());
-            if let Some(library) = library {
+            None => crate::cloud::send_code(decode_percent(arg), cx, |result, _| {
+                eprintln!("review: send code: {result:?}");
+            }),
+        },
+        "account-menu" => {
+            let label = decode_percent(arg);
+            if let Some(library) = home_library(cx) {
                 library.update(cx, |v, cx| v.review_account_menu(&label, cx));
             }
-            continue;
         }
-        #[cfg(debug_assertions)]
-        if let Some(rest) = raw.strip_prefix("powermove://review/library-row/") {
-            review_library_row(rest, cx);
-            continue;
-        }
-        // `review/viewer/<View menu title>`: the viewer's render actions.
-        #[cfg(debug_assertions)]
-        if let Some(title) = raw.strip_prefix("powermove://review/viewer/") {
-            let title = url::form_urlencoded::parse(format!("x={title}").as_bytes())
-                .next()
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_default();
+        "library-row" => review_library_row(arg, cx),
+        "viewer" => {
+            let title = decode_percent(arg);
             let editors = cx.default_global::<Entries>().editors.clone();
             if let Some(action) = crate::viewer2::review_action(&title)
                 && let Some(editor) = editors.into_iter().find_map(|(e, _)| e.upgrade())
             {
                 editor.update(cx, |v, cx| v.viewer_action(action, cx));
             }
-            continue;
         }
-        // `review/hit/<x,y>/<file>`: the view AppKit finds at a window point
-        // (top-left origin, points) and its registered drag ancestors.
-        #[cfg(debug_assertions)]
-        if let Some(rest) = raw.strip_prefix("powermove://review/hit/") {
-            if let Some((at, file)) = rest.split_once('/') {
-                let file = url::form_urlencoded::parse(format!("x={file}").as_bytes())
-                    .next()
-                    .map(|(_, v)| v.into_owned())
-                    .unwrap_or_default();
-                let _ = std::fs::write(file, review_hit(at));
+        "hit" => {
+            if let Some((at, file)) = arg.split_once('/') {
+                let _ = std::fs::write(decode_percent(file), review_hit(at));
             }
-            continue;
         }
-        // `review/thumbs/<file>`: the Project grid's thumbnail state.
-        #[cfg(debug_assertions)]
-        if let Some(file) = raw.strip_prefix("powermove://review/thumbs/") {
-            let file = url::form_urlencoded::parse(format!("x={file}").as_bytes())
-                .next()
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_default();
+        "thumbs" => {
             let mut out = String::new();
             for controller in editors(cx) {
                 let c = controller.read(cx);
@@ -252,32 +179,25 @@ pub fn receive(urls: Vec<String>, cx: &mut App) {
                     c.media_base.originals.len()
                 ));
             }
-            let _ = std::fs::write(file, out);
-            continue;
+            let _ = std::fs::write(decode_percent(arg), out);
         }
-        // `review/dragtypes/<file>`: every view of every window that is
-        // registered for drags (AppKit's candidates for a drop), written
-        // to `file`: its class, frame in the window, whether hidden, types.
-        #[cfg(debug_assertions)]
-        if let Some(file) = raw.strip_prefix("powermove://review/dragtypes/") {
-            let file = url::form_urlencoded::parse(format!("x={file}").as_bytes())
-                .next()
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_default();
-            let _ = std::fs::write(file, review_drag_types());
-            continue;
+        "dragtypes" => {
+            let _ = std::fs::write(decode_percent(arg), review_drag_types());
         }
-        #[cfg(debug_assertions)]
-        if let Some(rest) = raw.strip_prefix("powermove://review/files/") {
-            review_files(rest, cx);
-            continue;
-        }
-        let failure = admit(&mut cx.default_global::<Entries>().queue, &raw);
-        if let Some(text) = failure {
-            crate::error_log::shared(cx).borrow_mut().push("Open", text);
-        }
+        "files" => review_files(arg, cx),
+        _ => return false,
     }
-    drain(cx);
+    true
+}
+
+#[cfg(debug_assertions)]
+fn home_library(cx: &App) -> Option<Entity<crate::project_library::ProjectLibrary>> {
+    let editors = editors(cx);
+    editors
+        .iter()
+        .find(|e| e.read(cx).home_visible)
+        .or(editors.first())
+        .and_then(|e| e.read(cx).library.clone())
 }
 
 #[cfg(debug_assertions)]
@@ -359,23 +279,13 @@ fn review_drag_types() -> String {
 /// `<project name>/<context-menu label>`, percent-encoded, on Home.
 #[cfg(debug_assertions)]
 fn review_library_row(rest: &str, cx: &mut App) {
-    let decode = |s: &str| {
-        url::form_urlencoded::parse(format!("x={s}").as_bytes())
-            .next()
-            .map(|(_, v)| v.into_owned())
-            .unwrap_or_default()
-    };
-    let Some((name, label)) = rest.split_once('/').map(|(n, l)| (decode(n), decode(l))) else {
+    let Some((name, label)) = rest
+        .split_once('/')
+        .map(|(n, l)| (decode_percent(n), decode_percent(l)))
+    else {
         return;
     };
-    // The window showing Home, else any window with one.
-    let editors = editors(cx);
-    let target = editors
-        .iter()
-        .find(|e| e.read(cx).home_visible)
-        .or(editors.first())
-        .and_then(|e| e.read(cx).library.clone());
-    if let Some(library) = target {
+    if let Some(library) = home_library(cx) {
         library.update(cx, |v, cx| v.review_row_menu(&name, &label, cx));
     }
 }
@@ -390,10 +300,7 @@ fn review_files(rest: &str, cx: &mut App) {
     let Some((route, paths)) = rest.split_once('/') else {
         return;
     };
-    let paths: Vec<PathBuf> = url::form_urlencoded::parse(format!("x={paths}").as_bytes())
-        .next()
-        .map(|(_, v)| v.lines().map(PathBuf::from).collect())
-        .unwrap_or_default();
+    let paths: Vec<PathBuf> = decode_percent(paths).lines().map(PathBuf::from).collect();
     if route == "answer" {
         crate::platform::answer_next_open_panel(paths);
         return;

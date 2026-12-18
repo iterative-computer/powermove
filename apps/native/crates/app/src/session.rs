@@ -1852,7 +1852,7 @@ impl Controller {
             settling_open: 0,
             rows: Default::default(),
             saving_note: false,
-            output_mode: crate::viewer2::OutputMode::from_env(),
+            output_mode: Default::default(),
             media_mode: Default::default(),
             quality: Default::default(),
             focus_group: None,
