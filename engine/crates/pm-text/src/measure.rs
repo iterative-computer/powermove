@@ -307,76 +307,7 @@ impl TextMeasurement {
             CaretAffinity::Downstream => positions.last().copied(),
         }
     }
-    /// Closest legal caret in visual coordinates (including RTL). No chosen
-    /// interaction radius or UI behavior; callers decide how to use this fact.
-    pub fn nearest_caret(&self, x: f64, y: f64) -> Option<CaretGeometry> {
-        if !x.is_finite() || !y.is_finite() {
-            return None;
-        }
-        let (row, line) = self.lines.iter().enumerate().min_by(|(_, a), (_, b)| {
-            let distance = |l: &MeasuredLine| {
-                if y < l.bounds.y0 {
-                    l.bounds.y0 - y
-                } else if y > l.bounds.y1 {
-                    y - l.bounds.y1
-                } else {
-                    0.0
-                }
-            };
-            distance(a).total_cmp(&distance(b))
-        })?;
-        let c = line
-            .caret
-            .iter()
-            .min_by(|a, b| (a.x - x).abs().total_cmp(&(b.x - x).abs()))?;
-        Some(CaretGeometry {
-            index: c.index,
-            line: row,
-            x: c.x,
-            top: line.bounds.y0,
-            bottom: line.bounds.y1,
-            baseline: line.baseline,
-        })
-    }
 }
 
-/// Font-ink measurement needs only `ink`, never the `render` feature. Full font
-/// faces (or outline-preserving subsets), keyed as in `Level2::add_font`, are
-/// supplied by the owner of the font collection. Font collections should be
-/// split to single-face SFNTs before registration when using this API.
-#[cfg(all(feature = "level2", feature = "ink"))]
-pub fn measure_level2_with_ink<'a>(
-    engine: &mut crate::level2::Level2,
-    d: &TextContent,
-    spans: &[crate::level2::StyleSpan],
-    mut font: impl FnMut(&str) -> Option<&'a crate::font::FontBytes>,
-) -> Result<TextMeasurement, MeasureError> {
-    validate(d)?;
-    for span in spans {
-        validate(&span.content)?;
-    }
-    if engine.families().next().is_none() {
-        return Err(MeasureError::NoFonts);
-    }
-    let layout = engine.layout_styled(d, spans);
-    let mut measurement = measurement_from_level2(d, &layout)?;
-    let mut bounds: Option<Rect> = None;
-    for run in &layout.runs {
-        let data = font(&run.font).ok_or_else(|| MeasureError::MissingFace(run.font.clone()))?;
-        for g in &run.glyphs {
-            if let Some(b) = ink::glyph_ink(data, run, g.id)? {
-                let b = Rect {
-                    x0: b[0] + g.x,
-                    y0: b[1] + g.y,
-                    x1: b[2] + g.x,
-                    y1: b[3] + g.y,
-                };
-                bounds = Some(bounds.map_or(b, |old| old.union(b)));
-            }
-        }
-    }
-    measurement.ink = bounds.map_or(InkBounds::Empty, InkBounds::Bounds);
-    Ok(measurement)
-}
 #[cfg(all(feature = "level2", feature = "ink"))]
 pub mod ink;
