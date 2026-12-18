@@ -13,6 +13,7 @@ pub use crate::evidence::{
     block_means, channel_scale, check_frames, check_pixels, frame_signature, level_tolerance,
     pixel_tolerance, sampled_frames,
 };
+#[cfg(all(feature = "engine", target_os = "macos"))]
 pub(crate) use crate::evidence::{block_regions, check_pixel_blocks};
 use crate::mp4box::Movie;
 use crate::settings::{
