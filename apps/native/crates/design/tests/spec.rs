@@ -1244,7 +1244,7 @@ fn materials_follow_hig() {
         Surface::Menu,
         Surface::Palette,
     ] {
-        assert_eq!(t.material(s, true), Material::Glass, "{s:?}");
+        assert_eq!(t.material(s), Material::Glass, "{s:?}");
     }
     for s in [
         Surface::Viewer,
@@ -1256,7 +1256,7 @@ fn materials_follow_hig() {
         Surface::StatusBar,
     ] {
         assert_eq!(
-            t.material(s, true),
+            t.material(s),
             Material::Solid,
             "{s:?} holds dense content"
         );

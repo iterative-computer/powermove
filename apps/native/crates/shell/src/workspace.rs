@@ -9,7 +9,7 @@
 //! stack is native: a spec with `tabbed: true` joins the previous panel's
 //! stack, and `active: true` marks its showing tab when that isn’t the first.
 use crate::layout::{Dock, Group, Layout, VIEWER, stacks};
-use pm_design::workspace::*;
+use pm_design::{presets, workspace::*};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
@@ -192,7 +192,7 @@ pub fn preset(id: &str) -> Option<Value> {
             ],
         ),
         "focus" => record("focus", "Focus", "normal", "#FF6B1A", vec![viewer()]),
-        "after-effects" | "premiere-pro" | "davinci-resolve" => return named_preset_record(id),
+        "after-effects" | "premiere-pro" | "davinci-resolve" => return editor_record(id),
         _ => return None,
     };
     match id {
@@ -374,40 +374,22 @@ pub(crate) fn write_floating_panels(
     }
 }
 
-/// Returns a full workspace record for a named editor preset (`"powermove"`,
-/// `"after-effects"`, `"premiere-pro"`, `"davinci-resolve"`), or `None`.
+/// An editor preset's own workspace.
+fn editor_record(id: &str) -> Option<Value> {
+    let text = |name| presets::section::<&str>(id, name);
+    let layout: Layout = presets::section(id, "layout")?;
+    let base = record(id, text("name")?, "compact", text("accent")?, vec![]);
+    let mut record = write(&layout, &base);
+    record["builtin"] = json!(true);
+    Some(record)
+}
+
+/// The workspace record of an editor preset (or one of its short names), of
+/// `powermove`, or of a built-in workspace.
 pub fn named_preset_record(id: &str) -> Option<Value> {
     match id {
         "powermove" | "default" => preset(FALLBACK),
-        "after-effects" => {
-            let l = Layout::after_effects_preset();
-            let base = record("after-effects", "After Effects", "compact", "#2D8CEB", vec![]);
-            let mut r = write(&l, &base);
-            r["builtin"] = json!(true);
-            Some(r)
-        }
-        "premiere-pro" => {
-            let l = Layout::premiere_pro_preset();
-            let base = record("premiere-pro", "Premiere Pro", "compact", "#3D82E0", vec![]);
-            let mut r = write(&l, &base);
-            r["builtin"] = json!(true);
-            Some(r)
-        }
-        "davinci-resolve" => {
-            let l = Layout::davinci_resolve_preset();
-            let base = record("davinci-resolve", "DaVinci Resolve", "compact", "#E05252", vec![]);
-            let mut r = write(&l, &base);
-            r["builtin"] = json!(true);
-            Some(r)
-        }
-        "final-cut-pro" | "fcp" | "fcpx" => {
-            let l = Layout::final_cut_pro_preset();
-            let base = record("final-cut-pro", "Final Cut Pro", "compact", "#0A84FF", vec![]);
-            let mut r = write(&l, &base);
-            r["builtin"] = json!(true);
-            Some(r)
-        }
-        _ => preset(id),
+        _ => editor_record(presets::canonical(id)).or_else(|| preset(id)),
     }
 }
 

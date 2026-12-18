@@ -2602,7 +2602,7 @@ impl Controller {
             && self.shape_variant != variant
         {
             self.shape_variant = variant.to_owned();
-            self.host.borrow().select_shape(&self.shape_variant);
+            self.host.borrow().set_shape_variant(&self.shape_variant);
         }
         // An Undo or a save waits for an agent's edit still applying (PM-718).
         let was_waiting = self.published.as_ref().is_some_and(|q| q.history.waiting);
@@ -5428,7 +5428,7 @@ impl Controller {
             } else if cmd.token.is_some() && self.tool == "toolShape" {
                 self.shape_variant = variants[(at + 1) % variants.len()].into();
             }
-            self.host.borrow().select_shape(&self.shape_variant);
+            self.host.borrow().set_shape_variant(&self.shape_variant);
         }
         if cmd.name.starts_with("tool") && cmd.name.len() > 4 {
             if self.tool != cmd.name {
@@ -7446,7 +7446,7 @@ impl Controller {
             && self.shape_variant != defaults.shape.variant
         {
             self.shape_variant = defaults.shape.variant.clone();
-            self.host.borrow().select_shape(&self.shape_variant);
+            self.host.borrow().set_shape_variant(&self.shape_variant);
         }
         let kernel = self.kernel.clone();
         let tool = self.tool.clone();

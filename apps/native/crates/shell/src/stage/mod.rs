@@ -927,15 +927,8 @@ pub fn open_stage(
 }
 /// Above the menu bar and the Dock, on every Space, without a shadow.
 fn raise(window: &Window) {
-    use objc2_app_kit::{NSColor, NSView, NSWindowCollectionBehavior};
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(RawWindowHandle::AppKit(handle)) =
-        HasWindowHandle::window_handle(window).map(|h| h.as_raw())
-    else {
-        return;
-    };
-    let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
-    let Some(ns) = view.window() else { return };
+    use objc2_app_kit::{NSColor, NSWindowCollectionBehavior};
+    let Some(ns) = crate::appkit::ns_window(window) else { return };
     // NSStatusWindowLevel: over the menu bar (24) and the Dock (20).
     ns.setLevel(25);
     // The whole screen, the menu bar's strip too (made at the normal level

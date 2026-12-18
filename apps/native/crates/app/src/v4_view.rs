@@ -1968,16 +1968,7 @@ impl SurfaceView {
         if messages.is_empty() || !self.appkit {
             return;
         }
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let Ok(handle) = HasWindowHandle::window_handle(window) else {
-            return;
-        };
-        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-            return;
-        };
-        let view: objc2::rc::Retained<objc2_app_kit::NSView> =
-            unsafe { objc2::rc::Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
-        if let Some(ns_window) = view.window() {
+        if let Some(ns_window) = pm_shell::appkit::ns_window(window) {
             for message in messages {
                 crate::v4_native::announce(&ns_window, &message);
             }
@@ -3193,10 +3184,10 @@ impl SurfaceView {
             if self.left_out(*id) {
                 continue;
             }
-            control.read(cx).keep(window);
+            control.read(cx).keep();
         }
         for field in self.fields.values() {
-            field.read(cx).keep(window);
+            field.read(cx).keep();
         }
         self.keep_glass_pills(cx);
         // The timeline surface's own slot (its change bar), when its cached
@@ -3208,7 +3199,7 @@ impl SurfaceView {
             if let Some(bounds) = self.colour_bounds.get() {
                 pm_shell::native_control::occlude_native_overlay(bounds, window);
             }
-            picker.read(cx).keep_native_slots(window, cx);
+            picker.read(cx).keep_native_slots(cx);
         }
     }
     fn run(
@@ -8199,40 +8190,8 @@ impl Render for Tooltip {
             .when_some(help, |d, help| {
                 d.child(div().text_color(rgb(help_color)).child(help))
             });
-        if let Some(cs) = self.resolved.as_ref().filter(|cs| cs.has_override) {
-            bubble = bubble.rounded(px(cs.radius));
-            if let Some(fill) = cs.fill {
-                if cs.material.is_glass()
-                    && let Some(alpha) = cs.glass_opacity
-                {
-                    bubble = bubble.bg(pm_shell::kit::ink(fill, alpha));
-                } else {
-                    bubble = bubble.bg(rgb(fill));
-                }
-            } else if cs.material.is_glass()
-                && let Some(tint) = cs.glass_tint
-            {
-                bubble = bubble.bg(pm_shell::kit::ink(tint, cs.glass_opacity.unwrap_or(0.68)));
-            }
-            if let Some(bc) = cs.border_color {
-                let bw = if cs.border_width > 0.0 {
-                    cs.border_width
-                } else {
-                    t.metrics.border.max(1.0)
-                };
-                bubble = bubble.border(px(bw)).border_color(rgb(bc));
-            } else if cs.border_width > 0.0 {
-                bubble = bubble.border(px(cs.border_width));
-            }
-            if let Some(tc) = cs.text_color {
-                bubble = bubble.text_color(rgb(tc));
-            }
-            if (cs.opacity - 1.0).abs() > f32::EPSILON {
-                bubble = bubble.opacity(cs.opacity);
-            }
-            if cs.shadow == Some(false) {
-                bubble = bubble.shadow_none();
-            }
+        if let Some(style) = &self.resolved {
+            bubble = pm_shell::kit::apply_resolved_surface(bubble, style);
         }
         bubble
     }

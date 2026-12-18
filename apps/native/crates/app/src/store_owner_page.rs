@@ -444,7 +444,7 @@ impl StoreWindow {
         if self.busy.is_some() {
             return;
         }
-        let Some(owner) = crate::platform::ns_window(window) else {
+        let Some(owner) = pm_shell::appkit::ns_window(window) else {
             return;
         };
         let rx = Alert::new(
@@ -474,7 +474,7 @@ impl StoreWindow {
         if self.busy.is_some() {
             return;
         }
-        let Some(owner) = crate::platform::ns_window(window) else {
+        let Some(owner) = pm_shell::appkit::ns_window(window) else {
             return;
         };
         let listing = detail.listing.clone();

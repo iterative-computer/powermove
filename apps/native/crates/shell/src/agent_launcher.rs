@@ -36,23 +36,6 @@ pub(crate) fn show_agent_button(has_project: bool, panel_visible: bool) -> bool 
     has_project && !panel_visible
 }
 
-pub(crate) fn fit_presence_title(text: &str, width: f64, measure: impl Fn(&str) -> f64) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if measure(&text) <= width {
-        return text;
-    }
-
-    let mut fitted = "…".to_owned();
-    for (end, _) in text.match_indices(' ') {
-        let word_prefix = &text[..end];
-        let candidate = format!("{}…", word_prefix.trim_end_matches('…'));
-        if measure(&candidate) > width {
-            break;
-        }
-        fitted = candidate;
-    }
-    fitted
-}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tone {
     #[default]
@@ -122,18 +105,6 @@ impl Launcher {
         } else {
             Tone::Idle
         }
-    }
-    pub fn requests_frames(&self, now: u64, reduced: bool) -> bool {
-        !reduced
-            && (self.tone() == Tone::Working
-                || (self.tone() == Tone::Attention
-                    && self.running_count() > 0
-                    && self.attention_unseen())
-                || (self.tone() == Tone::Done
-                    && self.done_at.is_some_and(|at| now.saturating_sub(at) < 360))
-                || self
-                    .receiving_at
-                    .is_some_and(|at| now.saturating_sub(at) < 420))
     }
     pub fn attention_unseen(&self) -> bool {
         self.snapshot
@@ -281,25 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn pm546_fitting_never_splits_a_word_or_omits_the_ellipsis() {
-        let width = |text: &str| text.chars().count() as f64;
-        let text = "I'll find the wavy dither effect in the library";
-        assert_eq!(fit_presence_title(text, 24., width), "I'll find the wavy…");
-        assert_eq!(fit_presence_title("Short", 24., width), "Short");
-        assert_eq!(
-            fit_presence_title("Antidisestablishmentarianism", 12., width),
-            "…"
-        );
-    }
-    #[test]
-    fn idle_requests_zero_frames() {
-        let l = Launcher::default();
-        for now in [0, 1000, u64::MAX] {
-            assert!(!l.requests_frames(now, false));
-        }
-    }
-    #[test]
-    fn restored_idle_history_requests_zero_frames() {
+    fn restored_idle_history_is_not_news() {
         let mut launcher = Launcher::default();
         launcher.update(
             Snapshot {
@@ -309,7 +262,6 @@ mod tests {
             1000,
         );
         assert_eq!(launcher.receiving_at, None);
-        assert!(!launcher.requests_frames(1000, false));
     }
     #[test]
     fn running_and_multi_task() {
@@ -322,9 +274,7 @@ mod tests {
             1000,
         );
         assert_eq!(l.tone(), Tone::Working);
-        assert!(l.requests_frames(2000, false));
         assert!(l.tooltip(81000).contains("running 1m 20s, 2 tasks running"));
-        assert!(!l.requests_frames(2000, true));
     }
     #[test]
     fn done_unseen_then_seen_stops() {
@@ -339,8 +289,6 @@ mod tests {
         l.update(Snapshot::default(), 2000);
         assert_eq!(l.tone(), Tone::Done);
         assert!(l.unseen);
-        assert!(l.requests_frames(2100, false));
-        assert!(!l.requests_frames(2360, false));
         l.update(
             Snapshot {
                 panel_open: true,
@@ -349,7 +297,6 @@ mod tests {
             2200,
         );
         assert_eq!(l.tone(), Tone::Idle);
-        assert!(!l.requests_frames(2200, false));
     }
     #[test]
     fn current_completion_is_news_while_background_work_continues() {
@@ -374,7 +321,6 @@ mod tests {
         assert!(l.unseen);
         assert_eq!(l.running_count(), 1);
         assert_eq!(l.popover_rows(81000)[0].0, "b");
-        assert!(!l.requests_frames(2360, false));
     }
     #[test]
     fn background_completion_keeps_current_progress_visible() {
@@ -397,7 +343,6 @@ mod tests {
         );
         assert_eq!(l.tone(), Tone::Working);
         assert!(!l.unseen);
-        assert!(l.requests_frames(3000, false));
     }
     #[test]
     fn switching_threads_does_not_invent_completion_news() {
@@ -437,16 +382,13 @@ mod tests {
             0,
         );
         assert_eq!(l.tone(), Tone::Attention);
-        assert!(l.requests_frames(1000, false));
         let mut s = l.snapshot.clone();
         s.panel_open = true;
         l.update(s, 1000);
-        assert!(!l.requests_frames(1000, false));
         let mut closed = l.snapshot.clone();
         closed.panel_open = false;
         l.update(closed, 1100);
         assert!(!l.attention_unseen());
-        assert!(!l.requests_frames(1520, false));
     }
     #[test]
     fn consent_without_a_run_does_not_drive_frames() {
@@ -464,7 +406,6 @@ mod tests {
         assert_eq!(l.tone(), Tone::Attention);
         assert_eq!(l.running_count(), 0);
         assert!(l.popover_rows(1000).is_empty());
-        assert!(!l.requests_frames(1000, false));
     }
     #[test]
     fn popover_contents_and_receiving() {

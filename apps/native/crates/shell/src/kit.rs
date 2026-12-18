@@ -16,7 +16,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use pm_design::{
-    ControlShape, ControlStyle, ControlStyleRegistry, Elevation, ResolvedControlStyle, Text, Tokens,
+    ControlStyleRegistry, Elevation, ResolvedControlStyle, Text, Tokens,
     UiComponentKind, UiComponentSpec, is_protected_command, is_protected_ui_target,
     look::{Host, Slot},
     motion::{Animated, Preset},
@@ -62,17 +62,21 @@ pub fn key(name: &str) -> u64 {
     name.hash(&mut hasher);
     hasher.finish()
 }
+/// One GPUI shadow, straight above or below what casts it.
+pub(crate) fn shadow(color: Rgba, y: f32, blur: f32, spread: f32, inset: bool) -> BoxShadow {
+    BoxShadow {
+        color: color.into(),
+        offset: point(px(0.), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(spread),
+        inset,
+    }
+}
 /// The GPUI shadows of an elevation.
 pub fn shadows(t: &Tokens, elevation: Elevation) -> Vec<BoxShadow> {
     t.elevation(elevation)
         .into_iter()
-        .map(|s| BoxShadow {
-            color: ink(s.color, s.alpha).into(),
-            offset: point(px(0.), px(s.y)),
-            blur_radius: px(s.blur),
-            spread_radius: px(s.spread),
-            inset: s.inset,
-        })
+        .map(|s| shadow(ink(s.color, s.alpha), s.y, s.blur, s.spread, s.inset))
         .collect()
 }
 /// Token recipes as style calls.
@@ -127,77 +131,64 @@ pub enum Item<'a> {
 /// Reports a control (by key) hovered or left.
 type Hover = Rc<dyn Fn(u64, bool, &mut App)>;
 
-/// Returns `true` when `controls` explicitly sets `radius` or `shape` on any
-/// layer matching `(class, surface, id)`.
-pub fn has_explicit_radius(
-    controls: &ControlStyleRegistry,
-    class: &str,
-    surface: &str,
-    id: &str,
-) -> bool {
-    if controls.is_empty() {
-        return false;
+/// `d` with the style's border, no thinner than `least`, drawn by `side`
+/// (the whole edge or one of them), and its opacity.
+pub(crate) fn framed<E: Styled>(
+    mut d: E,
+    resolved: &ResolvedControlStyle,
+    least: f32,
+    side: impl FnOnce(E, Pixels) -> E,
+) -> E {
+    if let Some((width, color)) = resolved.border(least) {
+        d = side(d, px(width));
+        if let Some(color) = color {
+            d = d.border_color(rgb(color));
+        }
     }
-    let has = |s: &ControlStyle| s.radius.is_some() || s.shape.is_some();
-    has(&controls.global)
-        || (!class.is_empty() && controls.classes.get(class).is_some_and(has))
-        || (!surface.is_empty() && controls.surfaces.get(surface).is_some_and(has))
-        || (!id.is_empty()
-            && controls.controls.iter().any(|(pat, s)| {
-                has(s)
-                    && (pat == id
-                        || pat
-                            .strip_suffix('*')
-                            .is_some_and(|pref| id.starts_with(pref)))
-            }))
+    if resolved.opacity < 1.0 {
+        d = d.opacity(resolved.opacity);
+    }
+    d
+}
+
+/// The surface a style gives `d`: corner, ground, text colour, border,
+/// opacity and whether its shadow goes. Untouched when nothing styles it.
+pub fn apply_resolved_surface<E: Styled>(mut d: E, resolved: &ResolvedControlStyle) -> E {
+    if !resolved.has_override {
+        return d;
+    }
+    d = framed(d, resolved, 0., E::border).rounded(px(resolved.radius));
+    if let Some((color, alpha)) = resolved.ground(resolved.fill, 0.68) {
+        d = d.bg(ink(color, alpha));
+    }
+    if let Some(text) = resolved.text_color {
+        d = d.text_color(rgb(text));
+    }
+    if resolved.shadow == Some(false) {
+        d = d.shadow_none();
+    }
+    d
 }
 
 /// Applies resolved control style properties (`radius`, `fill`, `textColor`,
 /// `border`, `height`, `padding`, `gap`, `opacity`, `shadow: false`) to a GPUI
 /// `Styled` element when `resolved.has_override` is `true`.
-pub fn apply_resolved_box<E: Styled>(mut d: E, resolved: &ResolvedControlStyle) -> E {
+pub fn apply_resolved_box<E: Styled>(d: E, resolved: &ResolvedControlStyle) -> E {
     if !resolved.has_override {
         return d;
     }
+    let mut d = apply_resolved_surface(d, resolved);
     if resolved.hidden {
         d = d.hidden();
     }
-    d = d.rounded(px(resolved.radius));
-    let effective_fill = if resolved.disabled {
-        resolved.disabled_fill.or(resolved.fill)
-    } else {
-        resolved.fill
-    };
-    if let Some(fill) = effective_fill {
-        if resolved.material.is_glass()
-            && let Some(alpha) = resolved.glass_opacity
-        {
-            d = d.bg(ink(fill, alpha));
-        } else {
-            d = d.bg(rgb(fill));
+    if resolved.disabled {
+        let fill = resolved.disabled_fill.or(resolved.fill);
+        if let Some((color, alpha)) = resolved.ground(fill, 0.68) {
+            d = d.bg(ink(color, alpha));
         }
-    } else if resolved.material.is_glass()
-        && let Some(tint) = resolved.glass_tint
-    {
-        d = d.bg(ink(tint, resolved.glass_opacity.unwrap_or(0.68)));
-    }
-    let effective_text = if resolved.disabled {
-        resolved.muted_text_color.or(resolved.text_color)
-    } else {
-        resolved.text_color
-    };
-    if let Some(text) = effective_text {
-        d = d.text_color(rgb(text));
-    }
-    if let Some(bc) = resolved.border_color {
-        let bw = if resolved.border_width > 0.0 {
-            resolved.border_width
-        } else {
-            1.0
-        };
-        d = d.border(px(bw)).border_color(rgb(bc));
-    } else if resolved.border_width > 0.0 {
-        d = d.border(px(resolved.border_width));
+        if let Some(text) = resolved.muted_text_color {
+            d = d.text_color(rgb(text));
+        }
     }
     if let Some(h_val) = resolved.height {
         d = d.h(px(h_val));
@@ -216,12 +207,6 @@ pub fn apply_resolved_box<E: Styled>(mut d: E, resolved: &ResolvedControlStyle) 
     }
     if let Some(fw) = resolved.font_weight {
         d = d.font_weight(FontWeight(fw));
-    }
-    if resolved.opacity < 1.0 {
-        d = d.opacity(resolved.opacity);
-    }
-    if resolved.shadow == Some(false) {
-        d = d.shadow_none();
     }
     d
 }
@@ -247,112 +232,9 @@ pub fn apply_resolved_interactive(
     d
 }
 
-fn merge_resolved_style(
-    resolved: &mut ResolvedControlStyle,
-    patch: &ControlStyle,
-    tokens: &Tokens,
-) {
-    if patch.is_empty() {
-        return;
-    }
-    resolved.has_override = true;
-    if let Some(material) = patch.material {
-        resolved.material = material.resolve_with_accessibility(tokens.accessibility.reduce_transparency);
-    }
-    if let Some(shape) = patch.shape {
-        resolved.shape = shape;
-    }
-    if let Some(height) = patch.height {
-        resolved.height = Some(height);
-    }
-    if let Some(radius) = patch.radius {
-        resolved.radius = radius;
-    } else if patch.shape.is_some() {
-        let effective_h = resolved.height.unwrap_or(tokens.metrics.control);
-        resolved.radius = match resolved.shape {
-            ControlShape::Square => 0.0,
-            ControlShape::Capsule | ControlShape::Pill => effective_h * 0.5,
-            ControlShape::Rounded | ControlShape::Auto => tokens.metrics.control_radius,
-        };
-    }
-    if patch.fill.is_some() {
-        resolved.fill = patch.fill;
-    }
-    if patch.hover_fill.is_some() {
-        resolved.hover_fill = patch.hover_fill;
-    }
-    if patch.active_fill.is_some() {
-        resolved.active_fill = patch.active_fill;
-    }
-    if patch.selected_fill.is_some() {
-        resolved.selected_fill = patch.selected_fill;
-    }
-    if patch.disabled_fill.is_some() {
-        resolved.disabled_fill = patch.disabled_fill;
-    }
-    if patch.text_color.is_some() {
-        resolved.text_color = patch.text_color;
-    }
-    if patch.active_text_color.is_some() {
-        resolved.active_text_color = patch.active_text_color;
-    }
-    if patch.muted_text_color.is_some() {
-        resolved.muted_text_color = patch.muted_text_color;
-    }
-    if patch.border_color.is_some() {
-        resolved.border_color = patch.border_color;
-    }
-    if let Some(bw) = patch.border_width {
-        resolved.border_width = if tokens.accessibility.increase_contrast {
-            bw.max(tokens.metrics.border.max(1.0))
-        } else {
-            bw
-        };
-    } else if patch.border_color.is_some() && resolved.border_width <= 0.0 {
-        resolved.border_width = tokens.metrics.border.max(1.0);
-    }
-    if patch.accent.is_some() {
-        resolved.accent = patch.accent;
-    }
-    if patch.glass_tint.is_some() {
-        resolved.glass_tint = patch.glass_tint;
-    }
-    if patch.glass_opacity.is_some() {
-        resolved.glass_opacity = patch.glass_opacity;
-    }
-    if let Some(op) = patch.opacity {
-        resolved.opacity = op;
-    }
-    if patch.shadow.is_some() {
-        resolved.shadow = patch.shadow;
-    }
-    if patch.padding_x.is_some() {
-        resolved.padding_x = patch.padding_x;
-    }
-    if patch.padding_y.is_some() {
-        resolved.padding_y = patch.padding_y;
-    }
-    if patch.gap.is_some() {
-        resolved.gap = patch.gap;
-    }
-    if patch.font_size.is_some() {
-        resolved.font_size = patch.font_size;
-    }
-    if patch.font_weight.is_some() {
-        resolved.font_weight = patch.font_weight;
-    }
-    if patch.variant.is_some() {
-        resolved.variant = patch.variant.clone();
-    }
-    if let Some(hidden) = patch.hidden {
-        resolved.hidden = hidden;
-    }
-    if let Some(disabled) = patch.disabled {
-        resolved.disabled = disabled;
-    }
-}
-
-/// One frame's control builder over a view's tokens and motion.
+/// One frame's control builder over a view's tokens and motion. Its controls
+/// draw no focus ring: a ring after a click read as a glitch. Fields keep
+/// their caret.
 pub struct Kit {
     pub t: Tokens,
     pub controls: ControlStyleRegistry,
@@ -393,10 +275,14 @@ impl Kit {
     }
     /// Resolves `(class, surface, id)` against the attached [`ControlStyleRegistry`].
     pub fn resolve(&self, class: &str, surface: &str, id: &str) -> ResolvedControlStyle {
-        if self.controls.is_empty() {
-            return ResolvedControlStyle::unmodified(&self.t);
-        }
         self.controls.resolve(&self.t, class, surface, id)
+    }
+    /// `resolved` under the style of a second `class` the control answers to.
+    fn also_class(&self, mut resolved: ResolvedControlStyle, class: &str) -> ResolvedControlStyle {
+        if let Some(style) = self.controls.classes.get(class) {
+            resolved.overlay(style, &self.t);
+        }
+        resolved
     }
     fn has_control_match(&self, id: &str) -> bool {
         if id.is_empty() {
@@ -418,37 +304,23 @@ impl Kit {
         kit_id: &str,
         element_id: &str,
     ) -> ResolvedControlStyle {
-        if self.controls.is_empty() {
+        if is_protected_ui_target(element_id).is_some() {
             return ResolvedControlStyle::unmodified(&self.t);
         }
-        if is_protected_ui_target(element_id).is_some()
-            || is_protected_ui_target(kit_id).is_some()
-            || is_protected_ui_target(surface).is_some()
-            || is_protected_ui_target(class).is_some()
-        {
-            return ResolvedControlStyle::unmodified(&self.t);
+        let kit = self.resolve(class, surface, kit_id);
+        if !self.has_control_match(element_id) {
+            return kit;
         }
-        if !element_id.is_empty() && self.has_control_match(element_id) {
-            self.controls.resolve(&self.t, class, surface, element_id)
-        } else {
-            self.controls.resolve(&self.t, class, surface, kit_id)
-        }
+        let mut own = self.resolve(class, surface, element_id);
+        own.explicit_radius |= kit.explicit_radius;
+        own
     }
-    fn resolve_menu(&self) -> (ResolvedControlStyle, bool) {
-        if self.controls.is_empty() {
-            return (ResolvedControlStyle::unmodified(&self.t), false);
-        }
+    fn resolve_menu(&self) -> ResolvedControlStyle {
         let mut resolved = self.resolve("menu", "popover", "kit.menu");
-        if let Some(menu_surf) = self.controls.surfaces.get("menu") {
-            merge_resolved_style(&mut resolved, menu_surf, &self.t);
+        if let Some(menu) = self.controls.surfaces.get("menu") {
+            resolved.overlay(menu, &self.t);
         }
-        let explicit_radius = has_explicit_radius(&self.controls, "menu", "popover", "kit.menu")
-            || self
-                .controls
-                .surfaces
-                .get("menu")
-                .is_some_and(|s| s.radius.is_some() || s.shape.is_some());
-        (resolved, explicit_radius)
+        resolved.with_stock_radius(self.t.radius.lg)
     }
     /// A tooltip builder sharing this kit's control overrides.
     pub fn tooltip(
@@ -492,12 +364,6 @@ impl Kit {
     pub fn track_hover(&self, d: Stateful<Div>, key: u64) -> Stateful<Div> {
         let hover = self.hover.clone();
         d.on_hover(move |hovered, _, cx| hover(key, *hovered, cx))
-    }
-    /// A control the keyboard can reach. It draws no focus ring: owner
-    /// decision (2026-11-14), a ring after a click read as a glitch, and
-    /// buttons and toggles show no ring at all; fields keep their caret.
-    fn focusable(&self, d: Stateful<Div>) -> Stateful<Div> {
-        d
     }
     /// A neutral action toast. The owner places it at the window's bottom
     /// centre and attaches its Undo listener and hover lifetime handling.
@@ -578,15 +444,7 @@ impl Kit {
             Button::Quiet => c.secondary,
             Button::Destructive => c.danger,
         };
-        let fg = if resolved.has_override {
-            if resolved.disabled {
-                resolved.muted_text_color.or(resolved.text_color).unwrap_or(default_fg)
-            } else {
-                resolved.text_color.unwrap_or(default_fg)
-            }
-        } else {
-            default_fg
-        };
+        let fg = resolved.text().unwrap_or(default_fg);
         let pressed = t.translucency.pressed;
         let d = div()
             .id(id)
@@ -613,11 +471,7 @@ impl Kit {
                     s,
                     m.symbol_inline - 2.,
                     Weight::Medium,
-                    if resolved.has_override {
-                        resolved.muted_text_color.unwrap_or(c.muted)
-                    } else {
-                        c.muted
-                    },
+                    resolved.muted_text_color.unwrap_or(c.muted),
                 )
             }));
         let d = match kind {
@@ -625,27 +479,9 @@ impl Kit {
                 let (accent, edge) = (c.accent, pm_design::mix(c.accent, 0x000000, 0.28));
                 d.bg(rgb(accent))
                     .shadow(vec![
-                        BoxShadow {
-                            color: ink(0xffffff, 0.24).into(),
-                            offset: point(px(0.), px(0.5)),
-                            blur_radius: px(0.),
-                            spread_radius: px(0.),
-                            inset: true,
-                        },
-                        BoxShadow {
-                            color: ink(edge, 0.9).into(),
-                            offset: point(px(0.), px(0.)),
-                            blur_radius: px(0.),
-                            spread_radius: px(0.5),
-                            inset: false,
-                        },
-                        BoxShadow {
-                            color: ink(edge, 0.35).into(),
-                            offset: point(px(0.), px(1.)),
-                            blur_radius: px(2.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        },
+                        shadow(ink(0xffffff, 0.24), 0.5, 0., 0., true),
+                        shadow(ink(edge, 0.9), 0., 0., 0.5, false),
+                        shadow(ink(edge, 0.35), 1., 2., 0., false),
                     ])
                     .active_style(move |s| s.bg(rgb(pm_design::mix(accent, 0x000000, 0.12))))
             }
@@ -661,17 +497,7 @@ impl Kit {
             }
         };
         let d = apply_resolved_interactive(d, resolved);
-        let d = if resolved.has_override && resolved.hover_fill.is_some() {
-            d
-        } else {
-            let wash_radius = if resolved.has_override {
-                resolved.radius
-            } else {
-                m.control_radius
-            };
-            self.wash(d, k, wash_radius)
-        };
-        self.focusable(d)
+        if resolved.hover_fill.is_some() { d } else { self.wash(d, k, resolved.radius) }
     }
     /// A square icon button; `selected` is the raised neutral on state.
     pub fn icon_button(
@@ -720,27 +546,11 @@ impl Kit {
         let k = key(&id);
         let (text, pressed) = (c.text, t.translucency.pressed);
         let sym_color = if selected {
-            if resolved.has_override {
-                resolved
-                    .active_text_color
-                    .or(resolved.text_color)
-                    .unwrap_or(c.text)
-            } else {
-                c.text
-            }
+            resolved.selected_text().unwrap_or(c.text)
         } else if self.hovered(k) > 0.01 {
-            hover_ink.unwrap_or(if resolved.has_override {
-                resolved.text_color.unwrap_or(c.secondary)
-            } else {
-                c.secondary
-            })
-        } else if resolved.has_override {
-            resolved
-                .muted_text_color
-                .or(resolved.text_color)
-                .unwrap_or(c.secondary)
+            hover_ink.or(resolved.text_color).unwrap_or(c.secondary)
         } else {
-            c.secondary
+            resolved.quiet_text().unwrap_or(c.secondary)
         };
         let tip = tooltip_text.unwrap_or_else(|| label.clone());
         let d = div()
@@ -762,22 +572,12 @@ impl Kit {
             .when(!selected, |d| {
                 d.active_style(move |s| s.bg(ink(text, pressed)))
             });
-        let mut effective = resolved.clone();
-        if selected && effective.has_override && effective.selected_fill.is_some() {
-            effective.fill = effective.selected_fill;
-        }
-        let d = apply_resolved_interactive(d, &effective);
-        let d = if selected || (effective.has_override && effective.hover_fill.is_some()) {
+        let d = apply_resolved_interactive(d, &resolved.clone().when_selected(selected));
+        if selected || resolved.hover_fill.is_some() {
             d
         } else {
-            let wash_radius = if effective.has_override {
-                effective.radius
-            } else {
-                m.control_radius
-            };
-            self.wash(d, k, wash_radius)
-        };
-        self.focusable(d)
+            self.wash(d, k, resolved.radius)
+        }
     }
     /// A search field: a soft fill with no edge, a magnifier, the native
     /// field, and a right-aligned shortcut hint.
@@ -785,18 +585,8 @@ impl Kit {
         let t = &self.t;
         let missing = field.is_none();
         let (c, m) = (&t.colors, &t.metrics);
-        let mut resolved = self.resolve("input", "panel", "kit.search");
-        if let Some(search_cls) = self.controls.classes.get("search") {
-            merge_resolved_style(&mut resolved, search_cls, t);
-        }
-        let icon_color = if resolved.has_override {
-            resolved
-                .muted_text_color
-                .or(resolved.text_color)
-                .unwrap_or(c.muted)
-        } else {
-            c.muted
-        };
+        let resolved = self.also_class(self.resolve("input", "panel", "kit.search"), "search");
+        let icon_color = resolved.quiet_text().unwrap_or(c.muted);
         let d = div()
             .flex()
             .flex_none()
@@ -817,11 +607,7 @@ impl Kit {
                         d.child(
                             div()
                                 .text_role(t, Text::Body)
-                                .text_color(rgb(if resolved.has_override {
-                                    resolved.muted_text_color.unwrap_or(c.faint)
-                                } else {
-                                    c.faint
-                                }))
+                                .text_color(rgb(resolved.muted_text_color.unwrap_or(c.faint)))
                                 .child("Search"),
                         )
                     }),
@@ -835,21 +621,6 @@ impl Kit {
             }));
         apply_resolved_box(d, &resolved)
     }
-    /// A header's shared face for the search and pull-down AppKit controls.
-    pub fn header_well(&self, control: Entity<crate::native_control::NativeControl>) -> Div {
-        let t = &self.t;
-        let resolved = self.resolve("input", "panelHeader", "kit.headerWell");
-        let d = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .h(px(t.metrics.control))
-            .px(px(t.space.xs))
-            .rounded(px(t.metrics.control_radius))
-            .bg(ink(t.colors.text, t.translucency.hover))
-            .child(control);
-        apply_resolved_box(d, &resolved)
-    }
     /// The drawn switch, for places a real view per control cannot work (a
     /// long scrolling list). Everywhere else host the real `NSSwitch`
     /// (`native_control::Kind::Switch`). It keeps the system switch's shape on
@@ -860,29 +631,14 @@ impl Kit {
         let c = &t.colors;
         let k = key(&id);
         let resolved = self.resolve_control("switch", "panel", "kit.switch", id.as_ref());
-        let explicit_radius = has_explicit_radius(&self.controls, "switch", "panel", id.as_ref())
-            || has_explicit_radius(&self.controls, "switch", "panel", "kit.switch");
         let (w, h, pad): (f32, f32, f32) = (36., 19., 2.);
         let at = animate(&self.values, k, f32::from(on), t.spring(Preset::Layout)).clamp(-0.1, 1.1);
         let values = self.values.clone();
         // The system knob is a capsule about 0.6 of the track wide.
         let (knob, knob_w) = (h - 2. * pad, (w * 0.6).round());
-        let track_bg = if resolved.has_override {
-            let off_bg = resolved
-                .fill
-                .unwrap_or_else(|| pm_design::mix(c.panel, c.text, 0.18));
-            let on_bg = resolved
-                .selected_fill
-                .or(resolved.accent)
-                .unwrap_or(c.text);
-            pm_design::mix(off_bg, on_bg, at.clamp(0., 1.))
-        } else {
-            pm_design::mix(
-                pm_design::mix(c.panel, c.text, 0.18),
-                c.text,
-                at.clamp(0., 1.),
-            )
-        };
+        let off_bg = resolved.fill.unwrap_or_else(|| pm_design::mix(c.panel, c.text, 0.18));
+        let on_bg = resolved.selected_fill.or(resolved.accent).unwrap_or(c.text);
+        let track_bg = pm_design::mix(off_bg, on_bg, at.clamp(0., 1.));
         let mut knob_div = div()
             .absolute()
             .top(px(pad))
@@ -890,19 +646,13 @@ impl Kit {
             .w(px(knob_w))
             .h(px(knob))
             .bg(rgb(if on { c.panel } else { 0xffffff }));
-        if resolved.has_override && explicit_radius {
+        if resolved.explicit_radius {
             knob_div = knob_div.rounded(px((resolved.radius - pad).max(0.)));
         } else {
             knob_div = knob_div.rounded_full();
         }
         if resolved.shadow != Some(false) {
-            knob_div = knob_div.shadow(vec![BoxShadow {
-                color: ink(0x000000, 0.22).into(),
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(2.),
-                spread_radius: px(0.),
-                inset: false,
-            }]);
+            knob_div = knob_div.shadow(vec![shadow(ink(0x000000, 0.22), 1., 2., 0., false)]);
         }
         let mut d = div()
             .id(id)
@@ -927,23 +677,10 @@ impl Kit {
                 .absolute()
                 .size_full(),
             );
-        if resolved.has_override {
-            if resolved.hidden {
-                d = d.hidden();
-            }
-            if explicit_radius {
-                d = d.rounded(px(resolved.radius));
-            }
-            if let Some(bc) = resolved.border_color {
-                d = d.border(px(resolved.border_width.max(1.0))).border_color(rgb(bc));
-            } else if resolved.border_width > 0.0 {
-                d = d.border(px(resolved.border_width));
-            }
-            if resolved.opacity < 1.0 {
-                d = d.opacity(resolved.opacity);
-            }
+        if resolved.explicit_radius {
+            d = d.rounded(px(resolved.radius));
         }
-        self.focusable(d)
+        framed(d, &resolved, 1., Styled::border).when(resolved.hidden, |d| d.hidden())
     }
     /// A checkbox (16 pt, 4 pt corner) or, with `round`, a radio button. On
     /// is a fill in the check's ink with the mark in the panel colour; off
@@ -954,44 +691,30 @@ impl Kit {
         let c = &t.colors;
         let check = t.look_ink(Slot::checkbox_ink(on), Host::Kit).rgb;
         let size = 16.;
-        let resolved = self.resolve_control("checkbox", "panel", "kit.checkbox", id.as_ref());
-        let explicit_radius = has_explicit_radius(&self.controls, "checkbox", "panel", id.as_ref())
-            || has_explicit_radius(&self.controls, "checkbox", "panel", "kit.checkbox");
-        let mut d = div()
+        let resolved = self
+            .resolve_control("checkbox", "panel", "kit.checkbox", id.as_ref())
+            .with_stock_radius(t.radius.xs);
+        let d = div()
             .id(id)
             .flex()
             .flex_none()
             .items_center()
             .justify_center()
             .size(px(size))
-            .rounded(px(if round {
-                size / 2.
-            } else if resolved.has_override && explicit_radius {
-                resolved.radius
-            } else {
-                t.radius.xs
-            }))
+            .rounded(px(if round { size / 2. } else { resolved.radius }))
             .role(if round {
                 Role::RadioButton
             } else {
                 Role::CheckBox
             })
             .aria_toggled(if on { Toggled::True } else { Toggled::False });
-        d = if on {
-            let on_fill = if resolved.has_override {
-                resolved
-                    .selected_fill
-                    .or(resolved.accent)
-                    .or(resolved.fill)
-                    .unwrap_or(check)
-            } else {
-                check
-            };
-            let mark_color = if resolved.has_override {
-                resolved.active_text_color.unwrap_or(c.panel)
-            } else {
-                c.panel
-            };
+        let d = if on {
+            let on_fill = resolved
+                .selected_fill
+                .or(resolved.accent)
+                .or(resolved.fill)
+                .unwrap_or(check);
+            let mark_color = resolved.active_text_color.unwrap_or(c.panel);
             d.bg(rgb(on_fill)).child(if round {
                 div()
                     .size(px(6.))
@@ -1002,71 +725,42 @@ impl Kit {
                 self.symbol("checkmark", 10., Weight::Semibold, mark_color)
             })
         } else {
-            let mut off = d;
-            if resolved.has_override && let Some(fill) = resolved.fill {
-                off = off.bg(rgb(fill));
+            let off = d.bg(match resolved.fill {
+                Some(fill) => rgb(fill),
+                None => ink(check, t.translucency.hover),
+            });
+            if resolved.shadow == Some(false) {
+                off
             } else {
-                off = off.bg(ink(check, t.translucency.hover));
+                off.shadow(vec![shadow(ink(check, 0.28), 0., 0., 0.5, true)])
             }
-            if !resolved.has_override || resolved.shadow != Some(false) {
-                off = off.shadow(vec![BoxShadow {
-                    color: ink(check, 0.28).into(),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(0.5),
-                    inset: true,
-                }]);
-            }
-            off
         };
-        if resolved.has_override {
-            if resolved.hidden {
-                d = d.hidden();
-            }
-            if let Some(bc) = resolved.border_color {
-                d = d.border(px(resolved.border_width.max(1.0))).border_color(rgb(bc));
-            } else if resolved.border_width > 0.0 {
-                d = d.border(px(resolved.border_width));
-            }
-            if resolved.opacity < 1.0 {
-                d = d.opacity(resolved.opacity);
-            }
-        }
-        self.focusable(d)
+        framed(d, &resolved, 1., Styled::border).when(resolved.hidden, |d| d.hidden())
     }
     /// A slider at `value` (0–1): a hairline track, the travelled part in
     /// `text` ink, a raised round knob. The view handles the drag.
     pub fn slider(&self, id: impl Into<SharedString>, value: f32) -> Stateful<Div> {
         let (t, c, id) = (&self.t, &self.t.colors, id.into());
         let resolved = self.resolve_control("slider", "panel", "kit.slider", id.as_ref());
-        let explicit_radius = has_explicit_radius(&self.controls, "slider", "panel", id.as_ref())
-            || has_explicit_radius(&self.controls, "slider", "panel", "kit.slider");
         let (knob, value) = (14., value.clamp(0., 1.));
-        let mut track = div().w_full().h(px(4.)).rounded_full();
-        track = if resolved.has_override && let Some(fill) = resolved.fill {
-            track.bg(rgb(fill))
-        } else {
-            track.bg(ink(c.text, 0.14))
-        };
-        let mut filled = div().h_full().w(relative(value)).rounded_full();
-        filled = if resolved.has_override
-            && let Some(active) = resolved.accent.or(resolved.active_fill).or(resolved.selected_fill)
-        {
-            filled.bg(rgb(active))
-        } else {
-            filled.bg(ink(c.text, 0.62))
-        };
-        if resolved.has_override && explicit_radius {
-            track = track.rounded(px(resolved.radius));
-            filled = filled.rounded(px(resolved.radius));
-        }
+        let mut track = div()
+            .w_full()
+            .h(px(4.))
+            .rounded_full()
+            .bg(resolved.fill.map_or(ink(c.text, 0.14), rgb));
+        let travelled = resolved.accent.or(resolved.active_fill).or(resolved.selected_fill);
+        let mut filled = div()
+            .h_full()
+            .w(relative(value))
+            .rounded_full()
+            .bg(travelled.map_or(ink(c.text, 0.62), rgb));
         let mut knob_el = div()
             .absolute()
             .left(relative(value))
             .ml(px(-knob * value))
             .size(px(knob))
             .rounded_full()
-            .bg(rgb(if resolved.has_override && let Some(tc) = resolved.text_color {
+            .bg(rgb(if let Some(tc) = resolved.text_color {
                 tc
             } else if t.scheme == pm_design::Scheme::Dark {
                 c.text
@@ -1074,10 +768,13 @@ impl Kit {
                 c.raised
             }))
             .elevated(t, Elevation::Raised);
-        if resolved.has_override && explicit_radius {
-            knob_el = knob_el.rounded(px(resolved.radius));
+        if resolved.explicit_radius {
+            let radius = px(resolved.radius);
+            track = track.rounded(radius);
+            filled = filled.rounded(radius);
+            knob_el = knob_el.rounded(radius);
         }
-        if resolved.has_override && resolved.shadow == Some(false) {
+        if resolved.shadow == Some(false) {
             knob_el = knob_el.shadow_none();
         }
         let mut root = div()
@@ -1091,32 +788,23 @@ impl Kit {
             .aria_numeric_value(f64::from(value))
             .child(track.child(filled))
             .child(knob_el);
-        if resolved.has_override {
-            if resolved.hidden {
-                root = root.hidden();
-            }
-            if let Some(h_val) = resolved.height {
-                root = root.h(px(h_val));
-            }
-            if resolved.opacity < 1.0 {
-                root = root.opacity(resolved.opacity);
-            }
+        if let Some(h_val) = resolved.height {
+            root = root.h(px(h_val));
         }
-        root
+        if resolved.opacity < 1.0 {
+            root = root.opacity(resolved.opacity);
+        }
+        root.when(resolved.hidden, |d| d.hidden())
     }
     /// A disclosure chevron for a section or tree row.
     /// Its ink is the look's disclosure family, `muted` in the stock look.
     pub fn disclosure(&self, open: bool) -> AnyElement {
         let resolved = self.resolve("disclosure", "panel", "kit.disclosure");
         let look_color = self.t.look_ink(Slot::DisclosureInk, Host::Kit).rgb;
-        let color = if resolved.has_override {
-            resolved
-                .text_color
-                .or(resolved.muted_text_color)
-                .unwrap_or(look_color)
-        } else {
-            look_color
-        };
+        let color = resolved
+            .text_color
+            .or(resolved.muted_text_color)
+            .unwrap_or(look_color);
         self.symbol(
             if open {
                 "chevron.down"
@@ -1136,23 +824,14 @@ impl Kit {
         let (c, m) = (&t.colors, &t.metrics);
         let k = key(&id);
         let fill = t.look_ink(Slot::RowSelectedFill, Host::Kit);
-        let mut resolved = self.resolve_control("listItem", "panel", "kit.row", id.as_ref());
-        if let Some(row_cls) = self.controls.classes.get("row") {
-            merge_resolved_style(&mut resolved, row_cls, t);
-        }
-        let fg = if resolved.has_override {
-            if selected {
-                resolved
-                    .active_text_color
-                    .or(resolved.text_color)
-                    .unwrap_or(c.text)
-            } else {
-                resolved.text_color.unwrap_or(c.secondary)
-            }
-        } else if selected {
-            c.text
+        let resolved = self.also_class(
+            self.resolve_control("listItem", "panel", "kit.row", id.as_ref()),
+            "row",
+        );
+        let fg = if selected {
+            resolved.selected_text().unwrap_or(c.text)
         } else {
-            c.secondary
+            resolved.text_color.unwrap_or(c.secondary)
         };
         let d = div()
             .id(id)
@@ -1170,20 +849,12 @@ impl Kit {
             .text_color(rgb(fg))
             .aria_selected(selected)
             .when(selected, |d| d.bg(ink(fill.rgb, fill.alpha)));
-        let mut effective = resolved.clone();
-        if selected && effective.has_override && effective.selected_fill.is_some() {
-            effective.fill = effective.selected_fill;
-        }
-        let d = apply_resolved_interactive(d, &effective);
-        if selected || (effective.has_override && effective.hover_fill.is_some()) {
+        let resolved = resolved.when_selected(selected);
+        let d = apply_resolved_interactive(d, &resolved);
+        if selected || resolved.hover_fill.is_some() {
             d
         } else {
-            let wash_radius = if effective.has_override {
-                effective.radius
-            } else {
-                m.inner_radius
-            };
-            self.wash(d, k, wash_radius)
+            self.wash(d, k, resolved.radius_or(m.inner_radius))
         }
     }
     /// The surface of a menu or popover drawn inside a window: `floating`
@@ -1191,7 +862,7 @@ impl Kit {
     /// glass by `popover_frame` and stays clear.)
     pub fn menu(&self) -> Div {
         let t = &self.t;
-        let (resolved, explicit_radius) = self.resolve_menu();
+        let resolved = self.resolve_menu();
         let d = div()
             .flex()
             .flex_col()
@@ -1204,15 +875,7 @@ impl Kit {
             .text_color(rgb(t.colors.text))
             .occlude()
             .child(crate::native_control::native_occlusion_backdrop());
-        if resolved.has_override {
-            let mut r = resolved;
-            if !explicit_radius {
-                r.radius = t.radius.lg;
-            }
-            apply_resolved_box(d, &r)
-        } else {
-            d
-        }
+        apply_resolved_box(d, &resolved)
     }
     /// A menu's one highlight, the first child of [`Kit::menu`]: `top` is the
     /// lit row's offset from the first row, `None` while nothing is lit (as
@@ -1221,7 +884,7 @@ impl Kit {
     /// the view keeps which row is lit in a `transient::Picker`.
     pub fn menu_light(&self, name: &str, top: Option<f32>) -> Div {
         let t = &self.t;
-        let (resolved, explicit_radius) = self.resolve_menu();
+        let resolved = self.resolve_menu();
         let (lit, at) = (key(&format!("{name}.lit")), key(&format!("{name}.at")));
         let value = |k: u64| self.values.borrow().get(&k).map(|v| v.get());
         let before = value(lit).unwrap_or(0.);
@@ -1238,17 +901,9 @@ impl Kit {
             Some(top) => self.animate(at, top, (before > 0.05).then_some(Preset::Layout)),
             None => value(at).unwrap_or(0.),
         };
-        let outer_radius = if resolved.has_override && explicit_radius {
-            resolved.radius
-        } else {
-            t.radius.lg
-        };
-        let highlight = if resolved.has_override
-            && let Some(fill) = resolved.selected_fill.or(resolved.accent)
-        {
-            ink(fill, shown)
-        } else {
-            ink(t.colors.text, t.translucency.selected * shown)
+        let highlight = match resolved.selected_fill.or(resolved.accent) {
+            Some(fill) => ink(fill, shown),
+            None => ink(t.colors.text, t.translucency.selected * shown),
         };
         div()
             .absolute()
@@ -1256,7 +911,7 @@ impl Kit {
             .right(px(t.space.xs))
             .top(px(t.space.xs + y))
             .h(px(t.metrics.row))
-            .rounded(px(t.radius.nested(outer_radius, t.space.xs)))
+            .rounded(px(t.radius.nested(resolved.radius, t.space.xs)))
             .bg(highlight)
     }
     /// A menu row: 28 pt, concentric in the menu (`lg − xs`). It draws no
@@ -1309,12 +964,10 @@ impl Kit {
             }))
     }
     /// Shared chrome for secondary windows. Content is inset 24 pt; callers
-    /// supply rows, actions and content so commands stay owned by the view.
+    /// supply rows and content so commands stay owned by the view.
     pub fn utility_window(
         &self,
         title: &str,
-        sidebar: Option<AnyElement>,
-        actions: Vec<AnyElement>,
         content: AnyElement,
         footer: Vec<AnyElement>,
     ) -> Div {
@@ -1326,7 +979,6 @@ impl Kit {
             .text_color(rgb(t.colors.text))
             .text_role(t, Text::Body)
             .font_family(pm_design::TEXT_FONT)
-            .children(sidebar)
             .child(
                 div()
                     .flex_1()
@@ -1334,14 +986,14 @@ impl Kit {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.utility_toolbar(title, actions))
+                    .child(self.utility_toolbar(title))
                     .child(self.utility_content().child(content))
                     .when(!footer.is_empty(), |d| {
                         d.child(self.utility_footer().children(footer))
                     }),
             )
     }
-    pub fn utility_toolbar(&self, title: &str, actions: Vec<AnyElement>) -> Div {
+    fn utility_toolbar(&self, title: &str) -> Div {
         let t = &self.t;
         div()
             .flex()
@@ -1357,9 +1009,8 @@ impl Kit {
                     .text_role(t, Text::Heading)
                     .child(title.to_owned()),
             )
-            .children(actions)
     }
-    pub fn utility_content(&self) -> Div {
+    fn utility_content(&self) -> Div {
         div()
             .flex_1()
             .min_h_0()
@@ -1367,20 +1018,7 @@ impl Kit {
             .flex_col()
             .p(px(self.t.space.xxl))
     }
-    pub fn utility_sidebar(&self) -> Div {
-        let t = &self.t;
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(t.metrics.settings_sidebar))
-            .h_full()
-            .p(px(t.space.md))
-            .gap(px(t.space.hair))
-            .bg(rgb(t.colors.panel))
-            .elevated(t, Elevation::Well)
-    }
-    pub fn utility_footer(&self) -> Div {
+    fn utility_footer(&self) -> Div {
         let t = &self.t;
         div()
             .flex()
@@ -1406,46 +1044,22 @@ impl Kit {
         let t = &self.t;
         let id = id.into();
         let key = key(&id);
-        let mut resolved = self.resolve_control("listItem", "sidebar", "kit.navRow", id.as_ref());
-        if let Some(row_cls) = self.controls.classes.get("row") {
-            merge_resolved_style(&mut resolved, row_cls, t);
+        let own = self.resolve_control("listItem", "sidebar", "kit.navRow", id.as_ref());
+        let resolved = ResolvedControlStyle {
+            // A radius from the `row` class leaves the highlight's own.
+            explicit_radius: own.explicit_radius,
+            ..self.also_class(own, "row")
         }
-        let explicit_radius = has_explicit_radius(&self.controls, "listItem", "sidebar", id.as_ref())
-            || has_explicit_radius(&self.controls, "listItem", "sidebar", "kit.navRow");
-        let radius = if resolved.has_override && explicit_radius {
-            resolved.radius
-        } else {
-            t.space.md
-        };
+        .with_stock_radius(t.space.md);
         let gap = t.metrics.list_gap;
-        let fg = if resolved.has_override {
-            if selected {
-                resolved
-                    .active_text_color
-                    .or(resolved.text_color)
-                    .unwrap_or(t.colors.text)
-            } else {
-                resolved.text_color.unwrap_or(t.colors.text)
-            }
+        let (fg, sym_color) = if selected {
+            let ink = resolved.selected_text().unwrap_or(t.colors.text);
+            (ink, ink)
         } else {
-            t.colors.text
-        };
-        let sym_color = if selected {
-            if resolved.has_override {
-                resolved
-                    .active_text_color
-                    .or(resolved.text_color)
-                    .unwrap_or(t.colors.text)
-            } else {
-                t.colors.text
-            }
-        } else if resolved.has_override {
-            resolved
-                .muted_text_color
-                .or(resolved.text_color)
-                .unwrap_or(t.colors.muted)
-        } else {
-            t.colors.muted
+            (
+                resolved.text_color.unwrap_or(t.colors.text),
+                resolved.quiet_text().unwrap_or(t.colors.muted),
+            )
         };
         let row = div()
             .id(id)
@@ -1458,7 +1072,7 @@ impl Kit {
             .my(px(gap / 2.))
             .px(px(t.space.md))
             .gap(px(t.space.md))
-            .rounded(px(radius))
+            .rounded(px(resolved.radius))
             .text_size(px(t.text_size.base))
             .font_weight(FontWeight::NORMAL)
             .line_height(px(16.))
@@ -1479,91 +1093,52 @@ impl Kit {
                     .flex_none()
                     .text_role(t, Text::Caption)
                     .font_features(tabular())
-                    .text_color(rgb(if resolved.has_override {
-                        resolved.muted_text_color.unwrap_or(t.colors.muted)
-                    } else {
-                        t.colors.muted
-                    }))
+                    .text_color(rgb(resolved.muted_text_color.unwrap_or(t.colors.muted)))
                     .child(n.to_string())
             }));
-        let mut effective = resolved.clone();
-        if effective.has_override {
-            if !explicit_radius {
-                effective.radius = radius;
-            }
-            if selected && effective.selected_fill.is_some() {
-                effective.fill = effective.selected_fill;
-            }
-        }
-        let row = apply_resolved_interactive(row, &effective);
-        if selected || (effective.has_override && effective.hover_fill.is_some()) {
+        let resolved = resolved.when_selected(selected);
+        let row = apply_resolved_interactive(row, &resolved);
+        if selected || resolved.hover_fill.is_some() {
             row
         } else {
-            self.wash(row, key, radius)
+            self.wash(row, key, resolved.radius)
         }
     }
     pub fn vertical_separator(&self) -> Div {
-        let resolved = self.resolve("divider", "panel", "kit.divider");
-        let mut d = div()
-            .flex_none()
-            .w(px(if resolved.has_override && resolved.border_width > 0.0 {
-                resolved.border_width
-            } else {
-                1. / self.scale
-            }));
-        if resolved.has_override
-            && let Some(c) = resolved.border_color.or(resolved.fill)
-        {
-            d = d.bg(rgb(c));
-        } else {
-            d = d.bg(ink(self.t.colors.text, self.t.translucency.hover));
-        }
-        if resolved.has_override && resolved.hidden {
-            d = d.hidden();
-        }
-        d
+        let (d, width) = self.hairline();
+        d.w(width)
     }
     /// A physical-pixel hairline, shared by grouped rows.
     pub fn separator(&self) -> Div {
-        let resolved = self.resolve("divider", "panel", "kit.divider");
-        let mut d = div()
+        let (d, height) = self.hairline();
+        d.h(height)
+    }
+    /// A separator's ink and how thick it is.
+    fn hairline(&self) -> (Div, Pixels) {
+        let (t, resolved) = (&self.t, self.resolve("divider", "panel", "kit.divider"));
+        let color = resolved.border_color.or(resolved.fill);
+        let d = div()
             .flex_none()
-            .h(px(if resolved.has_override && resolved.border_width > 0.0 {
-                resolved.border_width
-            } else {
-                1. / self.scale
-            }));
-        if resolved.has_override
-            && let Some(c) = resolved.border_color.or(resolved.fill)
-        {
-            d = d.bg(rgb(c));
+            .bg(color.map_or(ink(t.colors.text, t.translucency.hover), rgb));
+        let thickness = if resolved.border_width > 0.0 {
+            resolved.border_width
         } else {
-            d = d.bg(ink(self.t.colors.text, self.t.translucency.hover));
-        }
-        if resolved.has_override && resolved.hidden {
-            d = d.hidden();
-        }
-        d
+            1. / self.scale
+        };
+        (d.when(resolved.hidden, |d| d.hidden()), px(thickness))
     }
     /// A Settings-anatomy card: rows grouped on a soft fill, no outline.
     pub fn card(&self) -> Div {
         let t = &self.t;
-        let resolved = self.resolve("card", "panel", "kit.card");
-        let explicit_radius = has_explicit_radius(&self.controls, "card", "panel", "kit.card");
+        let resolved = self
+            .resolve("card", "panel", "kit.card")
+            .with_stock_radius(t.metrics.group_radius);
         let d = div()
             .flex()
             .flex_col()
             .corner(t, t.metrics.group_radius)
             .bg(ink(t.colors.text, t.translucency.hover));
-        if resolved.has_override {
-            let mut r = resolved;
-            if !explicit_radius {
-                r.radius = t.metrics.group_radius;
-            }
-            apply_resolved_box(d, &r)
-        } else {
-            d
-        }
+        apply_resolved_box(d, &resolved)
     }
     /// A card row: title over description on the leading side, one
     /// natural-width control trailing.
@@ -1606,46 +1181,30 @@ impl Kit {
             t.look_ink(Slot::ProgressTrack, Host::Kit),
             t.look_ink(Slot::ProgressFill, Host::Kit),
         );
-        let mut resolved = self.resolve("progress", "panel", "kit.progress");
-        if let Some(badge_cls) = self.controls.classes.get("badge") {
-            merge_resolved_style(&mut resolved, badge_cls, t);
-        }
-        let explicit_radius = has_explicit_radius(&self.controls, "progress", "panel", "kit.progress");
+        let own = self.resolve("progress", "panel", "kit.progress");
+        // A radius from the `badge` class leaves the capsule.
+        let explicit_radius = own.explicit_radius;
+        let resolved = self.also_class(own, "badge");
         // A capsule by its half height, not `rounded_full`: that clip hides
         // every child, so the bar drew no fill and no pulse.
-        let height = if resolved.has_override {
-            resolved.height.unwrap_or(4.)
-        } else {
-            4.
-        };
-        let mut track = div()
+        let height = resolved.height.unwrap_or(4.);
+        let radius = explicit_radius.then_some(px(resolved.radius));
+        let track = div()
             .w_full()
             .h(px(height))
-            .rounded(px(height / 2.))
-            .overflow_hidden();
-        track = if resolved.has_override && let Some(fill) = resolved.fill {
-            track.bg(rgb(fill))
-        } else {
-            track.bg(ink(track_ink.rgb, track_ink.alpha))
-        };
-        if resolved.has_override && explicit_radius {
-            track = track.rounded(px(resolved.radius));
-        }
+            .rounded(radius.unwrap_or(px(height / 2.)))
+            .overflow_hidden()
+            .bg(resolved.fill.map_or(ink(track_ink.rgb, track_ink.alpha), rgb));
         let bar = match value {
             Some(value) => {
+                let done = resolved.accent.or(resolved.selected_fill);
                 let mut inner = div()
                     .h_full()
                     .w(relative(value.clamp(0., 1.)))
-                    .rounded_full();
-                inner = if resolved.has_override
-                    && let Some(override_fill) = resolved.accent.or(resolved.selected_fill)
-                {
-                    inner.bg(rgb(override_fill))
-                } else {
-                    inner.bg(ink(fill.rgb, fill.alpha))
-                };
-                if resolved.has_override && explicit_radius {
-                    inner = inner.rounded(px(resolved.radius));
+                    .rounded_full()
+                    .bg(done.map_or(ink(fill.rgb, fill.alpha), rgb));
+                if let Some(radius) = radius {
+                    inner = inner.rounded(radius);
                 }
                 track.child(inner)
             }
@@ -1659,7 +1218,7 @@ impl Kit {
                 ),
             ),
         };
-        if resolved.has_override && resolved.opacity < 1.0 {
+        if resolved.opacity < 1.0 {
             bar.opacity(resolved.opacity)
         } else {
             bar
@@ -1673,8 +1232,9 @@ impl Kit {
     /// A toast or inline banner: a raised strip with a state glyph.
     pub fn banner(&self, symbol: &str, tint: u32, text: impl Into<SharedString>) -> Div {
         let t = &self.t;
-        let resolved = self.resolve("banner", "panel", "kit.banner");
-        let explicit_radius = has_explicit_radius(&self.controls, "banner", "panel", "kit.banner");
+        let resolved = self
+            .resolve("banner", "panel", "kit.banner")
+            .with_stock_radius(t.radius.lg);
         let d = div()
             .flex()
             .flex_none()
@@ -1689,15 +1249,7 @@ impl Kit {
             .text_color(rgb(t.colors.text))
             .child(self.symbol(symbol, t.metrics.symbol_panel, Weight::Medium, tint))
             .child(text.into());
-        if resolved.has_override {
-            let mut r = resolved;
-            if !explicit_radius {
-                r.radius = t.radius.lg;
-            }
-            apply_resolved_box(d, &r)
-        } else {
-            d
-        }
+        apply_resolved_box(d, &resolved)
     }
 }
 
@@ -1746,19 +1298,6 @@ impl Kit {
         self.render_component_node(spec, state, interaction, 1)
     }
 
-    fn resolve_component_style(
-        &self,
-        class: &str,
-        surface: &str,
-        spec: &UiComponentSpec,
-    ) -> ResolvedControlStyle {
-        let mut resolved = self.resolve(class, surface, &spec.id);
-        if let Some(inline) = &spec.style {
-            merge_resolved_style(&mut resolved, inline, &self.t);
-        }
-        resolved
-    }
-
     fn render_component_node(
         &self,
         spec: &UiComponentSpec,
@@ -1772,8 +1311,11 @@ impl Kit {
             return div().into_any_element();
         }
 
-        let (class, surface) = component_class_surface(spec.kind);
-        let resolved = self.resolve_component_style(class, surface, spec);
+        let surface = if spec.kind == UiComponentKind::TabBar { "panelHeader" } else { "panel" };
+        let mut resolved = self.resolve(component_class(spec.kind).0, surface, &spec.id);
+        if let Some(inline) = &spec.style {
+            resolved.overlay(inline, &self.t);
+        }
         if resolved.hidden {
             return div().hidden().into_any_element();
         }
@@ -1794,12 +1336,6 @@ impl Kit {
         let safe_cmd = safe_component_command(spec.command.as_deref());
         let cmd_args = spec.command_args.clone();
         let el_id = SharedString::from(format!("comp-{}", spec.id));
-        let explicit_radius = spec
-            .style
-            .as_ref()
-            .is_some_and(|s| s.radius.is_some() || s.shape.is_some())
-            || has_explicit_radius(&self.controls, class, surface, &spec.id);
-
         match spec.kind {
             UiComponentKind::Row | UiComponentKind::Group => {
                 let mut d = div()
@@ -1812,13 +1348,7 @@ impl Kit {
                 for child in &spec.children {
                     d = d.child(self.render_component_node(child, state, interaction, depth + 1));
                 }
-                if !explicit_radius && resolved.has_override {
-                    let mut r = resolved;
-                    r.radius = 0.;
-                    apply_resolved_box(d, &r).into_any_element()
-                } else {
-                    apply_resolved_box(d, &resolved).into_any_element()
-                }
+                apply_resolved_box(d, &resolved.with_stock_radius(0.)).into_any_element()
             }
             UiComponentKind::Column => {
                 let mut d = div()
@@ -1830,13 +1360,7 @@ impl Kit {
                 for child in &spec.children {
                     d = d.child(self.render_component_node(child, state, interaction, depth + 1));
                 }
-                if !explicit_radius && resolved.has_override {
-                    let mut r = resolved;
-                    r.radius = 0.;
-                    apply_resolved_box(d, &r).into_any_element()
-                } else {
-                    apply_resolved_box(d, &resolved).into_any_element()
-                }
+                apply_resolved_box(d, &resolved.with_stock_radius(0.)).into_any_element()
             }
             UiComponentKind::Stack => {
                 let mut d = div().id(el_id).relative().flex().aria_label(a11y_label);
@@ -1855,11 +1379,8 @@ impl Kit {
                 for child in &spec.children {
                     d = d.child(self.render_component_node(child, state, interaction, depth + 1));
                 }
-                let mut r = resolved;
-                if !explicit_radius {
-                    r.radius = t.metrics.group_radius;
-                }
-                apply_resolved_box(d, &r).into_any_element()
+                apply_resolved_box(d, &resolved.with_stock_radius(t.metrics.group_radius))
+                    .into_any_element()
             }
             UiComponentKind::Section => {
                 let open = live_value.and_then(|v| v.as_bool()).unwrap_or(true);
@@ -1910,9 +1431,7 @@ impl Kit {
                 } else {
                     self.separator()
                 };
-                if resolved.has_override
-                    && let Some(col) = resolved.border_color.or(resolved.fill)
-                {
+                if let Some(col) = resolved.border_color.or(resolved.fill) {
                     d = d.bg(rgb(col));
                 }
                 d.into_any_element()
@@ -1936,14 +1455,9 @@ impl Kit {
                     _ => Button::Neutral,
                 };
                 let label = spec.label.clone().unwrap_or_default();
-                let mut effective = resolved;
+                let mut effective = resolved.when_selected(active);
                 if active {
-                    if effective.selected_fill.is_some() {
-                        effective.fill = effective.selected_fill;
-                    }
-                    if let Some(at) = effective.active_text_color {
-                        effective.text_color = Some(at);
-                    }
+                    effective.text_color = effective.selected_text();
                 }
                 let mut btn = self.button_with_resolved(
                     el_id,
@@ -1954,8 +1468,7 @@ impl Kit {
                     &effective,
                 );
                 if active
-                    && effective.selected_fill.is_none()
-                    && (!effective.has_override || effective.fill.is_none())
+                    && effective.fill.is_none()
                 {
                     btn = btn.bg(rgb(c.selected_fill));
                 }
@@ -1991,10 +1504,6 @@ impl Kit {
             UiComponentKind::IconButton => {
                 let active = live_value.and_then(|v| v.as_bool()).unwrap_or(false);
                 let sym = spec.icon.as_deref().unwrap_or("star");
-                let mut effective = resolved;
-                if active && effective.selected_fill.is_some() {
-                    effective.fill = effective.selected_fill;
-                }
                 let mut btn = self.icon_button_with_resolved(
                     el_id,
                     sym,
@@ -2002,10 +1511,10 @@ impl Kit {
                     spec.tooltip.clone().map(SharedString::from),
                     active,
                     None,
-                    &effective,
+                    &resolved,
                 );
                 btn = btn.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-                if effective.disabled {
+                if resolved.disabled {
                     self.disabled(btn).into_any_element()
                 } else {
                     if let Some(cmd) = safe_cmd {
@@ -2290,11 +1799,7 @@ impl Kit {
                     }
                     return track.into_any_element();
                 }
-                let seg_radius = if resolved.has_override {
-                    t.radius.nested(resolved.radius, 2.)
-                } else {
-                    t.radius.nested(m.control_radius, 2.)
-                };
+                let seg_radius = t.radius.nested(resolved.radius, 2.);
                 for opt in &spec.options {
                     if is_protected_ui_target(&opt.id).is_some() {
                         continue;
@@ -2311,10 +1816,7 @@ impl Kit {
                         .clone()
                         .or_else(|| Some(serde_json::json!(opt.id)));
                     let fg = if is_active {
-                        resolved
-                            .active_text_color
-                            .or(resolved.text_color)
-                            .unwrap_or(c.text)
+                        resolved.selected_text().unwrap_or(c.text)
                     } else {
                         resolved.text_color.unwrap_or(c.secondary)
                     };
@@ -2476,13 +1978,7 @@ impl Kit {
                         )
                     }))
                     .child(text);
-                if resolved.has_override {
-                    let mut r = resolved;
-                    if !explicit_radius {
-                        r.radius = 0.;
-                    }
-                    d = apply_resolved_box(d, &r);
-                }
+                d = apply_resolved_box(d, &resolved.with_stock_radius(0.));
                 let mut d = d.id(el_id).aria_label(a11y_label);
                 if let Some(tip) = &spec.tooltip {
                     d = d.tooltip(self.tooltip(tip.clone()));
@@ -2546,13 +2042,7 @@ impl Kit {
                     .flex_1()
                     .min_w(px(48.))
                     .child(self.progress(val));
-                if resolved.has_override {
-                    let mut r = resolved;
-                    if !explicit_radius {
-                        r.radius = m.control_radius;
-                    }
-                    d = apply_resolved_box(d, &r);
-                }
+                d = apply_resolved_box(d, &resolved.with_stock_radius(m.control_radius));
                 let mut d = d.id(el_id).aria_label(a11y_label);
                 if let Some(tip) = &spec.tooltip {
                     d = d.tooltip(self.tooltip(tip.clone()));
@@ -2563,30 +2053,33 @@ impl Kit {
     }
 }
 
-fn component_class_surface(kind: UiComponentKind) -> (&'static str, &'static str) {
+/// The style class a component of this kind answers to, drawn in a panel and
+/// as an AppKit control in the toolbar. The two differ for containers and
+/// toggles, and saved styles count on it.
+pub(crate) fn component_class(kind: UiComponentKind) -> (&'static str, &'static str) {
     match kind {
         UiComponentKind::Row
         | UiComponentKind::Column
         | UiComponentKind::Stack
-        | UiComponentKind::Group
-        | UiComponentKind::Divider
-        | UiComponentKind::Spacer => ("", "panel"),
-        UiComponentKind::Card => ("card", "panel"),
-        UiComponentKind::Section => ("disclosure", "panel"),
-        UiComponentKind::Button | UiComponentKind::Toggle => ("button", "panel"),
-        UiComponentKind::IconButton => ("iconButton", "panel"),
-        UiComponentKind::Segmented => ("segmented", "panel"),
-        UiComponentKind::Switch => ("switch", "panel"),
-        UiComponentKind::Checkbox => ("checkbox", "panel"),
-        UiComponentKind::Slider => ("slider", "panel"),
-        UiComponentKind::Input => ("input", "panel"),
-        UiComponentKind::Select => ("select", "panel"),
-        UiComponentKind::MenuButton => ("menuButton", "panel"),
-        UiComponentKind::TabBar => ("tabBar", "panelHeader"),
-        UiComponentKind::Label => ("label", "panel"),
-        UiComponentKind::Badge => ("badge", "panel"),
-        UiComponentKind::Icon => ("icon", "panel"),
-        UiComponentKind::Progress => ("progress", "panel"),
+        | UiComponentKind::Group => ("", "card"),
+        UiComponentKind::Divider | UiComponentKind::Spacer => ("", ""),
+        UiComponentKind::Card => ("card", "card"),
+        UiComponentKind::Section => ("disclosure", "card"),
+        UiComponentKind::Button => ("button", "button"),
+        UiComponentKind::Toggle => ("button", "toggle"),
+        UiComponentKind::IconButton => ("iconButton", "iconButton"),
+        UiComponentKind::Segmented => ("segmented", "segmented"),
+        UiComponentKind::Switch => ("switch", "switch"),
+        UiComponentKind::Checkbox => ("checkbox", "checkbox"),
+        UiComponentKind::Slider => ("slider", "slider"),
+        UiComponentKind::Input => ("input", "input"),
+        UiComponentKind::Select => ("select", "select"),
+        UiComponentKind::MenuButton => ("menuButton", "menuButton"),
+        UiComponentKind::TabBar => ("tabBar", "tabBar"),
+        UiComponentKind::Label => ("label", "label"),
+        UiComponentKind::Badge => ("badge", "badge"),
+        UiComponentKind::Icon => ("icon", "icon"),
+        UiComponentKind::Progress => ("progress", ""),
     }
 }
 
@@ -2839,12 +2332,10 @@ struct Tip {
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let t = &self.tokens;
-        let resolved = if self.controls.is_empty() {
-            ResolvedControlStyle::unmodified(t)
-        } else {
-            self.controls.resolve(t, "popover", "popover", "kit.tooltip")
-        };
-        let explicit_radius = has_explicit_radius(&self.controls, "popover", "popover", "kit.tooltip");
+        let resolved = self
+            .controls
+            .resolve(t, "popover", "popover", "kit.tooltip")
+            .with_stock_radius(t.radius.sm);
         let bubble = div()
             .px(px(t.space.md))
             .py(px(t.space.xs))
@@ -2855,15 +2346,7 @@ impl Render for Tip {
             .text_color(rgb(t.colors.text))
             .font_family(pm_design::TEXT_FONT)
             .child(self.text.clone());
-        let bubble = if resolved.has_override {
-            let mut r = resolved;
-            if !explicit_radius {
-                r.radius = t.radius.sm;
-            }
-            apply_resolved_box(bubble, &r)
-        } else {
-            bubble
-        };
+        let bubble = apply_resolved_box(bubble, &resolved);
         // GPUI anchors a tooltip at the pointer: sit just below it.
         div().pt(px(t.space.md)).pl(px(t.space.xs)).child(bubble)
     }

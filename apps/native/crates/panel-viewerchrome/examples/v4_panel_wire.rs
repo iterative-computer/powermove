@@ -15,7 +15,7 @@ fn main() {
         match surface.apply_json(&line.expect("stdin")) {
             Ok(wire) => {
                 let appearances = [Scheme::Light, Scheme::Dark].map(|scheme| {
-                    let panel = Panel::prepare(Arc::new(surface.clone()), &Tokens::new(scheme, Accessibility::default()), &Layout::new(), None, false);
+                    let panel = Panel::prepare(Arc::new(surface.clone()), &Tokens::new(scheme, Accessibility::default()), &Layout::new(), None);
                     let ax = panel.accessibility.nodes.iter().map(|(id, node)| json!({
                         "id": id.0, "role": format!("{:?}", node.role()),
                         "label": node.label(), "value": node.value(), "disabled": node.is_disabled(),

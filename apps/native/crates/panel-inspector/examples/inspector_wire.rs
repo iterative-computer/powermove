@@ -141,7 +141,6 @@ fn main() {
                 &tokens,
                 &Layout::new(),
                 None,
-                false,
             );
             let accessibility = panel.accessibility.nodes.iter().map(|(id, node)| json!({
                 "id": id.0, "role": format!("{:?}",node.role()), "label":node.label(), "value":node.value(),

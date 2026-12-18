@@ -2982,7 +2982,7 @@ impl WelcomeView {
         }
         let first = self.sheet_height == 0.;
         self.sheet_height = height;
-        let Some(ns) = crate::settings_window::gpui_view(window).and_then(|v| v.window()) else {
+        let Some(ns) = crate::appkit::ns_window(window) else {
             return;
         };
         let animate = !first && !self.tokens.accessibility.reduce_motion;
@@ -4568,18 +4568,8 @@ pub fn open_welcome(
 /// and in light mode they drew dark text on it (owner's friend, launch night).
 #[cfg(target_os = "macos")]
 fn dark_appkit(window: &Window) {
-    use objc2_app_kit::{
-        NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSView,
-    };
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
-    let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
-    if let Some(window) = view.window() {
+    use objc2_app_kit::{NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua};
+    if let Some(window) = crate::appkit::ns_window(window) {
         window.setAppearance(
             NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref(),
         );

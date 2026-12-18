@@ -1,0 +1,18 @@
+{
+  "controls": {
+    "style": {
+      "material": "flat",
+      "shape": "rounded",
+      "radius": 3,
+      "fill": "#282828",
+      "hoverFill": "#3A3A3A",
+      "activeFill": "#4772B3",
+      "selectedFill": "#4772B3",
+      "textColor": "#E6E6E6",
+      "activeTextColor": "#FFFFFF",
+      "borderColor": "#3D3D3D",
+      "borderWidth": 1,
+      "shadow": false
+    }
+  }
+}

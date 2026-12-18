@@ -357,9 +357,8 @@ impl Frame {
     }
 }
 
-/// v1.2.0's scene: duration in seconds and 1920 × 1080 stage.
+/// v1.2.0's scene, in seconds, on its 1920 × 1080 stage.
 pub const ANIMATION_SECONDS: f64 = 9.766666666666667;
-const STAGE: [f64; 2] = [1920., 1080.];
 
 /// The Powermove mark: anchors with incoming and outgoing tangents, centred.
 pub const MARK: [[f64; 6]; 12] = [
@@ -489,17 +488,6 @@ pub fn mark_at(t: f64) -> Option<MarkState> {
         }
     })
 }
-/// Stage to window: scaled to fit, centred and clipped by the content area.
-pub fn fit_stage(window: [f64; 2]) -> (f64, [f64; 2]) {
-    let scale = (window[0] / STAGE[0]).min(window[1] / STAGE[1]);
-    (
-        scale,
-        [
-            (window[0] - STAGE[0] * scale) / 2.,
-            (window[1] - STAGE[1] * scale) / 2.,
-        ],
-    )
-}
 
 #[cfg(test)]
 mod tests {
@@ -533,13 +521,6 @@ mod tests {
             last = scale;
         }
         assert!((last - 1.67152).abs() < 1e-3);
-    }
-    #[test]
-    fn the_stage_fits_the_window_and_stays_centred() {
-        let (scale, origin) = fit_stage([900., 640.]);
-        assert!((scale - 900. / 1920.).abs() < 1e-9);
-        assert_eq!(origin[0], 0.);
-        assert!((origin[1] - (640. - 1080. * scale) / 2.).abs() < 1e-9);
     }
     #[test]
     fn return_never_activates_a_disabled_default() {

@@ -322,7 +322,6 @@ fn authored_effect_controls_mount_and_follow_kernel_selection() {
         &pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
         &Default::default(),
         None,
-        false,
     );
     assert!(
         prepared
@@ -362,8 +361,7 @@ fn status_bar_shell_facts_and_generation_health() {
     let kit = pm_surface::kit::Panel::prepare(
         initial.surface.clone(),
         &pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
-        &Default::default(), None, false,
-    );
+        &Default::default(), None);
     assert!(kit.diagnostics.is_empty(), "{:?}", kit.diagnostics);
     for (id, kind) in [
         ("status-workspace", "workspace"),
@@ -441,7 +439,6 @@ fn every_authored_entry_mounts_and_publishes_an_accessible_native_tree() {
             &pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
             &Default::default(),
             None,
-            false,
         );
         assert!(kit.accessibility.nodes.len() > 1, "{} missing AX", p.panel);
         assert!(

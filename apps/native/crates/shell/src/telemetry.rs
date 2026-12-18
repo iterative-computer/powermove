@@ -10,16 +10,8 @@ fn registry_id(name: &str) -> Option<&'static str> {
     static IDS: OnceLock<HashSet<&'static str>> = OnceLock::new();
     IDS.get_or_init(|| {
         let keymap = crate::keyboard::shipped().into_iter().map(|b| b.command);
-        let menu = crate::menu::equivalents().into_iter().map(|e| e.command);
+        let menu = crate::menu::equivalents().iter().map(|e| e.command.to_owned());
         let fixed = [
-            "toolSelect",
-            "toolHand",
-            "toolZoom",
-            "toolRotate",
-            "toolAnchor",
-            "toolShape",
-            "toolPen",
-            "toolText",
             "agent.undoTurn",
             "agent.pause",
             "agent.stop",

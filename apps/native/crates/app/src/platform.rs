@@ -1315,18 +1315,6 @@ pub fn export_destination_in(
     rx
 }
 
-/// The AppKit window behind a GPUI window (a panel's own window, for sheets).
-pub fn ns_window(window: &gpui::Window) -> Option<Retained<NSWindow>> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
-    else {
-        return None;
-    };
-    let view: Retained<objc2_app_kit::NSView> =
-        unsafe { Retained::retain(handle.ns_view.as_ptr().cast())? };
-    view.window()
-}
-
 #[cfg(test)]
 mod signal_tests {
     #[test]

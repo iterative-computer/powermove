@@ -76,7 +76,7 @@ fn patch(s: &mut Surface, p: Value) {
 }
 fn check_component(kind: Component, expected_role: Role, widget: Widget) {
     let s = surface(kind);
-    let panel = Panel::prepare(Arc::new(s), &tokens(), &Layout::new(), Some(1), false);
+    let panel = Panel::prepare(Arc::new(s), &tokens(), &Layout::new(), Some(1));
     assert!(panel.diagnostics.is_empty(), "{:?}", panel.diagnostics);
     assert_eq!(panel.components[&1].widget, widget);
     let node = &panel
@@ -148,7 +148,7 @@ fn all_accessibility_variants_resolve_from_tokens() {
                         },
                     );
                     for &kind in Component::ALL {
-                        let r = Recipe::new(kind, &t, true);
+                        let r = Recipe::new(kind, &t);
                         assert_eq!(r.hit, t.metrics.hit);
                         assert_eq!(r.border, t.metrics.border);
                         assert_eq!(r.border_color, t.colors.separator);
@@ -156,7 +156,7 @@ fn all_accessibility_variants_resolve_from_tokens() {
                         assert_eq!(r.focus, t.colors.focus);
                         assert_eq!(r.selected_fill, t.colors.selected_fill);
                         assert_eq!(r.selected_segment, t.colors.floating);
-                        assert_eq!(r.material, t.material(kind.surface(), true));
+                        assert_eq!(r.material, t.material(kind.surface()));
                         if transparency {
                             assert_eq!(r.material, Material::Solid);
                         }
@@ -180,22 +180,22 @@ fn inspector_numbers_and_sheet_content_follow_the_spec() {
     t.apply_patch([("metrics.value_column", 144.), ("metrics.field", 26.)])
         .unwrap();
     assert_eq!(
-        Recipe::new(Component::InspectorRow, &t, false).value_column,
+        Recipe::new(Component::InspectorRow, &t).value_column,
         Some(144.)
     );
-    let r = Recipe::new(Component::NumberField, &t, false);
+    let r = Recipe::new(Component::NumberField, &t);
     assert_eq!(r.visual_height, Some(26.));
     assert!(r.tabular_figures && r.units_follow_value && r.values_left_aligned);
     assert_eq!(
-        Recipe::new(Component::SheetAnchor, &t, true).background,
+        Recipe::new(Component::SheetAnchor, &t).background,
         t.colors.panel
     );
     assert_eq!(
-        Recipe::new(Component::PopoverAnchor, &t, true).background,
+        Recipe::new(Component::PopoverAnchor, &t).background,
         t.colors.floating
     );
     assert_eq!(
-        Recipe::new(Component::ListItem, &t, true).material,
+        Recipe::new(Component::ListItem, &t).material,
         Material::Solid
     );
 }
@@ -646,24 +646,24 @@ fn accessibility_popups_use_authored_choice_labels_and_toolbar_sheet_states() {
 #[test]
 fn design_review_shapes_follow_the_panel_specs() {
     let t = tokens();
-    let seg = Recipe::new(Component::SegmentedControl, &t, false);
+    let seg = Recipe::new(Component::SegmentedControl, &t);
     assert_eq!(
         seg.track_padding,
         Some(t.metrics.control_radius - t.metrics.inner_radius)
     );
-    let well = Recipe::new(Component::ColourWell, &t, false);
+    let well = Recipe::new(Component::ColourWell, &t);
     assert_eq!(well.visual_height, Some(t.metrics.field));
     assert_eq!(well.radius, Some(t.metrics.control_radius));
     let row_radius = (t.metrics.panel_radius - t.metrics.gap).max(t.radius.sm);
     for component in [Component::ListItem, Component::TreeItem] {
-        assert_eq!(Recipe::new(component, &t, false).radius, Some(row_radius));
+        assert_eq!(Recipe::new(component, &t).radius, Some(row_radius));
     }
     assert_eq!(
-        Recipe::new(Component::Toggle, &t, false).widget,
+        Recipe::new(Component::Toggle, &t).widget,
         Widget::Checkbox
     );
     assert_eq!(
-        Recipe::new(Component::PopUpButton, &t, false).visual_height,
+        Recipe::new(Component::PopUpButton, &t).visual_height,
         Some(t.metrics.control)
     );
     assert_eq!(pm_surface::kit::spoken_unit("%"), "percent");

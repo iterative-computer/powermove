@@ -840,20 +840,6 @@ impl Picker {
         });
     }
 
-    /// Lights the first row whose label starts with `typed` (a menu with no
-    /// search field). True if one does.
-    pub fn type_ahead(&mut self, typed: &str) -> bool {
-        let typed = typed.to_lowercase();
-        let found = self.rows().iter().position(|row| {
-            matches!(row, PickerRow::Choice(i)
-                if self.choices[*i].label.to_lowercase().starts_with(&typed))
-        });
-        if found.is_some() {
-            self.keyed = found;
-            self.hover = None;
-        }
-        found.is_some()
-    }
     pub fn navigate(&mut self, key: &str) -> Option<String> {
         if let Some(menu) = self.submenu {
             if matches!(key, "left" | "escape") {

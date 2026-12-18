@@ -93,6 +93,26 @@ pub const VALID_CONTROL_PRESETS: &[&str] = &[
     "capcut",
 ];
 
+/// What a preset's style covers unless its file lists targets.
+const PRESET_TARGETS: [&str; 16] = [
+    "toolbar.*",
+    "glass.*",
+    "surface:panelHeader",
+    "surface:statusBar",
+    "surface:inspector",
+    "surface:timeline",
+    "surface:floating",
+    "surface:popover",
+    "surface:webkit",
+    "class:button",
+    "class:segmented",
+    "class:tab",
+    "class:input",
+    "class:select",
+    "class:popover",
+    "class:menu",
+];
+
 /// Valid target prefixes for mounting sanctioned [`UiComponentSpec`] trees.
 pub const VALID_MOUNT_PREFIXES: &[&str] = &[
     "toolbar.",
@@ -420,6 +440,23 @@ pub struct ControlStyle {
     pub disabled: Option<bool>,
 }
 
+/// Copies what `$from` sets over `$to`: the options a style and a resolved
+/// style both keep as options, and the ones named in the brackets.
+macro_rules! take_set {
+    ($to:expr, $from:expr, [$($own:ident)*]) => {
+        take_set!(@ $to, $from, $($own)*
+            fill hover_fill active_fill selected_fill disabled_fill
+            text_color active_text_color muted_text_color border_color accent
+            glass_tint glass_opacity shadow
+            height padding_x padding_y gap font_size font_weight variant)
+    };
+    (@ $to:expr, $from:expr, $($field:ident)*) => {$(
+        if $from.$field.is_some() {
+            $to.$field.clone_from(&$from.$field);
+        }
+    )*};
+}
+
 fn check_range(name: &str, value: Option<f32>, min: f32, max: f32) -> Result<(), String> {
     if let Some(v) = value
         && !(v.is_finite() && (min..=max).contains(&v))
@@ -445,33 +482,7 @@ fn check_color(name: &str, value: Option<u32>) -> Result<(), String> {
 impl ControlStyle {
     /// Returns `true` when every field in this style patch is `None`.
     pub fn is_empty(&self) -> bool {
-        self.material.is_none()
-            && self.shape.is_none()
-            && self.radius.is_none()
-            && self.fill.is_none()
-            && self.hover_fill.is_none()
-            && self.active_fill.is_none()
-            && self.selected_fill.is_none()
-            && self.disabled_fill.is_none()
-            && self.text_color.is_none()
-            && self.active_text_color.is_none()
-            && self.muted_text_color.is_none()
-            && self.border_color.is_none()
-            && self.border_width.is_none()
-            && self.accent.is_none()
-            && self.glass_tint.is_none()
-            && self.glass_opacity.is_none()
-            && self.opacity.is_none()
-            && self.shadow.is_none()
-            && self.height.is_none()
-            && self.padding_x.is_none()
-            && self.padding_y.is_none()
-            && self.gap.is_none()
-            && self.font_size.is_none()
-            && self.font_weight.is_none()
-            && self.variant.is_none()
-            && self.hidden.is_none()
-            && self.disabled.is_none()
+        *self == Self::default()
     }
 
     /// Validates numeric ranges, color bounds, and variant strings.
@@ -518,87 +529,7 @@ impl ControlStyle {
 
     /// Merges non-`None` fields from `patch` into `self`.
     pub fn merge_from(&mut self, patch: &ControlStyle) {
-        if patch.material.is_some() {
-            self.material = patch.material;
-        }
-        if patch.shape.is_some() {
-            self.shape = patch.shape;
-        }
-        if patch.radius.is_some() {
-            self.radius = patch.radius;
-        }
-        if patch.fill.is_some() {
-            self.fill = patch.fill;
-        }
-        if patch.hover_fill.is_some() {
-            self.hover_fill = patch.hover_fill;
-        }
-        if patch.active_fill.is_some() {
-            self.active_fill = patch.active_fill;
-        }
-        if patch.selected_fill.is_some() {
-            self.selected_fill = patch.selected_fill;
-        }
-        if patch.disabled_fill.is_some() {
-            self.disabled_fill = patch.disabled_fill;
-        }
-        if patch.text_color.is_some() {
-            self.text_color = patch.text_color;
-        }
-        if patch.active_text_color.is_some() {
-            self.active_text_color = patch.active_text_color;
-        }
-        if patch.muted_text_color.is_some() {
-            self.muted_text_color = patch.muted_text_color;
-        }
-        if patch.border_color.is_some() {
-            self.border_color = patch.border_color;
-        }
-        if patch.border_width.is_some() {
-            self.border_width = patch.border_width;
-        }
-        if patch.accent.is_some() {
-            self.accent = patch.accent;
-        }
-        if patch.glass_tint.is_some() {
-            self.glass_tint = patch.glass_tint;
-        }
-        if patch.glass_opacity.is_some() {
-            self.glass_opacity = patch.glass_opacity;
-        }
-        if patch.opacity.is_some() {
-            self.opacity = patch.opacity;
-        }
-        if patch.shadow.is_some() {
-            self.shadow = patch.shadow;
-        }
-        if patch.height.is_some() {
-            self.height = patch.height;
-        }
-        if patch.padding_x.is_some() {
-            self.padding_x = patch.padding_x;
-        }
-        if patch.padding_y.is_some() {
-            self.padding_y = patch.padding_y;
-        }
-        if patch.gap.is_some() {
-            self.gap = patch.gap;
-        }
-        if patch.font_size.is_some() {
-            self.font_size = patch.font_size;
-        }
-        if patch.font_weight.is_some() {
-            self.font_weight = patch.font_weight;
-        }
-        if patch.variant.is_some() {
-            self.variant = patch.variant.clone();
-        }
-        if patch.hidden.is_some() {
-            self.hidden = patch.hidden;
-        }
-        if patch.disabled.is_some() {
-            self.disabled = patch.disabled;
-        }
+        take_set!(self, patch, [material shape radius border_width opacity hidden disabled]);
     }
 
     /// Parses and validates a [`ControlStyle`] from JSON, rejecting unknown fields
@@ -1093,6 +1024,10 @@ pub struct ResolvedControlStyle {
     pub material: ControlMaterial,
     pub shape: ControlShape,
     pub radius: f32,
+    /// `radius` comes from a style that sets a radius or a shape; otherwise it
+    /// is the stock one and a control with a corner of its own keeps that.
+    #[serde(skip)]
+    pub explicit_radius: bool,
     #[serde(with = "opt_hex_color")]
     pub fill: Option<u32>,
     #[serde(with = "opt_hex_color")]
@@ -1141,6 +1076,7 @@ impl ResolvedControlStyle {
             material: ControlMaterial::Auto,
             shape: ControlShape::Auto,
             radius: tokens.metrics.control_radius,
+            explicit_radius: false,
             fill: None,
             hover_fill: None,
             active_fill: None,
@@ -1168,6 +1104,109 @@ impl ResolvedControlStyle {
             reduce_motion: tokens.accessibility.reduce_motion,
             reduce_transparency: tokens.accessibility.reduce_transparency,
             increase_contrast: tokens.accessibility.increase_contrast,
+        }
+    }
+
+    /// Lays `patch` over this style: what it sets wins, the rest stays.
+    pub fn overlay(&mut self, patch: &ControlStyle, tokens: &Tokens) {
+        if patch.is_empty() {
+            return;
+        }
+        self.has_override = true;
+        take_set!(self, patch, []);
+        if let Some(material) = patch.material {
+            self.material =
+                material.resolve_with_accessibility(tokens.accessibility.reduce_transparency);
+        }
+        if let Some(shape) = patch.shape {
+            self.shape = shape;
+            self.radius = match shape {
+                ControlShape::Square => 0.0,
+                ControlShape::Capsule | ControlShape::Pill => {
+                    self.height.unwrap_or(tokens.metrics.control) * 0.5
+                }
+                ControlShape::Rounded | ControlShape::Auto => tokens.metrics.control_radius,
+            };
+        }
+        self.radius = patch.radius.unwrap_or(self.radius);
+        self.explicit_radius |= patch.shape.is_some() || patch.radius.is_some();
+        let hairline = tokens.metrics.border.max(1.0);
+        if let Some(width) = patch.border_width {
+            self.border_width = if tokens.accessibility.increase_contrast {
+                width.max(hairline)
+            } else {
+                width
+            };
+        } else if patch.border_color.is_some() && self.border_width <= 0.0 {
+            self.border_width = hairline;
+        }
+        self.opacity = patch.opacity.unwrap_or(self.opacity);
+        self.hidden = patch.hidden.unwrap_or(self.hidden);
+        self.disabled = patch.disabled.unwrap_or(self.disabled);
+    }
+
+    /// This style with the corner a control has when no style sets one.
+    pub fn with_stock_radius(mut self, radius: f32) -> Self {
+        if !self.explicit_radius {
+            self.radius = radius;
+        }
+        self
+    }
+
+    /// The style's radius, or `stock` for a control no style touches.
+    pub fn radius_or(&self, stock: f32) -> f32 {
+        if self.has_override { self.radius } else { stock }
+    }
+
+    /// The fill of a flat control, `stock` without one; none when its
+    /// material is transparent.
+    pub fn flat_fill(&self, stock: Option<u32>) -> Option<u32> {
+        self.fill.or(stock).filter(|_| self.material != ControlMaterial::Transparent)
+    }
+
+    /// This style with the selected fill as its fill while `selected`.
+    pub fn when_selected(mut self, selected: bool) -> Self {
+        if selected {
+            self.fill = self.selected_fill.or(self.fill);
+        }
+        self
+    }
+
+    /// The text colour of the control as it stands, enabled or not.
+    pub fn text(&self) -> Option<u32> {
+        if self.disabled { self.quiet_text() } else { self.text_color }
+    }
+
+    /// The text colour of a selected control.
+    pub fn selected_text(&self) -> Option<u32> {
+        self.active_text_color.or(self.text_color)
+    }
+
+    /// The text colour of a control's quieter parts.
+    pub fn quiet_text(&self) -> Option<u32> {
+        self.muted_text_color.or(self.text_color)
+    }
+
+    /// The colour and alpha to paint under the control: `fill`, or on glass
+    /// without one the glass tint, `glass` strong unless the style says.
+    pub fn ground(&self, fill: Option<u32>, glass: f32) -> Option<(u32, f32)> {
+        let is_glass = self.material.is_glass();
+        match (fill, self.glass_tint) {
+            (Some(fill), _) => Some((fill, self.glass_opacity.filter(|_| is_glass).unwrap_or(1.))),
+            (None, Some(tint)) if is_glass => Some((tint, self.glass_opacity.unwrap_or(glass))),
+            _ => None,
+        }
+    }
+
+    /// The border to draw, no thinner than `least`: a colour without a width
+    /// is a point wide, a width without a colour takes the control's own.
+    pub fn border(&self, least: f32) -> Option<(f32, Option<u32>)> {
+        match self.border_color {
+            Some(color) if self.border_width > 0.0 => {
+                Some((self.border_width.max(least), Some(color)))
+            }
+            Some(color) => Some((1.0, Some(color))),
+            None => (self.border_width > 0.0).then_some((self.border_width, None)),
         }
     }
 
@@ -1445,215 +1484,64 @@ impl ControlStyleRegistry {
         }
     }
 
-    fn with_flat_preset_targets(
-        &self,
-        style: ControlStyle,
-        extra: &[(&str, ControlStyle)],
-    ) -> Result<Self, String> {
-        let mut next = Self {
-            components: self.components.clone(),
-            ..Self::default()
-        };
-        for target in [
-            "toolbar.*",
-            "glass.*",
-            "surface:panelHeader",
-            "surface:statusBar",
-            "surface:inspector",
-            "surface:timeline",
-            "surface:floating",
-            "surface:popover",
-            "surface:webkit",
-            "class:button",
-            "class:segmented",
-            "class:tab",
-            "class:input",
-            "class:select",
-            "class:popover",
-            "class:menu",
-        ] {
-            next.set(target, style.clone())?;
-        }
-        for (target, patch) in extra {
-            next.set(target, patch.clone())?;
-        }
-        next.validate()?;
-        Ok(next)
-    }
-
-    /// Atomically applies a built-in control style preset: `"default"`,
-    /// `"after-effects"`, `"flat-square"`, `"liquid-glass"`, `"davinci-resolve"`,
-    /// `"premiere-pro"`, `"blender"`, or `"capcut"`.
+    /// Puts on a built-in style by name ([`VALID_CONTROL_PRESETS`]), all of it
+    /// or none; mounted components stay.
     pub fn apply_preset(&mut self, name: &str) -> Result<(), String> {
-        match name.trim() {
+        #[derive(Deserialize)]
+        struct Styles {
+            style: ControlStyle,
+            /// Where `style` goes, when not on every control ([`PRESET_TARGETS`]).
+            targets: Option<Vec<String>>,
+            /// What else the preset styles, each its own way.
+            #[serde(default)]
+            also: BTreeMap<String, ControlStyle>,
+        }
+        let id = match name.trim() {
             "default" | "powermove" => {
                 *self = Self::default();
-                Ok(())
+                return Ok(());
             }
-            "after-effects" | "flat-square" => {
-                let ae_style = ControlStyle {
-                    material: Some(ControlMaterial::Flat),
-                    shape: Some(ControlShape::Square),
-                    radius: Some(2.0),
-                    fill: Some(0x232323),
-                    hover_fill: Some(0x2F2F2F),
-                    active_fill: Some(0x2D8CEB),
-                    selected_fill: Some(0x2D8CEB),
-                    text_color: Some(0xD4D4D4),
-                    active_text_color: Some(0xFFFFFF),
-                    border_color: Some(0x383838),
-                    border_width: Some(1.0),
-                    shadow: Some(false),
-                    ..ControlStyle::default()
-                };
-                *self = self.with_flat_preset_targets(ae_style, &[])?;
-                Ok(())
-            }
-            "davinci-resolve" => {
-                let resolve_style = ControlStyle {
-                    material: Some(ControlMaterial::Flat),
-                    shape: Some(ControlShape::Square),
-                    radius: Some(2.0),
-                    fill: Some(0x1F1F23),
-                    hover_fill: Some(0x2C2C32),
-                    active_fill: Some(0xE05252),
-                    selected_fill: Some(0xE05252),
-                    text_color: Some(0xD0D0D6),
-                    active_text_color: Some(0xFFFFFF),
-                    border_color: Some(0x34343B),
-                    border_width: Some(1.0),
-                    shadow: Some(false),
-                    ..ControlStyle::default()
-                };
-                let timeline_mode = ControlStyle {
-                    variant: Some("underline".into()),
-                    accent: Some(0xE05252),
-                    fill: Some(0x18181B),
-                    selected_fill: Some(0x26262C),
-                    ..ControlStyle::default()
-                };
-                *self = self.with_flat_preset_targets(
-                    resolve_style,
-                    &[("timeline:mode", timeline_mode)],
-                )?;
-                Ok(())
-            }
-            "premiere-pro" => {
-                let premiere_style = ControlStyle {
-                    material: Some(ControlMaterial::Flat),
-                    shape: Some(ControlShape::Square),
-                    radius: Some(2.0),
-                    fill: Some(0x202020),
-                    hover_fill: Some(0x2E2E2E),
-                    active_fill: Some(0x2D8CEB),
-                    selected_fill: Some(0x2D8CEB),
-                    text_color: Some(0xD4D4D4),
-                    active_text_color: Some(0xFFFFFF),
-                    border_color: Some(0x383838),
-                    border_width: Some(1.0),
-                    shadow: Some(false),
-                    ..ControlStyle::default()
-                };
-                *self = self.with_flat_preset_targets(premiere_style, &[])?;
-                Ok(())
-            }
-            "final-cut-pro" | "fcp" | "fcpx" => {
-                let fcp_style = ControlStyle {
-                    material: Some(ControlMaterial::Flat),
-                    shape: Some(ControlShape::Rounded),
-                    radius: Some(4.0),
-                    fill: Some(0x2A2A2D),
-                    hover_fill: Some(0x38383C),
-                    active_fill: Some(0x0A84FF),
-                    selected_fill: Some(0x0A84FF),
-                    text_color: Some(0xE0E0E5),
-                    active_text_color: Some(0xFFFFFF),
-                    border_color: Some(0x3A3A3D),
-                    border_width: Some(1.0),
-                    shadow: Some(false),
-                    ..ControlStyle::default()
-                };
-                let fcp_timeline_strip = ControlStyle {
-                    material: Some(ControlMaterial::Flat),
-                    radius: Some(4.0),
-                    fill: None,
-                    border_color: Some(0x1C1C1F),
-                    border_width: Some(1.0),
-                    shadow: Some(false),
-                    ..ControlStyle::default()
-                };
-                *self = self.with_flat_preset_targets(
-                    fcp_style,
-                    &[("glass.timelineStrip", fcp_timeline_strip)],
-                )?;
-                Ok(())
-            }
-            "blender" => {
-                let blender_style = ControlStyle {
-                    material: Some(ControlMaterial::Flat),
-                    shape: Some(ControlShape::Rounded),
-                    radius: Some(3.0),
-                    fill: Some(0x282828),
-                    hover_fill: Some(0x3A3A3A),
-                    active_fill: Some(0x4772B3),
-                    selected_fill: Some(0x4772B3),
-                    text_color: Some(0xE6E6E6),
-                    active_text_color: Some(0xFFFFFF),
-                    border_color: Some(0x3D3D3D),
-                    border_width: Some(1.0),
-                    shadow: Some(false),
-                    ..ControlStyle::default()
-                };
-                *self = self.with_flat_preset_targets(blender_style, &[])?;
-                Ok(())
-            }
-            "capcut" => {
-                let capcut_style = ControlStyle {
-                    material: Some(ControlMaterial::Flat),
-                    shape: Some(ControlShape::Rounded),
-                    radius: Some(8.0),
-                    fill: Some(0x1E1E22),
-                    hover_fill: Some(0x2B2B31),
-                    active_fill: Some(0x00D4C8),
-                    selected_fill: Some(0x00D4C8),
-                    text_color: Some(0xF0F0F4),
-                    active_text_color: Some(0x0D0D10),
-                    border_color: Some(0x32323A),
-                    border_width: Some(1.0),
-                    shadow: Some(false),
-                    ..ControlStyle::default()
-                };
-                *self = self.with_flat_preset_targets(capcut_style, &[])?;
-                Ok(())
-            }
-            "liquid-glass" => {
-                let mut next = Self {
-                    components: self.components.clone(),
-                    ..Self::default()
-                };
-                let glass_style = ControlStyle {
-                    material: Some(ControlMaterial::LiquidGlass),
-                    shape: Some(ControlShape::Capsule),
-                    shadow: Some(true),
-                    ..ControlStyle::default()
-                };
-                for target in [
-                    "toolbar.*",
-                    "glass.*",
-                    "surface:popover",
-                    "surface:floating",
-                ] {
-                    next.set(target, glass_style.clone())?;
-                }
-                next.validate()?;
-                *self = next;
-                Ok(())
-            }
-            other => Err(format!(
-                "Unknown control style preset {other:?}; valid presets: {}",
+            "flat-square" => "after-effects",
+            name => crate::presets::canonical(name),
+        };
+        let styles: Styles = crate::presets::section(id, "controls").ok_or_else(|| {
+            format!(
+                "Unknown control style preset {id:?}; valid presets: {}",
                 VALID_CONTROL_PRESETS.join(", ")
-            )),
+            )
+        })?;
+        let targets =
+            styles.targets.unwrap_or_else(|| PRESET_TARGETS.map(str::to_owned).to_vec());
+        let mut next = Self { components: self.components.clone(), ..Self::default() };
+        for target in &targets {
+            next.set(target, styles.style.clone())?;
         }
+        for (target, style) in styles.also {
+            next.set(&target, style)?;
+        }
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// [`resolve`](Self::resolve) for a control several ids name: the first
+    /// of `ids` with a style of its own, else `fallback`. A radius set for
+    /// any of them counts as set.
+    pub fn resolve_first(
+        &self,
+        tokens: &Tokens,
+        class: &str,
+        surface: &str,
+        ids: &[&str],
+        fallback: &str,
+    ) -> ResolvedControlStyle {
+        let id = ids.iter().copied().find(|id| self.controls.contains_key(*id));
+        let mut resolved = self.resolve(tokens, class, surface, id.unwrap_or(fallback));
+        if resolved.has_override {
+            resolved.explicit_radius |=
+                ids.iter().any(|id| self.resolve(tokens, class, surface, id).explicit_radius);
+        }
+        resolved
     }
 
     /// Resolves the final style for `(class, surface, id)` under `tokens`.
@@ -1667,7 +1555,8 @@ impl ControlStyleRegistry {
         surface: &str,
         id: &str,
     ) -> ResolvedControlStyle {
-        if is_protected_ui_target(id).is_some()
+        if self.is_empty()
+            || is_protected_ui_target(id).is_some()
             || is_protected_ui_target(surface).is_some()
             || is_protected_ui_target(class).is_some()
         {
@@ -1675,46 +1564,23 @@ impl ControlStyleRegistry {
         }
 
         let mut merged = ControlStyle::default();
-        let mut has_override = false;
-
-        if !self.global.is_empty() {
-            merged.merge_from(&self.global);
-            has_override = true;
+        merged.merge_from(&self.global);
+        for layer in [self.classes.get(class), self.surfaces.get(surface)].into_iter().flatten() {
+            merged.merge_from(layer);
         }
-        if !class.is_empty()
-            && let Some(style) = self.classes.get(class)
-            && !style.is_empty()
-        {
-            merged.merge_from(style);
-            has_override = true;
-        }
-        if !surface.is_empty()
-            && let Some(style) = self.surfaces.get(surface)
-            && !style.is_empty()
-        {
-            merged.merge_from(style);
-            has_override = true;
-        }
-
         if !id.is_empty() {
-            let mut glob_matches: Vec<(&str, &ControlStyle)> = self
+            let mut globs: Vec<(&str, &ControlStyle)> = self
                 .controls
                 .iter()
-                .filter_map(|(pattern, style)| {
-                    let prefix = pattern.strip_suffix('*')?;
-                    if !style.is_empty() && id.starts_with(prefix) {
-                        Some((pattern.as_str(), style))
-                    } else {
-                        None
-                    }
+                .filter(|(pattern, _)| {
+                    pattern.strip_suffix('*').is_some_and(|prefix| id.starts_with(prefix))
                 })
+                .map(|(pattern, style)| (pattern.as_str(), style))
                 .collect();
-            glob_matches.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
-            for (_, style) in glob_matches {
+            globs.sort_by_key(|(pattern, _)| (pattern.len(), *pattern));
+            for (_, style) in globs {
                 merged.merge_from(style);
-                has_override = true;
             }
-
             if let Some(style) = self.controls.get(id)
                 && !style.is_empty()
             {
@@ -1725,78 +1591,16 @@ impl ControlStyleRegistry {
                 if id == "glass.timelineStrip" && style.fill.is_none() {
                     merged.fill = None;
                 }
-                has_override = true;
             }
         }
 
-        if !has_override {
-            return ResolvedControlStyle::unmodified(tokens);
+        let mut resolved = ResolvedControlStyle::unmodified(tokens);
+        resolved.overlay(&merged, tokens);
+        if resolved.has_override && tokens.accessibility.increase_contrast {
+            resolved.border_width = resolved.border_width.max(tokens.metrics.border.max(1.0));
+            resolved.border_color = resolved.border_color.or(Some(tokens.colors.separator));
         }
-
-        let material = merged
-            .material
-            .unwrap_or(ControlMaterial::Auto)
-            .resolve_with_accessibility(tokens.accessibility.reduce_transparency);
-        let shape = merged.shape.unwrap_or(ControlShape::Auto);
-        let effective_height = merged.height.unwrap_or(tokens.metrics.control);
-        let radius = match merged.radius {
-            Some(r) => r,
-            None => match shape {
-                ControlShape::Square => 0.0,
-                ControlShape::Capsule | ControlShape::Pill => effective_height * 0.5,
-                ControlShape::Rounded | ControlShape::Auto => tokens.metrics.control_radius,
-            },
-        };
-
-        let base_border_width = merged.border_width.unwrap_or(if merged.border_color.is_some() {
-            tokens.metrics.border.max(1.0)
-        } else {
-            0.0
-        });
-        let border_width = if tokens.accessibility.increase_contrast {
-            base_border_width.max(tokens.metrics.border.max(1.0))
-        } else {
-            base_border_width
-        };
-        let border_color = if tokens.accessibility.increase_contrast {
-            merged.border_color.or(Some(tokens.colors.separator))
-        } else {
-            merged.border_color
-        };
-
-        ResolvedControlStyle {
-            has_override: true,
-            material,
-            shape,
-            radius,
-            fill: merged.fill,
-            hover_fill: merged.hover_fill,
-            active_fill: merged.active_fill,
-            selected_fill: merged.selected_fill,
-            disabled_fill: merged.disabled_fill,
-            text_color: merged.text_color,
-            active_text_color: merged.active_text_color,
-            muted_text_color: merged.muted_text_color,
-            border_color,
-            border_width,
-            accent: merged.accent,
-            glass_tint: merged.glass_tint,
-            glass_opacity: merged.glass_opacity,
-            opacity: merged.opacity.unwrap_or(1.0),
-            shadow: merged.shadow,
-            height: merged.height,
-            padding_x: merged.padding_x,
-            padding_y: merged.padding_y,
-            gap: merged.gap,
-            font_size: merged.font_size,
-            font_weight: merged.font_weight,
-            variant: merged.variant,
-            hidden: merged.hidden.unwrap_or(false),
-            disabled: merged.disabled.unwrap_or(false),
-            reduce_motion: tokens.accessibility.reduce_motion,
-            reduce_transparency: tokens.accessibility.reduce_transparency,
-            increase_contrast: tokens.accessibility.increase_contrast,
-        }
+        resolved
     }
 }
 

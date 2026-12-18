@@ -760,9 +760,9 @@ impl Picker {
     }
     /// Re-stage this picker's native text fields on frames where the enclosing
     /// cached panel view replayed without repainting the picker.
-    pub fn keep_native_slots(&self, window: &Window, cx: &App) {
+    pub fn keep_native_slots(&self, cx: &App) {
         for field in &self.fields {
-            field.read(cx).keep(window);
+            field.read(cx).keep();
         }
     }
     /// Close the transaction. True commits; false cancels all live preview.

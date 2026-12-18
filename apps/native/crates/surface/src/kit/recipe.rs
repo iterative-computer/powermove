@@ -245,7 +245,7 @@ pub enum Transition {
     },
 }
 impl Recipe {
-    pub fn new(kind: Component, t: &Tokens, glass_available: bool) -> Self {
+    pub fn new(kind: Component, t: &Tokens) -> Self {
         use Component::*;
         let widget = match kind {
             InspectorRow => Widget::InspectorRow,
@@ -297,7 +297,7 @@ impl Recipe {
         );
         Self {
             widget,
-            material: t.material(kind.surface(), glass_available),
+            material: t.material(kind.surface()),
             content_material: Material::Solid,
             background: if kind == FormGroup {
                 t.colors.fill

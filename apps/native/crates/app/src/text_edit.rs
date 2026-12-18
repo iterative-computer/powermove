@@ -1673,13 +1673,7 @@ impl TextInput for NativeInput {
     }
 }
 pub fn native_input(initial: &str, window: &Window) -> Option<Rc<dyn TextInput>> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
-    else {
-        return None;
-    };
-    let view: objc2::rc::Retained<objc2_app_kit::NSView> =
-        unsafe { objc2::rc::Retained::retain(handle.ns_view.as_ptr().cast())? };
+    let view = pm_shell::appkit::gpui_view(window)?;
     let slot = gpui_macos::native_text::NativeTextSlot::new(
         &view,
         gpui_macos::native_text::TextKind::Canvas,
