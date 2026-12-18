@@ -105,19 +105,8 @@ impl Backend {
         {
             remember["binding"] = fields["account.remember"].clone();
         }
-        let powermove = self
-            .native
-            .agent_link
-            .environment()
-            .is_some_and(|env| env.aero.is_some());
-        if powermove {
-            // Settings › Providers replaces the agent account rows.
-            rows.extend(self.providers_rows());
-            rows.push(notification_row());
-        } else {
-            rows.extend(self.subscription_rows());
-            rows.extend(provider_rows(&self.native.facts["provider"]));
-        }
+        rows.extend(self.providers_rows());
+        rows.push(notification_row());
         rows.extend(agent_client_rows(&self.native.facts["agentClients"]));
         let on = self.kernel.state().settings.get("agentUserMcpServers")
             == Some(&pm_model::Value::Bool(true));
@@ -425,6 +414,9 @@ impl Backend {
                 ),
             });
         }
+        if let Some(saved) = compatible_connection_row(&self.native.facts["provider"], &row, &action) {
+            rows.push(saved);
+        }
         rows
     }
     /// The Powermove Account, which Aero runs on (the same account as
@@ -517,57 +509,6 @@ impl Backend {
             row["binding"] = fields[REDUCE_MOTION].clone();
         }
         vec![row]
-    }
-    fn subscription_rows(&self) -> Vec<Value> {
-        let aerolite = aerolite_subscription_row(&self.native.facts["cloud"]);
-        let Some(accounts) = self.native.agent_link.accounts() else {
-            return vec![aerolite, notification_row()];
-        };
-        std::iter::once(aerolite)
-            .chain(
-                [(Provider::Chatgpt, "ChatGPT"), (Provider::Claude, "Claude")]
-                    .into_iter()
-                    .map(|(provider, name)| {
-                        let status = accounts.status(provider);
-                        let target = status.email.clone();
-                        let who = [status.email, status.plan]
-                            .into_iter()
-                            .flatten()
-                            .collect::<Vec<_>>()
-                            .join(" · ");
-                        let id = format!("account.{}", name.to_lowercase());
-                        // The signed-in account (none while signing in) a press acts on.
-                        let mut row = json!({"id":id,"section":"agents","group":"Subscriptions",
-                            "label":name,"target":target});
-                        let (action, label) = match status.state {
-                            State::Connected => (Some("account.disconnect"), "Sign Out"),
-                            State::Connecting => (Some("account.cancel"), "Cancel"),
-                            State::Disconnected => (Some("account.connect"), "Sign In…"),
-                            State::Checking | State::Unavailable => (None, ""),
-                        };
-                        match action {
-                            Some(action) => {
-                                row["control"] = json!("action");
-                                row["action"] = json!(action);
-                                row["actionLabel"] = json!(label);
-                                if let Some(detail) = status.detail {
-                                    row["detail"] = json!(detail);
-                                } else if !who.is_empty() {
-                                    row["detail"] = json!(who);
-                                }
-                            }
-                            None => {
-                                row["control"] = json!("status");
-                                let checking = status.state == State::Checking;
-                                let value = status.detail.filter(|_| !checking);
-                                row["value"] = json!(value.as_deref().unwrap_or("Checking…"));
-                            }
-                        }
-                        row
-                    }),
-            )
-            .chain([notification_row()])
-            .collect()
     }
     /// Settings › Media: proxy preferences and storage, from the host's
     /// `mediaSettings` fact (this Mac's, so shown without a project).
@@ -1096,20 +1037,10 @@ impl Backend {
                     .push(("media.settings".into(), json!({"action":action["action"]})));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
-            Some("row")
-                if matches!(
-                    action["action"].as_str(),
-                    Some("provider.setup" | "provider.disconnect")
-                ) =>
-            {
-                let name = if action["action"] == "provider.setup" {
-                    "providerSetUp"
-                } else {
-                    "providerDisconnect"
-                };
+            Some("row") if action["action"] == "provider.disconnect" => {
                 self.native
                     .platform
-                    .push(("command".into(), json!({ "name": name })));
+                    .push(("command".into(), json!({ "name": "providerDisconnect" })));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
             Some("row")
@@ -1565,26 +1496,6 @@ impl Backend {
                 }
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
-            Some("row") => {
-                let id = action["id"].as_str().unwrap_or_default();
-                let provider = match id {
-                    "account.chatgpt" => Provider::Chatgpt,
-                    "account.claude" => Provider::Claude,
-                    _ => return Err("Settings service is unavailable for this action".into()),
-                };
-                let accounts = self
-                    .native
-                    .agent_link
-                    .accounts()
-                    .ok_or("Agent accounts are unavailable")?;
-                match action["action"].as_str() {
-                    Some("account.connect") => accounts.connect(provider),
-                    Some("account.disconnect") => accounts.disconnect(provider),
-                    Some("account.cancel") => accounts.cancel(provider),
-                    _ => return Err("Unknown account action".into()),
-                }
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
             // The window's extension host follows this state and activates or unloads.
             Some("extension.enabled") => {
                 let id = action["id"].as_str().ok_or("Extension id")?;
@@ -1660,8 +1571,7 @@ pub(crate) fn destructive_for_test(action: &str) -> bool {
 fn destructive(action: &str) -> bool {
     matches!(
         action,
-        "account.disconnect"
-            | "account.sign-out"
+        "account.sign-out"
             | "account.delete"
             | "provider.disconnect"
             | "agents.remove"
@@ -1669,60 +1579,6 @@ fn destructive(action: &str) -> bool {
             | "providers.claude.sign-out"
             | "providers.anthropic.remove"
     ) || action.starts_with("storage.delete.")
-}
-/// Settings › Agents › Subscriptions: Powermove’s own Aerolite subscription,
-/// alongside ChatGPT and Claude.
-pub(crate) fn aerolite_subscription_row(cloud: &Value) -> Value {
-    let signed_in = cloud["signedIn"] == true;
-    let billing = &cloud["billing"];
-    let mut row = json!({
-        "id": "account.aerolite",
-        "section": "agents",
-        "group": "Subscriptions",
-        "label": "Aerolite",
-        "control": "action",
-        "disabled": cloud["busy"] == true,
-    });
-    if !signed_in {
-        row["action"] = json!("account.sign-in");
-        row["actionLabel"] = json!("Sign In…");
-        if cloud["sessionEnded"] == true {
-            row["detail"] = json!("Your session ended. Sign in again.");
-            row["reading"] = json!(true);
-        } else {
-            row["detail"] = json!("Powermove’s built-in agent, with inference included.");
-        }
-        return row;
-    }
-    let identity = cloud["identity"].as_str().unwrap_or_default();
-    if !identity.is_empty() {
-        row["target"] = json!(identity);
-    }
-    row["action"] = json!("settings.show-account");
-    if billing["state"] == "ready" && billing["subscribed"] == true {
-        let plan = billing["plan"]["name"].as_str().unwrap_or("Aerolite");
-        let remaining = billing["credits"]["remaining"].as_u64();
-        let included = billing["credits"]["included"].as_u64();
-        row["actionLabel"] = json!("Manage…");
-        row["detail"] = json!(match (remaining, included) {
-            _ if billing["status"] == "past_due" => format!("{plan} · Payment failed"),
-            (Some(rem), Some(inc)) if inc > 0 => format!(
-                "{plan} · {} of {} credits left",
-                pm_agents::inference::grouped(rem),
-                pm_agents::inference::grouped(inc),
-            ),
-            _ => format!("{plan} · Active"),
-        });
-    } else if billing["state"] == "ready" && billing["subscribed"] == false {
-        row["actionLabel"] = json!("Get Aerolite");
-        row["detail"] = json!("Your editing agent, with inference included.");
-    } else {
-        row["actionLabel"] = json!("Manage…");
-        if !identity.is_empty() {
-            row["detail"] = json!(identity);
-        }
-    }
-    row
 }
 /// (v1.2.0 SettingsScreen): Sign In… while signed out; the identity with Sign
 /// Out, Remember Installs and Delete Account… while signed in.
@@ -2022,77 +1878,32 @@ fn credits_left(credits: u64) -> String {
     let noun = if credits == 1 { "credit" } else { "credits" };
     format!("{} {noun} left", pm_agents::inference::grouped(credits))
 }
-/// Settings › Agents › API or Local Model, from the app's `provider` fact:
-/// what is connected (never the key), then Set Up… / Change… and Disconnect.
-/// The address, key and model are entered in the app's connection sheet.
-pub(crate) fn provider_rows(provider: &Value) -> Vec<Value> {
-    if !provider.is_object() {
-        return Vec::new();
+/// Settings › Providers › Saved Connection: one quiet "Remove connection" row
+/// when a v1 compatible connection (`agent-provider.json`) is present.
+pub(crate) fn compatible_connection_row(
+    provider: &Value,
+    row: &dyn Fn(&str, &str, &str) -> Value,
+    action: &dyn Fn(Value, &str, &str, String) -> Value,
+) -> Option<Value> {
+    if provider["connected"] != true {
+        return None;
     }
-    let status = |id: &str, label: &str, value: Value| {
-        json!({"id":format!("account.{id}"),"section":"agents","group":"API or Local Model",
-            "label":label,"control":"status","value":value})
+    let url = provider["url"].as_str().unwrap_or("");
+    let model = provider["model"].as_str().unwrap_or("");
+    let detail = match (model.is_empty(), url.is_empty()) {
+        (false, false) => format!("{model} · {url}"),
+        (false, true) => model.to_owned(),
+        (true, false) => url.to_owned(),
+        (true, true) => "Saved from an earlier version.".to_owned(),
     };
-    let connected = provider["connected"] == true;
-    let text = |key: &str| provider[key].as_str().unwrap_or("").to_owned();
-    let dash = || "—".to_owned();
-    let mut rows = vec![
-        status(
-            "provider",
-            "Connection Type",
-            json!(if connected {
-                text("type")
-            } else {
-                "Not set up".into()
-            }),
-        ),
-        status(
-            "url",
-            "API Base URL",
-            json!(if connected { text("url") } else { dash() }),
-        ),
-        status(
-            "key",
-            "API Key",
-            json!(match (connected, provider["hasKey"] == true) {
-                (true, true) => "Saved in Keychain",
-                (true, false) => "None",
-                _ => "—",
-            }),
-        ),
-        status(
-            "model",
-            "Model Name",
-            json!(if connected { text("model") } else { dash() }),
-        ),
-        status(
-            "vision",
-            "This Model Supports Images",
-            json!(match (connected, provider["vision"] == true) {
-                (true, true) => "Yes",
-                (true, false) => "No",
-                _ => "—",
-            }),
-        ),
-    ];
-    let mut action = json!({"id":"account.status","section":"agents","group":"API or Local Model",
-        "label":"Status","control":"action","action":"provider.setup",
-        "actionLabel":if connected { "Change…" } else { "Set Up…" },"disabled":provider["busy"] == true});
-    action["detail"] = json!(if connected {
-        "Tested and saved."
-    } else {
-        "Use an API, Ollama, or LM Studio."
-    });
-    // The connection a press acts on: its type, address and model.
-    let target = connected.then(|| json!([text("type"), text("url"), text("model")]));
-    action["target"] = json!(target);
-    rows.push(action);
-    if connected {
-        rows.push(json!({"id":"account.disconnect","section":"agents","group":"API or Local Model",
-            "label":"Disconnect","control":"action","action":"provider.disconnect","actionLabel":"Disconnect",
-            "target":target}));
-    }
-    rows
+    let mut out = action(
+        row("compatible", "Saved Connection", "Compatible connection"),
+        "provider.disconnect",
+        "Remove connection",
+        detail,
+    );
+    out["target"] = json!([url, model]);
+    Some(out)
 }
 /// Settings › Agents › Other Agent Apps (main's AgentClientsSettings): one
 /// row per agent app on this Mac with Add Powermove / Remove, then Copy Setup
@@ -2389,54 +2200,9 @@ mod protected_folders_tests {
 }
 #[cfg(test)]
 mod cloud_tests {
-    use super::{aerolite_subscription_row, cloud_rows};
+    use super::cloud_rows;
     use serde_json::json;
 
-    #[test]
-    fn aerolite_subscription_row_follows_account_and_plan_state() {
-        let out = aerolite_subscription_row(&json!({"signedIn": false}));
-        assert_eq!(out["id"], "account.aerolite");
-        assert_eq!(out["group"], "Subscriptions");
-        assert_eq!(out["label"], "Aerolite");
-        assert_eq!(out["action"], "account.sign-in");
-        assert_eq!(out["actionLabel"], "Sign In…");
-
-        let ended = aerolite_subscription_row(&json!({"signedIn": false, "sessionEnded": true}));
-        assert_eq!(ended["detail"], "Your session ended. Sign in again.");
-
-        let free = aerolite_subscription_row(&json!({
-            "signedIn": true,
-            "identity": "@maker",
-            "billing": { "state": "ready", "subscribed": false }
-        }));
-        assert_eq!(free["action"], "settings.show-account");
-        assert_eq!(free["actionLabel"], "Get Aerolite");
-
-        let active = aerolite_subscription_row(&json!({
-            "signedIn": true,
-            "identity": "@maker",
-            "billing": {
-                "state": "ready",
-                "subscribed": true,
-                "plan": { "id": "aerolite", "name": "Aerolite" },
-                "credits": { "included": 1000, "remaining": 812 }
-            }
-        }));
-        assert_eq!(active["action"], "settings.show-account");
-        assert_eq!(active["actionLabel"], "Manage…");
-        assert_eq!(active["detail"], "Aerolite · 812 of 1,000 credits left");
-        let mut due = json!({"signedIn": true, "billing": {"state": "ready", "subscribed": true,
-            "status": "past_due", "plan": {"name": "Aerolite"}, "credits": {"included": 0, "remaining": 0}}});
-        assert_eq!(
-            aerolite_subscription_row(&due)["detail"],
-            "Aerolite · Payment failed"
-        );
-        due["billing"]["status"] = json!("active");
-        assert_eq!(
-            aerolite_subscription_row(&due)["detail"],
-            "Aerolite · Active"
-        );
-    }
     #[test]
     fn powermove_account_rows_follow_the_session() {
         assert!(cloud_rows(&serde_json::Value::Null).is_empty());
@@ -2719,19 +2485,36 @@ mod cloud_tests {
 }
 #[cfg(test)]
 mod provider_tests {
-    use super::provider_rows;
-    use serde_json::json;
+    use super::compatible_connection_row;
+    use serde_json::{Value, json};
     #[test]
-    fn model_rows_show_the_connection_never_the_key() {
-        let out = provider_rows(&json!({"revision":1,"connected":false}));
-        assert_eq!(out[0]["value"], "Not set up");
-        assert_eq!(out.last().unwrap()["actionLabel"], "Set Up…");
-        let out = provider_rows(&json!({"revision":2,"connected":true,"type":"Ollama",
-            "url":"http://localhost:11434/v1","model":"llama","vision":false,"hasKey":true}));
-        assert_eq!(out[2]["value"], "Saved in Keychain");
-        assert_eq!(out[5]["actionLabel"], "Change…");
-        assert_eq!(out[6]["action"], "provider.disconnect");
-        assert!(!out.iter().any(|r| r.to_string().contains("secret")));
+    fn migrated_compatible_connection_adds_one_quiet_remove_row() {
+        let row = |id: &str, group: &str, label: &str| {
+            json!({"id":format!("providers.{id}"),"section":"providers","group":group,"label":label,"control":"status"})
+        };
+        let action = |mut row: Value, action: &str, label: &str, detail: String| {
+            row["control"] = json!("action");
+            row["action"] = json!(action);
+            row["actionLabel"] = json!(label);
+            row["detail"] = json!(detail);
+            row
+        };
+        assert!(
+            compatible_connection_row(&json!({"revision":1,"connected":false}), &row, &action)
+                .is_none()
+        );
+        let out = compatible_connection_row(
+            &json!({"revision":2,"connected":true,"url":"http://localhost:11434/v1","model":"llama"}),
+            &row,
+            &action,
+        )
+        .unwrap();
+        assert_eq!(out["id"], "providers.compatible");
+        assert_eq!(out["section"], "providers");
+        assert_eq!(out["action"], "provider.disconnect");
+        assert_eq!(out["actionLabel"], "Remove connection");
+        assert_eq!(out["detail"], "llama · http://localhost:11434/v1");
+        assert_eq!(out["target"], json!(["http://localhost:11434/v1", "llama"]));
     }
 }
 #[cfg(test)]

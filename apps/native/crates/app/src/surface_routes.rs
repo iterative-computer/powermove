@@ -208,10 +208,6 @@ impl Controller {
                 let plan = command.trim_start_matches("cloudCheckout.").to_owned();
                 crate::cloud::subscribe(plan, cx)
             }
-            "providerSetUp" => {
-                let window = self.account_window(cx);
-                crate::providers::open(window, cx)
-            }
             "providerDisconnect" => crate::providers::disconnect(cx),
             "providerKey.openai" | "providerKey.anthropic" => {
                 let kind = if name == "providerKey.openai" {

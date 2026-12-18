@@ -5459,7 +5459,7 @@ fn stale_settings_presses_never_reach_a_different_account_or_provider() {
     assert!(press(
         &mut backend,
         &seen,
-        "account.disconnect",
+        "providers.compatible",
         "provider.disconnect"
     ));
     // Provider B replaced A: Disconnect seen on A must not disconnect B.
@@ -5468,7 +5468,7 @@ fn stale_settings_presses_never_reach_a_different_account_or_provider() {
     assert!(!press(
         &mut backend,
         &seen,
-        "account.disconnect",
+        "providers.compatible",
         "provider.disconnect"
     ));
     // Another Powermove account signed in: Sign Out and Delete seen on the
