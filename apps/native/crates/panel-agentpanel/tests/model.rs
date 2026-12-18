@@ -7,7 +7,6 @@ use pm_panel_agentpanel::{
     composer::Attachment,
     input::Catalog,
     model::*,
-    view::Follow,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io, sync::Arc};
@@ -746,17 +745,6 @@ fn progress_is_bounded_and_does_not_reset_run_timer() {
     }
     assert_eq!(p.session("t").unwrap().progress.len(), 20);
     assert_eq!(p.session("t").unwrap().elapsed_ms(100), Some(90));
-}
-#[test]
-fn follow_state_is_independent_of_streamed_updates() {
-    let mut p = panel();
-    start(&mut p);
-    p.follow = Follow {
-        has_text_selection: true,
-        ..Default::default()
-    };
-    event(&mut p, 1, json!({"kind":"answer","text":"text"}));
-    assert!(!p.follow.should_follow(true));
 }
 
 #[test]

@@ -134,19 +134,6 @@ pub struct Follow {
     pub has_text_selection: bool,
 }
 impl Follow {
-    /// The host supplies booleans from the reviewed scroll thresholds. Tagged
-    /// behavior was away >48 and near <160 (AgentPanel.svelte:126–155).
-    pub fn scroll(&mut self, away: bool) {
-        self.show_jump = away;
-        self.user_scrolled = away;
-    }
-    pub fn should_follow(&self, near_end: bool) -> bool {
-        !self.pointer_selecting && !self.has_text_selection && (!self.user_scrolled || near_end)
-    }
-    pub fn jump(&mut self) {
-        self.user_scrolled = false;
-        self.show_jump = false;
-    }
     pub fn switch_thread(&mut self) {
         *self = Self::default();
     }
