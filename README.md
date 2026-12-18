@@ -224,11 +224,16 @@ PM_FFMPEG_OUT="$PM_FFMPEG_DIR" engine/third_party/ffmpeg/build.sh
 apps/native/vendor/fx/install-zig.sh
 ```
 
-The extension runtime links `rusty_v8` 152.2.0 with the V8 sandbox enabled. Build that archive with the [`Native V8 sandbox spike`](.github/workflows/native-v8.yml) workflow, then point the build at its artifact:
+The extension runtime links `rusty_v8` 152.2.0 with the V8 sandbox enabled. Build that archive once with the same commit and flags as [the release build](.github/actions/compile-native/action.yml), then point the app's build at it:
 
 ```sh
-export RUSTY_V8_ARCHIVE=/path/to/librusty_v8.a
-export RUSTY_V8_SRC_BINDING_PATH=/path/to/src_binding.rs
+git clone https://github.com/denoland/rusty_v8 && cd rusty_v8
+git checkout 2768994f664e8a6e3aba27503606c58339136e2a
+git submodule update --init --recursive
+V8_FROM_SOURCE=1 GN_ARGS='v8_enable_sandbox=true v8_enable_pointer_compression=true v8_enable_pointer_compression_shared_cage=true v8_enable_external_code_space=true symbol_level=0 mac_deployment_target="14.0"' \
+  cargo +1.96.1 build --locked --release --lib --features v8_enable_sandbox
+export RUSTY_V8_ARCHIVE=$PWD/target/release/gn_out/obj/librusty_v8.a
+export RUSTY_V8_SRC_BINDING_PATH=$PWD/target/release/gn_out/src_binding.rs
 ```
 
 ### 3. Build the app and helpers

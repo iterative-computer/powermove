@@ -1172,12 +1172,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
-name = "data-encoding"
-version = "2.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
-
-[[package]]
 name = "data-url"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6395,85 +6389,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pm-native-s1-spike"
-version = "0.1.0"
-dependencies = [
- "libc",
- "serde_json",
- "sha2",
- "v8",
-]
-
-[[package]]
-name = "pm-native-s2-spike"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "block",
- "core-graphics",
- "foreign-types",
- "gpui-ce",
- "gpui_ce_apple",
- "gpui_ce_macos",
- "image",
- "metal",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-foundation 0.3.2",
- "objc2-quartz-core 0.3.2",
- "parking_lot",
- "pm-design",
- "pm-shell",
- "raw-window-handle",
-]
-
-[[package]]
-name = "pm-native-s3-spike"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "block",
- "core-graphics-types",
- "foreign-types",
- "gpui-ce",
- "gpui_ce_macos",
- "half",
- "metal",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-graphics",
- "objc2-foundation 0.3.2",
- "objc2-quartz-core 0.3.2",
- "pm-export",
- "pm-gpu",
- "pm-model",
- "pm-protocol",
- "pm-render",
- "pm-time",
- "raw-window-handle",
- "serde_json",
- "wgpu",
- "wgpu-hal",
-]
-
-[[package]]
-name = "pm-native-s5-spike"
-version = "0.1.0"
-dependencies = [
- "block2 0.6.2",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "objc2-web-kit",
- "serde_json",
- "tungstenite",
-]
-
-[[package]]
 name = "pm-panel-agentpanel"
 version = "0.1.0"
 dependencies = [
@@ -8858,23 +8773,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
-name = "tungstenite"
-version = "0.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eadc29d668c91fcc564941132e17b28a7ceb2f3ebf0b9dae3e03fd7a6748eb0d"
-dependencies = [
- "bytes",
- "data-encoding",
- "http",
- "httparse",
- "log",
- "rand 0.9.5",
- "sha1",
- "thiserror 2.0.21",
- "utf-8",
-]
-
-[[package]]
 name = "typeid"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9014,12 +8912,6 @@ dependencies = [
  "unicode-vo",
  "xmlwriter",
 ]
-
-[[package]]
-name = "utf-8"
-version = "0.7.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09cc8ee72d2a9becf2f2febe0205bbed8fc6615b7cb429ad062dc7b7ddd036a9"
 
 [[package]]
 name = "utf16_iter"
