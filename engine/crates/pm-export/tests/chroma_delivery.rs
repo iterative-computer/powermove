@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use pm_export::convert::{EncoderInput, PlaneData, WorkingFrame, rgb_to_ycbcr};
+use pm_export::convert::{EncoderInput, PlaneData, WorkingFrame};
 use pm_export::mac::reader::decode_frame;
 use pm_export::pipeline::test_sinks::MemorySink;
 use pm_export::render::*;
@@ -306,7 +306,7 @@ struct Measured {
 
 fn measure(decoded: &EncoderInput, line: Line, n: u64) -> Measured {
     let p = planes(decoded);
-    let red = rgb_to_ycbcr(RED);
+    let red = pm_color::ycbcr::Matrix::BT709.rgb_to_ycbcr(RED);
     let on = |x: usize, y: usize| match line {
         Line::Column(at) => x == at(n) as usize,
         Line::Row(at) => y == at(n) as usize,
@@ -1177,7 +1177,7 @@ fn a_postprocessed_frame_of_untouched_footage_is_filtered() {
     );
     let p = planes(&delivered[0]);
     let carried: f64 = (0..p.cw).map(|cx| p.chroma[cx][1] / p.code).sum();
-    let red = rgb_to_ycbcr(RED)[2] / p.code;
+    let red = pm_color::ycbcr::Matrix::BT709.rgb_to_ycbcr(RED)[2] / p.code;
     eprintln!(
         "MEASURE a red stroke drawn on untouched footage at an odd column: Cr carried {carried:.1} codes of {:.1} (half the stroke's own)",
         red / 2.0

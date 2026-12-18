@@ -28,8 +28,7 @@ pub fn validate(tags: ColorTags) -> Result<(), Error> {
 
 /// ST 2084 OETF, input in cd/m². Out-of-domain light clips at mastering limits.
 pub fn pq(nits: f64) -> f64 {
-    let p = (nits.clamp(0.0, 10_000.0) / 10_000.0).powf(2610.0 / 16384.0);
-    ((3424.0 / 4096.0 + 2413.0 / 128.0 * p) / (1.0 + 2392.0 / 128.0 * p)).powf(2523.0 / 32.0)
+    pm_color::tonemap::pq_normalized(nits.clamp(0.0, 10_000.0) / 10_000.0)
 }
 
 /// BT.2100 HLG scene OETF.

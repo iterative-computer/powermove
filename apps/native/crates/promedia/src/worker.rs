@@ -8,8 +8,7 @@ use crate::{
     },
 };
 use std::{
-    fs,
-    io::{self, Read},
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -253,21 +252,5 @@ pub(crate) fn inspect(
     control: &mut dyn FnMut() -> Control,
 ) -> io::Result<Artifact> {
     regular(path)?;
-    info.validate()?;
-    let mut file = fs::File::open(path)?;
-    let mut digest = blake3::Hasher::new();
-    let mut block = [0u8; 65536];
-    loop {
-        control().check()?;
-        let n = file.read(&mut block)?;
-        if n == 0 {
-            break;
-        }
-        digest.update(&block[..n]);
-    }
-    Ok(Artifact {
-        path: path.to_owned(),
-        fingerprint: *digest.finalize().as_bytes(),
-        info,
-    })
+    Artifact::from_info(path, info, || control().check())
 }

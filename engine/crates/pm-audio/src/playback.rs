@@ -3303,17 +3303,7 @@ impl RenderThread {
                     den: 1,
                 },
             };
-            if self.startup.is_some() {
-                self.shared.start_timing.queued();
-            }
-            while !self.ring.push(tag, &inter) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            self.published_audio(n as u64);
-            // Stateful DSP can consume many input segments before emitting
-            // a device frame. Keep the cold-start hold until output exists.
-            self.preroll_hold = None;
-            self.startup = None;
+            self.push_chunk(tag, &inter, n as u64);
             done += n;
         }
     }
@@ -3346,16 +3336,22 @@ impl RenderThread {
 
     fn push_chunks(&mut self, chunks: Vec<(Tag, Vec<f32>)>) {
         for (tag, inter) in chunks {
-            if self.startup.is_some() {
-                self.shared.start_timing.queued();
-            }
-            while !self.ring.push(tag, &inter) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            self.published_audio(u64::from(tag.frames));
-            self.preroll_hold = None;
-            self.startup = None;
+            self.push_chunk(tag, &inter, u64::from(tag.frames));
         }
+    }
+
+    fn push_chunk(&mut self, tag: Tag, inter: &[f32], frames: u64) {
+        if self.startup.is_some() {
+            self.shared.start_timing.queued();
+        }
+        while !self.ring.push(tag, inter) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.published_audio(frames);
+        // Stateful DSP can consume many input segments before emitting
+        // a device frame. Keep the cold-start hold until output exists.
+        self.preroll_hold = None;
+        self.startup = None;
     }
 }
 

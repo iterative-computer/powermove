@@ -53,12 +53,17 @@ pub fn pq_eotf(e: f64) -> f64 {
 
 /// SMPTE ST 2084 inverse EOTF: cd/m² to signal.
 pub fn pq_inverse_eotf(nits: f64) -> f64 {
+    pq_normalized((nits / 10000.0).max(0.0))
+}
+
+/// ST 2084 signal from nonnegative light relative to 10,000 cd/m².
+pub fn pq_normalized(light: f64) -> f64 {
     const M1: f64 = 2610.0 / 16384.0;
     const M2: f64 = 2523.0 / 4096.0 * 128.0;
     const C1: f64 = 3424.0 / 4096.0;
     const C2: f64 = 2413.0 / 4096.0 * 32.0;
     const C3: f64 = 2392.0 / 4096.0 * 32.0;
-    let y = (nits / 10000.0).max(0.0).powf(M1);
+    let y = light.powf(M1);
     ((C1 + C2 * y) / (1.0 + C3 * y)).powf(M2)
 }
 

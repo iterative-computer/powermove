@@ -60,22 +60,14 @@ pub fn sample_range(t0: i64, t1: i64, rate: u32) -> (i64, i64) {
     (a, sample_of_ticks(t1, rate).max(a))
 }
 
-/// A counter-based generator: the dither of a sample depends only on its
-/// index and channel, so chunked and whole renders write the same bytes.
-#[inline]
-fn splitmix(mut z: u64) -> u64 {
-    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
+#[path = "../../../shared/pcm.rs"]
+mod pcm;
 
 /// TPDF dither in LSB for a sample: the difference of two uniform values,
 /// triangular on (−1, 1).
 #[inline]
 pub fn tpdf(index: i64, channel: usize) -> f64 {
-    let r =
-        splitmix((index as u64).wrapping_mul(64).wrapping_add(channel as u64) ^ 0x5EED_D17E_u64);
+    let r = pcm::dither_bits(index as u64, channel);
     let u1 = (r >> 40) as f64 / (1u64 << 24) as f64;
     let u2 = ((r >> 16) & 0xFF_FFFF) as f64 / (1u64 << 24) as f64;
     u1 - u2
@@ -100,12 +92,9 @@ pub fn encode(
         }
         PcmFormat::S24 => {
             for &v in interleaved {
-                let x = (v as f64 * 8_388_608.0).round();
-                if !(-8_388_608.0..=8_388_607.0).contains(&x) {
-                    clipped += 1;
-                }
-                let i = x.clamp(-8_388_608.0, 8_388_607.0) as i32;
-                out.extend_from_slice(&i.to_le_bytes()[..3]);
+                let (bytes, clip) = pcm::pcm24(v);
+                clipped += u64::from(clip);
+                out.extend_from_slice(&bytes);
             }
         }
         PcmFormat::S16 => {
