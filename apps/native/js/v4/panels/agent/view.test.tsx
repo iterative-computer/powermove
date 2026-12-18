@@ -147,13 +147,13 @@ test("sent prompts stay in right-aligned chat bubbles before, during and after a
     for (const label of ["You said: Make the headline", "You said: Then the subtitle"]) {
       const message = byLabel(root, label);
       const content = node(root, (n) => n.id === message.children[0]);
-      const words = node(root, (n) => n.id === content.children[0]);
+      const bubble = node(root, (n) => n.id === content.children[0]);
       expect(outer(label)).toMatchObject({ justifyContent: "end" });
-      expect(content.props.style).toMatchObject({
+      expect(bubble.props.style).toMatchObject({
         background: { token: "colors.field" },
         borderRadius: { token: "metrics.panel_radius" },
       });
-      expect(words.props.style).not.toHaveProperty("background");
+      expect(content.props.style).not.toHaveProperty("background");
     }
   }
   root.dispose();
@@ -1494,11 +1494,25 @@ test("region chips and floating sent thumbnails open from their images", async (
   }
   const only = byNodeId(byLabel(root, "You said: Attached 1 file").children[0]!);
   expect(only.children).toHaveLength(1);
+  expect(style(only).background).toBeUndefined();
   expect(style(byNodeId(only.children[0]!)).background).toBeUndefined();
   const withText = byNodeId(byLabel(root, "You said: Use this").children[0]!);
   expect(withText.children).toHaveLength(2);
-  expect(style(byNodeId(withText.children[0]!)).background).toBeUndefined();
-  expect(style(byNodeId(withText.children[1]!)).background).toBeUndefined();
+  expect(style(withText)).toMatchObject({ alignItems: "end", gap: { token: "metrics.gap" } });
+  expect(style(withText).background).toBeUndefined();
+  const files = byNodeId(withText.children[0]!);
+  expect(style(files).background).toBeUndefined();
+  expect(style(files)).toMatchObject({ justifyContent: "end", flexWrap: "wrap" });
+  const bubble = byNodeId(withText.children[1]!);
+  expect(style(bubble)).toMatchObject({
+    background: { token: "colors.field" },
+    paddingLeft: { token: "space.lg" },
+    paddingRight: { token: "space.lg" },
+    paddingTop: { token: "space.md" },
+    paddingBottom: { token: "space.md" },
+  });
+  expect(texts(bubble)).toEqual(["Use this"]);
+  expect(style(byNodeId(bubble.children[0]!)).justifyContent).toBe("center");
   root.dispose();
 });
 

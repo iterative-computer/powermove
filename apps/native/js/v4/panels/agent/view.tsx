@@ -667,6 +667,8 @@ const Prose = memo(function Prose({
         ...shrink,
         gap: t("metrics.inset"),
         ...(source ? { ...target, position: "relative" } : {}),
+        // Center single-line prompts within the minimum text selection target.
+        ...(source?.metadata.userMessage === true ? { justifyContent: "center" } : {}),
       }}
     >
       {literal ? (
@@ -1960,9 +1962,7 @@ function UserMessageView({
         style={{
           ...column,
           ...shrink,
-          background: t("colors.field"),
-          borderRadius: t("metrics.panel_radius"),
-          padding: t("space.sm"),
+          alignItems: "end",
           gap: t("metrics.gap"),
         }}
       >
@@ -1981,7 +1981,19 @@ function UserMessageView({
           </div>
         )}
         {(citations.length > 0 || text || steering || delivery) && (
-          <div style={{ ...column, ...shrink, gap: t("space.xs") }}>
+          <div
+            style={{
+              ...column,
+              ...shrink,
+              background: t("colors.field"),
+              borderRadius: t("metrics.panel_radius"),
+              paddingLeft: t("space.lg"),
+              paddingRight: t("space.lg"),
+              paddingTop: t("space.md"),
+              paddingBottom: t("space.md"),
+              gap: t("space.xs"),
+            }}
+          >
             {citations.map((value, i) => {
               const q = obj(value);
               return (
