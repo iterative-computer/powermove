@@ -6,7 +6,7 @@ import type { SurfaceRoot } from "../../src/renderer";
 import { SettingsPanel } from "./index";
 import { fixture, publication, extension, bindings } from "./fixtures";
 import type { SettingsModel } from "./model";
-import { accessibility } from "./validation";
+import { accessibility, replay as validate } from "../../eval/native-wire";
 
 function recorder() {
   const commits: Commit[] = [];
@@ -17,20 +17,12 @@ function recorder() {
   return { root, commits };
 }
 function replay(commits: Commit[]) {
-  const result = Bun.spawnSync([process.env.PM_UI_KIT_WIRE!], {
-    stdin: Buffer.from(commits.map((c) => JSON.stringify(c)).join("\n") + "\n"),
-  });
-  expect(result.exitCode).toBe(0);
-  const rows = result.stdout
-    .toString()
-    .trim()
-    .split("\n")
-    .map((s) => JSON.parse(s));
+  const rows = validate(commits);
   for (const row of rows) {
     expect(row.accepted).toBe(true);
     expect(row.wireDiagnostics).toEqual([]);
     expect(row.diagnostics).toEqual([]);
-    expect(row.accessibilityNodes).toBe(Object.keys(row.nodes).length);
+    expect(row.accessibility).toHaveLength(Object.keys(row.nodes).length);
   }
   return rows.at(-1);
 }
@@ -609,14 +601,14 @@ test("actual AccessKit projection contains every node, group labels, selection a
   f.model.show();
   const { root, commits } = recorder();
   await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
-  const { ax, focusOrder } = accessibility(commits);
+  const { accessibility: ax, focusOrder } = validate(commits).at(-1)!;
   expect(ax).toHaveLength(root.inspect().nodes.length);
-  expect(ax.find((n) => n.label === "Settings")?.role).toBe("Group");
+  expect(ax.find((n: any) => n.label === "Settings")?.role).toBe("Group");
   expect(
-    ax.find((n) => n.label === "General" && n.role === "Group"),
+    ax.find((n: any) => n.label === "General" && n.role === "Group"),
   ).toBeDefined();
   expect(
-    ax.find((n) => n.label === "Appearance" && n.role === "Group"),
+    ax.find((n: any) => n.label === "Appearance" && n.role === "Group"),
   ).toBeDefined();
   expect(focusOrder.length).toBeGreaterThan(0);
   root.dispose();
@@ -644,14 +636,14 @@ test("AX help/count requirements remain declared for the native projection", asy
   f.model.viewport("Effects", 0, 1);
   const { root, commits } = recorder();
   await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
-  const { ax } = accessibility(commits);
+  const { accessibility: ax } = validate(commits).at(-1)!;
   // Permit the owning surface lane to fix projection without pinning a gap as
   // desired behavior. Until then the semantic requirements remain on the wire.
   const field = find(root, "API Base URL", "text-field");
   expect(field.props.attr).toEqual({
     "aria-description": "Base URL of the API, ending in /v1.",
   });
-  const input = ax.find((n) => n.id === field.id)!;
+  const input = ax.find((n: any) => n.id === field.id)!;
   expect(input).toBeDefined();
   if (input.help !== null)
     expect(input.help).toBe("Base URL of the API, ending in /v1.");
@@ -659,10 +651,10 @@ test("AX help/count requirements remain declared for the native projection", asy
   f.model.select("extensions");
   f.model.setExtensionGroupOpen("Effects", true);
   await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
-  const extensionsAx = accessibility(commits).ax;
+  const extensionsAx = validate(commits).at(-1)!.accessibility;
   const list = root.inspect().nodes.find((n) => n.type === "virtual-list")!;
   expect(list.props.metadata).toHaveProperty("rowCount", 1);
-  const projectedList = extensionsAx.find((n) => n.id === list.id)!;
+  const projectedList = extensionsAx.find((n: any) => n.id === list.id)!;
   expect(projectedList).toBeDefined();
   if (projectedList.role === "List") expect(projectedList.rowCount).toBe(1);
   root.dispose();

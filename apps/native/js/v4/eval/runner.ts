@@ -5,7 +5,7 @@ import { createRoot, type Commit } from "../src";
 import { tasks } from "./tasks";
 import { exercise } from "./scenarios";
 import { runExtension, runOwner } from "./extensions";
-import { nativeWire } from "./native-wire";
+import { replay, surfaceWire } from "./native-wire";
 export async function runTask(
   id: string,
   wire?: string,
@@ -24,20 +24,8 @@ export async function runTask(
   try {
     await exercise(id, root, factory);
     if (wire) {
-      const child = Bun.spawnSync([wire], {
-        stdin: Buffer.from(
-          commits.map((c) => JSON.stringify(c)).join("\n") + "\n",
-        ),
-        env: { ...process.env, PM_SURFACE_WEBVIEW: "1" },
-      });
-      if (child.exitCode !== 0) throw Error(child.stderr.toString());
-      const rows = child.stdout
-        .toString()
-        .trim()
-        .split("\n")
-        .filter(Boolean)
-        .map((s) => JSON.parse(s));
-      if (rows.length !== commits.length || rows.some((r) => !r.accepted))
+      const rows = replay(commits, { program: wire, webview: true });
+      if (rows.some((r) => !r.accepted))
         throw Error(
           `Rust rejected: ${JSON.stringify(rows.find((r) => !r.accepted)?.error)}`,
         );
@@ -79,7 +67,7 @@ if (import.meta.main) {
   } else {
     const wire =
       args.find((a) => a.startsWith("--wire="))?.slice(7) ??
-      (args.includes("--wire") ? nativeWire().surface : undefined);
+      (args.includes("--wire") ? surfaceWire() : undefined);
     const candidate = args.find((a) => a.startsWith("--candidate="))?.slice(12);
     const factory: typeof createRoot = candidate
       ? (

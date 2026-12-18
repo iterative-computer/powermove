@@ -1,5 +1,4 @@
-//! Test-only line protocol over the real pm-panel-inspector and kernel actor.
-//! Blocking waits occur only in this Linux executable, never the application.
+//! Runs the real Effect Controls model and a kernel behind the panel's JS tests.
 use pm_kernel::{Caller, KernelActor, KernelConfig, OpenSource, Reply, Request, SelectionCall};
 use pm_model::json::{parse, to_canonical_string};
 use pm_panel_inspector::{

@@ -22,10 +22,13 @@ fn main() {
                     })).collect::<Vec<_>>();
                     json!({ "diagnostics": panel.diagnostics, "accessibility": ax })
                 });
+                let nodes: std::collections::BTreeMap<_, _> = surface.nodes().iter()
+                    .map(|(id, node)| (*id, node.as_ref()))
+                    .collect();
                 println!(
                     "{}",
                     json!({"accepted":true, "revision":surface.revision(), "wireDiagnostics":wire,
-                    "nodes":surface.nodes(), "focusOrder":focus_order(&surface), "appearances":appearances})
+                    "nodes":nodes, "focusOrder":focus_order(&surface), "appearances":appearances})
                 );
             }
             Err(error) => println!(

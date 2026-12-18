@@ -113,7 +113,7 @@ export async function runExtension(id: string, wire?: string) {
     renderWithWireMs: e.timings,
     ms: performance.now() - start,
     wire: !!wire,
-    diagnostics: e.wireResults.flatMap((row) => row.diagnostics ?? []),
+    diagnostics: e.wireResults.flatMap((row) => row.wireDiagnostics ?? []),
   });
   try {
     const { evaluate } = await import(fileURLToPath(path));

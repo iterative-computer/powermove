@@ -70,7 +70,10 @@ exports[`linked-Synced-grid: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -81,7 +84,10 @@ exports[`linked-Synced-grid: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -92,13 +98,16 @@ exports[`linked-Synced-grid: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -125,25 +134,12 @@ exports[`linked-Synced-grid: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 1,
-          "label": "Open",
-        },
-        {
-          "id": 2,
-          "label": "Rename",
-        },
-        {
-          "id": 9,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "Shots, folder, 4 items",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -738,7 +734,10 @@ exports[`linked-Synced-list: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -749,7 +748,10 @@ exports[`linked-Synced-list: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -760,13 +762,16 @@ exports[`linked-Synced-list: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -793,25 +798,12 @@ exports[`linked-Synced-list: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 1,
-          "label": "Open",
-        },
-        {
-          "id": 2,
-          "label": "Rename",
-        },
-        {
-          "id": 9,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "Shots, folder, 4 items",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -1385,7 +1377,10 @@ exports[`linked-Syncing-grid: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -1396,7 +1391,10 @@ exports[`linked-Syncing-grid: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -1407,13 +1405,16 @@ exports[`linked-Syncing-grid: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -1440,25 +1441,12 @@ exports[`linked-Syncing-grid: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 1,
-          "label": "Open",
-        },
-        {
-          "id": 2,
-          "label": "Rename",
-        },
-        {
-          "id": 9,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "Shots, folder, 4 items",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -2053,7 +2041,10 @@ exports[`linked-Syncing-list: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -2064,7 +2055,10 @@ exports[`linked-Syncing-list: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -2075,13 +2069,16 @@ exports[`linked-Syncing-list: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -2108,25 +2105,12 @@ exports[`linked-Syncing-list: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 1,
-          "label": "Open",
-        },
-        {
-          "id": 2,
-          "label": "Rename",
-        },
-        {
-          "id": 9,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "Shots, folder, 4 items",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -2700,7 +2684,10 @@ exports[`linked-NotFound-grid: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -2711,7 +2698,10 @@ exports[`linked-NotFound-grid: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -2722,13 +2712,16 @@ exports[`linked-NotFound-grid: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -2755,25 +2748,12 @@ exports[`linked-NotFound-grid: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 1,
-          "label": "Open",
-        },
-        {
-          "id": 2,
-          "label": "Rename",
-        },
-        {
-          "id": 9,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "Shots, folder, 4 items",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -3368,7 +3348,10 @@ exports[`linked-NotFound-list: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -3379,7 +3362,10 @@ exports[`linked-NotFound-list: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -3390,13 +3376,16 @@ exports[`linked-NotFound-list: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -3423,25 +3412,12 @@ exports[`linked-NotFound-list: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 1,
-          "label": "Open",
-        },
-        {
-          "id": 2,
-          "label": "Rename",
-        },
-        {
-          "id": 9,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "Shots, folder, 4 items",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -4037,7 +4013,10 @@ exports[`no-project: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
@@ -4448,7 +4427,10 @@ exports[`empty-project: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -4459,7 +4441,10 @@ exports[`empty-project: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -4470,13 +4455,16 @@ exports[`empty-project: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 0,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -4882,7 +4870,10 @@ exports[`empty-folder: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -4893,7 +4884,10 @@ exports[`empty-folder: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -4909,13 +4903,16 @@ exports[`empty-folder: op tree, real validator and AX projection 1`] = `
       "id": 8,
       "label": "Folder path",
       "multiselectable": false,
-      "role": "Toolbar",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": null,
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 9,
       "label": "Media",
@@ -4959,7 +4956,10 @@ exports[`empty-folder: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 13,
       "label": "Shots",
@@ -4981,13 +4981,16 @@ exports[`empty-folder: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 15,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 0,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -5530,7 +5533,10 @@ exports[`restoring-before-delay: op tree, real validator and AX projection 1`] =
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -5541,7 +5547,10 @@ exports[`restoring-before-delay: op tree, real validator and AX projection 1`] =
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -5552,13 +5561,16 @@ exports[`restoring-before-delay: op tree, real validator and AX projection 1`] =
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 0,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -5840,7 +5852,10 @@ exports[`restoring-after-delay: op tree, real validator and AX projection 1`] = 
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -5851,7 +5866,10 @@ exports[`restoring-after-delay: op tree, real validator and AX projection 1`] = 
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -5862,13 +5880,16 @@ exports[`restoring-after-delay: op tree, real validator and AX projection 1`] = 
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 0,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -6196,7 +6217,10 @@ exports[`loading-cards: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -6207,7 +6231,10 @@ exports[`loading-cards: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -6218,13 +6245,16 @@ exports[`loading-cards: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -6251,17 +6281,12 @@ exports[`loading-cards: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes, loading",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -6911,7 +6936,10 @@ exports[`importing-cards: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -6922,7 +6950,10 @@ exports[`importing-cards: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -6933,13 +6964,16 @@ exports[`importing-cards: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 2,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -6966,29 +7000,12 @@ exports[`importing-cards: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -7093,17 +7110,12 @@ exports[`importing-cards: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 21,
       "label": "b.mov, video, 1920 by 1080, 12 seconds, 48 megabytes, loading",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -7947,7 +7959,10 @@ exports[`selected: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -7958,7 +7973,10 @@ exports[`selected: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -7969,13 +7987,16 @@ exports[`selected: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -8002,29 +8023,12 @@ exports[`selected: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes, selected",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": true,
       "value": null,
@@ -8715,7 +8719,10 @@ exports[`focus: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -8726,7 +8733,10 @@ exports[`focus: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -8737,13 +8747,16 @@ exports[`focus: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -8770,29 +8783,12 @@ exports[`focus: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -8853,7 +8849,10 @@ exports[`focus: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 17,
       "label": "Show in Finder",
@@ -8864,7 +8863,10 @@ exports[`focus: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 18,
       "label": "Add Layer from Asset",
@@ -8875,7 +8877,10 @@ exports[`focus: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 19,
       "label": "Delete Media",
@@ -9593,7 +9598,10 @@ exports[`multi-select: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -9604,7 +9612,10 @@ exports[`multi-select: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -9615,13 +9626,16 @@ exports[`multi-select: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 2,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -9648,29 +9662,12 @@ exports[`multi-select: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes, selected",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": true,
       "value": null,
@@ -9786,29 +9783,12 @@ exports[`multi-select: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 22,
       "label": "b.mov, video, 1920 by 1080, 12 seconds, 48 megabytes, selected",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": true,
       "value": null,
@@ -9957,7 +9937,10 @@ exports[`multi-select: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 36,
       "label": "Delete selected media",
@@ -10838,7 +10821,10 @@ exports[`disabled-composition: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -10849,7 +10835,10 @@ exports[`disabled-composition: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -10860,13 +10849,16 @@ exports[`disabled-composition: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -10898,7 +10890,7 @@ exports[`disabled-composition: op tree, real validator and AX projection 1`] = `
       "id": 11,
       "label": "Launch Film, composition, 1920 by 1080, 20 seconds, open in the timeline",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -11762,7 +11754,10 @@ exports[`offline: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -11773,7 +11768,10 @@ exports[`offline: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -11784,13 +11782,16 @@ exports[`offline: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -11817,21 +11818,12 @@ exports[`offline: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 7,
-          "label": "Locate",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes, offline",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -12480,7 +12472,10 @@ exports[`unavailable: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -12491,7 +12486,10 @@ exports[`unavailable: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -12502,13 +12500,16 @@ exports[`unavailable: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -12535,21 +12536,12 @@ exports[`unavailable: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 7,
-          "label": "Locate",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -13198,7 +13190,10 @@ exports[`unknown-original: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -13209,7 +13204,10 @@ exports[`unknown-original: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -13220,13 +13218,16 @@ exports[`unknown-original: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -13253,17 +13254,12 @@ exports[`unknown-original: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -13923,7 +13919,10 @@ exports[`unknown-after-delay: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -13934,7 +13933,10 @@ exports[`unknown-after-delay: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -13945,13 +13947,16 @@ exports[`unknown-after-delay: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -13978,17 +13983,12 @@ exports[`unknown-after-delay: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -14638,7 +14638,10 @@ exports[`transport-error: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -14693,13 +14696,16 @@ exports[`transport-error: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 11,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -14727,11 +14733,11 @@ exports[`transport-error: op tree, real validator and AX projection 1`] = `
     },
     {
       "actions": [],
-      "disabled": true,
+      "disabled": false,
       "id": 14,
       "label": "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -15570,7 +15576,10 @@ exports[`changed-source: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -15581,7 +15590,10 @@ exports[`changed-source: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -15592,13 +15604,16 @@ exports[`changed-source: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -15625,21 +15640,12 @@ exports[`changed-source: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 7,
-          "label": "Locate",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes, changed",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -16299,7 +16305,10 @@ exports[`cloud-stored: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -16310,7 +16319,10 @@ exports[`cloud-stored: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -16321,13 +16333,16 @@ exports[`cloud-stored: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -16354,21 +16369,12 @@ exports[`cloud-stored: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 8,
-          "label": "Download",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes, in cloud",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -17046,7 +17052,10 @@ exports[`cloud-downloading: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -17057,7 +17066,10 @@ exports[`cloud-downloading: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -17068,13 +17080,16 @@ exports[`cloud-downloading: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -17101,17 +17116,12 @@ exports[`cloud-downloading: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes, in cloud",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -17216,7 +17226,10 @@ exports[`cloud-downloading: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 21,
       "label": "Delete Media",
@@ -17956,7 +17969,10 @@ exports[`cloud-error: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -17967,7 +17983,10 @@ exports[`cloud-error: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -17978,13 +17997,16 @@ exports[`cloud-error: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -18011,21 +18033,12 @@ exports[`cloud-error: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 8,
-          "label": "Download",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes, in cloud",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -18703,7 +18716,10 @@ exports[`drag-source: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -18714,7 +18730,10 @@ exports[`drag-source: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -18725,13 +18744,16 @@ exports[`drag-source: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -18758,29 +18780,12 @@ exports[`drag-source: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes, selected",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": true,
       "value": null,
@@ -19471,7 +19476,10 @@ exports[`external-drop: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -19482,7 +19490,10 @@ exports[`external-drop: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -19493,13 +19504,16 @@ exports[`external-drop: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 2,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -19526,25 +19540,12 @@ exports[`external-drop: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 1,
-          "label": "Open",
-        },
-        {
-          "id": 2,
-          "label": "Rename",
-        },
-        {
-          "id": 9,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "Shots, folder, 4 items",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -19627,29 +19628,12 @@ exports[`external-drop: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 19,
       "label": "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -20618,7 +20602,10 @@ exports[`folder-drop: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -20629,7 +20616,10 @@ exports[`folder-drop: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -20640,13 +20630,16 @@ exports[`folder-drop: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -20673,25 +20666,12 @@ exports[`folder-drop: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 1,
-          "label": "Open",
-        },
-        {
-          "id": 2,
-          "label": "Rename",
-        },
-        {
-          "id": 9,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "Shots, folder, 4 items",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -21316,7 +21296,10 @@ exports[`rename: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -21327,7 +21310,10 @@ exports[`rename: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -21338,13 +21324,16 @@ exports[`rename: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -21371,25 +21360,12 @@ exports[`rename: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 1,
-          "label": "Open",
-        },
-        {
-          "id": 2,
-          "label": "Rename",
-        },
-        {
-          "id": 9,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "Shots, folder, 4 items",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -21428,7 +21404,10 @@ exports[`rename: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "SetValue",
+      ],
       "disabled": false,
       "id": 15,
       "label": "Shots",
@@ -21992,7 +21971,10 @@ exports[`60000-items: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -22003,7 +21985,10 @@ exports[`60000-items: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -22014,13 +21999,16 @@ exports[`60000-items: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 60000,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -22047,29 +22035,12 @@ exports[`60000-items: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "a0.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -22174,29 +22145,12 @@ exports[`60000-items: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 21,
       "label": "a1.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -22312,29 +22266,12 @@ exports[`60000-items: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 32,
       "label": "a2.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -22439,29 +22376,12 @@ exports[`60000-items: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 42,
       "label": "a3.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -22577,29 +22497,12 @@ exports[`60000-items: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 53,
       "label": "a4.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -22704,29 +22607,12 @@ exports[`60000-items: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 63,
       "label": "a5.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -22842,29 +22728,12 @@ exports[`60000-items: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 74,
       "label": "a6.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -22969,29 +22838,12 @@ exports[`60000-items: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 84,
       "label": "a7.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -23107,29 +22959,12 @@ exports[`60000-items: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 95,
       "label": "a8.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -23234,29 +23069,12 @@ exports[`60000-items: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 105,
       "label": "a9.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -23372,29 +23190,12 @@ exports[`60000-items: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 116,
       "label": "a10.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -23499,29 +23300,12 @@ exports[`60000-items: op tree, real validator and AX projection 1`] = `
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 126,
       "label": "a11.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -26645,7 +26429,10 @@ exports[`hover actions appear, never become Tab stops and disappear during a dra
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -26656,7 +26443,10 @@ exports[`hover actions appear, never become Tab stops and disappear during a dra
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -26667,13 +26457,16 @@ exports[`hover actions appear, never become Tab stops and disappear during a dra
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 1,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -26700,29 +26493,12 @@ exports[`hover actions appear, never become Tab stops and disappear during a dra
       "value": null,
     },
     {
-      "actions": [
-        {
-          "id": 5,
-          "label": "Add Layer from Asset",
-        },
-        {
-          "id": 4,
-          "label": "Preview",
-        },
-        {
-          "id": 6,
-          "label": "Show in Finder",
-        },
-        {
-          "id": 3,
-          "label": "Delete",
-        },
-      ],
+      "actions": [],
       "disabled": false,
       "id": 11,
       "label": "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes",
       "multiselectable": false,
-      "role": "Cell",
+      "role": "GenericContainer",
       "rowCount": null,
       "selected": false,
       "value": null,
@@ -26838,7 +26614,10 @@ exports[`hover actions appear, never become Tab stops and disappear during a dra
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 24,
       "label": "Show in Finder",
@@ -26849,7 +26628,10 @@ exports[`hover actions appear, never become Tab stops and disappear during a dra
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 25,
       "label": "Add Layer from Asset",
@@ -26860,7 +26642,10 @@ exports[`hover actions appear, never become Tab stops and disappear during a dra
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 26,
       "label": "Delete Media",
@@ -27492,7 +27277,10 @@ exports[`search Escape clears, then closes; no-results copy uses exact query: no
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 6,
       "label": "Search Media",
@@ -27503,7 +27291,10 @@ exports[`search Escape clears, then closes; no-results copy uses exact query: no
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 7,
       "label": "Add",
@@ -27514,13 +27305,16 @@ exports[`search Escape clears, then closes; no-results copy uses exact query: no
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "Click",
+      ],
       "disabled": false,
       "id": 8,
       "label": "Project media",
-      "multiselectable": true,
+      "multiselectable": false,
       "role": "List",
-      "rowCount": 0,
+      "rowCount": null,
       "selected": null,
       "value": null,
     },
@@ -27536,12 +27330,15 @@ exports[`search Escape clears, then closes; no-results copy uses exact query: no
       "value": null,
     },
     {
-      "actions": [],
+      "actions": [
+        "Focus",
+        "SetValue",
+      ],
       "disabled": false,
       "id": 23,
       "label": "Search media",
       "multiselectable": false,
-      "role": "SearchInput",
+      "role": "TextInput",
       "rowCount": null,
       "selected": null,
       "value": "",

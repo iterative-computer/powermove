@@ -34,10 +34,6 @@ name = "ui_kit"
 path = "../tests/ui_kit.rs"
 
 [[example]]
-name = "ui_kit_wire"
-path = "../examples/ui_kit_wire.rs"
-
-[[example]]
 name = "host_wire"
 path = "../examples/host_wire.rs"
 

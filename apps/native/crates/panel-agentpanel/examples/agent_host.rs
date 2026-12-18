@@ -1,5 +1,5 @@
-//! Test-only JSON-lines bridge: public HostClient -> HostRouter/HostDataService
-//! -> real Agent Panel -> six-op view. Synthetic Store/native facts, no runtime IO.
+//! Runs the real Agent panel model behind the panel's JS tests, with a synthetic
+//! store and no runtime.
 use pm_agents::persistence::Store;
 use pm_panel_agentpanel::{
     model::{Effect, Panel},
@@ -120,23 +120,10 @@ fn main() {
         effects: vec![],
     }));
     let mut router = None;
-    let mut surface = pm_surface::Surface::default();
     for line in io::stdin().lock().lines() {
         let result = (|| -> Result<Value, String> {
             let input: Value = serde_json::from_str(&line.map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
-            if let Some(commit) = input.get("commit") {
-                let diagnostics = surface
-                    .apply_json(&commit.to_string())
-                    .map_err(|e| format!("{e:?}"))?;
-                let ax = pm_surface::kit::accessibility_tree(
-                    &surface,
-                    &pm_surface::kit::Layout::new(),
-                    None,
-                );
-                let nodes: Vec<_> = ax.nodes.iter().map(|(id,node)|json!({"id":id.0,"role":format!("{:?}",node.role()),"label":node.label(),"value":node.value(),"rowCount":node.row_count(),"disabled":node.is_disabled()})).collect();
-                return Ok(json!({"diagnostics":diagnostics,"accessibility":nodes}));
-            }
             if let Some(native) = input.get("native") {
                 state.lock().unwrap().native = native.clone();
                 return Ok(json!({"fixture":true}));

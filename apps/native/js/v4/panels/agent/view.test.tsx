@@ -2,6 +2,7 @@ import { test, expect } from "bun:test";
 import type { Json } from "../../src/protocol";
 import type { ComponentChild } from "preact";
 import { createRoot, type Commit } from "../../src";
+import { replay } from "../../eval/native-wire";
 import {
   AgentPanel,
   AgentView,
@@ -22,26 +23,13 @@ function mount() {
   });
   return { root, commits };
 }
-function replay(commits: Commit[]) {
-  const result = Bun.spawnSync([process.env.PM_UI_KIT_WIRE!], {
-    stdin: new TextEncoder().encode(
-      commits.map((c) => JSON.stringify(c)).join("\n") + "\n",
-    ),
-  });
-  expect(result.exitCode).toBe(0);
-  return result.stdout
-    .toString()
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-}
 function assertWire(commits: Commit[]) {
   const replies = replay(commits);
   for (const row of replies) {
     expect(row.accepted).toBe(true);
     expect(row.diagnostics).toEqual([]);
     expect(row.wireDiagnostics).toEqual([]);
-    expect(row.accessibilityNodes).toBe(Object.keys(row.nodes).length);
+    expect(row.accessibility).toHaveLength(Object.keys(row.nodes).length);
   }
   return replies.at(-1);
 }

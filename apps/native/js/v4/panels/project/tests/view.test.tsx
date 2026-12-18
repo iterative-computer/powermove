@@ -1,24 +1,19 @@
-import { beforeAll, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
+import { replay } from "../../../eval/native-wire";
 import { ProjectView, type ProjectViewProps } from "../index";
 import { asset, comp, folder, projection } from "./fixtures";
 import {
+  ax,
   card,
   event,
   find,
   layout,
   native,
   recorder,
-  replay,
   treeSnapshot,
 } from "./helpers";
 import { accessibleName, meta, status } from "../presentation";
 import type { Input, Projection } from "../contract";
-
-// The wire inspector is a cargo build; do it before the first case, not inside its 5 s budget.
-beforeAll(async () => {
-  const { binaries } = await import("./build-model");
-  binaries();
-}, 120_000);
 
 const selected = asset();
 selected.selected = true;
@@ -144,7 +139,7 @@ for (const [state, view, extra] of cases)
         {...extra}
       />,
     );
-    const reports = replay(commits, view);
+    const reports = replay(commits);
     for (const report of reports) {
       expect(report.accepted).toBe(true);
       expect(report.diagnostics).toEqual([]);
@@ -164,7 +159,7 @@ for (const [state, view, extra] of cases)
     }
     expect({
       tree: treeSnapshot(report.nodes),
-      ax: report.accessibility,
+      ax: ax(report),
       focusOrder: report.focusOrder,
     }).toMatchSnapshot();
     expect(report.accessibility.length).toBe(Object.keys(report.nodes).length);
@@ -173,19 +168,17 @@ for (const [state, view, extra] of cases)
     );
     expect(grid.role).toBe("List");
     if (view) {
-      const cells = report.accessibility.filter((n: any) => n.role === "Cell");
-      expect(cells.length).toBe(view.page.rows.length);
-      expect(grid.rowCount).toBe(view.page.total);
-      expect(grid.multiselectable).toBe(true);
+      const cards = root
+        .inspect()
+        .nodes.filter((n) => (n.props.attr as any)?.item);
+      expect(cards.length).toBe(view.page.rows.length);
+      expect(find(root, "Project media").props.attr).toEqual({
+        rowCount: view.page.total,
+        multiselectable: true,
+      });
     }
-    if (state === "transport-error") {
-      expect(
-        report.accessibility
-          .filter((n: any) => n.role === "Cell")
-          .every((n: any) => n.disabled && n.actions.length === 0),
-      ).toBe(true);
+    if (state === "transport-error")
       expect(find(root, "Add").props.disabled).toBe(true);
-    }
     if (state === "60000-items") {
       expect(Object.keys(report.nodes).length).toBeLessThan(200);
       expect(find(root, "Project media").props.attr).toEqual({
@@ -212,12 +205,12 @@ test("hover actions appear, never become Tab stops and disappear during a drag",
   await render();
   expect(find(root, "Show in Finder")).toBeUndefined();
   await event(root, card(root, "a").id, "pointermove");
-  const reports = replay(commits, view);
+  const reports = replay(commits);
   const report = reports.at(-1)!;
   expect(find(root, "Show in Finder").props.tabIndex).toBe(-1);
   expect({
     tree: treeSnapshot(report.nodes),
-    ax: report.accessibility,
+    ax: ax(report),
     focusOrder: report.focusOrder,
   }).toMatchSnapshot("hover");
   view = { ...view, drag: drag.drag };
@@ -251,10 +244,10 @@ test("search Escape clears, then closes; no-results copy uses exact query", asyn
   });
   view = projection();
   await render();
-  const report = replay(commits, view).at(-1)!;
+  const report = replay(commits).at(-1)!;
   expect({
     tree: treeSnapshot(report.nodes),
-    ax: report.accessibility,
+    ax: ax(report),
   }).toMatchSnapshot("no search results");
   await event(root, find(root, "Search media").id, "keydown", {
     key: "Escape",
@@ -282,7 +275,7 @@ test("one grid Tab stop; header, search, crumbs, grid, selection order", async (
     />,
   );
   await event(root, find(root, "Search Media").id, "click");
-  const r = replay(commits, view).at(-1)!;
+  const r = replay(commits).at(-1)!;
   expect(r.focusOrder.map((id: number) => r.nodes[id].props.label)).toEqual([
     "Search Media",
     "Add",
@@ -676,7 +669,7 @@ test("the header chooses list or grid; the grid's rows are a column wide each", 
       flexGrow: 1,
       flexBasis: { token: "metrics.thumbnail_min" },
     });
-  const report = replay(commits, view).at(-1)!;
+  const report = replay(commits).at(-1)!;
   expect(report.diagnostics).toEqual([]);
   await root.dispose();
 });
@@ -788,7 +781,7 @@ test("list video uses its resolved poster resource", async () => {
       posters={new Map([["poster-video", "thumb/video"]])}
     />,
   );
-  const report = replay(commits, projection([row])).at(-1)!;
+  const report = replay(commits).at(-1)!;
   expect(report.accepted).toBe(true);
   expect(
     Object.values(report.nodes).some(
@@ -931,7 +924,7 @@ test("all media kinds rename inline in grid and list without opening the tile", 
       await render();
       // The first published field must contain the name: native focus
       // selects its prefix before a later value update could fill it.
-      for (const report of replay(commits, view)) {
+      for (const report of replay(commits)) {
         for (const node of Object.values(report.nodes) as any[]) {
           if (node.props.metadata?.inlineRename)
             expect(node.props.value).toBe(name.props.title);

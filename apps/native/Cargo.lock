@@ -5943,18 +5943,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pm-effect-controls-wire"
-version = "0.1.0"
-dependencies = [
- "pm-design",
- "pm-kernel",
- "pm-model",
- "pm-panel-inspector",
- "pm-surface",
- "serde_json",
-]
-
-[[package]]
 name = "pm-engine-service"
 version = "0.1.0"
 dependencies = [
@@ -6049,15 +6037,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "wgpu",
-]
-
-[[package]]
-name = "pm-export-panel-wire"
-version = "0.1.0"
-dependencies = [
- "pm-design",
- "pm-surface",
- "serde_json",
 ]
 
 [[package]]
@@ -6401,16 +6380,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pm-panel-effects-conformance"
-version = "0.1.0"
-dependencies = [
- "accesskit",
- "pm-design",
- "pm-surface",
- "serde_json",
-]
-
-[[package]]
 name = "pm-panel-inspector"
 version = "0.1.0"
 dependencies = [
@@ -6477,20 +6446,6 @@ dependencies = [
 [[package]]
 name = "pm-perf"
 version = "0.1.0"
-
-[[package]]
-name = "pm-project-panel-check"
-version = "0.1.0"
-dependencies = [
- "accesskit",
- "pm-design",
- "pm-kernel",
- "pm-model",
- "pm-panel-media",
- "pm-surface",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "pm-promedia"
