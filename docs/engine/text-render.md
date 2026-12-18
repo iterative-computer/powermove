@@ -287,8 +287,7 @@ cargo run -p pm-protocol --bin pm-protocol-gen -- --check
 
 Engine wall-clock numbers under shared machine load are diagnostic. Paired app
 latency is qualified only in the orchestrator's quiet window, without
-loosening the existing threshold; the native app's harness is
-[tools/perf-gate](../../tools/perf-gate/README.md).
+loosening the existing threshold.
 
 The Electron app gates below are historical: `apps/desktop`, its addons and
 `pm-perfbench` (with the `text_cold` and `typing_60` ratchets) were removed.
