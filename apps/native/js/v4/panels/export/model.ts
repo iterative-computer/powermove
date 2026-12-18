@@ -18,8 +18,7 @@ import {
   type Profile,
 } from "./spec";
 
-/** A projection of pm-promedia + engine facts, never a writable project mirror.
- * The native KernelData adapter must implement this channel; see README API gaps. */
+/** A projection of pm-promedia + engine facts, never a writable project mirror. */
 export type Options = {
   [key: string]: Json | undefined;
   format: Format;
