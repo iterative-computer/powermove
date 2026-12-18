@@ -17,7 +17,7 @@ separately. These hashes pin the audit even if either branch advances.
 
 Read together with HANDOFF.md, p0-decisions.md,
 C-MATRIX, D-STATE, [W1](w1-workflows.md),
-[keymap](w1-keymap.md), [traces](traces.md), [surfaces](surfaces.md),
+[keymap](w1-keymap.md), [traces](traces.md),
 [MCP](mcp.md), [engine service](engine-service.md) and
 [first launch](first-launch.md). Source paths below are repository-relative;
 inspect immutable evidence with `git show COMMIT:PATH` or `git show COMMIT -- PATH`.
@@ -83,12 +83,12 @@ separate native cutover addition in W1, not a feature added on this main range.
 | K | Kernel/project/history: [kernel](kernel.md), `apps/native/crates/kernel/src/{commands,project_io,session.rs,persistence.rs}` | PMV readers/writer, raw unknown-field preservation, locks, transactions/history and typed edits exist. A field surviving round-trip does not prove evaluation or UI. |
 | E | Engine/media/export: [engine service](engine-service.md), [pro media](pro-media.md), [pro editing](pro-editing.md) | In-process workers, source/media/export/cache/color primitives exist. Full-project parity, physical A/V, codecs/HDR and production resources remain open. |
 | X | Extensions: C-MATRIX, V8, [compat](compat-realm.md), S5, [raster](recorder.md) | Frozen helpers and additive async render wrappers exist; complete PM/backend/recorder/remote-DOM/Store comparisons remain open. No capability flag is accepted from its name alone. |
-| B | Built-ins: [Inspector](panels/inspector.md), [Timeline](panels/timeline.md), [Viewer](panels/viewerchrome.md), [surfaces](surfaces.md) | Models and v4 trees exist. Nine live mounts on the built-ins lane have incomplete presentation/actions and no final Mac/Opus acceptance. |
-| S | Shell/layout/OS: [shell](shell.md), OS base, [surfaces](surfaces.md), [design](design/language.md) | Workspace/session/overlay primitives and approved specs exist; app input, IME, AX, menus, focus, docking and window lifecycle need Mac proof. |
+| B | Built-ins: [Inspector](panels/inspector.md), [Timeline](panels/timeline.md), [Viewer](panels/viewerchrome.md) | Models and v4 trees exist. Nine live mounts on the built-ins lane have incomplete presentation/actions and no final Mac/Opus acceptance. |
+| S | Shell/layout/OS: [shell](shell.md), OS base, [design](design/language.md) | Workspace/session/overlay primitives and approved specs exist; app input, IME, AX, menus, focus, docking and window lifecycle need Mac proof. |
 | A | Agents/providers: [agents](agents.md), replay, [agent panel](design/panels/agent-panel.md) | Rust provider state machines, persistence and workspace guards exist. Real providers, coordinator/tool lifecycle and strict replay identity remain open. |
 | M | Rust MCP/headless: [MCP](mcp.md), [CLI](cli.md) | Frozen 67 schemas; concrete bodies/adapters are distinguished from 36 pending bodies. Engine/export adapters require actual hosts. |
 | P | Profile/migration/storage/services: D-STATE, [services](services.md), [first launch](first-launch.md), migration | Gzip/legacy readers, immutable checkpoints/media objects and archive-safe services exist. Full closure, reverse migration, real profile, signed Keychain/updater and UI remain open. |
-| D | Opus/pm-design: [tokens](design/tokens.md), [surface inventory](surfaces.md), reviews | Existing approved specs/tokens control presentation; descriptions of Electron visuals below are source observations only. |
+| D | Opus/pm-design: [tokens](design/tokens.md), reviews | Existing approved specs/tokens control presentation; descriptions of Electron visuals below are source observations only. |
 | W | Public website/branding: `apps/www`, `assets/brand`, `packages/player` | Outside the native app implementation; preserve website consumers when pruning desktop export plumbing. |
 
 Read-only working-lane evidence: engine `7ca9048a586c824fcbfa138f4ae93285b07a7087`
@@ -363,9 +363,8 @@ Storage (Settings explicitly leaves these for later), provider discovery/context
 warnings and the nine-client setup surface. Neutral inventory placeholder for
 unwritten states: **spec pending**. No layout, wording, color or gesture is
 proposed here. Existing Agent/Timeline/Inspector/menu/tooltip specs apply where
-present; Opus must review any delta-specific state they do not describe. Track
-this alongside the already open surfaces in `surfaces.md`, not as an inferred
-approval to copy main's chrome.
+present; Opus must review any delta-specific state they do not describe. This is
+not an approval to copy main's chrome.
 
 Mac verification remains necessary for AppKit text menus/Writing Tools/Services,
 clipboard/Finder/focus/IME/AX, docking/fullscreen/maximize and all real panel

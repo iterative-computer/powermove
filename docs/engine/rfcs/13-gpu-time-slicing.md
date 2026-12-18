@@ -17,8 +17,8 @@ keeps one in flight, submits only into the gap after the interactive
 engine's frame (frame alignment), runs at utility QoS during playback (user
 exports use default QoS while idle), and yields when the
 interactive engine reports a deadline miss. Blender jobs pause during
-playback. Spike S8 measured the policy (`docs/engine/spikes/S8.md`); plan
-section 26 amendment 12 adopted it.
+playback. Plan section 26
+amendment 12 adopted the policy.
 
 ## Types
 

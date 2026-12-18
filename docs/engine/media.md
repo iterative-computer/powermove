@@ -1,11 +1,10 @@
 # pm-media: design notes
 
-Production media I/O for plan section 13, built from the S6 spike
-(`docs/engine/spikes/S6.md`). Crates:
+Production media I/O for plan section 13, as two crates:
 `engine/crates/pm-media` (probe, index, decode, images, cache, hashing) and the
 decode-in half of `engine/crates/pm-gpu` (zero-copy import, normalization,
 deinterlacing). This file records how the code meets the plan and where it
-departs from the spike; the plan stays the authority.
+departs from it.
 
 ## Source media surfaces
 

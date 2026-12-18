@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Generates pm-media's regression corpus: the S6 random-access corpus
-# (docs/engine/spikes/S6.md) plus the professional and legacy formats section 13
-# lists that S6 did not cover (interlaced MXF, DNxHD and DNxHR, CineForm, DV,
+# Generates pm-media's regression corpus: random-access clips, the professional and
+# legacy formats section 13 lists (interlaced MXF, DNxHD and DNxHR, CineForm, DV,
 # MJPEG, fragmented MP4, AVI) and audio files for priming.
 #
 #   engine/crates/pm-media/tests/corpus/gen.sh [out-dir]

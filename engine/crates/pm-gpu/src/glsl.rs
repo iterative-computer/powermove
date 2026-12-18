@@ -19,9 +19,7 @@
 //!    all-ones sample mask from every fragment shader (amendment 11), and
 //!    validate with derivative uniformity off.
 //!
-//! Ported from the S7 spike's `s7-glsl` (docs/engine/spikes/S7.md, "Pipeline
-//! findings"), which compiled all 49 three.js r180 programs of the 3D corpus
-//! and replayed them within the 3D bar. Functions taking sampler parameters
+//! Compiles all 49 three.js r180 programs of the 3D corpus. Functions taking sampler parameters
 //! need SPIRV-Tools' opaque inliner, which this module does not link yet:
 //! such programs (shadow maps, transmission, CubeUV environment maps) are
 //! refused with an error naming the function, never compiled wrong.

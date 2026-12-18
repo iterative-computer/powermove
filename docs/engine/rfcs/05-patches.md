@@ -303,14 +303,12 @@ compares live JSON semantics with its shadow (retained raw aliases included),
 then compares independent JS/Rust integrity digests of the shadow and pm-wasm.
 Changed containers invalidate ancestor digests; unchanged subtrees reuse them.
 Channels and bulk non-id arrays are hashed together to avoid one tiny hash per
-baked keyframe. `docs/engine/write-path.md` specifies this local encoding and its
-cache bounds. Protocol `ConsistencyCheck` and resync still carry canonical
+baked keyframe. Protocol `ConsistencyCheck` and resync still carry canonical
 SHA-256, and a local mismatch still forces a checked canonical resync.
 
 ### The identity registry (Phase 1, `pm-wasm`)
 
-Specified by the renderer write path (`docs/engine/write-path.md`,
-`apps/desktop/src/renderer/src/engine-doc/native.ts`): a live layer is
+A live layer is
 addressed by `PM.curComp()`'s id and its index in that composition (checked
 against the mirror's id at that index; a mismatch repairs the mirror before
 answering); a layer outside the composition is sent as JSON and evaluated

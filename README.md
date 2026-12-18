@@ -156,7 +156,7 @@ The kernel is the single writer to every project. Panels, extensions, and agents
 
 Further reading: [native engine design](docs/rust-engine.md) ·
 [kernel](docs/native/kernel.md) · [shell](docs/native/shell.md) ·
-[MCP tools](docs/native/mcp.md) · [design language](docs/design.md) ·
+[MCP tools](docs/native/mcp.md) · [design language](docs/native/design/language.md) ·
 [all docs](docs/README.md)
 
 ## Repository layout
@@ -275,7 +275,7 @@ Issues and pull requests are welcome. For larger changes, open an issue or stop 
 
 - Work on a branch (`feat/…`, `fix/…`), not directly on `main`. Pull requests are merged rather than squashed, so keep each commit self-contained.
 - Run checks for what you changed: `cargo fmt`, `cargo clippy`, and `cargo test` for Rust; `bun run typecheck` and `bun run test` for JavaScript.
-- UI changes follow the [design language](docs/design.md). Keep nested corners concentric (`Outer R = Inner R + Padding`).
+- UI changes follow the [design language](docs/native/design/language.md). Keep nested corners concentric (`Outer R = Inner R + Padding`).
 - Read [AGENTS.md](AGENTS.md) before your first commit — it's short and applies to both people and agents.
 
 ## Security

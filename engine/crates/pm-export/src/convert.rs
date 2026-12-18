@@ -3,11 +3,10 @@
 //! Converts premultiplied RGBA working frames (Rec.709 primaries; E-encoded in
 //! Standard, linear with linear blending on) into what each encoder takes:
 //! `y416` for ProRes 4444, `v216` for ProRes 422 (amendment 6), `420v` for H.264
-//! and HEVC Main, `x420` for HEVC Main10, `v0a8` for HEVC with alpha (S2),
+//! and HEVC Main, `x420` for HEVC Main10, `v0a8` for HEVC with alpha,
 //! `yuv420p` and `yuva420p` for libvpx, and full-range RGBA for PNG. This is the
 //! reference the GPU encoder-input pass is checked against and the fallback when
-//! no GPU pass runs. It follows S2's prototype pass
-//! (spike S2's `pipeline.wgsl`, docs/engine/spikes/S2.md) exactly, in f64:
+//! no GPU pass runs. In f64:
 //!
 //! * alpha: opaque outputs take premultiplied values (compositing over black);
 //!   straight outputs unpremultiply, guarded below α = 1/4096; premultiplied outputs

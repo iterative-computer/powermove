@@ -4,8 +4,7 @@ Plan section 11 (all of it), section 8 (the watchdog; the effect pass and transi
 nodes), section 25 (the shader gate, the WebGL-unstable class), amendment 9, and
 contract 10. Code:
 
-- `engine/crates/pm-glsl`: the production form of spike S3's naga path
-  (`docs/engine/spikes/S3.md`): limits, ES validation, normalize, glslang, the SPIR-V
+- `engine/crates/pm-glsl`: the GLSL to naga path: limits, ES validation, normalize, glslang, the SPIR-V
   rewrites and bind check, naga; the translation cache; isolation under a deadline; the
   fuzz target `pm-glsl-fuzz`.
 - `engine/crates/pm-render/src/effects/`: definitions (contract 10) and their programs,
