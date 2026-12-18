@@ -926,7 +926,7 @@ async fn handle(
         "capture_panel" if matches!(panel.as_str(), "window" | "toolbar") => {
             settle(call, &target, cx).await?;
             let shot = target.with(cx, |_, _, window, _| {
-                let ns = crate::platform::ns_window(window)
+                let ns = pm_shell::appkit::ns_window(window)
                     .ok_or_else(|| Error::unavailable("This window has no native window to capture."))?;
                 let frame = ns.frame().size;
                 let toolbar = frame.height - ns.contentLayoutRect().size.height;
@@ -2048,7 +2048,7 @@ fn grab_window(
     let viewport_w = f32::from(viewport.width);
     let viewport_h = f32::from(viewport.height);
     let scale = window.scale_factor().max(1.0);
-    if let Some(number) = crate::platform::ns_window(window)
+    if let Some(number) = pm_shell::appkit::ns_window(window)
         .and_then(|ns| u32::try_from(ns.windowNumber()).ok())
         .filter(|&n| n > 0)
         && let Some(image) = capture_native_window(number)

@@ -1968,16 +1968,7 @@ impl SurfaceView {
         if messages.is_empty() || !self.appkit {
             return;
         }
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let Ok(handle) = HasWindowHandle::window_handle(window) else {
-            return;
-        };
-        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-            return;
-        };
-        let view: objc2::rc::Retained<objc2_app_kit::NSView> =
-            unsafe { objc2::rc::Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
-        if let Some(ns_window) = view.window() {
+        if let Some(ns_window) = pm_shell::appkit::ns_window(window) {
             for message in messages {
                 crate::v4_native::announce(&ns_window, &message);
             }

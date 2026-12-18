@@ -20,8 +20,6 @@ pub mod drag;
 pub mod agent_menu;
 #[cfg(target_os = "macos")]
 pub mod appkit;
-#[cfg(target_os = "macos")]
-pub use appkit::native_color;
 pub mod area;
 #[cfg(target_os = "macos")]
 pub mod brand;

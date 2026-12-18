@@ -894,7 +894,7 @@ impl Popout {
         let backdrop = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
         backdrop.setWantsLayer(true);
         if let Some(l) = backdrop.layer() {
-            let ground = pm_shell::native_color(
+            let ground = pm_shell::appkit::native_color(
                 pm_design::Tokens::new(Default::default(), Default::default())
                     .colors
                     .viewer,
