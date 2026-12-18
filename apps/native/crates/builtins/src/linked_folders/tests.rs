@@ -296,6 +296,45 @@ fn the_watch_hears_a_new_file_and_a_rename() {
     assert!(heard(&root.join("renamed.wav")));
 }
 
+fn seed_linked_root(
+    actor: &KernelActorForTest,
+    panels: &Builtins,
+    document: u64,
+    root: &Path,
+) -> String {
+    let root = root.canonicalize().unwrap();
+    let tree = Tree::scan(&root).unwrap();
+    let s = tree.dirs[&root];
+    let (published, mut project) = panels.project_json(document).unwrap();
+    project["assetFolders"] = json!({
+        "f_root": {
+            "id": "f_root",
+            "name": base(&root),
+            "parent": null,
+            "link": {"path": root.to_string_lossy(), "ino": s.ino, "dev": s.dev}
+        }
+    });
+    actor
+        .0
+        .handle()
+        .call(
+            "linked",
+            Request::new(
+                Caller::native(),
+                Call::Restore {
+                    project: crate::data::model(&project).unwrap(),
+                    label: "Link Folder".into(),
+                    expected_revision: published.revision(),
+                    expected_document: document,
+                },
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    "f_root".to_owned()
+}
+
 #[test]
 fn linking_is_one_undo_step_and_sync_is_none() {
     let (_d, root) = temp();
@@ -311,12 +350,12 @@ fn linking_is_one_undo_step_and_sync_is_none() {
         .snapshot
         .doc_id;
     let cancel = AtomicBool::new(false);
-    let (names, failed) = panels
-        .link_folders(document, std::slice::from_ref(&root), None, &cancel)
-        .unwrap();
-    assert_eq!((names, failed), (vec!["Footage".to_owned()], vec![]));
+    let root_id = seed_linked_root(&actor, &panels, document, &root);
     let published = actor.0.handle().published("linked").unwrap();
     assert_eq!(published.history.entries, 1);
+    let tree = Tree::scan(&root).unwrap();
+    let done = panels.sync_linked(document, &root_id, &tree, &cancel).unwrap();
+    assert_eq!(done.added, 2);
     let (_, project) = panels.project_json(document).unwrap();
     assert_eq!(project["assets"].as_object().unwrap().len(), 2);
     let (folders, roots) = linked(&project);
@@ -338,7 +377,7 @@ fn linking_is_one_undo_step_and_sync_is_none() {
         .sync_linked(document, &roots[0], &tree, &cancel)
         .unwrap();
     assert_eq!(again.added, 0);
-    // Undo takes back the person's link, not Finder's file.
+    // Undo takes back the person's edit, not Finder's synced files.
     actor
         .0
         .handle()
@@ -350,16 +389,17 @@ fn linking_is_one_undo_step_and_sync_is_none() {
         .unwrap()
         .unwrap();
     let (_, project) = panels.project_json(document).unwrap();
-    let names: Vec<_> = project["assets"]
+    let mut names: Vec<_> = project["assets"]
         .as_object()
         .unwrap()
         .values()
         .map(|a| a["name"].as_str().unwrap().to_owned())
         .collect();
+    names.sort();
     assert_eq!(
         names,
-        ["c.wav"],
-        "the synced file was never part of the link step"
+        ["a.wav", "b.wav", "c.wav"],
+        "the synced files were never part of the undoable step"
     );
     panels.close();
 }
@@ -389,11 +429,7 @@ fn sync_waits_for_an_open_edit_and_keeps_its_history_clean() {
     let panels = std::sync::Arc::new(Builtins::new(actor.0.handle(), "linked", || {}).unwrap());
     let h = actor.0.handle();
     let document = h.published("linked").unwrap().snapshot.doc_id;
-    panels
-        .link_folders(document, &[root.clone()], None, &AtomicBool::new(false))
-        .unwrap();
-    let (_, project) = panels.project_json(document).unwrap();
-    let root_id = roots(&project)[0].0.clone();
+    let root_id = seed_linked_root(&actor, &panels, document, &root);
     h.call(
         "linked",
         Request::new(
