@@ -1,5 +1,4 @@
-//! The section 11 translation pipeline (amendment 9: the naga path of
-//! spike S3, `docs/engine/spikes/S3.md`, "Pipeline as built").
+//! The section 11 translation pipeline (amendment 9: the naga path).
 //!
 //! 0. **Limits** on the author's program ([`crate::limits::check_source`]).
 //! 1. **ES validation**: glslang's GLSL ES 3.00 front end compiles and links

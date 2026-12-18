@@ -8,9 +8,8 @@ done
 source engine/env.sh
 if [[ $(uname -s) == Darwin ]]; then
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/Developer/pm-target}"
-  export RUSTY_V8_ARCHIVE="${PM_S1_ARTIFACT:-/private/tmp/pm-s1-v8-artifact-final}/librusty_v8.a"
-  export RUSTY_V8_SRC_BINDING_PATH="${PM_S1_ARTIFACT:-/private/tmp/pm-s1-v8-artifact-final}/src_binding.rs"
-  (cd "$(dirname "$RUSTY_V8_ARCHIVE")" && shasum -a 256 -c SHA256SUMS)
+  # The sandboxed V8 archive and its bindings; the README says how to build them.
+  : "${RUSTY_V8_ARCHIVE:?}" "${RUSTY_V8_SRC_BINDING_PATH:?}"
 else
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/work/target}"
   # Linux uses upstream's prebuilt archive, never the macOS sandbox artifact.

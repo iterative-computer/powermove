@@ -3,6 +3,7 @@ import { EffectControls } from "../panel";
 import { states, selected, radius } from "./fixtures";
 import { fixture, event, find, nodes, wire } from "./helpers";
 import { projection } from "../contract";
+import { accessibility } from "../../../eval/native-wire";
 import type { Json } from "../../../src";
 
 test("the dock header contains the visible Effect Controls title", async () => {
@@ -39,14 +40,26 @@ for (const [name, value] of Object.entries(states())) {
     );
     const result = wire(f.commits);
     expect(result.diagnostics).toEqual([]);
-    expect(result.accessibilityNodes).toBeGreaterThan(1);
+    expect(result.accessibility.length).toBeGreaterThan(1);
     const data =
       JSON.stringify({
         ops: f.commits,
         tree: result.nodes,
         focusOrder: result.focusOrder,
-        accessibilityNodes: result.accessibilityNodes,
-        accessibility: result.accessibility,
+        accessibilityNodes: result.accessibility.length,
+        accessibility: accessibility(
+          result,
+          "children",
+          "disabled",
+          "expanded",
+          "id",
+          "label",
+          "numericValue",
+          "role",
+          "selected",
+          "toggled",
+          "value",
+        ),
       }) + "\n";
     const path = new URL(`../snapshots/${name}.json`, import.meta.url);
     if (process.env.UPDATE_EFFECT_SNAPSHOTS === "1")
@@ -141,8 +154,20 @@ for (const name of [
         ops: f.commits,
         tree: result.nodes,
         focusOrder: result.focusOrder,
-        accessibilityNodes: result.accessibilityNodes,
-        accessibility: result.accessibility,
+        accessibilityNodes: result.accessibility.length,
+        accessibility: accessibility(
+          result,
+          "children",
+          "disabled",
+          "expanded",
+          "id",
+          "label",
+          "numericValue",
+          "role",
+          "selected",
+          "toggled",
+          "value",
+        ),
       }) + "\n";
     const path = new URL(`../snapshots/${name}.json`, import.meta.url);
     if (process.env.UPDATE_EFFECT_SNAPSHOTS === "1")

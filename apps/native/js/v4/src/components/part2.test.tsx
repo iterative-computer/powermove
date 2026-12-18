@@ -2,6 +2,7 @@ import { test, expect } from "bun:test";
 import type { ComponentChild } from "preact";
 import { createRoot, type Commit } from "../index";
 import * as UI from "./index";
+import { replay } from "../../eval/native-wire";
 
 function recorder() {
   const commits: Commit[] = [];
@@ -10,17 +11,6 @@ function recorder() {
     return { accepted: true, revision: commit.baseRevision + 1 };
   });
   return { root, commits };
-}
-function replay(commits: Commit[]) {
-  const result = Bun.spawnSync([process.env.PM_UI_KIT_WIRE!], {
-    stdin: Buffer.from(commits.map((c) => JSON.stringify(c)).join("\n") + "\n"),
-  });
-  expect(result.exitCode).toBe(0);
-  return result.stdout
-    .toString()
-    .trim()
-    .split("\n")
-    .map((s) => JSON.parse(s));
 }
 const fixtures: [string, () => ComponentChild][] = [
   [
@@ -144,7 +134,7 @@ for (const [kind, fixture] of fixtures) {
           (d: { code: string }) => d.code !== "missingDesignToken",
         ),
       ).toEqual([]);
-      expect(row.accessibilityNodes).toBe(Object.keys(row.nodes).length);
+      expect(row.accessibility).toHaveLength(Object.keys(row.nodes).length);
     }
     const row = rows.at(-1);
     const n = Object.values(row.nodes).find(
@@ -213,7 +203,7 @@ test("ColourPopover Esc cancels and closed content is removed", async () => {
   );
   expect(closes).toEqual([true]);
   await root.render(render(false));
-  expect(replay(commits).at(-1).accessibilityNodes).toBe(1);
+  expect(replay(commits).at(-1).accessibility).toHaveLength(1);
   root.dispose();
 });
 test("menu additions preserve the frozen primitive schema and typed values", async () => {

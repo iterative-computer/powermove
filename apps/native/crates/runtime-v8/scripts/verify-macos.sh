@@ -36,7 +36,8 @@ for variable, digest in expected.items():
     if h.hexdigest() != digest:
         raise SystemExit('S1 artifact identity mismatch: ' + variable)
 PY
-cargo +1.96.1 test --locked --release --manifest-path "$PM_RUNTIME_CRATE/isolated/Cargo.toml" \
+cargo +1.96.1 test --locked --release --manifest-path "$PM_RUNTIME_CRATE/../../Cargo.toml" \
+  --package pm-runtime-v8 \
   --features macos-sandbox --no-run --message-format=json \
   > "$PM_RUNTIME_VERIFY/artifacts.jsonl"
 python3 - <<'PY'

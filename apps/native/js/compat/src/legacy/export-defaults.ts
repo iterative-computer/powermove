@@ -47,12 +47,6 @@ export const EXPORT_FORMAT_OPTIONS: Array<ExportOption<ExportFormat>> = [
   { v: "json", label: "Project file (.pmv)" },
 ];
 
-export const EXPORT_SCALE_OPTIONS: Array<ExportOption<number>> = [
-  { v: 0.5, label: "Half" },
-  { v: 1, label: "Full" },
-  { v: 2, label: "2×" },
-];
-
 export const EXPORT_QUALITY_OPTIONS: Array<ExportOption<ExportQuality>> = [
   { v: "draft", label: "Draft · 4 Mbps" },
   { v: "high", label: "High · 16 Mbps" },
@@ -62,17 +56,6 @@ export const EXPORT_QUALITY_OPTIONS: Array<ExportOption<ExportQuality>> = [
 export const EXPORT_RANGE_OPTIONS: Array<ExportOption<ExportRange>> = [
   { v: "work", label: "Work area" },
   { v: "all", label: "Full composition" },
-];
-
-export const EXPORT_FRAME_RATES = [
-  24000 / 1001,
-  24,
-  25,
-  30000 / 1001,
-  30,
-  50,
-  60000 / 1001,
-  60,
 ];
 
 /** Which delivery settings a format actually reads; the rest are noise. */

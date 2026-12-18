@@ -6,9 +6,6 @@ import { InspectorSession } from "./session";
 export * from "./contracts";
 export { InspectorPanel, InspectorSession };
 
-/** App activation must register this v4 entry for panel id `inspector`.
- * That unowned shell registration is deliberately not hidden in an example.
- */
 export async function mountInspector(
   session: InspectorSession,
   transport: Transport,

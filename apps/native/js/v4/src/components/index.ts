@@ -664,8 +664,7 @@ export function EmptyState(
     },
   );
 }
-// Names used by the existing v4 ports. The compiler/legacy ui.ts export switch is
-// outside this lane: consumers currently import this components entry explicitly.
+// The shorter names the panels use.
 export {
   InspectorRow as Row,
   NumberField as NumField,

@@ -6,14 +6,8 @@ import {
 } from "../../src";
 import { EffectsController } from "./controller";
 import { EffectControls, type PanelProps } from "./panel";
-import { PANEL_ID, PANEL_TITLE, type Platform } from "./contract";
+import type { Platform } from "./contract";
 
-export const effectControlsExtension = Object.freeze({
-  apiVersion: 4,
-  id: "builtin.effect-controls",
-  panel: PANEL_ID,
-  title: PANEL_TITLE,
-});
 export async function mountEffectControls(
   options: Omit<PanelProps, "controller"> & {
     transport: Transport;

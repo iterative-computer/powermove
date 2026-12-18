@@ -1,4 +1,3 @@
-/** Built-in v4 Agent extension. No app registration or legacy consumer is replaced. */
 export { AgentPanel, AgentView } from "./view";
 export { HostAgentModel, type AgentRegistration } from "./host";
 export type {
@@ -8,4 +7,3 @@ export type {
   NativeFacts,
   Action,
 } from "./contract";
-export { gaps } from "./gaps";

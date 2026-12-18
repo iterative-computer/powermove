@@ -42,11 +42,6 @@ export function trailingInk(
     ? "colors.selected_danger"
     : "colors.selected_secondary";
 }
-export const projectPanel = Object.freeze({
-  id: "assets",
-  title: "Project",
-  apiVersion: 4,
-});
 const text = {
   color: token("colors.text"),
   fontSize: token("typography.body"),

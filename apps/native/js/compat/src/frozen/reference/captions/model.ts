@@ -1,4 +1,4 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
+// @ts-nocheck: v1 reference source, maintained here
 /*
  * Captions model: presets, normalisation and the pure cue operations the
  * edit commands, the timeline and the Captions panel share. Every operation

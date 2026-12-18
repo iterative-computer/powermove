@@ -339,7 +339,7 @@ panels built from `InspectorRow`), from the kit, so a panel never sets it:
   `metrics.value_column`. A trailing control (a scale's link) stands
   outside the value column.
 - A split value (Position, Scale, Anchor Point) is two wells with no X or
-  Y letters: the values first, as After Effects shows them; the row's
+  Y letters: the values first; the row's
   label names the property. A locked layer shows each value once, dimmed,
   in the same wells.
 - Three ranks, one size apart at most: the panel's title (Title), then the
@@ -481,6 +481,35 @@ ruler 24, layer rows 30 (strip 26), property rows 22, bottom bar 24.
 - A strip too short for three letters of its name shows its colour alone.
 - Playing changes the playhead layer and the timecode only: the canvas, the
   bar and the rows are not repainted.
+
+## Editing
+
+- One intent is one Undo step, with a name. A drag, scrub or slider pull begins,
+  updates and commits one gesture; typing commits on Return or on leaving the
+  field; a command over several layers is one transaction. Escape puts everything
+  back and leaves no history.
+- An expensive, broad or generated change is previewed first, and the preview
+  says what will change. Apply makes the change, and one Undo takes it back.
+- A multi-selection stays whole unless the command is defined for one item.
+- Delete directly when Undo brings it back. Ask first only when the change
+  cascades, cannot be undone or removes files outside the project, and say what
+  goes.
+- A placeholder never looks like real content. Loading never blocks what still
+  works, and a long task can be stopped.
+- Colour, hover and motion are never the only sign of a state. Every action is
+  reachable from the keyboard and has an accessible name, and a menu, popover or
+  sheet gives focus back to what opened it.
+- A panel works at its narrowest width: labels give way before values and
+  controls do.
+
+## Words
+
+- Panels are nouns (Media, Properties), commands are verbs (Add Effect), sections
+  name what is in them (Transform).
+- An empty state says what belongs there or what to do next. An error says what
+  failed and how to fix it, in one sentence.
+- No exclamation marks, no “Oops”, no marketing, and no Submit or Continue when
+  there is a real verb.
 
 ## Three mistakes to avoid
 

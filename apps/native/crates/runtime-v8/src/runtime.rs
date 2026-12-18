@@ -1200,15 +1200,6 @@ impl RuntimePool {
         realms.insert(kind.clone(), Arc::downgrade(&inner));
         Ok(Realm { inner })
     }
-    /// Whole editor closure switches to Compat when any provider has a v1–3 fork.
-    pub fn builtin(&self, id: &str, compat_editor: bool) -> Result<Realm> {
-        let kind = builtin_cluster(id);
-        self.realm(if compat_editor && kind == RealmKind::BuiltinEditor {
-            RealmKind::Compat
-        } else {
-            kind
-        })
-    }
 }
 
 /// A task that has waited this many times the prompt's limit (wall time,

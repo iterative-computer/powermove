@@ -1,4 +1,4 @@
-import { binaries } from "./build-model";
+import { accessibility, nativeExample } from "../../../eval/native-wire";
 import { expect } from "bun:test";
 import {
   createRoot,
@@ -17,6 +17,8 @@ import type {
   Stamp,
 } from "../contract";
 import type { NativeServices } from "../index";
+// Built while this file loads: a cold build is not interaction time.
+const modelHost = nativeExample("pm-panel-media", "project_host");
 export const native: NativeServices = {
   searchBinding: "test:search",
   renameBinding: "test:rename",
@@ -30,27 +32,6 @@ export function recorder() {
     return { accepted: true, revision: commit.baseRevision + 1 };
   });
   return { root, commits };
-}
-export function replay(
-  commits: Commit[],
-  projection: Projection | null = null,
-) {
-  const binary = process.env.PM_PROJECT_INSPECT_WIRE ?? binaries().inspect;
-  if (!binary)
-    throw new Error("Build project-inspect-wire; see project README");
-  const result = Bun.spawnSync([binary], {
-    stdin: new TextEncoder().encode(
-      commits
-        .map((commit) => JSON.stringify({ commit, projection }))
-        .join("\n") + "\n",
-    ),
-  });
-  expect(result.exitCode).toBe(0);
-  return result.stdout
-    .toString()
-    .trim()
-    .split("\n")
-    .map((l) => JSON.parse(l));
 }
 export async function event(
   root: SurfaceRoot,
@@ -80,6 +61,20 @@ export async function event(
     detail,
   );
 }
+/** The accessibility facts the snapshots record. */
+export const ax = (report: any) =>
+  accessibility(
+    report,
+    "id",
+    "role",
+    "label",
+    "value",
+    "selected",
+    "disabled",
+    "rowCount",
+    "multiselectable",
+    "actions",
+  );
 export function find(root: SurfaceRoot, label: string) {
   return root.inspect().nodes.find((n) => n.props.label === label)!;
 }
@@ -115,9 +110,7 @@ export async function model(
   project: unknown,
   runtime: Record<string, Availability> = {},
 ) {
-  const binary = process.env.PM_PROJECT_MODEL_HOST ?? binaries().model;
-  if (!binary) throw new Error("Build project-model-host; see project README");
-  const child = Bun.spawn([binary], {
+  const child = Bun.spawn([modelHost], {
     stdin: "pipe",
     stdout: "pipe",
     stderr: "inherit",

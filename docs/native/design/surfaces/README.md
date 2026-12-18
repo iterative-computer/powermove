@@ -1,8 +1,7 @@
 # Surface specs — dialogs, alerts, recovery and secondary windows
 
-Status: **build specs** for the rows of [surfaces.md](../../surfaces.md) that
-carried `DESIGN-TODO(opus)`: P0 and P1 (first table), P2, P3 and the native-only
-rows (second table). Owner:
+Status: **build specs**. `S` rows are Powermove 1 surfaces, `N` rows are native
+additions: P0 and P1 (first table), P2, P3 and the native-only rows (second table). Owner:
 design lead, 2026-11-01. Same contract as [panels/README.md](../panels/README.md):
 a lane builds from the spec **without making design decisions**; if the spec
 is silent it writes `DESIGN-TODO(opus): <question>` and stops. Token short

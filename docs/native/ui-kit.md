@@ -1,12 +1,8 @@
-# v4 native UI kit — package 13
+# v4 native UI kit
 
-Status: **component/wire/native-description implementation tested on Linux;
-AppKit/GPUI rendering, host integration and design approval pending**.
-Governing design: [language.md](design/language.md), [tokens.md](design/tokens.md),
-review-checklist.md and
-[editor-mockup-v3.html](design/editor-mockup-v3.html). Protocol: [v4-api.md](v4-api.md).
-The component entries are implementation contracts, not screenshots or a claim
-that native controls already render in the editor.
+The components of `powermove/ui` and the native controls they become. Look:
+[language.md](design/language.md) and [tokens.md](design/tokens.md). Protocol:
+[v4-api.md](v4-api.md).
 
 ## Component mapping
 
@@ -93,22 +89,7 @@ survive rounding without overflow, and typed finite commits do not acquire
 scrub clamping. Wheel editing is deliberately left unbound pending the design
 item below; ordinary inspector scrolling cannot accidentally edit values.
 
-## v4 integration reconciliation (2026-11-01)
-
-The strict primitive contract is retained: anchor fixtures create `anchored`,
-matching the JSX components, instead of putting `anchor` on a `div`. No recipe,
-token, visual property or design interaction decision changed. JSX declarations
-explicitly enumerate the kit's accessibility and semantic markers. Component
-options/value callbacks override primitive event signatures rather than
-intersecting incompatible types; boolean list selection stays boolean.
-
-Plain `bun test` now builds the standalone native examples and runs native
-conformance instead of failing for a missing environment variable. Current
-combined counts and freeze gates are in v4-eval.md. The older kit-only
-counts below remain historical evidence. New design TODOs: **none**; the existing
-Design F1–F7 follow-ups and rendering-review gate remain unchanged.
-
-## Validation and tests
+## Diagnostics
 
 `validate_panel(surface, tokens, layout)` emits stable ID/property diagnostics:
 
@@ -125,52 +106,6 @@ Diagnostics do not mutate/reject a previously accepted surface or change v1–3
 admission semantics. The app must surface diagnostics to extension authors and
 agents and supply actual hit rectangles after native layout; token minimums alone
 do not certify the rendered panel.
-
-Rust tests cover every one of the 20 recipes, the 16 combinations of light/dark
-and three accessibility flags, token patch propagation, labels, hit rectangles,
-stylesheets, anchors, actions, focus, native text, progress and scrub failures.
-Source guards reject numeric visual literals in recipes and non-token visual
-assignments in JSX; mutation probes demonstrate failure on literal colours,
-sizes, radii, type and durations. JSX fixtures for every public component are
-replayed into the real Rust wire/panel validator. A browser-target kit bundle
-also mounts without process, Buffer, window, document or Chromium.
-
-```sh
-source /workspace/.tools/activate.sh
-cd /workspace/powermove/apps/native
-cargo test --locked -p pm-surface
-# The merged workspace lock resolves on Linux; standalone uses the same sources.
-cargo test --locked --manifest-path crates/surface/standalone/Cargo.toml -p pm-surface
-cargo clippy --locked --manifest-path crates/surface/standalone/Cargo.toml -p pm-surface --all-targets -- -D warnings
-cargo fmt --manifest-path crates/surface/standalone/Cargo.toml --check
-cargo build --locked --manifest-path crates/surface/standalone/Cargo.toml --examples
-cd js/v4
-bun install --frozen-lockfile
-bun test # builds both kit/surface wire validators and host_wire automatically
-bun run typecheck
-bun run format
-bun run build
-```
-
-Linux result (2026-11-01): **73 pm-surface tests** (35 existing + 38 kit),
-**81 Bun tests** (55 existing + 26 kit), no skipped tests; strict all-target
-Clippy, rustfmt, TypeScript, Prettier and browser builds pass. The unchanged
-**9 pm-design tests** pass in a disposable minimal workspace copy with the same
-design sources, token table, snapshot and theme target file. The requested shared
-workspace command stops at locked resolution; its unowned Cargo.lock remains
-unchanged. These counts do not establish native rendering or visual acceptance.
-
-## Rule-selected decisions
-
-| Decision | Selecting rule |
-|---|---|
-| Consume pm-design; use system-owned/unspecified geometry where the spec has no value | Design ownership; N1: no lane-invented visual defaults |
-| Keep diagnostics non-destructive and all previous UI/compatibility paths | N4/N6 and prune rule: no existing consumer has retired |
-| Separate accepted surface, worker recipe publication and native action queue | N7/N8; pm-kernel single writer: headless ID inspection/drive without UI-thread JS waits |
-| Follow tagged NumField's `dx - dy` and three-decimal drag rounding, correcting the scaffold's dominant-axis calculation | N3 and W073 B550/B580: exact authored two-axis behavior; diagonal cancellation is tested |
-| Evaluate a typed relative arithmetic draft before stepping it | N3 and quirk policy: arithmetic intent wins over legacy parseFloat prefix truncation; typing and scrub clamping remain distinct |
-| Validate actual hit geometry as well as token references; expose all descendants to AccessKit | N1/N2/N7: a token annotation alone does not prove usable targets or accessibility |
-| Keep native renderer and export/alias cutover explicit integration requirements | Ownership and N3: Linux contracts cannot certify AppKit/GPUI behavior |
 
 ## DESIGN-TODO(opus) resolutions (design review 2026-11-01)
 
@@ -194,23 +129,6 @@ Rules: [design/panels/README.md §5](design/panels/README.md#5-resolutions-of-th
 5. **Checkbox/switch placement** — inspector and panel rows use a checkbox at
    the leading edge of the value column, untitled; `Toggle` now renders and
    announces as a checkbox. Switches appear only in Settings.
-
-## macOS verification and integration still required
-
-Wire `PanelHost` to AppKit/GPUI, kernel Bindings and the native input driver;
-wire compiler/UI exports and reconcile the shared lock. Verify real control
-layout/painting, units/precision and stable tabular values; two-axis infinite
-pointer scrubbing, pointer restoration/cancel and haptics; native text services,
-IME/dictation/clipboard/selection; pop-up menus, sheet placement, popover outside
-and Esc dismissal, live undo and focus restoration. Exercise keyboard traversal
-and VoiceOver actions through the real window accessibility subtree and confirm
-actual padded hit rectangles at 1×/2×. Prove no UI-thread JS waits.
-
-Review gate: **pending, cannot self-certify**. Native light/dark 2× screenshots,
-Increase Contrast/Reduce Transparency/Reduce Motion captures, before/after pairs,
-all changed interaction states, keyboard walkthrough, VoiceOver/AX evidence,
-contrast spot checks and design sign-off are still required by the design review
-checklist. All visual output is provisional until that review.
 
 ## UI kit part 2 — additive panel kit (2026-11-01)
 
@@ -280,77 +198,3 @@ disabled or rebound controls cancel the original binding. The host must notify
 actual scrolling (including momentum), normalize native device units, schedule
 `tick`, call `leave`, and cancel before Bindings reconciliation on retirement.
 No event is captured while the rest/modifier gate is closed.
-
-### Design-token dependency and neutral placeholders
-
-**Update (design lead, 2026-11-01, `feat/na-design-fix-kit2`):** pm-design now
-carries every panels/README §6 token (metrics, `motion.wheel_rest`,
-`motion.overlay_idle`, `colors.media_badge` + `metrics.media_badge_opacity`,
-light `colors.viewer` `#E4E4E4`), so `DesignTokenTable::from_design` resolves
-them and the missing-token path is exercised with an older host table. The
-paragraphs below describe the lane's state before that.
-
-At this lane's base, the pm-design struct/table does **not** yet contain the
-README §6 additions. That crate and its token snapshot are outside this lane's
-owned paths. No production token values were duplicated into the kit.
-`DesignTokenTable::from_design` resolves available names;
-`prepare_with_token_table`/`prepare_with_palettes` accept a newer, host-owned
-pm-design serialization. New recipes expose unresolved names and
-`missingDesignToken` diagnostics instead of substituting geometry. NumericWheel
-and overlay timing refuse construction without their token. Synthetic test
-values exercise the exact specified 0.5-second rest, 16-point indentation and
-other approved measurements; they are not runtime defaults.
-
-**Required from the pm-design lane:** `motion.wheel_rest`, `metrics.tree_indent`,
-`metrics.group_radius`, `metrics.form_row`, `metrics.gizmo_handle`,
-`metrics.gizmo_keyline`, `metrics.rotation_stem`, `metrics.anchor_mark`,
-`metrics.tangent_end`, `metrics.checker`, `motion.overlay_idle`; the containing
-Settings panes still need the specified sheet/section tokens, and native
-popover/gizmo painting needs `colors.media_badge`. This is an integration
-dependency, not a missing design spec. New `DESIGN-TODO(opus)` items: **none**.
-
-### Decisions and verification
-
-- Add metadata/recipes instead of changing primitive option schemas or retiring
-  old components: frozen v4 contract, N4/N6 and prune rule.
-- Resolve current design tokens, report missing additions and keep neutral
-  placeholders: design ownership and N1; no invented visuals or fallback values.
-- Native secure text and colour-sampling seams expose only IDs/commands;
-  gestures enqueue binding edits and remain inspectable without a JS wait:
-  N7/N8 and the kernel single-writer boundary.
-- Preserve authored colour strings and exact gizmo coordinates; use documented
-  wheel gates/modifiers instead of browser wheel quirks: N3 and quirk policy.
-- Strengthen contrast, preserve active dark-theme patches, suppress accidental
-  wheel edits while scrolling, and test failed queues/cancellation: N1/N2/N4.
-
-Linux validation: **129 pm-surface tests**, **242 Bun tests**, **28 snapshots**;
-no skipped tests. New part-2 coverage includes 34 Rust tests and 16 Bun tests with
-10 wire snapshots. All JSX snapshots replay through the real Rust surface/panel
-validator; Rust tests assert AX roles/actions/redaction, token resolution,
-contrast/transparency/motion variants, native command doubles, deadlines and
-transaction/error paths. Existing Rust/JS token-literal guards pass. No dependency
-was added, so neither Cargo lockfile needs a change. Commands:
-
-```sh
-source /workspace/.tools/activate.sh
-cd /workspace/powermove/apps/native
-cargo test --locked -p pm-surface
-cargo clippy --locked -p pm-surface --all-targets -- -D warnings
-cargo fmt -p pm-surface --check
-cd js/v4
-bun install --frozen-lockfile
-bun test
-bun run typecheck
-bun run format
-bun run build
-```
-
-macOS remains required: connect the actual AppKit/GPUI host and panel ViewModel
-adapters to the publications/traits; verify secure text services and Keychain,
-colour picker/NSColorSampler/gradient keyboard and AX subtrees, native menu
-measurement and key equivalents, Settings form alignment and regular switches,
-actual hit rectangles, wheel/trackpad units and momentum, focus preservation,
-Focus/full-screen idle fade and banner placement. Supply light/dark and all
-accessibility-variant captures and VoiceOver evidence for design review. All visual
-output remains provisional; this Linux implementation is not native visual
-acceptance or a renderer integration claim.

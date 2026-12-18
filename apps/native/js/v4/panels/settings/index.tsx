@@ -1673,9 +1673,3 @@ export function SettingsPanel({ model, bindings, window }: SettingsPanelProps) {
     </div>
   );
 }
-/** Mount as a v4 extension in a separate NSWindow; never dock this root. */
-export const settingsExtension = Object.freeze({
-  id: "settings",
-  apiVersion: 4,
-  component: SettingsPanel,
-});

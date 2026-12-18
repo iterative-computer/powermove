@@ -3,21 +3,11 @@ import { TimelinePanel } from "../panel";
 import { checkFrame } from "../model";
 import type { Intent, PropertyRow } from "../model";
 import { states, frame, layer } from "./fixtures";
-import { recorder, nativeValidators } from "./helpers";
+import { replay } from "../../../eval/native-wire";
+import { recorder } from "./helpers";
 import type { SurfaceRoot } from "../../../src/renderer";
 import type { Commit } from "../../../src/protocol";
 
-function replay(commits: Commit[], flags: string[] = []) {
-  const result = Bun.spawnSync([nativeValidators().surface, ...flags], {
-    stdin: Buffer.from(commits.map((c) => JSON.stringify(c)).join("\n") + "\n"),
-  });
-  expect(result.exitCode).toBe(0);
-  return result.stdout
-    .toString()
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-}
 function tree(root: SurfaceRoot) {
   const visit = (node: typeof root.host.root): unknown => ({
     type: node.type,
@@ -57,7 +47,7 @@ describe("timeline: accepted six-op trees (provisional placeholders, not visual 
         expect(result.accepted).toBe(true);
         expect(result.diagnostics).toEqual([]);
         expect(result.wireDiagnostics).toEqual([]);
-        expect(result.accessibilityNodes).toBe(
+        expect(result.accessibility).toHaveLength(
           Object.keys(result.nodes).length,
         );
       }
@@ -558,7 +548,7 @@ test("60k projection mounts only the bounded native window and exposes full coun
   // Bounded by the visible window, not the 60k rows (each row now holds
   // its four switch columns, drawn or held open).
   expect(root.host.nodes.size).toBeLessThan(500);
-  expect(replay(commits).at(-1).accessibilityNodes).toBe(root.host.nodes.size);
+  expect(replay(commits).at(-1).accessibility).toHaveLength(root.host.nodes.size);
   await root.dispose();
 });
 
@@ -623,13 +613,14 @@ test("all sixteen scheme/accessibility token combinations accept the panel witho
   const { root, commits } = recorder();
   await root.render(<TimelinePanel frame={states.hover()} send={() => {}} />);
   for (let mask = 0; mask < 16; mask++) {
-    const flags = [
-      "--light",
-      "--contrast",
-      "--transparency",
-      "--motion",
-    ].filter((_, index) => mask & (1 << index));
-    for (const result of replay(commits, flags)) {
+    const appearance = {
+      light: !!(mask & 1),
+      contrast: !!(mask & 2),
+      transparency: !!(mask & 4),
+      motion: !!(mask & 8),
+    };
+    const lines = commits.map((commit) => ({ commit, appearance }));
+    for (const result of replay(lines)) {
       expect(result.accepted).toBe(true);
       expect(result.diagnostics).toEqual([]);
     }

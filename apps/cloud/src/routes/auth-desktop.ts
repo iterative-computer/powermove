@@ -8,7 +8,8 @@ import { createAuth } from '../auth';
 import { rateAuth } from './session';
 import { constantTimeEqual } from '../constant-time';
 import { clientIp, enforce } from '../abuse';
-import { icons, page } from '../page';
+import { base64url } from '../base64url';
+import { escapeHtml, icons, page } from '../page';
 function decode(value: string): Uint8Array | null {
   try {
     if (!/^[A-Za-z0-9_-]+$/.test(value)) {
@@ -18,9 +19,6 @@ function decode(value: string): Uint8Array | null {
   } catch {
     return null;
   }
-}
-function b64url(bytes: Uint8Array): string {
-  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 async function sha(value: string): Promise<string> {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)))).map((v) =>
@@ -32,13 +30,7 @@ async function challengeOf(verifier: string): Promise<string | null> {
   if (!bytes || bytes.length !== 32) {
     return null;
   }
-  return b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array(bytes))));
-}
-function escapeHtml(value: string): string {
-  return value.replace(
-    /[&<>"']/g,
-    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!,
-  );
+  return base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array(bytes))));
 }
 async function start(c: Context<Env>, done: string, state: string, challenge: string): Promise<Response> {
   await rateAuth(c);

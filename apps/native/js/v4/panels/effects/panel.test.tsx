@@ -3,7 +3,7 @@ import { Evaluation } from "../../eval/harness";
 import { EffectsPanel } from "./panel";
 import { ids } from "./model";
 import { fixture, itemRow, items } from "./fixtures";
-import { replay } from "./native-test";
+import { accessibility, replay, surfaceWire } from "../../eval/native-wire";
 
 const bindings = {
   search: "local:effects:search",
@@ -140,7 +140,7 @@ for (const [state, arrange] of cases)
     const f = fixture();
     f.model.setTarget({ id: "layer", effects: [] });
     await arrange(f);
-    const evaluation = new Evaluation(process.env.PM_SURFACE_WIRE);
+    const evaluation = new Evaluation(surfaceWire());
     try {
       await evaluation.render(
         <EffectsPanel model={f.model} bindings={bindings} />,
@@ -152,7 +152,17 @@ for (const [state, arrange] of cases)
       // Accepted native tree includes listener maps, exact token props and all text.
       expect({
         nodes: result.nodes,
-        accessibility: result.accessibility,
+        accessibility: accessibility(
+          result,
+          "id",
+          "role",
+          "label",
+          "value",
+          "selected",
+          "expanded",
+          "disabled",
+          "actions",
+        ),
         focusOrder: result.focusOrder,
       }).toMatchSnapshot(state);
       if (["empty", "no-search-results", "empty-scope"].includes(state)) {
@@ -182,7 +192,7 @@ for (const [state, arrange] of cases)
 test("native AX labels, selected/expanded/disabled values and single list Tab stop are projected", async () => {
   const { model } = fixture();
   model.select(itemRow(model).key);
-  const e = new Evaluation(process.env.PM_SURFACE_WIRE);
+  const e = new Evaluation(surfaceWire());
   try {
     await e.render(<EffectsPanel model={model} bindings={bindings} />);
     const native = replay(e.commits).at(-1)!;
@@ -225,7 +235,7 @@ test("native AX labels, selected/expanded/disabled values and single list Tab st
 test("surface row click only selects; Add stops propagation and double-click applies through the model", async () => {
   const { model, applied } = fixture();
   model.setTarget({ id: "layer", effects: [] });
-  const e = new Evaluation(process.env.PM_SURFACE_WIRE);
+  const e = new Evaluation(surfaceWire());
   try {
     await e.render(<EffectsPanel model={model} bindings={bindings} />);
     const row = itemRow(model);
@@ -249,7 +259,7 @@ test("surface row click only selects; Add stops propagation and double-click app
 test("surface keyboard and search events use model state, focus requests and exact token highlighting", async () => {
   const { model, applied } = fixture();
   model.setTarget({ id: "layer", effects: [] });
-  const e = new Evaluation(process.env.PM_SURFACE_WIRE);
+  const e = new Evaluation(surfaceWire());
   try {
     await e.render(<EffectsPanel model={model} bindings={bindings} />);
     await e.event(ids.search, "focus");
@@ -270,7 +280,7 @@ test("surface keyboard and search events use model state, focus requests and exa
 test("Increase Contrast adds token-only outlines, with no literal visual values", async () => {
   const { model } = fixture();
   model.select(itemRow(model).key);
-  const e = new Evaluation(process.env.PM_SURFACE_WIRE);
+  const e = new Evaluation(surfaceWire());
   try {
     await e.render(
       <EffectsPanel model={model} bindings={bindings} increaseContrast />,
@@ -293,7 +303,7 @@ test("Increase Contrast adds token-only outlines, with no literal visual values"
 test("native scope, disclosure and hover observations update the same model and keep Add conditional", async () => {
   const { model } = fixture();
   model.setTarget({ id: "layer", effects: [] });
-  const e = new Evaluation(process.env.PM_SURFACE_WIRE);
+  const e = new Evaluation(surfaceWire());
   try {
     await e.render(<EffectsPanel model={model} bindings={bindings} />);
     await model.setQuery("blur");

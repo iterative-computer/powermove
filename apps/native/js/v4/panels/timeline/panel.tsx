@@ -1790,9 +1790,6 @@ const TimelineRow = memo(
     JSON.stringify(before.row) === JSON.stringify(after.row),
 );
 
-/** Provisional kit-only surface. Missing timeline recipes are explicit, neutral
- * placeholders, never substitute CSS/canvas implementations or new product UI.
- */
 /** Fork this function to describe the native strips. Evaluated on model changes. */
 export function clipStylesForModel(_frame: TimelineFrame): Record<string, ClipStyle> { return {}; }
 export function timecodeStyleForModel(_frame: TimelineFrame): TimecodeStyle { return {}; }

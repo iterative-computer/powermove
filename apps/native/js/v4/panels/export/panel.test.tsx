@@ -8,7 +8,7 @@ import {
 import { fixture, initial } from "./fixtures";
 import { ExportSheet, workAreaLabel } from "./panel";
 import type { ExportSnapshot } from "./model";
-import { replay } from "./wire";
+import { replay } from "./test/wire";
 
 async function mounted(seed = initial(), queue = false) {
   const f = fixture(seed);
@@ -217,7 +217,7 @@ test("hover/focus use system controls; op tree stays stable, with one selected k
   await event(f.root, segment.id, "pointermove");
   await event(f.root, segment.id, "focus");
   await f.root.flush();
-  const after = check(replay(f.commits, 0, segment.id));
+  const after = check(replay(f.commits, {}, segment.id));
   expect(tree(after)).toEqual(tree(before));
   expect(tree(after)).toMatchSnapshot();
   const order = after.focusOrder.map((id: number) => after.nodes[id].props.id);
@@ -255,8 +255,15 @@ test("hover/focus use system controls; op tree stays stable, with one selected k
 });
 test("all 16 scheme/accessibility combinations pass real native validation", async () => {
   const f = await mounted();
-  for (let appearance = 0; appearance < 16; appearance++)
-    check(replay(f.commits, appearance));
+  for (let mask = 0; mask < 16; mask++)
+    check(
+      replay(f.commits, {
+        light: !!(mask & 1),
+        contrast: !!(mask & 2),
+        transparency: !!(mask & 4),
+        motion: !!(mask & 8),
+      }),
+    );
   await f.root.dispose();
 });
 test("a kind's page shows on the click; its plan is asked for after", async () => {

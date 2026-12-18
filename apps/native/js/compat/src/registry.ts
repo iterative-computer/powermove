@@ -31,11 +31,6 @@ export interface RegistryEntry<T> {
 
 let SEQ = 0;
 
-/** Test seam: makes generated sequence numbers deterministic across files. */
-export function resetRegistrySeq(): void {
-  SEQ = 0;
-}
-
 export class Registry<T extends { id: string }> {
   /** id → stack, top of stack (last element) is active. Insertion-ordered. */
   private stacks = new Map<string, Array<RegistryEntry<T>>>();

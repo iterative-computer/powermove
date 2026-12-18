@@ -3,12 +3,12 @@ import { TimelinePanel } from "../panel";
 import { completeFrame, nativeTimeline } from "../native";
 import type { Intent, TimelineFrame } from "../model";
 import type { Json } from "../../../src/protocol";
-import { recorder, nativeValidators } from "./helpers";
+import { replay } from "../../../eval/native-wire";
+import { modelWire, recorder } from "./helpers";
 import { frame, layer } from "./fixtures";
 
 function run(operations: unknown[]): any[] {
-  const binary = nativeValidators().model;
-  const result = Bun.spawnSync([binary], {
+  const result = Bun.spawnSync([modelWire], {
     stdin: Buffer.from(
       operations.map((op) => JSON.stringify(op)).join("\n") + "\n",
     ),
@@ -63,16 +63,7 @@ test("real Rust model window -> presentation authority guard -> accepted v4/Acce
   expect(f.window.rows.every((row) => row.selected)).toBe(true);
   const { root, commits } = recorder();
   await root.render(<TimelinePanel frame={f} send={() => {}} />);
-  const replay = Bun.spawnSync([nativeValidators().surface], {
-    stdin: Buffer.from(commits.map((c) => JSON.stringify(c)).join("\n") + "\n"),
-  });
-  expect(replay.exitCode).toBe(0);
-  const accepted = replay.stdout
-    .toString()
-    .trim()
-    .split("\n")
-    .map((s) => JSON.parse(s))
-    .at(-1);
+  const accepted = replay(commits).at(-1);
   expect(accepted.accepted).toBe(true);
   expect(accepted.diagnostics).toEqual([]);
   const rows = [...root.host.nodes.values()].filter(

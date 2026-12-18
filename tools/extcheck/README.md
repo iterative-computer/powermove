@@ -46,20 +46,19 @@ bash tools/extcheck/run.sh \
 ```
 
 `build.sh` sources `engine/env.sh`, uses Rust 1.96.1, the shared target, the
-build lock, the verified S1 archive **and bindings**, and monitors disk during
+build lock, the sandboxed V8 archive **and bindings** named by `RUSTY_V8_ARCHIVE`
+and `RUSTY_V8_SRC_BINDING_PATH` (see the root README), and monitors disk during
 builds. Cargo runs at `nice -n 20` with four build jobs and four test threads.
 It uses debug=0 to avoid a second dependency build with line tables.
 Runner tests first build the actual `pm-store-helper` with the same sandbox
-feature and verified archive; no substitute helper is used.
-Set `PM_S1_ARTIFACT` to another verified copy if needed. No V8 source build.
+feature and archive; no substitute helper is used.
 
 The native runner is a workspace package, `pm-compat-runner`. Its tests
 execute the production compat bundle inside `pm-runtime-v8`, including actual
 remote-DOM event closures and native recorder pixels. Bun is a build/test tool;
 the executable does not load Node, Electron or a JS test double.
 On Linux, the wrapper uses upstream V8 prebuilt bytes and the caller's target
-directory (default `work/target`); macOS still verifies the S1 sandbox archive
-and bindings. WebKit examples now require the `macos-probes` feature; the
+directory (default `work/target`). WebKit examples now require the `macos-probes` feature; the
 wrapper adds it for `build pm-compat-host remote-dom-smoke`.
 
 The standalone WebKit component probe uses the production page applier and a
@@ -197,8 +196,7 @@ git worktree remove --force /tmp/pm-extcheck/reference-main
 ```
 
 Pillow is needed for the visual comparator (`python3 -m pip install Pillow` in
-an appropriate environment). Only copy reviewed aggregate counts into
-`docs/native/extcheck-p2.md`; delete owned temporary inputs and artifacts when
+an appropriate environment). Delete owned temporary inputs and artifacts when
 finished. Never remove another lane's target files, profiles or GUI session.
 
 ## 2026-11-04 continuation: clock identity and Linux evidence

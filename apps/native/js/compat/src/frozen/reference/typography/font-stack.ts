@@ -1,4 +1,4 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
+// @ts-nocheck: v1 reference source, maintained here
 /* CSS font stacks for previewing a family by name.
 
    Chromium cannot resolve Apple's system families ("SF Pro Display",

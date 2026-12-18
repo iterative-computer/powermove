@@ -3,8 +3,6 @@
 //! font smoothing on or off, at exact subpixel positions. This optional
 //! diagnostic supplies a platform witness for review; quality gates use
 //! independent outline coverage. Production never renders with it.
-//!
-//! Ported from spike S4 (`docs/engine/spikes/S4.md`).
 
 use std::collections::HashMap;
 use std::ptr::NonNull;

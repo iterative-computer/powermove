@@ -5,6 +5,7 @@ import { createRoot, type Commit } from "../index";
 import type { SurfaceRoot } from "../renderer";
 import * as UI from "./index";
 import ts from "typescript";
+import { replay } from "../../eval/native-wire";
 
 function recorder() {
   const commits: Commit[] = [];
@@ -13,22 +14,6 @@ function recorder() {
     return { accepted: true, revision: commit.baseRevision + 1 };
   });
   return { root, commits };
-}
-function replay(commits: Commit[]) {
-  const wire = process.env.PM_UI_KIT_WIRE;
-  if (!wire)
-    throw new Error(
-      "Build ui_kit_wire and set PM_UI_KIT_WIRE to run component conformance",
-    );
-  const result = Bun.spawnSync([wire], {
-    stdin: Buffer.from(commits.map((c) => JSON.stringify(c)).join("\n") + "\n"),
-  });
-  expect(result.exitCode).toBe(0);
-  return result.stdout
-    .toString()
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
 }
 function node(root: SurfaceRoot, kind: string) {
   return [...root.host.nodes.values()].find(
@@ -194,7 +179,7 @@ for (const [kind, fixture] of cases) {
       expect(row.accepted).toBe(true);
       expect(row.diagnostics).toEqual([]);
       expect(row.wireDiagnostics).toEqual([]);
-      expect(row.accessibilityNodes).toBe(Object.keys(row.nodes).length);
+      expect(row.accessibility).toHaveLength(Object.keys(row.nodes).length);
     }
     expect(rows.at(-1).components).toContain(n.id);
     root.dispose();
@@ -343,7 +328,7 @@ test("popover Esc closes the innermost transient; closed anchors retain no subtr
   await root.render(render());
   await event(root, node(root, "popover-anchor").id, "keydown", "Escape");
   await root.render(render());
-  expect(replay(commits).at(-1).accessibilityNodes).toBe(1);
+  expect(replay(commits).at(-1).accessibility).toHaveLength(1);
   expect(root.host.root.children).toHaveLength(0);
   root.dispose();
 });
