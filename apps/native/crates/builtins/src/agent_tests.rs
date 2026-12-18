@@ -750,6 +750,25 @@ fn steering_a_held_run_reaches_the_provider_and_the_conversation() {
             .values()
             .any(|row| row["text"] == "Steer: use blue instead" && row["delivery"].is_null())
     });
+    let direction = "Steer: keep the logo";
+    assert!(!panel.panels.agent_quick_prompt(&thread, direction).unwrap());
+    panel.wait(|state| {
+        let session = state.panel.session(&thread).unwrap();
+        assert!(session.run.is_some());
+        let mut rows = session
+            .conversation
+            .values()
+            .filter(|row| row["text"] == direction);
+        rows.next().is_some_and(|row| row["delivery"].is_null()) && rows.next().is_none()
+    });
+    let wrote = format!("steer {direction}");
+    assert_eq!(
+        std::fs::read_to_string(log)
+            .unwrap()
+            .matches(wrote.as_str())
+            .count(),
+        1
+    );
     panel.click("agent-stop");
     panel.wait(idle);
     panel.panels.close();

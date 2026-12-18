@@ -61,6 +61,22 @@ pub fn api_tools() -> Vec<String> {
         .clone()
 }
 
+/// The tools a script's `pm` may call for a harness that reaches `allowed`,
+/// and `pm.show` / `pm.state` / `pm.result` / `pm.ui`'s pseudo-calls.
+pub fn script_tools(allowed: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut tools: Vec<String> = api_tools().into_iter().filter(|t| allowed(t)).collect();
+    tools.push(crate::session::SCRIPT_SHOW.to_owned());
+    tools.push(crate::session::SCRIPT_STATE.to_owned());
+    tools.push(crate::session::SCRIPT_RESULT.to_owned());
+    tools.push(crate::session::SCRIPT_UI.to_owned());
+    tools.push(crate::control_plane::CONTROL.to_owned());
+    tools.push(crate::session::SCRIPT_SKILLS.to_owned());
+    tools.push(crate::session::SCRIPT_CARD.to_owned());
+    tools.push(crate::session::SCRIPT_PROGRESS.to_owned());
+    tools.push(crate::session::SCRIPT_WATCH.to_owned());
+    tools
+}
+
 /// The `types` topics: the static sections of api.d.ts, `registry`, and
 /// `effect:<id>` / `transition:<id>` for each installed one.
 fn sections() -> Vec<(&'static str, &'static str)> {

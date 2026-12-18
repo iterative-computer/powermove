@@ -327,6 +327,305 @@ impl Controller {
     }
 }
 
+use gpui::{WindowKind, prelude::*, *};
+use pm_shell::text::{TextEvent, TextField, TextKind};
+
+const STEER_WIDTH: f32 = 360.;
+const STEER_PAD_X: f32 = 10.;
+const STEER_PAD_Y: f32 = 8.;
+const STEER_MIN_HEIGHT: f32 = 48.;
+const STEER_MAX_HEIGHT: f32 = 240.;
+/// A press on the toolbar's `"Agent working"` pill closes the popover first
+/// (outside click); the same press arriving within this window must not reopen it.
+const STEER_PRESS: std::time::Duration = std::time::Duration::from_millis(400);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SteerToggle {
+    Open,
+    Close,
+    Keep,
+}
+
+fn steer_toggle(open: bool, since_dismissed: Option<std::time::Duration>) -> SteerToggle {
+    if open {
+        SteerToggle::Close
+    } else if since_dismissed.is_some_and(|d| d < STEER_PRESS) {
+        SteerToggle::Keep
+    } else {
+        SteerToggle::Open
+    }
+}
+
+fn steer_window_height(field_height: f32, max_height: f32) -> f32 {
+    let ceiling = max_height.max(STEER_MIN_HEIGHT);
+    (field_height + 2. * STEER_PAD_Y)
+        .ceil()
+        .clamp(STEER_MIN_HEIGHT, ceiling)
+}
+
+struct Steer {
+    field: Entity<TextField>,
+    focus: FocusHandle,
+    motion: pm_shell::motion::Motion<u64>,
+    _events: Subscription,
+    _observe_field: Subscription,
+    _activation: Subscription,
+    sending: bool,
+    height: f32,
+    max_height: f32,
+    restore_focus: std::rc::Rc<std::cell::Cell<bool>>,
+    tokens: pm_design::Tokens,
+}
+
+impl Render for Steer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let field_height = self.field.read(cx).composer_height(window);
+        let desired = steer_window_height(field_height, self.max_height);
+        if (desired - self.height).abs() >= 0.5 {
+            self.height = desired;
+            pm_shell::resize_from_top(window, desired, self.max_height, cx);
+        }
+        let kit = pm_shell::kit::Kit::new(&self.tokens, &self.motion, |s| &mut s.motion, window, cx);
+        div()
+            .id("agent-steer-popover")
+            .size_full()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(6.))
+            .px(px(STEER_PAD_X))
+            .py(px(STEER_PAD_Y))
+            .track_focus(&self.focus)
+            .on_key_down(|event: &KeyDownEvent, window, _| {
+                if event.keystroke.key.as_str() == "escape" {
+                    window.remove_window();
+                }
+            })
+            .child(div().flex_1().min_w(px(0.)).child(self.field.clone()))
+            .child(
+                div().flex_none().pt(px(4.)).child(
+                    kit.icon_button("agent-steer-close", "xmark", "Close", false)
+                        .on_click(|_, window, _| window.remove_window()),
+                ),
+            )
+    }
+}
+
+impl Controller {
+    fn steer_open(&self, cx: &App) -> bool {
+        self.builtins.steer_opening
+            || self
+                .builtins
+                .steer_window
+                .is_some_and(|handle| cx.windows().contains(&handle))
+    }
+
+    pub(crate) fn close_agent_steer(&mut self, cx: &mut Context<Self>) {
+        self.builtins.steer_opening = false;
+        let Some(handle) = self.builtins.steer_window.take() else {
+            return;
+        };
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
+
+    fn steer_resigned(&mut self, window_id: WindowId, cx: &mut Context<Self>) {
+        let Some(handle) = self.builtins.steer_window else {
+            return;
+        };
+        if handle.window_id() != window_id || cx.active_window() == Some(handle) {
+            return;
+        }
+        if let Some(steer_handle) = handle.downcast::<Steer>() {
+            let _ = steer_handle.update(cx, |steer, _, _| steer.restore_focus.set(false));
+        }
+        self.close_agent_steer(cx);
+        self.builtins.steer_dismissed = Some(std::time::Instant::now());
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_agent_steer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dismissed = self.builtins.steer_dismissed.take();
+        match steer_toggle(self.steer_open(cx), dismissed.map(|at| at.elapsed())) {
+            SteerToggle::Close => {
+                self.close_agent_steer(cx);
+                return;
+            }
+            SteerToggle::Keep => return,
+            SteerToggle::Open => {}
+        }
+        let Some(runtime) = self.builtins.runtime.clone() else {
+            return;
+        };
+        let Some(thread) = runtime.agent_current_thread() else {
+            return;
+        };
+        if !runtime.agent_status().0 {
+            return;
+        }
+        self.builtins.steer_opening = true;
+        let tokens = self.host.borrow().tokens.clone();
+        let bounds = window.bounds();
+        let parent = window.window_handle();
+        let native = self.host.borrow().window.clone();
+        let responder = native.firstResponder();
+        let available_h =
+            f32::from(bounds.size.height) - tokens.metrics.toolbar - tokens.metrics.gap - 24.;
+        let max_height = available_h
+            .min(STEER_MAX_HEIGHT)
+            .max(STEER_MIN_HEIGHT);
+        let initial_height = steer_window_height(tokens.metrics.hit, max_height);
+        let origin = bounds.origin
+            + point(
+                px((f32::from(bounds.size.width) - (STEER_WIDTH + 10.)).max(8.)),
+                px(tokens.metrics.toolbar + tokens.metrics.gap),
+            );
+        let owner = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let mut options = WindowOptions::new()
+                .kind(WindowKind::PopUp)
+                .window_bounds(Some(WindowBounds::Windowed(Bounds::new(
+                    origin,
+                    size(px(STEER_WIDTH), px(initial_height)),
+                ))))
+                .titlebar(None)
+                .macos_window_background(gpui::MacosWindowBackground::Transparent);
+            options.parent = Some(parent);
+            let owner_store = owner.clone();
+            let opened = cx.open_window(options, move |window, cx| {
+                pm_shell::popover_frame(window, &tokens);
+                let window_id = window.window_handle().window_id();
+                cx.new(|cx| {
+                    let focus = cx.focus_handle();
+                    let restore_focus = std::rc::Rc::new(std::cell::Cell::new(true));
+                    let field = cx.new(|cx| {
+                        let mut field = TextField::new(
+                            TextKind::Composer,
+                            "Tell the agent",
+                            "",
+                            tokens.clone(),
+                            window,
+                            cx,
+                        );
+                        field.set_bare(true);
+                        field.set_placeholder("Tell the agent…");
+                        field.begin_editing(cx);
+                        field
+                    });
+                    let observe_field = cx.observe(&field, |_, _, cx| cx.notify());
+                    let owner_submit = owner.clone();
+                    let events = cx.subscribe_in(
+                        &field,
+                        window,
+                        move |steer: &mut Steer, _, event, window, cx| match event {
+                            TextEvent::Submitted(text)
+                                if !text.trim().is_empty() && !steer.sending =>
+                            {
+                                steer.sending = true;
+                                let (runtime, thread, message, owner) = (
+                                    runtime.clone(),
+                                    thread.clone(),
+                                    text.trim().to_owned(),
+                                    owner_submit.clone(),
+                                );
+                                cx.spawn_in(window, async move |this, cx| {
+                                    let result = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            let result =
+                                                runtime.agent_quick_prompt(&thread, &message);
+                                            if result.is_ok() {
+                                                pm_mcp::coedit::record_steer(runtime.project_id());
+                                            }
+                                            result
+                                        })
+                                        .await;
+                                    let succeeded = result.is_ok();
+                                    let _ = owner.update(cx, |s, cx| {
+                                        s.message = match result {
+                                            Ok(true) => "Queued for next step".into(),
+                                            Ok(false) => "Direction submitted".into(),
+                                            Err(error) => error,
+                                        };
+                                        cx.notify();
+                                    });
+                                    let _ = this.update_in(cx, |steer, window, _| {
+                                        steer.sending = false;
+                                        if succeeded {
+                                            window.remove_window();
+                                        }
+                                    });
+                                })
+                                .detach();
+                            }
+                            TextEvent::Changed(_) => cx.notify(),
+                            TextEvent::Key("escape") | TextEvent::Cancelled => {
+                                window.remove_window();
+                            }
+                            _ => {}
+                        },
+                    );
+                    let owner_resign = owner.clone();
+                    let activation = cx.observe_window_activation(
+                        window,
+                        move |_: &mut Steer, window, cx| {
+                            if window.is_window_active() {
+                                return;
+                            }
+                            let owner = owner_resign.clone();
+                            cx.spawn(async move |_, cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(60))
+                                    .await;
+                                let _ = owner
+                                    .update(cx, |v, cx| v.steer_resigned(window_id, cx));
+                            })
+                            .detach();
+                        },
+                    );
+                    let owner_release = owner.clone();
+                    let restore_release = restore_focus.clone();
+                    cx.on_release(move |_, cx| {
+                        let _ = owner_release.update(cx, |s, _| {
+                            if s.builtins
+                                .steer_window
+                                .is_some_and(|w| w.window_id() == window_id)
+                            {
+                                s.builtins.steer_window = None;
+                            }
+                            s.builtins.steer_opening = false;
+                        });
+                        if restore_release.get() {
+                            native.makeFirstResponder(responder.as_deref());
+                        }
+                    })
+                    .detach();
+                    Steer {
+                        field,
+                        focus,
+                        motion: pm_shell::motion::Motion::default(),
+                        _events: events,
+                        _observe_field: observe_field,
+                        _activation: activation,
+                        sending: false,
+                        height: initial_height,
+                        max_height,
+                        restore_focus,
+                        tokens: tokens.clone(),
+                    }
+                })
+            });
+            let _ = owner_store.update(cx, |s, cx| {
+                s.builtins.steer_opening = false;
+                if let Ok(handle) = opened
+                    && let Some(prev) = s.builtins.steer_window.replace(handle.into())
+                {
+                    let _ = prev.update(cx, |_, w, _| w.remove_window());
+                }
+            });
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -644,6 +943,25 @@ mod tests {
                 title: "Finish the active edit first",
                 message: "Finish the active edit before Undo Agent Turn".into(),
             }
+        );
+    }
+
+    #[test]
+    fn steer_toggle_closes_open_and_suppresses_same_click_reopen() {
+        use super::{SteerToggle, steer_toggle};
+        use std::time::Duration;
+
+        assert_eq!(steer_toggle(true, None), SteerToggle::Close);
+        assert_eq!(steer_toggle(false, None), SteerToggle::Open);
+        assert_eq!(
+            steer_toggle(false, Some(Duration::from_millis(80))),
+            SteerToggle::Keep,
+            "the same toolbar click that dismissed the popover must not reopen it"
+        );
+        assert_eq!(
+            steer_toggle(false, Some(Duration::from_secs(2))),
+            SteerToggle::Open,
+            "a later click reopens it cleanly"
         );
     }
 
@@ -991,5 +1309,18 @@ mod tests {
         assert!(!cut(), "sealed, the restore is a step");
         release_before(&kernel, held).join().unwrap();
         assert!(cut(), "and is taken back as soon as Before ends");
+    }
+
+    #[test]
+    fn steer_window_height_grows_with_field_and_clamps_to_ceiling() {
+        use super::{STEER_MIN_HEIGHT, STEER_PAD_Y, steer_window_height};
+
+        assert_eq!(steer_window_height(20., 240.), STEER_MIN_HEIGHT);
+        assert_eq!(
+            steer_window_height(72., 240.),
+            (72. + 2. * STEER_PAD_Y).ceil()
+        );
+        assert_eq!(steer_window_height(300., 240.), 240.);
+        assert_eq!(steer_window_height(100., 30.), STEER_MIN_HEIGHT);
     }
 }

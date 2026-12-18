@@ -12,7 +12,10 @@ use std::{
 
 pub(crate) mod hold;
 pub(crate) mod script;
-pub(crate) use script::FrameStore;
+pub(crate) use script::{
+    CARD as SCRIPT_CARD, FrameStore, PROGRESS as SCRIPT_PROGRESS, RESULT as SCRIPT_RESULT, SHOW as SCRIPT_SHOW,
+    SKILLS as SCRIPT_SKILLS, STATE as SCRIPT_STATE, UI as SCRIPT_UI, WATCH as SCRIPT_WATCH,
+};
 #[path = "aero_tools.rs"]
 pub mod aero_tools;
 use hold::PendingHold;
