@@ -804,6 +804,10 @@ pub struct AdaptiveConfig {
     /// Optional wall-clock tracing ceiling in ms (0 = run deterministically to
     /// convergence or `max_samples`).
     pub budget_ms: u64,
+    /// When true (interactive Full Quality viewer), relaxes smooth-interior
+    /// convergence thresholds for responsiveness; when false (offline stills),
+    /// honors the exact authored relative/absolute thresholds without a floor.
+    pub fast_adaptive: bool,
 }
 
 impl Default for AdaptiveConfig {
@@ -814,6 +818,7 @@ impl Default for AdaptiveConfig {
             relative_error: 0.09,
             absolute_error: 0.010,
             budget_ms: 0,
+            fast_adaptive: false,
         }
     }
 }
@@ -938,13 +943,21 @@ impl Renderer {
         }
         // 1. Variable stream-compacted adaptive tracing fed into zero-copy Metal
         //    GPU OIDN, honoring authored sample bounds and convergence criteria.
+        //    Never silently drop an explicit AdaptiveConfig onto fixed-budget
+        //    mode-3 tracing: return an error so callers fall through to the
+        //    policy-preserving classic OIDN path.
         let use_guides = self.use_native_guides();
         let separate_dof_catcher = use_guides && self.base.backdrop[3] > 0.0 && self.backdrop[3] > 0.5;
-        let active_adaptive = adaptive_cfg.filter(|_| {
-            self.uses_hardware_rt()
-                && !separate_dof_catcher
-                && std::env::var_os("STUDIO_NO_ADAPTIVE_IC").is_none()
-        });
+        if adaptive_cfg.is_some()
+            && (!self.uses_hardware_rt()
+                || separate_dof_catcher
+                || std::env::var_os("STUDIO_NO_ADAPTIVE_IC").is_some())
+        {
+            return Err(
+                "Adaptive zero-copy Metal OIDN requires hardware RT without separate shadow-catcher pass".into(),
+            );
+        }
+        let active_adaptive = adaptive_cfg;
         let use_adaptive = active_adaptive.is_some();
         let prev_live = self.live;
         let prev_instant = self.instant_neural;
@@ -970,6 +983,7 @@ impl Renderer {
                 cfg.relative_error,
                 cfg.absolute_error,
                 budget_ms,
+                cfg.fast_adaptive,
                 &stop,
             );
             self.live = prev_live;
@@ -1529,6 +1543,7 @@ fn adaptive_still_honors_custom_sample_bounds_and_reports_metal_timings() {
         relative_error: 0.01,
         absolute_error: 0.002,
         budget_ms: 0,
+        fast_adaptive: false,
     };
     let (tex, _) = r
         .render_instant_cycles_adaptive_texture_interruptible(1, 4, Quality::High, false, cfg, None)
@@ -1543,4 +1558,30 @@ fn adaptive_still_honors_custom_sample_bounds_and_reports_metal_timings() {
     assert_eq!(timings.backend, Backend::Metal);
     assert_eq!(timings.beauty_pixels, u64::from(w) * u64::from(h));
     assert!(timings.total_ms > 0.0);
+
+    // Zero noise threshold must disable adaptive early stopping so every pixel
+    // runs the exact authored max_samples (verify both raw sample counts and full OIDN path).
+    let (_, max_spp, mean_spp, final_active) = r
+        .trace_adaptive_variable(4, 16, 4, 64, 0.0, 0.0, 0, false, &|| false)
+        .expect("zero-threshold trace");
+    assert_eq!(max_spp, 16);
+    assert!((mean_spp - 16.0).abs() < 1e-3, "expected mean_spp=16.0, got {mean_spp}");
+    assert_eq!(final_active, w * h, "zero noise_threshold must keep all pixels active");
+    let counts = r.sample_counts();
+    assert!(
+        counts.iter().all(|&n| (n - 16.0).abs() < 0.5),
+        "zero noise_threshold must not stop pixels early; min={:?}",
+        counts.iter().copied().fold(f32::INFINITY, f32::min)
+    );
+    let zero_cfg = AdaptiveConfig {
+        min_samples: 4,
+        max_samples: 16,
+        relative_error: 0.0,
+        absolute_error: 0.0,
+        budget_ms: 0,
+        fast_adaptive: false,
+    };
+    r.render_instant_cycles_adaptive_texture_interruptible(1, 4, Quality::High, false, zero_cfg, None)
+        .expect("zero-threshold adaptive render");
+    assert_eq!(r.samples, 16, "zero noise_threshold must trace full max_samples");
 }

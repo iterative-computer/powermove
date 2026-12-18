@@ -1442,7 +1442,8 @@ pub fn run_child() -> Result<()> {
             anyhow::bail!("{}", failure.message);
         }
         #[cfg(feature = "kernel")]
-        let is_video_sequence = still_times.is_none()
+        let is_video_sequence = !request.preview
+            && still_times.is_none()
             && !matches!(settings.format, pm_protocol::priority::ExportFormat::PngStill { .. });
         #[cfg(feature = "kernel")]
         crate::studio::attach_with_export_options_fonts_sequence(

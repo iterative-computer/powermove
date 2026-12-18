@@ -2417,3 +2417,133 @@ fn grouped_models_preserve_separate_world_and_individual_mask_requests() {
         assert_eq!(subset.layers.len(), 3, "a partial geometry group cannot include the other model");
     }
 }
+
+#[test]
+fn live_orbit_never_cancels_even_when_preview_cancelled_is_true() {
+    struct OrbitingViewer {
+        inner: Source,
+        interactive: bool,
+    }
+    impl SceneSource for OrbitingViewer {
+        fn is_interactive_preview(&self) -> bool {
+            self.interactive
+        }
+        fn is_cancellable_preview(&self) -> bool {
+            true
+        }
+        fn preview_cancelled(&self, _: &SceneRequest) -> bool {
+            true
+        }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            self.inner.scene(req)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<pm_studio3d_engine::extract::FinalQuality>, String> {
+            Ok(Some(pm_studio3d_engine::extract::FinalQuality {
+                sampling: Default::default(),
+                min_samples: 8,
+                max_samples: 64,
+                noise_threshold: 0.08,
+                max_bounces: 4,
+                caustics: false,
+                denoise: true,
+                fast_denoise: false,
+                half_resolution_guides: true,
+            }))
+        }
+    }
+    let req = SceneRequest { width: 320, height: 180, ..request() };
+    let mut service = StudioService::for_image_comparison();
+    // Live orbit/playback frames must NEVER abort on preview_cancelled.
+    let live_src = OrbitingViewer { inner: Source::new(), interactive: true };
+    let live_frame = service
+        .render_bottom_up_combined(&live_src, req.clone(), Tier::QualityLive, &["left", "right"])
+        .expect("live orbit frame must not cancel on pose stamp change");
+    assert_eq!(live_frame.layers.len(), 1);
+    // Paused Full Quality viewer frames (interactive=false, cancellable=true) MUST abort.
+    let full_src = OrbitingViewer { inner: Source::new(), interactive: false };
+    let err = service
+        .render_bottom_up_combined(
+            &full_src,
+            req,
+            Tier::Final { samples: 64, salt: 1, denoise: Denoise::Oidn },
+            &["left", "right"],
+        )
+        .err()
+        .expect("paused Full Quality viewer frame must cancel");
+    assert_eq!(err, "Studio refinement superseded");
+}
+
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_service() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    struct CustomStill {
+        inner: Source,
+        quality: FinalQuality,
+    }
+    impl SceneSource for CustomStill {
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            self.inner.scene(req)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(self.quality))
+        }
+    }
+    let req = SceneRequest { width: 160, height: 90, ..request() };
+    let mut service = StudioService::for_image_comparison();
+
+    // 1) Custom low-sample range [12, 20] must honor authored bounds instead of
+    //    falling back to fixed mode-3 tracing because max_samples < 32.
+    let low_src = CustomStill {
+        inner: Source::new(),
+        quality: FinalQuality {
+            sampling: Default::default(),
+            min_samples: 12,
+            max_samples: 20,
+            noise_threshold: 0.02,
+            max_bounces: 4,
+            caustics: false,
+            denoise: true,
+            fast_denoise: false,
+            half_resolution_guides: true,
+        },
+    };
+    let low = service
+        .render_bottom_up_combined(
+            &low_src,
+            req.clone(),
+            Tier::Final { samples: 20, salt: 1, denoise: Denoise::Oidn },
+            &["left", "right"],
+        )
+        .expect("custom 12..20 still");
+    assert!(
+        (12..=20).contains(&low.samples),
+        "custom [12, 20] still violated authored bounds: got {}",
+        low.samples
+    );
+
+    // 2) noiseThreshold == 0 must disable adaptive termination and run full max_samples.
+    let zero_src = CustomStill {
+        inner: Source::new(),
+        quality: FinalQuality {
+            sampling: Default::default(),
+            min_samples: 4,
+            max_samples: 16,
+            noise_threshold: 0.0,
+            max_bounces: 4,
+            caustics: false,
+            denoise: true,
+            fast_denoise: false,
+            half_resolution_guides: true,
+        },
+    };
+    let exact = service
+        .render_bottom_up_combined(
+            &zero_src,
+            SceneRequest { revision: 2, ..req },
+            Tier::Final { samples: 16, salt: 1, denoise: Denoise::Oidn },
+            &["left", "right"],
+        )
+        .expect("zero-threshold still");
+    assert_eq!(exact.samples, 16, "noiseThreshold=0 must run full max_samples");
+}

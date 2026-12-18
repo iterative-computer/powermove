@@ -630,6 +630,7 @@ impl StudioService {
         let high_sample_custom = quality.is_some_and(|q| {
             !q.fast_denoise
                 && (q.min_samples >= 32
+                    || q.noise_threshold == 0.0
                     || (q.max_samples >= 256 && q.noise_threshold <= 0.03))
         });
         // Paused interactive viewport previews stay on the fast, interruptible
@@ -1291,8 +1292,9 @@ impl StudioService {
         let live = matches!(tier, Tier::QualityLive | Tier::QualityPlayback);
         let interactive_preview = source.is_interactive_preview();
         let cancellable_preview = source.is_cancellable_preview();
+        let cancel_non_live = cancellable_preview && !live;
         let preview_final = interactive_preview && !live;
-        if !live && cancellable_preview && source.preview_cancelled(&request) {
+        if cancel_non_live && source.preview_cancelled(&request) {
             return Err("Studio refinement superseded".into());
         }
         r.lean_paths = false;
@@ -1365,6 +1367,7 @@ impl StudioService {
         let high_sample_custom = quality.is_some_and(|q| {
             !q.fast_denoise
                 && (q.min_samples >= 32
+                    || q.noise_threshold == 0.0
                     || (q.max_samples >= 256 && q.noise_threshold <= 0.03))
         });
         // Detect multi-frame video exports explicitly from Frame 0 (via
@@ -1432,6 +1435,7 @@ impl StudioService {
         if matches!(tier, Tier::Final { .. }) {
             timings.export_path = Some(Path::Adaptive);
         }
+        let mut oidn_adaptive_fallback = false;
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         if instant_cycles && !temporal_motion {
             if width != request.width || height != request.height {
@@ -1453,10 +1457,11 @@ impl StudioService {
             };
             // Use variable stream-compacted adaptive tracing and Quality::High
             // OIDN on stills and Full Quality viewer frames, honoring authored
-            // sample bounds and noise thresholds. Keep multi-frame video exports
-            // (starting at Frame 0 via sequence_export) on consistent single-pass
-            // native tracing with Quality::Balanced OIDN (~58 ms) + GPU DoF aux smooth.
-            let adaptive_still = !sequence_export && (!moving || high_sample_custom || cancellable_preview) && q.max_samples >= 32;
+            // sample bounds and noise thresholds (including custom <32 spp and
+            // noiseThreshold == 0). Keep multi-frame video exports (starting at
+            // Frame 0 via sequence_export) on consistent single-pass native
+            // tracing with Quality::Balanced OIDN (~58 ms) + GPU DoF aux smooth.
+            let adaptive_still = !sequence_export && (!moving || high_sample_custom || cancellable_preview);
             let oidn_q = if adaptive_still {
                 pm_studio::oidn::Quality::High
             } else {
@@ -1467,41 +1472,38 @@ impl StudioService {
             } else {
                 features.native_scale(q.max_samples)
             };
-            let adaptive_cfg = if high_sample_custom || q.max_samples < 128 {
-                // Honor explicit custom minSamples, maxSamples, and noiseThreshold
-                // deterministically with no wall-clock cutoff.
-                let min_spp = q.min_samples.max(4);
-                let max_spp = q.max_samples.max(min_spp);
-                pm_studio::gpu::AdaptiveConfig {
-                    min_samples: min_spp,
-                    max_samples: max_spp,
-                    relative_error: q.noise_threshold.clamp(0.005, 0.25),
-                    absolute_error: (q.noise_threshold * 0.35).clamp(0.002, 0.02),
-                    budget_ms: 0,
-                }
-            } else if cancellable_preview {
+            let adaptive_cfg = if cancellable_preview {
                 // Interactive Full Quality viewer stays responsive & cancellable
                 // while climbing up to 1024 spp on high-variance close-up detail.
                 let min_spp = q.min_samples.max(8);
-                let max_spp = q.max_samples.max(256).min(1024);
+                let max_spp = q.max_samples.max(min_spp).min(1024);
                 pm_studio::gpu::AdaptiveConfig {
                     min_samples: min_spp,
                     max_samples: max_spp,
-                    relative_error: (q.noise_threshold * 2.5).clamp(0.02, 0.10),
-                    absolute_error: 0.010,
+                    relative_error: if q.noise_threshold <= 0.0 { 0.0 } else { (q.noise_threshold * 2.5).clamp(0.02, 0.10) },
+                    absolute_error: if q.noise_threshold <= 0.0 { 0.0 } else { 0.010 },
                     budget_ms: 2600u64 * u64::from(scale.clamp(1, 2)),
+                    fast_adaptive: q.noise_threshold > 0.0,
                 }
             } else {
-                // Offline Production stills run deterministically to convergence
-                // within authored sample bounds (no machine-speed cutoff).
-                let min_spp = q.min_samples.max(8);
+                // Offline stills (Production and Custom) run deterministically
+                // with no wall-clock cutoff and strict authored thresholds
+                // (fast_adaptive = false, no 0.28 floor, and noiseThreshold == 0
+                // disables early stopping so every pixel traces max_samples).
+                let min_spp = q.min_samples.max(1);
                 let max_spp = q.max_samples.max(min_spp);
+                let (rel_err, abs_err) = if q.noise_threshold <= 0.0 {
+                    (0.0, 0.0)
+                } else {
+                    (q.noise_threshold, (q.noise_threshold * 0.25).clamp(0.001, 0.010))
+                };
                 pm_studio::gpu::AdaptiveConfig {
                     min_samples: min_spp,
                     max_samples: max_spp,
-                    relative_error: (q.noise_threshold * 2.5).clamp(0.02, 0.12),
-                    absolute_error: 0.010,
+                    relative_error: rel_err,
+                    absolute_error: abs_err,
                     budget_ms: 0,
+                    fast_adaptive: false,
                 }
             };
             let r = self.renderer.as_mut().unwrap();
@@ -1516,7 +1518,7 @@ impl StudioService {
             }
             timings.prepare_ms = frame_start.elapsed().as_secs_f64() * 1000.;
             let cancel_check = || source.preview_cancelled(&request);
-            let cancel_opt = cancellable_preview.then_some(&cancel_check as &dyn Fn() -> bool);
+            let cancel_opt = cancel_non_live.then_some(&cancel_check as &dyn Fn() -> bool);
             let ic_result = if adaptive_still {
                 r.render_instant_cycles_adaptive_texture_interruptible(scale, bounces, oidn_q, flip_y, adaptive_cfg, cancel_opt)
             } else {
@@ -1582,9 +1584,13 @@ impl StudioService {
                     eprintln!(
                         "Studio zero-copy Metal OIDN failed; falling back: {error}"
                     );
+                    if adaptive_still {
+                        oidn_adaptive_fallback = true;
+                    }
                 }
             }
         }
+        let _ = oidn_adaptive_fallback;
         // Run the export shader, jitter and denoiser on the viewer's working
         // grid for all interactive perspective scenes so orbit and playback
         // never fall back to the slower legacy live path.
@@ -1599,7 +1605,7 @@ impl StudioService {
             None
         };
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
-        if let Some(q) = live_production.or(quality.filter(|_| instant_export)) {
+        if let Some(q) = live_production.or(quality.filter(|_| instant_export && !oidn_adaptive_fallback)) {
             let interactive = live_production.is_some();
             let consecutive = if interactive {
                 let compatible_tier = self.previous_tier == Some(tier)
@@ -1747,7 +1753,7 @@ impl StudioService {
             let mut layers = Vec::with_capacity(if combined_all { 1 } else { outputs.len() });
             let mut metalfx_ok = true;
             let cancel_check = || source.preview_cancelled(&request);
-            let cancel_opt = cancellable_preview.then_some(&cancel_check as &dyn Fn() -> bool);
+            let cancel_opt = cancel_non_live.then_some(&cancel_check as &dyn Fn() -> bool);
             if combined_all {
                 let include_void = outputs.iter().any(|(_, _, v)| *v);
                 r.set_output_all_objects(include_void);
@@ -1973,14 +1979,14 @@ impl StudioService {
             keep
         };
         if refining { r.trace_with_progress(samples, bounces, reset, 0, &progress); }
-        else if cancellable_preview {
+        else if cancel_non_live {
             let stop = || source.preview_cancelled(&request);
             r.trace_interruptible(samples, bounces, reset, 0, &stop);
             if stop() { cancelled.set(true); }
         }
         else if r.live && metalfx { r.queue_live_trace(bounces,6)?; }
         else { r.trace(samples, bounces, reset, if r.live { 6 } else { 0 }); }
-        if cancelled.get() || (cancellable_preview && source.preview_cancelled(&request)) {
+        if cancelled.get() || (cancel_non_live && source.preview_cancelled(&request)) {
             return Err("Studio refinement superseded".into());
         }
         if refining && !source.refine_progress(&request, RefineProgress {
@@ -1997,7 +2003,7 @@ impl StudioService {
             let half_guides = quality.is_some_and(|q| q.half_resolution_guides)
                 || matches!(tier, Tier::QualityRefine { .. });
             prepare_oidn(r, width, height, half_guides, &mut timings)?;
-            if cancellable_preview && source.preview_cancelled(&request) {
+            if cancel_non_live && source.preview_cancelled(&request) {
                 return Err("Studio refinement superseded".into());
             }
         } else if !metalfx {
