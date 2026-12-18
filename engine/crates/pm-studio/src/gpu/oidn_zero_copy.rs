@@ -206,6 +206,65 @@ fn prepare_adaptive(@builtin(global_invocation_id) g: vec3u) {
     gbuf[idx] = vec4f(safe_normalize(nrm), 0.0);
   }
 }
+
+@compute @workgroup_size(8, 8)
+fn smooth_dof_aux(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let w = i32(Q.dims.x);
+  let h = i32(Q.dims.y);
+  let x = i32(g.x);
+  let y = i32(g.y);
+  let idx = u32(y * w + x);
+  // Q.dims.z bit 0: 0 = albedo (bgsum), 1 = normal (gbuf)
+  // Q.dims.z bit 1: 0 = horizontal pass (src -> accum), 1 = vertical pass (accum -> dst)
+  let is_normal = (Q.dims.z & 1u) != 0u;
+  let is_vert = (Q.dims.z & 2u) != 0u;
+  let b0 = select(gbuf[idx].w, accum[idx].w, is_vert);
+  if (b0 <= 1.25) {
+    if (is_vert) {
+      let v = accum[idx];
+      if (is_normal) {
+        gbuf[idx] = vec4f(v.xyz, b0);
+      } else {
+        bgsum[idx] = vec4f(v.xyz, 0.0);
+      }
+    } else {
+      let v = select(bgsum[idx].xyz, gbuf[idx].xyz, is_normal);
+      accum[idx] = vec4f(v, b0);
+    }
+    return;
+  }
+  let radius = clamp(i32(b0 * 0.6), 1, 6);
+  let inv_2s2 = 1.0 / (2.0 * f32(radius) * f32(radius) * 0.25);
+  var sum = vec3f(0.0);
+  var wsum = 0.0;
+  for (var d = -radius; d <= radius; d++) {
+    let nx = select(clamp(x + d, 0, w - 1), x, is_vert);
+    let ny = select(y, clamp(y + d, 0, h - 1), is_vert);
+    let nidx = u32(ny * w + nx);
+    let nb = select(gbuf[nidx].w, accum[nidx].w, is_vert);
+    let ws = exp(-f32(d * d) * inv_2s2);
+    let wd = select(smoothstep(0.6, 1.5, nb), 1.0, d == 0);
+    let wt = ws * wd;
+    let val = select(
+      select(bgsum[nidx].xyz, gbuf[nidx].xyz, is_normal),
+      accum[nidx].xyz,
+      is_vert,
+    );
+    sum += val * wt;
+    wsum += wt;
+  }
+  let avg = sum / max(wsum, 1e-6);
+  if (is_vert) {
+    if (is_normal) {
+      gbuf[idx] = vec4f(safe_normalize(avg), b0);
+    } else {
+      bgsum[idx] = vec4f(clamp(avg, vec3f(0.0), vec3f(1.0)), 0.0);
+    }
+  } else {
+    accum[idx] = vec4f(avg, b0);
+  }
+}
 "#;
 
 fn cname(s: &str) -> CString {
@@ -231,6 +290,7 @@ pub(super) struct ZeroCopyOidn {
     horizontal: wgpu::ComputePipeline,
     pack: wgpu::ComputePipeline,
     prepare: wgpu::ComputePipeline,
+    smooth_dof_aux: wgpu::ComputePipeline,
     prepare_layout: wgpu::BindGroupLayout,
     prepare_params: wgpu::Buffer,
     pack_layout: wgpu::BindGroupLayout,
@@ -302,13 +362,8 @@ impl ZeroCopyOidn {
             return Err(e);
         }
         let filter = unsafe { oidnNewFilter(device, cname("RT").as_ptr()) };
-        let albedo_filter = unsafe { oidnNewFilter(device, cname("RT").as_ptr()) };
-        let normal_filter = unsafe { oidnNewFilter(device, cname("RT").as_ptr()) };
-        if filter.is_null() || albedo_filter.is_null() || normal_filter.is_null() {
+        if filter.is_null() {
             unsafe {
-                if !filter.is_null() { oidnReleaseFilter(filter); }
-                if !albedo_filter.is_null() { oidnReleaseFilter(albedo_filter); }
-                if !normal_filter.is_null() { oidnReleaseFilter(normal_filter); }
                 oidnReleaseDevice(device);
             }
             return Err("OIDN RT filter unavailable on Metal".into());
@@ -316,12 +371,12 @@ impl ZeroCopyOidn {
         if let Err(e) = Self::check_device(device) {
             unsafe {
                 oidnReleaseFilter(filter);
-                oidnReleaseFilter(albedo_filter);
-                oidnReleaseFilter(normal_filter);
                 oidnReleaseDevice(device);
             }
             return Err(e);
         }
+        let albedo_filter = std::ptr::null_mut();
+        let normal_filter = std::ptr::null_mut();
 
         let pack_layout = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("oidn zero-copy pack layout"),
@@ -402,6 +457,14 @@ impl ZeroCopyOidn {
             compilation_options: Default::default(),
             cache: None,
         });
+        let smooth_dof_aux = r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("oidn-smooth-dof-aux"),
+            layout: Some(&prepare_pl),
+            module: &prepare_module,
+            entry_point: Some("smooth_dof_aux"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
         let prepare_params = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("oidn adaptive prepare params"),
             size: std::mem::size_of::<AdaptivePrepare>() as u64,
@@ -423,6 +486,7 @@ impl ZeroCopyOidn {
             horizontal,
             pack,
             prepare,
+            smooth_dof_aux,
             prepare_layout,
             prepare_params,
             pack_layout,
@@ -461,11 +525,15 @@ impl ZeroCopyOidn {
                 for name in [c"color", c"albedo", c"normal", c"output"] {
                     oidnUnsetFilterImage(self.filter, name.as_ptr());
                 }
-                for name in [c"albedo", c"output"] {
-                    oidnUnsetFilterImage(self.albedo_filter, name.as_ptr());
+                if !self.albedo_filter.is_null() {
+                    for name in [c"albedo", c"output"] {
+                        oidnUnsetFilterImage(self.albedo_filter, name.as_ptr());
+                    }
                 }
-                for name in [c"normal", c"output"] {
-                    oidnUnsetFilterImage(self.normal_filter, name.as_ptr());
+                if !self.normal_filter.is_null() {
+                    for name in [c"normal", c"output"] {
+                        oidnUnsetFilterImage(self.normal_filter, name.as_ptr());
+                    }
                 }
             }
         }
@@ -510,7 +578,7 @@ impl ZeroCopyOidn {
             // diagnostics and progressive rendering after this frame.
             let (output, handle) = create_shared_buffer(
                 device, queue, "OIDN result", u64::from(w) * u64::from(h) * 16,
-                wgpu::BufferUsages::STORAGE,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             );
             let handle = handle.ok_or("Missing shared Metal output buffer")?;
             self.output = Some(output);
@@ -552,43 +620,63 @@ impl ZeroCopyOidn {
                 }
             }
             unsafe {
-                // When guides are noisy (inline DoF / imported PBR maps), prefilter
-                // albedo and normal in-place on the Metal GPU first, then run beauty
-                // with cleanAux=true so OIDN never leaks binomial bokeh-fringe aux
-                // noise into the final output.
-                if !clean_aux {
+                // On Quality::High stills (!clean_aux && quality >= 6), run OIDN's
+                // neural albedo/normal prefilters in-place. On Quality::Balanced
+                // video frames (quality < 6), release any idle neural aux filters
+                // (~800 MB GPU RAM) and use our <0.5 ms GPU DoF-aware aux smooth
+                // pass before beauty denoising with cleanAux=true.
+                let use_neural_aux = !clean_aux && quality >= 6;
+                if use_neural_aux {
+                    if self.albedo_filter.is_null() {
+                        self.albedo_filter = oidnNewFilter(self.device, cname("RT").as_ptr());
+                    }
+                    if self.normal_filter.is_null() {
+                        self.normal_filter = oidnNewFilter(self.device, cname("RT").as_ptr());
+                    }
                     for (aux_filter, aux_name, aux_buf) in [
                         (self.albedo_filter, "albedo", self.oidn_buffers[1]),
                         (self.normal_filter, "normal", self.oidn_buffers[2]),
                     ] {
-                        oidnSetFilterImage(
-                            aux_filter,
-                            cname(aux_name).as_ptr(),
-                            aux_buf,
-                            FORMAT_FLOAT3,
-                            w as usize,
-                            h as usize,
-                            0,
-                            stride,
-                            row,
-                        );
-                        oidnSetFilterImage(
-                            aux_filter,
-                            cname("output").as_ptr(),
-                            aux_buf,
-                            FORMAT_FLOAT3,
-                            w as usize,
-                            h as usize,
-                            0,
-                            stride,
-                            row,
-                        );
-                        oidnSetFilterInt(aux_filter, cname("quality").as_ptr(), 5);
-                        oidnSetFilterInt(aux_filter, cname("maxMemoryMB").as_ptr(), 64);
-                        oidnCommitFilter(aux_filter);
+                        if !aux_filter.is_null() {
+                            oidnSetFilterImage(
+                                aux_filter,
+                                cname(aux_name).as_ptr(),
+                                aux_buf,
+                                FORMAT_FLOAT3,
+                                w as usize,
+                                h as usize,
+                                0,
+                                stride,
+                                row,
+                            );
+                            oidnSetFilterImage(
+                                aux_filter,
+                                cname("output").as_ptr(),
+                                aux_buf,
+                                FORMAT_FLOAT3,
+                                w as usize,
+                                h as usize,
+                                0,
+                                stride,
+                                row,
+                            );
+                            oidnSetFilterInt(aux_filter, cname("quality").as_ptr(), 4);
+                            oidnSetFilterInt(aux_filter, cname("maxMemoryMB").as_ptr(), 64);
+                            oidnCommitFilter(aux_filter);
+                        }
+                    }
+                } else if !self.albedo_filter.is_null() || !self.normal_filter.is_null() {
+                    oidnSyncDevice(self.device);
+                    if !self.albedo_filter.is_null() {
+                        oidnReleaseFilter(self.albedo_filter);
+                        self.albedo_filter = std::ptr::null_mut();
+                    }
+                    if !self.normal_filter.is_null() {
+                        oidnReleaseFilter(self.normal_filter);
+                        self.normal_filter = std::ptr::null_mut();
                     }
                 }
-                let max_mem = if clean_aux { 256 } else { 128 };
+                let max_mem = if use_neural_aux { 128 } else { 256 };
                 oidnSetFilterBool(self.filter, cname("hdr").as_ptr(), true);
                 oidnSetFilterBool(self.filter, cname("cleanAux").as_ptr(), true);
                 oidnSetFilterInt(self.filter, cname("quality").as_ptr(), quality);
@@ -891,6 +979,41 @@ impl Renderer {
             self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 });
             self.queue.submit([enc.finish()]);
         }
+        let use_neural_aux = !use_guides && q_int >= 6;
+        if !use_adaptive && !use_guides && !use_neural_aux && self.base.cam_pos[3] > 0.0 {
+            let zc = self.oidn_zc.as_ref().unwrap();
+            let output_buf = zc.output.as_ref().unwrap();
+            let smooth_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("oidn smooth dof aux"),
+                layout: &zc.prepare_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: output_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: self.bgsum.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.gbuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: self.ebuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: self.aov.as_entire_binding() },
+                ],
+            });
+            // Separable dense H + V Gaussian smooth on defocused pixels (blur_px > 1.25):
+            // 0 = albedo H, 2 = albedo V, 1 = normal H, 3 = normal V.
+            for mode_bits in [0u32, 2u32, 1u32, 3u32] {
+                let prep = AdaptivePrepare {
+                    dims: [w, h, mode_bits, 0],
+                    backdrop: [0.0; 4],
+                    exposure: [0.0; 4],
+                };
+                self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&prep));
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&zc.smooth_dof_aux);
+                    pass.set_bind_group(0, &smooth_group, &[]);
+                    pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                }
+                self.queue.submit([enc.finish()]);
+            }
+        }
         if ic_timings { self.wait(); }
         if cancelled.is_some_and(|c| c()) {
             return Err("Studio refinement superseded".into());
@@ -899,9 +1022,9 @@ impl Renderer {
         let t_oidn = Instant::now();
 
         // 3. Execute Intel OIDN directly on wgpu's Metal command queue.
-        // Prefilter noisy inline albedo & normal guides in-place before beauty.
+        // Prefilter noisy inline albedo & normal guides in-place on stills.
         let zc = self.oidn_zc.as_ref().unwrap();
-        if !use_guides {
+        if use_neural_aux && !zc.albedo_filter.is_null() && !zc.normal_filter.is_null() {
             unsafe {
                 oidnExecuteFilterAsync(zc.albedo_filter);
                 oidnExecuteFilterAsync(zc.normal_filter);

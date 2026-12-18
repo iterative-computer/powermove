@@ -3151,6 +3151,11 @@ impl Renderer {
                 wgpu::BufferUsages::empty(),
             );
 
+            // Populate glow emitter brightness before computing prewarm_spec and
+            // MetalFX guide caps so the prewarmed RT pipeline matches trace_mask
+            // on the very first frame (eliminating a duplicate 2-4s RT compile on open).
+            self.glow.update(&prepared.materials, geometries, placements, true);
+
             // Overlap CPU/MetalFX initialization and specialized RT pipeline
             // compilation with GPU-bound `sdata` upload and BLAS/TLAS builds
             // (after CPU-heavy geometry streaming completes, avoiding P-core contention).
@@ -3330,7 +3335,6 @@ impl Renderer {
             #[cfg(not(all(feature = "metalfx", target_os = "macos")))]
             let _ = prebuilt_fx;
             self.emitters.update(prepared, Some((geometries, placements)));
-            self.glow.update(&prepared.materials, geometries, placements, true);
             return;
         } else {
             self.invalidate_resampling();

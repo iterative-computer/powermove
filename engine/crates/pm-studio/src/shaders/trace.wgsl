@@ -3181,14 +3181,21 @@ fn glow_response(r: GlowReceiver, dir: vec3f, cosine: f32, size: f32) -> f32 {
 // Each lamp has its own sampling domain, so its MIS partner sees a PMF of 1.
 const RIG_LIGHTS: u32 = 32u;
 fn medium_rig() -> bool {
-  return mode() == 2u && P.counts.x > 8u && P.counts.x <= RIG_LIGHTS;
+  return ((mode() == 2u && P.counts.x > 8u) || (mode() == 3u && !opaque_native && P.counts.x >= 4u))
+      && P.counts.x <= RIG_LIGHTS;
 }
 struct RigDraw { light: vec3f, dir: vec3f, dist: f32, shadowless: bool }
 fn draw_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> RigDraw {
   receiver_normal = n;
   let r = glow_receiver(p, n, v, m);
   var total = 0.;
-  var pick = rnd();
+  // Stratify light selection across samples in mode=3 so every dominant lamp
+  // in a 4..32-light rig is sampled proportionally with minimal variance.
+  var pick = select(
+    rnd(),
+    fract(f32(pcg(cur_pixel_idx ^ pcg(0x9e3779b9u)) >> 8u) * (1. / 16777216.) + f32(cur_sample_idx) * 0.61803399),
+    mode() == 3u,
+  );
   var score = 0.;
   var lamp = 0u;
   for (var i = 0u; i < P.counts.x; i++) {
@@ -5249,6 +5256,8 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   var shadow_vis_sum = 0.;
   var albedo_sum = vec3f(0.0);
   var normal_sum = vec3f(0.0);
+  var pixel_dispersive = false;
+  var max_blur_px = 0.0;
   var receiver = vec2f(0.);
   var receiver_count = 0.;
   var receiver_sum = vec3f(0.);
@@ -5321,6 +5330,11 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       total_samples = max(total_samples, hard_pixel_spp);
     }
     if (mode() == 3u) {
+      let dof_inline = spec_on(32768u) && P.cam_pos.w > 0.;
+      pixel_dispersive = pixel_dispersive || (hard_pixel_spp == 6u * max(P.dims.w, 1u));
+      if (dof_inline && smp.depth > 0.) {
+        max_blur_px = max(max_blur_px, blur_radius_pixels(smp.depth) * max(1., P.iris.w));
+      }
       if (i == 0u) {
         first_object = smp.object;
         if (native_guides()) {
@@ -5330,7 +5344,6 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
           // feature in the other two quadrants. Depth-of-field without the
           // separate guide pass needs more samples to keep shaded bokeh and
           // inline albedo/normal guides clean.
-          let dof_inline = spec_on(32768u) && P.cam_pos.w > 0.;
           total_samples = max(select(4u, 6u, dof_inline), hard_pixel_spp);
           // Initial rays can all miss a narrow luminous primitive. The
           // projected bounds only change the budget, never visibility.
@@ -5339,14 +5352,15 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
           }
         }
       } else {
-        let dof_inline = spec_on(32768u) && P.cam_pos.w > 0.;
-        let albedo_edge = !native_guides() && i > 0u
+        let heavy_bokeh = dof_inline && max_blur_px > 3.5;
+        let albedo_edge = !native_guides() && !heavy_bokeh && i > 0u
           && dot(abs(sample_albedo - albedo_sum / f32(i)), vec3f(1.0)) > 0.35;
         let sample_l = dot(smp.radiance, vec3f(0.2126, 0.7152, 0.0722)) * P.env_zenith.w;
         let mean_l = dot(rad, vec3f(0.2126, 0.7152, 0.0722)) * P.env_zenith.w / f32(i);
         let lum_edge = !native_guides() && dof_inline && i > 0u
           && abs(sample_l - mean_l) > max(0.75, 0.75 * max(mean_l, sample_l));
-        if (first_object != smp.object || (smp.object != 0u && dot(nd.xyz, smp.normal) < 0.92) || albedo_edge || lum_edge) {
+        let geom_edge = !heavy_bokeh && (first_object != smp.object || (smp.object != 0u && dot(nd.xyz, smp.normal) < 0.92));
+        if (geom_edge || albedo_edge || lum_edge) {
           if (native_guides()) {
             // Bevels can belong to the same mesh as the front face. The
             // denoiser sees their normals, but still needs enough lighting
@@ -5358,10 +5372,12 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
             // Refine silhouettes, bevels, and high-contrast thin features
             // (e.g. blind slats & pull-cords within one mesh). Preserve
             // complete RGB sets if either side of this edge is dispersive.
-            let dispersive = hard_pixel_spp == 6u * P.dims.w || total_samples == 6u * P.dims.w;
+            // Heavily defocused bokeh relies on DoF-smoothed aux guides
+            // and caps at 8 spp on luminance outliers (6 spp baseline).
+            let dispersive = pixel_dispersive;
             let edge_target = select(
               select(8u, 12u, dispersive || albedo_edge || lum_edge),
-              select(10u, 12u, dispersive),
+              select(select(10u, 8u, heavy_bokeh), 12u, dispersive),
               dof_inline,
             );
             total_samples = max(total_samples, edge_target);
@@ -5494,12 +5510,12 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       cur_accum = vec4f(min(max(scene_lin, vec3f(0.0)), vec3f(60000.0)), coverage);
     }
     let cur_alb = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), 0.0);
-    let cur_nrm = vec4f(safe_normalize(normal_sum), 0.0);
+    let cur_nrm = vec4f(safe_normalize(normal_sum), max_blur_px);
     if (prev_steps > 0.0) {
       ebuf[idx] = mix(ebuf[idx], cur_ebuf, blend);
       accum[idx] = mix(accum[idx], cur_accum, blend);
       bgsum[idx] = mix(bgsum[idx], cur_alb, blend);
-      gbuf[idx] = vec4f(safe_normalize(mix(gbuf[idx].xyz, cur_nrm.xyz, blend)), 0.0);
+      gbuf[idx] = vec4f(safe_normalize(mix(gbuf[idx].xyz, cur_nrm.xyz, blend)), max(gbuf[idx].w, max_blur_px));
     } else {
       ebuf[idx] = cur_ebuf;
       accum[idx] = cur_accum;

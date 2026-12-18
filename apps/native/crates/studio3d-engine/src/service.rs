@@ -1013,9 +1013,11 @@ impl StudioService {
                 let mut streamed_any = false;
                 let mat_counts = stream.material_tri_counts(extracted.prepared.materials.len());
                 // Select the same caustic variant during upload as the pending trace
-                // so warm_grid, orbit and playback share one compiled RT pipeline.
-                let is_interactive = matches!(tier, Tier::QualityLive | Tier::QualityPlayback);
-                r.caustics_enabled = !is_interactive && effective_quality.is_none_or(|q| q.caustics);
+                // so warm_grid, paused heavy preview, orbit and playback share one
+                // compiled RT pipeline with zero redundant recompile stall on open.
+                let skip_caustics = matches!(tier, Tier::QualityLive | Tier::QualityPlayback)
+                    || (interactive_preview && heavy_scene);
+                r.caustics_enabled = !skip_caustics && effective_quality.is_none_or(|q| q.caustics);
                 r.set_instanced_scene_streamed(
                     &input.scene,
                     &extracted.prepared,
@@ -1280,7 +1282,7 @@ impl StudioService {
         let live = matches!(tier, Tier::QualityLive | Tier::QualityPlayback);
         let interactive_preview = source.is_interactive_preview();
         let preview_final = interactive_preview && !live;
-        if preview_final && source.preview_cancelled(&request) {
+        if !live && source.preview_cancelled(&request) {
             return Err("Studio refinement superseded".into());
         }
         r.lean_paths = false;
@@ -1429,17 +1431,21 @@ impl StudioService {
                 Tier::Final { salt, .. } => salt,
                 _ => 0,
             };
-            let oidn_q = pm_studio::oidn::Quality::High;
+            // Use variable 8 -> 1024 spp stream-compacted adaptive tracing and
+            // Quality::High OIDN on stills and Full Quality viewer frames; keep
+            // multi-frame video exports on fast single-pass native tracing with
+            // Quality::Balanced OIDN (~85 ms) and GPU DoF-aware aux smoothing.
+            let adaptive_still = !moving && !sequence_export && q.max_samples >= 32;
+            let oidn_q = if adaptive_still {
+                pm_studio::oidn::Quality::High
+            } else {
+                pm_studio::oidn::Quality::Balanced
+            };
             let scale = if preview_final || ((moving || sequence_export) && heavy) {
                 1
             } else {
                 features.native_scale(q.max_samples)
             };
-            // Use variable 8 -> 1024 spp stream-compacted adaptive tracing on
-            // stills and Full Quality viewer frames; keep multi-frame video
-            // exports (including animated-light sequences) on the fast
-            // single-pass native path so sequence exports stay fast.
-            let adaptive_still = !moving && !sequence_export && q.max_samples >= 32;
             let r = self.renderer.as_mut().unwrap();
             r.live = false;
             r.sampling_policy = q.sampling;
