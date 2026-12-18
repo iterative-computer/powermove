@@ -87,12 +87,21 @@ pub enum AlphaChoice {
 pub const CAMERA_LOG_VIDEO_COLOR: &str = "nativeCameraLog";
 
 /// The asset's `cameraLog` member for a camera log the import detected:
-/// `{ primaries, transfer }`, in `interpret`'s names.
+/// `{ primaries, transfer }`, in `interpret`'s names. That is camera
+/// metadata ([`ColorInfo::camera_log`]) or a QuickTime `logs` tag (Apple Log,
+/// Apple Log 2), which the probe reads into the file's own reading: a copy's
+/// standard tags can say neither.
 pub fn camera_log_record(color: &ColorInfo) -> Option<Value> {
-    let log = color.camera_log?;
+    let (primaries, transfer) = match color.camera_log {
+        Some(log) => (log.primaries, log.transfer),
+        None if color.tagged.source.iter().any(|s| s == "logs") => {
+            (color.interpreted.primaries, color.interpreted.transfer)
+        }
+        None => return None,
+    };
     Some(serde_json::json!({
-        "primaries": serde_json::to_value(log.primaries).ok()?,
-        "transfer": serde_json::to_value(log.transfer).ok()?,
+        "primaries": serde_json::to_value(primaries).ok()?,
+        "transfer": serde_json::to_value(transfer).ok()?,
     }))
 }
 

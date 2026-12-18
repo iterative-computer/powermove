@@ -35,7 +35,7 @@ metadata, and an MXF picture descriptor's transfer label. Apple Log and Apple Lo
 QuickTime `logs` atom) are read for every clip. An MXF label names only the curve, so the
 primaries the descriptor declares win, and the camera's gamut is used only when it declares
 none. The import keeps what it detected on the asset (`cameraLog`), so a proxy or optimized
-copy still reads as its original once that is offline. Previously saved clips keep their
+copy still reads as its original once that is offline (Apple Log too). Previously saved clips keep their
 existing reading, and a manual choice still takes precedence. A curve reads the code after the
 file's range is removed, Resolve's convention; set Range to Full for a camera that writes
 codes unscaled. Light above 1.0 stays in the working space. There's no display transform:

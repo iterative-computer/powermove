@@ -2079,6 +2079,60 @@ fn an_apple_log_2_movie_draws_apples_look_without_an_interpretation() {
     }
 }
 
+/// A new import keeps an Apple Log reading (the QuickTime `logs` tag) on its
+/// asset, so a copy without the tag (a proxy whose original is offline)
+/// draws as the original does.
+#[test]
+fn an_apple_log_copy_draws_as_its_original_from_the_kept_reading() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/apple-log");
+    let out = tempfile::tempdir().unwrap();
+    let ffmpeg = PathBuf::from(std::env::var_os("PM_FFMPEG_DIR").expect("source engine/env.sh"))
+        .join("bin/ffmpeg");
+    for (file, primaries) in [
+        ("apple-log-prores.mov", "bt2020"),
+        ("apple-log-2-hevc.mov", "appleWideGamut"),
+    ] {
+        let original = dir.join(file);
+        let color = |path: &Path| {
+            pm_media::probe::probe(path).unwrap().probe.video.unwrap().color
+        };
+        let kept = pm_media::interpret::camera_log_record(&color(&original));
+        assert_eq!(
+            kept,
+            Some(json!({"primaries": primaries, "transfer": "appleLog"})),
+            "{file}"
+        );
+        // The same pictures, without the `logs` tag.
+        let copy = out.path().join(file);
+        assert!(
+            std::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(&original)
+                .args(["-map", "0:v:0", "-c", "copy"])
+                .arg(&copy)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(pm_media::interpret::camera_log_record(&color(&copy)), None, "{file}");
+        let size = (64, 32);
+        let mut r = Renderer::headless().unwrap();
+        let draw = |r: &mut Renderer, path: &Path, kept: Option<&Value>| {
+            let (mut doc, res) = document(path, size, 30.0, None);
+            if let Some(kept) = kept {
+                let asset = &mut doc["assets"]["clip"];
+                asset["videoColor"] = json!(CAMERA_LOG_VIDEO_COLOR);
+                asset["cameraLog"] = kept.clone();
+            }
+            render(r, &doc, size, 0.0, &res)
+        };
+        let shown = draw(&mut r, &original, None);
+        assert_ne!(draw(&mut r, &copy, None), shown, "{file}: the copy alone reads as SDR");
+        assert_eq!(draw(&mut r, &copy, kept.as_ref()), shown, "{file}");
+        assert_eq!(draw(&mut r, &original, kept.as_ref()), shown, "{file}");
+    }
+}
+
 /// Anamorphic video fills the quad the document authors: the coded frame is
 /// stretched to it, so pixel aspect moves no authored geometry.
 #[test]
