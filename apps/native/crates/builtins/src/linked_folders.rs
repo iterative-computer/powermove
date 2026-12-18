@@ -482,17 +482,6 @@ pub fn asset_record(path: &Path, folder: &str, s: Stat) -> Result<Value, String>
     Ok(asset)
 }
 
-/// The sync state of a linked root, as the panel shows it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SyncState {
-    /// Watched; the panel matches the folder.
-    Synced,
-    /// A change is being read.
-    Syncing,
-    /// The folder isn't where it was (moved, deleted, or its disk is gone).
-    NotFound,
-}
-
 /// What a sync did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Synced {

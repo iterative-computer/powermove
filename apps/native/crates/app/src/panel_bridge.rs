@@ -1284,25 +1284,6 @@ async fn handle(
                             crate::session::DISPATCHING.set(None);
                         }
                         Step::Press(_) | Step::Type(_) => {}
-                        Step::Key(keystroke) => {
-                            gpui_macos::feel::note_now("key");
-                            // A Command chord is the menu bar's key equivalent
-                            // on a real keyboard, which a keystroke sent to the
-                            // window never reaches: run what the person's keys
-                            // give it, as the menu does.
-                            let menu = keystroke
-                                .modifiers
-                                .platform
-                                .then(|| menu_chord_command(&keystroke))
-                                .flatten();
-                            if let Some((name, args)) = menu {
-                                editor.update(cx, |e, cx| {
-                                    e.command(pm_shell::Command { name, args, token: None }, window, cx)
-                                });
-                            } else {
-                                window.dispatch_keystroke(keystroke, cx);
-                            }
-                        }
                     }
                     Ok(())
                 });
@@ -2499,7 +2480,6 @@ fn key_name(key: &str) -> Option<String> {
 }
 enum Step {
     Event(PlatformInput),
-    Key(Keystroke),
     /// A key pressed as the person presses one (`press`): a chord.
     Press(String),
     /// Text typed as the person types it (`type`), into what has focus.
@@ -2508,24 +2488,6 @@ enum Step {
 /// The command `chord` runs in the person's keymap, if any.
 fn chord_command(chord: &str) -> Option<(String, Vec<Value>)> {
     let chord = pm_shell::keymap::normalize(chord)?;
-    pm_shell::keymap::current()
-        .into_iter()
-        .filter(|b| b.chord == chord)
-        .max_by_key(|b| b.priority)
-        .map(|b| (b.command, b.args))
-}
-/// The command a Command chord runs in the person's keymap, if any.
-fn menu_chord_command(keystroke: &Keystroke) -> Option<(String, Vec<Value>)> {
-    let m = keystroke.modifiers;
-    let mut text = String::new();
-    for (on, name) in [(m.platform, "cmd"), (m.control, "ctrl"), (m.alt, "alt"), (m.shift, "shift")] {
-        if on {
-            text.push_str(name);
-            text.push('+');
-        }
-    }
-    text.push_str(&keystroke.key);
-    let chord = pm_shell::keymap::normalize(&text)?;
     pm_shell::keymap::current()
         .into_iter()
         .filter(|b| b.chord == chord)

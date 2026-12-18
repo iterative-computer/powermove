@@ -59,72 +59,27 @@ impl pm_agents::compatible::ChatHost for Chat {
         stop: &std::sync::atomic::AtomicBool,
         sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
     ) -> Result<u16, String> {
-        use pm_compat_runner::net::{self, Reach, Streamed};
-        use std::sync::{atomic::Ordering, mpsc};
-        let origin = url::Url::parse(url)
-            .map(|u| u.origin().ascii_serialization())
-            .map_err(|e| e.to_string())?;
+        use pm_agents::edge::{Chunk, Net as _, NetRequest};
         let mut headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
         if let Some(key) = key {
             headers.push(("Authorization".into(), format!("Bearer {key}")));
         }
-        let (tx, chunks) = mpsc::channel();
-        let mut request = net::stream(
-            pm_runtime_v8::FetchRequest {
-                url: url.into(),
-                method: "POST".into(),
-                headers,
-                body,
-                max_response_bytes: 4 * 1024 * 1024,
-                deadline: std::time::Instant::now() + std::time::Duration::from_secs(3600),
-            },
-            Reach::Origin(origin_static(origin)),
-            tx,
-        )
-        .map_err(|e| e.to_string())?;
         let mut status = None;
-        loop {
-            if stop.load(Ordering::Acquire) {
-                request.cancel();
-                return Err("Stopped.".into());
+        let request = NetRequest {
+            url,
+            method: "POST",
+            headers: &headers,
+            body: &body,
+        };
+        crate::provider_keys::SystemNet.stream(&request, stop, &mut |chunk| match chunk {
+            Chunk::Status(code) => {
+                status = Some(code);
+                Ok(())
             }
-            match chunks.recv_timeout(std::time::Duration::from_millis(20)) {
-                Ok(Streamed::Status(code)) => status = Some(code),
-                Ok(Streamed::Data(bytes)) => {
-                    if status.is_some_and(|s| (200..300).contains(&s))
-                        && let Err(error) = sink(&bytes)
-                    {
-                        request.cancel();
-                        return Err(error);
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(done) = request.poll() {
-                        // Bytes sent before completion are still queued.
-                        while let Ok(chunk) = chunks.try_recv() {
-                            match chunk {
-                                Streamed::Status(code) => status = Some(code),
-                                Streamed::Data(bytes)
-                                    if status.is_some_and(|s| (200..300).contains(&s)) =>
-                                {
-                                    sink(&bytes)?
-                                }
-                                Streamed::Data(_) => {}
-                            }
-                        }
-                        let response = done.map_err(|e| e.to_string())?;
-                        return Ok(status.unwrap_or(response.status));
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    let response = request
-                        .poll()
-                        .unwrap_or_else(|| Err(pm_runtime_v8::Error::Host("ended".into())))
-                        .map_err(|e| e.to_string())?;
-                    return Ok(status.unwrap_or(response.status));
-                }
-            }
-        }
+            Chunk::Data(bytes) if status.is_some_and(|s| (200..300).contains(&s)) => sink(bytes),
+            Chunk::Data(_) => Ok(()),
+        })?;
+        Ok(status.unwrap_or(200))
     }
 }
 

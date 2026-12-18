@@ -1199,9 +1199,6 @@ fn failed(error: impl std::fmt::Display) -> Error {
         backing: Some("pm-engine-service".into()),
     }
 }
-fn finish(handle: ExportHandle) -> Result<PathBuf> {
-    finished(handle).map(|(path, _)| path)
-}
 /// A finished export's file and what the person is told with it.
 fn finished(handle: ExportHandle) -> Result<(PathBuf, Vec<String>)> {
     let status = handle.wait().map_err(failed)?;

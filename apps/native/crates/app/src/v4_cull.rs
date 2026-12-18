@@ -436,11 +436,6 @@ impl SurfaceView {
             .into_any_element(),
         )
     }
-    /// Whether the last frame left rows out: a body that scrolls around the
-    /// panel draws it again on each step, so rows come back as they near.
-    pub(crate) fn culls(&self) -> bool {
-        !self.cull.culled.is_empty()
-    }
     /// Whether node `id` or one of its ancestors is left out this frame.
     pub(super) fn left_out(&self, mut id: Id) -> bool {
         loop {

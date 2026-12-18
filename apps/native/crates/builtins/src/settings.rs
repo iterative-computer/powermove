@@ -1037,10 +1037,14 @@ impl Backend {
                     .push(("media.settings".into(), json!({"action":action["action"]})));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
-            Some("row") if action["action"] == "provider.disconnect" => {
+            Some("row")
+                if action["action"].as_str().is_some_and(|a| simple_row_command(a).is_some()) =>
+            {
+                let name = simple_row_command(action["action"].as_str().unwrap_or_default())
+                    .unwrap_or_default();
                 self.native
                     .platform
-                    .push(("command".into(), json!({ "name": "providerDisconnect" })));
+                    .push(("command".into(), json!({ "name": name })));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
             Some("row")
@@ -1064,40 +1068,24 @@ impl Backend {
                     .push(("command".into(), json!({ "name": name })));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
-            Some("write") if action["id"] == "timeline.skimming" => {
-                let on = action["value"]
-                    .as_bool()
-                    .ok_or("Hover to Scrub must be on or off")?;
-                // The row shows the choice at once; the app saves it.
-                std::sync::Arc::make_mut(&mut self.native.facts)["skimming"] = json!(on);
-                let name = if on { "skimmingOn" } else { "skimmingOff" };
-                self.native
-                    .platform
-                    .push(("command".into(), json!({ "name": name })));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            Some("write") if action["id"] == REDUCE_MOTION => {
-                let on = action["value"]
-                    .as_bool()
-                    .ok_or("Reduce Interface Motion must be on or off")?;
-                // The row shows the choice at once; the app saves it.
-                std::sync::Arc::make_mut(&mut self.native.facts)["reduceInterfaceMotion"] =
-                    json!(on);
-                let name = if on { "reduceMotionOn" } else { "reduceMotionOff" };
-                self.native
-                    .platform
-                    .push(("command".into(), json!({ "name": name })));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            Some("write") if action["id"] == "account.remember" => {
-                let on = action["value"]
-                    .as_bool()
-                    .ok_or("Remember Installs must be on or off")?;
-                let name = if on {
-                    "cloudRememberOn"
-                } else {
-                    "cloudRememberOff"
+            Some("write")
+                if matches!(
+                    action["id"].as_str(),
+                    Some("timeline.skimming" | REDUCE_MOTION | "account.remember")
+                ) =>
+            {
+                let (label, fact_key, on_cmd, off_cmd) = match action["id"].as_str().unwrap_or_default() {
+                    "timeline.skimming" => ("Hover to Scrub", Some("skimming"), "skimmingOn", "skimmingOff"),
+                    REDUCE_MOTION => ("Reduce Interface Motion", Some("reduceInterfaceMotion"), "reduceMotionOn", "reduceMotionOff"),
+                    _ => ("Remember Installs", None, "cloudRememberOn", "cloudRememberOff"),
                 };
+                let on = action["value"]
+                    .as_bool()
+                    .ok_or_else(|| format!("{label} must be on or off"))?;
+                if let Some(key) = fact_key {
+                    std::sync::Arc::make_mut(&mut self.native.facts)[key] = json!(on);
+                }
+                let name = if on { on_cmd } else { off_cmd };
                 self.native
                     .platform
                     .push(("command".into(), json!({ "name": name })));
@@ -1135,29 +1123,6 @@ impl Backend {
                 };
                 store.set_source(source)?;
                 crate::speech::set_note(None);
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            Some("row") if action["action"] == "speech.buy" => {
-                self.native
-                    .platform
-                    .push(("command".into(), json!({ "name": "cloudSubscribeOffered" })));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            // The secure field and the Keychain are the app's.
-            Some("row")
-                if matches!(
-                    action["action"].as_str(),
-                    Some("speech.cloud.key" | "speech.cloud.key.remove")
-                ) =>
-            {
-                let name = if action["action"] == "speech.cloud.key" {
-                    "providerKey.elevenlabs"
-                } else {
-                    "speechCloudKeyRemove"
-                };
-                self.native
-                    .platform
-                    .push(("command".into(), json!({ "name": name })));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
             Some("write") if action["id"] == "speech.language" => {
@@ -1415,45 +1380,6 @@ impl Backend {
                     "command".into(),
                     json!({"name": "shortcuts", "args": [action]}),
                 ));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            Some("row") if action["action"] == "about.support" => {
-                self.native
-                    .platform
-                    .push(("command".into(), json!({"name": "contactSupport"})));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            Some("row") if action["action"] == "about.check-updates" => {
-                self.native
-                    .platform
-                    .push(("command".into(), json!({"name": "checkForUpdates"})));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            // Settings › Privacy › What We Collect: the public list.
-            Some("row") if action["action"] == "privacy.what-we-collect" => {
-                self.native
-                    .platform
-                    .push(("command".into(), json!({"name": "openTelemetryDocs"})));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            // The After Effects workspace comes over with the agent, in its panel.
-            Some("row") if action["action"] == "workspace.import" => {
-                self.native
-                    .platform
-                    .push(("command".into(), json!({"name": "bringWorkspace"})));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            Some("row") if action["action"] == "theme.reset" => {
-                self.native
-                    .platform
-                    .push(("command".into(), json!({"name": "themeReset"})));
-                Ok(NativeCommand::Value(self.settings_snapshot()?))
-            }
-            // Keychain consent belongs to the app: it asks before anything is read.
-            Some("row") if action["action"] == "account.bring-sign-ins" => {
-                self.native
-                    .platform
-                    .push(("command".into(), json!({"name": "bringSignIns"})));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
             Some("row")
@@ -1993,6 +1919,22 @@ pub(crate) fn user_mcp_row(on: bool, found: &Value) -> Value {
         "label":"Use My MCP Servers","control":"switch","value":on,"profileKey":"agentUserMcpServers",
         "detail":format!("{found}. Agents start them beside Powermove’s tools. One that fails to start is left out until Powermove restarts.")})
 }
+fn simple_row_command(action: &str) -> Option<&'static str> {
+    Some(match action {
+        "provider.disconnect" => "providerDisconnect",
+        "speech.buy" => "cloudSubscribeOffered",
+        "speech.cloud.key" => "providerKey.elevenlabs",
+        "speech.cloud.key.remove" => "speechCloudKeyRemove",
+        "about.support" => "contactSupport",
+        "about.check-updates" => "checkForUpdates",
+        "privacy.what-we-collect" => "openTelemetryDocs",
+        "workspace.import" => "bringWorkspace",
+        "theme.reset" => "themeReset",
+        "account.bring-sign-ins" => "bringSignIns",
+        _ => return None,
+    })
+}
+
 fn number(value: &Value, min: f64, max: f64) -> Result<f64, String> {
     value
         .as_f64()

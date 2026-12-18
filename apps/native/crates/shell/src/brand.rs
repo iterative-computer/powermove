@@ -59,7 +59,6 @@ pub const WHITE: u32 = 0xffffff;
 /// Paper `Powermove Aerolite` Sky Aurora palette.
 pub const AEROLITE_NIGHT: u32 = 0x061322;
 pub const AEROLITE_DEEP: u32 = 0x0c2d4d;
-pub const AEROLITE_CERULEAN: u32 = 0x0284c7;
 pub const AEROLITE_SKY: u32 = 0x38bdf8;
 pub const AEROLITE_LIGHT: u32 = 0x7dd3fc;
 pub const AEROLITE_TINT: u32 = 0xd6efff;

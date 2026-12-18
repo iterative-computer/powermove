@@ -349,16 +349,6 @@ pub fn skip_secret_consent(
 ) -> Result<Outcome> {
     run_inner(config, None, true, false, None, hook)
 }
-/// Settings ▸ Accounts ▸ Bring Sign-Ins from the Original App…; call only after a
-/// fresh explicit consent. Reads current encrypted source (including deletions),
-/// preserves the original checkpoint and never reimports settings/library edits.
-pub fn retry_secret_consent(
-    config: &Config,
-    access: &mut dyn SecretAccess,
-    hook: impl FnMut(Event) -> Result<()>,
-) -> Result<Outcome> {
-    run_inner(config, Some(access), false, true, None, hook)
-}
 fn validate(config: &Config) -> Result<(PathBuf, PathBuf)> {
     checked_paths(config).context(ProfileRefused)
 }

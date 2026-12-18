@@ -286,10 +286,6 @@ impl Choice {
         self.aliases = aliases;
         self
     }
-    pub fn with_icon(mut self, name: &'static str) -> Self {
-        self.menu_icon = Some(name);
-        self
-    }
     pub fn with_delete(mut self, command: impl Into<String>) -> Self {
         self.delete_command = Some(command.into());
         self

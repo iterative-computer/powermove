@@ -441,15 +441,6 @@ pub fn includes_text(contributes: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
-/// API versions are capabilities, not app release numbers.
-pub fn requires_text(api: Option<u32>) -> &'static str {
-    match compatibility(api) {
-        Compatibility::SupportedLegacy | Compatibility::NativeV4 => {
-            "Supported by this version of Powermove"
-        }
-        _ => "A newer version of Powermove",
-    }
-}
 /// "Today", "Yesterday", "3 days ago", then "Sep 19" (and the year once it
 /// isn't this one), from an ISO date against `today` (`(year, month, day)`).
 pub fn relative_date(iso: &str, today: (i32, u32, u32)) -> String {
