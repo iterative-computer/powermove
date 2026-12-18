@@ -5514,12 +5514,14 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       cur_accum = vec4f(min(max(scene_lin, vec3f(0.0)), vec3f(60000.0)), coverage);
     }
     let mean_blur_px = select(0.0, blur_sum / blur_n, blur_n > 0.0);
-    let cur_alb = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), 0.0);
+    // The albedo guide's spare channel carries the nearest first-hit
+    // distance for export history (oidn-temporal.wgsl). OIDN reads RGB only.
+    let cur_alb = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), select(-1.0, nd.w, object != 0u));
     let cur_nrm = vec4f(safe_normalize(normal_sum), mean_blur_px);
     if (prev_steps > 0.0) {
       ebuf[idx] = mix(ebuf[idx], cur_ebuf, blend);
       accum[idx] = mix(accum[idx], cur_accum, blend);
-      bgsum[idx] = mix(bgsum[idx], cur_alb, blend);
+      bgsum[idx] = vec4f(mix(bgsum[idx].xyz, cur_alb.xyz, blend), cur_alb.w);
       gbuf[idx] = vec4f(safe_normalize(mix(gbuf[idx].xyz, cur_nrm.xyz, blend)), mix(gbuf[idx].w, mean_blur_px, blend));
     } else {
       ebuf[idx] = cur_ebuf;

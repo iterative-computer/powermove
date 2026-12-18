@@ -1898,6 +1898,9 @@ pub struct Renderer {
     pub live: bool,
     /// Conservative post-OIDN history for sequential Final export frames.
     pub quality_temporal: bool,
+    /// Stabilise consecutive native (OIDN) video export frames with
+    /// reprojected history. See shaders/oidn-temporal.wgsl.
+    pub export_temporal: bool,
     /// Trace photons for caustics (glass or polished metal in the scene; not Live).
     pub caustics: bool,
     sharp_caustics: bool,
@@ -2245,6 +2248,7 @@ impl Renderer {
             frame: 0,
             live: false,
             quality_temporal: false,
+            export_temporal: false,
             caustics: false,
             sharp_caustics: false,
             caustics_enabled: true,
@@ -4092,9 +4096,10 @@ impl Renderer {
     fn guide_cap_mask(&self, mask: u32, mode_opt: u32) -> u32 {
         let mask = if mask != u32::MAX && self.samples_glow(mode_opt) { mask | SPEC_GLOW } else { mask };
         let incompatible = CAP_VOLUMES | CAP_PROCEDURAL | CAP_DROPLETS
-            | SPEC_INSTANCE_COLOR | SPEC_TRANSMISSION | SPEC_DOF;
+            | SPEC_INSTANCE_COLOR | SPEC_TRANSMISSION;
         if self.resolve_emissive_maps
             && mode_opt == 2
+            && self.base.cam_pos[3] <= 0.0
             && self.scene_caps & SPEC_MAPPED_EMISSION != 0
             && mask & incompatible == 0
             // Vertex opacity cannot be inferred from the material alone.
@@ -4173,9 +4178,11 @@ impl Renderer {
         if self.has_shadow_catcher() {
             mask |= SPEC_SHADOW_CATCHER;
         }
-        if self.base.cam_pos[3] > 0.0 {
-            mask |= SPEC_DOF;
-        }
+        // Always enable SPEC_DOF in specialized RT pipelines: every shader site
+        // guards lens math with uniform `P.cam_pos.w > 0.`, so keeping the bit
+        // constant avoids a ~2 s mid-playback shader recompile whenever aperture
+        // animates from 0 to >0 or the user toggles Camera / Free View.
+        mask |= SPEC_DOF;
         if self.env_tex_ready {
             mask |= SPEC_ENV_TEX;
         }

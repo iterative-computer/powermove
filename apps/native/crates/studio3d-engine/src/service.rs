@@ -875,6 +875,12 @@ impl StudioService {
             height = request.height;
             self.renderer.as_mut().unwrap().resize(width, height)?;
         }
+        if std::env::var_os("STUDIO_TIMINGS").is_some() {
+            eprintln!(
+                "STUDIO_ROUTE path={path:?} instant_cycles={instant_cycles} instant_export={instant_export} \
+                 size={width}x{height} features={features:?} quality={quality:?}"
+            );
+        }
         let r = self.renderer.as_mut().unwrap();
         let limit = u64::from(r.device().limits().max_storage_buffer_binding_size);
         for size in [
@@ -1408,7 +1414,16 @@ impl StudioService {
             && !features.subsurface
             && !features.fiber
             && !features.dispersion;
+        // Video exports that can denoise natively keep full resolution and
+        // stabilise consecutive frames with reprojected history instead
+        // (oidn-temporal.wgsl): sharper than a 2/3-resolution reconstruction
+        // and far less noisy. MetalFX remains for previews and scenes
+        // without the native denoiser.
+        let native_video = sequence_export
+            && instant_cycles
+            && std::env::var_os("STUDIO_VIDEO_METALFX").is_none();
         let temporal_motion = (moving || heavy_temporal)
+            && !native_video
             && instant_export
             && (features.temporal_motion(request.width, request.height) || heavy_temporal)
             && self.renderer.as_ref().unwrap().metalfx_enabled;
@@ -1445,6 +1460,14 @@ impl StudioService {
             let salt = match tier {
                 Tier::Final { salt, .. } => salt,
                 _ => 0,
+            };
+            let salt = salt.wrapping_add(salt_offset());
+            // Draw fresh paths on every video frame. The export history
+            // averages them, where a repeated pattern would stay on screen.
+            let salt = if sequence_export && std::env::var_os("STUDIO_FIXED_SALT").is_none() {
+                salt.wrapping_add((request.ticks / (pm_protocol::common::TICKS_PER_SECOND / 240).max(1)) as u32)
+            } else {
+                salt
             };
             // Use variable stream-compacted adaptive tracing and Quality::High
             // OIDN on stills and Full Quality viewer frames, honoring authored
@@ -1518,6 +1541,22 @@ impl StudioService {
             r.caustics_enabled = q.caustics && !(preview_final && heavy);
             r.set_precomputed_caustics(q.caustics && !(preview_final && heavy));
             r.set_time_seed(salt);
+            // Consecutive video frames reuse the previous frame's denoised
+            // result where the same surface is visible, within its noise.
+            let follows = self.previous.as_ref().is_some_and(|(prev, _)| {
+                prev.composition == request.composition
+                    && prev.revision == request.revision
+                    && prev.width == request.width
+                    && prev.height == request.height
+                    && (1..=(pm_protocol::common::TICKS_PER_SECOND / 8))
+                        .contains(&request.ticks.saturating_sub(prev.ticks))
+            });
+            r.export_temporal = sequence_export
+                && !adaptive_still
+                && std::env::var_os("STUDIO_NO_EXPORT_TEMPORAL").is_none();
+            if !(r.export_temporal && follows) {
+                r.reset_export_temporal();
+            }
             if combined_all {
                 let include_void = outputs.iter().any(|(_, _, v)| *v);
                 r.set_output_all_objects(include_void);
@@ -1650,6 +1689,7 @@ impl StudioService {
                 Tier::QualityLive | Tier::QualityPlayback => 1,
                 _ => 0,
             };
+            let salt = salt.wrapping_add(salt_offset());
             let reset_history = !consecutive;
             let (instant_spp, warmup_passes) = if consecutive || live {
                 (features.temporal_samples(q.fast_denoise), 1u32)
@@ -3026,4 +3066,13 @@ fn prepare_oidn(
         timings.oidn = denoiser.timings();
         Ok(())
     })
+}
+
+/// Diagnostic: shifts every Final render's random sequence, so two exports of
+/// the same frames measure the estimator's noise rather than one sample of it.
+fn salt_offset() -> u32 {
+    std::env::var("STUDIO_SALT_OFFSET")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }

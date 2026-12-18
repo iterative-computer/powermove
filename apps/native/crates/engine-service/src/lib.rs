@@ -4297,8 +4297,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 && engine.draws_studio(&scene, time);
             let full_studio = studio_scene && v.quality == Quality::Full;
             let adaptive = studio_scene && v.quality == Quality::Auto;
-            let motion = adaptive && (camera_motion || moment != Moment::Paused);
-            let opening = adaptive && !motion && !r.transport.running() && v.status.frame.is_none()
+            let transport_running = playing || r.transport.running();
+            let motion = adaptive && (camera_motion || moment != Moment::Paused || transport_running);
+            let opening = adaptive && !motion && !transport_running && v.status.frame.is_none()
                 && FrameSpec::exact(time, v.config.output).settles(&scene);
             let grid = (motion || opening).then(|| {
                 let output = v.config.output;
@@ -4412,15 +4413,15 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     settled,
                 },
                 keep_playback_loop,
-                studio_preview: if capture || (full_studio && !camera_motion && moment == Moment::Paused && !playing) {
+                studio_preview: if capture || (full_studio && !camera_motion && moment == Moment::Paused && !transport_running) {
                     studio::Preview::Final
                 } else if warm_grid.is_some() {
                     // The first transient frame primes the interactive scaler
                     // before idle refinement creates the full-size one.
                     studio::Preview::Live
-                } else if playing && !camera_motion && v.studio_preview == studio::Preview::Refine {
+                } else if transport_running && !camera_motion && v.studio_preview == studio::Preview::Refine {
                     studio::Preview::Playback
-                } else if (playing || moment == Moment::Scrub || camera_motion)
+                } else if (transport_running || moment == Moment::Scrub || camera_motion)
                     && matches!(v.studio_preview, studio::Preview::Refine | studio::Preview::Final)
                 {
                     studio::Preview::Live

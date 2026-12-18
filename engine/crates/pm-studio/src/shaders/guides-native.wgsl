@@ -335,7 +335,7 @@ fn guides_native(
                       smoothstep(2., 6., lens_blur), P.backdrop.w > 0.);
     ebuf[w*h+idx] = vec4f(ebuf[w*h+idx].xy, blur, cov);
   }
-  bgsum[idx] = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), 0.0);
+  bgsum[idx] = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), bgsum[idx].w);
   gbuf[idx] = vec4f(safe_normalize(normal_sum), 0.0);
   ebuf[idx] = vec4f(emit_sum * inv_n * P.env_zenith.w, cov);
 }

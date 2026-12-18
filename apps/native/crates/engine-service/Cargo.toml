@@ -74,6 +74,12 @@ harness = false
 name = "playback_start"
 harness = false
 
+# Manual 3D export noise survey (PM_NOISE_PROJECT); a no-op without it.
+[[test]]
+name = "studio_export_noise"
+harness = false
+required-features = ["kernel"]
+
 # The screen artwork contains text. The headless font service runs on main.
 [[test]]
 name = "switch2_screen_export"

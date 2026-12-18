@@ -113,6 +113,27 @@ struct Pack {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TemporalParams {
+    dims: [u32; 4],
+    cameras: [[f32; 4]; 8],
+    k: [f32; 4],
+}
+
+/// Reprojected history for consecutive native export frames. See
+/// shaders/oidn-temporal.wgsl.
+pub(super) struct ExportTemporal {
+    main: wgpu::ComputePipeline,
+    apply: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    params: wgpu::Buffer,
+    history: [Option<wgpu::Buffer>; 2],
+    index: usize,
+    size: (u32, u32),
+    previous_camera: Option<[[f32; 4]; 4]>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct AdaptivePrepare {
     dims: [u32; 4],
     backdrop: [f32; 4],
@@ -264,7 +285,7 @@ fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u) {
     if (is_normal) {
       gbuf[idx] = vec4f(center.xyz, b0);
     } else {
-      bgsum[idx] = vec4f(center.xyz, 0.0);
+      bgsum[idx] = vec4f(center.xyz, bgsum[idx].w);
     }
     return;
   }
@@ -286,7 +307,7 @@ fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u) {
   if (is_normal) {
     gbuf[idx] = vec4f(safe_normalize(avg), b0);
   } else {
-    bgsum[idx] = vec4f(clamp(avg, vec3f(0.0), vec3f(1.0)), 0.0);
+    bgsum[idx] = vec4f(clamp(avg, vec3f(0.0), vec3f(1.0)), bgsum[idx].w);
   }
 }
 "#;
@@ -323,6 +344,7 @@ pub(super) struct ZeroCopyOidn {
     pack_groups: [Option<wgpu::BindGroup>; OIDN_FRAME_RING],
     frame_images: [Option<wgpu::Texture>; OIDN_FRAME_RING],
     frame_slot: usize,
+    pub(super) temporal: ExportTemporal,
 }
 
 // SAFETY: Exclusive access through &mut Renderer.
@@ -498,6 +520,52 @@ impl ZeroCopyOidn {
             compilation_options: Default::default(),
             cache: None,
         });
+        let temporal_layout = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("oidn temporal layout"),
+            entries: &[
+                uniform(0),
+                storage(1, false),
+                storage(2, true),
+                storage(3, true),
+                storage(4, true),
+                storage(5, true),
+                storage(6, false),
+            ],
+        });
+        let temporal_module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("oidn-temporal"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/oidn-temporal.wgsl").into()),
+        });
+        let temporal_pl = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("oidn temporal layout"),
+            bind_group_layouts: &[Some(&temporal_layout)],
+            immediate_size: 0,
+        });
+        let temporal_pipeline = |entry: &str| {
+            r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("oidn-temporal"),
+                layout: Some(&temporal_pl),
+                module: &temporal_module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let temporal = ExportTemporal {
+            main: temporal_pipeline("main"),
+            apply: temporal_pipeline("apply"),
+            layout: temporal_layout,
+            params: r.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("oidn temporal params"),
+                size: std::mem::size_of::<TemporalParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            history: [None, None],
+            index: 0,
+            size: (0, 0),
+            previous_camera: None,
+        };
         let prepare_params = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("oidn adaptive prepare params"),
             size: std::mem::size_of::<AdaptivePrepare>() as u64,
@@ -528,6 +596,7 @@ impl ZeroCopyOidn {
             pack_groups: std::array::from_fn(|_| None),
             frame_images: std::array::from_fn(|_| None),
             frame_slot: OIDN_FRAME_RING - 1,
+            temporal,
         })
     }
 
@@ -899,6 +968,77 @@ impl Renderer {
         Ok((tex.unwrap(), ms))
     }
 
+    /// Forget the stabilised history, e.g. at a cut or a new export.
+    pub fn reset_export_temporal(&mut self) {
+        if let Some(zc) = self.oidn_zc.as_mut() {
+            zc.temporal.previous_camera = None;
+        }
+    }
+
+    fn encode_export_temporal(&mut self, w: u32, h: u32) {
+        let camera = [self.base.cam_pos, self.base.cam_fwd, self.base.cam_right, self.base.cam_up];
+        let ortho = self.base.opts[3] & 1;
+        let tuning = |name: &str, default: f32| {
+            std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        };
+        let k = [
+            tuning("STUDIO_TEMPORAL_SIGMA", 0.5),
+            tuning("STUDIO_TEMPORAL_FRAMES", 8.0),
+            tuning("STUDIO_TEMPORAL_REL", 0.01),
+            tuning("STUDIO_TEMPORAL_ABS", 0.0005),
+        ];
+        let device = self.device.clone();
+        let zc = self.oidn_zc.as_mut().unwrap();
+        let t = &mut zc.temporal;
+        if t.size != (w, h) || t.history.iter().any(Option::is_none) {
+            let bytes = u64::from(w) * u64::from(h) * 16;
+            t.history = std::array::from_fn(|_| {
+                Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("oidn temporal history"),
+                    size: bytes.max(16),
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                }))
+            });
+            t.size = (w, h);
+            t.previous_camera = None;
+        }
+        let previous = t.previous_camera.unwrap_or(camera);
+        let params = TemporalParams {
+            dims: [w, h, u32::from(t.previous_camera.is_some()), ortho],
+            cameras: [
+                camera[0], camera[1], camera[2], camera[3],
+                previous[0], previous[1], previous[2], previous[3],
+            ],
+            k,
+        };
+        self.queue.write_buffer(&t.params, 0, bytemuck::bytes_of(&params));
+        let output = zc.output.as_ref().unwrap();
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("oidn temporal group"),
+            layout: &t.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: t.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.accum.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.bgsum.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: self.gbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: t.history[t.index].as_ref().unwrap().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: t.history[1 - t.index].as_ref().unwrap().as_entire_binding() },
+            ],
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        for pipeline in [&t.main, &t.apply] {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        self.queue.submit([enc.finish()]);
+        t.index = 1 - t.index;
+        t.previous_camera = Some(camera);
+    }
+
     fn render_instant_cycles_impl(
         &mut self,
         sample_scale: u32,
@@ -1172,6 +1312,11 @@ impl Renderer {
         } else {
             (0, 0)
         };
+        if !use_adaptive && self.export_temporal {
+            self.encode_export_temporal(w, h);
+        } else if let Some(zc) = self.oidn_zc.as_mut() {
+            zc.temporal.previous_camera = None;
+        }
         let pack_params = Pack {
             dims: [w, h, contact_radius, shadow_radius],
             film_weight: if use_adaptive || use_guides { 0.0 } else { self.pixel_filter.neighbour_weight() },

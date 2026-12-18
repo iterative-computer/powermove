@@ -78,9 +78,12 @@ impl FinalQuality {
     /// Authored custom quality or explicit high-sample / zero-threshold policy
     /// that must never downgrade to fixed-budget MetalFX or fast-adaptive shortcuts.
     pub fn strict_custom(&self) -> bool {
+        // A custom preset with ordinary sample bounds (e.g. 8-32 spp) is a
+        // budget, not a request for a reference render. Treating every custom
+        // preset as strict sent whole video exports down the per-frame
+        // adaptive path (30+ s a frame at 1080p).
         !self.fast_denoise
-            && (self.custom
-                || self.noise_threshold == 0.0
+            && (self.noise_threshold == 0.0
                 || self.min_samples >= 32
                 || (self.max_samples >= 256 && self.noise_threshold <= 0.03))
     }
