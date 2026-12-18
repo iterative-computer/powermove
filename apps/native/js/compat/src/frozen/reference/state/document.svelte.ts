@@ -1,4 +1,4 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
+// @ts-nocheck: v1 reference source, maintained here
 /*
  * Document store — the hybrid at the heart of the renderer:
  *

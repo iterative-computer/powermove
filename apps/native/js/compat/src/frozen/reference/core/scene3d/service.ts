@@ -1,4 +1,4 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
+// @ts-nocheck: v1 reference source, maintained here
 import * as THREE from 'three';
 import { world3D,parent3D,depthOrderedLayers } from '../../legacy/core/space-3d';
 import { SceneRuntime } from './runtime';

@@ -2,12 +2,6 @@
 /** Bits per channel. RGBA8 has four 8-bit channels (32 bits per pixel). */
 export type ColorDepth = 8 | 16 | 32;
 
-export const COLOR_DEPTH_OPTIONS: Array<{ v: ColorDepth; label: string }> = [
-  { v: 8, label: "8-bit" },
-  { v: 16, label: "16-bit float" },
-  { v: 32, label: "32-bit float" },
-];
-
 /** Preserve the renderer's existing precision for older projects. */
 export function normalizeColorDepth(value: unknown): ColorDepth {
   return value === 8 || value === 32 ? value : 16;

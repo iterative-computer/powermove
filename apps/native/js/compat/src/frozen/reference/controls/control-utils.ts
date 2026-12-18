@@ -1,4 +1,4 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
+// @ts-nocheck: v1 reference source, maintained here
 import type { PowermoveAPI } from '../kernel/api';
 
 type ControlUtilAPI = Pick<PowermoveAPI, 'model' | 'util'>;

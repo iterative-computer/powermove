@@ -29,11 +29,10 @@ Reference: tag `v1.2.0`, commit
 
 Paths in the table are beneath `apps/desktop/src` at the frozen tag.
 
-`bun run freeze-reference` copies, verbatim, the relative-import closure of the
-public `powermove` module (`kernel/editor-helpers.ts`), the legacy runtime and
-the shared controls from commit `c7f46a05641b23944d3692c9d80f9677c7e1ef1d`
-into `src/frozen/reference`. That module's code is identical at the v1.2.0 tag;
-one copy serves extensions, the legacy runtime, the controls and the Store
+`src/frozen/reference` holds the public `powermove` module
+(`kernel/editor-helpers.ts`), the legacy runtime and the shared controls, with
+everything they import. They began as v1.2.0's source and are maintained by hand
+here; one copy serves extensions, the legacy runtime, the controls and the Store
 facades. It is available through the package `./powermove` subpath and
 `__powermove_runtime.powermove`. The embedding compiler/runtime supplies its shared
 Svelte modules through `runtimeModules`. DOM helper bodies use only bridge globals
