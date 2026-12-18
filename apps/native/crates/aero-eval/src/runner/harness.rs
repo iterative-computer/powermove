@@ -225,8 +225,6 @@ impl Harness for NoHarness {
     }
 }
 
-// ---------------------------------------------------------------- CLIs
-
 pub struct Cli(pub HarnessId);
 
 /// The MCP server entry both CLIs get: the host's stdio proxy.
@@ -662,8 +660,6 @@ impl StreamParser for ClaudeParser {
         self.failed.clone()
     }
 }
-
-// ---------------------------------------------------------------- Aero
 
 /// `aero/run` params: one Aero session, run to completion inside the host the
 /// runner holds, bound to the project and revision the runner opened.

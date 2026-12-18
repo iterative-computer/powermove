@@ -23,31 +23,10 @@ const FAKE: &str = env!("CARGO_BIN_EXE_aero-eval-fake-host");
 const CLI: &str = env!("CARGO_BIN_EXE_aero-eval");
 const CUT: &str = "cut-drop-flubbed-take";
 
-fn copy(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        if e.path().is_dir() {
-            copy(&e.path(), &to.join(e.file_name()));
-        } else {
-            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
-        }
-    }
-}
-
-fn deadlines() -> Deadlines {
-    Deadlines {
-        init: Duration::from_secs(10),
-        call: Duration::from_secs(10),
-        collect: Duration::from_secs(30),
-        grace: Duration::from_secs(2),
-    }
-}
-
 fn setup() -> (tempfile::TempDir, Config) {
     let t = tempfile::tempdir().unwrap();
     let data = t.path().join("data");
-    copy(&pm_aero_eval::data_root(), &data);
+    support::copy_dir(&pm_aero_eval::data_root(), &data);
     let cfg = Config {
         data_root: data,
         mcp_bin: FAKE.into(),
@@ -60,7 +39,7 @@ fn setup() -> (tempfile::TempDir, Config) {
         replay: None,
         ablate: vec![],
         cohort: "test".into(),
-        deadlines: deadlines(),
+        deadlines: support::deadlines(),
         sandbox_read: vec![],
         sandbox_protect: vec![],
         settings: vec![],
@@ -705,7 +684,7 @@ fn replays_point_each_cli_at_the_loopback_endpoint_with_a_dummy_key() {
         wall_secs: 60,
         steps: 40,
     };
-    let d = deadlines();
+    let d = support::deadlines();
     let dir = Path::new("/tmp/run");
     let c = cx(
         &limits,
@@ -861,7 +840,7 @@ fn the_aero_client_holds_the_host_to_the_wire_contract() {
     };
     let t = tempfile::tempdir().unwrap();
     let transcript = t.path().join("t.ndjson");
-    let d = deadlines();
+    let d = support::deadlines();
     let mut c = cx(
         &limits,
         t.path(),
