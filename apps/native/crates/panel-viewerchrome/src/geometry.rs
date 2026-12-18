@@ -6,6 +6,10 @@ pub const ZOOM_PRESETS: &[f64] = &[0.05, 0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
 /// The range navigation reaches. Stored values may sit lower, down to 0.02.
 pub const ZOOM_MIN: f64 = 0.05;
 pub const ZOOM_MAX: f64 = 8.0;
+
+pub fn wheel_zoom_factor(delta: f64) -> Result<f64, Error> {
+    Ok((-finite(delta)? * 0.006).exp().clamp(0.5, 2.0))
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {
     pub x: f64,
@@ -168,31 +172,44 @@ impl Navigation {
         }
     }
     pub fn zoom_at(self, viewport: Viewport, pointer: Point, factor: f64) -> Result<Self, Error> {
+        let shown = self.shown(viewport)?;
+        let base = Self {
+            fit: false,
+            zoom: shown,
+            pan: if self.fit { Point::default() } else { self.pan },
+        };
+        base.zoom_at_offset(
+            Point {
+                x: pointer.x - viewport.stage.width / 2.0,
+                y: pointer.y - viewport.stage.height / 2.0,
+            },
+            factor,
+            ZOOM_MAX,
+        )
+    }
+    /// Zoom by `factor` keeping the point at `offset` (pointer minus stage
+    /// centre) fixed on screen, clamped by `limit` (highest zoom the display
+    /// can show).
+    pub fn zoom_at_offset(
+        self,
+        offset: Point,
+        factor: f64,
+        limit: f64,
+    ) -> Result<Self, Error> {
+        self.checked()?;
+        offset.checked()?;
         if finite(factor)? <= 0.0 {
             return Err(Error::Invalid("zoom factor"));
         }
-        let point = self.composition_point(viewport, pointer)?;
-        self.place_point(viewport, pointer, point, self.shown(viewport)? * factor)
-    }
-    fn place_point(
-        self,
-        viewport: Viewport,
-        pointer: Point,
-        point: Point,
-        zoom: f64,
-    ) -> Result<Self, Error> {
-        viewport.checked()?;
-        pointer.checked()?;
-        point.checked()?;
-        finite(zoom)?;
-        let zoom = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+        if limit.is_nan() {
+            return Err(Error::Invalid("zoom limit"));
+        }
+        let zoom = (self.zoom * factor).clamp(ZOOM_MIN, ZOOM_MAX.min(limit).max(ZOOM_MIN));
+        let start = if self.fit { Point::default() } else { self.pan };
+        let kept = 1.0 - zoom / self.zoom;
         let pan = Point {
-            x: pointer.x
-                - viewport.stage.width / 2.0
-                - (point.x - viewport.composition.width / 2.0) * zoom,
-            y: pointer.y
-                - viewport.stage.height / 2.0
-                - (point.y - viewport.composition.height / 2.0) * zoom,
+            x: start.x + (offset.x - start.x) * kept,
+            y: start.y + (offset.y - start.y) * kept,
         }
         .checked()?;
         Ok(Self {
@@ -201,9 +218,9 @@ impl Navigation {
             pan,
         })
     }
-    pub fn pan_by(self, viewport: Viewport, delta: Point) -> Result<Self, Error> {
+    pub fn pan_offset(self, delta: Point) -> Result<Self, Error> {
+        self.checked()?;
         delta.checked()?;
-        let shown = self.shown(viewport)?;
         let start = if self.fit { Point::default() } else { self.pan };
         let pan = Point {
             x: start.x + delta.x,
@@ -212,9 +229,18 @@ impl Navigation {
         .checked()?;
         Ok(Self {
             fit: false,
-            zoom: if self.fit { shown } else { self.zoom },
+            zoom: self.zoom,
             pan,
         })
+    }
+    pub fn pan_by(self, viewport: Viewport, delta: Point) -> Result<Self, Error> {
+        let shown = self.shown(viewport)?;
+        let base = Self {
+            fit: false,
+            zoom: if self.fit { shown } else { self.zoom },
+            pan: if self.fit { Point::default() } else { self.pan },
+        };
+        base.pan_offset(delta)
     }
     pub fn out_of_view(self, viewport: Viewport, source_active: bool) -> Result<bool, Error> {
         let origin = self.origin(viewport)?;
@@ -244,11 +270,9 @@ impl Navigation {
                 };
                 self.pan_by(viewport, delta)
             }
-            Scroll::ZoomPixels(delta) => self.zoom_at(
-                viewport,
-                pointer,
-                (-finite(delta)? * 0.006).exp().clamp(0.5, 2.0),
-            ),
+            Scroll::ZoomPixels(delta) => {
+                self.zoom_at(viewport, pointer, wheel_zoom_factor(delta)?)
+            }
             Scroll::Magnify(factor) => self.zoom_at(viewport, pointer, factor),
         }
     }

@@ -141,3 +141,125 @@ fn invalid_geometry_and_overflow_are_rejected() {
     );
     assert!(nav.zoom_at(viewport(), Point::default(), 0.0).is_err());
 }
+
+#[test]
+fn unified_navigation_matches_legacy_place_point_and_gizmo_equations_across_generated_inputs() {
+    let mut state: u64 = 0x5eed_cafe_1234_5678;
+    let mut next_u64 = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state
+    };
+    let mut next_range = |lo: f64, hi: f64| {
+        let u = (next_u64() >> 11) as f64 / ((1u64 << 53) as f64);
+        lo + u * (hi - lo)
+    };
+
+    for i in 0..4_000 {
+        let stage_w = next_range(200.0, 3840.0);
+        let stage_h = next_range(200.0, 2160.0);
+        let comp_w = next_range(64.0, 7680.0);
+        let comp_h = next_range(64.0, 4320.0);
+        let fit_inset = next_range(0.0, (stage_w.min(stage_h) * 0.25).min(64.0));
+        let v = Viewport {
+            stage: Size {
+                width: stage_w,
+                height: stage_h,
+            },
+            composition: Size {
+                width: comp_w,
+                height: comp_h,
+            },
+            fit_inset,
+        };
+        let fit = i % 3 == 0;
+        let zoom = next_range(0.02, 8.0);
+        let pan = Point {
+            x: next_range(-2000.0, 2000.0),
+            y: next_range(-2000.0, 2000.0),
+        };
+        let nav = Navigation { fit, zoom, pan };
+        let pointer = Point {
+            x: next_range(-500.0, stage_w + 500.0),
+            y: next_range(-500.0, stage_h + 500.0),
+        };
+        let factor = next_range(0.05, 16.0);
+
+        // Old viewerchrome place_point equation
+        let shown = nav.shown(v).unwrap();
+        let comp_pt = nav.composition_point(v, pointer).unwrap();
+        let old_zoom = (shown * factor).clamp(ZOOM_MIN, ZOOM_MAX);
+        let old_pan = Point {
+            x: pointer.x - v.stage.width / 2.0 - (comp_pt.x - v.composition.width / 2.0) * old_zoom,
+            y: pointer.y - v.stage.height / 2.0 - (comp_pt.y - v.composition.height / 2.0) * old_zoom,
+        };
+        let unified = nav.zoom_at(v, pointer, factor).unwrap();
+        assert!(!unified.fit);
+        assert_eq!(unified.zoom.to_bits(), old_zoom.to_bits());
+        assert!(
+            (unified.pan.x - old_pan.x).abs() < 1e-8,
+            "case {i}: {} vs {}",
+            unified.pan.x,
+            old_pan.x
+        );
+        assert!(
+            (unified.pan.y - old_pan.y).abs() < 1e-8,
+            "case {i}: {} vs {}",
+            unified.pan.y,
+            old_pan.y
+        );
+
+        // Old gizmo.rs::navigated equation (including display limit)
+        let limit = match i % 5 {
+            0 => f64::INFINITY,
+            1 => 100.0,
+            2 => 0.01,
+            _ => next_range(0.05, 12.0),
+        };
+        let center = Point {
+            x: next_range(-400.0, 2000.0),
+            y: next_range(-400.0, 2000.0),
+        };
+        let at = Point {
+            x: next_range(-400.0, 2000.0),
+            y: next_range(-400.0, 2000.0),
+        };
+        let gizmo_next = (zoom * factor).clamp(ZOOM_MIN, ZOOM_MAX.min(limit).max(ZOOM_MIN));
+        let kept = 1.0 - gizmo_next / zoom;
+        let gizmo_pan = Point {
+            x: pan.x + (at.x - center.x - pan.x) * kept,
+            y: pan.y + (at.y - center.y - pan.y) * kept,
+        };
+        let via_nav = Navigation {
+            fit: false,
+            zoom,
+            pan,
+        }
+        .zoom_at_offset(
+            Point {
+                x: at.x - center.x,
+                y: at.y - center.y,
+            },
+            factor,
+            limit,
+        )
+        .unwrap();
+        assert_eq!(via_nav.zoom.to_bits(), gizmo_next.to_bits());
+        assert_eq!(via_nav.pan.x.to_bits(), gizmo_pan.x.to_bits());
+        assert_eq!(via_nav.pan.y.to_bits(), gizmo_pan.y.to_bits());
+
+        // Wheel zoom factor (both DOM deltaY and GPUI -dy signs)
+        let dy = next_range(-1000.0, 1000.0);
+        let old_gizmo_wheel = (dy * 0.006).exp().clamp(0.5, 2.0);
+        assert_eq!(
+            wheel_zoom_factor(-dy).unwrap().to_bits(),
+            old_gizmo_wheel.to_bits()
+        );
+        let old_dom_wheel = (-dy * 0.006).exp().clamp(0.5, 2.0);
+        assert_eq!(
+            wheel_zoom_factor(dy).unwrap().to_bits(),
+            old_dom_wheel.to_bits()
+        );
+    }
+}

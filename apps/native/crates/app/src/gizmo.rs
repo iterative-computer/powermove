@@ -10,7 +10,7 @@ use pm_kernel::{
 };
 use pm_model::Value;
 use pm_panel_studio3d::viewport::Scene;
-use pm_panel_viewerchrome::{ZOOM_MAX, ZOOM_MIN};
+use pm_panel_viewerchrome::{Navigation, Point as NavPoint, wheel_zoom_factor};
 use std::{
     cell::Cell,
     collections::VecDeque,
@@ -107,8 +107,11 @@ impl ZoomInput {
         if !dy.is_finite() || dy == 0. || event.touch_phase == TouchPhase::Cancelled {
             return None;
         }
+        let Ok(factor) = wheel_zoom_factor(-dy) else {
+            return None;
+        };
         Some(Navigate::Zoom {
-            factor: (dy * 0.006).exp().clamp(0.5, 2.),
+            factor,
             at: event.position,
         })
     }
@@ -192,28 +195,31 @@ pub fn navigated(
     center: Point<Pixels>,
     limit: f64,
 ) -> (f64, [f64; 2]) {
-    match change {
-        Navigate::Pan(by) => (
-            zoom,
-            [
-                pan[0] + f32::from(by.x) as f64,
-                pan[1] + f32::from(by.y) as f64,
-            ],
+    let nav = Navigation {
+        fit: false,
+        zoom,
+        pan: NavPoint {
+            x: pan[0],
+            y: pan[1],
+        },
+    };
+    let next = match change {
+        Navigate::Pan(by) => nav.pan_offset(NavPoint {
+            x: f32::from(by.x) as f64,
+            y: f32::from(by.y) as f64,
+        }),
+        Navigate::Zoom { factor, at } => nav.zoom_at_offset(
+            NavPoint {
+                x: f32::from(at.x) as f64 - f32::from(center.x) as f64,
+                y: f32::from(at.y) as f64 - f32::from(center.y) as f64,
+            },
+            factor,
+            limit,
         ),
-        Navigate::Zoom { factor, at } => {
-            let next = (zoom * factor).clamp(ZOOM_MIN, ZOOM_MAX.min(limit).max(ZOOM_MIN));
-            let kept = 1. - next / zoom;
-            let offset = |at: Pixels, center: Pixels, pan: f64| {
-                pan + (f32::from(at) as f64 - f32::from(center) as f64 - pan) * kept
-            };
-            (
-                next,
-                [
-                    offset(at.x, center.x, pan[0]),
-                    offset(at.y, center.y, pan[1]),
-                ],
-            )
-        }
+    };
+    match next {
+        Ok(next) => (next.zoom, [next.pan.x, next.pan.y]),
+        Err(_) => (zoom, pan),
     }
 }
 /// The composition's placement inside the viewer, in window points.
