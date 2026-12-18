@@ -947,13 +947,13 @@ impl Layout {
         let bh = bottom.map_or(0., |(_, d)| {
             folded_band(d, t)
                 .unwrap_or(d.size.unwrap_or(DEFAULT_TIMELINE).max(dock_floor(d, t)))
-                .min((bounds.h - upper_least(bounds, t) - gap).max(0.))
+                .min((bounds.h - upper_least(t) - gap).max(0.))
         });
         let bg = if bottom.is_some() { gap } else { 0. };
         let th = top.map_or(0., |(_, d)| {
             folded_band(d, t)
                 .unwrap_or(d.size.unwrap_or(DEFAULT_TOP).max(dock_floor(d, t)))
-                .min((bounds.h - bh - bg - upper_least(bounds, t) - gap).max(0.))
+                .min((bounds.h - bh - bg - upper_least(t) - gap).max(0.))
         });
         let tg = if top.is_some() { gap } else { 0. };
         let upper = bounds.h - bh - bg;
@@ -1464,7 +1464,7 @@ impl Layout {
             // The original app: at least `band_least` (and its panels'
             // floors), leaving `band_room` for the columns.
             let least = dock_floor(&self.docks[divider.dock], t).max(t.metrics.band_least);
-            let most = (bounds.h - other - upper_least(bounds, t) - gap).max(least);
+            let most = (bounds.h - other - upper_least(t) - gap).max(least);
             // The bottom band grows as its top edge moves up; the top band
             // as its bottom edge moves down.
             let grow = if self.docks[divider.dock].id == "top" {
@@ -2704,9 +2704,8 @@ pub fn group_least(g: &Group, t: &Tokens) -> f32 {
 /// The least height of the row above the timeline: a share of the docking
 /// area, so a short window shrinks the timeline too and the viewer never
 /// collapses to a header.
-fn upper_least(bounds: Rect, t: &Tokens) -> f32 {
+fn upper_least(t: &Tokens) -> f32 {
     // The original app leaves `band_room` above the timeline's dock.
-    let _ = bounds;
     t.metrics.band_room.max(t.metrics.min_panel)
 }
 /// A band dock (the timeline's row) whose stacks are all folded is only
@@ -3439,67 +3438,6 @@ pub fn layout_name(name: &str) -> anyhow::Result<String> {
 }
 /// Share of the docking area an edge-dock preview covers (the outer 25 %).
 pub const EDGE_ZONE: f32 = 0.25;
-/// Empty state for a panel with nothing to show (language §9/§14): a
-/// `heading`, one `reading` line and an optional action (label, command).
-pub fn empty_state(
-    id: &str,
-) -> (
-    &'static str,
-    &'static str,
-    Option<(&'static str, &'static str)>,
-) {
-    match id {
-        "assets" => (
-            "No Media",
-            "Import files or drag them here.",
-            Some(("Import…", "import")),
-        ),
-        "inspector" => (
-            "No Selection",
-            "Select a layer to see its properties.",
-            None,
-        ),
-        "layer-effects" => ("No Selection", "Select a layer to see its effects.", None),
-        "fxbrowser" => (
-            "No Effects",
-            "Installed effects and presets appear here.",
-            None,
-        ),
-        "viewer" | "timeline" => (
-            "No Composition",
-            "Open a project to start editing.",
-            Some(("Open…", "open")),
-        ),
-        "gradient-controls" => ("No Gradient", "Select a gradient layer to edit it.", None),
-        "takes" => ("No Takes", "Takes you record appear here.", None),
-        "shader" => (
-            "No Shader",
-            "Select a shader layer to edit its source.",
-            None,
-        ),
-        "perf" => (
-            "No Measurements",
-            "Play the composition to measure it.",
-            None,
-        ),
-        "notes" => (
-            "No Notes",
-            "Notes you add to this project appear here.",
-            None,
-        ),
-        "color" => ("No Selection", "Select a layer to grade it.", None),
-        "easing" => (
-            "No Keyframes",
-            "Select keyframes in the timeline to ease them.",
-            None,
-        ),
-        "scopes" => ("No Picture", "Open a composition to see its scopes.", None),
-        "mixer" => ("No Audio", "No audio in this composition.", None),
-        "captions" => ("No Captions", "Open a project to see its captions.", None),
-        "transcript" => ("No Transcript", "Open a project to read what its clips say.", None),
-        _ => ("Nothing Here", "This panel has nothing to show yet.", None),
-    }
-}
 /// The panels one window offers: the built-ins, then what its extensions
 /// contribute (id, title), in Window ▸ Panels order. A contributed panel
 /// docks, tabs and persists like a built-in.
@@ -3562,30 +3500,6 @@ pub fn readable_title(id: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-fn builtin_title(id: &str) -> &str {
-    match id {
-        "assets" => "Project",
-        "layer-effects" => "Effect Controls",
-        "viewer" => "Viewer",
-        "timeline" => "Timeline",
-        "inspector" => "Properties",
-        "fxbrowser" => "Effects",
-        "agent" => "Agent",
-        "gradient-controls" => "Gradient",
-        "takes" => "Takes",
-        "shader" => "Shader",
-        "perf" => "Performance",
-        "notes" => "Notes",
-        "color" => "Color",
-        "easing" => "Easing",
-        "scopes" => "Scopes",
-        "mixer" => "Mixer",
-        "captions" => "Captions",
-        "transcript" => "Transcript",
-        "workspaces" => "Workspaces",
-        _ => id,
-    }
-}
 /// The viewer is the one panel always open; it keeps its stack to itself.
 pub const VIEWER: &str = "viewer";
 /// A panel the person can close, park or hide.
@@ -3596,29 +3510,51 @@ pub fn closable(id: &str) -> bool {
 pub fn stacks(id: &str) -> bool {
     id != VIEWER
 }
-/// Every built-in panel, in Window ▸ Panels order.
-pub const PANELS: [&str; 19] = [
-    "assets",
-    "layer-effects",
-    "viewer",
-    "timeline",
-    "inspector",
-    "fxbrowser",
-    "gradient-controls",
-    "takes",
-    "shader",
-    "perf",
-    "notes",
-    "color",
-    "easing",
-    "scopes",
-    "mixer",
-    "captions",
-    "transcript",
-    "workspaces",
-    // Docked when pinned from its popover (agent-panel.md §1).
-    "agent",
+/// What an empty panel says (language §9/§14): a heading, a reading line and
+/// an optional action (label, command).
+pub type EmptyState = (&'static str, &'static str, Option<(&'static str, &'static str)>);
+const NOTHING: EmptyState = ("Nothing Here", "This panel has nothing to show yet.", None);
+/// Every built-in panel, in Window ▸ Panels order: its id, its title and what
+/// it says with nothing to show.
+#[rustfmt::skip]
+const BUILTINS: [(&str, &str, EmptyState); 19] = [
+    ("assets", "Project", ("No Media", "Import files or drag them here.", Some(("Import…", "import")))),
+    ("layer-effects", "Effect Controls", ("No Selection", "Select a layer to see its effects.", None)),
+    ("viewer", "Viewer", ("No Composition", "Open a project to start editing.", Some(("Open…", "open")))),
+    ("timeline", "Timeline", ("No Composition", "Open a project to start editing.", Some(("Open…", "open")))),
+    ("inspector", "Properties", ("No Selection", "Select a layer to see its properties.", None)),
+    ("fxbrowser", "Effects", ("No Effects", "Installed effects and presets appear here.", None)),
+    ("gradient-controls", "Gradient", ("No Gradient", "Select a gradient layer to edit it.", None)),
+    ("takes", "Takes", ("No Takes", "Takes you record appear here.", None)),
+    ("shader", "Shader", ("No Shader", "Select a shader layer to edit its source.", None)),
+    ("perf", "Performance", ("No Measurements", "Play the composition to measure it.", None)),
+    ("notes", "Notes", ("No Notes", "Notes you add to this project appear here.", None)),
+    ("color", "Color", ("No Selection", "Select a layer to grade it.", None)),
+    ("easing", "Easing", ("No Keyframes", "Select keyframes in the timeline to ease them.", None)),
+    ("scopes", "Scopes", ("No Picture", "Open a composition to see its scopes.", None)),
+    ("mixer", "Mixer", ("No Audio", "No audio in this composition.", None)),
+    ("captions", "Captions", ("No Captions", "Open a project to see its captions.", None)),
+    ("transcript", "Transcript", ("No Transcript", "Open a project to read what its clips say.", None)),
+    ("workspaces", "Workspaces", NOTHING),
+    ("agent", "Agent", NOTHING),
 ];
+/// The built-in panels' ids, in that order.
+pub const PANELS: [&str; 19] = {
+    let mut ids = [""; 19];
+    let mut i = 0;
+    while i < ids.len() {
+        ids[i] = BUILTINS[i].0;
+        i += 1;
+    }
+    ids
+};
+/// What panel `id` says with nothing to show.
+pub fn empty_state(id: &str) -> EmptyState {
+    BUILTINS.iter().find(|row| row.0 == id).map_or(NOTHING, |row| row.2)
+}
+fn builtin_title(id: &str) -> &str {
+    BUILTINS.iter().find(|row| row.0 == id).map_or(id, |row| row.1)
+}
 /// Window edges that can receive a docked panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Edge {
