@@ -21,7 +21,7 @@ use pm_shell::{
     layout::PANELS,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 /// Pseudo-tool routed directly to `SessionControlPlane` inside `run_script`.
@@ -1336,7 +1336,7 @@ fn defaults_json(d: &ToolDefaults) -> Value {
     })
 }
 
-fn list_system_fonts() -> Vec<String> {
+pub fn list_system_fonts() -> Vec<String> {
     static FONTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     FONTS
         .get_or_init(|| {
@@ -1374,17 +1374,57 @@ fn list_system_fonts() -> Vec<String> {
         .clone()
 }
 
-fn measure_font(args: &Value) -> Result<Value> {
+pub fn measure_font_with_shaping(args: &Value, shape: bool) -> Result<Value> {
     let text = args["text"]
         .as_str()
         .ok_or_else(|| Error::invalid("fonts.measure requires text"))?;
     let font = args["font"].as_str().unwrap_or("Inter");
     let size = args["size"].as_f64().filter(|n| n.is_finite() && *n > 0.0).unwrap_or(16.0);
+    let default_leading = if shape { 1.15 } else { 1.25 };
     let line_height = args["lineHeight"]
         .as_f64()
         .filter(|n| n.is_finite() && *n > 0.0)
-        .unwrap_or(size * 1.25);
+        .unwrap_or(size * default_leading);
     let max_width = args["maxWidth"].as_f64().filter(|n| n.is_finite() && *n > 0.0);
+
+    #[cfg(target_os = "macos")]
+    if shape && let Some(reg) = pm_text::registry::CoreTextRegistry::try_new() {
+        let weight = args["weight"]
+            .as_f64()
+            .filter(|n| n.is_finite() && *n > 0.0);
+        let mut compat = pm_text::compat::Compat::new(reg);
+        let content = pm_text::compat::TextContent {
+            text: text.to_owned(),
+            font: Some(font.to_owned()),
+            weight,
+            size: Some(size),
+            leading: Some(line_height / size),
+            box_width: max_width,
+            paragraph: Some(max_width.is_some()),
+            ..Default::default()
+        };
+        if let Ok(measured) = pm_text::measure::measure_compat(&mut compat, &content) {
+            let width = measured.layout_bounds.width();
+            let height = measured.layout_bounds.height().max(line_height);
+            let lines = measured.lines.len().max(1);
+            let ascent = measured
+                .lines
+                .first()
+                .map(|l| l.baseline)
+                .unwrap_or(size * 0.82);
+            let descent = (line_height - ascent).max(size * 0.18);
+            return Ok(json!({
+                "font": font,
+                "size": size,
+                "width": (width * 100.0).round() / 100.0,
+                "height": (height * 100.0).round() / 100.0,
+                "ascent": (ascent * 100.0).round() / 100.0,
+                "descent": (descent * 100.0).round() / 100.0,
+                "lineHeight": (line_height * 100.0).round() / 100.0,
+                "lines": lines,
+            }));
+        }
+    }
 
     // Character-advance estimation scaled cleanly to font size; host services
     // can override with full CoreText/Parley shaping when mounted in GPUI.
@@ -1421,6 +1461,10 @@ fn measure_font(args: &Value) -> Result<Value> {
         "lineHeight": (line_height * 100.0).round() / 100.0,
         "lines": line_count,
     }))
+}
+
+fn measure_font(args: &Value) -> Result<Value> {
+    measure_font_with_shaping(args, false)
 }
 
 fn req_str(v: &Value, key: &str) -> Result<String> {
@@ -1513,9 +1557,10 @@ fn is_protected_agent_tool(name: &str) -> bool {
     )
 }
 
-fn is_mutating_control_op(op: &str) -> bool {
+pub fn is_mutating_control_op(op: &str) -> bool {
     !op.ends_with(".get")
         && !op.ends_with(".list")
+        && !op.ends_with(".inventory")
         && !matches!(
             op,
             "tools.getDefaults"
@@ -1536,9 +1581,6 @@ fn is_mutating_control_op(op: &str) -> bool {
                 | "theme.schema"
         )
 }
-
-#[allow(dead_code)]
-fn _keep_map_import(_: Map<String, Value>) {}
 
 /// Mutating ops that change what the person sees in the window (layout,
 /// chrome, controls, theme, workspaces, panel replacement, timeline UI).
