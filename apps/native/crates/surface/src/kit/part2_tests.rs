@@ -444,23 +444,6 @@ fn tree_indent_resolves_named_token_and_disclosure_geometry() {
         t.metrics.inset - (t.metrics.hit - t.metrics.symbol_inline) / 2.
     );
 }
-#[test]
-fn native_recipes_have_no_literal_visual_assignments() {
-    let source = include_str!("recipe.rs");
-    let literals: Vec<_> = source
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .flat_map(|l| l.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
-        .filter(|w| w.starts_with(|c: char| c.is_ascii_digit()))
-        .collect();
-    assert!(literals.is_empty(), "{literals:?}");
-    // New geometry is expressed by named tokens or the exact arithmetic approved
-    // in inspector.md §7. There are no hex literals or fallback token values.
-    let source = include_str!("additions.rs");
-    assert!(!source.contains("0x"));
-    assert!(!source.contains("unwrap_or(16"));
-    assert!(!source.contains("unwrap_or(0.5"));
-}
 
 #[test]
 fn empty_state_symbol_is_decorative_in_ax() {

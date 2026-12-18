@@ -27,8 +27,6 @@ use pm_services::{
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-// ---- The session in the Keychain ----
-
 /// Where the session token lives. Implementations never log what they hold.
 pub trait Vault: Send {
     fn read(&self) -> Result<Option<Vec<u8>>, String>;
@@ -384,8 +382,6 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
-
-// ---- The registry ----
 
 /// How long a registry request may take.
 const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -896,8 +892,6 @@ fn cached(profile: &Path, origin: &str) -> Option<Account> {
         .then(|| serde_json::from_value(value["account"].clone()).ok())
         .flatten()
 }
-
-// ---- App state ----
 
 /// A sign-in with Google, waiting for its `powermove://auth` return link:
 /// told the account's email, or the error.
@@ -1807,8 +1801,6 @@ fn explain_settings(code: &str) -> String {
         "Your account couldn’t be updated. Try again.".into()
     }
 }
-
-// ---- Billing (Settings › Account) ----
 
 /// Reads the account's billing on the worker; Settings › Account and Aero
 /// follow the answer. Signed out: forgotten.

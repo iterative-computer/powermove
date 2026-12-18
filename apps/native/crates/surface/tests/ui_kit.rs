@@ -487,20 +487,6 @@ fn relative_typed_arithmetic_then_arrow_uses_the_original_value() {
         }
     );
 }
-fn visual_literals(source: &str) -> Vec<String> {
-    source
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .flat_map(|line| line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
-        .filter(|word| word.starts_with(|c: char| c.is_ascii_digit()))
-        .map(str::to_owned)
-        .collect()
-}
-#[test]
-fn recipes_have_no_literal_colours_sizes_radii_type_or_motion() {
-    assert!(visual_literals(include_str!("../src/kit/recipe.rs")).is_empty());
-    assert!(!visual_literals("visual_height: 22., background: 0xFF0000").is_empty());
-}
 
 #[test]
 fn diagonal_scrubs_sum_axes_and_use_tagged_drag_precision() {

@@ -780,8 +780,6 @@ fn sign_out_deletes_a_keychain_session(cx: &mut gpui::TestAppContext) {
     assert!(!relaunched.signed_in());
 }
 
-// ---- Human verification (v1 client.test.ts) ----
-
 /// One request as the scripted registry saw it.
 #[derive(Clone, Debug)]
 struct Seen {

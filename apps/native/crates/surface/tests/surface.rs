@@ -49,7 +49,16 @@ fn every_primitive_has_a_headless_representation() {
 #[test]
 fn invalid_tail_rolls_back_tree_input_and_revision() {
     let mut s = surface();
-    let before = serde_json::to_value(s.nodes()).unwrap();
+    let snapshot = |s: &Surface| {
+        serde_json::to_value(
+            s.nodes()
+                .iter()
+                .map(|(id, node)| (*id, node.as_ref()))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        )
+        .unwrap()
+    };
+    let before = snapshot(&s);
     let rev = s.revision();
     let error = apply(
         &mut s,
@@ -58,7 +67,7 @@ fn invalid_tail_rolls_back_tree_input_and_revision() {
     .unwrap_err();
     assert_eq!(error.op, Some(1));
     assert_eq!(s.revision(), rev);
-    assert_eq!(serde_json::to_value(s.nodes()).unwrap(), before);
+    assert_eq!(snapshot(&s), before);
 }
 #[test]
 fn invalid_commit_does_not_consume_new_ids() {

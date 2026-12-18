@@ -265,8 +265,6 @@ impl SignInFlow {
     }
 }
 
-// ---- The sheet ----
-
 /// The open sign-in sheet: its flow, its view and window.
 struct Sheet {
     flow: SignInFlow,

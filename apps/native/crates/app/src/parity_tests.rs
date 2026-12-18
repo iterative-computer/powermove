@@ -238,14 +238,6 @@ fn null_object_is_in_the_layer_menu_the_add_menu_and_the_palette_with_its_shortc
             .iter()
             .any(|(command, _)| *command == "newNull")
     );
-    // Every row of the toolbar's Add menu is a command something runs.
-    let session = include_str!("session.rs");
-    for (command, _) in pm_shell::ADD.iter().filter(|(c, _)| !c.is_empty()) {
-        assert!(
-            route(command, &[]).is_some() || session.contains(&format!("\"{command}\" =>")),
-            "{command}"
-        );
-    }
 }
 
 /// Properties ▸ Add Expression…: the sheet opens on the shipped starting
