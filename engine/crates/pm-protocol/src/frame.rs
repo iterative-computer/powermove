@@ -559,17 +559,6 @@ impl Validate for FrameDescriptor {
     }
 }
 
-/// The viewer is done with a frame: it called `VideoFrame.close()` after
-/// submitting the GPU work that read it, and that work completed
-/// (`queue.onSubmittedWorkDone()`). The per-use release callback is not a
-/// completion signal (S1: it runs before the GPU finished reading).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FrameRelease {
-    pub pool_index: u32,
-    pub seq: Seq,
-}
-
 /// The viewer's state, sent whenever it changes (section 18, view override).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -672,13 +661,6 @@ pub struct VsyncHint {
 impl VsyncHint {
     /// The shortest and longest refresh periods accepted (500 Hz to 10 Hz).
     pub const PERIOD_RANGE_US: (f64, f64) = (2_000.0, 100_000.0);
-
-    /// The first refresh at or after host µs `t`, moved by `offset_us`.
-    pub fn next_at_or_after(&self, t: f64, offset_us: f64) -> f64 {
-        let origin = self.host_time.get() as f64 + offset_us;
-        let n = ((t - origin) / self.period_us - 1e-9).ceil();
-        origin + n * self.period_us
-    }
 }
 
 impl Validate for ViewerState {
@@ -741,78 +723,6 @@ impl Validate for ViewerState {
             )?;
         }
         Ok(())
-    }
-}
-
-/// Engine-side bookkeeping of frames the viewer holds. A surface is never
-/// written while held; a release must name the frame's exact `seq`.
-#[derive(Debug, Clone)]
-pub struct PoolLedger {
-    held: Vec<Option<Seq>>,
-}
-
-/// A release that does not match a held frame.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ReleaseError {
-    #[error("pool index {0} is out of range")]
-    OutOfRange(u32),
-    #[error("pool index {index} is not held")]
-    NotHeld { index: u32 },
-    #[error("pool index {index} holds seq {held}, release named {released}")]
-    WrongSeq {
-        index: u32,
-        held: Seq,
-        released: Seq,
-    },
-}
-
-impl PoolLedger {
-    pub fn new(surfaces: usize) -> Self {
-        Self {
-            held: vec![None; surfaces],
-        }
-    }
-
-    /// A free surface to render into, if any.
-    pub fn free(&self) -> Option<u32> {
-        self.held.iter().position(Option::is_none).map(|i| i as u32)
-    }
-
-    /// Marks a surface as sent to the viewer with `seq`. Returns false if it
-    /// is already held (a bug: the engine would overwrite a presented frame).
-    pub fn present(&mut self, index: u32, seq: Seq) -> bool {
-        match self.held.get_mut(index as usize) {
-            Some(slot @ None) => {
-                *slot = Some(seq);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    pub fn release(&mut self, release: FrameRelease) -> Result<(), ReleaseError> {
-        let slot = self
-            .held
-            .get_mut(release.pool_index as usize)
-            .ok_or(ReleaseError::OutOfRange(release.pool_index))?;
-        match *slot {
-            None => Err(ReleaseError::NotHeld {
-                index: release.pool_index,
-            }),
-            Some(held) if held != release.seq => Err(ReleaseError::WrongSeq {
-                index: release.pool_index,
-                held,
-                released: release.seq,
-            }),
-            Some(_) => {
-                *slot = None;
-                Ok(())
-            }
-        }
-    }
-
-    pub fn held_count(&self) -> usize {
-        self.held.iter().filter(|s| s.is_some()).count()
     }
 }
 
@@ -898,20 +808,6 @@ mod tests {
             latency_us: Some(f64::NAN),
         });
         assert!(bad.validate().is_err());
-    }
-
-    #[test]
-    fn vsync_hint_finds_the_next_refresh_with_an_offset() {
-        let hint = VsyncHint {
-            host_time: HostMicros::new(1_000_000).unwrap(),
-            period_us: 8_000.0,
-            latency_us: None,
-        };
-        assert_eq!(hint.next_at_or_after(1_000_000.0, 0.0), 1_000_000.0);
-        assert_eq!(hint.next_at_or_after(1_000_001.0, 0.0), 1_008_000.0);
-        assert_eq!(hint.next_at_or_after(1_000_001.0, 2_000.0), 1_002_000.0);
-        // Before the anchor, the grid extends backwards.
-        assert_eq!(hint.next_at_or_after(990_000.0, 2_000.0), 994_000.0);
     }
 
     #[test]
@@ -1159,47 +1055,5 @@ mod tests {
         let mut bad = frame;
         bad.depth_id.as_mut().unwrap().legend.push("object".into());
         assert!(bad.validate().is_err());
-    }
-
-    #[test]
-    fn pool_ledger_never_overwrites_a_held_frame() {
-        let seq = |n| Seq::new(n).unwrap();
-        let mut pool = PoolLedger::new(2);
-        assert!(pool.present(0, seq(1)));
-        assert!(!pool.present(0, seq(2)));
-        assert_eq!(pool.free(), Some(1));
-        assert!(pool.present(1, seq(2)));
-        assert_eq!(pool.free(), None);
-        assert_eq!(
-            pool.release(FrameRelease {
-                pool_index: 0,
-                seq: seq(9)
-            }),
-            Err(ReleaseError::WrongSeq {
-                index: 0,
-                held: seq(1),
-                released: seq(9)
-            })
-        );
-        assert_eq!(
-            pool.release(FrameRelease {
-                pool_index: 5,
-                seq: seq(1)
-            }),
-            Err(ReleaseError::OutOfRange(5))
-        );
-        pool.release(FrameRelease {
-            pool_index: 0,
-            seq: seq(1),
-        })
-        .unwrap();
-        assert_eq!(
-            pool.release(FrameRelease {
-                pool_index: 0,
-                seq: seq(1)
-            }),
-            Err(ReleaseError::NotHeld { index: 0 })
-        );
-        assert_eq!(pool.held_count(), 1);
     }
 }

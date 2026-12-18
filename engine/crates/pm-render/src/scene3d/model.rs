@@ -1346,19 +1346,6 @@ impl SceneBuilder {
     }
 }
 
-/// An OBJ model asset's geometry (`new BufferGeometry()` with the parsed
-/// positions, normals, and texture coordinates; not indexed).
-pub fn obj_geometry(key: u64, mesh: &pm_geom3d::obj::ObjMesh) -> Geometry3d {
-    let g = obj_triangles(mesh);
-    let sphere = bounding_sphere(&g);
-    Geometry3d {
-        key,
-        geometry: GeometryPayload::Standard(Arc::new(g)),
-        sphere,
-        extra: None,
-    }
-}
-
 /// An OBJ mesh as non-indexed triangles.
 fn obj_triangles(mesh: &pm_geom3d::obj::ObjMesh) -> Geometry {
     Geometry {

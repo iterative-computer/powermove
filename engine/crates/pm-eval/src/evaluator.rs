@@ -841,17 +841,6 @@ impl Evaluator {
         (self.channel_memo.hits, self.channel_memo.misses)
     }
 
-    /// The prepared-track cache's counters: reads answered from a kept
-    /// track, tracks prepared, tracks held.
-    pub fn track_cache_stats(&self) -> (u64, u64, usize) {
-        (self.tracks.hits, self.tracks.prepared, self.tracks.len())
-    }
-
-    /// Estimated bytes of the prepared-track cache.
-    pub fn track_cache_bytes(&self) -> usize {
-        self.tracks.bytes()
-    }
-
     /// `PM.ev(L, key, T)`: one channel of `L.p` at composition time `T`.
     pub fn ev(
         &mut self,

@@ -479,12 +479,6 @@ impl<V> ObjectMap<V> {
     pub fn values_mut(&mut self) -> ValuesMut<'_, V> {
         self.values.iter_mut()
     }
-    pub fn first_key_value(&self) -> Option<(&JsString, &V)> {
-        self.iter().next()
-    }
-    pub fn last_key_value(&self) -> Option<(&JsString, &V)> {
-        self.iter().next_back()
-    }
 }
 
 impl<V> ObjectMap<V> {

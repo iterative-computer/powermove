@@ -409,29 +409,6 @@ pub unsafe fn cf_describe(cf: CFTypeRef) -> String {
     }
 }
 
-/// Short value text for CFString, CFBoolean, and CFNumber; the CF description
-/// otherwise.
-///
-/// # Safety
-/// `cf` is null or a valid CF object.
-pub unsafe fn cf_value(cf: CFTypeRef) -> String {
-    if cf.is_null() {
-        return "absent".into();
-    }
-    unsafe {
-        let t = CFGetTypeID(cf);
-        if t == CFBooleanGetTypeID() {
-            return (CFBooleanGetValue(cf) != 0).to_string();
-        }
-        if t == CFNumberGetTypeID() {
-            let mut v = 0i64;
-            CFNumberGetValue(cf, kCFNumberSInt64Type, &mut v as *mut i64 as *mut c_void);
-            return v.to_string();
-        }
-    }
-    unsafe { cf_string_value(cf).unwrap_or_else(|| cf_describe(cf)) }
-}
-
 /// # Safety
 /// `s` is null or a valid CF object.
 pub unsafe fn cf_string_value(s: CFTypeRef) -> Option<String> {

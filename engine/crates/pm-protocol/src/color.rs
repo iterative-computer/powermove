@@ -543,26 +543,6 @@ impl OutputColor {
     }
 }
 
-/// The color-related components of a render cache key (section 8). The
-/// render graph hashes [`ColorKey::key_bytes`] together with its other inputs.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ColorKey {
-    pub working: WorkingEncoding,
-    pub precision: Precision,
-    pub blend_domain: BlendDomain,
-    pub output: OutputColor,
-    pub dither: bool,
-}
-
-impl ColorKey {
-    /// A stable byte encoding (positional MessagePack, no maps), identical on
-    /// every target.
-    pub fn key_bytes(&self) -> Vec<u8> {
-        rmp_serde::to_vec(self).expect("color keys always encode")
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Normative reference functions
 // ---------------------------------------------------------------------------
@@ -593,17 +573,6 @@ pub fn display_decode(encoded: f64) -> f64 {
     linear.copysign(encoded)
 }
 
-/// three.js r180's `sRGBTransferOETF`, which the native 3D pass reproduces
-/// for parity: exponent 0.41666 (not 1/2.4) and no extension below 0.
-/// Only the 3D scene pass uses this; compositing uses [`display_encode`].
-pub fn three_r180_srgb_oetf(linear: f64) -> f64 {
-    if linear <= E_LINEAR_BREAK {
-        linear * 12.92
-    } else {
-        libm::pow(linear, 0.41666) * 1.055 - 0.055
-    }
-}
-
 /// BT.1886 EOTF with zero black level (pure gamma 2.4), extended odd-symmetric.
 pub fn bt1886_decode(encoded: f64) -> f64 {
     libm::pow(encoded.abs(), 2.4).copysign(encoded)
@@ -618,43 +587,6 @@ pub fn bt709_inverse_oetf(encoded: f64) -> f64 {
         libm::pow((magnitude + 0.099) / 1.099, 1.0 / 0.45)
     };
     linear.copysign(encoded)
-}
-
-/// three.js r180 `ACESFilmicToneMapping` on linear BT.709 RGB, including
-/// the `exposure / 0.6` pre-scale and the final saturate. The result is
-/// linear; the 3D pass then applies [`three_r180_srgb_oetf`].
-pub fn aces_filmic_r180(rgb: [f64; 3], exposure: f64) -> [f64; 3] {
-    // GLSL mat3(vec3, vec3, vec3) takes columns; these are r180's columns.
-    const INPUT: [[f64; 3]; 3] = [
-        [0.59719, 0.07600, 0.02840],
-        [0.35458, 0.90834, 0.13383],
-        [0.04823, 0.01566, 0.83777],
-    ];
-    const OUTPUT: [[f64; 3]; 3] = [
-        [1.60475, -0.10208, -0.00327],
-        [-0.53108, 1.10813, -0.07276],
-        [-0.07367, -0.00605, 1.07602],
-    ];
-    fn mul(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
-        let mut out = [0.0; 3];
-        for (row, value) in out.iter_mut().enumerate() {
-            *value = m[0][row] * v[0] + m[1][row] * v[1] + m[2][row] * v[2];
-        }
-        out
-    }
-    let scale = exposure / 0.6;
-    let mut color = mul(&INPUT, [rgb[0] * scale, rgb[1] * scale, rgb[2] * scale]);
-    for c in &mut color {
-        let a = *c * (*c + 0.024_578_6) - 0.000_090_537;
-        let b = *c * (0.983_729 * *c + 0.432_951_0) + 0.238_081;
-        *c = a / b;
-    }
-    let color = mul(&OUTPUT, color);
-    [
-        color[0].clamp(0.0, 1.0),
-        color[1].clamp(0.0, 1.0),
-        color[2].clamp(0.0, 1.0),
-    ]
 }
 
 /// BT.709 luma of E-encoded values, used by luma mattes (section 9).
@@ -845,35 +777,6 @@ mod tests {
     }
 
     #[test]
-    fn aces_r180_reference_points() {
-        assert_eq!(aces_filmic_r180([0.0; 3], 1.0), {
-            // a(0) / b(0) = −0.000090537 / 0.238081, then output matrix, then saturate.
-            [0.0, 0.0, 0.0]
-        });
-        let white = aces_filmic_r180([1.0; 3], 1.0);
-        assert!(white.iter().all(|c| *c > 0.7 && *c < 0.95), "{white:?}");
-        let hot = aces_filmic_r180([100.0; 3], 1.0);
-        assert!(hot.iter().all(|c| close(*c, 1.0, 0.05)), "{hot:?}");
-        // Monotonic in exposure.
-        let a = aces_filmic_r180([0.18; 3], 1.0)[1];
-        let b = aces_filmic_r180([0.18; 3], 2.0)[1];
-        assert!(b > a);
-    }
-
-    #[test]
-    fn three_oetf_differs_from_e_only_slightly() {
-        // The exponents differ by 1/2.4 − 0.41666 ≈ 6.7e-6, so the curves
-        // differ inside (break, 1), meet at 1, and diverge again above 1
-        // (three's curve is not extended, but the 3D pass saturates first).
-        for x in [0.01, 0.18, 0.5, 0.9] {
-            let difference = (three_r180_srgb_oetf(x) - display_encode(x)).abs();
-            assert!(difference > 0.0 && difference < 2e-5, "{x}: {difference}");
-        }
-        assert!((three_r180_srgb_oetf(1.0) - display_encode(1.0)).abs() < 1e-15);
-        assert_eq!(three_r180_srgb_oetf(0.002), display_encode(0.002));
-    }
-
-    #[test]
     fn identity_input_rule() {
         let srgb = ColorDescription::SRGB_RGBA8;
         assert!(srgb.input_is_identity(WorkingEncoding::Standard));
@@ -905,22 +808,5 @@ mod tests {
             ..ProjectColor::DEFAULT
         };
         assert!(linear.requires_native());
-    }
-
-    #[test]
-    fn color_key_bytes_are_stable() {
-        let key = ColorKey {
-            working: WorkingEncoding::Standard,
-            precision: Precision::Float16,
-            blend_domain: BlendDomain::HdrSafe,
-            output: OutputColor::Rec709Broadcast,
-            dither: true,
-        };
-        assert_eq!(key.key_bytes(), key.key_bytes());
-        let other = ColorKey {
-            dither: false,
-            ..key
-        };
-        assert_ne!(key.key_bytes(), other.key_bytes());
     }
 }

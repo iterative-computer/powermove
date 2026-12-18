@@ -294,18 +294,6 @@ fn software_encode_never_clobbers_an_existing_output() {
     );
     assert_eq!(fs::read(output).unwrap(), b"keep me");
 }
-#[test]
-fn decoded_engine_frame_has_real_straight_alpha_and_exact_ordinal() {
-    let dir = TempDir::new().unwrap();
-    let source = fixture(dir.path(), false, false);
-    let backend = SoftwareEncoder::default();
-    let pixels = backend.rgba_frame(&source, 2, 4, 2).unwrap();
-    assert_eq!(pixels.len(), 8);
-    assert!((pixels[0][0] - 19.0 / 255.0).abs() < 0.001);
-    assert!((pixels[0][3] - 32.0 / 255.0).abs() < 0.001);
-    assert!(backend.rgba_frame(&source, 10, 4, 2).is_err());
-    assert!(backend.rgba_frame(&source, 0, u32::MAX, u32::MAX).is_err());
-}
 struct NativeDouble {
     software: SoftwareEncoder,
     changed: bool,

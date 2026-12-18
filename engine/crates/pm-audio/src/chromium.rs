@@ -234,23 +234,6 @@ pub fn known_length(path: &Path) -> Option<u64> {
         .copied()
 }
 
-/// Today's decoded length (`decodeAudioData` decodes the whole file): the
-/// file's shared decode gives it when it ends. `blocking` waits for it (an
-/// export's plan); otherwise `None` until it is known, so no mix build or
-/// playback control waits on it.
-pub fn count_length(path: &Path, channels: usize, blocking: bool) -> Option<u64> {
-    if let Some(n) = known_length(path) {
-        return Some(n);
-    }
-    if !blocking {
-        return None;
-    }
-    ChromiumDecoder::open(path, channels)
-        .ok()
-        .flatten()
-        .and_then(|mut d| d.count_frames().ok())
-}
-
 /// A notice for a mix whose voices use these codecs when today's decoder is
 /// not in this process (the CLI, a test outside Electron): they decode with
 /// our FFmpeg, about −93 dBFS from the app's samples.

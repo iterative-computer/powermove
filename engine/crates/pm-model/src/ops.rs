@@ -441,16 +441,6 @@ pub fn diff_node_ops(before: Option<&Node>, after: Option<&Node>) -> Vec<Op> {
     out
 }
 
-/// Operations turning the array `before` at `path` into `after`: id-keyed
-/// operations when both arrays are id-keyed and share an id, otherwise what
-/// `diffPatches` emits for the pair.
-pub fn diff_array_ops(before: &[Value], after: &[Value], path: &[PathPart]) -> Vec<Op> {
-    let mut out = Vec::new();
-    let mut path = path.to_vec();
-    diff_arrays(before, after, &mut path, &mut out);
-    out
-}
-
 /// Whether every element is an object with a string `id`, no two alike.
 pub fn is_id_keyed(items: &[Value]) -> bool {
     id_keyed(items)

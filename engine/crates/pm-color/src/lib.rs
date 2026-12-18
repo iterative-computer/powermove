@@ -23,7 +23,6 @@
 //! | [`dither`] | The deterministic blue-noise RPDF dither of section 17 |
 //! | [`gamut`] | CSS Color 4 sRGB gamut mapping at an explicit SDR boundary |
 //! | [`cicp`] | Output tags (amendment 7) and reading H.273 code points |
-//! | [`key`] | Color components of render cache keys (contract 4 `ColorKey`) and the precision default rule (amendment 8) |
 //! | [`wgsl`] | WGSL source for E, E⁻¹, and luma, shared by every shader so the GPU and these functions agree |
 //!
 //! Everything here is pure, deterministic, and free of platform code: the
@@ -41,7 +40,6 @@ pub mod delivery;
 pub mod dither;
 pub mod effect_transforms;
 pub mod gamut;
-pub mod key;
 pub mod linear;
 pub mod lut;
 pub mod perceptual;

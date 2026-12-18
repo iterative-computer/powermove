@@ -61,9 +61,6 @@ use crate::json::{self, JsString, Map, Value, number_to_js_string, string_to_num
 /// Largest array a patch may create (16,777,216 elements).
 pub const MAX_ARRAY_LENGTH: usize = 1 << 24;
 
-/// Default byte budget of [`is_patch_list`] (`isPatchList`'s `maxBytes`).
-pub const DEFAULT_MAX_PATCH_BYTES: usize = 32 * 1024 * 1024;
-
 /// One path component: JavaScript property keys are strings or numbers.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PathPart {
@@ -773,49 +770,4 @@ fn diff_into(
             });
         }
     }
-}
-
-/// `isPatchList(value, maxBytes)`: a non-empty array of `{path, exists}`
-/// objects whose path parts are strings or non-negative integers, with at most
-/// `max_bytes` UTF-16 code units of `JSON.stringify(value ?? null)` summed
-/// over the patches that set a value.
-pub fn is_patch_list(value: &Value, max_bytes: usize) -> bool {
-    let Some(items) = value.as_array() else {
-        return false;
-    };
-    if items.is_empty() {
-        return false;
-    }
-    let mut bytes = 0usize;
-    for item in items {
-        let Some(map) = item.as_object() else {
-            return false;
-        };
-        let Some(path) = map.get("path").and_then(Value::as_array) else {
-            return false;
-        };
-        let Some(exists) = map.get("exists").and_then(Value::as_bool) else {
-            return false;
-        };
-        // Number.isInteger(part) && part >= 0 (no upper bound; -0 passes).
-        let parts_ok = path.iter().all(|part| match part {
-            Value::String(_) => true,
-            Value::Number(n) => n.is_finite() && n.fract() == 0.0 && *n >= 0.0,
-            _ => false,
-        });
-        if !parts_ok {
-            return false;
-        }
-        if exists {
-            // Key order does not change the length, so the canonical text counts.
-            let text = map
-                .get("value")
-                .map_or_else(|| "null".to_owned(), json::to_canonical_string);
-            bytes += JsString::from(text).utf16_len();
-            if bytes > max_bytes {
-                return false;
-            }
-        }
-    }
-    true
 }

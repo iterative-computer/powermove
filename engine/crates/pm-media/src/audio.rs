@@ -42,7 +42,7 @@
 //! its target starts earlier again rather than from the start of the stream.
 
 use crate::error::{MediaError, Result};
-use crate::ff::{Input, check, cstr, err_str};
+use crate::ff::{Input, check, cstr};
 use crate::probe::timing;
 use crate::sys::ffmpeg as ff;
 use serde::Serialize;
@@ -1618,11 +1618,6 @@ impl AudioDecoder {
             done += take;
         }
         Ok(done)
-    }
-
-    /// The FFmpeg error text for a code (for diagnostics).
-    pub fn error_text(code: i32) -> String {
-        err_str(code)
     }
 }
 

@@ -11,7 +11,7 @@ use std::time::Instant;
 use common::*;
 use pm_audio::offline::{self, PcmFormat, WavWriter, read_wav, sample_range};
 use pm_audio::source::BLOCK;
-use pm_audio::waveform::{Waveform, legacy_peaks};
+use pm_audio::waveform::Waveform;
 use pm_audio::{MixFormat, SourceCache};
 use pm_protocol::common::TICKS_PER_SECOND;
 
@@ -326,16 +326,6 @@ fn export_renders_pcm_files() {
 
 #[test]
 fn waveforms() {
-    // The legacy envelope: 100 buckets a second, max |sample| over channels.
-    let peaks = legacy_peaks(&fixtures().join("tone.wav")).unwrap();
-    assert_eq!(peaks.len(), 150);
-    assert!(
-        peaks.iter().all(|&p| (p - 0.25).abs() < 0.01),
-        "{:?}",
-        &peaks[..4]
-    );
-    let peaks = legacy_peaks(&fixtures().join("tone.m4a")).unwrap();
-    assert_eq!(peaks.len(), 200);
     // The pyramid: min and max per channel; each level 4× coarser.
     let w = Waveform::compute(&fixtures().join("tone.flac"), 256).unwrap();
     assert_eq!(w.frames, 96_000);

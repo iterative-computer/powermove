@@ -154,10 +154,6 @@ impl Cache {
         }
     }
 
-    pub fn set_dir(&mut self, dir: Option<PathBuf>) {
-        self.dir = dir;
-    }
-
     pub fn set_deadline(&mut self, deadline: Duration) {
         self.deadline = deadline;
     }

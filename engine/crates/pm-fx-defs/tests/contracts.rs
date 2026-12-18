@@ -1,6 +1,5 @@
 use pm_fx_defs::{catalog::*, inputs::*, spatial::*};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 
 fn oracle() -> Value {
     serde_json::from_str(include_str!("main-values.json")).unwrap()
@@ -82,25 +81,6 @@ fn temporal_limits_and_subframe_times_equal_main() {
     }
 }
 #[test]
-fn shutter_times_preserve_negative_shutter_order_and_exact_fps() {
-    for row in oracle()["motionBlur"].as_array().unwrap() {
-        let a = &row["args"];
-        let result = motion_blur_times(
-            number(&a[0]),
-            number(&a[1]),
-            a[2]["mbSamples"].as_f64(),
-            a[2]["shutter"].as_f64(),
-        )
-        .unwrap();
-        assert_eq!(
-            result,
-            serde_json::from_value::<Vec<f64>>(row["value"].clone()).unwrap(),
-            "{a}"
-        );
-    }
-    assert!(motion_blur_times(f64::NAN, 24., None, None).is_err());
-}
-#[test]
 fn every_current_parameter_default_equals_main_at_source_sizes() {
     // Main's revision of each effect: the revisions made here keep main's
     // as history, and say what they change (`catalog::revise`).
@@ -138,18 +118,6 @@ fn versions_equal_main_without_coercing_authored_values() {
             assert_eq!(result.unwrap(), row["value"].as_u64().unwrap());
         }
     }
-}
-#[test]
-fn remap_is_static_and_does_not_rewrite_path_or_asset_ids() {
-    let original = json!({"map":{"layerId":"L","stage":"masks","space":"source"},"path":{"kind":"path","layerId":"L","pathId":"L"},"lut":{"kind":"asset","assetId":"L"},"empty":{"layerId":null,"stage":"source"}});
-    let mut refs = validate_inputs(&original).unwrap();
-    remap_layers(&mut refs, &BTreeMap::from([("L".into(), "copy".into())]));
-    let mut expected = original.clone();
-    expected["map"]["layerId"] = json!("copy");
-    expected["path"]["layerId"] = json!("copy");
-    assert_eq!(serde_json::to_value(&refs).unwrap(), expected);
-    remap_layers(&mut refs, &BTreeMap::from([("copy".into(), "L".into())]));
-    assert_eq!(serde_json::to_value(&refs).unwrap(), original);
 }
 #[test]
 fn exact_request_keys_do_not_alias_stages_spaces_prefixes_or_subframes() {

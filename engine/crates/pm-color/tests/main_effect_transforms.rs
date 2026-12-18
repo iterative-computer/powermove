@@ -46,55 +46,6 @@ fn profiles_and_transfers_match_values_executed_from_main() {
     );
 }
 #[test]
-fn legacy_preview_import_treatment_matches_main_without_altering_original_tags() {
-    let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("../../pm-fx-defs/tests/main-values.json")).unwrap();
-    for row in fixture["video"].as_array().unwrap() {
-        let a = &row["args"];
-        let expected = match row["value"].as_str() {
-            Some("tonemap") => Some(VideoColorTreatment::ToneMap),
-            Some("preserve") => Some(VideoColorTreatment::PreserveCodeValues),
-            None => None,
-            _ => panic!("unknown treatment"),
-        };
-        assert_eq!(
-            video_color_treatment(
-                a["transfer"].as_str(),
-                a["primaries"].as_str(),
-                a["matrix"].as_str()
-            ),
-            expected,
-            "{a}"
-        );
-    }
-}
-#[test]
-fn compander_round_trip_preserves_signed_hdr_and_partial_alpha() {
-    for alpha in [0.001, 0.25, 1.] {
-        for gain in [0.001, 1., 4., 65504.] {
-            for gamma in [0.1, 1., 2.2, 10.] {
-                let original = [-0.25 * alpha, 2. * alpha, 8. * alpha, alpha];
-                let compressed = compander_pixel(original, CompanderMode::Compress, gain, gamma);
-                assert!(compressed[0] < 0.);
-                let expanded = compander_pixel(compressed, CompanderMode::Expand, gain, gamma);
-                for i in 0..4 {
-                    assert!(
-                        (expanded[i] - original[i]).abs() <= 1e-12,
-                        "{gain} {gamma}: {expanded:?}"
-                    );
-                }
-            }
-        }
-    }
-    for alpha in [0., -1.] {
-        let original = [1., -2., 8., alpha];
-        assert_eq!(
-            compander_pixel(original, CompanderMode::Compress, 4., 2.2),
-            original
-        );
-    }
-}
-#[test]
 fn clipping_is_explicit_amount_is_bounded_and_zero_alpha_light_survives() {
     let original = [-0.25, 2., 8., 0.5];
     let transform = ProfileTransform {

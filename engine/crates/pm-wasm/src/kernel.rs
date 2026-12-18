@@ -17,7 +17,6 @@ pub const MAX_SYNC_RESYNC: usize = 512 * 1024 * 1024;
 pub struct PreparedDocument {
     pub document: Document,
     pub hash: String,
-    pub integrity: String,
     pub source_bytes: usize,
     pub tree_bytes_estimate: usize,
     consistency: ConsistencyHash,
@@ -59,13 +58,14 @@ impl PreparedDocument {
     pub fn from_document(document: Document, source_bytes: usize) -> Self {
         // Three independent full walks of one immutable tree: natively they
         // run side by side, and both digests on several threads of their own.
-        let (hash, ((integrity, consistency), tree_bytes_estimate)) = join(
+        let (hash, (consistency, tree_bytes_estimate)) = join(
             || document.canonical_hash().unwrap_or_default(),
             || {
                 join(
                     || {
                         let mut consistency = ConsistencyHash::default();
-                        (consistency.digest(document.root()), consistency)
+                        consistency.digest(document.root());
+                        consistency
                     },
                     || {
                         let mut seen = StorageSeen::default();
@@ -80,7 +80,6 @@ impl PreparedDocument {
         Self {
             document,
             hash,
-            integrity,
             source_bytes,
             tree_bytes_estimate,
             consistency,
@@ -222,7 +221,6 @@ pub struct Kernel {
     pub tree_bytes_estimate: usize,
     peak_estimate: usize,
     hash: Option<String>,
-    integrity: Option<String>,
     status: u32,
 }
 
@@ -235,7 +233,6 @@ impl Default for Kernel {
             tree_bytes_estimate: 0,
             peak_estimate: 0,
             hash: Some(String::new()),
-            integrity: Some(String::new()),
             status: 0,
         }
     }
@@ -249,30 +246,9 @@ impl Kernel {
             .peak_estimate
             .max(self.live_estimate().saturating_add(self.source_bytes));
         self.hash = Some(prepared.hash);
-        self.integrity = Some(prepared.integrity);
         self.status = 0;
         self.engine
             .adopt_document(prepared.document, prepared.consistency);
-    }
-
-    pub fn cached_hash(&self) -> Option<&str> {
-        self.hash.as_deref()
-    }
-    pub fn cached_integrity(&self) -> Option<&str> {
-        self.integrity.as_deref()
-    }
-
-    /// Install only worker-warmed caches for the exact current shared tree.
-    /// The host checks its owner, generation, revision and root identity first.
-    /// Interned properties, evaluator plans, fonts and expression status stay.
-    pub fn cache_refresh(&mut self, prepared: &mut PreparedDocument) {
-        self.hash = Some(prepared.hash.clone());
-        self.integrity = Some(prepared.integrity.clone());
-        self.tree_bytes_estimate = prepared.tree_bytes_estimate;
-        self.engine.refresh_document(
-            prepared.document.clone(),
-            std::mem::take(&mut prepared.consistency),
-        );
     }
 
     fn live_estimate(&self) -> usize {
@@ -322,7 +298,6 @@ impl Kernel {
                 };
                 if code == 0 || code == 4 {
                     self.hash = None;
-                    self.integrity = None;
                     // Bounded incremental accounting; never walk a large tree
                     // on each edit merely to refresh diagnostic estimates.
                     self.tree_bytes_estimate = self.tree_bytes_estimate.saturating_add(body.len());
@@ -338,7 +313,6 @@ impl Kernel {
             "consistencyHash" => {
                 let integrity = self.engine.consistency_hash();
                 out.str(&integrity);
-                self.integrity = Some(integrity);
             }
             "toJson" => out.str(&self.engine.to_json()),
             "intern" => out.num(self.engine.intern(args).map_or(-1.0, |id| id.index() as f64)),

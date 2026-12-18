@@ -264,18 +264,6 @@ impl InputFormat {
                 | InputFormat::Rgba16
         )
     }
-
-    /// Whether CoreVideo pools and VideoToolbox take this format.
-    pub fn is_core_video(self) -> bool {
-        matches!(
-            self,
-            InputFormat::Y416
-                | InputFormat::V216
-                | InputFormat::V420
-                | InputFormat::X420
-                | InputFormat::V0a8
-        )
-    }
 }
 
 /// Output color tags (section 9, "Output tags"; amendment 7).

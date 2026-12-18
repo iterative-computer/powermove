@@ -58,10 +58,6 @@ pub fn bezier(x1: f64, y1: f64, x2: f64, y2: f64) -> Bezier {
 }
 
 impl Bezier {
-    pub fn control_points(&self) -> [f64; 4] {
-        [self.x1, self.y1, self.x2, self.y2]
-    }
-
     #[inline]
     fn sx(&self, t: f64) -> f64 {
         ((self.ax * t + self.bx) * t + self.cx) * t

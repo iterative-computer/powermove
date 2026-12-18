@@ -1,14 +1,4 @@
-//! Waveform data from a streaming decode: the legacy timeline envelope and
-//! a min/max pyramid for zoomable drawing.
-//!
-//! * [`legacy_peaks`] is `peakEnvelope` of `legacy/core/audio.ts`: 100
-//!   buckets per second of source, each the largest magnitude over every
-//!   channel, bucket `b` spanning frames `floor(b × frames / length)` to the
-//!   next bucket's start. `api.assets.get(id).peaks` keeps this shape.
-//! * [`Waveform`] keeps the minimum and maximum per channel per bucket and
-//!   reduces by 4 per level, so a view at any zoom reads one level.
-//!
-//! Both read the file once, in chunks; nothing holds the decoded file.
+//! A streaming min/max waveform pyramid for zoomable drawing.
 
 use std::path::Path;
 
@@ -16,65 +6,6 @@ use pm_media::audio::AudioDecoder;
 use serde::Serialize;
 
 use crate::error::{AudioError, Result};
-
-/// Legacy envelope rate.
-pub const PEAKS_PER_SECOND: f64 = 100.0;
-
-/// `peakEnvelope(buffer)` for the best audio stream of a file.
-pub fn legacy_peaks(path: &Path) -> Result<Vec<f32>> {
-    let mut d = AudioDecoder::open(path, None)?;
-    let info = d.info().clone();
-    let frames = match info.length {
-        Some(n) if n > 0 => n,
-        _ => count(&mut d)?,
-    }
-    .max(1);
-    d.seek(0)?;
-    let duration = (frames as f64 / info.sample_rate as f64).max(0.001);
-    let length = (frames)
-        .min((duration * PEAKS_PER_SECOND).ceil() as u64)
-        .max(1);
-    let mut peaks = vec![0f32; length as usize];
-    let bounds = |b: u64| -> u64 { b * frames / length };
-    let mut bucket = 0u64;
-    let mut next = if length > 1 {
-        (bounds(1)).max(1)
-    } else {
-        frames
-    };
-    let mut at = 0u64;
-    let mut buf = vec![Vec::new(); info.channels()];
-    loop {
-        for c in &mut buf {
-            c.clear();
-        }
-        let n = d.read(&mut buf, 1 << 15)?;
-        if n == 0 {
-            break;
-        }
-        for i in 0..n {
-            if at >= frames {
-                break;
-            }
-            while at >= next && bucket + 1 < length {
-                bucket += 1;
-                next = if bucket == length - 1 {
-                    frames
-                } else {
-                    bounds(bucket + 1).max(bounds(bucket) + 1)
-                };
-            }
-            let mut m = 0f32;
-            for c in &buf {
-                m = m.max(c[i].abs());
-            }
-            let p = &mut peaks[bucket as usize];
-            *p = p.max(m);
-            at += 1;
-        }
-    }
-    Ok(peaks)
-}
 
 /// The envelope of what an asset's clip plays, on the clip's own timeline:
 /// per bucket of clip time (`buckets_per_second`, rounded to whole samples

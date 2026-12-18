@@ -51,19 +51,6 @@ pub const fn quicktime_output() -> OutputColor {
     }
 }
 
-/// How an output's codes relate to the working values: the transfer the
-/// codes are in and the range. Every Standard output before cutover is
-/// E-encoded (sRGB and Rec.709 share E by default), whatever its tag says;
-/// "Rec.709 (broadcast)" is E-encoded and tagged 1-1-1, which is why it
-/// looks darker than the viewer on a BT.1886 monitor, by design.
-pub fn output_encoding(output: OutputColor) -> (Transfer, Range) {
-    let range = match output.cicp() {
-        Some(c) if !c.full_range => Range::Limited,
-        _ => Range::Full,
-    };
-    (Transfer::DisplayE, range)
-}
-
 /// H.273 `ColourPrimaries` to the contract's primaries.
 pub fn primaries(code: u8) -> Primaries {
     match code {
@@ -175,22 +162,6 @@ mod tests {
                 space: ViewerColorSpace::Srgb
             }),
             Ok(None)
-        );
-    }
-
-    #[test]
-    fn outputs_are_e_encoded_with_their_range() {
-        assert_eq!(
-            output_encoding(OutputColor::Rec709Broadcast),
-            (Transfer::DisplayE, Range::Limited)
-        );
-        assert_eq!(
-            output_encoding(OutputColor::SrgbImage),
-            (Transfer::DisplayE, Range::Full)
-        );
-        assert_eq!(
-            output_encoding(quicktime_output()),
-            (Transfer::DisplayE, Range::Limited)
         );
     }
 

@@ -59,17 +59,6 @@ impl PartialEq for GltfAsset {
     }
 }
 
-impl GltfAsset {
-    /// Whether texture `t` loads (its image decodes).
-    pub fn texture_loads(&self, t: usize) -> bool {
-        self.model
-            .textures
-            .get(t)
-            .and_then(|t| self.images.get(t.image))
-            .is_some_and(Option::is_some)
-    }
-}
-
 type Version = (PathBuf, u64, Option<std::time::SystemTime>);
 
 type Loaded = Mutex<HashMap<Version, Result<Arc<GltfAsset>, String>>>;
