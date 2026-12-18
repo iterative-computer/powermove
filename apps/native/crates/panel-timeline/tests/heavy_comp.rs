@@ -106,7 +106,7 @@ fn heavy_comp_timeline_work() {
             .index
             .layers
             .iter()
-            .flat_map(|l| &l.channels)
+            .flat_map(|l| l.channels())
             .map(|c| c.keys.len())
             .sum::<usize>(),
         KEYS
@@ -370,7 +370,7 @@ fn heavy_comp_timeline_work() {
         let elapsed = timed(start);
         assert!(!Arc::ptr_eq(&model.index, &previous));
         assert_eq!(
-            model.index.channel("l0", "position.x").unwrap().value,
+            model.index.channel("l0", "position.x").unwrap().value.to_value(),
             pm_model::Value::Number((n + 1) as f64)
         );
         assert!(std::ptr::eq(

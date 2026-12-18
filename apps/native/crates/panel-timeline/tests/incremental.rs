@@ -128,8 +128,8 @@ fn same(a: &TimelineIndex, b: &TimelineIndex) {
                 y.group.as_deref()
             )
         );
-        assert_eq!(x.channels.len(), y.channels.len());
-        for (c, d) in x.channels.iter().zip(&y.channels) {
+        assert_eq!(x.channels().len(), y.channels().len());
+        for (c, d) in x.channels().iter().zip(y.channels()) {
             assert_eq!(c.path, d.path);
             assert_eq!(c.value, d.value);
             let keys = |ch: &pm_panel_timeline::Channel| {
@@ -296,7 +296,7 @@ fn collapsed_rows_share_their_key_marks_even_when_a_key_is_selected_elsewhere() 
             .index
             .layer("L5")
             .unwrap()
-            .channels
+            .channels()
             .iter()
             .find(|c| !c.keys.is_empty())
             .unwrap()
