@@ -1304,10 +1304,23 @@ impl StudioService {
             }
         }
         drop(prior_export);
+        // Detect consecutive advancing frames of a video export even when
+        // lights animate (e.g. moving sunrise) or cameras cut between shots.
+        let sequence_export = matches!(tier, Tier::Final { .. })
+            && !preview_final
+            && self.previous_tier == Some(tier)
+            && self.previous.as_ref().is_some_and(|(prev, _)| {
+                prev.composition == request.composition
+                    && prev.revision == request.revision
+                    && prev.width == request.width
+                    && prev.height == request.height
+                    && (1..=(pm_protocol::common::TICKS_PER_SECOND / 8))
+                        .contains(&request.ticks.saturating_sub(prev.ticks))
+            });
         // Lamps or objects that move retrace the caustic map on every frame of an
         // export. History averages an eighth of the photons to the same picture.
         // A map that can be kept is refined to the full count once.
-        let lean_map = moving && heavy
+        let lean_map = (moving || sequence_export) && heavy
             && quality.is_some_and(|q| !q.unhurried());
         self.renderer.as_mut().unwrap().set_photon_budget(match tier {
             Tier::QualityPlayback => PhotonBudget::Playback,
@@ -1359,12 +1372,21 @@ impl StudioService {
                 Tier::Final { salt, .. } => salt,
                 _ => 0,
             };
-            let oidn_q = pm_studio::oidn::Quality::High;
-            let scale = if preview_final {
+            let oidn_q = if (moving || sequence_export) && heavy {
+                pm_studio::oidn::Quality::Balanced
+            } else {
+                pm_studio::oidn::Quality::High
+            };
+            let scale = if preview_final || ((moving || sequence_export) && heavy) {
                 1
             } else {
                 features.native_scale(q.max_samples)
             };
+            // Use variable 8 -> 1024 spp stream-compacted adaptive tracing on
+            // stills and Full Quality viewer frames; keep multi-frame video
+            // exports (including animated-light sequences) on the fast
+            // single-pass native path so sequence exports stay fast.
+            let adaptive_still = !moving && !sequence_export && q.max_samples >= 32;
             let r = self.renderer.as_mut().unwrap();
             r.live = false;
             r.sampling_policy = q.sampling;
@@ -1377,8 +1399,13 @@ impl StudioService {
             }
             timings.prepare_ms = frame_start.elapsed().as_secs_f64() * 1000.;
             let cancel_check = || source.preview_cancelled(&request);
-            let cancel_opt = preview_final.then_some(&cancel_check as &dyn Fn() -> bool);
-            match r.render_instant_cycles_texture_interruptible(scale, bounces, oidn_q, flip_y, cancel_opt) {
+            let cancel_opt = Some(&cancel_check as &dyn Fn() -> bool);
+            let ic_result = if adaptive_still {
+                r.render_instant_cycles_adaptive_texture_interruptible(scale, bounces, oidn_q, flip_y, cancel_opt)
+            } else {
+                r.render_instant_cycles_texture_interruptible(scale, bounces, oidn_q, flip_y, cancel_opt)
+            };
+            match ic_result {
                 Ok((texture, _)) => {
                     let layer_name = if combined_all {
                         String::new()

@@ -228,7 +228,7 @@ struct Rt {
     module: wgpu::ShaderModule,
     pl: wgpu::PipelineLayout,
     trace: Option<wgpu::ComputePipeline>,
-    trace_specialized: std::collections::HashMap<(u32, u32, u32), wgpu::ComputePipeline>,
+    trace_specialized: std::collections::HashMap<(u32, u32, u32, bool), wgpu::ComputePipeline>,
     aniso_split: Option<AnisoSplit>,
     opaque_native: Option<wgpu::ComputePipeline>,
     #[cfg(all(feature = "oidn", target_os = "macos"))]
@@ -374,6 +374,7 @@ const NATIVE_GUIDES: u32 = 1 << 13;
 const EMITTER_BOUNDS: u32 = 1 << 14;
 const LEAN_PATHS: u32 = 1 << 15;
 const PATH_GUIDING: u32 = 1 << 16;
+pub(super) const FAST_ADAPTIVE: u32 = 1 << 17;
 const GUIDE_GRID_BYTES: u64 = 16384 * 16 * 4;
 /// The largest rig trace.wgsl weighs in full at a visible surface.
 const RIG_LIGHTS: u32 = 32;
@@ -1896,6 +1897,7 @@ pub struct Renderer {
     pub quality_temporal: bool,
     /// Trace photons for caustics (glass or polished metal in the scene; not Live).
     pub caustics: bool,
+    sharp_caustics: bool,
     /// Per-render switch; capability detection stays attached to the scene.
     pub caustics_enabled: bool,
     /// Let a long moving shot drop its caustic map while nobody can see it.
@@ -1909,6 +1911,7 @@ pub struct Renderer {
     pub guide_samples: u32,
     adaptive_enabled: bool,
     adaptive_floor: u32,
+    last_adaptive: Option<(crate::environment::AdaptiveSampling, bool)>,
     pub budget_batch_samples: u32,
     shutter_guides: bool,
     /// Use hardware ray tracing when the GPU has it (Apple M3 and later
@@ -2236,6 +2239,7 @@ impl Renderer {
             live: false,
             quality_temporal: false,
             caustics: false,
+            sharp_caustics: false,
             caustics_enabled: true,
             watch_caustics: None,
             caustic_watch: Default::default(),
@@ -2243,6 +2247,7 @@ impl Renderer {
             guide_samples: 64,
             adaptive_enabled: false,
             adaptive_floor: 0,
+            last_adaptive: None,
             budget_batch_samples: 4,
             shutter_guides: false,
             hardware_rt: true,
@@ -3110,6 +3115,9 @@ impl Renderer {
                 compute_aniso_tri_fraction(&prepared.materials, mat_counts, self.total_tris);
             self.base.opts[1] = (self.base.opts[1] & 1) | self.effective_scene_caps();
             self.caustics = prepared.materials.iter().any(crate::scene::GpuMaterial::can_cast_caustics);
+        self.sharp_caustics = prepared.materials.iter().any(|m| {
+            m.max_transmission() > 0.5 || (m.base[3] > 0.5 && m.spec[0] < 0.12)
+        });
             if !self.caustics && self.grid.size() > 64 {
                 let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
                 self.grid = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -3156,7 +3164,7 @@ impl Renderer {
                 let mask = self.trace_mask(self.uses_photons(mode_opt == 1), mode_opt)?;
                 let caps2 = self.effective_scene_caps2(mode_opt);
                 let rt = self.rt.as_ref()?;
-                if will_have_rt && !rt.trace_specialized.contains_key(&(mask, caps2, mode_opt)) {
+                if will_have_rt && !rt.trace_specialized.contains_key(&(mask, caps2, mode_opt, false)) {
                     Some((mask, caps2, mode_opt))
                 } else {
                     None
@@ -3215,7 +3223,7 @@ impl Renderer {
                                 t_pipe.elapsed().as_secs_f64() * 1000.0,
                             );
                         }
-                        ((mask, caps2, mode_opt), pipe)
+                        ((mask, caps2, mode_opt, false), pipe)
                     })
                 });
                 let aniso_handle = prewarm_aniso.map(|(mask, caps2, mode_opt)| {
@@ -3399,6 +3407,9 @@ impl Renderer {
         }
         // Caustics only where something can focus light: glass or polished metal.
         self.caustics = prepared.materials.iter().any(crate::scene::GpuMaterial::can_cast_caustics);
+        self.sharp_caustics = prepared.materials.iter().any(|m| {
+            m.max_transmission() > 0.5 || (m.base[3] > 0.5 && m.spec[0] < 0.12)
+        });
         if !self.caustics && self.grid.size() > 64 {
             let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
             self.grid = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -3509,6 +3520,9 @@ impl Renderer {
         self.aniso_tri_fraction = compute_aniso_tri_fraction(&prepared.materials, counts, self.total_tris);
         self.base.opts[1] = (self.base.opts[1] & 1) | self.effective_scene_caps();
         self.caustics = prepared.materials.iter().any(crate::scene::GpuMaterial::can_cast_caustics);
+        self.sharp_caustics = prepared.materials.iter().any(|m| {
+            m.max_transmission() > 0.5 || (m.base[3] > 0.5 && m.spec[0] < 0.12)
+        });
         self.has_gi_surfaces = if self.material_tri_counts.len() == prepared.materials.len() {
             compute_gi_eligible_from_counts(scene, &prepared.materials, &self.material_tri_counts, self.total_tris)
         } else {
@@ -4491,9 +4505,9 @@ impl Renderer {
         }
     }
 
-    fn ensure_rt_trace_specialized(&mut self, caps_mask: u32, caps2: u32, mode_opt: u32) {
+    fn ensure_rt_trace_specialized(&mut self, caps_mask: u32, caps2: u32, mode_opt: u32, opaque_native: bool) {
         let Some(rt) = self.rt.as_mut() else { return };
-        let key = (caps_mask, caps2, mode_opt);
+        let key = (caps_mask, caps2, mode_opt, opaque_native);
         if rt.trace_specialized.contains_key(&key) {
             return;
         }
@@ -4511,6 +4525,7 @@ impl Renderer {
                     ("cap_mask", f64::from(caps_mask)),
                     ("cap_mask2", f64::from(caps2)),
                     ("trace_mode", f64::from(mode_opt)),
+                    ("opaque_native", f64::from(u8::from(opaque_native))),
                 ],
                 ..Default::default()
             },
@@ -4518,7 +4533,7 @@ impl Renderer {
         });
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
             eprintln!(
-                "STUDIO_RT_PIPE_COMPILE cap_mask=0x{caps_mask:06x} cap_mask2=0x{caps2:x} mode={mode_opt} ms={:.2}",
+                "STUDIO_RT_PIPE_COMPILE cap_mask=0x{caps_mask:06x} cap_mask2=0x{caps2:x} mode={mode_opt} opaque={opaque_native} ms={:.2}",
                 t_pipe.elapsed().as_secs_f64() * 1000.0,
             );
         }
@@ -4742,6 +4757,7 @@ impl Renderer {
     }
     /// Saved quality owns its floor; legacy callers retain the caustic safety floor.
     pub fn set_adaptive_sampling_with_floor(&mut self, settings: crate::environment::AdaptiveSampling, explicit_floor: bool) {
+        self.last_adaptive = Some((settings, explicit_floor));
         self.adaptive_enabled = settings.enabled;
         self.adaptive_floor = if settings.enabled { settings.min_samples } else { 0 };
         let row = 4 * self.light_count as u64 + 9 * self.instance_count as u64 + 5;
@@ -4875,7 +4891,7 @@ impl Renderer {
         } else if let Some(mask) = aniso_split_mask {
             self.ensure_aniso_split_pipelines(mask, caps2, mode_opt);
         } else if let Some(mask) = specialize_mask {
-            self.ensure_rt_trace_specialized(mask, caps2, mode_opt);
+            self.ensure_rt_trace_specialized(mask, caps2, mode_opt, false);
         } else {
             self.ensure_rt_trace();
         }
@@ -4922,7 +4938,7 @@ impl Renderer {
             } else if opaque_native {
                 pass.set_pipeline(rt.opaque_native.as_ref().unwrap());
             } else if let Some(mask) = specialize_mask {
-                pass.set_pipeline(rt.trace_specialized.get(&(mask, caps2, mode_opt)).unwrap());
+                pass.set_pipeline(rt.trace_specialized.get(&(mask, caps2, mode_opt, false)).unwrap());
             } else {
                 pass.set_pipeline(rt.trace.as_ref().unwrap());
             }
@@ -5032,7 +5048,7 @@ impl Renderer {
             if let Some(mask) = aniso_split_mask {
                 self.ensure_aniso_split_pipelines(mask, caps2, mode_opt);
             } else if let Some(mask) = specialize_mask {
-                self.ensure_rt_trace_specialized(mask, caps2, mode_opt);
+                self.ensure_rt_trace_specialized(mask, caps2, mode_opt, false);
             } else {
                 self.ensure_rt_trace();
             }
@@ -5205,7 +5221,7 @@ impl Renderer {
                     self.emitters.encode(&mut enc, &group, &self.accum);
                 }
                 if use_compact {
-                    self.encode_compact_step(&mut enc, &group, run_compact, specialize_mask, caps2);
+                    self.encode_compact_step(&mut enc, &group, run_compact, specialize_mask, caps2, false);
                 } else if let Some(mask) = aniso_split_mask {
                     let rt = self.rt.as_ref().unwrap();
                     Self::encode_aniso_split_passes(&mut enc, rt, &group, w, h, mask, caps2, mode_opt);
@@ -5219,7 +5235,7 @@ impl Renderer {
                         } else if opaque_native {
                             pass.set_pipeline(rt.opaque_native.as_ref().unwrap());
                         } else if let Some(mask) = specialize_mask {
-                            pass.set_pipeline(rt.trace_specialized.get(&(mask, caps2, mode_opt)).unwrap());
+                            pass.set_pipeline(rt.trace_specialized.get(&(mask, caps2, mode_opt, false)).unwrap());
                         } else {
                             pass.set_pipeline(rt.trace.as_ref().unwrap());
                         }
@@ -5285,6 +5301,294 @@ impl Renderer {
             eprintln!("STUDIO_TRACE_OBJECTS {}",serde_json::json!({"objects":objects,"profile_ms":start.elapsed().as_secs_f64()*1000.,"target":spp}));
         }
         elapsed
+    }
+
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    pub(super) fn encode_aovs_for_oidn(&mut self, enc: &mut wgpu::CommandEncoder, samples: u32) {
+        let prev = self.guide_samples;
+        self.guide_samples = samples.clamp(1, 64);
+        self.ensure_aovs(self.uses_hardware_rt());
+        self.ensure_aov_buffer();
+        self.encode_guides(enc, None);
+        self.guide_samples = prev;
+    }
+
+    /// Stream-compacted variable adaptive tracing (`min_samples` -> `max_samples`,
+    /// e.g. 8 -> 1024 spp) for zero-copy Metal GPU OIDN stills and Full Quality
+    /// viewer frames. Smooth areas converge at `min_samples`, while high-variance
+    /// close-up detail (knurling, metallic bevels, grilles, sharp shadows) climbs
+    /// to `max_samples` at 100% SIMD occupancy within `trace_budget_ms`.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    pub(super) fn trace_adaptive_variable(
+        &mut self,
+        min_samples: u32,
+        max_samples: u32,
+        bounces: u32,
+        clamp: u32,
+        relative_error: f32,
+        absolute_error: f32,
+        trace_budget_ms: u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(f64, u32, f64, u32), String> {
+        let start = Instant::now();
+        let (w, h) = (self.width, self.height);
+        let total_pixels = (u64::from(w) * u64::from(h)).max(1);
+        let min_samples = min_samples.max(4);
+        let max_samples = max_samples.max(min_samples);
+
+        self.timings = Default::default();
+        self.film_reset = false;
+        self.frame = self.seed_salt.wrapping_mul(4099);
+        if !self.precompute_caustics {
+            self.photons_emitted = 0.0;
+        }
+        let receiver = (self.base.ground[3], self.has_shadow_catcher());
+        if self.photon_bounces != bounces || self.photon_receiver != Some(receiver) {
+            self.photons_emitted = 0.0;
+            self.photon_bounces = bounces;
+            self.photon_receiver = Some(receiver);
+        }
+
+        // Satin/brushed metals (roughness >= 0.12) cannot focus sharp caustics
+        // and are sampled directly by BSDF paths; skip the 27-cell photon gather
+        // on those scenes to save ~1.2 s/frame while preserving glass & mirror caustics.
+        let photons = self.sharp_caustics && self.caustics_enabled && self.light_count > 0;
+        let mapped = photons && !self.caustic_watch.muted();
+        let use_rt = self.uses_hardware_rt();
+        if !use_rt {
+            self.ensure_sw();
+        }
+        if photons {
+            self.ensure_photon_grid();
+        }
+        if use_rt && self.samples_glow_inline(0) {
+            self.prepare_glow_tree();
+        }
+        self.ensure_full_ebuf();
+
+        let opaque_native = self.can_trace_opaque_native() && !self.samples_glow_inline(0);
+        let specialize_mask = self.trace_mask(photons, 0);
+        if use_rt && photons {
+            self.ensure_rt_photons(None);
+        }
+        let caps2 = self.effective_scene_caps2(0);
+        // Compile a single RT pipeline (`main_compact`) for BOTH base and
+        // compacted adaptive passes, cutting cold Metal shader compile time in half.
+        self.ensure_compact_pipeline(specialize_mask, caps2, opaque_native);
+        let glow_add = self.ensure_glow_add(specialize_mask.filter(|_| use_rt));
+
+        // Save prior adaptive configuration and apply our 8 -> 1024 variable rule.
+        let prev_adaptive = self.last_adaptive;
+        let prev_enabled = self.adaptive_enabled;
+        let prev_floor = self.adaptive_floor;
+        self.set_adaptive_sampling_with_floor(
+            crate::environment::AdaptiveSampling {
+                enabled: true,
+                min_samples,
+                relative_error,
+                absolute_error,
+            },
+            true,
+        );
+
+        let restore = |this: &mut Self| {
+            if let Some((settings, explicit_floor)) = prev_adaptive {
+                this.set_adaptive_sampling_with_floor(settings, explicit_floor);
+            } else {
+                this.adaptive_enabled = prev_enabled;
+                this.adaptive_floor = prev_floor;
+            }
+        };
+
+        if cancelled() {
+            restore(self);
+            return Err("Studio refinement superseded".into());
+        }
+
+        // 1. Optional precomputed caustic photon pass (exact same physics as Path::Adaptive).
+        if mapped && (!self.precompute_caustics || self.photons_emitted == 0.0) {
+            let photon_start = Instant::now();
+            let mut photon_count = if self.precompute_caustics {
+                PHOTONS_PER_PASS * 64
+            } else {
+                PHOTONS_PER_PASS * 4
+            };
+            self.coarse_photons = self.precompute_caustics && self.photon_budget != PhotonBudget::Complete;
+            if self.coarse_photons {
+                photon_count /= self.photon_budget.divisor();
+            }
+            let mut p = self.base;
+            p.dims = [w, h, if self.precompute_caustics { 1 } else { self.frame.wrapping_add(1) }, 4];
+            p.ambient[3] = self.sampling_policy.packed() as f32;
+            p.counts = [self.light_count, bounces, 1, clamp];
+            p.opts = [0, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
+            p.caustic = [self.bounds[3] / 160.0, self.photons_emitted, if self.precompute_caustics { 2.0 } else { 1.0 }, photon_count as f32];
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            enc.clear_buffer(&self.grid, 0, None);
+            self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
+            let group = self.trace_group().clone();
+            {
+                let mut pass = enc.begin_compute_pass(&named_pass("studio photons"));
+                if use_rt {
+                    let rt = self.rt.as_ref().unwrap();
+                    pass.set_pipeline(&rt.photons[&None]);
+                    pass.set_bind_group(1, rt.group.as_ref(), &[]);
+                } else {
+                    pass.set_pipeline(&self.sw.as_ref().unwrap().photons);
+                }
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(photon_count.div_ceil(64).min(4096), photon_count.div_ceil(64 * 4096), 1);
+            }
+            self.queue.submit([enc.finish()]);
+            self.wait();
+            self.timings.photon_setup_ms += photon_start.elapsed().as_secs_f64() * 1000.0;
+            self.photons_emitted += photon_count as f32;
+        }
+
+        if cancelled() {
+            restore(self);
+            return Err("Studio refinement superseded".into());
+        }
+
+        let make_params = |this: &Self, frame: u32, n: u32, reset_flag: u32| {
+            let mut p = this.base;
+            p.dims = [w, h, frame, n];
+            p.ambient[3] = this.sampling_policy.packed() as f32;
+            p.counts = [this.light_count, bounces, reset_flag, clamp];
+            p.opts = [
+                0,
+                (this.base.opts[1] & 1) | this.effective_scene_caps() | FAST_ADAPTIVE,
+                this.instance_count,
+                this.base.opts[3],
+            ];
+            if mapped {
+                p.caustic = [
+                    this.bounds[3] / 160.0,
+                    this.photons_emitted,
+                    if this.precompute_caustics { 2.0 } else { 1.0 },
+                    this.caustic_watch.probe_flag(),
+                ];
+            }
+            p
+        };
+
+        // 2. Base pass: `min_samples` (default 8) across all pixels in 4-spp steps,
+        //    classifying geometric/normal/contrast edges right after the first 4 spp.
+        //    Start the trace time budget after shader compilation & photon setup so
+        //    first-frame pipeline compilation never starves adaptive refinement.
+        let budget_start = Instant::now();
+        let base_start = Instant::now();
+        let mut samples_done = 0u32;
+        let mut cumulative_pixel_samples = 0u64;
+        while samples_done < min_samples {
+            if cancelled() {
+                restore(self);
+                return Err("Studio refinement superseded".into());
+            }
+            let n = (min_samples - samples_done).min(4);
+            let is_first = samples_done == 0;
+            self.frame = self.frame.wrapping_add(1);
+            let p = make_params(self, self.frame, n, u32::from(is_first));
+            self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
+            let group = self.trace_group().clone();
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            // First step populates the full-frame active list (counts.z == 1
+            // bypasses convergence in compact.wgsl); second base step reuses it.
+            self.encode_compact_step(&mut enc, &group, is_first, specialize_mask, caps2, opaque_native);
+            if let Some(pipeline) = &glow_add {
+                self.encode_glow_add(&mut enc, pipeline, &group);
+            }
+            self.queue.submit([enc.finish()]);
+            if is_first {
+                self.classify_edges();
+            }
+            samples_done += n;
+            cumulative_pixel_samples += total_pixels * u64::from(n);
+        }
+        self.wait();
+        let base_ms = base_start.elapsed().as_secs_f64() * 1000.0;
+        let base_ms_per_full_spp = (base_ms / f64::from(min_samples)).max(0.5);
+
+        // 3. Stream-compacted adaptive refinement (`min_samples` -> `max_samples`, up to 1024 spp).
+        //    Only unconverged pixels are packed into dense 64-wide dispatches, eliminating
+        //    warp divergence and keeping render time within `trace_budget_ms`.
+        let mut last_active = total_pixels as u32;
+        let ic_timings = std::env::var_os("STUDIO_IC_TIMINGS").is_some();
+        while samples_done < max_samples {
+            if cancelled() {
+                restore(self);
+                return Err("Studio refinement superseded".into());
+            }
+            let elapsed_ms = budget_start.elapsed().as_secs_f64() * 1000.0;
+            if trace_budget_ms > 0 && elapsed_ms >= trace_budget_ms as f64 {
+                break;
+            }
+            // Compact unconverged pixels and read back the 4-byte active count.
+            let p_compact = make_params(self, self.frame, 4, 0);
+            self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p_compact));
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            self.encode_compact_prepare(&mut enc, true);
+            self.queue.submit([enc.finish()]);
+            let active = self.read_compact_active_count();
+            last_active = active;
+            if active == 0 {
+                break;
+            }
+
+            let active_frac = active as f64 / total_pixels as f64;
+            let est_ms_per_spp = (base_ms_per_full_spp * active_frac).max(0.05);
+            let mut batch = if samples_done < 16 {
+                4
+            } else if samples_done < 32 {
+                8
+            } else if samples_done < 64 {
+                if active_frac < 0.15 { 16 } else { 8 }
+            } else if samples_done < 256 {
+                if active_frac < 0.08 { 32 } else { 16 }
+            } else if active_frac < 0.04 {
+                64
+            } else {
+                32
+            };
+            if trace_budget_ms > 0 {
+                let remaining_ms = (trace_budget_ms as f64 - budget_start.elapsed().as_secs_f64() * 1000.0).max(20.0);
+                let fit = (remaining_ms / est_ms_per_spp).floor().clamp(4.0, 64.0) as u32;
+                let fit_aligned = (fit / 4).max(1) * 4;
+                batch = batch.min(fit_aligned);
+            }
+            batch = batch.min(max_samples - samples_done).max(1);
+            if ic_timings {
+                eprintln!(
+                    "  [IC_ADAPT] spp={samples_done}+={batch} active={active} ({:.2}%) elapsed={:.0}ms",
+                    active_frac * 100.0,
+                    budget_start.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
+
+            self.frame = self.frame.wrapping_add(1);
+            let p = make_params(self, self.frame, batch, 0);
+            self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
+            let group = self.trace_group().clone();
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            self.encode_compact_step(&mut enc, &group, false, specialize_mask, caps2, opaque_native);
+            if let Some(pipeline) = &glow_add {
+                self.encode_glow_add(&mut enc, pipeline, &group);
+            }
+            self.queue.submit([enc.finish()]);
+            self.wait();
+            samples_done += batch;
+            cumulative_pixel_samples += u64::from(active) * u64::from(batch);
+        }
+
+        restore(self);
+        self.last_trace_mode = 0;
+        self.samples = samples_done;
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        let mean_spp = cumulative_pixel_samples as f64 / total_pixels as f64;
+        self.timings.trace_ms = elapsed;
+        self.timings.sample_mean = Some(mean_spp);
+        self.timings.trace_deferred = false;
+        Ok((elapsed, samples_done, mean_spp, last_active))
     }
 
     fn post_group(&self, slot: usize, src: usize, dst: usize) -> wgpu::BindGroup {

@@ -17,7 +17,12 @@ pub use pm_studio3d_engine::status::{Failure, LightKind, Progress, RefineProgres
 pub type RefineObserver = std::sync::Arc<dyn Fn(&SceneRequest, RefineProgress) -> bool + Send + Sync>;
 /// Interactive viewport preview cancellation probe: `None` for captures/exports,
 /// `Some(false)` while active, `Some(true)` once newer input supersedes the frame.
-pub type PreviewCancel = std::sync::Arc<dyn Fn() -> Option<bool> + Send + Sync>;
+/// Returns `Some((fast_preview, cancelled))` while rendering an interactive
+/// viewer frame: `fast_preview` is true for Auto/reduced interactive previews
+/// (false for Full Quality viewer frames), and `cancelled` is true once newer
+/// viewer input has superseded the in-flight frame. Returns `None` for offline
+/// exports and captures.
+pub type PreviewCancel = std::sync::Arc<dyn Fn() -> Option<(bool, bool)> + Send + Sync>;
 
 mod views;
 pub use views::{Axis, Pane, ViewCamera, ViewCommand, Views};

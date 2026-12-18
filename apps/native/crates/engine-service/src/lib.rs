@@ -2680,6 +2680,7 @@ struct Work {
     spec: FrameSpec,
     keep_playback_loop: bool,
     studio_preview: studio::Preview,
+    studio_full_quality: bool,
     studio_view: studio::ViewCamera,
     camera_motion: bool,
     focus_group: Option<String>,
@@ -3043,11 +3044,11 @@ impl Drop for LoopPool {
 fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc::Receiver<()>) {
     // A stable observer survives cached sources; its work identity changes per frame.
     let mut studio_render_id = 0u64;
-    let progress_work = Arc::new(Mutex::new(None::<(u64, Stamp, bool)>));
+    let progress_work = Arc::new(Mutex::new(None::<(u64, Stamp, bool, bool)>));
     let progress_context = progress_work.clone();
     let weak = Arc::downgrade(&shared);
     engine.studio_progress = Some(Arc::new(move |_request, progress| {
-        let Some((id, stamp, _)) = *progress_context.lock().unwrap() else { return true; };
+        let Some((id, stamp, _, _)) = *progress_context.lock().unwrap() else { return true; };
         let Some(shared) = weak.upgrade() else { return false; };
         let mut state = shared.state.lock().unwrap();
         if state.stop || state.halted.is_some() { return false; }
@@ -3063,17 +3064,17 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
     let cancel_context = progress_work.clone();
     let cancel_weak = Arc::downgrade(&shared);
     engine.studio_cancel = Some(Arc::new(move || {
-        let Some((id, stamp, is_preview)) = *cancel_context.lock().unwrap() else { return None; };
-        if !is_preview {
+        let Some((id, stamp, can_cancel, fast_preview)) = *cancel_context.lock().unwrap() else { return None; };
+        if !can_cancel {
             return None;
         }
-        let Some(shared) = cancel_weak.upgrade() else { return Some(true); };
+        let Some(shared) = cancel_weak.upgrade() else { return Some((fast_preview, true)); };
         let state = shared.state.lock().unwrap();
         if state.stop || state.halted.is_some() {
-            return Some(true);
+            return Some((fast_preview, true));
         }
-        let Some(v) = state.views.get(&id) else { return Some(true); };
-        Some(v.stamp != stamp || !v.commands.is_empty())
+        let Some(v) = state.views.get(&id) else { return Some((fast_preview, true)); };
+        Some((fast_preview, v.stamp != stamp || !v.commands.is_empty()))
     }));
     engine.set_waker(Some(shared.wake.clone()));
     engine.disk = Some(shared.disk.clone());
@@ -4411,7 +4412,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     settled,
                 },
                 keep_playback_loop,
-                studio_preview: if capture || full_studio {
+                studio_preview: if capture || (full_studio && !camera_motion && moment == Moment::Paused && !playing) {
                     studio::Preview::Final
                 } else if warm_grid.is_some() {
                     // The first transient frame primes the interactive scaler
@@ -4426,6 +4427,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 } else {
                     v.studio_preview
                 },
+                studio_full_quality: v.quality == Quality::Full || v.studio_preview == studio::Preview::Final,
                 studio_view: if capture { studio::ViewCamera::Active } else { v.studio_view.clone() },
                 camera_motion: !capture && v.camera_rest_at.is_some(),
                 focus_group: if capture { None } else { v.focus_group.clone() },
@@ -4568,6 +4570,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             spec,
             keep_playback_loop,
             studio_preview,
+            studio_full_quality,
             studio_view,
             camera_motion,
             focus_group,
@@ -4750,7 +4753,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             }
             let picture_only = trace_pictures && spec.moment == Moment::Playing && !capture;
             // Whose frame a 3D refinement's progress and preview cancellation belong to.
-            *progress_work.lock().unwrap() = Some((id, stamp, !capture));
+            // Full Quality viewer frames stay cancellable if the user moves, but run
+            // the full native adaptive Metal OIDN path instead of fast MetalFX preview.
+            *progress_work.lock().unwrap() = Some((id, stamp, !capture, !capture && !studio_full_quality));
             let result = if !drag_commit && interrupted() {
                 Err(pm_render::RenderError::Abandoned.into())
             } else {

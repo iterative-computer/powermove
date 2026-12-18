@@ -38,6 +38,7 @@ fn world_row(i: u32) -> vec4f { return sdata[world_base() + i]; }
 fn film_data() -> bool { return arrayLength(&ebuf) >= 2u * P.dims.x * P.dims.y + 256u; }
 
 fn is_converged(idx: u32) -> bool {
+  if (P.counts.z != 0u) { return false; }
   let w = P.dims.x;
   let h = P.dims.y;
   if (!world_on()) { return false; }
@@ -45,12 +46,23 @@ fn is_converged(idx: u32) -> bool {
   let a = accum[idx];
   var minimum = max(settings.y, select(0., 512., settings.x < 1.5 && P.caustic.z > .5 && P.caustic.z < 1.5));
   let full_film = film_data();
+  let fast_adaptive = (P.opts.y & 131072u) != 0u;
   var observations = 0u;
+  var is_edge = false;
   if (full_film) {
-    observations = u32(ebuf[w * h + idx].w) >> 1u;
-    minimum = max(minimum, f32(observations));
+    let flags = u32(ebuf[w * h + idx].w);
+    observations = flags >> 1u;
+    is_edge = (flags & 1u) != 0u;
+    if (!fast_adaptive) {
+      minimum = max(minimum, f32(observations));
+    }
   }
-  if (full_film && (u32(ebuf[w * h + idx].w) & 1u) != 0u) {
+  let detail = fast_adaptive && (is_edge || observations >= 16u);
+  if (fast_adaptive) {
+    if (detail) {
+      minimum = max(minimum, max(settings.y * 2., 16.));
+    }
+  } else if (is_edge) {
     let edge = u32(P.ambient.w) & 15u;
     minimum = max(minimum, settings.y * f32(select(4u, edge, edge > 0u)));
   }
@@ -58,17 +70,31 @@ fn is_converged(idx: u32) -> bool {
     let mean_rgb = (a.xyz + ebuf[idx].xyz + bgsum[idx].xyz) / a.w;
     let mean = dot(mean_rgb, vec3f(0.2126, 0.7152, 0.0722));
     let variance = max(0., (ebuf[idx].w - a.w * mean * mean) / max(a.w - 1., 1.));
-    let relative = select(settings.z, min(settings.z, .06), observations == 32u);
+    var relative = select(settings.z, min(settings.z, .06), observations == 32u);
+    var abs_err = settings.w;
+    if (fast_adaptive) {
+      if (detail) {
+        // Tight convergence on edges, micro-bevels, knurling, and glossy metal
+        // so close-up detail climbs from 16 -> 1024 spp at 100% SIMD occupancy.
+        relative = settings.z * 0.28;
+        abs_err = settings.w * 0.25;
+      } else {
+        // Smooth diffuse interiors (no geometry/normal/contrast edge and matte)
+        // denoise cleanly via OIDN cleanAux=true right at min_samples (8 spp).
+        relative = max(settings.z * 3.0, 0.28);
+        abs_err = max(settings.w * 2.5, 0.025);
+      }
+    }
     let error = sqrt(variance / a.w);
-    let limit = max(settings.w, abs(mean) * relative);
+    let limit = max(abs_err, abs(mean) * relative);
     var quiet = error < limit;
-    if (full_film) {
+    if (full_film && (!fast_adaptive || detail)) {
       let rgb_variance = max(vec3f(0.), (ebuf[w * h + idx].xyz - a.w * mean_rgb * mean_rgb) / max(a.w - 1., 1.));
       let rgb_error = sqrt(rgb_variance / a.w);
       if ((u32(P.ambient.w) & (1u << 22u)) != 0u) {
         quiet = quiet && all(rgb_error * vec3f(.2126, .7152, .0722) < vec3f(limit));
       } else {
-        quiet = quiet && all(rgb_error < max(vec3f(settings.w), abs(mean_rgb) * settings.z));
+        quiet = quiet && all(rgb_error < max(vec3f(abs_err), abs(mean_rgb) * relative));
       }
     }
     return quiet;

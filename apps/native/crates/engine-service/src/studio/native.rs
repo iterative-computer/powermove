@@ -986,10 +986,10 @@ impl SceneSource for DocumentSource {
         self.refine_observer.as_ref().is_none_or(|f| f(request,progress))
     }
     fn is_interactive_preview(&self) -> bool {
-        self.preview_cancel.as_ref().is_some_and(|f| f().is_some())
+        self.preview_cancel.as_ref().is_some_and(|f| matches!(f(), Some((true, _))))
     }
     fn preview_cancelled(&self, _request: &SceneRequest) -> bool {
-        self.preview_cancel.as_ref().is_some_and(|f| f() == Some(true))
+        self.preview_cancel.as_ref().is_some_and(|f| matches!(f(), Some((_, true))))
     }
     fn layer_failures(
         &self,

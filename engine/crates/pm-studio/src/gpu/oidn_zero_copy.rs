@@ -111,6 +111,103 @@ struct Pack {
     backdrop: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct AdaptivePrepare {
+    dims: [u32; 4],
+    backdrop: [f32; 4],
+    exposure: [f32; 4],
+}
+
+const OIDN_ADAPTIVE_PREPARE_WGSL: &str = r#"
+struct AdaptivePrepare {
+  dims: vec4u,
+  backdrop: vec4f,
+  exposure: vec4f,
+}
+@group(0) @binding(0) var<uniform> Q: AdaptivePrepare;
+@group(0) @binding(1) var<storage, read_write> accum: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> bgsum: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> gbuf: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> ebuf: array<vec4f>;
+@group(0) @binding(5) var<storage, read> aov: array<vec4f>;
+
+fn decode_srgb(c: vec3f) -> vec3f {
+  return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
+}
+
+fn inv_neutral(y0: vec3f) -> vec3f {
+  let y = max(y0, vec3f(0.0));
+  let np_raw = max(y.x, max(y.y, y.z));
+  let np = min(np_raw, 0.975);
+  let y_clamped = y * (np / max(np_raw, 1e-6));
+  var c1 = y_clamped;
+  if (np >= 0.76) {
+    let peak = 0.52 + 0.0576 / max(1.0 - np, 1e-4);
+    let d = 1.0 - 1.0 / (0.15 * (peak - np) + 1.0);
+    c1 = max(vec3f(0.0), (y_clamped - vec3f(np) * d) / max(1.0 - d, 1e-5)) * (peak / np);
+  }
+  if (np_raw > 0.975) {
+    c1 += vec3f((np_raw - 0.975) * 80.0);
+  }
+  let m1 = min(c1.x, min(c1.y, c1.z));
+  let x = select(m1 + 0.04, sqrt(max(m1, 0.0) / 6.25), m1 < 0.04);
+  return c1 + vec3f(x - m1);
+}
+
+fn safe_normalize(v: vec3f) -> vec3f {
+  let s = max(max(abs(v.x), abs(v.y)), abs(v.z));
+  if (any(v != v) || s == 0.0 || s > 1e30) { return vec3f(0.0); }
+  return normalize(v / s);
+}
+
+@compute @workgroup_size(8, 8)
+fn prepare_adaptive(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let idx = g.y * Q.dims.x + g.x;
+  let a = accum[idx];
+  let b = bgsum[idx];
+  let e = ebuf[idx];
+  let n = max(a.w, 1.0);
+  let inv_n = 1.0 / n;
+  let nbg = b.w;
+  let coverage = clamp((n - nbg) * inv_n, 0.0, 1.0);
+  let scene_lin = a.xyz * inv_n * Q.exposure.x;
+  let emit_lin = e.xyz * inv_n * Q.exposure.x;
+  if (Q.backdrop.w >= 0.5) {
+    var shade = 1.0;
+    if (nbg > 0.0) {
+      shade = dot(b.xyz / nbg, vec3f(1.0)) / max(dot(Q.backdrop.xyz, vec3f(1.0)), 1e-6);
+      if (nbg == a.w) {
+        let rec = gbuf[idx];
+        if (rec.w == -2.0 && rec.y > 0.0) {
+          shade = rec.x / rec.y;
+        }
+      }
+    }
+    let bg_target = decode_srgb(clamp(Q.backdrop.xyz * min(shade, 1.0), vec3f(0.0), vec3f(1.0)));
+    let hdr = scene_lin + inv_neutral(bg_target) * (1.0 - coverage);
+    accum[idx] = vec4f(clamp(hdr, vec3f(0.0), vec3f(60000.0)), 1.0);
+    ebuf[idx] = vec4f(emit_lin, 1.0);
+  } else {
+    accum[idx] = vec4f(clamp(scene_lin, vec3f(0.0), vec3f(60000.0)), coverage);
+    ebuf[idx] = vec4f(emit_lin, coverage);
+  }
+  if (Q.dims.z != 0u) {
+    let ga = aov[2u * idx];
+    let gn = aov[2u * idx + 1u];
+    var alb = ga.xyz;
+    var nrm = gn.xyz;
+    if (ga.w < 0.001 && Q.backdrop.w >= 0.5) {
+      alb = decode_srgb(Q.backdrop.xyz);
+      nrm = vec3f(0.0, 1.0, 0.0);
+    }
+    bgsum[idx] = vec4f(clamp(alb, vec3f(0.0), vec3f(1.0)), 0.0);
+    gbuf[idx] = vec4f(safe_normalize(nrm), 0.0);
+  }
+}
+"#;
+
 fn cname(s: &str) -> CString {
     CString::new(s).unwrap()
 }
@@ -131,6 +228,9 @@ pub(super) struct ZeroCopyOidn {
     bound_clean_aux: Option<bool>,
     horizontal: wgpu::ComputePipeline,
     pack: wgpu::ComputePipeline,
+    prepare: wgpu::ComputePipeline,
+    prepare_layout: wgpu::BindGroupLayout,
+    prepare_params: wgpu::Buffer,
     pack_layout: wgpu::BindGroupLayout,
     pack_params: wgpu::Buffer,
     pack_groups: [Option<wgpu::BindGroup>; OIDN_FRAME_RING],
@@ -257,6 +357,40 @@ impl ZeroCopyOidn {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let prepare_layout = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("oidn adaptive prepare layout"),
+            entries: &[
+                uniform(0),
+                storage(1, false),
+                storage(2, false),
+                storage(3, false),
+                storage(4, false),
+                storage(5, true),
+            ],
+        });
+        let prepare_module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("oidn-adaptive-prepare"),
+            source: wgpu::ShaderSource::Wgsl(OIDN_ADAPTIVE_PREPARE_WGSL.into()),
+        });
+        let prepare_pl = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("oidn adaptive prepare layout"),
+            bind_group_layouts: &[Some(&prepare_layout)],
+            immediate_size: 0,
+        });
+        let prepare = r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("oidn-adaptive-prepare"),
+            layout: Some(&prepare_pl),
+            module: &prepare_module,
+            entry_point: Some("prepare_adaptive"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let prepare_params = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("oidn adaptive prepare params"),
+            size: std::mem::size_of::<AdaptivePrepare>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Ok(Self {
             device,
             filter,
@@ -269,6 +403,9 @@ impl ZeroCopyOidn {
             bound_clean_aux: None,
             horizontal,
             pack,
+            prepare,
+            prepare_layout,
+            prepare_params,
             pack_layout,
             pack_params,
             pack_groups: std::array::from_fn(|_| None),
@@ -506,7 +643,7 @@ impl Renderer {
         bounces: u32,
         quality: crate::oidn::Quality,
     ) -> Result<(Vec<u8>, f64), String> {
-        let (bytes, _, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, false, false, None)?;
+        let (bytes, _, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, false, false, false, None)?;
         Ok((bytes, ms))
     }
 
@@ -518,13 +655,12 @@ impl Renderer {
         quality: crate::oidn::Quality,
         flip_y: bool,
     ) -> Result<(wgpu::Texture, f64), String> {
-        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, None)?;
+        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, false, None)?;
         Ok((tex.unwrap(), ms))
     }
 
     /// Interruptible variant of [`Self::render_instant_cycles_texture`] for
-    /// paused viewport previews. Yields between trace completion and OIDN
-    /// neural denoising so new user input never queues a full OIDN pass.
+    /// paused viewport previews and moving video export frames.
     pub fn render_instant_cycles_texture_interruptible(
         &mut self,
         sample_scale: u32,
@@ -533,7 +669,23 @@ impl Renderer {
         flip_y: bool,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<(wgpu::Texture, f64), String> {
-        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, cancelled)?;
+        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, false, cancelled)?;
+        Ok((tex.unwrap(), ms))
+    }
+
+    /// Variable stream-compacted adaptive (8 -> 1024 spp) zero-copy Metal GPU
+    /// OIDN still renderer for Full Quality viewer frames and offline stills.
+    /// Smooth areas stop at 8 spp while high-variance close-up detail climbs up
+    /// to 1024 spp within the same render-time budget.
+    pub fn render_instant_cycles_adaptive_texture_interruptible(
+        &mut self,
+        sample_scale: u32,
+        bounces: u32,
+        quality: crate::oidn::Quality,
+        flip_y: bool,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(wgpu::Texture, f64), String> {
+        let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, true, cancelled)?;
         Ok((tex.unwrap(), ms))
     }
 
@@ -544,6 +696,7 @@ impl Renderer {
         quality: crate::oidn::Quality,
         texture_only: bool,
         flip_y: bool,
+        allow_adaptive: bool,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<(Vec<u8>, Option<wgpu::Texture>, f64), String> {
         let start = Instant::now();
@@ -569,20 +722,49 @@ impl Renderer {
         if cancelled.is_some_and(|c| c()) {
             return Err("Studio refinement superseded".into());
         }
-        // 1. Native-resolution adaptive QMC trace + inline AA guides (opts.x == 3).
+        // 1. Variable stream-compacted adaptive tracing (8 -> 1024 spp) fed into
+        //    zero-copy Metal GPU OIDN. Smooth surfaces converge at 8 spp while
+        //    high-variance detail (knurled metal, bevels, grilles, sharp shadows)
+        //    climbs to 1024 spp within the same render-time budget.
+        let use_guides = self.use_native_guides();
+        let separate_dof_catcher = use_guides && self.base.backdrop[3] > 0.0 && self.backdrop[3] > 0.5;
+        let use_adaptive = allow_adaptive
+            && self.uses_hardware_rt()
+            && !separate_dof_catcher
+            && std::env::var_os("STUDIO_NO_ADAPTIVE_IC").is_none();
         let prev_live = self.live;
         let prev_instant = self.instant_neural;
         let prev_cycles = self.instant_cycles;
-        self.live = false;
-        self.instant_neural = false;
-        self.instant_cycles = true;
         let t_trace = Instant::now();
         let stop = || cancelled.is_some_and(|c| c());
-        self.trace_impl(sample_scale.max(1), bounces, true, 64, 0, 0, &stop, ic_timings || cancelled.is_some(), None);
-        let trace_gpu_ms = t_trace.elapsed().as_secs_f64() * 1000.0;
-        self.live = prev_live;
-        self.instant_neural = prev_instant;
-        self.instant_cycles = prev_cycles;
+        let mut adaptive_stats: Option<(u32, f64, u32)> = None;
+        let trace_gpu_ms = if use_adaptive {
+            self.live = false;
+            self.instant_neural = false;
+            self.instant_cycles = false;
+            let default_budget = 2600u64 * u64::from(sample_scale.clamp(1, 2));
+            let budget_ms = std::env::var("STUDIO_ADAPTIVE_BUDGET_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(default_budget);
+            let res = self.trace_adaptive_variable(8, 1024, bounces, 64, 0.09, 0.010, budget_ms, &stop);
+            self.live = prev_live;
+            self.instant_neural = prev_instant;
+            self.instant_cycles = prev_cycles;
+            let (ms, max_spp, mean_spp, final_active) = res?;
+            adaptive_stats = Some((max_spp, mean_spp, final_active));
+            ms
+        } else {
+            self.live = false;
+            self.instant_neural = false;
+            self.instant_cycles = true;
+            self.trace_impl(sample_scale.max(1), bounces, true, 64, 0, 0, &stop, ic_timings || cancelled.is_some(), None);
+            let ms = t_trace.elapsed().as_secs_f64() * 1000.0;
+            self.live = prev_live;
+            self.instant_neural = prev_instant;
+            self.instant_cycles = prev_cycles;
+            ms
+        };
         if cancelled.is_some_and(|c| c()) {
             return Err("Studio refinement superseded".into());
         }
@@ -592,7 +774,6 @@ impl Renderer {
         // Spend the saved shadow traversal time on the higher-quality
         // denoiser for simple opaque scenes with the native RT pipeline.
         let opaque_native = self.can_trace_opaque_native();
-        let use_guides = self.use_native_guides();
         let q_int = match quality {
             _ if opaque_native && self.base.cam_pos[3] <= 0.0 && self.light_count >= 3 && self.base.opts[1] & 1 == 0 => 6,
             crate::oidn::Quality::Fast => 4,
@@ -604,7 +785,8 @@ impl Renderer {
             self.ensure_packed_buffer();
             self.ensure_readback_buffer();
         }
-        let directional_film = opaque_native
+        let directional_film = !use_adaptive
+            && opaque_native
             && !use_guides
             && self.pixel_filter == crate::film::PixelFilter::default();
         self.oidn_zc.as_mut().unwrap().ensure_bound(
@@ -612,7 +794,43 @@ impl Renderer {
         )?;
 
         let t_guides = Instant::now();
-        if use_guides {
+        if use_adaptive {
+            if !use_guides {
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                self.encode_aovs_for_oidn(&mut enc, 8);
+                self.queue.submit([enc.finish()]);
+            }
+            let prep = AdaptivePrepare {
+                dims: [w, h, u32::from(!use_guides), 0],
+                backdrop: self.backdrop,
+                exposure: [self.exposure, 0.0, 0.0, 0.0],
+            };
+            let zc = self.oidn_zc.as_ref().unwrap();
+            self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&prep));
+            let prep_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("oidn adaptive prepare"),
+                layout: &zc.prepare_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: self.accum.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: self.bgsum.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.gbuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: self.ebuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: self.aov.as_entire_binding() },
+                ],
+            });
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&zc.prepare);
+                pass.set_bind_group(0, &prep_group, &[]);
+                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            }
+            if use_guides {
+                self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 });
+            }
+            self.queue.submit([enc.finish()]);
+        } else if use_guides {
             let mut enc = self.device.create_command_encoder(&Default::default());
             // Only the densest tiles use this ceiling. Keep lower tiers
             // unchanged for flat surfaces, textures and ordinary edges.
@@ -635,17 +853,24 @@ impl Renderer {
         let oidn_gpu_ms = t_oidn.elapsed().as_secs_f64() * 1000.0;
         if ic_timings {
             let gpu_after_oidn = self.allocated_gpu_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0);
-            eprintln!(
-                "  [IC_TIMINGS] opaque={opaque_native} clean_aux={use_guides} q={q_int} trace={trace_gpu_ms:.1}ms guides={guides_gpu_ms:.1}ms oidn={oidn_gpu_ms:.1}ms gpu_mb={:.1}->{gpu_after_oidn:.1}",
-                gpu_before_oidn.unwrap_or(0.0),
-            );
+            if let Some((max_spp, mean_spp, final_active)) = adaptive_stats {
+                eprintln!(
+                    "  [IC_TIMINGS] adaptive=true opaque={opaque_native} clean_aux={use_guides} q={q_int} max_spp={max_spp} mean_spp={mean_spp:.2} final_active={final_active} trace={trace_gpu_ms:.1}ms guides={guides_gpu_ms:.1}ms oidn={oidn_gpu_ms:.1}ms gpu_mb={:.1}->{gpu_after_oidn:.1}",
+                    gpu_before_oidn.unwrap_or(0.0),
+                );
+            } else {
+                eprintln!(
+                    "  [IC_TIMINGS] adaptive=false opaque={opaque_native} clean_aux={use_guides} q={q_int} trace={trace_gpu_ms:.1}ms guides={guides_gpu_ms:.1}ms oidn={oidn_gpu_ms:.1}ms gpu_mb={:.1}->{gpu_after_oidn:.1}",
+                    gpu_before_oidn.unwrap_or(0.0),
+                );
+            }
         }
         let t_pack = Instant::now();
 
         // 4. GPU tone-map + pack into rgba8unorm texture & packed buffer.
         // Radius of the aperture blur at infinity, in pixels. A wide
         // shadow kernel on a nearly focused shot erases contact lines.
-        let (contact_radius, shadow_radius) = if use_guides && self.base.backdrop[3] > 0.0 && self.backdrop[3] > 0.5 {
+        let (contact_radius, shadow_radius) = if !use_adaptive && use_guides && self.base.backdrop[3] > 0.0 && self.backdrop[3] > 0.5 {
             let blur = self.base.cam_pos[3] * h as f32
                 / (2.0 * self.base.cam_up[3] * self.base.cam_fwd[3]).max(1e-6);
             let contact = (blur / 3.0).round().clamp(2.0, 6.0) as u32;
@@ -656,7 +881,7 @@ impl Renderer {
         };
         let pack_params = Pack {
             dims: [w, h, contact_radius, shadow_radius],
-            film_weight: if use_guides { 0.0 } else { self.pixel_filter.neighbour_weight() },
+            film_weight: if use_adaptive || use_guides { 0.0 } else { self.pixel_filter.neighbour_weight() },
             texture_only: u32::from(texture_only),
             flip_y: u32::from(flip_y),
             // 0 = ordinary filter, 1 = directional emitter footprint,

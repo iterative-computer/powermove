@@ -1299,7 +1299,7 @@ fn light_tree_left_probability(index:u32,p:vec3f)->f32 {
 // Every emitter gets one NEE sample, so its MIS density has no selection PMF.
 // Live and large light hierarchies retain the single-light estimator.
 fn indirect_single_light() -> bool {
-  return ((mode() == 2u || mode() == 3u) && P.counts.x > 1u && P.counts.x <= 8u) || gi_single_indirect_light();
+  return ((mode() == 2u || mode() == 3u || (mode() == 0u && (P.opts.y & 131072u) != 0u)) && P.counts.x > 1u && P.counts.x <= 8u) || gi_single_indirect_light();
 }
 // Approximate panel irradiance for both selection and the matching hit
 // density. Keep wide lights whose centres fall below the receiver horizon.
@@ -4637,8 +4637,9 @@ fn path_core(px: vec2f)->Sample {
       specular_observation=select(0.,16.,m.spec.y>.5 && m.spec.z<.05);
       // Finite matte receivers behind glass need enough independent shadow
       // observations. This does not change analytic catchers or MC policy.
-      if(photons_on && (u32(m.policy.y)&8u)==0u && m.base.w<.5 && m.spec.w<.5 && m.spec.y<.5){specular_observation=max(specular_observation,24.);}
+      if((P.opts.y & 131072u) == 0u && photons_on && (u32(m.policy.y)&8u)==0u && m.base.w<.5 && m.spec.w<.5 && m.spec.y<.5){specular_observation=max(specular_observation,24.);}
       if(m.base.w>.5 && m.spec.x<.1){specular_observation=32.;}
+      if((P.opts.y & 131072u) != 0u && m.base.w>.5 && m.spec.x<.45){specular_observation=max(specular_observation,16.);}
       if(m.spec.w*(1.-m.base.w)>.5 && m.spec.x<.2 && !thin_leaf(m)){specular_observation=128.;}
       if (mode() == 2u) {
         hard_pixel_spp = motion_sample_budget(m);
@@ -4858,7 +4859,7 @@ fn path_core(px: vec2f)->Sample {
     }
     // Russian roulette after the third bounce, the second in fast opaque
     // native and GI candidate paths, or the first in neural frames.
-    let rr_start = select(select(3u, 2u, mode() == 3u || gi_fast_rr()), 1u, mode() == 2u);
+    let rr_start = select(select(3u, 2u, mode() == 3u || (mode() == 0u && (P.opts.y & 131072u) != 0u) || gi_fast_rr()), 1u, mode() == 2u);
     // Neural frames mostly decide at the end of this loop, knowing what the
     // next bounce will bring.
     if (b >= rr_start && (mode() != 2u || w.trans > 0. || thin_leaf(m) || m.emit.w > 0.)) {
