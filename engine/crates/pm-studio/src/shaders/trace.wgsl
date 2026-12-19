@@ -2588,10 +2588,6 @@ fn brush_cross_factor(k:f32, ax:vec2f, v:vec2f, l:vec2f) -> f32 {
 // both ordinary light sampling and the matching BSDF-hit estimate.
 struct Reflection { total: vec3f, residual: vec3f }
 var<private> photon_lighting: bool = false;
-fn eval_reflect(m: Material, n: vec3f, v: vec3f, l: vec3f) -> vec3f {
-  let f = reflection_parts(m, n, v, l);
-  return select(f.total, f.residual, photon_lighting);
-}
 
 fn isotropic_multiple_scattering(m: Material, nv: f32, nl: f32) -> vec3f {
   let q = clamp(m.spec.x, 0., 1.) * 15.;
@@ -3256,9 +3252,6 @@ fn sample_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> vec3f {
     value *= transmittance(p - select(vec3f(0.), n * ray_epsilon() * 2., (thin_leaf(m) || is_hair(m)) && dot(n, s.dir) < 0.), s.dir, s.dist);
   }
   return value;
-}
-fn sample_one_light(li:u32,p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit: bool) -> vec3f {
-  return sample_one_light_pmf(li, light_selection_pdf(li, p), p, n, v, m, w, floor_hit);
 }
 fn sample_one_light_pmf(li:u32,sel_pmf:f32,p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit: bool) -> vec3f {
   if (!light_links_surface(li, select(shading.light_group, 0u, floor_hit))) { return vec3f(0.0); }
@@ -4395,9 +4388,6 @@ fn motion_lens_budget(px: vec2f) -> u32 {
   return 1u;
 }
 
-const FIRST_GAIN: f32 = 2.;
-const FIRST_KEEP: f32 = .2;
-const FAR_GAIN: f32 = .5;
 fn path_core(px: vec2f)->Sample {
   near_epsilon = 1e30;
   sampling_lobes=vec2f(1.);
