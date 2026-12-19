@@ -1,5 +1,5 @@
-//! Replays `tests/vectors/eval-vectors.json`, written by
-//! `tests/vectors/generate-eval-vectors.ts` from the TypeScript evaluator.
+//! Replays `tests/vectors/eval-vectors.json`, recorded
+//! from the TypeScript evaluator.
 //!
 //! Numbers must agree within the section 25 evaluation tolerance
 //! (`|a − b| ≤ 1e-9 + 1e-9·|b|`); the test also counts how many are bit
@@ -7,8 +7,6 @@
 //! TypeScript operation order, and channel evaluation has no transcendental
 //! functions). Strings, booleans, `null`, `undefined`, JSON values, and thrown
 //! error kinds must be equal.
-//!
-//! `PM_EVAL_VECTORS=/path/to/vectors.json` replays a larger local set.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -26,10 +24,7 @@ use pm_model::json::{parse, to_canonical_string};
 use pm_model::{Document, JsString, Node, Value};
 
 fn load() -> Value {
-    match std::env::var("PM_EVAL_VECTORS") {
-        Ok(path) => parse(&std::fs::read_to_string(path).expect("read vectors")).expect("parse"),
-        Err(_) => parse(include_str!("vectors/eval-vectors.json")).expect("parse"),
-    }
+    parse(include_str!("vectors/eval-vectors.json")).expect("parse")
 }
 
 fn f(hex: &Value) -> f64 {

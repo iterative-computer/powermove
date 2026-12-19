@@ -2,8 +2,8 @@
 
 Status: **build specs** for the Powermove Native panels. Owner: design lead.
 Governing documents: [language.md](../language.md) (look),
-[tokens.md](../tokens.md) (values), [w1-keymap.md](../../w1-keymap.md) and
-[w1-workflows.md](../../w1-workflows.md) (behaviour).
+[tokens.md](../tokens.md) (values), [w1-keymap.md](../../w1-keymap.md)
+(keys).
 
 A lane builds a panel from its spec **without making design decisions**. If
 a spec is silent or contradicts the code, the lane stops and writes

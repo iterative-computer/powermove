@@ -145,8 +145,8 @@ level 2 uses its CoreText smoothing fit. Unsupported Canvas mask cases retain
 outline dilation and the fitted paint-luminance coverage curve. Strokes,
 bitmap and COLR glyphs retain their painters. `TextWeight::Exact` keeps plain
 coverage; raster gates judge that mode against an independent reference,
-and `text_weight` judges the default against the measured Canvas stems in
-`tools/visual-parity/text-weight-probe.mjs`.
+and `text_weight` judges the default against the Canvas stems measured in
+v1.2.0 (`CANVAS2D_STEMS`).
 
 ## Paint and blend domain
 

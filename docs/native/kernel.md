@@ -202,7 +202,7 @@ legacy journal entries applied; 0 failures.** Run it with
 
 ## Behaviour oracle: golden trace replay
 
-`tests/trace_replay.rs` replays `tools/trace-recorder/golden` against the API
+`tests/trace_replay.rs` replays `js/compat/tests/traces/golden` against the API
 layer: root `api.*` calls, the `api.*` calls inside `gesture.*` adapters,
 callback writes recovered from the recorded states, and raw writes between
 calls as direct writes. It compares return forms and post-state (depth, undo
@@ -723,7 +723,7 @@ cargo test --locked -p pm-kernel -p pm-native-migrate -p pm-first-launch
 cargo run --locked -p pm-kernel --bin pm-journal-soak -- --rounds 1000 --seed 71
 cargo clippy --locked -p pm-kernel -p pm-native-migrate -p pm-first-launch --all-targets --no-deps -- -D warnings
 cargo fmt -p pm-kernel -p pm-native-migrate -p pm-first-launch --check
-cargo run --locked -p pm-acceptance -- --case W071.fractional-rate
+CASE=fractional_rate cargo test --locked -p pm-acceptance
 ```
 
 The tagged tests require local `v1.2.0` and `v1.3.0` tags, plus Node with

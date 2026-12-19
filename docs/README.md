@@ -61,11 +61,13 @@ these docs are relative to the repository root unless they are links.
 - Editing and media: [pro editing](native/pro-editing.md),
   [pro media and colour](native/pro-media.md), [Studio document](native/scene3d.md),
   [Studio commands](native/studio3d-command-contract.md).
-- Tools: [headless CLI](native/cli.md), [behaviour traces](native/traces.md).
-- Parity with Powermove 1: [acceptance harness](native/acceptance.md),
-  [workflows](native/w1-workflows.md), [keymap](native/w1-keymap.md),
-  [e2e triage](native/e2e-triage.csv),
-  [main delta](native/main-delta.md). Tests read several of these files.
+- Tools: [headless CLI](native/cli.md).
+- Acceptance: `cargo test -p pm-acceptance` in `apps/native` runs every case in
+  [its list](../apps/native/crates/acceptance/src/lib.rs) and names each that
+  fails. It also compares the tool catalogue and the keymap with
+  `crates/acceptance/data`; after a change you meant to make, run it once with
+  `PM_RECORD=1` and commit the new files.
+- [Powermove 1's keymap](native/w1-keymap.md), read by the shell's tests.
 
 ## Design
 

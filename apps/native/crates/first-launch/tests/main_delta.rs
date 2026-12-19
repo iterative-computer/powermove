@@ -346,7 +346,7 @@ fn guarded_main_source_links_are_published_without_opening_the_original() {
 /// A profile written by the shipped app at current main (FileStore through
 /// main's Projects/takes, gzip disk envelopes, separate and combined session
 /// history, journal, and a storage-upgrade checkpoint paused at its browser
-/// stage; `pm-kernel/tests/main_current/generate.mjs`) migrates without a
+/// stage) migrates without a
 /// changed source byte, keeps the checkpoint exactly, and its project loads
 /// with every field of main's document.
 #[test]

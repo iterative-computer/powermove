@@ -144,6 +144,4 @@ text hit-testing are external host responsibilities.
 ## Tests
 
 `cargo test -p pm-panel-agentpanel` in `apps/native`.
-`crates/panel-agentpanel/scripts/tag-oracle.mjs` regenerates the slash-command
-and placement vectors from the v1 source; it needs Node and the v1 tag, the
-tests need neither.
+The slash-command and placement vectors were recorded from the v1 source.

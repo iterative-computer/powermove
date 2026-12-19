@@ -1,6 +1,6 @@
 # Engine media fixtures
 
-Tiny, deterministic media files shared by the engine crates' tests, the native engine service tests, the parity corpus generator (`engine/corpus`) and `tools/extcheck` (`compat-corpus/`). They were the Electron app's e2e fixtures (`apps/desktop/e2e/fixtures/`, formerly `spikes/fixtures/`). Run `./gen.sh` from any working directory to regenerate every fixture and `fixtures.json`. The script uses only generated FFmpeg filter sources; it does not depend on external media.
+Tiny, deterministic media files shared by the engine crates' tests, the native engine service tests, and the parity corpus generator (`engine/corpus`). They were the Electron app's e2e fixtures (`apps/desktop/e2e/fixtures/`, formerly `spikes/fixtures/`). Run `./gen.sh` from any working directory to regenerate every fixture and `fixtures.json`. The script uses only generated FFmpeg filter sources; it does not depend on external media.
 
 ## Video contract
 

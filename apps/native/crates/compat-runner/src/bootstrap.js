@@ -179,12 +179,8 @@ globalThis.__compat = {
           // Whether the read is part of a raster answer: only those place pixels.
           measureSync: (request) =>
             call("dom.measureSync", { request, answering: this.answering > 0 }),
-          requestAnimationFrame: globalThis.__extcheckClock
-            ? requestAnimationFrame
-            : (fn) => this.requestFrame(fn),
-          cancelAnimationFrame: globalThis.__extcheckClock
-            ? cancelAnimationFrame
-            : (id) => this.cancelFrame(id),
+          requestAnimationFrame: (fn) => this.requestFrame(fn),
+          cancelAnimationFrame: (id) => this.cancelFrame(id),
           reportError: (error) => host.reportError(error),
           pageAttribute: (node, name, value) =>
             this.pageAttribute ? this.pageAttribute(node, name, value) : value,
@@ -1436,8 +1432,6 @@ globalThis.__compat = {
     });
     this.realm.installGlobals(globalThis);
     __installNativeCanvas(this);
-    if (globalThis.__extcheckClock)
-      globalThis.__extcheckClock.task = (fn) => this.realm.task(fn);
     this.loader = PowermoveCompat.createLoader({
       realm: this.realm,
       link: (graph) => __linkModules(graph),

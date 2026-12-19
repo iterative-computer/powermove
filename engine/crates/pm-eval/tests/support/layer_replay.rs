@@ -1,6 +1,5 @@
-//! The replay of `tests/vectors/layer-vectors.json.gz` (written by
-//! `tests/vectors/generate-layer-vectors.ts` from the TypeScript layer
-//! queries under bun), shared by `tests/layer_parity.rs`, which compares
+//! The replay of `tests/vectors/layer-vectors.json.gz` (recorded
+//! from the TypeScript layer queries under bun), shared by `tests/layer_parity.rs`, which compares
 //! every answer with the TypeScript one, and `examples/layer_identity*.rs`,
 //! which digest the answers on native and wasm32 targets.
 #![allow(dead_code)]

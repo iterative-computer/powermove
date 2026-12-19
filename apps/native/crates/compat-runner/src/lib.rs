@@ -294,11 +294,6 @@ pub struct CompatRunner {
 
 impl CompatRunner {
     pub fn new(initial: &Value) -> Result<Self> {
-        Self::with_prelude(initial, "")
-    }
-    /// Disposable comparison fixtures run before the bundle or any extension.
-    /// Production embedders keep using `new`, without altered time or entropy.
-    pub fn with_prelude(initial: &Value, prelude: &str) -> Result<Self> {
         let actor = KernelActor::spawn(KernelConfig::default());
         let kernel = actor.handle();
         let document = pm_model::json::parse(&initial["document"].to_string())
@@ -329,7 +324,7 @@ impl CompatRunner {
             host,
             actor: Some(actor),
         };
-        boot_realm(&runner.realm, &runner.host, prelude)?;
+        boot_realm(&runner.realm, &runner.host, "")?;
         Ok(runner)
     }
     pub fn eval(&self, source: &str) -> Result<Evaluation> {
@@ -560,10 +555,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pixels, json!([0, 255]));
-    }
-    #[test]
-    fn a_failing_prelude_refuses_the_realm() {
-        assert!(CompatRunner::with_prelude(&initial(), "throw Error('synthetic')").is_err());
     }
     #[test]
     fn remote_dom_batches_and_event_closures_execute_inside_real_v8() {

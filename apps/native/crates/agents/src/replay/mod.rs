@@ -14,17 +14,7 @@ pub struct Manifest {
     pub baseline: String,
     pub commit: String,
     pub synthetic: bool,
-    pub sources: Vec<Source>,
-    pub recorder: Source,
-    pub capture: Source,
-    pub dependencies: BTreeMap<String, String>,
     pub cases: Vec<Case>,
-}
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Source {
-    pub file: String,
-    pub sha256: String,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,13 +96,6 @@ pub fn load_manifest(root: &Path) -> Manifest {
     assert_eq!(m.baseline, "v1.2.0");
     assert_eq!(m.commit, BASELINE);
     assert!(m.synthetic);
-    assert_eq!(
-        m.dependencies,
-        BTreeMap::from([
-            ("typescript".into(), "5.9.3".into()),
-            ("zod".into(), "4.6.5".into())
-        ])
-    );
     let mut names = std::collections::BTreeSet::new();
     for c in &m.cases {
         assert!(names.insert(&c.name), "duplicate case {}", c.name);

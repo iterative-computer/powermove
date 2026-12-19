@@ -124,6 +124,5 @@ apart from cloning the selected-ID snapshot and explicit overlay collections.
 
 ## Tests
 
-`cargo test -p pm-panel-viewerchrome` in `apps/native`. `tests/oracle.mjs`
-regenerates the navigation vectors from the v1 source; it needs Node and the v1
-tag, the tests need neither.
+`cargo test -p pm-panel-viewerchrome` in `apps/native`. The
+navigation vectors were recorded from the v1 source.

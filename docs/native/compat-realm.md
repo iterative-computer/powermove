@@ -245,8 +245,7 @@ bun run format
 bun run build
 ```
 
-Linux result: **173 compat tests**, **36 remote-DOM tests**, **8 trace-recorder
-tests**, and **22 unchanged Rust remote-DOM router tests** pass. Both JS packages
+Linux result: **173 compat tests**, **36 remote-DOM tests**, and **22 unchanged Rust remote-DOM router tests** pass. Both JS packages
 pass typechecking/browser builds/formatting; the requested workspace `cargo test --locked -p pm-remote-dom` also passes
 22 tests, and strict standalone router Clippy/rustfmt pass. No Rust source or
 workspace lock changes were needed. The compat production IIFE is approximately **224 kB** uncompressed.

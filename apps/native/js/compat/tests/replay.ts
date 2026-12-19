@@ -4,11 +4,8 @@
 import { readFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { Window } from "happy-dom";
-import {
-  runScenario,
-  scenarios,
-} from "../../../../../tools/trace-recorder/scenarios";
-import { validateTrace } from "../../../../../tools/trace-recorder/validate";
+import { runScenario, scenarios } from "./traces/scenarios";
+import { validateTrace } from "./traces/validate";
 import { CompatRealm, EditGesture, chordOfEvent } from "../src";
 import { copy } from "../src/mirror";
 import type { Data } from "../src/types";
@@ -102,10 +99,7 @@ export interface ReplayResult {
 }
 export async function replayScenario(name: string): Promise<ReplayResult> {
   const text = await readFile(
-    new URL(
-      `../../../../../tools/trace-recorder/golden/${name}.jsonl`,
-      import.meta.url,
-    ),
+    new URL(`./traces/golden/${name}.jsonl`, import.meta.url),
     "utf8",
   );
   validateTrace(text);
