@@ -352,8 +352,10 @@ pub(super) struct ZeroCopyOidn {
     smooth_dof_aux_h: wgpu::ComputePipeline,
     smooth_dof_aux_v: wgpu::ComputePipeline,
     prepare_layout: wgpu::BindGroupLayout,
-    /// refine.wgsl: `measure`, `mark`.
-    refine: [wgpu::ComputePipeline; 2],
+    /// refine.wgsl: `gather`, `choose`, `finish`, `mark`, and the tiles counted.
+    refine: [wgpu::ComputePipeline; 4],
+    refine_layout: wgpu::BindGroupLayout,
+    refine_args: wgpu::Buffer,
     prepare_params: wgpu::Buffer,
     pack_layout: wgpu::BindGroupLayout,
     pack_params: wgpu::Buffer,
@@ -543,10 +545,25 @@ impl ZeroCopyOidn {
             label: Some("refine"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/refine.wgsl").into()),
         });
-        let refine = ["measure", "mark"].map(|entry| {
+        let refine_layout = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("refine layout"),
+            entries: &[uniform(0), storage(1, false), storage(2, false), storage(3, false), storage(4, false)],
+        });
+        let refine_pl = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("refine layout"),
+            bind_group_layouts: &[Some(&refine_layout)],
+            immediate_size: 0,
+        });
+        let refine_args = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("refine tiles"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let refine = ["gather", "choose", "finish", "mark"].map(|entry| {
             r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("refine"),
-                layout: Some(&prepare_pl),
+                layout: Some(&refine_pl),
                 module: &refine_module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
@@ -668,6 +685,8 @@ impl ZeroCopyOidn {
             smooth_dof_aux_v,
             prepare_layout,
             refine,
+            refine_layout,
+            refine_args,
             prepare_params,
             pack_layout,
             pack_params,
@@ -1167,31 +1186,30 @@ impl Renderer {
         let params = AdaptivePrepare {
             dims: [w, h, 16, 0],
             backdrop: [0.; 4],
-            exposure: [0.012, 0.020, 0., 0.],
+            exposure: [0.004, 0.006, 0., 0.],
         };
         self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
         let output = zc.output.as_ref().unwrap();
-        let groups = [(output, &self.accum), (&self.accum, output)].map(|(target, source)| {
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("refine"),
-                layout: &zc.prepare_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: target.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: source.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: self.gbuf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: self.ebuf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: self.aov.as_entire_binding() },
-                ],
-            })
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("refine"),
+            layout: &zc.refine_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.accum.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.ebuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: zc.refine_args.as_entire_binding() },
+            ],
         });
         let mut enc = self.device.create_command_encoder(&Default::default());
-        // One invocation a tile, then one a pixel.
-        for ((pipeline, group), step) in zc.refine.iter().zip(&groups).zip([64, 8]) {
+        enc.clear_buffer(&zc.refine_args, 0, None);
+        // One invocation a block, a tile, one in all, then one a pixel.
+        let sizes = [32, 64, u32::MAX, 8];
+        for (pipeline, size) in zc.refine.iter().zip(sizes) {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(w.div_ceil(step), h.div_ceil(step), 1);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(size), h.div_ceil(size), 1);
         }
         self.queue.submit([enc.finish()]);
 
@@ -1215,7 +1233,8 @@ impl Renderer {
             group
         });
         let mut enc = self.device.create_command_encoder(&Default::default());
-        self.encode_trace(&mut enc, &kernel, &group, reservoirs.as_ref());
+        let tiles = self.oidn_zc.as_ref().map(|zc| &zc.refine_args);
+        self.encode_trace(&mut enc, &kernel, &group, reservoirs.as_ref(), tiles);
         self.queue.submit([enc.finish()]);
         self.instant_cycles = cycles;
         self.live = live;

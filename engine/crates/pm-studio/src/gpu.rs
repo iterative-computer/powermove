@@ -12,6 +12,7 @@ mod emitters;
 mod glow;
 mod photon_replay;
 mod solids;
+mod mirrors;
 #[cfg(any(feature = "metalfx", feature = "oidn"))]
 #[cfg(target_os = "macos")]
 mod motion;
@@ -258,7 +259,8 @@ struct Rt {
     trace: Option<wgpu::ComputePipeline>,
     trace_specialized: std::collections::HashMap<(u32, u32, u32), wgpu::ComputePipeline>,
     aniso_split: Option<AnisoSplit>,
-    opaque_native: Option<wgpu::ComputePipeline>,
+    /// Without and with lamps in mirrors (`SPEC2_MIRRORS`).
+    opaque_native: [Option<wgpu::ComputePipeline>; 2],
     #[cfg(all(feature = "oidn", target_os = "macos"))]
     guides_native: Option<wgpu::ComputePipeline>,
     aovs_src: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
@@ -368,6 +370,8 @@ const SPEC2_LIGHT_LINKS: u32 = 1 << 3;
 const SPEC2_GLOW_INLINE: u32 = 1 << 4;
 const SPEC2_GLOW_CROWD: u32 = 1 << 5;
 const SPEC2_GLOW_HAZE: u32 = 1 << 6;
+/// Flat mirrors and lamps to see in them (`mirrored_lamps`, gpu/mirrors.rs).
+const SPEC2_MIRRORS: u32 = 1 << 7;
 
 fn compute_scene_caps2(scene: &Scene, prepared: &Prepared) -> u32 {
     let mut caps2 = 0u32;
@@ -438,6 +442,14 @@ const GUIDE_GRID_BYTES: u64 = 16384 * 16 * 4;
 const RIG_LIGHTS: u32 = 32;
 const PARAMS_RING_SLOTS: usize = 32;
 const PARAMS_STRIDE: u64 = 256;
+
+/// `tiles`: what refine.wgsl wrote, its count before the indirect arguments.
+fn dispatch_tiles(pass: &mut wgpu::ComputePass<'_>, w: u32, h: u32, tiles: Option<&wgpu::Buffer>) {
+    match tiles {
+        Some(args) => pass.dispatch_workgroups_indirect(args, 4),
+        None => pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1),
+    }
+}
 
 fn all_rgba_opaque(rgba: &[u8]) -> bool {
     // Check 16 pixels per branch. A single clear alpha bit in any group
@@ -1216,7 +1228,9 @@ mod native_shadow_tests {
             module: &rt.module,
             entry_point: Some("main"),
             compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &[("opaque_native", 1.0)],
+                // The scenes here have no mirrors. Unused code for them may
+                // still round an edge ray the other way.
+                constants: &[("opaque_native", 1.0), ("cap_mask2", f64::from(!SPEC2_MIRRORS))],
                 ..Default::default()
             },
             cache: None,
@@ -1236,9 +1250,9 @@ mod native_shadow_tests {
             assert!(r.can_trace_opaque_native());
             r.caustics_enabled = false;
             let (actual, counts) = render(&mut r);
-            let shared = r.rt.as_mut().unwrap().opaque_native.replace(dynamic.clone()).unwrap();
+            let shared = r.rt.as_mut().unwrap().opaque_native[0].replace(dynamic.clone()).unwrap();
             let (reference, reference_counts) = render(&mut r);
-            r.rt.as_mut().unwrap().opaque_native = Some(shared);
+            r.rt.as_mut().unwrap().opaque_native[0] = Some(shared);
             assert_eq!(counts, reference_counts);
             assert!(reference.chunks_exact(4).any(|p| p[0] > 0.1));
             for (a, b) in actual.iter().zip(reference) {
@@ -1830,7 +1844,8 @@ fn seed_floor(@builtin(global_invocation_id) g: vec3u) {
         assert_eq!(r.ebuf.size(), pixels * 16);
         r.ensure_full_ebuf();
         assert!(r.ebuf_full);
-        assert_eq!(r.ebuf.size(), pixels * 32 + 4096);
+        // Two planes, the film table, then 4 × 4 tiles and their count.
+        assert_eq!(r.ebuf.size(), pixels * 32 + 4096 + 17 * 16);
         r.resize(64, 32).unwrap();
         assert!(!r.ebuf_full);
         assert_eq!(r.ebuf.size(), 64 * 32 * 16);
@@ -1994,6 +2009,7 @@ pub struct Renderer {
     has_vertex_alpha: bool,
     material_tri_counts: Vec<u32>,
     solids: solids::Solids,
+    mirrors: mirrors::Mirrors,
     total_tris: usize,
     uploaded_world_generation: Option<u64>,
     streamed_map_row: Option<usize>,
@@ -2242,7 +2258,7 @@ impl Renderer {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("trace rt"), source: wgpu::ShaderSource::Wgsl(rt_source().into()) });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("trace rt"), bind_group_layouts: &[Some(&trace_layout), Some(&layout)], immediate_size: 0 });
             Rt {
-                layout, module, pl, trace: None, trace_specialized: std::collections::HashMap::new(), aniso_split: None, opaque_native: None,
+                layout, module, pl, trace: None, trace_specialized: std::collections::HashMap::new(), aniso_split: None, opaque_native: [None, None],
                 #[cfg(all(feature = "oidn", target_os = "macos"))]
                 guides_native: None,
                 aovs_src: None, aovs: std::collections::HashMap::new(), resampled_src: None, resampled: Default::default(),
@@ -2351,6 +2367,7 @@ impl Renderer {
             has_vertex_alpha: false,
             material_tri_counts: Vec::new(),
             solids: Default::default(),
+            mirrors: Default::default(),
             total_tris: 0,
             uploaded_world_generation: None,
             streamed_map_row: None,
@@ -2473,7 +2490,9 @@ impl Renderer {
     }
 
     pub(super) fn ensure_full_ebuf(&mut self) {
-        let needed = u64::from(self.width) * u64::from(self.height) * 32 + 4096;
+        // The tiles of a second look follow the film table. See refine.wgsl.
+        let tile_list = u64::from(self.width.div_ceil(8) * self.height.div_ceil(8) + 1) * 16;
+        let needed = u64::from(self.width) * u64::from(self.height) * 32 + 4096 + tile_list;
         if self.ebuf_full && self.ebuf.size() >= needed {
             return;
         }
@@ -2936,6 +2955,8 @@ impl Renderer {
         let mut has_vertex_alpha = false;
         self.solids.begin_triangles();
         self.solids.add_triangles(&prepared.tris);
+        self.mirrors.begin_triangles(prepared.instancing.as_ref().map_or(&[], |i| &i.geometries));
+        self.mirrors.add_triangles(&prepared.tris, &prepared.positions);
         for tri in &prepared.tris {
             let index = tri.uv2m[2] as usize;
             if let Some(c) = counts.get_mut(index) {
@@ -3047,6 +3068,7 @@ impl Renderer {
                 .unwrap_or_else(|| vec![0u32; prepared.materials.len()]);
             let mut has_vertex_alpha = false;
             self.solids.begin_triangles();
+            self.mirrors.begin_triangles(geometries);
             if triangle_count > 0 {
                 const CHUNK_TRIS: usize = 16_384;
                 let chunk_cap = triangle_count.min(CHUNK_TRIS);
@@ -3089,6 +3111,7 @@ impl Renderer {
                     let (written, chunk_alpha) = fill_chunk(cursor, &mut cpu_pos[..n * 3], &mut cpu_tris[..n]);
                     has_vertex_alpha |= chunk_alpha;
                     self.solids.add_triangles(&cpu_tris[..written]);
+                    self.mirrors.add_triangles(&cpu_tris[..written], &cpu_pos);
                     if need_counts {
                         for tri in &cpu_tris[..written] {
                             let index = tri.uv2m[2] as usize;
@@ -3151,6 +3174,7 @@ impl Renderer {
             self.bounds = photon_bounds(prepared, top_nodes > 0);
             self.adaptive_floor = 0;
             self.set_camera(scene);
+            self.mirrors.update(&prepared.materials, geometries, placements);
             self.classify_scene(scene, prepared);
             self.release_photon_grid();
 
@@ -3393,6 +3417,7 @@ impl Renderer {
         self.emitters.update(prepared, instances);
         let (g, p) = instances.unwrap_or_default();
         self.solids.update(&prepared.materials, g, p, &self.opaque_layers);
+        self.mirrors.update(&prepared.materials, g, p);
         if let Some((geometries, placements)) = instances {
             self.glow.update(&prepared.materials, geometries, placements, true);
         } else {
@@ -3537,6 +3562,7 @@ impl Renderer {
         self.emitters.update(prepared, Some((geometries, placements)));
         self.glow.update(&prepared.materials, geometries, placements, geometry_changed);
         self.solids.update(&prepared.materials, geometries, placements, &self.opaque_layers);
+        self.mirrors.update(&prepared.materials, geometries, placements);
         self.instance_count = placements.len() as u32;
         if placements.len() != self.previous_instance_worlds.len() {
             self.previous_instance_worlds.clear();
@@ -4167,6 +4193,11 @@ impl Renderer {
                 caps2 |= SPEC2_GLOW_HAZE;
             }
         }
+        // The shader weighs up to 128 lamps (EXPORT_RIG_LIGHTS).
+        let [x, y, z, _] = self.base.cam_pos;
+        if mode_opt == 3 && (1..=128).contains(&self.base.counts[0]) && self.mirrors.matter(crate::math::v3(x, y, z)) {
+            caps2 |= SPEC2_MIRRORS;
+        }
         caps2
     }
 
@@ -4505,6 +4536,7 @@ impl Renderer {
         group: &wgpu::BindGroup,
         w: u32,
         h: u32,
+        tiles: Option<&wgpu::Buffer>,
         mask: u32,
         caps2: u32,
         mode_opt: u32,
@@ -4518,7 +4550,7 @@ impl Renderer {
             pass.set_bind_group(0, group, &[]);
             pass.set_bind_group(1, rt.group.as_ref(), &[]);
             pass.set_bind_group(2, &split.group, &[]);
-            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            dispatch_tiles(&mut pass, w, h, tiles);
         }
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
@@ -4583,15 +4615,17 @@ impl Renderer {
     }
 
     fn ensure_opaque_native(&mut self) {
+        let caps2 = self.effective_scene_caps2(3) & SPEC2_MIRRORS;
         let Some(rt) = self.rt.as_mut() else { return };
-        if rt.opaque_native.is_none() {
+        let slot = usize::from(caps2 != 0);
+        if rt.opaque_native[slot].is_none() {
             // can_trace_opaque_native excludes complex shadows, imported maps,
             // procedural leaves, HDR environments and rigs with >8 emitters.
             // Compile once for that entire class so edits to lights, lens or
             // materials never have to wait for another Native pipeline.
             let mask = !(SPEC_TRANSMISSION | SPEC_ALPHA_CUTOUT | SPEC_IMPORTED_EXT_MAPS
                 | SPEC_IMPORTED_NORMALS | SPEC_THIN_LEAF | SPEC_LIGHT_TREE | SPEC_ENV_TEX);
-            rt.opaque_native = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            rt.opaque_native[slot] = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("studio native opaque shadows"),
                 layout: Some(&rt.pl),
                 module: &rt.module,
@@ -4601,7 +4635,7 @@ impl Renderer {
                         ("opaque_native", 1.0),
                         ("trace_mode", 3.0),
                         ("cap_mask", f64::from(mask)),
-                        ("cap_mask2", 0.0),
+                        ("cap_mask2", f64::from(caps2)),
                     ],
                     ..Default::default()
                 },
@@ -4905,7 +4939,7 @@ impl Renderer {
                 resampling::IndirectTransport { bounces, clamp, photons: mapped },
             )
         });
-        self.encode_trace(enc, &kernel, &group, reservoirs.as_ref());
+        self.encode_trace(enc, &kernel, &group, reservoirs.as_ref(), None);
         if let Some(pipeline) = &kernel.glow_add {
             self.encode_glow_add(enc, pipeline, &group);
         }
@@ -5030,12 +5064,13 @@ impl Renderer {
         p
     }
 
-    /// One full-frame dispatch of a prepared kernel.
-    fn encode_trace(&self, enc: &mut wgpu::CommandEncoder, kernel: &TraceKernel, group: &wgpu::BindGroup, reservoirs: Option<&wgpu::BindGroup>) {
+    /// One dispatch of a prepared kernel, over the whole frame or over the tiles
+    /// that refine.wgsl counted.
+    fn encode_trace(&self, enc: &mut wgpu::CommandEncoder, kernel: &TraceKernel, group: &wgpu::BindGroup, reservoirs: Option<&wgpu::BindGroup>, tiles: Option<&wgpu::Buffer>) {
         let (w, h) = (self.width, self.height);
         if let Some(mask) = kernel.aniso_split {
             let rt = self.rt.as_ref().unwrap();
-            Self::encode_aniso_split_passes(enc, rt, group, w, h, mask, kernel.caps2, kernel.mode_opt);
+            Self::encode_aniso_split_passes(enc, rt, group, w, h, tiles, mask, kernel.caps2, kernel.mode_opt);
             return;
         }
         let mut pass = enc.begin_compute_pass(&named_pass("studio trace"));
@@ -5045,7 +5080,8 @@ impl Renderer {
                 pass.set_pipeline(&rt.resampled[&kernel.reservoir_key()]);
                 pass.set_bind_group(2, reservoirs, &[]);
             } else if kernel.opaque_native {
-                pass.set_pipeline(rt.opaque_native.as_ref().unwrap());
+                let slot = usize::from(kernel.caps2 & SPEC2_MIRRORS != 0);
+                pass.set_pipeline(rt.opaque_native[slot].as_ref().unwrap());
             } else if let Some(mask) = kernel.mask {
                 pass.set_pipeline(&rt.trace_specialized[&(mask, kernel.caps2, kernel.mode_opt)]);
             } else {
@@ -5056,7 +5092,7 @@ impl Renderer {
             pass.set_pipeline(&self.sw.as_ref().unwrap().trace);
         }
         pass.set_bind_group(0, group, &[]);
-        pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        dispatch_tiles(&mut pass, w, h, tiles);
     }
 
     /// Photons to launch for the whole map under the current budget.
@@ -5152,6 +5188,7 @@ impl Renderer {
         }
         let kernel = self.prepare_trace(mode_opt, photons, bounces);
         let use_reservoirs = kernel.uses_reservoirs();
+        let clear_air = self.effective_scene_caps() & CAP_VOLUMES == 0;
         let photon_mask = if mode_opt == 2 { kernel.mask } else { None };
         if use_rt && photons {
             self.ensure_rt_photons(photon_mask);
@@ -5244,8 +5281,9 @@ impl Renderer {
                     3 => {
                         let s = self.native_steps as f32;
                         self.native_steps += 1;
-                        // See refine.wgsl. Longer traces were asked for as they are.
-                        if note_doubt && reset && spp <= 4 && use_rt {
+                        // See refine.wgsl. Longer traces were asked for as they are,
+                        // and haze costs far more to look at again than it gains.
+                        if note_doubt && reset && spp <= 4 && use_rt && clear_air {
                             self.refine_noted = Some((bounces, clamp, mapped));
                             -1.
                         } else {
@@ -5297,7 +5335,7 @@ impl Renderer {
                 if use_compact {
                     self.encode_compact_step(&mut enc, &group, true, kernel.mask, kernel.caps2, false);
                 } else {
-                    self.encode_trace(&mut enc, &kernel, &group, reservoirs.as_ref());
+                    self.encode_trace(&mut enc, &kernel, &group, reservoirs.as_ref(), None);
                 }
                 if let Some(pipeline) = &kernel.glow_add {
                     self.encode_glow_add(&mut enc, pipeline, &group);

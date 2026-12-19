@@ -997,3 +997,48 @@ fn second_look_steadies_thin_lights_and_leaves_clean_frames_alone() {
     assert!((twice.0 - long.0).abs() < (once.0 - long.0).abs() + 0.15, "level {} and {}, long {}", once.0, twice.0, long.0);
     assert!(frames(&matte, false, 1) == frames(&matte, true, 1), "a clean frame changed");
 }
+
+/// A small lamp in a corner of two mirrors lights the same streaks on a rough
+/// floor as real lamps standing where the mirrors show it.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn lamps_in_flat_mirrors_light_rough_floors_like_real_ones() {
+    let lamp = v3(0.9, 1.1, 0.4);
+    let room = |mirrored: bool| {
+        let mut s = Scene {
+            camera: Camera::lens(v3(0.9, 1.3, 4.), v3(-0.6, 0.3, 0.), 35., 0.),
+            ..base_scene()
+        };
+        let mut add = |mesh, material| {
+            s.materials.push(material);
+            s.objects.push(Object { mesh, material: s.materials.len() - 1 });
+        };
+        add(boxed(v3(0., -0.05, 0.), v3(30., 0.05, 30.)), Material::metal(Vec3::splat(0.6), 0.2));
+        // Two mirrors meeting at x = -2, z = -2.
+        if mirrored {
+            add(boxed(v3(0., 10., -2.05), v3(30., 10., 0.05)), Material::metal(Vec3::splat(1.), 0.));
+            add(boxed(v3(-2.05, 10., 0.), v3(0.05, 10., 30.)), Material::metal(Vec3::splat(1.), 0.));
+        }
+        for x in [lamp.x, -4. - lamp.x] {
+            for z in [lamp.z, -4. - lamp.z] {
+                if !mirrored || (x == lamp.x && z == lamp.z) {
+                    s.extra_lights.push(pm_studio::scene::GpuLight::sphere(v3(x, lamp.y, z), 0.03, Vec3::splat(400.)));
+                }
+            }
+        }
+        s
+    };
+    let (w, h) = (320, 180);
+    let mut r = Renderer::new(w, h).expect("GPU required");
+    let mut frame = |s: &Scene, scale| {
+        r.set_scene(s, &s.prepare());
+        r.uses_hardware_rt().then(|| r.render_instant_cycles(scale, 6, pm_studio::oidn::Quality::Balanced).unwrap().0)
+    };
+    let Some(mirrors) = frame(&room(true), 1) else { return };
+    let real = frame(&room(false), 4).unwrap();
+    let mean = |px: &[u8]| px.iter().map(|&v| f64::from(v)).sum::<f64>() / px.len() as f64;
+    let error = mirrors.iter().zip(&real).map(|(&a, &b)| f64::from(a.abs_diff(b))).sum::<f64>() / real.len() as f64;
+    eprintln!("mirrors {} real {} error {error}", mean(&mirrors), mean(&real));
+    assert!(mean(&real) > 5., "the floor must be lit");
+    assert!(error < 0.35, "error {error}");
+}

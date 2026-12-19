@@ -702,8 +702,8 @@ impl SceneSource for Source {
             return Ok(Some(FinalQuality {
                 // No per-kind limits: the total alone bounds the path.
                 sampling: Default::default(),
-                min_samples: 512,
-                max_samples: 512,
+                min_samples: reference_samples(),
+                max_samples: reference_samples(),
                 noise_threshold: 0.0,
                 max_bounces: var("PM_SCENARIO_REF_BOUNCES").and_then(|v| v.parse().ok()).unwrap_or(8),
                 caustics: true,
@@ -774,6 +774,11 @@ impl SceneSource for Source {
 
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// PM_SCENARIO_REF=1 renders references at 512 samples, a larger number at that many.
+fn reference_samples() -> u32 {
+    var("PM_SCENARIO_REF").and_then(|v| v.parse().ok()).filter(|&n| n > 1).unwrap_or(512)
 }
 
 fn luma_diff(a: &[u8], b: &[u8]) -> (f64, f64) {
@@ -913,6 +918,7 @@ fn hard_scenarios() {
         let reference = saved.or_else(|| var("PM_SCENARIO_REF").map(|_| {
             let mut r = Source::new(still.scene.clone(), orbit);
             r.reference = true;
+            let spp = reference_samples();
             r.slide = slide;
             r.spin = spin;
             let start = std::time::Instant::now();
@@ -925,7 +931,7 @@ fn hard_scenarios() {
                 height: h,
             };
             let rendered = service
-                .render(&r, request, Tier::Final { samples: 512, salt: 7, denoise: Denoise::Oidn })
+                .render(&r, request, Tier::Final { samples: spp, salt: 7, denoise: Denoise::Oidn })
                 .unwrap();
             let px = common::read(service.device().unwrap(), service.queue().unwrap(), &rendered.layers[0].texture);
             (px, start.elapsed().as_secs_f64())

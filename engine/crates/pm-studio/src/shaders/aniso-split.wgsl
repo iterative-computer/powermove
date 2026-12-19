@@ -16,11 +16,12 @@ fn main_aniso_pass1(@builtin(global_invocation_id) g: vec3u, @builtin(local_invo
   load_wg_lights(lid);
   let w = P.dims.x;
   let h = P.dims.y;
-  if (g.x >= w || g.y >= h) { return; }
-  trace_pixel(g.xy, false);
+  let at = second_look(g.xy);
+  if (at.x >= w || at.y >= h) { return; }
+  trace_pixel(at, false);
   if (defer_aniso && hit_aniso) {
     let slot = atomicAdd(&aniso_queue.count, 1u);
-    aniso_queue.pixels[slot] = g.y * w + g.x;
+    aniso_queue.pixels[slot] = at.y * w + at.x;
   }
 }
 

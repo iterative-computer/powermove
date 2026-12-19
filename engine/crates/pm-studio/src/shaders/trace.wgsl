@@ -215,6 +215,23 @@ var<private> caustic_light: vec3f = vec3f(0.);
 var<private> plain_sight: bool = true;
 // How blurred the view already is when a path arrives, as a roughness.
 var<private> view_blur: f32 = 0.;
+// The rough reflection before the path's first flat mirror, kept for
+// mirrored_lamps().
+struct Gloss { p: vec3f, a: f32, n: vec3f, spec: f32, v: vec3f, diff: f32, f0: vec3f, pdf: f32, tp: vec3f, sharp: bool }
+var<private> gloss: Gloss;
+// The flat mirrors met one after another since then, each with the tint of
+// all so far and the lamps that may light it.
+const MIRROR_CHAIN: u32 = 3u;
+struct Mirror { p: vec3f, lamps: u32, n: vec3f, tint: vec3f }
+var<private> mirrors: array<Mirror, MIRROR_CHAIN>;
+var<private> mirrors_met: u32 = 0u;
+// Whether the path still runs from mirror to mirror, and how far it went.
+var<private> mirror_open: bool = false;
+var<private> mirror_length: f32;
+// Set while a path leaves a flat mirror whose lamps were aimed at: how far
+// the mirror was, and how likely that direction was where the path began.
+var<private> mirror_back: f32 = 0.;
+var<private> mirror_pdf: f32 = 0.;
 // How much of this vertex's light still reaches the camera, for roulette.
 var<private> path_share: f32 = 1.;
 var<private> path_depth: u32;
@@ -3441,6 +3458,123 @@ fn draw_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> RigDraw {
   let mis = select(1., s.pdf * s.pdf / (s.pdf * s.pdf + rp.pdf * rp.pdf), !shadowless(l));
   return RigDraw(f * s.radiance * (mis / s.pdf) * (total / score), s.dir, s.dist, shadowless(l));
 }
+// A small lamp seen in a mirror from a rough floor lights a streak on it.
+// Bounces find the lamp by luck, and blurring the mirror smears the streak.
+// In a flat mirror the lamp has one exact image, so aim at that.
+fn mirror_aiming() -> bool { return mode() == 3u && spec2_on(128u); }
+// The plane a flat triangle lies in, or zero where its shading is curved.
+fn flat_normal(h: Hit) -> vec3f {
+  let t = tris[u32(h.tri)];
+  let n = normalize(t.n0.xyz);
+  if (dot(n, normalize(t.n1.xyz)) < .99999 || dot(n, normalize(t.n2.xyz)) < .99999) { return vec3f(0.); }
+  return normal_to_world(h.inst, n);
+}
+// Follow a ray from the rough surface through the same mirrors again.
+// Returns where it leaves the last one and how far it went, or -1.
+fn follow_mirrors(start: vec3f, count: u32) -> vec4f {
+  var p = gloss.p;
+  var d = start;
+  var far = 0.;
+  for (var i = 0u; i < count; i++) {
+    let mirror = mirrors[i];
+    if (dot(d, mirror.n) >= 0.) { return vec4f(-1.); }
+    let h = secondary_intersect(p, d, BIG);
+    if (h.tri < 0) { return vec4f(-1.); }
+    p += d * h.t;
+    if (abs(dot(p - mirror.p, mirror.n)) > 1e-3 * h.t || abs(dot(flat_normal(h), mirror.n)) < .9999) { return vec4f(-1.); }
+    far += h.t;
+    d = reflect(d, mirror.n);
+    p += mirror.n * ray_epsilon();
+  }
+  return vec4f(p, far);
+}
+fn gloss_response(d: vec3f) -> vec4f {
+  let nl = dot(gloss.n, d);
+  let nv = dot(gloss.n, gloss.v);
+  if (nl <= 0. || nv <= 0.) { return vec4f(0.); }
+  let h = safe_normalize(gloss.v + d);
+  let tangent = cross(gloss.n, h);
+  let c = dot(gloss.n, h) * gloss.a;
+  let denom = c * c + dot(tangent, tangent);
+  let ndf = gloss.a * gloss.a / (4. * PI * nv * denom * denom);
+  return vec4f(schlick(gloss.f0, max(dot(gloss.v, h), 0.)) * (ndf * smith_g2(nv, nl, gloss.a)), ndf * smith_g1(nv, gloss.a));
+}
+fn unfold(dir: vec3f, count: u32) -> vec3f {
+  var d = dir;
+  for (var i = count; i > 0u; i--) { d = reflect(d, mirrors[i - 1u].n); }
+  return d;
+}
+// What the rough surface reflects of lamps seen in the first `count` mirrors.
+fn mirrored_lamps(count: u32) -> vec3f {
+  // Seen from behind the mirrors, the lamps are where they really are.
+  var image = gloss.p;
+  for (var i = 0u; i < count; i++) { image -= 2. * mirrors[i].n * dot(mirrors[i].n, image - mirrors[i].p); }
+  let last = mirrors[count - 1u];
+  let mirror = last.n;
+  let spec = dot(gloss.f0, vec3f(.2126, .7152, .0722));
+  let r = GlowReceiver(gloss.p, gloss.n, gloss.v, 1e-6, spec,
+      spec / (4. * max(dot(gloss.n, gloss.v), .08)), gloss.a * gloss.a, 0., 1.);
+  var total = 0.;
+  var pick = rnd();
+  var score = 0.;
+  var lamp = 0u;
+  for (var i = 0u; i < min(P.counts.x, EXPORT_RIG_LIGHTS); i++) {
+    if (!light_links_surface(i, last.lamps)) { continue; }
+    let s = sample_light_uv(light_at(i), image, vec2f(.5));
+    if (!(s.pdf > 0.)) { continue; }
+    let size = min(inverseSqrt(PI * s.pdf), 1.);
+    let d = unfold(s.dir, count);
+    let cosine = dot(gloss.n, d) + size;
+    if (cosine <= 0. || dot(s.dir, mirror) + size <= 0.) { continue; }
+    let weight = dot(s.radiance, vec3f(.2126, .7152, .0722)) / s.pdf * glow_response(r, d, clamp(cosine, .02, 1.), size);
+    if (!(weight > 0.) || weight > 1e20) { continue; }
+    total += weight;
+    let chance = weight / total;
+    if (pick < chance) {
+      pick /= chance;
+      score = weight; lamp = i;
+    } else {
+      pick = (pick - chance) / (1. - chance);
+    }
+  }
+  if (score <= 0.) { return vec3f(0.); }
+  let l = light_at(lamp);
+  let s = sample_light_uv(l, image, rnd2());
+  if (!(s.pdf > 0.) || dot(s.dir, mirror) <= 0.) { return vec3f(0.); }
+  let d = unfold(s.dir, count);
+  let f = gloss_response(d);
+  let pb = f.w * gloss.spec + gloss.diff * max(dot(gloss.n, d), 0.) / PI;
+  let mis = select(1., s.pdf * s.pdf / (s.pdf * s.pdf + pb * pb), !shadowless(l));
+  var light = gloss.tp * f.xyz * last.tint * s.radiance * (mis / s.pdf * (total / score));
+  let seen = dot(light, vec3f(.2126, .7152, .0722)) * max(P.env_zenith.w, 1e-4);
+  if (!(seen > .002)) { return vec3f(0.); }
+  // This path met the mirrors by chance. The number of tries it takes to meet
+  // them again is, on average, one over that chance. Try 0 is the aimed ray.
+  let frame = basis(gloss.n);
+  let local = transpose(frame) * gloss.v;
+  var aim = d;
+  var tries = 0u;
+  for (; tries <= MIRROR_TRIES; tries++) {
+    if (tries > 0u) {
+      let lobe = rnd();
+      let u = rnd2();
+      if (lobe >= gloss.spec + gloss.diff) { continue; }
+      aim = cosine_dir(gloss.n, u);
+      if (lobe < gloss.spec) { aim = reflect(-gloss.v, frame * sample_vndf(local, gloss.a, u)); }
+      if (dot(aim, gloss.n) <= 0.) { continue; }
+    }
+    let leave = follow_mirrors(aim, count);
+    if (tries == 0u) {
+      if (leave.w <= 0. || leave.w >= s.dist) { return vec3f(0.); }
+      if (!shadowless(l) && shadows_on()) {
+        light *= surface_transmittance(leave.xyz, s.dir, s.dist - leave.w);
+        if (all(light <= vec3f(0.))) { return vec3f(0.); }
+      }
+    } else if (leave.w > 0.) { break; }
+  }
+  return light * f32(max(tries, 1u));
+}
+const MIRROR_TRIES: u32 = 8u;
 // Lamps mirrored in the varnish or water film of a surface whose reflection
 // is followed on its own. That one ray finds a small lamp by luck, so aim at
 // one as well. Returns light before the film's own reflectance.
@@ -4362,7 +4496,11 @@ fn lamp_radiance(hit: EmittingHit, ro: vec3f, rd: vec3f, pdf: f32, weight: vec3f
   if (!light_links_surface(hit.light, shading.prev_light_group)) { return vec3f(0.); }
   let light = light_at(hit.light);
   var mis = 1.;
-  if (pdf > 0.) {
+  if (mirror_back > 0.) {
+    if (shadowless(light)) { return vec3f(0.); }
+    let pl = light_pdf(light, ro - rd * mirror_back, rd, hit.t + mirror_back);
+    mis = mirror_pdf * mirror_pdf / (mirror_pdf * mirror_pdf + pl * pl);
+  } else if (pdf > 0.) {
     // Delta reflections and BSDF-only paths have no direct-light sample.
     if (shadowless(light)) { return vec3f(0.); }
     let pl = light_pdf(light, ro, rd, hit.t) * light_selection_pdf(hit.light, ro);
@@ -4650,6 +4788,10 @@ fn path_core(px: vec2f)->Sample {
   caustic_light=vec3f(0.);
   plain_sight=true;
   view_blur = 0.;
+  mirrors_met = 0u;
+  mirror_open = false;
+  mirror_back = 0.;
+  var gi_open = false;
   sample_albedo=vec3f(0.);
   sample_normal=vec3f(0.);
   glass_guide_pending=false;
@@ -4746,6 +4888,8 @@ fn path_core(px: vec2f)->Sample {
       glass_guide_pending = false;
       split_leg = true;
       view_blur = select(0., 1., leg == 2u);
+      mirror_open = false;
+      mirror_back = 0.;
       if (mode() == 3u) { plain_sight = leg == 1u; clear_bounces = 0u; }
       if (leg == 2u) {
         // Leaving the fog, not a mirror: the light there is already counted.
@@ -5014,6 +5158,7 @@ fn path_core(px: vec2f)->Sample {
     let coat_normal = select(sf.n, shading.sampled_coat_normal, spec_on(134217728u));
     let volume = select(vec4f(1.,1.,1.,0.), shading.volume, spec_on(131072u));
     var m = sf.m;
+    let sharp = m.spec.x;
     // A sharp lens or mirror behind a blurred reflection focuses a lamp into
     // specks that a few paths find by luck. Blur it a little as well: the
     // view cannot show the difference, and lamps can then be aimed at.
@@ -5254,6 +5399,23 @@ fn path_core(px: vec2f)->Sample {
     guide_pos = sf.p;
     let photon_caustic_chain = photons_on && (chain == 1 || chain == 2);
     glass_exit_nee = exiting_rough_glass(m, front) && !photon_caustic_chain;
+    var mirror_aimed = false;
+    mirror_back = 0.;
+    if (mirror_aiming() && mirror_open) {
+      mirror_length += distance(ro, sf.p);
+      mirror_open = mirrors_met < MIRROR_CHAIN && m.base.w >= .99 && sharp <= .04 && m.extra.w == 0. && m.spec.y <= 0.
+          && m.emit.w <= 0. && dot(n, ng) > .9999 && abs(dot(flat_normal(h), ng)) > .9999;
+      if (mirror_open) {
+        var tint = schlick(m.base.xyz, dot(ng, v));
+        if (mirrors_met > 0u) { tint *= mirrors[mirrors_met - 1u].tint; }
+        mirrors[mirrors_met] = Mirror(sf.p, shading.light_group, ng, tint);
+        mirrors_met++;
+        // The matte part of the rough surface still needs the usual ways.
+        mirror_aimed = gloss.sharp;
+        mirror_back = select(0., mirror_length, gloss.sharp);
+        mirror_pdf = gloss.pdf;
+      }
+    }
     glass_exit_p = sf.p - ng * ray_epsilon();
     if (spec_on(131072u) && w.trans > 0.5 && m.spec.x >= 0.075) { frosted = true; }
     if (!direct_bsdf_only && (w.trans < 0.999 || glass_exit_nee)) {
@@ -5264,7 +5426,7 @@ fn path_core(px: vec2f)->Sample {
       var lamps = vec3f(0.);
       let in_glow_pass = was_primary && !thin_leaf(m) && m.emit.w <= 0. && glow_meets(h);
       if (rig_lighting && !glass_exit_nee) { if (!in_glow_pass) { lamps = sample_rig(p, n, v, m, w); } }
-      else { lamps = sample_lights(p, n, v, m, w, false); }
+      else if (!mirror_aimed) { lamps = sample_lights(p, n, v, m, w, false); }
       // What shows sharply in frosted glass, or in a floor beside it, is not
       // smoothed the way a distant bounce is. Aim at glowing meshes there too.
       let glow_leaves = glass_exit_nee && any(refract(-v, n, max(m.extra.x, 1.001)) != vec3f(0.));
@@ -5574,6 +5736,7 @@ fn path_core(px: vec2f)->Sample {
         guide_train_tp = max(dot(tp, vec3f(0.2126, 0.7152, 0.0722)), 1e-4);
       }
       if (gi_eligible && gi_begin_candidate(p, n, gi_coeff, m.spec.x, s.object, (u32(m.policy.y) & 2u) != 0u, max(dot(n, l), 1e-4), s.radiance)) {
+        gi_open = true;
         tp = vec3f(1.0);
         s.radiance = vec3f(0.0);
         last_pdf = select(pdf_reflect(m, w, n, v, l), 0.0, direct_bsdf_only);
@@ -5586,6 +5749,16 @@ fn path_core(px: vec2f)->Sample {
     }
     if (r < w.coat / wr) { chain = 0; }
     if (dot(l, ng) <= 0.0) { break; }
+    if (mirror_aiming() && mirrors_met == 0u) {
+      let by_spec = r * wr < w.coat + w.spec;
+      mirror_open = r >= w.coat / wr && (by_spec || r >= (w.coat + w.spec + w.fiber) / wr) && !focused && !split_glint
+          && !gi_open && m.emit.w <= 0. && m.spec.x > .05 && m.spec.x < select(.35, .6, m.base.w > .5) && m.extra.w == 0.
+          && medium_majorant() <= 0.;
+      if (mirror_open) {
+        gloss = Gloss(p, m.spec.x * m.spec.x, n, w.spec, v, w.diff, mix(vec3f(fresnel_dielectric_f0(m)), m.base.xyz, opaque_metallic(m)), 0., tp, by_spec);
+        mirror_length = 0.;
+      }
+    }
     var f: vec3f;
     var pdf: f32;
     if (split_glint && glint.width > 0.) {
@@ -5601,6 +5774,7 @@ fn path_core(px: vec2f)->Sample {
       pdf = rp.pdf;
     }
     if (pdf <= 1e-8) { break; }
+    if (mirrors_met == 0u) { gloss.pdf = pdf; }
     tp *= f / pdf;
     if (mode() == 2u && b >= 1u) {
       let reach = max(tp.x, max(tp.y, tp.z));
@@ -5616,6 +5790,10 @@ fn path_core(px: vec2f)->Sample {
   }
   glint.width = 0.;
   if (leg == 0u) { gi_finalize(&s.radiance); }
+  }
+  // Out here, where the loop above need not make room for it.
+  if (mirror_aiming()) {
+    for (var i = 1u; i <= mirrors_met; i++) { s.radiance += limit_indirect(mirrored_lamps(i), true); }
   }
   if (mode() != 2u && mode() != 3u && !(defer_aniso && hit_aniso) && any(split_tp > vec3f(0.0))) {
     shading.prev_light_group = split_lg;
@@ -5660,9 +5838,8 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   let h = P.dims.y;
   if (gid.x >= w || gid.y >= h) { return; }
   let idx = gid.y * w + gid.x;
-  // A second look at the pixels refine.wgsl marked in the first one.
+  // How many samples refine.wgsl asked for, in a second look.
   let refine = select(0u, u32(accum[idx].w * 0.25), mode() == 3u && P.ambient.w < -1.5);
-  if (mode() == 3u && P.ambient.w < -1.5 && refine == 0u) { return; }
   if(!skip_convergence_check && mode()==0u && P.counts.z==0u && world_on()){
     let settings=world_row(5u);let a=accum[idx];
     // A filling photon grid is a correlated estimator: a quiet early pixel
@@ -6078,10 +6255,21 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   }
 }
 
+// A second look visits only the tiles that refine.wgsl listed.
+fn second_look(gid: vec2u) -> vec2u {
+  if (mode() != 3u || P.ambient.w > -1.5) { return gid; }
+  let list = 2u * P.dims.x * P.dims.y + 256u;
+  let slot = (gid.y / 8u) * 256u + gid.x / 8u;
+  if (slot >= u32(ebuf[list].x)) { return vec2u(0xffffffffu); }
+  let tile = u32(ebuf[list + 1u + slot].x);
+  let across = (P.dims.x + 7u) / 8u;
+  return vec2u(tile % across, tile / across) * 8u + gid % 8u;
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) lid: u32) {
   load_wg_lights(lid);
-  trace_pixel(gid.xy, false);
+  trace_pixel(second_look(gid.xy), false);
 }
 
 // ── Normals packed in two floats (octahedral) ──

@@ -15,68 +15,85 @@ struct Refine {
   limits: vec4f,    // doubt times structure: where to start, where to add most
 }
 @group(0) @binding(0) var<uniform> Q: Refine;
-@group(0) @binding(1) var<storage, read_write> target_plane: array<vec4f>;
-@group(0) @binding(2) var<storage, read_write> source: array<vec4f>;
-@group(0) @binding(4) var<storage, read_write> ebuf: array<vec4f>;
+// The filter's output, free until it runs: a row per block, then one per tile.
+@group(0) @binding(1) var<storage, read_write> scratch: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> accum: array<vec4f>;
+// The light emitted, then a second plane, the film filter's table and the list
+// of tiles that second_look() in trace.wgsl reads: their number, then a row each.
+@group(0) @binding(3) var<storage, read_write> ebuf: array<vec4f>;
+struct Args { count: atomic<u32>, x: u32, y: u32, z: u32 }
+@group(0) @binding(4) var<storage, read_write> args: Args;
 
-const TILE = 8;
 const BLOCK = 4;
 // The blocks of a tile and its eight neighbours, with one more all around.
 const SPAN = 8;
 
+fn blocks() -> vec2u { return (Q.dims.xy + 3u) / 4u; }
 fn tiles() -> vec2u { return (Q.dims.xy + 7u) / 8u; }
+fn list() -> u32 { return 2u * Q.dims.x * Q.dims.y + 256u; }
+
+// Each block of pixels: how bright it looks, and its squared doubt.
+@compute @workgroup_size(8, 8)
+fn gather(@builtin(global_invocation_id) g: vec3u) {
+  if (any(g.xy >= blocks())) { return; }
+  var sum = vec2f(0.);
+  for (var k = 0u; k < 16u; k++) {
+    let p = min(g.xy * 4u + vec2u(k % 4u, k / 4u), Q.dims.xy - 1u);
+    let i = p.y * Q.dims.x + p.x;
+    let l = dot(accum[i].xyz + ebuf[i].xyz, vec3f(.2126, .7152, .0722));
+    let d = floor(accum[i].w * .25) / 255.;
+    sum += vec2f(sqrt(l / (1. + l)), d * d);
+  }
+  scratch[g.y * blocks().x + g.x] = vec4f(sum / 16., 0., 0.);
+}
 
 // One invocation per tile.
-// target_plane: the filter's output, free until it runs. source: accum.
 @compute @workgroup_size(8, 8)
-fn measure(@builtin(global_invocation_id) tile: vec3u) {
+fn choose(@builtin(global_invocation_id) tile: vec3u) {
   if (any(tile.xy >= tiles())) { return; }
-  let size = vec2i(Q.dims.xy);
-  let corner = vec2i(tile.xy) * TILE - (TILE + BLOCK);
-  var block: array<f32, 64>;
-  var doubt = 0.;
+  let size = vec2i(blocks());
+  var block: array<vec2f, 64>;
   for (var b = 0; b < SPAN * SPAN; b++) {
-    let at = vec2i(b % SPAN, b / SPAN);
-    let inner = all(at > vec2i(0)) && all(at < vec2i(SPAN - 1));
-    var sum = 0.;
-    for (var k = 0; k < BLOCK * BLOCK; k++) {
-      let p = clamp(corner + at * BLOCK + vec2i(k % BLOCK, k / BLOCK), vec2i(0), size - 1);
-      let i = u32(p.y * size.x + p.x);
-      let l = dot(source[i].xyz + ebuf[i].xyz, vec3f(.2126, .7152, .0722));
-      sum += sqrt(l / (1. + l));
-      if (inner) {
-        let d = floor(source[i].w * .25) / 255.;
-        doubt += d * d;
-      }
-    }
-    block[b] = sum / f32(BLOCK * BLOCK);
+    let p = clamp(vec2i(tile.xy) * 2 - 3 + vec2i(b % SPAN, b / SPAN), vec2i(0), size - 1);
+    block[b] = scratch[p.y * size.x + p.x].xy;
   }
-  doubt = sqrt(doubt / f32((SPAN - 2) * (SPAN - 2) * BLOCK * BLOCK));
+  var doubt = 0.;
   var structure = 0.;
   for (var y = 1; y < SPAN - 1; y++) {
     for (var x = 1; x < SPAN - 1; x++) {
       var around = 0.;
-      for (var j = 0; j < 9; j++) { around += block[(y + j / 3 - 1) * SPAN + x + j % 3 - 1]; }
-      let d = block[y * SPAN + x] - around / 9.;
+      for (var j = 0; j < 9; j++) { around += block[(y + j / 3 - 1) * SPAN + x + j % 3 - 1].x; }
+      let d = block[y * SPAN + x].x - around / 9.;
       structure += d * d;
+      doubt += block[y * SPAN + x].y;
     }
   }
-  structure = sqrt(structure / f32((SPAN - 2) * (SPAN - 2)));
-  let need = sqrt(doubt) * structure;
+  let need = sqrt(doubt * structure) / 36.;
   // Whole sets of the rays that cover a pixel evenly (PIXEL_GRID), so that
   // edges keep their exact coverage.
   let most = f32(Q.dims.z);
   var extra = 0.;
   if (need > Q.limits.x) { extra = min(8. * ceil(saturate((need - Q.limits.x) / (Q.limits.y - Q.limits.x)) * most / 8. + 1e-3), most); }
-  target_plane[tile.y * tiles().x + tile.x] = vec4f(extra, 0., 0., 0.);
+  let id = tile.y * tiles().x + tile.x;
+  scratch[blocks().x * blocks().y + id] = vec4f(extra, 0., 0., 0.);
+  if (extra > 0.) { ebuf[list() + 1u + atomicAdd(&args.count, 1u)] = vec4f(f32(id), 0., 0., 0.); }
 }
 
-// target_plane: accum. source: the plane measure() wrote.
+@compute @workgroup_size(1)
+fn finish() {
+  let count = atomicLoad(&args.count);
+  ebuf[list()] = vec4f(f32(count), 0., 0., 0.);
+  args.x = min(count, 256u);
+  args.y = (count + 255u) / 256u;
+  args.z = 1u;
+}
+
+// Leave in accum.w what each pixel is to add, in place of its doubt.
 @compute @workgroup_size(8, 8)
 fn mark(@builtin(global_invocation_id) g: vec3u) {
   if (any(g.xy >= Q.dims.xy)) { return; }
   let i = g.y * Q.dims.x + g.x;
   let tile = g.xy / 8u;
-  let w = target_plane[i].w;
-  target_plane[i].w = w - 4. * floor(w * .25) + 4. * source[tile.y * tiles().x + tile.x].x;
+  let w = accum[i].w;
+  accum[i].w = w - 4. * floor(w * .25) + 4. * scratch[blocks().x * blocks().y + tile.y * tiles().x + tile.x].x;
 }
