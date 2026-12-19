@@ -304,11 +304,6 @@ pub fn less_than(a: &JsValue, b: &JsValue) -> bool {
     is_less_than(a, b) == Some(true)
 }
 
-/// `a > b`.
-pub fn greater_than(a: &JsValue, b: &JsValue) -> bool {
-    is_less_than(b, a) == Some(true)
-}
-
 /// `a <= b`.
 pub fn less_equal(a: &JsValue, b: &JsValue) -> bool {
     is_less_than(b, a) == Some(false)

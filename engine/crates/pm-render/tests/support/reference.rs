@@ -609,8 +609,9 @@ fn draw_pass<'d>(
     let layers = if let Some(layer) = explicit {
         vec![layer]
     } else {
+        let owners = pm_eval::groups::LayerOwners::of(&all);
         scope
-            .compositing_layers(&all, parent_id.as_ref(), &mut boundary)
+            .compositing_layers_with(&all, &owners, parent_id.as_ref(), &mut boundary)
             .map_err(fail)?
     };
     let matte_sources: Vec<_> = all

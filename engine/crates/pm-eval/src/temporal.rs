@@ -360,29 +360,6 @@ pub fn unit_handle_from_ease(ease: TemporalEase, dt: f64, dv: f64, side: Side) -
     })
 }
 
-/// `segmentUnitCurve(a, b)`: the segment as a CSS `cubic-bezier`; `None`
-/// when flat.
-pub fn segment_unit_curve(a: &EaseKeyframe, b: &EaseKeyframe) -> Option<[f64; 4]> {
-    let dt = b.t - a.t;
-    let (Some(va), Some(vb)) = (a.v, b.v) else {
-        return None;
-    };
-    if !(dt > EPSILON) {
-        return None;
-    }
-    let dv = vb - va;
-    if !(dv.abs() > EPSILON) {
-        return None;
-    }
-    let curve = segment_control_points(a, b);
-    Some([
-        (curve.p1.t - a.t) / dt,
-        (curve.p1.v - va) / dv,
-        (curve.p2.t - a.t) / dt,
-        (curve.p2.v - va) / dv,
-    ])
-}
-
 /// `autoBezierSpeed(previous, key, next)`: the slope through the neighbours,
 /// flattened at a local extremum.
 pub fn auto_bezier_speed(
