@@ -156,6 +156,11 @@ def rpaths(binary):
     return sorted(set(re.findall(r"^\s*path (.+?) \(offset \d+\)$", text, re.M)))
 
 
+def links_oidn(binary):
+    text = subprocess.run(["otool", "-L", str(binary)], check=True, capture_output=True, text=True).stdout
+    return "libOpenImageDenoise" in text
+
+
 def new_destination(path):
     path = Path(path).absolute()
     if path.exists() or path.is_symlink():
@@ -300,22 +305,16 @@ def bundle(executable, destination, channel, version, build,
     # to sign() so inside-out Developer ID + hardened runtime seals every dylib.
     if compile_assets:
         exe_path = contents / "MacOS" / EXECUTABLE
-        otool_out = subprocess.run(
-            ["otool", "-L", str(exe_path)], check=True, capture_output=True, text=True,
-        ).stdout
-        if isinstance(otool_out, bytes):
-            otool_out = otool_out.decode("utf-8", errors="ignore")
-        links_oidn = "libOpenImageDenoise" in otool_out
-        resolved_oidn = oidn_dir or (Path(os.environ["OIDN_DIR"]) if os.environ.get("OIDN_DIR") else None)
-        if links_oidn or oidn_dir is not None:
-            if resolved_oidn is None:
+        if oidn_dir is not None or links_oidn(exe_path):
+            oidn_dir = oidn_dir or os.environ.get("OIDN_DIR")
+            if not oidn_dir:
                 raise ValueError("executable links libOpenImageDenoise; pass --oidn-dir or set OIDN_DIR")
             run([
                 sys.executable,
                 str(NATIVE / "scripts" / "bundle-oidn.py"),
                 str(destination),
                 "--oidn-dir",
-                str(resolved_oidn),
+                str(oidn_dir),
                 "--no-sign",
             ])
             for rpath in rpaths(exe_path):
@@ -454,12 +453,7 @@ def verify_helpers(app):
     if len(result.stdout) < 4:
         raise ValueError(f"pm-store-helper failed to start (rc={result.returncode})")
     exe = app / "Contents/MacOS" / EXECUTABLE
-    exe_deps = subprocess.run(
-        ["otool", "-L", str(exe)], check=True, capture_output=True, text=True,
-    ).stdout
-    if isinstance(exe_deps, bytes):
-        exe_deps = exe_deps.decode("utf-8", errors="ignore")
-    if "libOpenImageDenoise" in exe_deps:
+    if links_oidn(exe):
         frameworks = app / "Contents/Frameworks"
         if "@executable_path/../Frameworks" not in rpaths(exe):
             raise ValueError("executable missing @executable_path/../Frameworks rpath for OIDN")
