@@ -1674,6 +1674,61 @@ fn seed_floor(@builtin(global_invocation_id) g: vec3u) {
         assert_eq!(r.opaque_layers, [true, false]);
     }
 
+    /// Video on a sheet can turn clear between two frames of one scene, with
+    /// nothing but its pixels uploaded.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_texture_that_turns_clear_stops_casting_a_shadow_in_every_path() {
+        use crate::{math::{Vec3, v3}, scene::{Camera, GpuLight, Material, Object}};
+        let Ok(mut r) = Renderer::new(16, 16) else { return };
+        let sheet = |z: f32, material| {
+            let mut mesh = crate::mesh::Mesh::default();
+            mesh.positions = [(-9., -9.), (9., -9.), (9., 9.), (-9., 9.)].map(|(x, y)| v3(x, y, z)).into();
+            mesh.normals = vec![v3(0., 0., 1.); 4];
+            mesh.uvs = vec![[0.5; 2]; 4];
+            mesh.indices = vec![[0, 1, 2], [0, 2, 3]];
+            Object { mesh, material }
+        };
+        let mut scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        scene.camera = Camera::lens(v3(0., 0., 3.), Vec3::ZERO, 50., 0.);
+        scene.shadow_catcher = false;
+        scene.lights.clear();
+        scene.world = Default::default();
+        scene.environment = (Vec3::ZERO, Vec3::ZERO);
+        scene.extra_lights = vec![GpuLight::sun(v3(0., 0., 1.), 0.01, Vec3::splat(3000.))];
+        scene.materials = vec![Material::dielectric(Vec3::splat(0.7), 1.); 2];
+        // The sheet hangs behind the camera, between the wall and the sun.
+        scene.objects = vec![sheet(0., 0), sheet(5., 1)];
+        let mut prepared = scene.prepare();
+        prepared.materials[1].maps[0] = 0.;
+        type Path = fn(&mut Renderer);
+        let mut paths: Vec<(&str, Path)> = vec![("trace", |r| { r.trace(4, 1, true, 64); })];
+        #[cfg(feature = "metalfx")]
+        paths.push(("encoded", |r| {
+            r.instant_neural = true;
+            let mut enc = r.device.create_command_encoder(&Default::default());
+            assert!(r.encode_single_trace_pass(&mut enc, 4, 1, 64).is_some());
+            r.queue.submit([enc.finish()]);
+            r.instant_neural = false;
+        }));
+        #[cfg(feature = "oidn")]
+        paths.push(("adaptive", |r| {
+            r.trace_adaptive_variable(4, 4, 1, 64, 0., 0., 60_000, false, &|| false).unwrap();
+        }));
+        for (name, path) in paths {
+            r.set_maps_layers(&[&[255u8; 4]], 1, 1);
+            r.set_scene(&scene, &prepared);
+            if !r.uses_hardware_rt() { return; }
+            r.caustics = false;
+            let wall = |r: &Renderer| r.linear_beauty()[(8 * 16 + 8) * 4];
+            path(&mut r);
+            assert!(wall(&r) < 1e-3, "{name}: the solid sheet lets light through");
+            r.update_map(&[255, 255, 255, 0], 1, 1, 0);
+            path(&mut r);
+            assert!(wall(&r) > 0.05, "{name}: the clear sheet still casts a shadow");
+        }
+    }
+
     #[test]
     fn coverage_follows_base_color_bindings_and_animated_layer_updates() {
         let Ok(mut r) = Renderer::new(32, 32) else { return };
@@ -4809,6 +4864,7 @@ impl Renderer {
         }
         self.film_reset = false;
         self.timings = Default::default();
+        self.refresh_shadow_masks();
         let start = Instant::now();
         self.drop_stale_photon_map(bounces);
         let kernel = self.prepare_trace(mode_opt, photons, bounces);
@@ -5308,6 +5364,7 @@ impl Renderer {
         let max_samples = max_samples.max(min_samples);
 
         self.timings = Default::default();
+        self.refresh_shadow_masks();
         self.film_reset = false;
         self.frame = self.seed_salt.wrapping_mul(4099);
         if !self.precompute_caustics {
