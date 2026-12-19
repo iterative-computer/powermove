@@ -229,19 +229,6 @@ export function unitHandleFromEase(
   return side === 'out' ? [fraction, rise] : [1 - fraction, 1 - rise];
 }
 
-/** The segment's shape as a CSS-style `cubic-bezier`; null when it is flat. */
-export function segmentUnitCurve(a: EaseKeyframe, b: EaseKeyframe): UnitCurve | null {
-  const dt = b.t - a.t;
-  if (!(dt > EPSILON) || !numeric(a.v) || !numeric(b.v)) return null;
-  const dv = b.v - a.v;
-  if (!(Math.abs(dv) > EPSILON)) return null;
-  const curve = segmentControlPoints(a, b);
-  return [
-    (curve.p1.t - a.t) / dt, (curve.p1.v - a.v) / dv,
-    (curve.p2.t - a.t) / dt, (curve.p2.v - a.v) / dv,
-  ];
-}
-
 /* ── auto bezier ─────────────────────────────────────────────────────────── */
 
 /**
@@ -272,74 +259,7 @@ export function refreshAutoBezier(keys: EaseKeyframe[]): void {
   }
 }
 
-/** Copy the edited side's speed across a continuous key, keeping influences. */
-export function applyContinuity(key: EaseKeyframe, edited: 'in' | 'out'): void {
-  if (!key.continuous) return;
-  const speed = edited === 'in' ? key.inEase.speed : key.outEase.speed;
-  if (edited === 'in') {
-    key.outEase = makeEase(speed, key.outEase?.influence ?? AUTO_INFLUENCE);
-    if (key.outInterp === 'linear') key.outInterp = 'bezier';
-  } else {
-    key.inEase = makeEase(speed, key.inEase?.influence ?? AUTO_INFLUENCE);
-    if (key.inInterp === 'linear') key.inInterp = 'bezier';
-  }
-}
-
 /* ── graph-editor handles ────────────────────────────────────────────────── */
-
-/** Where a key's direction handle sits, in (seconds, value); null when hidden. */
-export function handleControlPoint(
-  keys: EaseKeyframe[], index: number, side: 'in' | 'out',
-): TimeValue | null {
-  const key = keys[index];
-  if (!key) return null;
-  if (side === 'out') {
-    const next = keys[index + 1];
-    if (!next || isHeldSegment(key, next)) return null;
-    return segmentControlPoints(key, next).p1;
-  }
-  const previous = keys[index - 1];
-  if (!previous || isHeldSegment(previous, key)) return null;
-  return segmentControlPoints(previous, key).p2;
-}
-
-export interface HandleDragOptions {
-  /** AE's Cmd/Ctrl-drag: break a continuous tangent into independent handles. */
-  breakContinuity?: boolean;
-}
-
-/**
- * Drop a direction handle at `point`. Horizontal distance becomes influence,
- * vertical slope becomes speed — the two axes of AE's Keyframe Velocity dialog.
- */
-export function setHandleFromPoint(
-  keys: EaseKeyframe[], index: number, side: 'in' | 'out', point: TimeValue,
-  { breakContinuity = false }: HandleDragOptions = {},
-): boolean {
-  const key = keys[index];
-  const neighbour = side === 'out' ? keys[index + 1] : keys[index - 1];
-  if (!key || !neighbour) return false;
-  const dt = Math.abs(neighbour.t - key.t);
-  if (!(dt > EPSILON)) return false;
-  const reach = side === 'out' ? point.t - key.t : key.t - point.t;
-  const influence = clampInfluence(Math.abs(reach) / dt * 100);
-  const span = influence / 100 * dt;
-  const keyValue = numeric(key.v) ? key.v : 0;
-  const rise = side === 'out' ? point.v - keyValue : keyValue - point.v;
-  const ease = makeEase(rise / span, influence);
-  /* AE promotes an auto key to continuous bezier the moment you touch it. */
-  if (key.autoBezier) { key.autoBezier = false; key.continuous = true; }
-  if (breakContinuity) key.continuous = false;
-  if (side === 'out') {
-    key.outEase = ease;
-    if (key.outInterp === 'linear') key.outInterp = 'bezier';
-  } else {
-    key.inEase = ease;
-    if (key.inInterp === 'linear') key.inInterp = 'bezier';
-  }
-  applyContinuity(key, side);
-  return true;
-}
 
 /* ── interpolation commands ──────────────────────────────────────────────── */
 
@@ -362,68 +282,6 @@ export function easyEase(keys: EaseKeyframe[], index: number, side: EaseSide = '
       key.outInterp = 'bezier';
       key.outEase = makeEase(0, EASY_EASE_INFLUENCE);
     }
-  }
-}
-
-/** Set a key's interpolation the way AE's Keyframe Interpolation dialog does. */
-export function setInterpolation(
-  keys: EaseKeyframe[], index: number, side: EaseSide,
-  type: InterpolationType | 'continuous' | 'auto',
-): void {
-  const key = keys[index];
-  if (!key) return;
-  const which = sides(side);
-  if (type === 'auto' || type === 'continuous') {
-    key.autoBezier = type === 'auto';
-    key.continuous = true;
-    const speed = type === 'auto'
-      ? autoBezierSpeed(keys[index - 1], key, keys[index + 1])
-      : (key.outInterp === 'bezier' ? key.outEase.speed
-        : key.inInterp === 'bezier' ? key.inEase.speed
-        : neighbourChordSpeed(keys, index));
-    for (const item of which) {
-      if (item === 'in') key.inEase = makeEase(speed, influenceFor(key.inEase, type));
-      else key.outEase = makeEase(speed, influenceFor(key.outEase, type));
-    }
-    if (which.includes('in')) key.inInterp = 'bezier';
-    if (which.includes('out')) key.outInterp = 'bezier';
-    return;
-  }
-  key.autoBezier = false;
-  if (type !== 'bezier') key.continuous = false;
-  for (const item of which) {
-    if (item === 'in') {
-      key.inInterp = type;
-      if (type === 'bezier') key.inEase = makeEase(key.inEase?.speed ?? 0, AUTO_INFLUENCE);
-    } else {
-      key.outInterp = type;
-      if (type === 'bezier') key.outEase = makeEase(key.outEase?.speed ?? 0, AUTO_INFLUENCE);
-    }
-  }
-}
-
-const influenceFor = (ease: TemporalEase | undefined, type: 'auto' | 'continuous'): number =>
-  type === 'auto' || !ease || !Number.isFinite(ease.influence) ? AUTO_INFLUENCE : ease.influence;
-
-function neighbourChordSpeed(keys: EaseKeyframe[], index: number): number {
-  const key = keys[index]!;
-  const next = keys[index + 1];
-  const previous = keys[index - 1];
-  if (next) return chordSpeed(key, next);
-  if (previous) return chordSpeed(previous, key);
-  return 0;
-}
-
-/** AE's Toggle Hold Keyframe: hold runs from this key to the next one. */
-export function setHold(keys: EaseKeyframe[], index: number, hold: boolean): void {
-  const key = keys[index];
-  if (!key) return;
-  if (hold) {
-    key.outInterp = 'hold';
-    key.autoBezier = false;
-    key.continuous = false;
-  } else if (key.outInterp === 'hold') {
-    key.outInterp = 'linear';
   }
 }
 
@@ -456,18 +314,6 @@ export function applyUnitCurve(keys: EaseKeyframe[], index: number, curve: UnitC
 }
 
 /* ── construction & migration ────────────────────────────────────────────── */
-
-export function linearKeyframeEase(): Pick<EaseKeyframe,
-  'inInterp' | 'outInterp' | 'inEase' | 'outEase' | 'autoBezier' | 'continuous'> {
-  return {
-    inInterp: 'linear',
-    outInterp: 'linear',
-    inEase: makeEase(0, LINEAR_INFLUENCE),
-    outEase: makeEase(0, LINEAR_INFLUENCE),
-    autoBezier: false,
-    continuous: false,
-  };
-}
 
 export type TemporalEaseFields = Pick<EaseKeyframe,
   'inInterp' | 'outInterp' | 'inEase' | 'outEase' | 'autoBezier' | 'continuous'>;

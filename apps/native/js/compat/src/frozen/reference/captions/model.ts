@@ -134,31 +134,6 @@ export function presetStyle(id: string, compositionHeight = 1080): CaptionStyle 
   return style;
 }
 
-/** Where a caption block sits. A preset brings its own position, but moving
-    a layer (a second language on top) keeps its look and preset label, and a
-    moved layer stays where it is when it switches presets. */
-export const CAPTION_POSITION_KEYS = ['placement', 'offsetX', 'offsetY'] as const;
-const samePosition = (a: CaptionStyle, b: CaptionStyle) => CAPTION_POSITION_KEYS.every(key => a[key] === b[key]);
-
-/** A style patch keeps its preset label only while its look still matches it. */
-export function patchStyle(style: CaptionStyle, patch: Partial<CaptionStyle>, compositionHeight = 1080): CaptionStyle {
-  if (typeof patch.preset === 'string' && patch.preset !== style.preset && captionPreset(patch.preset)) {
-    const { preset, ...rest } = patch;
-    const moved = !samePosition(style, presetStyle(style.preset, compositionHeight));
-    const position = moved ? Object.fromEntries(CAPTION_POSITION_KEYS.map(key => [key, style[key]])) : {};
-    return normalizeCaptionStyle({ ...presetStyle(preset, compositionHeight), ...position, ...rest });
-  }
-  const next = normalizeCaptionStyle({ ...style, ...patch });
-  if (patch.preset === undefined && next.preset !== 'custom') {
-    const reference = presetStyle(next.preset, compositionHeight);
-    const position = new Set<string>(CAPTION_POSITION_KEYS);
-    const changed = (Object.keys(patch) as Array<keyof CaptionStyle>)
-      .some(key => key !== 'preset' && !position.has(key) && reference[key] !== next[key]);
-    if (changed) next.preset = 'custom';
-  }
-  return next;
-}
-
 export function normalizeCaptionStyle(raw: unknown): CaptionStyle {
   const source = isRecord(raw) ? raw : {};
   const base = DEFAULT_CAPTION_STYLE;
@@ -318,16 +293,6 @@ export function cueRange(cues: readonly CaptionCue[], t0: number, t1: number): [
   return [first, lo];
 }
 
-export function captionsEnd(cues: readonly CaptionCue[]): number {
-  return cues.length ? cues[cues.length - 1]!.end : 0;
-}
-
-export function applyTextCase(text: string, textCase: CaptionStyle['textCase']): string {
-  if (textCase === 'upper') return text.toLocaleUpperCase();
-  if (textCase === 'lower') return text.toLocaleLowerCase();
-  return text;
-}
-
 /* ── text units ──────────────────────────────────────────
    Chinese and Japanese are written without spaces between words: transcript
    tokens join without a space, a line may break between any two characters,
@@ -341,25 +306,6 @@ const CJK_CLOSING = /[、。，．！？：；」』）】〕〉》〙〗〛…�
 const CJK_OPENING = /[「『（【〔〈《〘〖〚(\[{“‘]/u;
 
 export const isCjkChar = (char: string | undefined) => !!char && CJK.test(char);
-
-/** Words as cue text: spaced, except where Chinese or Japanese meet. */
-export function joinWords(texts: readonly string[]): string {
-  let out = '';
-  for (const raw of texts) {
-    const text = raw.trim();
-    if (!text) continue;
-    if (out && !isCjkChar(Array.from(out).at(-1)) && !isCjkChar(Array.from(text)[0])) out += ' ';
-    out += text;
-  }
-  return out;
-}
-
-/** Line length for segmentation: CJK characters count double. */
-export function displayLength(text: string): number {
-  let length = 0;
-  for (const char of text) length += isCjkChar(char) ? 2 : 1;
-  return length;
-}
 
 export interface TextToken {
   text: string;
@@ -391,32 +337,6 @@ export function textTokens(paragraph: string): TextToken[] {
 /** Every token of cue text, paragraph after paragraph, as layout numbers them. */
 export function cueTokens(text: string): TextToken[] {
   return text.split('\n').flatMap(textTokens);
-}
-
-/**
- * Word timings for highlight and word animation, one per layout token.
- * Transcribed cues carry real timings: they are used as they are when they
- * line up with the tokens, and spread over the tokens by character position
- * when they do not (Chinese/Japanese words cover several characters).
- * Otherwise each token gets a share of the cue proportional to its length,
- * which reads naturally for imported subtitles.
- */
-export function cueWords(cue: CaptionCue): CaptionWord[] {
-  const tokens = cueTokens(cue.text).map(token => token.text);
-  if (cue.words?.length && cue.words.length === tokens.length) {
-    return cue.words.map((word, index) => ({ ...word, text: tokens[index]! }));
-  }
-  const mapped = cue.words?.length ? wordsByCharacter(cue.words, tokens) : null;
-  if (mapped) return mapped;
-  const total = tokens.reduce((sum, token) => sum + token.length + 1, 0) || 1;
-  const span = cue.end - cue.start;
-  let at = cue.start;
-  return tokens.map(token => {
-    const length = span * (token.length + 1) / total;
-    const word = { text: token, start: round(at), end: round(at + length) };
-    at += length;
-    return word;
-  });
 }
 
 /** Token timings from word timings that spell the same characters. */
@@ -456,53 +376,6 @@ export interface CuePatch {
   words?: CaptionWord[] | null;
 }
 
-/** Apply patches, then keep every untouched neighbour where it was: a patched
-    cue is clamped between its neighbours instead of pushing them. */
-export function updateCues(cues: readonly CaptionCue[], patches: readonly CuePatch[]): CaptionCue[] {
-  const byId = new Map(patches.map(patch => [patch.id, patch]));
-  /* Untouched cues are shared, not copied: cue objects are never mutated in
-     place, and a drag on a long transcript patches one or two of thousands. */
-  const out = cues.slice();
-  const touched: number[] = [];
-  for (let index = 0; index < out.length; index++) {
-    const patch = byId.get(out[index]!.id);
-    if (!patch) continue;
-    const source = out[index]!;
-    const cue: CaptionCue = { ...source, ...(source.words ? { words: source.words.map(word => ({ ...word })) } : {}) };
-    out[index] = cue;
-    touched.push(index);
-    if (patch.text !== undefined) {
-      const text = cleanCueText(patch.text);
-      if (text !== cue.text) {
-        cue.text = text;
-        // Edited words no longer match their timings.
-        if (patch.words === undefined) delete cue.words;
-      }
-    }
-    if (patch.words === null) delete cue.words;
-    const previous = out[index - 1], next = out[index + 1];
-    const lower = previous && !byId.has(previous.id) ? previous.end : 0;
-    const upper = next && !byId.has(next.id) ? next.start : Infinity;
-    let start = patch.start !== undefined ? finite(patch.start, cue.start) : cue.start;
-    let end = patch.end !== undefined ? finite(patch.end, cue.end) : cue.end;
-    start = clamp(start, lower, upper - MIN_CUE_DURATION);
-    end = clamp(end, start + MIN_CUE_DURATION, Math.max(start + MIN_CUE_DURATION, upper));
-    const shift = Math.max(0, start) - cue.start;
-    // A cue moved as a whole carries its word timings with it.
-    if (cue.words && patch.words === undefined && shift && Math.abs(end - cue.end - shift) < 1e-6) {
-      cue.words = cue.words.map(word => ({ ...word, start: word.start + shift, end: word.end + shift }));
-    }
-    cue.start = round(Math.max(0, start));
-    cue.end = round(end);
-    if (Array.isArray(patch.words)) cue.words = patch.words.map(word => ({ ...word }));
-    if (cue.words) {
-      const words = normalizeWords(cue.words, cue.start, cue.end);
-      if (words) cue.words = words; else delete cue.words;
-    }
-  }
-  return stillNormal(out, touched) ? out : normalizeCues(out.filter(cue => cue.text), cueId);
-}
-
 /** Whether the cues patched at `touched` still leave the list sorted,
     disjoint and valid, so the full normalisation pass can be skipped. */
 function stillNormal(cues: readonly CaptionCue[], touched: readonly number[]): boolean {
@@ -513,93 +386,6 @@ function stillNormal(cues: readonly CaptionCue[], touched: readonly number[]): b
     if (next && cue.end > next.start + EPS) return false;
   }
   return true;
-}
-
-/** Add cues without moving existing ones; new cues are clipped to the gaps. */
-export function insertCues(cues: readonly CaptionCue[], added: readonly Partial<CaptionCue>[], makeId: () => string = cueId): CaptionCue[] {
-  const ids = new Set(cues.map(cue => cue.id));
-  const fresh = normalizeCues(added.map(cue => ({ ...cue, id: cue.id && !ids.has(cue.id) ? cue.id : makeId() })), makeId);
-  const out = cues.map(cue => ({ ...cue }));
-  for (const cue of fresh) {
-    const [first, last] = cueRange(out, cue.start, cue.end);
-    // Fit the new cue into the gap around its start.
-    const before = out.slice(0, first).at(-1);
-    let start = Math.max(cue.start, before?.end ?? 0);
-    let end = cue.end;
-    if (first < last) {
-      const overlap = out[first]!;
-      if (overlap.start <= start + EPS) start = overlap.end;
-      const next = out.slice(first).find(item => item.start >= start - EPS);
-      if (next) end = Math.min(end, next.start);
-    }
-    if (end - start < MIN_CUE_DURATION - EPS) continue;
-    const placed: CaptionCue = { ...cue, start: round(start), end: round(end) };
-    if (placed.words) {
-      const words = normalizeWords(placed.words, placed.start, placed.end);
-      if (words) placed.words = words; else delete placed.words;
-    }
-    const at = firstCueEndingAfter(out, placed.start);
-    out.splice(at, 0, placed);
-  }
-  return normalizeCues(out, makeId);
-}
-
-export function deleteCues(cues: readonly CaptionCue[], ids: readonly string[]): CaptionCue[] {
-  const remove = new Set(ids);
-  return cues.filter(cue => !remove.has(cue.id)).map(cue => ({ ...cue }));
-}
-
-/** Split one cue at layer time `at`. Text divides at word timings when
-    present, otherwise at the word boundary nearest the time proportion. */
-export function splitCue(cues: readonly CaptionCue[], id: string, at: number, makeId: () => string = cueId): { cues: CaptionCue[]; tailId: string | null } {
-  const index = cues.findIndex(cue => cue.id === id);
-  const cue = cues[index];
-  if (!cue || at <= cue.start + MIN_CUE_DURATION - EPS || at >= cue.end - MIN_CUE_DURATION + EPS) {
-    return { cues: cues.map(item => ({ ...item })), tailId: null };
-  }
-  const words = cueWords(cue);
-  let cut = words.findIndex(word => (word.start + word.end) / 2 >= at);
-  if (cut === -1) cut = words.length;
-  // Each half keeps at least one word when the cue has two or more.
-  if (words.length > 1) cut = clamp(cut, 1, words.length - 1);
-  const head = words.slice(0, cut), tail = words.slice(cut);
-  const lines = cue.text.split('\n');
-  const join = (part: CaptionWord[]) => joinWords(part.map(word => word.text));
-  const headText = words.length > 1 ? join(head) : lines[0] ?? cue.text;
-  const tailText = words.length > 1 ? join(tail) : joinWords(lines.slice(1)) || cue.text;
-  const tailId = makeId();
-  const first: CaptionCue = { id: cue.id, start: cue.start, end: round(at), text: headText };
-  const second: CaptionCue = { id: tailId, start: round(at), end: cue.end, text: tailText };
-  if (cue.words?.length) {
-    const realHead = cue.words.filter(word => (word.start + word.end) / 2 < at);
-    const realTail = cue.words.filter(word => (word.start + word.end) / 2 >= at);
-    const fit = (list: CaptionWord[], a: number, b: number) => normalizeWords(list, a, b);
-    const headWords = fit(realHead, first.start, first.end), tailWords = fit(realTail, second.start, second.end);
-    if (headWords) first.words = headWords;
-    if (tailWords) second.words = tailWords;
-  }
-  const out = cues.map(item => ({ ...item }));
-  out.splice(index, 1, first, second);
-  return { cues: out, tailId };
-}
-
-/** Merge the run of cues from the first to the last listed id into one. */
-export function mergeCues(cues: readonly CaptionCue[], ids: readonly string[]): { cues: CaptionCue[]; id: string | null } {
-  const wanted = new Set(ids);
-  const indices = cues.map((cue, index) => wanted.has(cue.id) ? index : -1).filter(index => index >= 0);
-  if (indices.length < 2) return { cues: cues.map(cue => ({ ...cue })), id: null };
-  const first = indices[0]!, last = indices[indices.length - 1]!;
-  const run = cues.slice(first, last + 1);
-  const merged: CaptionCue = {
-    id: run[0]!.id,
-    start: run[0]!.start,
-    end: run[run.length - 1]!.end,
-    text: joinWords(run.map(cue => joinWords(cue.text.split('\n'))))
-  };
-  if (run.every(cue => cue.words?.length)) merged.words = run.flatMap(cue => cue.words!.map(word => ({ ...word })));
-  const out = cues.map(cue => ({ ...cue }));
-  out.splice(first, run.length, merged);
-  return { cues: out, id: merged.id };
 }
 
 /** The shift a group of cues may move by without crossing an unmoved
@@ -614,23 +400,6 @@ export function moveLimits(cues: readonly CaptionCue[], ids: readonly string[]):
     for (let j = index + 1; j < cues.length; j++) if (!moving.has(cues[j]!.id)) { max = Math.min(max, cues[j]!.start - cue.end); break; }
   });
   return [min, max];
-}
-
-export function moveCues(cues: readonly CaptionCue[], ids: readonly string[], by: number): CaptionCue[] {
-  const [min, max] = moveLimits(cues, ids);
-  const dt = clamp(by, Math.min(min, 0), Math.max(max, 0));
-  const moving = new Set(ids);
-  return cues.map(cue => {
-    if (!moving.has(cue.id) || !dt) return { ...cue };
-    const moved: CaptionCue = { ...cue, start: round(cue.start + dt), end: round(cue.end + dt) };
-    if (cue.words) moved.words = cue.words.map(word => ({ ...word, start: round(word.start + dt), end: round(word.end + dt) }));
-    return moved;
-  });
-}
-
-/** Retime one edge of a cue, clamped between its neighbours. */
-export function trimCue(cues: readonly CaptionCue[], id: string, edge: 'start' | 'end', time: number): CaptionCue[] {
-  return updateCues(cues, [{ id, [edge]: time }]);
 }
 
 /** Shift every cue (all of them, so nothing collides) by `by` seconds. */

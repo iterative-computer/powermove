@@ -39,9 +39,8 @@ Svelte modules through `runtimeModules`. DOM helper bodies use only bridge globa
 when called; they do not require a document at bundle load.
 
 `src/frozen/host` additionally extracts the complete public host/contribution
-registry graph and PM-backed facade factories from the pinned commit.
-`bun run freeze-host` reproduces these files using TypeScript 5.9.3 and Prettier
-3.6.2. The regression checks regeneration against the tag. App imports for
+registry graph and PM-backed facade factories from the pinned commit; it is
+maintained by hand here too. App imports for
 Svelte mounting/subscriptions, haptics and optional profiling are dependency
 injections; elapsed-time diagnostics fall back to Date.now when no performance
 clock is attached. Runtime code has no Node/Bun imports or eval. The Store
@@ -244,8 +243,6 @@ bun test tests
 bun run typecheck
 bun run format
 bun run build
-bun run replay
-bun run corpus
 ```
 
 Linux result: **173 compat tests**, **36 remote-DOM tests**, **8 trace-recorder
@@ -270,7 +267,7 @@ actual native kernel leases or visual parity.
 activations with apiVersion 1, 2 and 3 manifests. The corpus exercises every
 contribution family, storage isolation, activation vars, six typed synchronous
 provider families, workspace appearance, async command visibility and menus,
-import defaults and drag payloads. `facades.test.ts` and `scripts/corpus.ts` run
+import defaults and drag payloads. `facades.test.ts` runs
 **95 call/argument/result comparisons** against facade functions loaded directly
 from the pinned tag's `kernel/install.ts`. Native operations are independent
 synthetic recording providers; 38 native-only assets/scene/extension delegates

@@ -12,9 +12,6 @@
     "test": "bun test tests",
     "build": "bun scripts/build-app.ts dist",
     "typecheck": "tsc --noEmit",
-    "replay": "bun scripts/replay.ts",
-    "corpus": "bun scripts/corpus.ts",
-    "freeze-host": "bun scripts/freeze-host.ts",
     "format": "prettier --check src tests scripts package.json tsconfig.json"
   },
   "devDependencies": {
