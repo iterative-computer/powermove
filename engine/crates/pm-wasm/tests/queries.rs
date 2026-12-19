@@ -145,9 +145,6 @@ fn nested_paths_and_replacement_scopes_are_native() {
 #[test]
 fn detached_scopes_are_content_addressed_and_do_not_reset_document_plans() {
     let mut e = engine();
-    let id = e
-        .intern(&parse(r#"{"comp":"C1","layer":"A","key":"opacity","via":"channel"}"#).unwrap())
-        .unwrap();
     let request = |v: i32| {
         format!(
             r#"{{"op":"ev","open":"C1","compJson":{{"fps":24,"layers":[{{"id":"A","from":0,"p":{{"opacity":{{"v":{v},"kf":[],"expr":"value + fps"}}}}}}]}},"layer":0,"key":"opacity","t":0}}"#
@@ -163,7 +160,12 @@ fn detached_scopes_are_content_addressed_and_do_not_reset_document_plans() {
             Some(31.0)
         );
         // Same layer/channel id in the document must retain its own answer.
-        assert_eq!(e.ev_id(id, 0.0).1, 50.0);
+        assert_eq!(
+            q(&mut e, r#"{"op":"ev","comp":"C1","layer":0,"key":"opacity","t":0}"#)
+                .get("ok")
+                .and_then(Value::as_f64),
+            Some(50.0)
+        );
     }
     assert_eq!(e.stats.detached_misses, 1);
     assert_eq!(e.stats.detached_hits, 8);
