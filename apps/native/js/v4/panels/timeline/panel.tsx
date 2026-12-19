@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { memo } from "../../src/memo";
 import { Fragment, type ComponentChildren } from "preact";
 import * as UI from "../../src/components";
@@ -16,7 +16,7 @@ import type {
   TrackRow,
 } from "./model";
 import { announcementText, type Announcement } from "./model";
-import { nativeEvent, type TimelineSession } from "./session";
+import { nativeEvent } from "./session";
 
 /** Sends an intent; the session's promise settles once the host applied it
  * (a caller may return nothing). */
@@ -2051,11 +2051,3 @@ export function TimelinePanel({
   );
 }
 
-/** Session activation is explicit and awaited by the worker before mounting.
- * An unready session has no invented loading copy or fabricated empty project.
- */
-export function ConnectedTimeline({ session }: { session: TimelineSession }) {
-  const [frame, setFrame] = useState(session.frame);
-  useEffect(() => session.subscribe(setFrame), [session]);
-  return frame ? <TimelinePanel frame={frame} send={session.send} /> : null;
-}

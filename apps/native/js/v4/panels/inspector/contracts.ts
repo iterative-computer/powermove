@@ -1,4 +1,4 @@
-import type { EditCommand, HostOperation, HostQuery } from "../../src/host-api";
+import type { HostOperation, HostQuery } from "../../src/host-api";
 import type { Json } from "../../src/protocol";
 import type { HostRows, Option, SegmentOption } from "../../src/components";
 import type {
@@ -360,10 +360,4 @@ export function rowBindings(row: Row): Binding[] {
       : []),
     ...(row.expression ? [row.expression.binding] : []),
   ];
-}
-export function transaction(
-  label: string,
-  commands: EditCommand[],
-): ModelOperation {
-  return { type: "edit", label, commands };
 }
