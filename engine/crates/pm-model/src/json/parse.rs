@@ -104,18 +104,6 @@ pub fn parse_with<B: TreeBuilder>(text: &str, builder: &mut B) -> Result<B::Out,
     Ok(value)
 }
 
-/// [`parse_bytes`] into the tree `builder` makes.
-pub fn parse_bytes_with<B: TreeBuilder>(
-    bytes: &[u8],
-    builder: &mut B,
-) -> Result<B::Out, ParseError> {
-    let text = core::str::from_utf8(bytes).map_err(|e| ParseError {
-        offset: e.valid_up_to(),
-        message: "invalid UTF-8",
-    })?;
-    parse_with(text, builder)
-}
-
 /// Inputs smaller than this parse on one thread.
 const PARALLEL_MIN_BYTES: usize = 8 << 20;
 /// The containers a parallel parse hands to its workers: the outermost whose
@@ -685,15 +673,6 @@ pub fn parse_parallel(text: &str) -> Result<Value, ParseError> {
 pub fn parse_file_text(bytes: &[u8]) -> Result<Value, ParseError> {
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
     parse_parallel(&String::from_utf8_lossy(bytes))
-}
-
-/// Read a project container, retiring the obsolete migration recovery archive.
-/// Its raw value is scanned only; it is never expanded into a model tree.
-/// Active undo lives in the envelope's bounded `history`, not this member.
-pub fn parse_project_file(bytes: &[u8]) -> Result<Value, ParseError> {
-    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-    let text = String::from_utf8_lossy(bytes);
-    parse_project_text(&text, false, false).map(|(document, _, _)| document)
 }
 
 pub(crate) struct ParsedProjectAssets {
@@ -1612,7 +1591,7 @@ mod tests {
         let bytes = format!(
             "\u{feff} {{ \"history\": false, \"proj\": {{\"layers\":[{{\"history\":[1]}}]}}, \"hi\\u0073tory\" : {raw}  , \"ws\": null }}"
         ).into_bytes();
-        let mut expected = parse_project_file(&bytes).unwrap();
+        let mut expected = parse_file_text(&bytes).unwrap();
         let expected_history = expected.as_object_mut().unwrap().remove("history").unwrap();
         let (document, history) = parse_project_file_with_history(bytes).unwrap();
         assert_eq!(document, expected);
@@ -1643,7 +1622,7 @@ mod tests {
             r#"{"proj":{},"history":[] ,}"#,
             r#"{"proj":{},"history":[] } garbage"#,
         ] {
-            let expected = parse_project_file(text.as_bytes()).unwrap_err();
+            let expected = parse_file_text(text.as_bytes()).unwrap_err();
             let actual = parse_project_file_with_history(text.as_bytes().to_vec())
                 .err()
                 .unwrap();
@@ -1660,14 +1639,14 @@ mod tests {
             br#"{"name":"bare","history":[{"data":"unchanged"}]}"#,
         ] {
             let (document, history) = parse_project_file_with_history(bytes.to_vec()).unwrap();
-            assert_eq!(document, parse_project_file(bytes).unwrap());
+            assert_eq!(document, parse_file_text(bytes).unwrap());
             assert!(history.is_none());
         }
         let bytes = b"{\"proj\":{},\"history\":\"\xff\"}";
         let (_, history) = parse_project_file_with_history(bytes.to_vec()).unwrap();
         assert_eq!(
             history.unwrap().json().parse(),
-            parse_project_file(bytes)
+            parse_file_text(bytes)
                 .unwrap()
                 .get("history")
                 .unwrap()
@@ -1715,7 +1694,7 @@ mod tests {
     fn keeps_lone_surrogates() {
         let v = parse(r#""a\ud800b""#).unwrap();
         let s = v.as_js_string().unwrap();
-        assert!(s.has_lone_surrogates());
+        assert_eq!(s.as_str(), None);
         assert_eq!(
             s.utf16_units().collect::<Vec<_>>(),
             vec![0x61, 0xd800, 0x62]

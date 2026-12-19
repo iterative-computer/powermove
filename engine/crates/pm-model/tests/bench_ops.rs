@@ -10,7 +10,7 @@ use pm_model::Document;
 use pm_model::binary::{decode, encode};
 use pm_model::json::{Value, parse};
 use pm_model::ops::diff_ops;
-use pm_model::patch::{Patch, diff_patches};
+use pm_model::patch::Patch;
 
 fn layer(i: usize) -> String {
     let channels: Vec<String> = [
@@ -67,29 +67,19 @@ fn structural_edits_on_884_layers() {
     for (kind, after) in [("reorder", reorder), ("insert", insert), ("delete", delete)] {
         let after = project(&after);
         let body = encode(&diff_ops(Some(&before), Some(&after))).unwrap();
-        let (leaf, _) = diff_patches(Some(&before), Some(&after));
-        let leaf_body = encode(&leaf.iter().cloned().map(Into::into).collect::<Vec<_>>()).unwrap();
-        let (mut ops_ms, mut leaf_ms) = (Vec::new(), Vec::new());
+        let mut ops_ms = Vec::new();
         for round in 0..60u64 {
             let mut doc = Document::new(Some(before.clone()), 1);
             let t = Instant::now();
             doc.apply_ops_at(&decode(&body).unwrap(), 2 + round)
                 .unwrap();
             ops_ms.push(t.elapsed().as_secs_f64() * 1e3);
-            let mut doc = Document::new(Some(before.clone()), 1);
-            let t = Instant::now();
-            doc.apply_ops_at(&decode(&leaf_body).unwrap(), 2 + round)
-                .unwrap();
-            leaf_ms.push(t.elapsed().as_secs_f64() * 1e3);
         }
         println!(
-            "{kind}: id-keyed body {} bytes, decode+apply p50 {:.3} p95 {:.3} ms | whole-array leaf body {} bytes, decode+apply p50 {:.3} p95 {:.3} ms",
+            "{kind}: id-keyed body {} bytes, decode+apply p50 {:.3} p95 {:.3} ms",
             body.len(),
             percentile(ops_ms.clone(), 0.5),
             percentile(ops_ms, 0.95),
-            leaf_body.len(),
-            percentile(leaf_ms.clone(), 0.5),
-            percentile(leaf_ms, 0.95)
         );
     }
     let property = vec![

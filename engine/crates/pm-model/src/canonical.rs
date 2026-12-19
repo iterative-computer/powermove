@@ -37,7 +37,7 @@
 //! TypeScript except where it depends on object insertion order, which the
 //! engine does not keep (noted on each function).
 
-use crate::json::{JsString, Map, Value, js_trim};
+use crate::json::{JsString, Map, Value};
 use crate::patch::{Patch, PathPart};
 
 /// Fields that belong to a composition rather than to the project. Must equal
@@ -294,54 +294,4 @@ pub fn canonicalize_patches(
         }
     }
     (f, b)
-}
-
-/// `normalizeCompositions(project, uid)`: gives the open composition an id
-/// and name and flattens nested `comp.comps` maps from older files into the
-/// project's one `comps` map.
-///
-/// When the same composition id appears more than once across nesting levels,
-/// TypeScript keeps the first in depth-first insertion order; this keeps the
-/// first in depth-first code-point order of ids.
-pub fn normalize_compositions(project: &mut Value, mut uid: impl FnMut(&str) -> String) {
-    let Value::Object(map) = project else {
-        return;
-    };
-    if open_comp_key(&Value::Object(map.clone())).is_none() {
-        map.insert("compId", Value::from(uid("C")));
-    }
-    let name_ok = matches!(map.get("compName"), Some(Value::String(s)) if s.as_str().is_none_or(|t| !js_trim(t).is_empty()));
-    if !name_ok {
-        let name = match map.get("name") {
-            Some(n) if n.is_truthy() => n.to_js_string(),
-            _ => JsString::from("Comp 1"),
-        };
-        map.insert("compName", Value::String(name));
-    }
-    let open = open_comp_key(&Value::Object(map.clone())).expect("set above");
-    let mut flat = Map::new();
-    fn visit(comps: Value, open: &JsString, flat: &mut Map) {
-        let Value::Object(comps) = comps else { return };
-        for (id, comp) in comps {
-            let Value::Object(mut comp) = comp else {
-                continue;
-            };
-            if id == *open {
-                continue;
-            }
-            let nested = comp.insert("comps", Value::Object(Map::new()));
-            comp.insert("id", Value::String(id.clone()));
-            let first = flat.get_key(&id).is_none();
-            if first {
-                flat.insert(id.clone(), Value::Object(comp));
-            }
-            if let Some(nested) = nested {
-                visit(nested, open, flat);
-            }
-        }
-    }
-    if let Some(comps) = map.remove("comps") {
-        visit(comps, &open, &mut flat);
-    }
-    map.insert("comps", Value::Object(flat));
 }

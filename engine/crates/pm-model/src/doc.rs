@@ -1249,34 +1249,8 @@ impl Document {
         Ok(ApplyOutcome { revision, changed })
     }
 
-    /// `root` at `revision`, reconciled against `base` (another mirror of the
-    /// same document, at or before `revision`): unchanged subtrees keep their
-    /// revisions and stay shared with `base`, so two sessions or two
-    /// consecutive resyncs of one large document hold one tree plus what
-    /// differs.
-    pub fn reconciled(base: &Document, root: Option<Value>, revision: u64) -> Document {
-        assert!(
-            revision >= base.revision,
-            "revision {revision} must not precede {}",
-            base.revision
-        );
-        let mut document = base.clone();
-        document.revision = revision;
-        document.digest.take();
-        document.edition = next_edition();
-        match (document.root.as_mut(), root) {
-            (Some(node), Some(value)) => {
-                node.reconcile(value, revision);
-            }
-            (_, value) => {
-                document.root = value.map(|v| LeafInterner::default().from_value(v, revision))
-            }
-        }
-        document
-    }
-
-    /// [`Document::reconciled`] with a tree parsed at `revision`
-    /// ([`Node::parse_bytes`]): identical results, without a `Value`.
+    /// Reconciles a tree parsed at `revision` ([`Node::parse_bytes`]) against
+    /// `base`, keeping unchanged subtrees shared with `base`.
     pub fn reconciled_node(base: &Document, root: Option<Node>, revision: u64) -> Document {
         assert!(
             revision >= base.revision,
@@ -1310,32 +1284,6 @@ impl Document {
             (Some(node), Some(new)) => node.reconcile_node(new, revision),
             (None, Some(new)) => {
                 self.root = Some(new);
-                true
-            }
-            (node, None) => {
-                let had = node.is_some();
-                self.root = None;
-                had
-            }
-        };
-        ApplyOutcome { revision, changed }
-    }
-
-    /// Replaces the whole document (a resync), reconciling against the current
-    /// tree so unchanged subtrees keep their revisions.
-    pub fn resync(&mut self, root: Option<Value>, revision: u64) -> ApplyOutcome {
-        assert!(
-            revision > self.revision,
-            "revision {revision} must exceed {}",
-            self.revision
-        );
-        self.revision = revision;
-        self.digest.take();
-        self.edition = next_edition();
-        let changed = match (self.root.as_mut(), root) {
-            (Some(node), Some(value)) => node.reconcile(value, revision),
-            (None, Some(value)) => {
-                self.root = Some(LeafInterner::default().from_value(value, revision));
                 true
             }
             (node, None) => {
@@ -1498,7 +1446,8 @@ mod saving_version_tests {
             Some("1.3.0")
         );
         assert_eq!(
-            Document::reconciled(&document, before, 2).saving_app_version(),
+            Document::reconciled_node(&document, before.map(|v| Node::from_value(v, 2)), 2)
+                .saving_app_version(),
             Some("1.3.0")
         );
     }

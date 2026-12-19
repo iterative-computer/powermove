@@ -124,12 +124,6 @@ impl JsString {
         }
     }
 
-    /// Whether the string contains unpaired surrogates.
-    #[cfg(test)]
-    pub(crate) fn has_lone_surrogates(&self) -> bool {
-        matches!(self.0, Repr::Wtf8(_))
-    }
-
     /// Code points, with unpaired surrogates as values in `0xD800..=0xDFFF`.
     pub fn code_points(&self) -> CodePoints<'_> {
         CodePoints {
@@ -598,7 +592,6 @@ mod tests {
         let pair = JsString::from_utf16_units(&[0xd83d, 0xde00]);
         assert_eq!(pair.as_str(), Some("😀"));
         let lone = JsString::from_utf16_units(&[0x61, 0xd800]);
-        assert!(lone.has_lone_surrogates());
         assert_eq!(lone.as_str(), None);
         assert_eq!(lone.utf16_units().collect::<Vec<_>>(), vec![0x61, 0xd800]);
         assert_eq!(lone.utf16_len(), 2);

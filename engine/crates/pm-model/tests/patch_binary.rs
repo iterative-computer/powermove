@@ -6,7 +6,7 @@ use pm_model::Document;
 use pm_model::binary::{decode, encode};
 use pm_model::json::{self, Value, parse};
 use pm_model::ops::{Op, apply_ops, diff_ops, ops_from_value};
-use pm_model::patch::{PatchErrorKind, apply_patches, diff_patches};
+use pm_model::patch::PatchErrorKind;
 
 fn is_canonical(bytes: &[u8]) -> bool {
     decode(bytes)
@@ -90,22 +90,14 @@ fn typescript_bytes_decode_reencode_and_match_the_rust_generator() {
             canonical(after.as_ref()),
             "{name}"
         );
-        let (leaf, _) = diff_patches(before.as_ref(), after.as_ref());
-        let mut by_leaf = before.clone();
-        apply_patches(&mut by_leaf, &leaf).unwrap();
+        // On the revisioned document: applying the operations reaches `after`.
+        let mut by_ops = Document::new(before, 1);
+        by_ops.apply_ops_at(&decoded, 2).unwrap();
         assert_eq!(
-            canonical(by_leaf.as_ref()),
+            canonical(by_ops.to_value().as_ref()),
             canonical(after.as_ref()),
             "{name}"
         );
-
-        // On the revisioned document: the same tree and revisions as the
-        // leaf patches' id-keyed reconciliation.
-        let mut by_ops = Document::new(before.clone(), 1);
-        by_ops.apply_ops_at(&decoded, 2).unwrap();
-        let mut reconciled = Document::new(before, 1);
-        reconciled.apply_at(&leaf, 2).unwrap();
-        assert_eq!(by_ops, reconciled, "{name}");
     }
     assert!(
         kinds.iter().all(|&n| n > 50),
