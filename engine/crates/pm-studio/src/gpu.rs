@@ -4854,7 +4854,6 @@ impl Renderer {
         }
         self.film_reset = false;
         self.timings = Default::default();
-        let (w, h) = (self.width, self.height);
         let start = Instant::now();
         self.drop_stale_photon_map(bounces);
         let kernel = self.prepare_trace(mode_opt, photons, bounces);
@@ -5373,7 +5372,7 @@ impl Renderer {
         let opaque_native = self.can_trace_opaque_native();
         let specialize_mask = self.trace_mask(photons, 0);
         if cancelled() {
-            return Err("Studio refinement superseded".into());
+            return Err(crate::SUPERSEDED.into());
         }
         if use_rt && photons {
             self.ensure_rt_photons(None);
@@ -5412,7 +5411,7 @@ impl Renderer {
 
         if cancelled() {
             restore(self);
-            return Err("Studio refinement superseded".into());
+            return Err(crate::SUPERSEDED.into());
         }
 
         // 1. Optional precomputed caustic photon pass (exact same physics as Path::Adaptive).
@@ -5431,7 +5430,7 @@ impl Renderer {
             p.caustic = [self.bounds[3] / 160.0, 0., if self.precompute_caustics { 2.0 } else { 1.0 }, 0.];
             if !self.emit_photons(p, photon_count, PHOTON_CHUNK, None, true, cancelled) {
                 restore(self);
-                return Err("Studio refinement superseded".into());
+                return Err(crate::SUPERSEDED.into());
             }
             self.wait();
             self.photons_emitted += photon_count as f32;
@@ -5440,7 +5439,7 @@ impl Renderer {
 
         if cancelled() {
             restore(self);
-            return Err("Studio refinement superseded".into());
+            return Err(crate::SUPERSEDED.into());
         }
 
         let fast_flag = if fast_adaptive { FAST_ADAPTIVE } else { 0 };
@@ -5477,7 +5476,7 @@ impl Renderer {
         while samples_done < min_samples {
             if cancelled() {
                 restore(self);
-                return Err("Studio refinement superseded".into());
+                return Err(crate::SUPERSEDED.into());
             }
             let n = (min_samples - samples_done).min(4);
             let is_first = samples_done == 0;
@@ -5511,7 +5510,7 @@ impl Renderer {
         while samples_done < max_samples {
             if cancelled() {
                 restore(self);
-                return Err("Studio refinement superseded".into());
+                return Err(crate::SUPERSEDED.into());
             }
             let elapsed_ms = budget_start.elapsed().as_secs_f64() * 1000.0;
             if trace_budget_ms > 0 && elapsed_ms >= trace_budget_ms as f64 {

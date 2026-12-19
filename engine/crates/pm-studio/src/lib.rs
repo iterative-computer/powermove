@@ -25,3 +25,6 @@ pub mod strategy;
 pub mod oidn;
 
 mod parallel;
+
+/// The error of every render that stopped because its caller asked it to.
+pub const SUPERSEDED: &str = "Studio refinement superseded";

@@ -526,7 +526,7 @@ impl StudioService {
             && source.is_cancellable_preview()
             && source.preview_cancelled(&request)
         {
-            return Err("Studio refinement superseded".into());
+            return Err(pm_studio::SUPERSEDED.into());
         }
         let mut quality = if matches!(tier, Tier::Final { .. }) {
             source
@@ -1297,7 +1297,7 @@ impl StudioService {
         let cancel_non_live = cancellable_preview && !live;
         let preview_final = interactive_preview && !live;
         if cancel_non_live && source.preview_cancelled(&request) {
-            return Err("Studio refinement superseded".into());
+            return Err(pm_studio::SUPERSEDED.into());
         }
         r.lean_paths = false;
         r.preserve_highlights = tier != Tier::QualityPlayback;
@@ -1622,7 +1622,7 @@ impl StudioService {
                         failures,
                     });
                 }
-                Err(error) if error == "Studio refinement superseded" => {
+                Err(error) if error == pm_studio::SUPERSEDED => {
                     return Err(error);
                 }
                 Err(error) => {
@@ -1820,7 +1820,7 @@ impl StudioService {
                             texture: source_tex,
                         });
                     }
-                    Err(error) if error == "Studio refinement superseded" => {
+                    Err(error) if error == pm_studio::SUPERSEDED => {
                         return Err(error);
                     }
                     Err(error) => {
@@ -1887,7 +1887,7 @@ impl StudioService {
                                 texture,
                             });
                         }
-                        Err(error) if error == "Studio refinement superseded" => {
+                        Err(error) if error == pm_studio::SUPERSEDED => {
                             return Err(error);
                         }
                         Err(error) => {
@@ -2033,11 +2033,11 @@ impl StudioService {
         else if r.live && metalfx { r.queue_live_trace(bounces,6)?; }
         else { r.trace(samples, bounces, reset, if r.live { 6 } else { 0 }); }
         if cancelled.get() || (cancel_non_live && source.preview_cancelled(&request)) {
-            return Err("Studio refinement superseded".into());
+            return Err(pm_studio::SUPERSEDED.into());
         }
         if refining && !source.refine_progress(&request, RefineProgress {
             samples_done: completed.get(), samples_target: samples, stage: RefineStage::Denoising,
-        }) { return Err("Studio refinement superseded".into()); }
+        }) { return Err(pm_studio::SUPERSEDED.into()); }
         r.set_output_mask(None, false);
         let passes = if r.live || denoise == Denoise::Guided {
             4
@@ -2050,7 +2050,7 @@ impl StudioService {
                 || matches!(tier, Tier::QualityRefine { .. });
             prepare_oidn(r, width, height, half_guides, &mut timings)?;
             if cancel_non_live && source.preview_cancelled(&request) {
-                return Err("Studio refinement superseded".into());
+                return Err(pm_studio::SUPERSEDED.into());
             }
         } else if !metalfx {
             r.prepare_frame(passes, None)?;
@@ -2201,7 +2201,7 @@ impl StudioService {
         }
         if refining && !source.refine_progress(&request, RefineProgress {
             samples_done: completed.get(), samples_target: samples, stage: RefineStage::Complete,
-        }) { return Err("Studio refinement superseded".into()); }
+        }) { return Err(pm_studio::SUPERSEDED.into()); }
         timings.pipeline = r.timings;
         timings.total_ms = frame_start.elapsed().as_secs_f64() * 1000.;
         self.resource_start = resource_start;
@@ -2670,7 +2670,7 @@ mod tests {
             )
             .err()
             .expect("cancelled Full Quality preview must abort");
-        assert_eq!(err, "Studio refinement superseded");
+        assert_eq!(err, pm_studio::SUPERSEDED);
     }
 
     #[test]

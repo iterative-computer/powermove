@@ -2485,7 +2485,7 @@ fn live_orbit_never_cancels_even_when_preview_cancelled_is_true() {
         )
         .err()
         .expect("paused Full Quality viewer frame must cancel");
-    assert_eq!(err, "Studio refinement superseded");
+    assert_eq!(err, pm_studio::SUPERSEDED);
 }
 
 #[cfg(all(feature = "oidn", target_os = "macos"))]
