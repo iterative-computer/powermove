@@ -27,7 +27,6 @@ pub mod pose;
 pub(crate) mod promise_order;
 
 pub use load::{Limits, load, load_with};
-pub(crate) use load::{container, js_number};
 
 use math::{Mat4, Quat, Vec3};
 

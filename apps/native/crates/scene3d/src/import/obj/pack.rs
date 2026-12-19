@@ -443,7 +443,8 @@ pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_geom3d::model_import as gltf;
+    use pm_geom3d::gltf::{self, Wrap};
+    use pm_geom3d::model_import::json_of;
 
     fn file(name: &str, bytes: &[u8]) -> ImportFile {
         ImportFile {
@@ -535,22 +536,19 @@ mod tests {
             panic!("packed")
         };
         assert_eq!(name, "card.glb");
-        let json = gltf::json_of(&bytes).unwrap();
+        let json = json_of(&bytes).unwrap();
         assert!(json["images"][0].get("extras").is_none());
-        let (model, scene, facts) = gltf::import(&bytes).unwrap();
-        assert_eq!((facts.vertices, facts.triangles), (6, 2));
-        assert_eq!(scene.objects[0].name, "AuxScene");
-        let card = scene.objects.iter().find(|o| o.name == "Card").unwrap();
-        let m = gltf::material_facts(&model, card).unwrap();
-        assert_eq!(
-            (m.class, m.side, m.roughness),
-            ("MeshStandardMaterial", 2, Some(1.0))
-        );
-        assert_eq!(m.maps, vec![("map", 0)]);
+        let model = gltf::load(&bytes).unwrap();
+        assert_eq!((model.vertices, model.triangles), (6, 2));
+        assert!(model.objects.iter().any(|o| o.name == "Card"));
         let mat = &model.materials[0];
-        let t = mat.base_color_texture.as_ref().unwrap();
-        assert_eq!(t.transform.unwrap().offset, [0.25, 0.0]);
-        assert_eq!(model.textures[0].sampler.wrap_s, REPEAT);
+        assert_eq!(
+            (mat.kind, mat.double_sided, mat.roughness),
+            (gltf::MaterialType::Standard, true, 1.0)
+        );
+        let t = mat.map.as_ref().unwrap();
+        assert_eq!((t.texture, t.transform[6], t.transform[7]), (0, 0.25, 0.0));
+        assert_eq!(model.textures[0].sampler.wrap_s, Wrap::Repeat);
         // The image is stored flipped: blue (OBJ's bottom row) first.
         let img = image::load_from_memory(&model.images[0].bytes)
             .unwrap()
@@ -576,10 +574,10 @@ mod tests {
         let Prepared::Glb { bytes, .. } = out else {
             panic!("packed")
         };
-        let (model, _, _) = gltf::import(&bytes).unwrap();
+        let model = gltf::load(&bytes).unwrap();
         let mat = &model.materials[0];
-        assert!(mat.normal_texture.is_some() && mat.base_color_texture.is_none());
-        assert_eq!(model.textures[0].sampler.wrap_s, CLAMP);
+        assert!(mat.normal_map.is_some() && mat.map.is_none());
+        assert_eq!(model.textures[0].sampler.wrap_s, Wrap::Clamp);
         let img = image::load_from_memory(&model.images[0].bytes)
             .unwrap()
             .to_rgba8();
@@ -602,7 +600,7 @@ mod tests {
         let Prepared::Glb { bytes, .. } = out else {
             panic!("packed")
         };
-        let json = gltf::json_of(&bytes).unwrap();
+        let json = json_of(&bytes).unwrap();
         assert!(json["materials"][0].get("extras").is_none());
         assert!(json["images"][0].get("extras").is_none());
         let model = gltf::load(&bytes).unwrap();
