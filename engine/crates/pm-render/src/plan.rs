@@ -1557,7 +1557,7 @@ fn draw_layer<'d>(
             None
         };
         if camera_dof.is_some() || layer_dof.is_some() {
-            let h = scope.plane_matrix(layer, time, false)?;
+            let h = scope.depth_plane(layer, time)?;
             let (sx, sy) = scale;
             let h_out = plane_at_origin(
                 [
@@ -1576,7 +1576,7 @@ fn draw_layer<'d>(
             pm_eval::space3d::inverse_plane(&h_out).map(|inv| {
                 let scale_px = sx.max(sy).max(0.01);
                 let (focus_w, blur_px) = if let Some((focus_dist, blur_pct)) = camera_dof {
-                    // With a 3D camera, `plane_matrix`'s `w` IS the exact depth
+                    // With a 3D camera, `depth_plane`'s `w` IS the exact depth
                     // from the camera in scene units.
                     (focus_dist.max(0.05), blur_pct * 0.85 * scale_px)
                 } else {
