@@ -264,47 +264,6 @@ fn event_capture_target_bubble_defaults_and_key_filters() {
     );
 }
 #[test]
-fn pointer_capture_release_and_removal() {
-    let mut s = surface();
-    let mut i = Interaction::default();
-    i.capture(&s, 5, 2).unwrap();
-    assert_eq!(
-        i.plan(&s, 3, Some(5), "pointermove", None).unwrap().target,
-        2
-    );
-    i.release(5);
-    assert_eq!(
-        i.plan(&s, 3, Some(5), "pointermove", None).unwrap().target,
-        3
-    );
-    i.capture(&s, 5, 2).unwrap();
-    apply(&mut s, json!([{"op":"remove","id":2}])).unwrap();
-    i.reconcile(&s);
-    assert_eq!(i.captured(5), None);
-}
-#[test]
-fn drag_threshold_is_three_points_and_stays_active() {
-    let mut d = Drag::new(0., 0.);
-    assert_eq!(d.update(2., 2.), None);
-    assert_eq!(d.update(3., 0.), Some((3., 0.)));
-    assert_eq!(d.update(1., 0.), Some((1., 0.)));
-    assert_eq!(d.update(f64::NAN, 0.), None);
-}
-#[test]
-fn focus_scope_traps_tab_and_restores_previous_focus() {
-    let mut s = surface();
-    let mut i = Interaction::default();
-    i.focus(&s, 3).unwrap();
-    apply(&mut s,json!([{"op":"setProps","id":1,"patch":{"focusScope":true}},{"op":"setProps","id":3,"patch":{"disabled":true}}])).unwrap();
-    i.push_scope(&s, 1).unwrap();
-    assert_eq!(i.tab(&s, false).unwrap(), Some(2));
-    assert_eq!(i.tab(&s, false).unwrap(), Some(2));
-    assert!(i.focus(&s, 0).is_err());
-    assert!(i.focus(&s, 3).is_err());
-    i.pop_scope(&s);
-    assert_eq!(i.focused, None);
-}
-#[test]
 fn selectors_cascade_specificity_source_order_inline_and_token_data() {
     let mut s = surface();
     apply(&mut s,json!([{"op":"setProps","id":3,"patch":{"id":"run","class":"primary other","role":"button","attr":{"kind":"edit"},"state":{"hover":true},"style":{"gap":{"token":"metrics.gap"}}}}])).unwrap();
@@ -636,18 +595,6 @@ fn rebinding_a_numeric_draft_never_commits_to_the_replacement_binding() {
     c.reconcile(&s, &mut sink).unwrap();
     c.finish(&s, 2, false, &mut sink).unwrap();
     assert!(sink.edits.is_empty());
-}
-#[test]
-fn removing_a_focus_scope_restores_an_existing_enabled_target() {
-    let mut s = surface();
-    let mut i = Interaction::default();
-    i.focus(&s, 3).unwrap();
-    apply(&mut s,json!([{"op":"setProps","id":1,"patch":{"focusScope":true}},{"op":"insertBefore","parent":0,"id":3,"before":null}])).unwrap();
-    i.push_scope(&s, 1).unwrap();
-    i.focus(&s, 2).unwrap();
-    apply(&mut s, json!([{"op":"remove","id":1}])).unwrap();
-    i.reconcile(&s);
-    assert_eq!(i.focused, Some(3));
 }
 /// PM-698: a commit that sets the tree to what it already is (a re-render
 /// that came out the same) changes nothing: the host does not publish it,

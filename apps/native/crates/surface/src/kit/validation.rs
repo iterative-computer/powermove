@@ -61,14 +61,6 @@ pub fn interactive(node: &Node) -> bool {
 }
 /// Diagnostic policy for v4 panels; does not change the v1–3 wire contract or
 /// silently reject/normalize authored data. Run after accepted atomic commits.
-pub fn validate_panel(surface: &Surface, tokens: &Tokens, layout: &Layout) -> Vec<Diagnostic> {
-    validate_panel_with_table(
-        surface,
-        tokens,
-        &DesignTokenTable::from_design(tokens),
-        layout,
-    )
-}
 pub fn validate_panel_with_table(
     surface: &Surface,
     tokens: &Tokens,

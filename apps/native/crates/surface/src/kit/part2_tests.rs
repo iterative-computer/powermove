@@ -26,7 +26,15 @@ fn table(t: &Tokens) -> DesignTokenTable {
     }
     v["motion"]["wheel_rest"] = json!(0.5);
     v["motion"]["overlay_idle"] = json!(2.);
-    DesignTokenTable::from_host(v)
+    DesignTokenTable(v)
+}
+fn validate_panel(surface: &Surface, tokens: &Tokens, layout: &Layout) -> Vec<crate::Diagnostic> {
+    validate_panel_with_table(
+        surface,
+        tokens,
+        &DesignTokenTable::from_design(tokens),
+        layout,
+    )
 }
 fn props(v: Value) -> Props {
     v.as_object().unwrap().clone()
@@ -167,7 +175,7 @@ fn table_without(t: &Tokens, name: &str) -> DesignTokenTable {
     let mut v = serde_json::to_value(t).unwrap();
     let (group, field) = name.split_once('.').unwrap();
     v[group].as_object_mut().unwrap().remove(field);
-    DesignTokenTable::from_host(v)
+    DesignTokenTable(v)
 }
 #[test]
 fn current_design_tokens_resolve_without_a_host_table() {
@@ -214,8 +222,8 @@ fn missing_tokens_are_explicit_and_never_replaced_with_literals() {
     };
     assert_eq!(radius.value, None);
     for value in [json!(-1), json!(0), json!("0.5"), Value::Null] {
-        let bad = DesignTokenTable::from_host(json!({"motion":{"wheel_rest":value}}));
-        assert_eq!(bad.metric(WHEEL_REST_TOKEN), None);
+        let bad = DesignTokenTable(json!({"motion":{"wheel_rest":value}}));
+        assert_eq!(bad.metric("motion.wheel_rest"), None);
     }
 }
 #[test]
