@@ -45,37 +45,25 @@ fn reset_context_uses_layer_type_and_owning_composition() {
         height: 2160.0,
     };
     let b = builtins();
-    assert_eq!(
-        b.channel_default("text", "position.x", ctx),
-        Some(json!(2048.0))
-    );
-    assert_eq!(
-        b.channel_default("text", "position.y", ctx),
-        Some(json!(1080.0))
-    );
-    assert_eq!(
-        b.channel_default("solid", "position.x", ctx),
-        Some(json!(0))
-    );
-    assert_eq!(b.channel_default("solid", "c.w", ctx), Some(json!(4096.0)));
-    assert_eq!(b.channel_default("image", "c.w", ctx), Some(json!(1920)));
-    assert_eq!(b.channel_default("null", "anchor.x", ctx), Some(json!(50)));
-    assert_eq!(b.channel_default("null", "opacity", ctx), Some(json!(0)));
-    assert_eq!(
-        b.channel_default("group", "position.x", ctx),
-        Some(json!(0))
-    );
-    assert_eq!(b.channel_default("text", "c.boxWidth", ctx), Some(json!(0)));
-    assert_eq!(
-        b.channel_default("text", "perspective", ctx),
-        Some(json!(50))
-    );
-    assert!(b.channel_default("audio", "position.x", ctx).is_none());
-    assert!(
-        b.channel_default("extensionType", "position.x", ctx)
-            .is_none()
-    );
-    assert!(b.channel_default("text", "fontAxis.fake", ctx).is_none());
+    let ch = |layer_type: &str, key: &str| {
+        b.layer_defaults
+            .get(layer_type)?
+            .get(key)?
+            .resolve(ctx)
+    };
+    assert_eq!(ch("text", "position.x"), Some(json!(2048.0)));
+    assert_eq!(ch("text", "position.y"), Some(json!(1080.0)));
+    assert_eq!(ch("solid", "position.x"), Some(json!(0)));
+    assert_eq!(ch("solid", "c.w"), Some(json!(4096.0)));
+    assert_eq!(ch("image", "c.w"), Some(json!(1920)));
+    assert_eq!(ch("null", "anchor.x"), Some(json!(50)));
+    assert_eq!(ch("null", "opacity"), Some(json!(0)));
+    assert_eq!(ch("group", "position.x"), Some(json!(0)));
+    assert_eq!(ch("text", "c.boxWidth"), Some(json!(0)));
+    assert_eq!(ch("text", "perspective"), Some(json!(50)));
+    assert!(ch("audio", "position.x").is_none());
+    assert!(ch("extensionType", "position.x").is_none());
+    assert!(ch("text", "fontAxis.fake").is_none());
 }
 
 #[test]
@@ -115,7 +103,10 @@ fn reset_uses_the_explicit_inspector_contract_instead_of_guessing_factory_values
         Some(json!(1024.0))
     );
     assert_eq!(
-        b.channel_default("solid", "position.x", ctx),
+        b.layer_defaults
+            .get("solid")
+            .and_then(|m| m.get("position.x"))
+            .and_then(|d| d.resolve(ctx)),
         Some(json!(0))
     );
     assert_eq!(
@@ -134,10 +125,21 @@ fn unavailable_composition_dimensions_cannot_become_null_channel_values() {
         width: f64::NAN,
         height: f64::INFINITY,
     };
-    assert_eq!(builtins().channel_default("text", "position.x", ctx), None);
+    assert_eq!(
+        builtins()
+            .layer_defaults
+            .get("text")
+            .and_then(|m| m.get("position.x"))
+            .and_then(|d| d.resolve(ctx)),
+        None
+    );
     assert_eq!(builtins().reset_default("text", "position.y", ctx), None);
     assert_eq!(
-        builtins().channel_default("text", "opacity", ctx),
+        builtins()
+            .layer_defaults
+            .get("text")
+            .and_then(|m| m.get("opacity"))
+            .and_then(|d| d.resolve(ctx)),
         Some(json!(100))
     );
 }

@@ -191,18 +191,6 @@ impl Builtins {
             .get(key)?
             .resolve(context)
     }
-
-    pub fn channel_default(
-        &self,
-        layer_type: &str,
-        key: &str,
-        context: DefaultContext,
-    ) -> Option<Value> {
-        self.layer_defaults
-            .get(layer_type)?
-            .get(key)?
-            .resolve(context)
-    }
 }
 
 pub fn builtins() -> &'static Builtins {
