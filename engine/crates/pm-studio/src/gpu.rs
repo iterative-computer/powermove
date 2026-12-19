@@ -11,6 +11,10 @@ mod compact;
 mod emitters;
 mod glow;
 mod photon_replay;
+mod solids;
+#[cfg(any(feature = "metalfx", feature = "oidn"))]
+#[cfg(target_os = "macos")]
+mod motion;
 #[cfg_attr(not(all(feature = "metalfx", target_os = "macos")), allow(dead_code))]
 mod caustic_watch;
 pub use caustic_watch::Cadence;
@@ -98,13 +102,26 @@ struct LightMotion {
 const RT_WGSL: &str = r#"
 @group(1) @binding(0) var tlas: acceleration_structure;
 
+// Instance masks, as in gpu/solids.rs.
+const SOLID = 1u;
+const CLEAR = 2u;
+
 fn intersect_from(ro: vec3f, rd: vec3f, minimum: f32, tmax: f32, any: bool) -> Hit {
+  return intersect_masked(ro, rd, minimum, tmax, any, 0xffu);
+}
+fn solid_between(ro: vec3f, rd: vec3f, tmax: f32) -> bool {
+  return intersect_masked(ro, rd, ray_epsilon(), tmax, true, SOLID).tri >= 0;
+}
+fn intersect_clear(ro: vec3f, rd: vec3f, tmax: f32, any: bool) -> Hit {
+  return intersect_masked(ro, rd, ray_epsilon(), tmax, any, CLEAR);
+}
+fn intersect_masked(ro: vec3f, rd: vec3f, minimum: f32, tmax: f32, any: bool, mask: u32) -> Hit {
   var h = Hit(tmax, -1, vec2f(0.0), 0u);
   if (arrayLength(&pos) < 3u || P.opts.z == 0u) { return h; }
   var rq: ray_query;
   var flags = RAY_FLAG_FORCE_OPAQUE;
   if (any) { flags |= RAY_FLAG_TERMINATE_ON_FIRST_HIT; }
-  rayQueryInitialize(&rq, tlas, RayDesc(flags, 0xffu, minimum, tmax, ro, rd));
+  rayQueryInitialize(&rq, tlas, RayDesc(flags, mask, minimum, tmax, ro, rd));
   rayQueryProceed(&rq);
   let x = rayQueryGetCommittedIntersection(&rq);
   if (x.kind != RAY_QUERY_INTERSECTION_TRIANGLE) { return h; }
@@ -142,6 +159,9 @@ fn rt_source() -> String {
 /// The tracer with what only the hardware path has: queries and the
 /// sampling of glowing meshes.
 fn with_ray_queries(mut base: String) -> String {
+    let start = base.find("// BEGIN SHADOW HOOKS").expect("shadow hooks");
+    let end = base.find("// END SHADOW HOOKS").expect("shadow hooks");
+    base.replace_range(start..end, "");
     let start = base.find("// BEGIN GLOW HOOKS").expect("glow hooks");
     let end = base.find("// END GLOW HOOKS").expect("glow hooks");
     base.replace_range(start..end, include_str!("shaders/glow.wgsl"));
@@ -1860,6 +1880,7 @@ pub struct Renderer {
     aniso_tri_fraction: f32,
     has_vertex_alpha: bool,
     material_tri_counts: Vec<u32>,
+    solids: solids::Solids,
     total_tris: usize,
     uploaded_world_generation: Option<u64>,
     streamed_map_row: Option<usize>,
@@ -2213,6 +2234,7 @@ impl Renderer {
             aniso_tri_fraction: 1.0,
             has_vertex_alpha: false,
             material_tri_counts: Vec::new(),
+            solids: Default::default(),
             total_tris: 0,
             uploaded_world_generation: None,
             streamed_map_row: None,
@@ -2900,6 +2922,8 @@ impl Renderer {
         // CPU copies of `prepared.tris` / `prepared.positions`).
         let mut counts = vec![0u32; prepared.materials.len()];
         let mut has_vertex_alpha = false;
+        self.solids.begin_triangles();
+        self.solids.add_triangles(&prepared.tris);
         for tri in &prepared.tris {
             let index = tri.uv2m[2] as usize;
             if let Some(c) = counts.get_mut(index) {
@@ -3010,6 +3034,7 @@ impl Renderer {
                 .filter(|c| c.len() == prepared.materials.len())
                 .unwrap_or_else(|| vec![0u32; prepared.materials.len()]);
             let mut has_vertex_alpha = false;
+            self.solids.begin_triangles();
             if triangle_count > 0 {
                 const CHUNK_TRIS: usize = 16_384;
                 let chunk_cap = triangle_count.min(CHUNK_TRIS);
@@ -3051,6 +3076,7 @@ impl Renderer {
                     // mapped staging buffer.
                     let (written, chunk_alpha) = fill_chunk(cursor, &mut cpu_pos[..n * 3], &mut cpu_tris[..n]);
                     has_vertex_alpha |= chunk_alpha;
+                    self.solids.add_triangles(&cpu_tris[..written]);
                     if need_counts {
                         for tri in &cpu_tris[..written] {
                             let index = tri.uv2m[2] as usize;
@@ -3209,6 +3235,8 @@ impl Renderer {
                         .is_none_or(|f| f.output_size != (ow, oh) || f.ray_queries != will_have_rt)
             });
 
+            self.solids.update(&prepared.materials, geometries, placements, &self.opaque_layers);
+            let masks = self.solids.masks();
             let device = &self.device;
             let queue = &self.queue;
             let rt_ref = self.rt.as_ref();
@@ -3294,7 +3322,7 @@ impl Renderer {
                 {
                     let blases = Self::build_compacted_blases(device, queue, &pos_buf, geometries);
                     let (tlas, group) =
-                        Self::build_tlas_and_group(device, queue, &rt.layout, &blases, placements, &self.glow);
+                        Self::build_tlas_and_group(device, queue, &rt.layout, &blases, placements, masks, &self.glow);
                     Some((blases, tlas, group))
                 } else {
                     None
@@ -3405,6 +3433,8 @@ impl Renderer {
         let instances = prepared.instancing.as_ref()
             .map(|i| (i.geometries.as_slice(), i.placements.as_slice()));
         self.emitters.update(prepared, instances);
+        let (g, p) = instances.unwrap_or_default();
+        self.solids.update(&prepared.materials, g, p, &self.opaque_layers);
         if let Some((geometries, placements)) = instances {
             self.glow.update(&prepared.materials, geometries, placements, true);
         } else {
@@ -3526,6 +3556,7 @@ impl Renderer {
         geometries: &[RtGeometry], placements: &[RtPlacement], geometry_changed: bool) {
         self.emitters.update(prepared, Some((geometries, placements)));
         self.glow.update(&prepared.materials, geometries, placements, geometry_changed);
+        self.solids.update(&prepared.materials, geometries, placements, &self.opaque_layers);
         self.instance_count = placements.len() as u32;
         if placements.len() != self.previous_instance_worlds.len() {
             self.previous_instance_worlds.clear();
@@ -3649,6 +3680,7 @@ impl Renderer {
         layout: &wgpu::BindGroupLayout,
         blases: &[wgpu::Blas],
         placements: &[RtPlacement],
+        masks: &[u8],
         glow: &glow::Glow,
     ) -> (wgpu::Tlas, wgpu::BindGroup) {
         let mut tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
@@ -3662,7 +3694,7 @@ impl Renderer {
                 &blases[p.geometry],
                 p.transform,
                 p.triangle_offset,
-                0xff,
+                masks[i],
             ));
         }
         let mut enc = device.create_command_encoder(&Default::default());
@@ -3675,6 +3707,7 @@ impl Renderer {
     fn build_instanced_rt(&mut self, geometries: &[RtGeometry], placements: &[RtPlacement], rebuild: bool) {
         let Some(rt) = self.rt.as_mut() else { return };
         if geometries.is_empty() || placements.is_empty() { rt.group = None; return; }
+        let masks = &self.solids.masks()[..];
         // Light, world and material edits still update shading data and
         // invalidate history. Only skip the acceleration build for an exact
         // ordered match on the same resident set of bottom-level structures.
@@ -3682,10 +3715,10 @@ impl Renderer {
             && rt.instance_geometry.len() == placements.len()
             && let Some(tlas) = &rt.tlas
             && tlas.get().len() == placements.len()
-            && tlas.get().iter().zip(&rt.instance_geometry).zip(placements).all(
-                |((slot, &geometry), p)| slot.as_ref().is_some_and(|i| {
+            && tlas.get().iter().zip(&rt.instance_geometry).zip(placements).zip(masks).all(
+                |(((slot, &geometry), p), &mask)| slot.as_ref().is_some_and(|i| {
                     geometry as usize == p.geometry && i.custom_data == p.triangle_offset
-                        && i.mask == 0xff && i.transform.map(f32::to_bits) == p.transform.map(f32::to_bits)
+                        && i.mask == mask && i.transform.map(f32::to_bits) == p.transform.map(f32::to_bits)
                 }),
             )
         {
@@ -3699,9 +3732,22 @@ impl Renderer {
         }
         rt.instance_geometry.clear();
         rt.instance_geometry.extend(placements.iter().map(|p| p.geometry as u32));
-        let (tlas, group) = Self::build_tlas_and_group(&self.device, &self.queue, &rt.layout, &rt.blas, placements, &self.glow);
+        let (tlas, group) = Self::build_tlas_and_group(&self.device, &self.queue, &rt.layout, &rt.blas, placements, masks, &self.glow);
         rt.group = Some(group);
         rt.tlas = Some(tlas);
+    }
+
+    /// A texture edit can open a hole in an instance that was solid before.
+    fn refresh_shadow_masks(&mut self) {
+        let Some(tlas) = self.rt.as_mut().and_then(|rt| rt.tlas.as_mut()) else { return };
+        let Some(masks) = self.solids.refresh(&self.opaque_layers) else { return };
+        if masks.len() != tlas.get().len() { return; }
+        for (i, &mask) in masks.iter().enumerate() {
+            if let Some(instance) = tlas[i].as_mut() { instance.mask = mask; }
+        }
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry<'_>>(), [&*tlas]);
+        self.queue.submit([enc.finish()]);
     }
 
     /// Update the already serialized camera basis, keeping the editor's camera roll.
@@ -3804,7 +3850,7 @@ impl Renderer {
             blas
         };
         let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor { label: Some("studio tlas"), max_instances: 1, flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build });
-        tlas[0] = Some(wgpu::TlasInstance::new(&blas, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0, 0xff));
+        tlas[0] = Some(wgpu::TlasInstance::new(&blas, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0, self.solids.masks().first().copied().unwrap_or(solids::CLEAR)));
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry<'_>>(), std::iter::once(&tlas));
         self.queue.submit([enc.finish()]);
@@ -4983,6 +5029,7 @@ impl Renderer {
         let film_reset = std::mem::take(&mut self.film_reset);
         let reset = reset || film_reset;
         self.timings = Default::default();
+        self.refresh_shadow_masks();
         let (w, h) = (self.width, self.height);
         let start = Instant::now();
         let step_timings=std::env::var_os("STUDIO_TRACE_STEPS").is_some();

@@ -743,7 +743,92 @@ fn opaque_shadow(h:Hit)->bool {
   if (cap_on(16u) && m.spec.w > 0.) { return false; }
   return shadow_transmission(m) <= 0.;
 }
+// What a shadow ray needs to know about the surface it crosses. surface()
+// loads every map and layer, and inlining all of that into each shadow test
+// slows the whole kernel down even for rays that never meet a clear object.
+// Bumps only move the Fresnel loss a little, so smooth normals are enough.
+struct Filter {
+  casts: bool,
+  coverage: f32,
+  // Light carried through the covered part, and the absorption behind it.
+  through: vec3f,
+  enters: bool,
+  sigma: vec3f,
+}
+fn shadow_filter(ro: vec3f, rd: vec3f, h: Hit) -> Filter {
+  let i = u32(h.tri);
+  let w = 1. - h.b.x - h.b.y;
+  let mi = u32(tris[i].uv2m.z);
+  let m = materials[mi].base;
+  var f = Filter((u32(m.policy.y) & 1u) != 0u, 0., vec3f(0.), false, vec3f(0.));
+  if (!f.casts) { return f; }
+  let p0 = pos[3u * i].xyz;
+  let e1 = pos[3u * i + 1u].xyz - p0;
+  let e2 = pos[3u * i + 2u].xyz - p0;
+  let ng = normal_to_world(h.inst, cross(e1, e2));
+  let front = dot(rd, ng) < 0.;
+  if (is_hair(m) && !front) { f.casts = false; return f; }
+  f.coverage = clamp(hit_coverage(h, mi, m), 0., 1.);
+  if (!spec_on(131072u) || m.spec.w <= 0. || f.coverage <= 0.) { return f; }
 
+  var tint = m.base.xyz;
+  var trans = m.spec.w;
+  var metal = m.base.w;
+  var thin = thin_glass(m);
+  let uv01 = tris[i].uv01;
+  let uv = uv01.xy * w + uv01.zw * h.b.x + tris[i].uv2m.xy * h.b.y;
+  let rec = materials[mi].imported.physical3;
+  if (cap_on(16u) && rec.w > 0.5) {
+    let mask = u32(rec.z);
+    let maps = cap_on(512u);
+    let s0 = tris[i].uv01_secondary;
+    let uv_b = select(uv, s0.xy * w + s0.zw * h.b.x + tris[i].uv2_secondary.xy * h.b.y, (mask & 1048576u) != 0u);
+    if (maps && (mask & 1u) != 0u) { tint *= decode_srgb(imported_texel(mi, 0u, uv, uv_b).rgb); }
+    if (maps && spec_on(2097152u)) {
+      if ((mask & 8u) != 0u) { metal *= imported_texel(mi, select(3u, 2u, (mask & 262144u) != 0u), uv, uv_b).b; }
+      if ((mask & 512u) != 0u) { trans *= imported_texel(mi, 9u, uv, uv_b).r; }
+    }
+    if (materials[mi].imported.physical.x > 0.) {
+      let volume = materials[mi].imported.volume;
+      if (volume.w > 0.) { f.enters = front; f.sigma = glass_absorption(volume); }
+    } else {
+      thin = true;
+    }
+  } else if (spec_on(524288u)) {
+    let map_uv = select(uv, vec2f(uv.x, 1. - uv.y), (u32(m.policy.y) & 128u) != 0u);
+    if (m.maps.x >= 0.) { tint *= decode_srgb(map_texel(m.maps.x, map_uv).rgb); }
+    let metalness = select(select(-1., m.maps.z, m.maps2.x < 0.), m.maps2.y, m.maps2.y >= 0.);
+    if (metalness >= 0.) { metal *= map_texel(metalness, map_uv).b; }
+  }
+  if (spec_on(16777216u) && (u32(m.policy.y) & 16u) != 0u) {
+    tint *= unpack4x8unorm(bitcast<u32>(tris[i].n0.w)).rgb * w
+          + unpack4x8unorm(bitcast<u32>(tris[i].n1.w)).rgb * h.b.x
+          + unpack4x8unorm(bitcast<u32>(tris[i].n2.w)).rgb * h.b.y;
+  }
+  if (spec_on(33554432u)) {
+    let o = inst_base(h.inst);
+    if ((u32(max(sdata[o + 4u].w, 0.)) & 1u) != 0u) {
+      tint *= vec3f(sdata[o + 6u].w, sdata[o + 7u].w, sdata[o + 8u].w);
+    }
+  }
+  var glass = m;
+  glass.spec.w = trans;
+  glass.base.w = metal;
+  let tr = shadow_transmission(glass);
+  if (tr <= 0.) { f.enters = false; return f; }
+  var n = smooth_normal(h);
+  if (dot(n, n) < 0.5 || dot(n, rd) * dot(ng, rd) <= 0.) { n = safe_normalize(ng); }
+  let eta = select(1. / m.extra.x, m.extra.x, front || thin);
+  f.through = tint * (tr * (1. - fresnel_dielectric(abs(dot(rd, n)), eta)));
+  return f;
+}
+
+// With hardware queries, solid instances carry their own ray mask (RT_WGSL in
+// gpu.rs). The portable tree has no masks and walks everything.
+// BEGIN SHADOW HOOKS
+fn solid_between(ro: vec3f, rd: vec3f, tmax: f32) -> bool { return false; }
+fn intersect_clear(ro: vec3f, rd: vec3f, tmax: f32, any: bool) -> Hit { return intersect(ro, rd, tmax, any); }
+// END SHADOW HOOKS
 fn surface_transmittance(ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
   if (opaque_native || (!cap_on(128u) && !cap_on(512u) && !cap_on(32u))) {
     let h = intersect(ro, rd, dist - 2.0 * ray_epsilon(), true);
@@ -751,6 +836,8 @@ fn surface_transmittance(ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
   }
   var o = ro;
   var left = dist - 2.0 * ray_epsilon();
+  // Most blockers are solid. Test them all at once before walking the rest.
+  if (solid_between(ro, rd, left)) { return vec3f(0.); }
   var t = vec3f(1.0);
   // Straight shadow rays visit the same absorbing glass as camera rays.
   // Keep light that entered through a coverage hole outside the medium.
@@ -758,7 +845,7 @@ fn surface_transmittance(ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
   var inside = vec3f(0.);
   var sigma = vec3f(0.);
   for (var k = 0; k < 6; k++) {
-    var h = intersect(o, rd, left, k == 0);
+    var h = intersect_clear(o, rd, left, k == 0);
     if (volumes && any(inside > vec3f(0.))) {
       inside *= exp(-sigma * clamp(min(h.t, left) + ray_epsilon(), 0., 1e6));
     }
@@ -767,57 +854,29 @@ fn surface_transmittance(ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
     // Any-hit can return a farther translucent layer first. Walk the
     // complete stack in order once we know it is not fully blocked.
     if (k == 0) {
-      h = intersect(o, rd, left, false);
+      h = intersect_clear(o, rd, left, false);
       if (h.tri < 0) { return t; }
     }
-    if (!spec_on(131072u)) {
-      // No transmitted component. A blocker only needs its alpha and cast flag.
-      let mi = u32(tris[u32(h.tri)].uv2m.z);
-      let blocker = materials[mi].base;
-      var hair_exit = false;
-      if (is_hair(blocker)) {
-        let ti = u32(h.tri);
-        let p0 = pos[3u * ti].xyz;
-        let ng_l = cross(pos[3u * ti + 1u].xyz - p0, pos[3u * ti + 2u].xyz - p0);
-        let no = inst_base(h.inst) + 3u;
-        let ng = vec3f(dot(sdata[no].xyz, ng_l), dot(sdata[no + 1u].xyz, ng_l), dot(sdata[no + 2u].xyz, ng_l));
-        hair_exit = dot(rd, ng) > 0.0;
-      }
-      if (!hair_exit && (u32(blocker.policy.y) & 1u) != 0u) {
-        t *= 1. - clamp(hit_coverage(h, mi, blocker), 0., 1.);
-        if (all(t <= vec3f(0.))) { return vec3f(0.); }
-      }
-    } else {
-      let sf = surface(o, rd, h);
-      let m = sf.m;
-      if (!(is_hair(m) && dot(rd, sf.ng) > 0.0) && (u32(m.policy.y) & 1u) != 0u) {
-        // The uncovered area passes white light, independently of the
-        // covered area's tint, Fresnel loss and transmission weight.
-        let tr = shadow_transmission(m);
-        var covered = vec3f(0.);
-        if (tr > 0.) {
-          let eta = select(1. / m.extra.x, m.extra.x, dot(rd, sf.ng) < 0. || thin_glass(m));
-          let F = fresnel_dielectric(abs(dot(rd, sf.n)), eta);
-          covered = m.base.xyz * (tr * (1. - F));
-        }
-        let coverage = clamp(m.extra.z, 0., 1.);
-        let through = mix(vec3f(1.), covered, coverage);
-        if (volumes && shading.volume.w > 0.) {
-          let incident = t + inside;
-          if (dot(rd, sf.ng) < 0. && tr > 0.) {
-            sigma = glass_absorption(shading.volume);
-            inside = incident * covered * coverage;
-            t = incident * (1. - coverage);
-          } else {
-            inside = vec3f(0.);
-            t = incident * through;
-          }
+    let f = shadow_filter(o, rd, h);
+    if (f.casts) {
+      // The uncovered area passes white light, independently of the
+      // covered area's tint, Fresnel loss and transmission weight.
+      let through = mix(vec3f(1.), f.through, f.coverage);
+      if (volumes && any(f.sigma > vec3f(0.))) {
+        let incident = t + inside;
+        if (f.enters) {
+          sigma = f.sigma;
+          inside = incident * f.through * f.coverage;
+          t = incident * (1. - f.coverage);
         } else {
-          t *= through;
-          if (volumes) { inside *= through; }
+          inside = vec3f(0.);
+          t = incident * through;
         }
-        if (all(t + inside <= vec3f(0.))) { return vec3f(0.); }
+      } else {
+        t *= through;
+        if (volumes) { inside *= through; }
       }
+      if (all(t + inside <= vec3f(0.))) { return vec3f(0.); }
     }
     o += rd * (h.t + ray_epsilon());
     left -= h.t + ray_epsilon();
@@ -1200,14 +1259,24 @@ fn ambient_visibility(ro:vec3f,rd:vec3f,dist:f32) -> f32 {
   if (opaque_native || (!cap_on(128u) && !cap_on(512u) && !cap_on(32u))) {
     return select(0.0, 1.0, intersect(ro, rd, dist, true).tri < 0);
   }
-  var origin=ro;var left=dist;var visible=1.0;
-  for(var k=0;k<8;k++){
-    var hit=intersect(origin,rd,left,k==0);if(hit.tri<0){return visible;}
-    if(opaque_coverage(hit)){return 0.;}
-    if(k==0){hit=intersect(origin,rd,left,false);}
-    let sf=surface(origin,rd,hit);
-    if((u32(sf.m.policy.y)&1u)!=0u){visible*=1.0-sf.m.extra.z;if(visible<0.001){return 0.0;}}
-    origin+=rd*(hit.t+ray_epsilon());left-=hit.t+ray_epsilon();if(left<=0.0){return visible;}
+  if (solid_between(ro, rd, dist)) { return 0.; }
+  var origin = ro;
+  var left = dist;
+  var visible = 1.;
+  for (var k = 0; k < 8; k++) {
+    var hit = intersect_clear(origin, rd, left, k == 0);
+    if (hit.tri < 0) { return visible; }
+    if (opaque_coverage(hit)) { return 0.; }
+    if (k == 0) { hit = intersect_clear(origin, rd, left, false); if (hit.tri < 0) { return visible; } }
+    let mi = u32(tris[u32(hit.tri)].uv2m.z);
+    let m = materials[mi].base;
+    if ((u32(m.policy.y) & 1u) != 0u) {
+      visible *= 1. - clamp(hit_coverage(hit, mi, m), 0., 1.);
+      if (visible < 0.001) { return 0.; }
+    }
+    origin += rd * (hit.t + ray_epsilon());
+    left -= hit.t + ray_epsilon();
+    if (left <= 0.) { return visible; }
   }
   return visible;
 }

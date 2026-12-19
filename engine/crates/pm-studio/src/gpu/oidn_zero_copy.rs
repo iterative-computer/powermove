@@ -1,6 +1,7 @@
 //! Zero-copy Metal GPU Open Image Denoise sharing wgpu's exact MTLCommandQueue
 //! and the path tracer’s private Metal buffers. No per-frame copies or blits.
 use super::{Renderer, storage, uniform};
+use wgpu::util::DeviceExt;
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     time::Instant,
@@ -129,6 +130,8 @@ pub(super) struct ExportTemporal {
     tiles: Option<wgpu::Buffer>,
     /// Soften lone blazing pixels before the filter, in this order.
     spike: [wgpu::ComputePipeline; 2],
+    /// Find where moving objects came from. Needs hardware ray tracing.
+    motion: Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
     /// Reproject, judge change over areas, blend, write back, in this order.
     reproject: wgpu::ComputePipeline,
     change: [wgpu::ComputePipeline; 2],
@@ -140,6 +143,7 @@ pub(super) struct ExportTemporal {
     index: usize,
     size: (u32, u32),
     previous_camera: Option<[[f32; 4]; 4]>,
+    previous_worlds: Vec<[f32; 12]>,
 }
 
 #[repr(C)]
@@ -562,7 +566,44 @@ impl ZeroCopyOidn {
                 cache: None,
             })
         };
+        let motion = r.hardware_rt.then(|| {
+            let layout = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("oidn motion layout"),
+                entries: &[
+                    uniform(0),
+                    storage(1, true),
+                    storage(2, true),
+                    storage(3, true),
+                    storage(4, false),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
+                        count: None,
+                    },
+                ],
+            });
+            let module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("oidn-motion"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/oidn-motion.wgsl").into()),
+            });
+            let pl = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("oidn motion layout"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let pipeline = r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("oidn-motion"),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some("motion"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            (pipeline, layout)
+        });
         let temporal = ExportTemporal {
+            motion,
             energy: ["energy_sum", "energy_gain", "energy_apply"].map(temporal_pipeline),
             tiles: None,
             spike: ["spike_find", "spike_apply"].map(temporal_pipeline),
@@ -581,6 +622,7 @@ impl ZeroCopyOidn {
             index: 0,
             size: (0, 0),
             previous_camera: None,
+            previous_worlds: Vec::new(),
         };
         let prepare_params = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("oidn adaptive prepare params"),
@@ -1030,6 +1072,18 @@ impl Renderer {
             t.previous_camera = None;
         }
         let previous = t.previous_camera.unwrap_or(camera);
+        let tlas = self.rt.as_ref().filter(|rt| rt.group.is_some()).and_then(|rt| rt.tlas.as_ref());
+        let moves = match (&t.motion, tlas) {
+            (Some(motion), Some(tlas)) if !before && t.previous_camera.is_some() => {
+                let deltas = super::motion::motion_deltas(
+                    &t.previous_worlds,
+                    &self.current_instance_worlds,
+                    self.base.cam_pos,
+                );
+                (!deltas.is_empty()).then_some((motion, tlas, deltas))
+            }
+            _ => None,
+        };
         let params = TemporalParams {
             dims: [w, h, u32::from(t.previous_camera.is_some()), ortho],
             cameras: [
@@ -1038,7 +1092,7 @@ impl Renderer {
             ],
             k,
             energy: [tuning("STUDIO_OIDN_ENERGY", 1.0), tuning("STUDIO_OIDN_GAIN", 2.0), tuning("STUDIO_TEMPORAL_Z", 2.0), tuning("STUDIO_TEMPORAL_MAX", 0.15)],
-            spike: [tuning("STUDIO_OIDN_SPIKE", 10.0), f32::from(u8::from(before)), 0.0, 0.0],
+            spike: [tuning("STUDIO_OIDN_SPIKE", 10.0), f32::from(u8::from(before)), tuning("STUDIO_TEMPORAL_BLOTCH", 0.02), f32::from(u8::from(moves.is_some()))],
         };
         self.queue.write_buffer(&t.params, 0, bytemuck::bytes_of(&params));
         let output = zc.output.as_ref().unwrap();
@@ -1061,6 +1115,29 @@ impl Renderer {
         let pixels = (w.div_ceil(8), h.div_ceil(8));
         let wide = (w.div_ceil(128), h.div_ceil(128));
         let tiles = (w.div_ceil(64), h.div_ceil(64));
+        if let Some(((pipeline, layout), tlas, deltas)) = &moves {
+            let deltas = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("oidn instance motion"),
+                contents: bytemuck::cast_slice(deltas),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("oidn motion group"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: t.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: self.bgsum.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: self.gbuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: deltas.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: t.history[1 - t.index].as_ref().unwrap().as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: tlas.as_binding() },
+                ],
+            });
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(pixels.0, pixels.1, 1);
+        }
         let [sum, gain, restore] = &t.energy;
         let [change, trust] = &t.change;
         let [find, soften] = &t.spike;
@@ -1085,6 +1162,7 @@ impl Renderer {
         if before { return; }
         t.index = 1 - t.index;
         t.previous_camera = Some(camera);
+        t.previous_worlds.clone_from(&self.current_instance_worlds);
     }
 
     fn render_instant_cycles_impl(

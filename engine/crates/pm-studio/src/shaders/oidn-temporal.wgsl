@@ -20,7 +20,9 @@ struct Temporal {
   // x: share of the lost energy restored, y: largest gain, z: standard errors
   // of change that still count as noise, w: largest band, relative.
   energy: vec4f,
-  spike: vec4f,       // x: brightest pixel kept, as a multiple of its surroundings
+  spike: vec4f,       // x: brightest pixel kept, as a multiple of its surroundings,
+                      // y: before the filter, z: share of blotches in its output,
+                      // w: objects moved, see oidn-motion.wgsl
 }
 @group(0) @binding(0) var<uniform> T: Temporal;
 @group(0) @binding(1) var<storage, read_write> denoised: array<vec4f>;  // written only by `apply`
@@ -33,7 +35,7 @@ struct Temporal {
 @group(0) @binding(6) var<storage, read_write> hist_out: array<vec4u>;
 // Two planes of one entry per 16-pixel tile: luminance sums (raw, denoised),
 // then the smoothed gain. Then three planes of one entry per 8-pixel tile:
-// (change, path noise) sums, (pixels, unused), and (trust, path noise).
+// (change, path noise) sums, (pixels, light) sums, and (trust, path noise).
 @group(0) @binding(7) var<storage, read_write> tiles: array<vec2f>;
 
 const LUM = vec3f(0.2126, 0.7152, 0.0722);
@@ -215,7 +217,18 @@ fn reproject(@builtin(global_invocation_id) g: vec3u) {
     origin += T.cur_right.xyz * ndc.x * T.cur_right.w - T.cur_up.xyz * ndc.y * T.cur_up.w;
     direction = T.cur_fwd.xyz;
   }
-  let point = origin + direction * distance;
+  var point = origin + direction * distance;
+  var normal_before = normal;
+  var most = T.k.y;
+  if (T.spike.w != 0.0) {
+    let moved = hist_out[i];
+    if (moved.x != 0xffffffffu) {
+      point = bitcast<vec3f>(moved.xyz);
+      normal_before = oct_decode(unpack2x16snorm(moved.w));
+      // Reflections do not travel with the surface that shows them.
+      most = min(most, 2.0);
+    }
+  }
   let v = point - T.prev_pos.xyz;
   let z = dot(v, T.prev_fwd.xyz);
   if (z <= 1e-4) {
@@ -240,7 +253,7 @@ fn reproject(@builtin(global_invocation_id) g: vec3u) {
     let e = hist_in[u32(q.y) * w + u32(q.x)];
     let hd = bitcast<f32>(e.w);
     if (hd <= 0.0 || abs(hd - expected) > depth_tolerance * expected + 1e-3) { continue; }
-    if (dot(oct_decode(unpack2x16snorm(e.z)), normal) < facing) { continue; }
+    if (dot(oct_decode(unpack2x16snorm(e.z)), normal_before) < facing) { continue; }
     let bw = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
     if (bw <= 0.0) { continue; }
     let rg = unpack2x16float(e.x);
@@ -283,7 +296,7 @@ fn reproject(@builtin(global_invocation_id) g: vec3u) {
     if (ok) { hist = clamp(sharp, lo4, hi4); }
   }
 
-  store(i, hist, count, normal, distance);
+  store(i, hist, min(count, most), normal, distance);
 }
 
 // Has the light here changed, or is it only noise? One pixel cannot tell, an
@@ -300,7 +313,7 @@ fn change_sum(@builtin(global_invocation_id) g: vec3u) {
   let n = change_count();
   if (any(g.xy >= n)) { return; }
   var sum = vec2f(0.0);
-  var taken = 0.0;
+  var taken = vec2f(0.0);
   let end = min((g.xy + 1u) * CHANGE_TILE, T.dims.xy);
   for (var y = g.y * CHANGE_TILE; y < end.y; y++) {
     for (var x = g.x * CHANGE_TILE; x < end.x; x++) {
@@ -311,12 +324,12 @@ fn change_sum(@builtin(global_invocation_id) g: vec3u) {
       let now = dot(max(denoised[i].xyz, vec3f(0.0)), LUM);
       let r = dot(raw[i].xyz, LUM) - now;
       sum += vec2f(now - dot(vec3f(unpack2x16float(e.x), bn.x), LUM), r * r);
-      taken += 1.0;
+      taken += vec2f(1.0, now);
     }
   }
   let slot = change_base() + g.y * n.x + g.x;
   tiles[slot] = sum;
-  tiles[slot + n.x * n.y] = vec2f(taken, 0.0);
+  tiles[slot + n.x * n.y] = taken;
 }
 
 @compute @workgroup_size(8, 8)
@@ -328,6 +341,7 @@ fn change_trust(@builtin(global_invocation_id) g: vec3u) {
   var sum = vec2f(0.0);
   var taken = 0.0;
   var taken2 = 0.0;
+  var light = 0.0;
   for (var dy = -2; dy <= 2; dy++) {
     for (var dx = -2; dx <= 2; dx++) {
       let q = vec2i(g.xy) + vec2i(dx, dy);
@@ -337,13 +351,15 @@ fn change_trust(@builtin(global_invocation_id) g: vec3u) {
       sum += tiles[k] * a;
       taken += tiles[k + plane].x * a;
       taken2 += tiles[k + plane].x * a * a;
+      light += tiles[k + plane].y * a;
     }
   }
   var trust = 0.0;
   var sigma = 0.0;
   if (taken > 0.0) {
     sigma = sqrt(sum.y / taken);
-    let error = sigma * sqrt(taken2) / taken;
+    // The filter's own blotches are larger than the error of the mean.
+    let error = sigma * sqrt(taken2) / taken + T.spike.z * light / taken;
     let z = abs(sum.x / taken) / (error + T.k.w);
     trust = 1.0 - smoothstep(T.energy.z, 2.0 * T.energy.z, z);
   }
