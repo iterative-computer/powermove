@@ -133,7 +133,8 @@ impl Notes {
         }
         Ok(())
     }
-    pub fn can_release(&self, session: &Session) -> bool {
+    #[cfg(test)]
+    pub(crate) fn can_release(&self, session: &Session) -> bool {
         self.drafts
             .get(session)
             .is_none_or(|d| d.text == d.published && d.inflight.is_none() && d.failure.is_none())

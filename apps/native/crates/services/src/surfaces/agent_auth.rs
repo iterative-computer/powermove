@@ -141,7 +141,8 @@ impl BrowserAuth {
         });
         Some(url)
     }
-    pub fn has_pending(&self) -> bool {
+    #[cfg(test)]
+    fn has_pending(&self) -> bool {
         self.pending.is_some()
     }
     pub fn cancel(&mut self) {
@@ -244,7 +245,8 @@ impl SignIn {
         }
         true
     }
-    pub fn resend_ready(&self, now: u64) -> bool {
+    #[cfg(test)]
+    fn resend_ready(&self, now: u64) -> bool {
         self.step == SignInStep::Code && now >= self.resend_at && self.flight.current().is_none()
     }
     pub fn arrived(&mut self, ticket: Ticket, account: Result<Account, String>) -> bool {
