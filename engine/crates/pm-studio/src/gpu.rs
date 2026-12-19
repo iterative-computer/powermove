@@ -1996,6 +1996,8 @@ pub struct Renderer {
     pub instant_cycles: bool,
     /// Trace noisy detail in native frames twice. See refine.wgsl.
     pub refine: bool,
+    /// Total sample budget for fine detail, including the first pass.
+    pub detail_samples: u32,
     /// The next native trace leaves each pixel's uncertainty in the film.
     note_doubt: bool,
     /// Bounces, clamp and caustic map of the native trace that did, for
@@ -2357,6 +2359,7 @@ impl Renderer {
             instant_neural: false,
             instant_cycles: false,
             refine: std::env::var_os("STUDIO_NO_REFINE").is_none(),
+            detail_samples: 128,
             note_doubt: false,
             refine_noted: None,
             readback: buf("readback", 64, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),

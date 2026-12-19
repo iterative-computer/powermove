@@ -240,6 +240,7 @@ var<private> sample_mip_lod: f32 = 0.0;
 var<private> cur_sample_idx:u32=0u;
 // Count actual observations, including a previous short dispatch.
 var<private> path_sample: u32;
+var<private> sample_material: u32;
 var<private> sample_albedo:vec3f=vec3f(0.);
 var<private> sample_normal:vec3f=vec3f(0.);
 var<private> glass_guide_pending:bool=false;
@@ -1925,8 +1926,8 @@ fn box_sample(u: vec2f) -> vec4f {
   let radius = sqrt(t);
   return vec4f(q * (radius / r), box_density(t), box_falloff(radius));
 }
-// Guide the softbox proposal toward the narrow second reflection.
-// Only active between the two MIS estimates in mirror_radiance.
+// Guide a softbox sample toward a narrow reflection. The persistent glint
+// belongs to a pair of MIS estimates. Direct-only lights use a local one.
 struct PanelGlint { n: vec3f, axis: vec3f, width: f32 }
 var<private> glint: PanelGlint;
 
@@ -1953,25 +1954,25 @@ fn glint_interval(center: f32, scale: f32, value: f32, draw: bool) -> vec2f {
 
 // Linearize the half-vector around the perfect reflection. Project a
 // displacement perpendicular to the ray, then onto the metal tangent plane.
-fn glint_project(d: vec3f) -> vec3f {
-  return cross(glint.n, d - glint.axis * dot(glint.axis, d));
+fn glint_project(proposal: PanelGlint, d: vec3f) -> vec3f {
+  return cross(proposal.n, d - proposal.axis * dot(proposal.axis, d));
 }
 
 // Same transform and density for a direct sample (random variates) and a
 // reflected hit (panel coordinates). The actual BSDF and diffuser stay exact.
-fn glint_panel(l: Light, p: vec3f, value: vec2f, draw: bool) -> vec4f {
+fn glint_panel(proposal: PanelGlint, l: Light, p: vec3f, value: vec2f, draw: bool) -> vec4f {
   let normal = rect_normal(l);
-  let cosine = -dot(glint.axis, normal);
+  let cosine = -dot(proposal.axis, normal);
   let height = dot(normal, p - l.pos.xyz);
   if (cosine < 0.1 || height <= 0.) {
     if (draw) { return box_sample(value); }
     let r = max(abs(value.x), abs(value.y));
     return vec4f(value, select(box_density(r * r), 1., mode() == 2u), box_falloff(r));
   }
-  let width = glint.width * height / cosine;
-  let offset = glint_project(l.pos.xyz - p);
-  let du = glint_project(l.u.xyz);
-  let dv = glint_project(l.v.xyz);
+  let width = proposal.width * height / cosine;
+  let offset = glint_project(proposal, l.pos.xyz - p);
+  let du = glint_project(proposal, l.u.xyz);
+  let dv = glint_project(proposal, l.v.xyz);
   // Sample across the shorter projected axis, then along the resulting
   // line. Orthogonalize in slope space so skewed panels work too.
   let swap = dot(du, du) > dot(dv, dv);
@@ -2068,7 +2069,7 @@ fn light_pdf(l: Light, ro: vec3f, rd: vec3f, t: f32) -> f32 {
       let normal = rect_normal(l);
       let xy = vec2f(dot(d, cross(l.v.xyz, normal)), dot(d, cross(normal, l.u.xyz)))
              * (4. / abs(l.u.w));
-      density = glint_panel(l, ro, xy, false).z;
+      density = glint_panel(glint, l, ro, xy, false).z;
     } else if (mode() != 1u && mode() != 2u) {
       let r = box_radius(l, ro + rd * t);
       density = box_density(r * r);
@@ -2095,11 +2096,39 @@ fn sample_light(l: Light, p: vec3f) -> LightSample {
 }
 
 fn sample_light_uv(l: Light, p: vec3f, u: vec2f) -> LightSample {
+  var proposal = PanelGlint();
+  if (primary_lighting) { proposal = glint; }
+  return sample_light_proposal(l, p, u, proposal);
+}
+
+// A shadowless panel is sampled only from the light, even when the glossy
+// reflection covers a tiny part of it. A uniform draw can miss that part
+// for an entire frame. Use the projected GGX lobe to choose the point,
+// retaining the full BSDF and the actual sampling density. Keep the broad
+// proposal on diffuse surfaces, including textured displays.
+fn panel_highlight(m: Material, w: Lobes) -> bool {
+  return spec_on(1073741824u) && (mode() == 3u || mode() == 0u) &&
+      w.spec > .70 && m.spec.x >= .025 && m.spec.x < .48 && m.extra.w == 0. &&
+      !is_hair(m) && m.spec.y <= 0. && m.spec.w <= 0.;
+}
+
+fn surface_light(l: Light, p: vec3f, u: vec2f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> LightSample {
+  // The glossy surface may be behind glass. A shadowless panel has no
+  // competing BSDF-hit estimate, so its local proposal is valid at any
+  // bounce without changing the MIS state of the enclosing path.
+  if (shadowless(l) && panel_highlight(m, w)) {
+    let proposal = PanelGlint(n, reflect(-v, n), 2. * max(dot(n, v), .05) * m.spec.x * m.spec.x);
+    return sample_light_proposal(l, p, u, proposal);
+  }
+  return sample_light_uv(l, p, u);
+}
+
+fn sample_light_proposal(l: Light, p: vec3f, u: vec2f, proposal: PanelGlint) -> LightSample {
   let kind = light_kind(l);
   if (kind == 0u) {
     var uv: vec4f;
-    if (primary_lighting && glint.width > 0.) {
-      uv = glint_panel(l, p, u, true);
+    if (proposal.width > 0.) {
+      uv = glint_panel(proposal, l, p, u, true);
     } else {
       uv = box_sample(u);
     }
@@ -3451,7 +3480,7 @@ fn draw_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> RigDraw {
   }
   if (score <= 0.) { return RigDraw(); }
   let l = light_at(lamp);
-  let s = sample_light_uv(l, p, qmc_rnd2(5u + lamp));
+  let s = surface_light(l, p, qmc_rnd2(5u + lamp), n, v, m, w);
   if (s.pdf <= 0. || all(s.radiance <= vec3f(0.)) || (dot(n, s.dir) <= 0. && !thin_leaf(m) && !is_hair(m))) { return RigDraw(); }
   let rp = eval_reflect_pdf(m, w, n, v, s.dir);
   let f = select(rp.total, rp.residual, photon_lighting);
@@ -3647,7 +3676,7 @@ fn sample_one_light_pmf(li:u32,sel_pmf:f32,p: vec3f, n: vec3f, v: vec3f, m: Mate
     uv = qmc_rnd2(5u + li);
     if (mode() == 0u) { uv = light_uv_stratum(2u + li); }
   }
-  let s = sample_light_uv(l, p, uv);
+  let s = surface_light(l, p, uv, n, v, m, w);
   if (s.pdf <= 0.0 || all(s.radiance <= vec3f(0.0))) { return vec3f(0.0); }
   var f = vec3f(0.0);
   var pb = 0.0;
@@ -5218,6 +5247,7 @@ fn path_core(px: vec2f)->Sample {
         // Keep primary surface guides clean and continuous across curved glass
         // so OIDN cleanAux=true runs in a single ~28ms Metal pass without
         // mistaking stochastic internal-reflection hits for surface texture.
+        sample_material = u32(tris[u32(h.tri)].uv2m.z);
         sample_albedo = m.base.xyz;
         sample_normal = n;
         if (native_guides()) {
@@ -5393,7 +5423,9 @@ fn path_core(px: vec2f)->Sample {
     if (split_glint && !thin_leaf(m) && P.counts.x > 0u) {
       glint = PanelGlint(n, reflect(-v, n), 2. * nv * m.spec.x * m.spec.x);
     }
-    rig_lighting = was_primary && medium_rig();
+    // For small rigs sample_lights can visit every panel. Choosing a single
+    // lamp by its centre is unreliable when a long strip crosses the lobe.
+    rig_lighting = was_primary && medium_rig() && !(P.counts.x <= 8u && panel_highlight(m, w));
     path_share = max(tp.x, max(tp.y, tp.z));
     indirect_light_sampling = (!was_primary || single_primary) && !split_glint && indirect_single_light();
     guide_pos = sf.p;
@@ -5905,6 +5937,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   var receiver_sum = vec3f(0.);
   var footprint = vec4f(0.);
   var footprint_light = 0.;
+  var first_material = 0u;
   var first_sample = 0u;
   if (mode() == 0u && P.counts.z == 0u) { first_sample = u32(accum[idx].w); }
   hit_aniso = false;
@@ -5981,6 +6014,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       }
       if (i == 0u) {
         first_object = smp.object;
+        first_material = sample_material;
         glow_seen = dot(smp.emit, vec3f(0.2126, 0.7152, 0.0722)) * P.env_zenith.w;
         if (native_guides()) {
           total_samples = max(1u, hard_pixel_spp);
@@ -6015,6 +6049,12 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
         if (!native_guides() && !heavy_bokeh && min(glow, glow_seen) < 0.5 && max(glow, glow_seen) > 1.) {
           total_samples = max(total_samples, 16u);
         }
+        // A trim ring or a lens can occupy less than a pixel, share its
+        // object's ID and have nearly the same albedo as its surroundings.
+        // Keep evidence of the boundary even if no path caught a highlight.
+        if (P.ambient.w < -.5 && !heavy_bokeh && first_object != 0u && smp.object != 0u) {
+          mixed = mixed || sample_material != first_material || dot(nd.xyz, smp.normal) < .97;
+        }
         let geom_edge = !heavy_bokeh && (first_object != smp.object || (smp.object != 0u && dot(nd.xyz, smp.normal) < 0.92));
         if (geom_edge || albedo_edge || lum_edge) {
           if (native_guides()) {
@@ -6046,7 +6086,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
           }
         }
       }
-      if (refine > 0u) { total_samples = select(refine, 16u, opaque_native); }
+      if (refine > 0u) { total_samples = select(refine, max(16u, refine), opaque_native); }
       albedo_sum += sample_albedo;
       normal_sum += sample_normal;
     }
@@ -6186,7 +6226,12 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       let spread = sqrt(max(l2 * inv_n - mean * mean, 0.) / max(n - 1., 1.)) * P.env_zenith.w;
       let seen = mean * P.env_zenith.w;
       let doubt = 0.45 * spread / (pow(seen + 0.02, 0.55) * (1. + seen));
-      cur_accum.w += 4. * floor(min(doubt, 1.) * 255.);
+      // Coverage is in [0,1]. Bit 1 marks a surface boundary. The
+      // remaining bits hold the uncertainty until refine.wgsl consumes it.
+      // Visible emitters use a separate 16-point footprint for glow.
+      // Their edges alone must not change the lighting sample pattern.
+      let detail = mixed && all(em == vec3f(0.));
+      cur_accum.w += select(0., 2., detail) + 4. * floor(min(doubt, 1.) * 255.);
     }
     if (prev_steps > 0.0) {
       ebuf[idx] = mix(ebuf[idx], cur_ebuf, blend);

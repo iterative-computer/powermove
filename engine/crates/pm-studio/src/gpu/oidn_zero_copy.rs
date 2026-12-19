@@ -1184,7 +1184,9 @@ impl Renderer {
         let (w, h) = (self.width, self.height);
         let zc = self.oidn_zc.as_ref().unwrap();
         let params = AdaptivePrepare {
-            dims: [w, h, 16, 0],
+            // Allow for up to 16 first-pass rays. Complete 16-point
+            // patterns keep the subpixel coverage balanced on both paths.
+            dims: [w, h, 16, self.detail_samples.saturating_sub(16) / 16 * 16],
             backdrop: [0.; 4],
             exposure: [0.004, 0.006, 0., 0.],
         };

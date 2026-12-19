@@ -1042,3 +1042,137 @@ fn lamps_in_flat_mirrors_light_rough_floors_like_real_ones() {
     assert!(mean(&real) > 5., "the floor must be lit");
     assert!(error < 0.35, "error {error}");
 }
+
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+fn mean_green_difference(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let sum: f64 = a.chunks_exact(4).zip(b.chunks_exact(4))
+        .map(|(p, q)| f64::from(p[1].abs_diff(q[1]))).sum();
+    sum / (a.len() / 4) as f64
+}
+
+/// With no blockers, disabling a panel's shadows should preserve the
+/// reflection. A dark glossy face makes rare bright paths especially visible.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn shadowless_softbox_reflection_is_stable_and_keeps_its_energy() {
+    use pm_studio::oidn::Quality;
+    use pm_studio::scene::GpuLight;
+
+    let mut s = base_scene();
+    s.materials.push(Material::dielectric(Vec3::splat(0.0004), 0.18));
+    s.objects.push(Object {
+        mesh: boxed(v3(0., 0., -0.05), v3(4., 4., 0.05)),
+        material: 0,
+    });
+    // Ordinary panels use both reflected rays and direct light samples.
+    // With no objects in the way they provide an independent reference.
+    let panels = [
+        Softbox::aimed(Vec3::ZERO, 5., 0., 3., 3., 1.4, Vec3::splat(4.)),
+        Softbox::aimed(Vec3::ZERO, -40., 0., 3., 0.2, 2., Vec3::splat(8.)),
+        Softbox::aimed(Vec3::ZERO, 40., 0., 3., 0.2, 2., Vec3::splat(8.)),
+        Softbox::aimed(Vec3::ZERO, 0., 28., 3., 2., 0.2, Vec3::splat(5.)),
+    ];
+    s.extra_lights = panels.iter().map(GpuLight::from).collect();
+    let mut r = Renderer::new(192, 108).expect("GPU required");
+    r.set_scene(&s, &s.prepare());
+    if !r.uses_hardware_rt() { return; }
+    let reference = r.render_instant_cycles(32, 4, Quality::Balanced).unwrap().0;
+    // Four lights exercise the small-rig path, where choosing just one
+    // light per sample can add further variance.
+    for light in &mut s.extra_lights {
+        *light = light.without_shadows();
+    }
+    let mut frame = |seed| {
+        r.set_time_seed(seed);
+        r.set_scene(&s, &s.prepare());
+        r.render_instant_cycles(1, 4, Quality::Balanced).unwrap().0
+    };
+    let a = frame(1);
+    let b = frame(2);
+    let error = mean_green_difference(&a, &reference);
+    let noise = mean_green_difference(&a, &b);
+    eprintln!("shadowless panel error {error}, noise {noise}");
+    assert!(reference[4 * (54 * 192 + 96) + 1] > 60, "missing highlight");
+    assert!(error < 0.85, "reflection error {error}");
+    assert!(noise < 0.75, "reflection flicker {noise}");
+}
+
+/// Highlights on small curved inlays can flicker even when the surrounding
+/// face is flat enough that the tile's average contrast is low.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn fine_detail_budget_stabilizes_small_reflectors() {
+    use pm_studio::oidn::Quality;
+
+    let mut s = base_scene();
+    s.materials.push(Material::dielectric(Vec3::splat(0.001), 0.3));
+    s.materials.push(Material::metal(Vec3::splat(0.3), 0.2));
+    s.objects.push(Object {
+        mesh: boxed(v3(0., 0., -0.05), v3(4., 4., 0.05)),
+        material: 0,
+    });
+    for i in -3..=3 {
+        s.objects.push(Object {
+            mesh: mesh::sphere(v3(i as f32 * 0.42, 0., 0.), 0.10, 24, 48),
+            material: 1,
+        });
+    }
+    s.lights.push(Softbox::aimed(Vec3::ZERO, 25., 18., 3., 0.6, 1., Vec3::splat(6.)));
+    let mut r = Renderer::new(192, 108).expect("GPU required");
+    r.set_scene(&s, &s.prepare());
+    if !r.uses_hardware_rt() { return; }
+
+    let mut flicker = |budget| {
+        r.detail_samples = budget;
+        let mut previous = None;
+        let mut delta = 0u64;
+        for seed in 0..4 {
+            r.set_time_seed(seed);
+            r.set_scene(&s, &s.prepare());
+            let pixels = r.render_instant_cycles(1, 4, Quality::Balanced).unwrap().0;
+            let strip = pixels[48 * 192 * 4..60 * 192 * 4].to_vec();
+            if let Some(last) = previous.replace(strip.clone()) {
+                delta += last.iter().zip(strip).map(|(a, b)| u64::from(a.abs_diff(b))).sum::<u64>();
+            }
+        }
+        delta
+    };
+    let coarse = flicker(16);
+    let fine = flicker(128);
+    eprintln!("inlay flicker {coarse} -> {fine}");
+    assert!(fine * 4 < coarse * 3, "small highlights still flicker");
+}
+
+/// A glossy surface behind a window never receives a primary ray. The
+/// light proposal must still resolve the narrow reflection after refraction.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn glossy_highlight_behind_clear_glass() {
+    use pm_studio::oidn::Quality;
+    use pm_studio::scene::GpuLight;
+
+    let mut s = base_scene();
+    s.materials.push(Material::metal(Vec3::splat(0.28), 0.1));
+    s.materials.push(Material::glass(Vec3::splat(1.), 0.005));
+    s.objects.push(Object { mesh: boxed(v3(0., 0., -0.05), v3(4., 4., 0.05)), material: 0 });
+    s.objects.push(Object { mesh: boxed(v3(0., 0., 0.1), v3(4., 4., 0.025)), material: 1 });
+    let panel = Softbox::aimed(Vec3::ZERO, 5., 0., 3., 3., 1.4, Vec3::splat(1.6));
+    s.extra_lights.push(GpuLight::from(&panel).without_shadows());
+    let mut r = Renderer::new(128, 72).expect("GPU required");
+    r.set_scene(&s, &s.prepare());
+    if !r.uses_hardware_rt() { return; }
+    let mut frame = |seed, scale| {
+        r.set_time_seed(seed);
+        r.set_scene(&s, &s.prepare());
+        r.render_instant_cycles(scale, 6, Quality::Balanced).unwrap().0
+    };
+    let a = frame(1, 1);
+    let b = frame(2, 1);
+    let reference = frame(3, 32);
+    let error = mean_green_difference(&a, &reference);
+    let noise = mean_green_difference(&a, &b);
+    assert!(reference[4 * (36 * 128 + 64) + 1] > 120, "missing reflection through glass");
+    assert!(error < 2., "covered reflector error {error}");
+    assert!(noise < 1.8, "covered reflector flicker {noise}");
+}

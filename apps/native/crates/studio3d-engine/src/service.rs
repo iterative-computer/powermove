@@ -1520,6 +1520,7 @@ impl StudioService {
             let r = self.renderer.as_mut().unwrap();
             r.live = false;
             r.sampling_policy = q.sampling;
+            r.detail_samples = q.max_samples;
             r.caustics_enabled = q.caustics && !(preview_final && heavy);
             r.set_precomputed_caustics(q.caustics && !(preview_final && heavy));
             r.set_time_seed(salt);

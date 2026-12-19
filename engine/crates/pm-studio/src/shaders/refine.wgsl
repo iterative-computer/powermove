@@ -10,7 +10,7 @@
 // average away the ones that happened to find a light and leave their dark
 // neighbours as they are, which darkens the picture.
 struct Refine {
-  dims: vec4u,      // width, height, most samples to add
+  dims: vec4u,      // width, height, regular and fine-detail budgets
   unused: vec4f,
   limits: vec4f,    // doubt times structure: where to start, where to add most
 }
@@ -37,14 +37,16 @@ fn list() -> u32 { return 2u * Q.dims.x * Q.dims.y + 256u; }
 fn gather(@builtin(global_invocation_id) g: vec3u) {
   if (any(g.xy >= blocks())) { return; }
   var sum = vec2f(0.);
+  var edges = 0.;
   for (var k = 0u; k < 16u; k++) {
     let p = min(g.xy * 4u + vec2u(k % 4u, k / 4u), Q.dims.xy - 1u);
     let i = p.y * Q.dims.x + p.x;
     let l = dot(accum[i].xyz + ebuf[i].xyz, vec3f(.2126, .7152, .0722));
     let d = floor(accum[i].w * .25) / 255.;
+    if (fract(accum[i].w * .25) >= .5) { edges += 1.; }
     sum += vec2f(sqrt(l / (1. + l)), d * d);
   }
-  scratch[g.y * blocks().x + g.x] = vec4f(sum / 16., 0., 0.);
+  scratch[g.y * blocks().x + g.x] = vec4f(sum / 16., edges, 0.);
 }
 
 // One invocation per tile.
@@ -52,10 +54,20 @@ fn gather(@builtin(global_invocation_id) g: vec3u) {
 fn choose(@builtin(global_invocation_id) tile: vec3u) {
   if (any(tile.xy >= tiles())) { return; }
   let size = vec2i(blocks());
+  // Include four pixels around this tile. Cover both sides of a
+  // material boundary and the interior of small curved highlights.
+  var details = 0.;
+  var surrounding = 0.;
   var block: array<vec2f, 64>;
   for (var b = 0; b < SPAN * SPAN; b++) {
     let p = clamp(vec2i(tile.xy) * 2 - 3 + vec2i(b % SPAN, b / SPAN), vec2i(0), size - 1);
-    block[b] = scratch[p.y * size.x + p.x].xy;
+    let sample = scratch[p.y * size.x + p.x];
+    block[b] = sample.xy;
+    if (b % SPAN >= 2 && b % SPAN <= 5 && b / SPAN >= 2 && b / SPAN <= 5) {
+      details += sample.z;
+    } else {
+      surrounding += sample.z;
+    }
   }
   var doubt = 0.;
   var structure = 0.;
@@ -74,6 +86,14 @@ fn choose(@builtin(global_invocation_id) tile: vec3u) {
   let most = f32(Q.dims.z);
   var extra = 0.;
   if (need > Q.limits.x) { extra = min(8. * ceil(saturate((need - Q.limits.x) / (Q.limits.y - Q.limits.x)) * most / 8. + 1e-3), most); }
+  // Isolated detail is hard to denoise. Let it approach the sample
+  // ceiling even when averaged tile contrast misses it. Estimate density
+  // in the surrounding 768 pixels, so a tiny cluster of curved surfaces
+  // doesn't get the lower budget intended for large fields of detail.
+  if (details > 0. && doubt > 0.) {
+    let sets = mix(7., 2., smoothstep(96., 192., surrounding));
+    extra = max(extra, min(f32(Q.dims.w), 16. * round(sets)));
+  }
   let id = tile.y * tiles().x + tile.x;
   scratch[blocks().x * blocks().y + id] = vec4f(extra, 0., 0., 0.);
   if (extra > 0.) { ebuf[list() + 1u + atomicAdd(&args.count, 1u)] = vec4f(f32(id), 0., 0., 0.); }
@@ -95,5 +115,5 @@ fn mark(@builtin(global_invocation_id) g: vec3u) {
   let i = g.y * Q.dims.x + g.x;
   let tile = g.xy / 8u;
   let w = accum[i].w;
-  accum[i].w = w - 4. * floor(w * .25) + 4. * scratch[blocks().x * blocks().y + tile.y * tiles().x + tile.x].x;
+  accum[i].w = w - 2. * floor(w * .5) + 4. * scratch[blocks().x * blocks().y + tile.y * tiles().x + tile.x].x;
 }
