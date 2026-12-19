@@ -1414,6 +1414,7 @@ impl StudioService {
         if matches!(tier, Tier::Final { .. }) {
             timings.export_path = Some(Path::Adaptive);
         }
+        #[cfg_attr(not(all(feature = "oidn", target_os = "macos")), allow(unused_mut))]
         let mut oidn_adaptive_fallback = false;
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         if instant_cycles && !temporal_motion {

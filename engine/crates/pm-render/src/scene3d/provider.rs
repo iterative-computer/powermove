@@ -147,10 +147,7 @@ impl Pass {
         self.backend.as_ref().map_or(&[],|backend|backend.layer_failures())
     }
     pub fn pick_surface(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, request: &SceneRequest, tier: Tier, x:f32, y:f32) -> Result<Option<SurfaceHit>, String> {
-        if self.backend.is_none() {
-            self.backend = Some(self.source.create(device.clone(), queue.clone(), request.width, request.height)?);
-        }
-        self.backend.as_mut().unwrap().pick_surface(request,tier,x,y)
+        self.backend(device, queue, request)?.pick_surface(request,tier,x,y)
     }
     pub fn new(source: Arc<dyn Source>) -> Self {
         Self {
@@ -167,6 +164,38 @@ impl Pass {
             self.backend = None;
         }
         self.source = source;
+    }
+    fn backend(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        request: &SceneRequest,
+    ) -> Result<&mut Box<dyn Backend>, String> {
+        if self.backend.is_none() {
+            self.backend = Some(self.source.create(
+                device.clone(),
+                queue.clone(),
+                request.width,
+                request.height,
+            )?);
+        }
+        Ok(self.backend.as_mut().unwrap())
+    }
+    fn tier(
+        &self,
+        request: &SceneRequest,
+        settings: Settings,
+        final_output: bool,
+        shutters: u32,
+    ) -> Result<Tier, String> {
+        if !final_output {
+            return Ok(settings.preview);
+        }
+        let samples = self.source.final_samples(request)?;
+        if samples == 0 {
+            return Err("Studio sample count must be positive".into());
+        }
+        Ok(settings.export_tier(samples, shutters))
     }
     pub fn begin_frame(&mut self) {
         if let Some(backend) = &mut self.backend {
@@ -191,45 +220,11 @@ impl Pass {
         final_output: bool,
         shutters: u32,
     ) -> Result<super::Rendered3d, super::Error3d> {
-        let tier = if final_output {
-            let samples = self.source.final_samples(request)?;
-            if samples == 0 {
-                return Err("Studio sample count must be positive".into());
-            }
-            settings.export_tier(samples, shutters)
-        } else {
-            settings.preview
-        };
-        if self.backend.is_none() {
-            self.backend = Some(self.source.create(
-                device.clone(),
-                queue.clone(),
-                request.width,
-                request.height,
-            )?);
-        }
+        let tier = self.tier(request, settings, final_output, shutters)?;
         let texture = self
-            .backend
-            .as_mut()
-            .unwrap()
+            .backend(device, queue, request)?
             .render(layer, request, tier, encoder)?;
-        let color = pool.take(
-            device,
-            texture.width(),
-            texture.height(),
-            texture.format(),
-            pm_gpu::target::working_usage(),
-        );
-        encoder.copy_texture_to_texture(
-            texture.as_image_copy(),
-            color.texture.as_image_copy(),
-            texture.size(),
-        );
-        Ok(super::Rendered3d {
-            color,
-            depth: None,
-            color_space: super::OutputColor3d::Encoded,
-        })
+        Ok(pooled(device, encoder, pool, &texture))
     }
     #[allow(clippy::too_many_arguments)]
     pub fn render_layers(
@@ -244,61 +239,58 @@ impl Pass {
         final_output: bool,
         shutters: u32,
     ) -> Result<Option<super::Rendered3d>, super::Error3d> {
-        let tier = if final_output {
-            let samples = self.source.final_samples(request)?;
-            if samples == 0 {
-                return Err("Studio sample count must be positive".into());
-            }
-            settings.export_tier(samples, shutters)
-        } else {
-            settings.preview
-        };
-        if self.backend.is_none() {
-            self.backend = Some(self.source.create(
-                device.clone(),
-                queue.clone(),
-                request.width,
-                request.height,
-            )?);
-        }
+        let tier = self.tier(request, settings, final_output, shutters)?;
         let Some(texture) = self
-            .backend
-            .as_mut()
-            .unwrap()
+            .backend(device, queue, request)?
             .render_layers(layers, request, tier, encoder)?
         else {
             return Ok(None);
         };
-        let color = pool.take(
-            device,
-            texture.width(),
-            texture.height(),
-            texture.format(),
-            pm_gpu::target::working_usage(),
-        );
-        encoder.copy_texture_to_texture(
-            texture.as_image_copy(),
-            color.texture.as_image_copy(),
-            texture.size(),
-        );
-        Ok(Some(super::Rendered3d {
-            color,
-            depth: None,
-            color_space: super::OutputColor3d::Encoded,
-        }))
+        Ok(Some(pooled(device, encoder, pool, &texture)))
     }
 }
 
-#[test]
-fn studio_export_sampling_repeats_per_exposure_but_separates_shutter_samples() {
-    let settings = Settings { seed: u32::MAX, ..Settings::default() };
-    let exposure = || (0..3)
-        .map(|i| settings.for_shutter(i).export_tier(32, 3))
-        .collect::<Vec<_>>();
-    let first = exposure();
-    assert_eq!(first, exposure());
-    for (tier, salt) in first.into_iter().zip([u32::MAX, 0, 1]) {
-        assert_eq!(tier, Tier::Final { samples: 11, salt, denoise: settings.denoise });
+/// The backend keeps its own texture for later frames. Give the compositor a copy.
+fn pooled(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    pool: &mut TargetPool,
+    texture: &wgpu::Texture,
+) -> super::Rendered3d {
+    let color = pool.take(
+        device,
+        texture.width(),
+        texture.height(),
+        texture.format(),
+        pm_gpu::target::working_usage(),
+    );
+    encoder.copy_texture_to_texture(
+        texture.as_image_copy(),
+        color.texture.as_image_copy(),
+        texture.size(),
+    );
+    super::Rendered3d {
+        color,
+        depth: None,
+        color_space: super::OutputColor3d::Encoded,
     }
-    assert_eq!(settings.export_tier(4, 1), settings.for_shutter(0).export_tier(4, 4));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn studio_export_sampling_repeats_per_exposure_but_separates_shutter_samples() {
+        let settings = Settings { seed: u32::MAX, ..Settings::default() };
+        let exposure = || (0..3)
+            .map(|i| settings.for_shutter(i).export_tier(32, 3))
+            .collect::<Vec<_>>();
+        let first = exposure();
+        assert_eq!(first, exposure());
+        for (tier, salt) in first.into_iter().zip([u32::MAX, 0, 1]) {
+            assert_eq!(tier, Tier::Final { samples: 11, salt, denoise: settings.denoise });
+        }
+        assert_eq!(settings.export_tier(4, 1), settings.for_shutter(0).export_tier(4, 4));
+    }
 }
