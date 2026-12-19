@@ -4,8 +4,6 @@ use crate::scene::{Prepared, Scene};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Features {
     pub volume: bool,
-    /// Smoke that lights its surroundings (fire).
-    pub glowing_volume: bool,
     pub subsurface: bool,
     pub fiber: bool,
     pub transmission: bool,
@@ -32,11 +30,6 @@ impl Features {
         let world = &scene.world;
         let mut f = Self {
             volume: world.atmosphere.density > 0. || world.volumes.iter().any(|v| v.density > 0.),
-            glowing_volume: world
-                .volumes
-                .iter()
-                .zip(&world.volume_noise)
-                .any(|(v, n)| v.density > 0. && n.emission > 0.),
             environment: world.sky.is_some() || world.hdri.is_some(),
             instanced: p
                 .instancing
@@ -67,11 +60,10 @@ impl Features {
     ///
     /// `video`: consecutive frames that share reprojected history. A few
     /// paths a pixel then resolve haze, subsurface and fibers as well as the
-    /// adaptive path does, many times faster. Light from glowing smoke is only
-    /// found by chance, and colour-splitting glass needs every wavelength.
+    /// adaptive path does, many times faster.
     pub fn choose(self, draft: bool, native: bool, temporal: bool, video: bool) -> Path {
         let scatters = self.volume || self.subsurface || self.fiber;
-        if !draft && (self.dispersion || self.glowing_volume || (scatters && !video)) {
+        if !draft && !(video && native) && (self.dispersion || scatters) {
             return Path::Adaptive;
         }
         if native && !draft {
@@ -202,6 +194,8 @@ mod tests {
         p.materials[0].base[3] = 0.;
         p.materials[0].layers[2] = 0.7;
         assert_eq!(choose(&s, &p), Path::Adaptive);
+        assert_eq!(Features::inspect(&s, &p).choose(false, true, true, true), Path::Native);
+        assert_eq!(Features::inspect(&s, &p).choose(false, false, true, true), Path::Adaptive);
         assert_eq!(Features::inspect(&s, &p).floor(4, 8), 8);
         p.materials[0].layers[2] = 0.;
         p.materials[0].emit[3] = 0.2;
@@ -232,7 +226,8 @@ mod tests {
         });
         assert_eq!(video(&s, &p), Path::Native);
         s.world.volume_noise[0].emission = 2.;
-        assert_eq!(video(&s, &p), Path::Adaptive);
+        assert_eq!(video(&s, &p), Path::Native);
+        assert_eq!(choose(&s, &p), Path::Adaptive);
         assert_eq!(
             Features::inspect(&s, &p).choose(true, false, true, false),
             Path::Temporal

@@ -213,6 +213,8 @@ var<private> rig_lighting: bool = false;
 var<private> caustic_light: vec3f = vec3f(0.);
 // Nothing but glass and mirrors lies between this vertex and the camera.
 var<private> plain_sight: bool = true;
+// How blurred the view already is when a path arrives, as a roughness.
+var<private> view_blur: f32 = 0.;
 // How much of this vertex's light still reaches the camera, for roulette.
 var<private> path_share: f32 = 1.;
 var<private> path_depth: u32;
@@ -743,7 +745,92 @@ fn opaque_shadow(h:Hit)->bool {
   if (cap_on(16u) && m.spec.w > 0.) { return false; }
   return shadow_transmission(m) <= 0.;
 }
+// What a shadow ray needs to know about the surface it crosses. surface()
+// loads every map and layer, and inlining all of that into each shadow test
+// slows the whole kernel down even for rays that never meet a clear object.
+// Bumps only move the Fresnel loss a little, so smooth normals are enough.
+struct Filter {
+  casts: bool,
+  coverage: f32,
+  // Light carried through the covered part, and the absorption behind it.
+  through: vec3f,
+  enters: bool,
+  sigma: vec3f,
+}
+fn shadow_filter(ro: vec3f, rd: vec3f, h: Hit) -> Filter {
+  let i = u32(h.tri);
+  let w = 1. - h.b.x - h.b.y;
+  let mi = u32(tris[i].uv2m.z);
+  let m = materials[mi].base;
+  var f = Filter((u32(m.policy.y) & 1u) != 0u, 0., vec3f(0.), false, vec3f(0.));
+  if (!f.casts) { return f; }
+  let p0 = pos[3u * i].xyz;
+  let e1 = pos[3u * i + 1u].xyz - p0;
+  let e2 = pos[3u * i + 2u].xyz - p0;
+  let ng = normal_to_world(h.inst, cross(e1, e2));
+  let front = dot(rd, ng) < 0.;
+  if (is_hair(m) && !front) { f.casts = false; return f; }
+  f.coverage = clamp(hit_coverage(h, mi, m), 0., 1.);
+  if (!spec_on(131072u) || m.spec.w <= 0. || f.coverage <= 0.) { return f; }
 
+  var tint = m.base.xyz;
+  var trans = m.spec.w;
+  var metal = m.base.w;
+  var thin = thin_glass(m);
+  let uv01 = tris[i].uv01;
+  let uv = uv01.xy * w + uv01.zw * h.b.x + tris[i].uv2m.xy * h.b.y;
+  let rec = materials[mi].imported.physical3;
+  if (cap_on(16u) && rec.w > 0.5) {
+    let mask = u32(rec.z);
+    let maps = cap_on(512u);
+    let s0 = tris[i].uv01_secondary;
+    let uv_b = select(uv, s0.xy * w + s0.zw * h.b.x + tris[i].uv2_secondary.xy * h.b.y, (mask & 1048576u) != 0u);
+    if (maps && (mask & 1u) != 0u) { tint *= decode_srgb(imported_texel(mi, 0u, uv, uv_b).rgb); }
+    if (maps && spec_on(2097152u)) {
+      if ((mask & 8u) != 0u) { metal *= imported_texel(mi, select(3u, 2u, (mask & 262144u) != 0u), uv, uv_b).b; }
+      if ((mask & 512u) != 0u) { trans *= imported_texel(mi, 9u, uv, uv_b).r; }
+    }
+    if (materials[mi].imported.physical.x > 0.) {
+      let volume = materials[mi].imported.volume;
+      if (volume.w > 0.) { f.enters = front; f.sigma = glass_absorption(volume); }
+    } else {
+      thin = true;
+    }
+  } else if (spec_on(524288u)) {
+    let map_uv = select(uv, vec2f(uv.x, 1. - uv.y), (u32(m.policy.y) & 128u) != 0u);
+    if (m.maps.x >= 0.) { tint *= decode_srgb(map_texel(m.maps.x, map_uv).rgb); }
+    let metalness = select(select(-1., m.maps.z, m.maps2.x < 0.), m.maps2.y, m.maps2.y >= 0.);
+    if (metalness >= 0.) { metal *= map_texel(metalness, map_uv).b; }
+  }
+  if (spec_on(16777216u) && (u32(m.policy.y) & 16u) != 0u) {
+    tint *= unpack4x8unorm(bitcast<u32>(tris[i].n0.w)).rgb * w
+          + unpack4x8unorm(bitcast<u32>(tris[i].n1.w)).rgb * h.b.x
+          + unpack4x8unorm(bitcast<u32>(tris[i].n2.w)).rgb * h.b.y;
+  }
+  if (spec_on(33554432u)) {
+    let o = inst_base(h.inst);
+    if ((u32(max(sdata[o + 4u].w, 0.)) & 1u) != 0u) {
+      tint *= vec3f(sdata[o + 6u].w, sdata[o + 7u].w, sdata[o + 8u].w);
+    }
+  }
+  var glass = m;
+  glass.spec.w = trans;
+  glass.base.w = metal;
+  let tr = shadow_transmission(glass);
+  if (tr <= 0.) { f.enters = false; return f; }
+  var n = smooth_normal(h);
+  if (dot(n, n) < 0.5 || dot(n, rd) * dot(ng, rd) <= 0.) { n = safe_normalize(ng); }
+  let eta = select(1. / m.extra.x, m.extra.x, front || thin);
+  f.through = tint * (tr * (1. - fresnel_dielectric(abs(dot(rd, n)), eta)));
+  return f;
+}
+
+// With hardware queries, solid instances carry their own ray mask (RT_WGSL in
+// gpu.rs). The portable tree has no masks and walks everything.
+// BEGIN SHADOW HOOKS
+fn solid_between(ro: vec3f, rd: vec3f, tmax: f32) -> bool { return false; }
+fn intersect_clear(ro: vec3f, rd: vec3f, tmax: f32) -> Hit { return intersect(ro, rd, tmax, false); }
+// END SHADOW HOOKS
 fn surface_transmittance(ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
   if (opaque_native || (!cap_on(128u) && !cap_on(512u) && !cap_on(32u))) {
     let h = intersect(ro, rd, dist - 2.0 * ray_epsilon(), true);
@@ -751,6 +838,11 @@ fn surface_transmittance(ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
   }
   var o = ro;
   var left = dist - 2.0 * ray_epsilon();
+  // Most rays meet nothing, or something solid. Any-hit can also return a
+  // clear surface in front of a solid one, so rule those out before walking.
+  let first = intersect(ro, rd, left, true);
+  if (first.tri < 0) { return vec3f(1.); }
+  if (opaque_shadow(first) || solid_between(ro, rd, left)) { return vec3f(0.); }
   var t = vec3f(1.0);
   // Straight shadow rays visit the same absorbing glass as camera rays.
   // Keep light that entered through a coverage hole outside the medium.
@@ -758,66 +850,32 @@ fn surface_transmittance(ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
   var inside = vec3f(0.);
   var sigma = vec3f(0.);
   for (var k = 0; k < 6; k++) {
-    var h = intersect(o, rd, left, k == 0);
+    let h = intersect_clear(o, rd, left);
     if (volumes && any(inside > vec3f(0.))) {
       inside *= exp(-sigma * clamp(min(h.t, left) + ray_epsilon(), 0., 1e6));
     }
     if (h.tri < 0) { return t + inside; }
     if (opaque_shadow(h)) { return vec3f(0.); }
-    // Any-hit can return a farther translucent layer first. Walk the
-    // complete stack in order once we know it is not fully blocked.
-    if (k == 0) {
-      h = intersect(o, rd, left, false);
-      if (h.tri < 0) { return t; }
-    }
-    if (!spec_on(131072u)) {
-      // No transmitted component. A blocker only needs its alpha and cast flag.
-      let mi = u32(tris[u32(h.tri)].uv2m.z);
-      let blocker = materials[mi].base;
-      var hair_exit = false;
-      if (is_hair(blocker)) {
-        let ti = u32(h.tri);
-        let p0 = pos[3u * ti].xyz;
-        let ng_l = cross(pos[3u * ti + 1u].xyz - p0, pos[3u * ti + 2u].xyz - p0);
-        let no = inst_base(h.inst) + 3u;
-        let ng = vec3f(dot(sdata[no].xyz, ng_l), dot(sdata[no + 1u].xyz, ng_l), dot(sdata[no + 2u].xyz, ng_l));
-        hair_exit = dot(rd, ng) > 0.0;
-      }
-      if (!hair_exit && (u32(blocker.policy.y) & 1u) != 0u) {
-        t *= 1. - clamp(hit_coverage(h, mi, blocker), 0., 1.);
-        if (all(t <= vec3f(0.))) { return vec3f(0.); }
-      }
-    } else {
-      let sf = surface(o, rd, h);
-      let m = sf.m;
-      if (!(is_hair(m) && dot(rd, sf.ng) > 0.0) && (u32(m.policy.y) & 1u) != 0u) {
-        // The uncovered area passes white light, independently of the
-        // covered area's tint, Fresnel loss and transmission weight.
-        let tr = shadow_transmission(m);
-        var covered = vec3f(0.);
-        if (tr > 0.) {
-          let eta = select(1. / m.extra.x, m.extra.x, dot(rd, sf.ng) < 0. || thin_glass(m));
-          let F = fresnel_dielectric(abs(dot(rd, sf.n)), eta);
-          covered = m.base.xyz * (tr * (1. - F));
-        }
-        let coverage = clamp(m.extra.z, 0., 1.);
-        let through = mix(vec3f(1.), covered, coverage);
-        if (volumes && shading.volume.w > 0.) {
-          let incident = t + inside;
-          if (dot(rd, sf.ng) < 0. && tr > 0.) {
-            sigma = glass_absorption(shading.volume);
-            inside = incident * covered * coverage;
-            t = incident * (1. - coverage);
-          } else {
-            inside = vec3f(0.);
-            t = incident * through;
-          }
+    let f = shadow_filter(o, rd, h);
+    if (f.casts) {
+      // The uncovered area passes white light, independently of the
+      // covered area's tint, Fresnel loss and transmission weight.
+      let through = mix(vec3f(1.), f.through, f.coverage);
+      if (volumes && any(f.sigma > vec3f(0.))) {
+        let incident = t + inside;
+        if (f.enters) {
+          sigma = f.sigma;
+          inside = incident * f.through * f.coverage;
+          t = incident * (1. - f.coverage);
         } else {
-          t *= through;
-          if (volumes) { inside *= through; }
+          inside = vec3f(0.);
+          t = incident * through;
         }
-        if (all(t + inside <= vec3f(0.))) { return vec3f(0.); }
+      } else {
+        t *= through;
+        if (volumes) { inside *= through; }
       }
+      if (all(t + inside <= vec3f(0.))) { return vec3f(0.); }
     }
     o += rd * (h.t + ray_epsilon());
     left -= h.t + ray_epsilon();
@@ -1193,6 +1251,100 @@ fn medium_event(ro:vec3f,rd:vec3f,dist:f32,first:bool)->f32 {
   return -1.;
 }
 
+// Fire and glowing smoke light a scene like any lamp. Bounces alone find a
+// small flame once in hundreds of tries, so aim at glowing volumes too and
+// share the result with the bounces that reach them anyway.
+fn fire_on() -> bool {
+  if (mode() == 1u || !spec2_on(4u) || !cap_on(8u) || !world_on()) { return false; }
+  let config = world_row(4u);
+  for (var i = 0u; i < u32(config.y); i++) {
+    if (world_row(u32(config.x) + 4u * i + 3u).w > 0.) { return true; }
+  }
+  return false;
+}
+// A flame's bounding sphere as seen from a point.
+struct FireCone { axis: vec3f, omc: f32, weight: f32 }
+fn fire_cone(at: u32, p: vec3f) -> FireCone {
+  let noise = world_row(at + 3u);
+  if (noise.w <= 0.) { return FireCone(vec3f(0., 1., 0.), 2., 0.); }
+  let center = world_row(at);
+  let size = world_row(at + 1u);
+  let radius = select(length(size.xyz), size.x, center.w > 0.5);
+  let to = center.xyz - p;
+  let d2 = dot(to, to);
+  var omc = 2.;
+  var axis = vec3f(0., 1., 0.);
+  if (d2 > radius * radius) {
+    let s2 = radius * radius / d2;
+    omc = s2 / (1. + sqrt(1. - s2));
+    axis = to * inverseSqrt(d2);
+  }
+  let glow = dot(world_row(at + 2u).xyz, vec3f(.2126, .7152, .0722)) * noise.w;
+  return FireCone(axis, omc, glow * (1. - exp(-size.w * radius)) * omc);
+}
+fn fire_pdf(p: vec3f, d: vec3f) -> f32 {
+  let config = world_row(4u);
+  var total = 0.;
+  var pdf = 0.;
+  for (var i = 0u; i < u32(config.y); i++) {
+    let c = fire_cone(u32(config.x) + 4u * i, p);
+    total += c.weight;
+    if (c.weight > 0. && 1. - dot(d, c.axis) <= c.omc) { pdf += c.weight / (2. * PI * c.omc); }
+  }
+  return select(0., pdf / total, total > 0.);
+}
+fn fire_direction(p: vec3f) -> vec3f {
+  let config = world_row(4u);
+  var total = 0.;
+  var pick = rnd();
+  var chosen = FireCone();
+  for (var i = 0u; i < u32(config.y); i++) {
+    let c = fire_cone(u32(config.x) + 4u * i, p);
+    if (c.weight <= 0.) { continue; }
+    total += c.weight;
+    let chance = c.weight / total;
+    if (pick < chance) { pick /= chance; chosen = c; } else { pick = (pick - chance) / (1. - chance); }
+  }
+  if (total <= 0.) { return vec3f(0.); }
+  return cone_dir(chosen.axis, chosen.omc, rnd2());
+}
+// Light a ray gathers from flames before it meets anything else.
+fn fire_radiance(ro: vec3f, rd: vec3f, dist: f32, steps: u32) -> vec3f {
+  let config = world_row(4u);
+  var near = dist;
+  var far = 0.;
+  for (var i = 0u; i < u32(config.y); i++) {
+    let at = u32(config.x) + 4u * i;
+    if (world_row(at + 3u).w <= 0.) { continue; }
+    let span = volume_interval(world_row(at), world_row(at + 1u), ro, rd, dist);
+    if (span.y > span.x) { near = min(near, span.x); far = max(far, span.y); }
+  }
+  if (far <= near) { return vec3f(0.); }
+  let dt = (far - near) / f32(steps);
+  var clear = ratio_transmittance(ro, rd, near);
+  var light = vec3f(0.);
+  let jitter = rnd();
+  for (var i = 0u; i < steps && clear > 1e-3; i++) {
+    let med = medium_at(ro + rd * (near + (f32(i) + jitter) * dt));
+    let through = exp(-med.sigma * dt);
+    light += clear * (1. - through) * med.emission;
+    clear *= through;
+  }
+  return light;
+}
+// One flame sample at a surface. `f` follows by the caller's material.
+struct FireSample { d: vec3f, light: vec3f, pdf: f32 }
+fn fire_sample(p: vec3f) -> FireSample {
+  let d = fire_direction(p);
+  if (dot(d, d) < 0.5) { return FireSample(d, vec3f(0.), 0.); }
+  return FireSample(d, vec3f(1.), fire_pdf(p, d));
+}
+fn fire_arriving(p: vec3f, d: vec3f) -> vec3f {
+  var end = min(floor_t(p, d), 1e6);
+  if (shadows_on()) { end = min(end, intersect(p, d, end, false).t); }
+  return fire_radiance(p, d, end, 8u);
+}
+
 // Contact occlusion measures coverage, while the direct-light estimate above
 // follows transmission. Glass still occludes the dome: focused transmitted
 // light is supplied by photons, rather than an unbent ambient shortcut.
@@ -1200,14 +1352,25 @@ fn ambient_visibility(ro:vec3f,rd:vec3f,dist:f32) -> f32 {
   if (opaque_native || (!cap_on(128u) && !cap_on(512u) && !cap_on(32u))) {
     return select(0.0, 1.0, intersect(ro, rd, dist, true).tri < 0);
   }
-  var origin=ro;var left=dist;var visible=1.0;
-  for(var k=0;k<8;k++){
-    var hit=intersect(origin,rd,left,k==0);if(hit.tri<0){return visible;}
-    if(opaque_coverage(hit)){return 0.;}
-    if(k==0){hit=intersect(origin,rd,left,false);}
-    let sf=surface(origin,rd,hit);
-    if((u32(sf.m.policy.y)&1u)!=0u){visible*=1.0-sf.m.extra.z;if(visible<0.001){return 0.0;}}
-    origin+=rd*(hit.t+ray_epsilon());left-=hit.t+ray_epsilon();if(left<=0.0){return visible;}
+  let first = intersect(ro, rd, dist, true);
+  if (first.tri < 0) { return 1.; }
+  if (opaque_coverage(first) || solid_between(ro, rd, dist)) { return 0.; }
+  var origin = ro;
+  var left = dist;
+  var visible = 1.;
+  for (var k = 0; k < 8; k++) {
+    let hit = intersect_clear(origin, rd, left);
+    if (hit.tri < 0) { return visible; }
+    if (opaque_coverage(hit)) { return 0.; }
+    let mi = u32(tris[u32(hit.tri)].uv2m.z);
+    let m = materials[mi].base;
+    if ((u32(m.policy.y) & 1u) != 0u) {
+      visible *= 1. - clamp(hit_coverage(hit, mi, m), 0., 1.);
+      if (visible < 0.001) { return 0.; }
+    }
+    origin += rd * (hit.t + ray_epsilon());
+    left -= hit.t + ray_epsilon();
+    if (left <= 0.) { return visible; }
   }
   return visible;
 }
@@ -4397,6 +4560,7 @@ fn path_core(px: vec2f)->Sample {
   rig_lighting=false;
   caustic_light=vec3f(0.);
   plain_sight=true;
+  view_blur = 0.;
   sample_albedo=vec3f(0.);
   sample_normal=vec3f(0.);
   glass_guide_pending=false;
@@ -4412,6 +4576,8 @@ fn path_core(px: vec2f)->Sample {
   var last_pdf = 0.0;   // BSDF pdf of the last bounce (0: camera or delta)
   var glow_shared = false;
   var prev_glow_sampled = false;
+  // Whether the last surface already took its share of light from flames.
+  var fire_shared = false;
   var prev_glow_r: GlowReceiver; // the last surface will draw glowing triangles too
   var primary = true;   // still on the camera ray (passes through cut-outs keep it)
   var reflection_detail = 0.;
@@ -4448,6 +4614,8 @@ fn path_core(px: vec2f)->Sample {
   shading.light_group = 0u;
   shading.prev_light_group = 0xffffffffu;
   var split_leg = false;
+  // Looking through several panes uses up bounces before the view begins.
+  var clear_bounces = 0u;
   let leg_count = select(select(1u, 2u, (mode() == 2u || mode() == 3u) && (spec_on(134217728u) || spec_on(131072u))),
       3u, mode() == 3u && cap_on(8u));
   for (var leg = 0u; leg < leg_count; leg++) {
@@ -4465,6 +4633,7 @@ fn path_core(px: vec2f)->Sample {
       tp = split_tp;
       primary = false;
       indirect = false;
+      fire_shared = false;
       glow_shared = false;
       prev_glow_sampled = false;
       shading.prev_light_group = split_lg;
@@ -4478,6 +4647,8 @@ fn path_core(px: vec2f)->Sample {
       reflection_detail = 0.0;
       glass_guide_pending = false;
       split_leg = true;
+      view_blur = select(0., 1., leg == 2u);
+      if (mode() == 3u) { plain_sight = leg == 1u; clear_bounces = 0u; }
       if (leg == 2u) {
         // Leaving the fog, not a mirror: the light there is already counted.
         last_pdf = fog_pdf;
@@ -4487,9 +4658,9 @@ fn path_core(px: vec2f)->Sample {
     }
     let leg_max = select(max_b, select(min(max_b, 2u), max_b, mode() == 3u), split_leg);
     var hair_exits = 0u;
-  for (var b = 0u; b <= leg_max + 2u; b++) {
+  for (var b = 0u; b <= leg_max + 2u + clear_bounces; b++) {
     path_depth = b;
-    if (b > leg_max && !primary) { break; }
+    if (b > leg_max + clear_bounces && !primary) { break; }
     sampling_lobes=vec2f(select(1.,0.,limits.x>0u && used.x>=limits.x),select(1.,0.,limits.y>0u && used.y>=limits.y));
     var h:Hit;
     if (primary) {
@@ -4519,7 +4690,17 @@ fn path_core(px: vec2f)->Sample {
             s.radiance+=limit_indirect(tp*med.albedo*(1.-tr)*medium_direct_live(point,rd,med.g,med.albedo),indirect);tp*=tr;
           }
         }else{tp*=exp(-live_optical_depth(ro,rd,end));}
-      }else if (mode() == 3u && b == 0u && !split_leg && !has_heterogeneous_volumes()) {
+      }else{
+      let fire = fire_on();
+      if (fire) {
+        var share = 1.;
+        if (fire_shared && last_pdf > 0.) {
+          let aimed = fire_pdf(ro, rd);
+          share = last_pdf * last_pdf / (last_pdf * last_pdf + aimed * aimed);
+        }
+        s.radiance += limit_indirect(tp * share * fire_radiance(ro, rd, segment, select(8u, 24u, primary)), indirect);
+      }
+      if (mode() == 3u && b == 0u && !split_leg && !has_heterogeneous_volumes()) {
         // A few samples cannot average a coin toss between the haze and the
         // surface behind it. Take both, each with its exact share.
         let clear = exp(-live_optical_depth(ro, rd, segment));
@@ -4529,7 +4710,6 @@ fn path_core(px: vec2f)->Sample {
           let point = ro + rd * distance;
           let med = sample_medium(point);
           let seen = tp * hazy;
-          if (any(med.emission > vec3f(0.))) { s.radiance += seen * med.emission; }
           let scattered = seen * med.albedo;
           s.radiance += scattered * medium_direct(point, rd, med.g, true);
           // Follow the haze further in proportion to how much of it there is.
@@ -4546,9 +4726,6 @@ fn path_core(px: vec2f)->Sample {
         let event=medium_event(ro,rd,segment,b == 0u && !split_leg);
         if(event>=0.){
           let point=ro+rd*event;let med=sample_medium(point);
-          if (any(med.emission > vec3f(0.))) {
-            s.radiance += limit_indirect(tp * med.emission, indirect);
-          }
           tp*=med.albedo;
           shading.light_group = 0xffffffffu;
           shading.prev_light_group = 0xffffffffu;
@@ -4560,9 +4737,11 @@ fn path_core(px: vec2f)->Sample {
           prev_glow_sampled=false;
           lamp_share = vec3f(1.);
           ro=point;rd=next_rd;primary=false;indirect=true;chain=select(3,0,has_env);
+          fire_shared = false;
           if(b>=3u){let q=clamp(max(tp.x,max(tp.y,tp.z)),0.05,0.95);if(rnd()>q){break;}tp/=q;}
           continue;
         }
+      }
       }
     }
     if (!split_leg && bounce_receiver() && b == 1u && s.void_hit > 0. &&
@@ -4659,6 +4838,17 @@ fn path_core(px: vec2f)->Sample {
       chain = select(0, 1, photons_on);
       prev_glow_sampled = false;
       last_pdf = dot(n, rd) / PI;
+      view_blur = 1.;
+      fire_shared = fire_on();
+      if (fire_shared) {
+        let aim = fire_sample(origin);
+        let cosine = aim.d.y;
+        if (aim.pdf > 0. && cosine > 0.) {
+          let other = cosine / PI;
+          let gain = other * aim.pdf / (aim.pdf * aim.pdf + other * other);
+          s.radiance += limit_indirect(tp * gain * fire_arriving(origin, aim.d), indirect);
+        }
+      }
       continue;
     }
     sample_mip_lod = select(0.0, 2.5, (opaque_native || gi_fast_rr()) && !primary);
@@ -4674,6 +4864,19 @@ fn path_core(px: vec2f)->Sample {
     let coat_normal = select(sf.n, shading.sampled_coat_normal, spec_on(134217728u));
     let volume = select(vec4f(1.,1.,1.,0.), shading.volume, spec_on(131072u));
     var m = sf.m;
+    // A sharp lens or mirror behind a blurred reflection focuses a lamp into
+    // specks that a few paths find by luck. Blur it a little as well: the
+    // view cannot show the difference, and lamps can then be aimed at.
+    // Its colours need not part either.
+    if (mode() == 3u && view_blur > 0.) {
+      var least = min(0.35 * view_blur, 0.24);
+      // From here on lamps are sampled at the surface, not only by bounces.
+      if (view_blur > 0.12) { least = max(least, 0.08); }
+      // Photons already bring focused light to matte surfaces.
+      if (m.spec.w > 0.5 && view_blur < 0.9) { least = min(0.8 * view_blur, 0.45); }
+      m.spec.x = max(m.spec.x, least);
+      if (view_blur > 0.15) { m.layers.z = 0.; }
+    }
     if (spec_on(262144u) || spec2_on(1u)) { shading.tangent = tangent; }
     // Partly transparent surfaces: pass straight through with 1 − opacity.
     let front = dot(rd, sf.ng) < 0.0;
@@ -4798,6 +5001,7 @@ fn path_core(px: vec2f)->Sample {
     let was_primary = primary;
     glow_shared = false;
     prev_glow_sampled = false;
+    fire_shared = false;
     plain_sight = plain_sight && last_pdf == 0.;
     let p = sf.p + ng * ray_epsilon();
     // In opaque_native, follow pure-black display cover glass reflections
@@ -4911,7 +5115,21 @@ fn path_core(px: vec2f)->Sample {
         prev_glow_sampled = true;
       }
       photon_lighting = false;
-      s.radiance += limit_indirect(tp * (lamps + sample_environment(p,n,v,m,w)), indirect);
+      var flames = vec3f(0.);
+      let fire_here = w.trans < 0.999 && m.emit.w <= 0. && !glass_exit_nee && fire_on();
+      if (fire_here) {
+        let aim = fire_sample(p);
+        if (aim.pdf > 0.) {
+          let rp = eval_reflect_pdf(m, w, n, v, aim.d);
+          if (any(rp.total > vec3f(0.))) {
+            let beneath = (thin_leaf(m) || is_hair(m)) && dot(n, aim.d) < 0.;
+            let from_p = p - select(vec3f(0.), n * ray_epsilon() * 2., beneath);
+            flames = rp.total * (aim.pdf / (aim.pdf * aim.pdf + rp.pdf * rp.pdf)) * fire_arriving(from_p, aim.d);
+          }
+        }
+        fire_shared = true;
+      }
+      s.radiance += limit_indirect(tp * (lamps + flames + sample_environment(p,n,v,m,w)), indirect);
       primary_lighting = false;
       if (in_glow_pass) {
         glow_shared = true;
@@ -4943,6 +5161,7 @@ fn path_core(px: vec2f)->Sample {
       used.x++;
       let through=rnd()<0.35;rd=cosine_dir(select(n,-n,through),rnd2());
       tp*=m.base.xyz;last_pdf=abs(dot(n,rd))/PI*select(0.65,0.35,through);
+      view_blur = 1.;
       ro=sf.p+select(ng,-ng,through)*ray_epsilon();chain=0;shading.prev_light_group=shading.light_group;continue;
     }
     if (is_hair(m)) {
@@ -4953,6 +5172,7 @@ fn path_core(px: vec2f)->Sample {
       if (hp.pdf <= 1e-6 || all(hp.total <= vec3f(0.))) { break; }
       tp *= hp.total / hp.pdf;
       last_pdf = hp.pdf;
+      view_blur = 1.;
       ro = sf.p + select(ng, -ng, dot(ng, rd) < 0.) * ray_epsilon();
       chain = 0;
       shading.prev_light_group = shading.light_group;
@@ -4980,6 +5200,7 @@ fn path_core(px: vec2f)->Sample {
       let rough_glass = m.layers.z == 0. && m.spec.x >= .075;
       let slope_sample = select(rnd2(), camera_direction(2u), use_qmc && (mode() != 0u || rough_glass));
       let hm = interface_normal(m, n, v, a, slope_sample);
+      view_blur = max(view_blur, m.spec.x);
       // Dispersion: blue bends more than red. The first refraction picks one
       // channel for the rest of the path (weighted ×3 so the average holds).
       let entering = front || thin_glass(m);
@@ -4987,6 +5208,9 @@ fn path_core(px: vec2f)->Sample {
       let cos_h = abs(dot(v, hm));
       let full_color = band < 0 && m.layers.z > 0. && mode() == 0u;
       var reflectance = vec3f(0.);
+      // A reflection leaves before the colours part.
+      let whole = tp;
+      let parting = band < 0 && m.layers.z > 0.;
       if (m.layers.z > 0.0) {
         if (band < 0) {
           band = spectral_band;
@@ -5011,6 +5235,7 @@ fn path_core(px: vec2f)->Sample {
         if (sampling_lobes.y > 0.0) {
           shading.prev_light_group = shading.light_group;
           split_tp = tp * F;
+          if (parting) { split_tp = whole * glass_spectrum(m.extra.x, m.layers.z, cos_h, entering); }
           split_ro = sf.p + ng * ray_epsilon();
           split_rd = reflect(-v, hm);
           split_lg = shading.light_group;
@@ -5048,10 +5273,12 @@ fn path_core(px: vec2f)->Sample {
           }else if(!entering){volume_absorption=vec3f(0.);}
         }
       }
+      if (mode() == 3u && plain_sight && m.spec.x < 0.1) { clear_bounces = min(clear_bounces + 1u, 8u); }
       let photon_glass = m.spec.w * (1.0 - m.base.w) > 0.5;
       if (chain == 1 || chain == 2) { chain = select(0, 2, photon_glass); } else if (chain == 3) { chain = 0; }
       if (chain == 2) { lamp_share = vec3f(0.); }
       prev_glow_sampled = false;
+      fire_shared = false;
       last_pdf = trans_pdf;
       continue;
     }
@@ -5063,6 +5290,7 @@ fn path_core(px: vec2f)->Sample {
       used.y++;
       let tb = basis(shading.coat_normal);
       l = reflect(-v, tb * sample_vndf(transpose(tb) * v, m.spec.z * m.spec.z, select(rnd2(), camera_direction(1u), use_qmc)));
+      view_blur = max(view_blur, m.spec.z);
     } else if (r < (w.coat + w.spec) / wr) {
       if(sampling_lobes.y<=0.){break;}
       used.y++;
@@ -5085,12 +5313,14 @@ fn path_core(px: vec2f)->Sample {
       } else {
         l = reflect(-v, interface_normal(m, n, v, m.spec.x * m.spec.x, u_spec));
       }
+      view_blur = max(view_blur, m.spec.x);
       // Polished metal continues a caustic chain; anything else ends it.
       chain = select(0, 2, focused);
     } else if (w.fiber > 0. && r < (w.coat + w.spec + w.fiber) / wr) {
       if (sampling_lobes.x <= 0.) { break; }
       used.x++;
       l = microfiber_dir(fabric_fit(m), n, v, select(rnd2(), camera_direction(3u), use_qmc));
+      view_blur = 1.;
       chain = select(0, 1, photons_on);
     } else if (cap_on(1024u) && m.emit.w > 0.0) {
       if(sampling_lobes.x<=0.){break;}
@@ -5123,7 +5353,9 @@ fn path_core(px: vec2f)->Sample {
       rd = cosine_dir(exit_n, rnd2());
       last_pdf = max(dot(exit_n, rd), 1e-4) / PI;
       chain = 0;
+      view_blur = 1.;
       prev_glow_sampled = false;
+      fire_shared = false;
       continue;
     } else {
       if(sampling_lobes.x<=0.){break;}
@@ -5155,6 +5387,7 @@ fn path_core(px: vec2f)->Sample {
         }
       }
       let diff_u = select(rnd2(), camera_direction(3u), use_qmc);
+      view_blur = 1.;
       l = sample_guided_diffuse(sf.p, n, diff_u);
       if (dot(l, ng) <= 0.0) { break; }
       if (guide_training && guide_train_slot == 0xffffffffu && b < 2u) {
