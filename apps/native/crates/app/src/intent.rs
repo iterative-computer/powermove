@@ -65,8 +65,6 @@ pub struct CutIntent {
     pub path: PathBuf,
     /// Where its join plays now (composition seconds).
     pub time: f64,
-    /// The media span it leaves out (source seconds).
-    pub source: (f64, f64),
     /// The words it removes, in order.
     pub removes: Vec<Word>,
     /// The words inside its span it doesn't name: the edit keeps them.
@@ -149,7 +147,6 @@ pub fn of(comp: &Value, originals: &BTreeMap<String, PathBuf>, words: &HashMap<P
             id: r["id"].as_str().unwrap_or_default().to_owned(),
             path: path.clone(),
             time: r["time"].as_f64().unwrap_or(0.),
-            source: (s0, s1),
             removes,
             owed,
         });

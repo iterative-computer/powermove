@@ -154,7 +154,6 @@ pub(crate) const LEVELS: [(&str, &str, &str); 4] = [
 pub(crate) struct Model {
     pub id: &'static str,
     pub label: &'static str,
-    pub harness: &'static str,
     pub mark: &'static str,
     /// The primary while it can't run ("Connect Claude").
     pub connect: &'static str,
@@ -169,7 +168,6 @@ pub(crate) const MODELS: [Model; 4] = [
     Model {
         id: "aero:",
         label: "Aero",
-        harness: "Auto · Powermove’s inference",
         mark: "powermove",
         connect: "Sign In to Powermove",
         efforts: &[],
@@ -178,7 +176,6 @@ pub(crate) const MODELS: [Model; 4] = [
     Model {
         id: "claude:claude-opus-5-5",
         label: "Opus 5.5",
-        harness: "Claude Code",
         mark: "provider.claude",
         connect: "Connect Claude",
         efforts: CLAUDE_EFFORTS,
@@ -187,7 +184,6 @@ pub(crate) const MODELS: [Model; 4] = [
     Model {
         id: "claude:claude-sonnet-5-5",
         label: "Sonnet 5.5",
-        harness: "Claude Code",
         mark: "provider.claude",
         connect: "Connect Claude",
         efforts: CLAUDE_EFFORTS,
@@ -196,7 +192,6 @@ pub(crate) const MODELS: [Model; 4] = [
     Model {
         id: "chatgpt:gpt-5.5",
         label: "GPT-5.5",
-        harness: "Codex",
         mark: "provider.chatgpt",
         connect: "Connect ChatGPT",
         efforts: &["low", "medium", "high", "xhigh"],
