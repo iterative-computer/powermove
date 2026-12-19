@@ -165,7 +165,7 @@ pub struct RenderedScene {
 }
 
 #[derive(Clone, Copy)]
-struct PreviewCamera {
+struct ShotCamera {
     illumination: motion::Illumination,
     non_camera_start: usize,
     eye: crate::math::Vec3,
@@ -192,7 +192,7 @@ fn starts_playback(prev_tier: Option<Tier>, prev: Option<&SceneRequest>, next: &
         || prev.is_none_or(|p| p.composition != next.composition || p.revision != next.revision)
 }
 
-impl PreviewCamera {
+impl ShotCamera {
     fn same_scene(self, last: Self, old: &[u8], key: &[u8]) -> bool {
         match (old.get(last.non_camera_start..), key.get(self.non_camera_start..)) {
             (Some(a), Some(b)) => a == b,
@@ -213,10 +213,15 @@ impl PreviewCamera {
             && self.same_scene(last, old, key)
     }
 
+    /// The furthest anything may move in one frame and still be motion.
+    fn step_limit(&self, prev: &Self) -> f32 {
+        self.radius.min(prev.radius) * 0.4
+    }
+
     // A nearby timeline tick can still be a hard cut. Keep the export
     // motion limits and reject large changes in projected field of view.
     fn follows(self, prev: Self) -> bool {
-        (self.eye - prev.eye).length() <= self.radius.min(prev.radius) * 0.4
+        (self.eye - prev.eye).length() <= self.step_limit(&prev)
             && self.forward.dot(prev.forward) >= 0.94
             && self.up.dot(prev.up) >= 0.94
             && focus_follows(self.focus_blur_px, prev.focus_blur_px)
@@ -250,7 +255,7 @@ struct HeldFrame {
     layers: Vec<LayerTexture>,
     samples: u32,
     export_path: Option<Path>,
-    preview_camera: Option<PreviewCamera>,
+    preview_camera: Option<ShotCamera>,
 }
 
 impl HeldFrame {
@@ -284,7 +289,7 @@ enum PrepareOutcome {
 struct PreparedScene {
     view: HeldView,
     preview_shading_cut: bool,
-    preview_camera: PreviewCamera,
+    preview_camera: ShotCamera,
     quality: Option<crate::extract::FinalQuality>,
     live_quality: Option<crate::extract::FinalQuality>,
     denoise: Denoise,
@@ -339,7 +344,7 @@ pub struct StudioService {
     fast: Option<Box<dyn FastRenderer>>,
     previous: Option<(SceneRequest, Vec<u8>)>,
     previous_tier: Option<Tier>,
-    last_preview_camera: Option<PreviewCamera>,
+    last_preview_camera: Option<ShotCamera>,
     last_trace_size: Option<(u32, u32)>,
     held_frame: Option<HeldFrame>,
     geometry_identity: Option<GeometryIdentity>,
@@ -1138,19 +1143,20 @@ impl StudioService {
                 r.set_clip_planes(Some(near), Some(far));
             }
         }
+        let camera = ShotCamera {
+            illumination: motion::Illumination::from_input(&input, extracted.environment_generation),
+            non_camera_start: stable.start,
+            eye: c.position,
+            forward: f_cam,
+            up: up_cam,
+            radius: scene_bound,
+            tan_half_fov,
+            focus_blur_px,
+        };
         Ok(PrepareOutcome::Ready(Box::new(PreparedScene {
             view,
             preview_shading_cut: preview_shading_cut || coverage_changed || edited_at_playhead,
-            preview_camera: PreviewCamera {
-                illumination: motion::Illumination::from_input(&input, extracted.environment_generation),
-                non_camera_start: stable.start,
-                eye: c.position,
-                forward: f_cam,
-                up: up_cam,
-                radius: scene_bound,
-                tan_half_fov,
-                focus_blur_px,
-            },
+            preview_camera: camera,
             quality,
             live_quality,
             denoise,
@@ -1167,20 +1173,11 @@ impl StudioService {
                     Some(motion::Export {
                         motion: motion::Motion {
                             stable,
+                            camera,
                             lights: extracted.prepared.lights.clone(),
-                            illumination: motion::Illumination::from_input(
-                                &input,
-                                extracted.environment_generation,
-                            ),
                             materials: extracted.prepared.materials.clone(),
                             exposure: input.scene.exposure,
-                            eye: c.position,
-                            forward: f_cam,
-                            up: up_cam,
-                            radius: scene_bound,
                             focus: (c.f_stop > 0.).then_some(focus),
-                            focus_blur_px,
-                            tan_half_fov,
                             transforms: extracted
                                 .prepared
                                 .instancing
@@ -1315,7 +1312,7 @@ impl StudioService {
                             != bytemuck::cast_slice::<_, u8>(&next.motion.lights)
                         || bytemuck::cast_slice::<_, u8>(&old.motion.materials)
                             != bytemuck::cast_slice::<_, u8>(&next.motion.materials)
-                        || old.motion.illumination.changed(next.motion.illumination));
+                        || old.motion.camera.illumination != next.motion.camera.illumination);
                 // Freeze the last resolved frame on a hold, including the first
                 // frame after motion. Advancing jitter or switching denoisers
                 // here would make an otherwise stationary image shimmer.
@@ -2457,7 +2454,7 @@ mod tests {
 
     #[test]
     fn preview_camera_detects_cuts_and_lens_jumps() {
-        let base = PreviewCamera {
+        let base = ShotCamera {
             illumination: Default::default(),
             non_camera_start: 0,
             eye: v3(0., 0., 5.),
@@ -2467,33 +2464,33 @@ mod tests {
             tan_half_fov: (20f32.to_radians()).tan(),
             focus_blur_px: 0.,
         };
-        let smooth = PreviewCamera {
+        let smooth = ShotCamera {
             eye: v3(0.2, 0., 5.),
             ..base
         };
         assert!(smooth.follows(base));
-        let blurred = PreviewCamera { focus_blur_px: 12., ..base };
-        let pull = PreviewCamera { focus_blur_px: 12.2, ..base };
+        let blurred = ShotCamera { focus_blur_px: 12., ..base };
+        let pull = ShotCamera { focus_blur_px: 12.2, ..base };
         assert!(pull.follows(blurred));
         assert!(!blurred.follows(base));
         assert!(!base.follows(blurred));
-        let cut = PreviewCamera {
+        let cut = ShotCamera {
             eye: v3(3.0, 0., 5.),
             ..base
         };
         assert!(!cut.follows(base));
-        let zoom = PreviewCamera {
+        let zoom = ShotCamera {
             tan_half_fov: base.tan_half_fov * 1.4,
             ..base
         };
         assert!(!zoom.follows(base));
-        let flip = PreviewCamera {
+        let flip = ShotCamera {
             up: -Vec3::Y,
             ..base
         };
         assert!(!flip.follows(base));
         let slow = pm_protocol::common::TICKS_PER_SECOND / 4;
-        let small = PreviewCamera { eye: v3(0.01, 0., 5.), non_camera_start: 1, ..base };
+        let small = ShotCamera { eye: v3(0.01, 0., 5.), non_camera_start: 1, ..base };
         assert!(small.same_scene(base, &[1, 2], &[0, 1, 2]));
         assert!(!small.same_scene(base, &[1, 2], &[0, 1, 3]));
         assert!(!small.same_scene(small, &[], &[]));

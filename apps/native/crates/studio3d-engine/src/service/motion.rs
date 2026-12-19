@@ -8,17 +8,11 @@ use std::ops::Range;
 
 pub(super) struct Motion {
     pub stable: Range<usize>,
+    pub camera: ShotCamera,
     pub lights: Vec<GpuLight>,
-    pub illumination: Illumination,
     pub materials: Vec<GpuMaterial>,
     pub exposure: f32,
-    pub eye: Vec3,
-    pub forward: Vec3,
-    pub up: Vec3,
-    pub radius: f32,
     pub focus: Option<f32>,
-    pub focus_blur_px: f32,
-    pub tan_half_fov: f32,
     pub transforms: Vec<[f32; 12]>,
 }
 
@@ -33,30 +27,6 @@ pub(super) struct Export {
     pub step: Option<i64>,
     /// Immutable export textures, shared with the compositor for exact holds.
     pub held: Option<(Vec<LayerTexture>, u32)>,
-}
-
-// A small continuous softbox move can reuse denoised image detail. A light
-// cut, a flash, or a changed emitter profile requires a fresh reconstruction.
-// Bound translation by the smaller half extent and rotation by the change
-// in each edge vector. Test both axes so long thin strips stay conservative.
-#[cfg(test)]
-fn light_follows(a: &GpuLight, b: &GpuLight, radius: f32) -> bool {
-    if bytemuck::bytes_of(a) == bytemuck::bytes_of(b) {
-        return true;
-    }
-    if (a.u[3] < 0.) != (b.u[3] < 0.) { return false; }
-    if a.pos[3] != 0. || b.pos[3] != 0. || a.radiance != b.radiance || a.v[3] != b.v[3] {
-        return false;
-    }
-    let xyz = |p: [f32; 4]| crate::math::v3(p[0], p[1], p[2]);
-    let travel = (xyz(a.pos) - xyz(b.pos)).length();
-    [(a.u, b.u), (a.v, b.v)].into_iter().all(|(u, v)| {
-        let (u, v) = (xyz(u), xyz(v));
-        let size = u.length().min(v.length());
-        size > 0. && travel <= (0.25 * size).max(SMALL_STEP * radius)
-            && (u.length() - v.length()).abs() <= 1e-4 * size
-            && (u - v).length() <= 0.05 * size
-    })
 }
 
 /// A lamp far smaller than the scene, such as a headlight, outruns its own
@@ -74,7 +44,7 @@ fn radiance_cut(a: Vec3, b: Vec3) -> bool {
     d.x.abs().max(d.y.abs()).max(d.z.abs()) > 0.5 * peak.x.max(peak.y).max(peak.z)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum PreviewSky {
     Procedural(crate::environment::Sky),
     Gradient([Vec3; 3]),
@@ -87,7 +57,7 @@ impl Default for PreviewSky {
 
 // The gradient, fill and exposure are camera uniforms. Image-based skies
 // can also change direction and brightness while their pixels stay resident.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, PartialEq, Default)]
 pub(super) struct Illumination {
     sky: PreviewSky,
     shadows: bool,
@@ -116,35 +86,6 @@ impl Illumination {
             shadows: input.view.shadows,
             ambient: input.view.ambient,
             exposure: scene.exposure,
-        }
-    }
-
-    pub(super) fn changed(self, prev: Self) -> bool {
-        if self.shadows != prev.shadows
-            || self.exposure != prev.exposure
-            || self.ambient != prev.ambient
-        {
-            return true;
-        }
-        use PreviewSky::*;
-        match (self.sky, prev.sky) {
-            (Gradient(a), Gradient(b)) => a != b,
-            (
-                Image { generation: ga, rotation: ra, intensity: ia, visible: va },
-                Image { generation: gb, rotation: rb, intensity: ib, visible: vb },
-            ) => ga != gb || ra != rb || ia != ib || va != vb,
-            (Procedural(a), Procedural(b)) => {
-                a.elevation != b.elevation
-                    || a.azimuth != b.azimuth
-                    || a.turbidity != b.turbidity
-                    || a.ground_albedo != b.ground_albedo
-                    || a.intensity != b.intensity
-                    || a.sun_intensity != b.sun_intensity
-                    || a.sun_radius != b.sun_radius
-                    || a.overcast != b.overcast
-                    || a.visible != b.visible
-            }
-            _ => true,
         }
     }
 
@@ -322,13 +263,8 @@ impl Motion {
     /// A short jump or a large rotation can expose a completely different set
     /// of surfaces. Preserve bounded motion, but never interpolate cuts.
     pub fn continues(&self, old: &Self) -> bool {
-        let limit = self.radius.min(old.radius) * 0.4;
-        (self.eye - old.eye).length() <= limit
-            && self.forward.dot(old.forward) >= 0.94
-            && self.up.dot(old.up) >= 0.94
-            && focus_follows(self.focus_blur_px, old.focus_blur_px)
-            && zoom_follows(self.tan_half_fov, old.tan_half_fov)
-            && self.illumination.follows(old.illumination)
+        let limit = self.camera.step_limit(&old.camera);
+        self.camera.follows(old.camera)
             && !reflection_cut(&old.materials, &self.materials, self.exposure)
             && match (self.focus, old.focus) {
                 (Some(a), Some(b)) => (a - b).abs() <= limit.max(a.abs().max(b.abs()) * 0.25),
@@ -384,7 +320,7 @@ impl Export {
             || self.samples != next.samples
             || self.flip != next.flip
             || old_key.get(self.motion.stable.clone())? != key.get(next.motion.stable.clone())?
-            || light_cut(&self.motion.lights, &next.motion.lights, next.motion.radius)
+            || light_cut(&self.motion.lights, &next.motion.lights, next.motion.camera.radius)
             || !next.motion.continues(&self.motion)
         {
             return None;
@@ -402,16 +338,19 @@ mod tests {
             motion: Motion {
                 stable: 1..3,
                 lights: vec![],
-                illumination: Illumination::default(),
+                camera: ShotCamera {
+                    illumination: Illumination::default(),
+                    non_camera_start: 1,
+                    eye: Vec3::ZERO,
+                    forward: v3(0., 0., -1.),
+                    up: Vec3::Y,
+                    radius: 1.,
+                    tan_half_fov: 0.4,
+                    focus_blur_px: 0.,
+                },
                 materials: vec![],
                 exposure: 1.,
-                eye: Vec3::ZERO,
-                forward: v3(0., 0., -1.),
-                up: Vec3::Y,
-                radius: 1.,
                 focus: None,
-                focus_blur_px: 0.,
-                tan_half_fov: 0.4,
                 transforms: vec![[1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.]],
             },
             quality: crate::extract::FinalQuality {
@@ -623,7 +562,6 @@ mod tests {
             let off = lamp.without_shadows();
             assert!(light_cut(&[lamp], &[off], 1.));
             assert!(light_cut(&[off], &[lamp], 1.));
-            assert!(!light_follows(&lamp, &off, 1.));
         }
     }
 
@@ -640,7 +578,6 @@ mod tests {
                 modified.u[index] = value;
                 assert!(light_cut(&[lamp], &[modified], 1.));
                 assert!(light_cut(&[modified], &[lamp], 1.));
-                assert!(!light_follows(&lamp, &modified, 1.));
             }
         }
     }
@@ -715,9 +652,9 @@ mod tests {
     fn export_keeps_history_through_a_gradual_zoom() {
         let old = frame();
         let mut next = frame();
-        next.motion.tan_half_fov *= 1.01;
+        next.motion.camera.tan_half_fov *= 1.01;
         assert!(next.motion.continues(&old.motion));
-        next.motion.tan_half_fov = old.motion.tan_half_fov * 1.4;
+        next.motion.camera.tan_half_fov = old.motion.camera.tan_half_fov * 1.4;
         assert!(!next.motion.continues(&old.motion));
     }
 
@@ -770,37 +707,6 @@ mod tests {
     }
 
     #[test]
-    fn only_small_softbox_pose_changes_keep_image_history() {
-        let original = GpuLight {
-            pos: [1., 2., 3., 0.],
-            u: [1., 0., 0., 2.],
-            v: [0., 0.5, 0., 0.],
-            radiance: [4., 4., 4., 0.],
-        };
-        let mut pan = original;
-        pan.pos[1] += 0.08;
-        pan.u[0] = 0.02_f32.cos();
-        pan.u[2] = 0.02_f32.sin();
-        assert!(light_follows(&original, &pan, 1.));
-        for change in [
-            GpuLight { pos: [1., 3., 3., 0.], ..pan },
-            GpuLight { u: [0., 0., 1., 2.], ..pan },
-            GpuLight { v: [0., 0.49, 0., 0.], ..pan },
-            GpuLight { radiance: [3., 4., 4., 0.], ..pan },
-            GpuLight::sphere(v3(1., 2., 3.), 0.1, Vec3::Y),
-        ] {
-            assert!(!light_follows(&original, &change, 1.));
-        }
-        // The same step is a cut on a desk and ordinary driving in a city.
-        let mut lamp = original;
-        (lamp.u, lamp.v) = ([0.1, 0., 0., 0.04], [0., 0.1, 0., 0.]);
-        let mut next = lamp;
-        next.pos[2] += 0.5;
-        assert!(!light_follows(&lamp, &next, 1.));
-        assert!(light_follows(&lamp, &next, 200.));
-    }
-
-    #[test]
     fn real_frame_rates_start_history_and_reject_skips() {
         let a = SceneRequest {
             composition: "shot".into(), revision: 2, ticks: 0, width: 1920, height: 1080,
@@ -845,13 +751,13 @@ mod tests {
         let k = &[4, 2, 3];
         let mut next = frame();
         next.motion.transforms[0][3] = 0.01;
-        next.motion.eye.x = 0.02;
+        next.motion.camera.eye.x = 0.02;
         assert!(check(&b, &next, k));
         assert!(!check(&b, &next, &[1, 2, 4]));
         for ticks in [-1, 0, 2 * TICKS_PER_SECOND / 30, i64::MAX] {
             assert!(!check(&SceneRequest { ticks, ..b.clone() }, &next, k));
         }
-        next.motion.up = -Vec3::Y;
+        next.motion.camera.up = -Vec3::Y;
         assert!(!check(&b, &next, k));
         next = frame();
         next.motion.transforms[0][3] = 1.;
@@ -868,10 +774,10 @@ mod tests {
         focus_jump.motion.focus = Some(30.0);
         assert!(with_focus.next_step(&a, &b, &focus_jump, &[1, 2, 3], k).is_none());
         // A large backdrop can dwarf a sharp rack focus in the foreground.
-        with_focus.motion.radius = 1_000.;
-        focus_jump.motion.radius = 1_000.;
-        with_focus.motion.focus_blur_px = 16.;
-        focus_jump.motion.focus_blur_px = 8.;
+        with_focus.motion.camera.radius = 1_000.;
+        focus_jump.motion.camera.radius = 1_000.;
+        with_focus.motion.camera.focus_blur_px = 16.;
+        focus_jump.motion.camera.focus_blur_px = 8.;
         assert!(!focus_jump.motion.continues(&with_focus.motion));
         let mut focus_off = frame();
         focus_off.motion.focus = None;
@@ -904,7 +810,7 @@ mod tests {
         first.temporal = false;
         first.step = None;
         first.motion.lights = vec![sun_a];
-        first.motion.illumination = Illumination {
+        first.motion.camera.illumination = Illumination {
             ambient: v3(0.10, 0.12, 0.16),
             exposure: 1.,
             shadows: true,
@@ -913,7 +819,7 @@ mod tests {
         let mut second = frame();
         second.temporal = false;
         second.motion.lights = vec![sun_b];
-        second.motion.illumination = Illumination {
+        second.motion.camera.illumination = Illumination {
             ambient: v3(0.11, 0.13, 0.17),
             exposure: 1.,
             shadows: true,
@@ -926,13 +832,13 @@ mod tests {
         // Abrupt light flash or ambient cut still resets history.
         let mut flash = frame();
         flash.motion.lights = vec![GpuLight { radiance: [40., 8., 6., 0.], ..sun_a }];
-        flash.motion.illumination = first.motion.illumination;
+        flash.motion.camera.illumination = first.motion.camera.illumination;
         assert!(first.next_step(&a, &b, &flash, &[1, 2, 3], &[4, 2, 3]).is_none());
         let mut ambient_cut = frame();
         ambient_cut.motion.lights = vec![sun_a];
-        ambient_cut.motion.illumination = Illumination {
+        ambient_cut.motion.camera.illumination = Illumination {
             ambient: v3(0.80, 0.12, 0.16),
-            ..first.motion.illumination
+            ..first.motion.camera.illumination
         };
         assert!(first.next_step(&a, &b, &ambient_cut, &[1, 2, 3], &[4, 2, 3]).is_none());
     }

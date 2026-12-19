@@ -26,7 +26,7 @@ pub struct World {
     pub material_light_groups: Vec<u32>,
     pub adaptive: AdaptiveSampling,
 }
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Sky {
     pub elevation: f32,
