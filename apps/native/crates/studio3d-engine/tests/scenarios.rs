@@ -277,6 +277,76 @@ fn hdri_table() -> Scene {
     s
 }
 
+/// A tiled pool under a hard sun: everything below is seen, and lit, only
+/// through a rippled surface.
+fn pool() -> Scene {
+    let mut s = empty(Camera::lens(v3(0.5, 2.1, 3.9), v3(0., 0.1, -0.2), 40., 0.));
+    for i in 0..196 {
+        let (x, z) = ((i % 14) as f32, (i / 14) as f32);
+        let shade = if (i % 14 + i / 14) % 2 == 0 { v3(0.75, 0.85, 0.85) } else { v3(0.15, 0.45, 0.55) };
+        add(&mut s, boxed(v3(-2.6 + 0.4 * x, -0.02, -3. + 0.4 * z), v3(0.19, 0.02, 0.19)), Material::dielectric(shade, 0.3));
+    }
+    add(&mut s, mesh::sphere(v3(-0.6, 0.3, 0.2), 0.28, 48, 96), Material::dielectric(v3(0.85, 0.2, 0.1), 0.4));
+    add(&mut s, boxed(v3(0.7, 0.45, -0.3), v3(0.2, 0.45, 0.2)), Material::metal(v3(0.9, 0.7, 0.4), 0.25));
+    const N: u32 = 160;
+    let mut water = Mesh::default();
+    for j in 0..=N {
+        for i in 0..=N {
+            let (x, z) = (-2.6 + 5.2 * i as f32 / N as f32, -2.8 + 5.2 * j as f32 / N as f32);
+            let (a, b, c) = (5. * x + 2. * z, 3. * z - 4. * x + 1., 9. * z + 3. * x);
+            let slope = (0.1 * a.cos() - 0.072 * b.cos() + 0.018 * c.cos(), 0.04 * a.cos() + 0.054 * b.cos() + 0.054 * c.cos());
+            water.positions.push(v3(x, 0.7 + 0.02 * a.sin() + 0.018 * b.sin() + 0.006 * c.sin(), z));
+            water.normals.push(v3(-slope.0, 1., -slope.1).normalize());
+            water.uvs.push([0., 0.]);
+            if i < N && j < N {
+                let k = j * (N + 1) + i;
+                water.indices.extend([[k, k + N + 1, k + 1], [k + 1, k + N + 1, k + N + 2]]);
+            }
+        }
+    }
+    // Sides and a bottom close the body of water.
+    let rim = [(-2.6, 2.4), (2.6, 2.4), (2.6, -2.8), (-2.6, -2.8)];
+    for k in 0..4 {
+        let ((x0, z0), (x1, z1)) = (rim[k], rim[(k + 1) % 4]);
+        let n = v3(z1 - z0, 0., x0 - x1).normalize() * -1.;
+        let at = water.positions.len() as u32;
+        for (x, y, z) in [(x0, 0.005, z0), (x1, 0.005, z1), (x1, 0.7, z1), (x0, 0.7, z0)] {
+            water.positions.push(v3(x, y, z));
+            water.normals.push(n);
+            water.uvs.push([0., 0.]);
+        }
+        water.indices.extend([[at, at + 1, at + 2], [at, at + 2, at + 3]]);
+    }
+    let mut blue = Material::glass(v3(0.8, 0.95, 0.98), 0.);
+    blue.ior = 1.33;
+    add(&mut s, water, blue);
+    s.extra_lights.push(GpuLight::sphere(v3(-3., 7., 2.), 0.15, Vec3::splat(2500.)));
+    s.environment = (v3(0.35, 0.45, 0.6), v3(0.2, 0.2, 0.2));
+    s
+}
+
+/// Neon strips and small bulbs behind frosted glass, as in product shots: the
+/// only light arrives through a rough surface, out of focus.
+fn frost_lights() -> Scene {
+    let mut s = empty(Camera::lens(v3(0.3, 1., 4.2), v3(0., 0.7, 0.), 50., 2.));
+    s.camera.focus = Some(v3(0., 0.7, 0.6));
+    floor_and_wall(&mut s, Material::dielectric(Vec3::splat(0.2), 0.15), Material::dielectric(Vec3::splat(0.3), 0.8));
+    for i in 0..5 {
+        let x = -1.6 + 0.8 * i as f32;
+        let mut strip = Material::dielectric(Vec3::ZERO, 0.5);
+        strip.emission = [v3(14., 2., 5.), v3(2., 8., 14.), v3(14., 9., 3.)][i % 3];
+        add(&mut s, boxed(v3(x, 0.8, -1.2), v3(0.03, 0.7, 0.03)), strip);
+        let mut bulb = Material::dielectric(Vec3::ZERO, 0.5);
+        bulb.emission = v3(60., 45., 25.);
+        add(&mut s, mesh::sphere(v3(x + 0.4, 0.35 + 0.2 * (i % 3) as f32, -0.8), 0.035, 24, 48), bulb);
+    }
+    add(&mut s, boxed(v3(-0.55, 0.75, 0.), v3(0.5, 0.75, 0.04)), Material::glass(Vec3::splat(0.97), 0.3));
+    add(&mut s, boxed(v3(0.6, 0.6, 0.3), v3(0.4, 0.6, 0.04)), Material::glass(v3(0.7, 0.9, 1.), 0.12));
+    add(&mut s, mesh::sphere(v3(0., 0.3, 0.9), 0.3, 48, 96), Material::metal(Vec3::splat(0.9), 0.15));
+    s.environment = (Vec3::splat(0.03), Vec3::splat(0.02));
+    s
+}
+
 /// Low sun through blinds into a hazy dark room: light shafts, striped
 /// shadows and light that reaches the rest only by bouncing.
 fn blinds() -> Scene {
@@ -759,6 +829,8 @@ fn hard_scenarios() {
         ("led-wall", led_wall(), 0.5),
         ("spin-gems", gems(), 0.3),
         ("hdri", hdri_table(), 0.5),
+        ("pool", pool(), 0.5),
+        ("frost-lights", frost_lights(), 0.5),
     ]);
     for name in ["glass", "interior", "interior-night", "interior-white", "skin", "fiber", "smoke", "env-room", "env-street"] {
         let s = preset(name, "space-gray", 0.).unwrap();

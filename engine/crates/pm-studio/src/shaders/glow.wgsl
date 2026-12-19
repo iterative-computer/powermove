@@ -680,6 +680,13 @@ fn glow_point(r: GlowReceiver, u: vec2f) -> GlowPoint {
   return GlowPoint(light, dir, dist, p_glow, side * glow * glow_response(r, dir, cosine, 0.) / p_glow);
 }
 
+// What the surface sends this way, or lets out if it is the far side of
+// frosted glass.
+fn glow_surface(r: GlowReceiver, m: Material, w: Lobes, dir: vec3f) -> ReflectionPdf {
+  if (glass_exit_nee) { return eval_transmit_pdf(m, w, -r.n, glass_exit_v, dir); }
+  return eval_reflect_pdf(m, w, r.n, r.v, dir);
+}
+
 // Compare a few places before spending one shadow ray on the most promising:
 // the tree cannot see which way a lamp faces. Worth its cost only with several
 // lamps about (see Glow::crowded), where much of what it draws is turned away.
@@ -695,7 +702,7 @@ fn glow_choose(r: GlowReceiver, m: Material, w: Lobes, u: vec2f) -> GlowChoice {
     if (best.guess == 0. || rnd() * total < at.guess) { best = at; }
   }
   if (!(best.guess > 0.)) { return GlowChoice(); }
-  let rp = eval_reflect_pdf(m, w, r.n, r.v, best.dir);
+  let rp = glow_surface(r, m, w, best.dir);
   // Photons never carry emissive-mesh light, so always use the full BSDF.
   if (all(rp.total <= vec3f(0.))) { return GlowChoice(); }
   var contrib = rp.total * best.light * (best.pdf / (best.pdf * best.pdf + rp.pdf * rp.pdf));
@@ -735,7 +742,7 @@ fn glow_single(r: GlowReceiver, m: Material, w: Lobes) -> GlowChoice {
   let cast_area = abs(dot(g.area_normal, dir)) * exp2(-f32(cut & 255u));
   if (dot(r.n, dir) <= 0. || cast_area <= 0.) { return GlowChoice(); }
   let p_glow = pmf * d2 / cast_area;
-  let rp = eval_reflect_pdf(m, w, r.n, r.v, dir);
+  let rp = glow_surface(r, m, w, dir);
   // Photons never carry emissive-mesh light, so always use the full BSDF.
   let f = rp.total;
   if (all(f <= vec3f(0.))) { return GlowChoice(); }
@@ -753,11 +760,11 @@ fn glow_single(r: GlowReceiver, m: Material, w: Lobes) -> GlowChoice {
 // Inline emissive-mesh NEE + exact MIS for Adaptive (mode 0) and Native (mode 3).
 // Reuses the 2-level emissive-triangle BVH (`glow` buffer) at every bounce,
 // including open-aperture depth of field, with zero tile-memory overhead.
-fn glow_inline_sample(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> vec3f {
-  if (!glow_inline_on() || bitcast<u32>(glow[0].y) == 0u) { return vec3f(0.); }
-  let r = glow_receiver(p, n, v, m);
+fn glow_inline_from(r: GlowReceiver, m: Material, w: Lobes) -> vec3f {
+  if (bitcast<u32>(glow[0].y) == 0u) { return vec3f(0.); }
+  let p = r.p;
   var at: GlowChoice;
-  if (spec2_on(32u) && primary_lighting) { at = glow_choose(r, m, w, qmc_rnd2(0x47109a3bu)); }
+  if (spec2_on(32u) && (primary_lighting || glass_exit_nee)) { at = glow_choose(r, m, w, qmc_rnd2(0x47109a3bu)); }
   else { at = glow_single(r, m, w); }
   if (all(at.light <= vec3f(0.))) { return vec3f(0.); }
   // Match BSDF ray visibility: an analytical lamp placed in front of an emissive

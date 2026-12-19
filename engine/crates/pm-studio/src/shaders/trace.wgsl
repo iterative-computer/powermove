@@ -230,6 +230,7 @@ var<private> primary_unshadowed:f32=0.;
 var<private> primary_shadowed:f32=0.;
 // Exiting rough glass NEE state (active only at the exit interface of a rough dielectric).
 var<private> glass_exit_nee: bool = false;
+var<private> glass_exit_v: vec3f;
 var<private> glass_exit_p: vec3f = vec3f(0.);
 // Active shading position for spatial equal-area path guiding PDFs.
 var<private> guide_pos: vec3f = vec3f(0.);
@@ -3349,6 +3350,16 @@ fn glow_receiver(p: vec3f, n: vec3f, v: vec3f, m: Material) -> GlowReceiver {
   return r;
 }
 
+// Rough glass seen from the inside, as if it were a mirror facing outwards: a
+// viewer placed so that the mirror image falls where the refracted ray goes.
+// Slopes turn a refracted ray less than a reflected one, so the lobe narrows.
+fn glow_exit_receiver(p: vec3f, n: vec3f, v: vec3f, m: Material) -> GlowReceiver {
+  let ior = max(m.extra.x, 1.001);
+  let out = refract(-v, n, ior);
+  let a = max(m.spec.x * m.spec.x * max(.5 * (ior - 1.), .1) * 1.4, .002);
+  return GlowReceiver(p, -n, -reflect(out, n), 1e-4, 1., 1. / (4. * max(-dot(out, n), .08)), a * a, 0., 1.);
+}
+
 // Reflectance toward a light of angular radius `size`, as a whole.
 fn glow_response(r: GlowReceiver, dir: vec3f, cosine: f32, size: f32) -> f32 {
   let half_v = r.v + dir;
@@ -4494,7 +4505,7 @@ const GLOW_CHANCE: u32 = 0x80000000u;
 const GLOW_MARKS: u32 = 0xc0000000u;
 fn glow_on() -> bool { return false; }
 fn glow_inline_on() -> bool { return false; }
-fn glow_inline_sample(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> vec3f { return vec3f(0.); }
+fn glow_inline_from(r: GlowReceiver, m: Material, w: Lobes) -> vec3f { return vec3f(0.); }
 fn glow_inline_mis(h: Hit, prev_r: GlowReceiver, last_pdf: f32) -> f32 { return 1.; }
 fn glow_notes_on() -> bool { return false; }
 fn glow_notes(i: u32) -> u32 { return 0u; }
@@ -4692,6 +4703,7 @@ fn path_core(px: vec2f)->Sample {
   var split_leg = false;
   // Looking through several panes uses up bounces before the view begins.
   var clear_bounces = 0u;
+  var frosted = false; // this path has met frosted glass
   let leg_count = select(select(1u, 2u, (mode() == 2u || mode() == 3u) && (spec_on(134217728u) || spec_on(131072u))),
       3u, mode() == 3u && cap_on(8u));
   for (var leg = 0u; leg < leg_count; leg++) {
@@ -5226,6 +5238,7 @@ fn path_core(px: vec2f)->Sample {
     let photon_caustic_chain = photons_on && (chain == 1 || chain == 2);
     glass_exit_nee = exiting_rough_glass(m, front) && !photon_caustic_chain;
     glass_exit_p = sf.p - ng * ray_epsilon();
+    if (spec_on(131072u) && w.trans > 0.5 && m.spec.x >= 0.075) { frosted = true; }
     if (!direct_bsdf_only && (w.trans < 0.999 || glass_exit_nee)) {
       // Stratify the visible emitter even when the scene needs neither
       // precomputed caustics nor a large light tree.
@@ -5235,9 +5248,20 @@ fn path_core(px: vec2f)->Sample {
       let in_glow_pass = was_primary && !thin_leaf(m) && m.emit.w <= 0. && glow_meets(h);
       if (rig_lighting && !glass_exit_nee) { if (!in_glow_pass) { lamps = sample_rig(p, n, v, m, w); } }
       else { lamps = sample_lights(p, n, v, m, w, false); }
-      if (glow_inline_on() && (mode() != 2u || was_primary) && (mode() != 3u || !was_indirect) && w.trans < 0.999 && !thin_leaf(m) && !is_hair(m) && m.emit.w <= 0. && !glass_exit_nee) {
-        lamps += glow_inline_sample(p, n, v, m, w);
-        prev_glow_r = glow_receiver(p, n, v, m);
+      // What shows sharply in frosted glass, or in a floor beside it, is not
+      // smoothed the way a distant bounce is. Aim at glowing meshes there too.
+      let glow_leaves = glass_exit_nee && any(refract(-v, n, max(m.extra.x, 1.001)) != vec3f(0.));
+      let glow_lands = !glass_exit_nee && w.trans < 0.999 && !thin_leaf(m) && !is_hair(m)
+          && (mode() != 3u || !was_indirect || (frosted && view_blur < 0.35));
+      if (glow_inline_on() && (mode() != 2u || was_primary) && m.emit.w <= 0. && (glow_lands || glow_leaves)) {
+        // One call for both: the search is too long to have in the shader twice.
+        if (glow_leaves) {
+          glass_exit_v = v;
+          prev_glow_r = glow_exit_receiver(glass_exit_p, n, v, m);
+        } else {
+          prev_glow_r = glow_receiver(p, n, v, m);
+        }
+        lamps += glow_inline_from(prev_glow_r, m, w);
         prev_glow_sampled = true;
       }
       photon_lighting = false;
@@ -5403,7 +5427,9 @@ fn path_core(px: vec2f)->Sample {
       let photon_glass = m.spec.w * (1.0 - m.base.w) > 0.5;
       if (chain == 1 || chain == 2) { chain = select(0, 2, photon_glass); } else if (chain == 3) { chain = 0; }
       if (chain == 2) { lamp_share = vec3f(0.); }
-      prev_glow_sampled = false;
+      // A ray that left through the rough face shares glowing meshes with
+      // the one aimed at them; one sent back inside does not.
+      prev_glow_sampled = prev_glow_sampled && trans_pdf > 0.;
       fire_shared = false;
       last_pdf = trans_pdf;
       continue;
