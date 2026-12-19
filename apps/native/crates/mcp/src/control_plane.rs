@@ -386,7 +386,7 @@ impl McpSession {
     }
 
     /// Headless history is separate from document history.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn restore_interface_history(&mut self, redo: bool) -> Result<bool> {
         let from = if redo { &self.control_plane.interface_redo } else { &self.control_plane.interface_undo };
         let Some((before, after)) = from.last().cloned() else { return Ok(false); };
