@@ -10,7 +10,6 @@
 #![cfg(target_os = "macos")]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use pm_export::convert::WorkingFrame;
 use pm_export::mp4box::{Movie, Vui};
@@ -194,23 +193,6 @@ fn hevc_states_pq() {
     );
 }
 
-/// The tags without Dolby Vision, which only the VideoToolbox sink writes.
-fn plain(tags: ColorTags) -> ColorTags {
-    match tags {
-        ColorTags::Rec2100Hlg {
-            white_nits,
-            peak_nits,
-            metadata,
-            ..
-        } => ColorTags::Rec2100Hlg {
-            white_nits,
-            peak_nits,
-            metadata,
-            dolby_vision: false,
-        },
-        tags => tags,
-    }
-}
 #[test]
 fn hevc_states_hlg() {
     check(

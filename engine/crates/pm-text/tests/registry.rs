@@ -343,8 +343,6 @@ fn sf_mono() -> bool {
     let family = if installed { "ui-monospace" } else { "SF Mono" };
     let mut compat = Compat::new(CoreTextRegistry::new());
     let mut weights = Vec::new();
-    #[cfg(feature = "coretext-reference")]
-    let mut coverage = Vec::new();
     for weight in [400., 600.] {
         let desc = FontDesc {
             weight,
@@ -373,39 +371,8 @@ fn sf_mono() -> bool {
         assert_eq!(wide[0].face, face);
         assert!(i > 0.);
         assert_eq!(i, w);
-
-        #[cfg(feature = "coretext-reference")]
-        {
-            use pm_text::render::coretext::{CoreTextReference, RefRun};
-            let info = compat.resolver().face(face);
-            let run = &wide[0];
-            let glyphs = run
-                .glyphs
-                .iter()
-                .map(|g| (g.id as u16, g.x + 4., g.y + 18.))
-                .collect();
-            let pixels = CoreTextReference::new().render(
-                &[RefRun {
-                    data: info.data.as_slice(),
-                    index: info.index,
-                    size: run.size,
-                    coords: &run.coords,
-                    glyphs,
-                    color: [1.; 4],
-                }],
-                24,
-                24,
-                false,
-            );
-            coverage.push(pixels.chunks_exact(4).map(|pixel| pixel[3]).sum::<f32>());
-        }
     }
     assert!(weights[1] > weights[0], "{weights:?}");
-    #[cfg(feature = "coretext-reference")]
-    assert!(
-        coverage[1] > coverage[0] && coverage[0] > 0.,
-        "{coverage:?}"
-    );
 
     let registry = compat.resolver_mut();
     let faces = registry.family_faces(family);

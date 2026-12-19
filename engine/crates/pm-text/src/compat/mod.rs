@@ -143,13 +143,6 @@ impl<R: FontResolver> Compat<R> {
         self.resolver.inner
     }
 
-    /// Starts a fresh measuring session: forgets Blink's ideograph fallback
-    /// choices (a renderer process restart).
-    pub fn reset_session(&mut self) {
-        self.resolver.reset();
-        self.cache.measured.clear();
-    }
-
     /// A measuring context configured for `d`.
     pub fn measurer(&mut self, d: &TextContent) -> CanvasMeasurer<'_> {
         CanvasMeasurer::new(&mut self.resolver, &mut self.cache, d, &self.seeds)

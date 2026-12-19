@@ -351,13 +351,6 @@ impl CoreTextRegistry {
         usage
     }
 
-    pub fn faces(&self) -> impl Iterator<Item = (FaceId, &FaceInfo)> {
-        self.faces
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (i as FaceId, &f.info))
-    }
-
     /// Increments whenever project fonts or sources change, and with every
     /// change of the installed fonts. Answers given under an older
     /// generation may be stale (a family that resolved to an installed font
@@ -724,21 +717,6 @@ impl CoreTextRegistry {
         self.subsets.insert((key.to_string(), index), bytes.clone());
         Ok(bytes)
     }
-
-    /// Face `index` of blob `key` whole, outlines included, as a single-face
-    /// font (`subset::whole_face`). Not cached: a host loads each face once.
-    pub fn whole(&self, key: &str, index: u32) -> Result<Vec<u8>, RegistryError> {
-        let data = self
-            .blobs
-            .get(key)
-            .ok_or_else(|| RegistryError::UnknownBlob(key.to_string()))?;
-        crate::subset::whole_face(data.as_slice(), index).map_err(|source| RegistryError::Subset {
-            blob: key.to_string(),
-            index,
-            source,
-        })
-    }
-
 
     fn file_bytes(&mut self, path: &std::path::Path) -> Option<(FontBytes, String)> {
         if let Some(f) = self.files.get(path) {

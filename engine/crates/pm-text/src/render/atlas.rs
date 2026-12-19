@@ -74,16 +74,6 @@ fn cell_rect(region: Rect, bounds: Rect, blur: f64) -> Option<(i64, i64, i64, i6
     Some((x0, y0, x1, y1, clip))
 }
 
-/// Packs the coverage items of `scene` into pages no larger than
-/// `max_page` px a side (shelves in item order).
-pub fn pack(scene: &TextScene, max_page: u32) -> Atlas {
-    pack_region(
-        scene,
-        max_page,
-        Rect::new(0., 0., scene.width as f64, scene.height as f64),
-    )
-}
-
 /// Packs only coverage that can reach `region`, keeping the scene's original
 /// device coordinates and item indices. Per-item blur expands the requested ROI.
 pub fn pack_region(scene: &TextScene, max_page: u32, region: Rect) -> Atlas {
@@ -166,6 +156,14 @@ mod tests {
     use super::*;
     use crate::render::scene::{fill_path, rounded_rect};
 
+    fn pack_full(scene: &TextScene, max_page: u32) -> Atlas {
+        pack_region(
+            scene,
+            max_page,
+            Rect::new(0., 0., scene.width as f64, scene.height as f64),
+        )
+    }
+
     #[test]
     fn sparse_text_does_not_allocate_a_wide_empty_page() {
         let scene = TextScene {
@@ -181,7 +179,7 @@ mod tests {
                 .unwrap(),
             ],
         };
-        let atlas = pack(&scene, 4096);
+        let atlas = pack_full(&scene, 4096);
         assert!(atlas.pages[0].0 < 64, "{:?}", atlas.pages);
         assert!(atlas.pages[0].1 < 64);
     }
@@ -205,7 +203,7 @@ mod tests {
                 .unwrap(),
             );
         }
-        let atlas = pack(&scene, 128);
+        let atlas = pack_full(&scene, 128);
         assert_eq!(atlas.cells.len(), 40);
         assert!(atlas.pages.len() > 1);
         for (i, a) in atlas.cells.iter().enumerate() {
@@ -239,7 +237,7 @@ mod tests {
                 .unwrap(),
             ],
         };
-        let atlas = pack(&scene, 4096);
+        let atlas = pack_full(&scene, 4096);
         assert_eq!(atlas.cells.len(), 3);
         let covered: i64 = atlas.cells.iter().map(|c| i64::from(c.width)).sum();
         assert_eq!(covered, 8902);
@@ -262,7 +260,7 @@ mod tests {
                 .unwrap(),
             ],
         };
-        let atlas = pack(&scene, 4096);
+        let atlas = pack_full(&scene, 4096);
         assert_eq!(atlas.cells[0].device_x, 0);
         assert!(atlas.cells[0].clip);
     }

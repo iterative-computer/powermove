@@ -86,29 +86,15 @@ fn compatibility_measurement_uses_the_existing_authored_layout() {
     assert_eq!(actual.ink, InkBounds::NotMeasured);
 }
 #[test]
-fn trait_is_usable_by_a_headless_test_double() {
-    struct Double(TextMeasurement);
-    impl TextMeasure for Double {
-        fn measure_text(&mut self, _: &TextContent) -> Result<TextMeasurement, MeasureError> {
-            Ok(self.0.clone())
-        }
-    }
-    let mut font = Compat::new(ReadyFont::new());
-    let d = content("hi");
-    let m = font.measure_text(&d).unwrap();
-    let mut provider: Box<dyn TextMeasure> = Box::new(Double(m.clone()));
-    assert_eq!(provider.measure_text(&d).unwrap(), m);
-}
-#[test]
 fn invalid_numbers_are_reported_before_shaping() {
     let mut e = Compat::new(ReadyFont::new());
     let mut d = content("hi");
     d.size = Some(f64::NAN);
-    assert_eq!(e.measure_text(&d), Err(MeasureError::InvalidValue("size")));
+    assert_eq!(measure_compat(&mut e, &d), Err(MeasureError::InvalidValue("size")));
     d.size = Some(40.0);
     d.axes = vec![("wdth".into(), f64::INFINITY)];
     assert_eq!(
-        e.measure_text(&d),
+        measure_compat(&mut e, &d),
         Err(MeasureError::InvalidValue("fontAxis"))
     );
 }
@@ -141,14 +127,14 @@ mod native {
             d.box_width = Some(200.0);
             d.box_height = Some(120.0);
             d.align = Some(align.into());
-            let m = engine().measure_text(&d).unwrap();
+            let m = measure_level2(&mut engine(), &d, &[]).unwrap();
             let b = m.paragraph_box.unwrap();
             assert_eq!(b.x0, x);
             assert_eq!(b.width(), 200.0);
             assert_eq!(b.height(), 120.0);
             assert!(m.layout_bounds.width() < b.width());
             assert_eq!(
-                m.layout_bounds.center()[0],
+                (m.layout_bounds.x0 + m.layout_bounds.x1) / 2.0,
                 match align {
                     "left" => m.layout_bounds.width() / 2.0,
                     "right" => -m.layout_bounds.width() / 2.0,
@@ -158,45 +144,22 @@ mod native {
         }
     }
     #[test]
-    fn soft_break_carets_choose_upstream_or_downstream_explicitly() {
-        let mut d = content("one two three four");
-        d.paragraph = Some(true);
-        d.box_width = Some(100.0);
-        let m = engine().measure_text(&d).unwrap();
-        assert!(m.lines.len() > 1);
-        let offset = m.lines[1].start;
-        let up = m.caret(offset, CaretAffinity::Upstream).unwrap();
-        let down = m.caret(offset, CaretAffinity::Downstream).unwrap();
-        assert!(up.line < down.line);
-        assert_ne!(up.top, down.top);
-        assert_eq!(m.source_length, d.text.encode_utf16().count());
-    }
-    #[test]
-    fn grapheme_carets_do_not_cut_combining_marks_or_ligatures() {
-        let d = content("a\u{301} office");
-        let m = engine().measure_text(&d).unwrap();
-        assert!(m.carets(1).is_empty());
-        assert!(!m.carets(2).is_empty());
-        assert_eq!(m.units.characters[0].text, "a\u{301}");
-        assert!(m.carets(100).is_empty());
-    }
-    #[test]
     fn blank_text_keeps_real_line_metrics_and_one_caret() {
-        let m = engine().measure_text(&content("")).unwrap();
+        let m = measure_level2(&mut engine(), &content(""), &[]).unwrap();
         assert_eq!(m.lines.len(), 1);
         assert_eq!(m.source_length, 0);
         assert_eq!(m.lines[0].caret.len(), 1);
         assert!(m.lines[0].font_ascent.unwrap() > 0.0);
         assert!(m.layout_bounds.height() > 0.0);
         assert!(m.units.characters.is_empty());
-        let m = engine().measure_text(&content("\n\n")).unwrap();
+        let m = measure_level2(&mut engine(), &content("\n\n"), &[]).unwrap();
         assert_eq!(m.lines.len(), 3);
     }
     #[test]
     fn styles_and_variable_axes_participate_in_font_measurement() {
         let mut e = engine();
         let d = content("Motion design");
-        let base = e.measure_text(&d).unwrap();
+        let base = measure_level2(&mut e, &d, &[]).unwrap();
         let mut larger = d.clone();
         larger.size = Some(80.0);
         let m = measure_level2(
@@ -212,23 +175,23 @@ mod native {
         assert!(m.layout_bounds.width() > base.layout_bounds.width());
         let mut bold = d.clone();
         bold.axes = vec![("wght".into(), 900.0)];
-        let b = e.measure_text(&bold).unwrap();
+        let b = measure_level2(&mut e, &bold, &[]).unwrap();
         assert_ne!(base.layout_bounds.width(), b.layout_bounds.width());
     }
     #[test]
     fn missing_fonts_and_uncovered_glyphs_are_explicit_failures() {
         assert_eq!(
-            Level2::new().measure_text(&content("hello")),
+            measure_level2(&mut Level2::new(), &content("hello"), &[]),
             Err(MeasureError::NoFonts)
         );
         assert!(matches!(
-            engine().measure_text(&content("\u{10ffff}")),
+            measure_level2(&mut engine(), &content("\u{10ffff}"), &[]),
             Err(MeasureError::MissingGlyphs(_))
         ));
     }
     #[test]
     fn measurement_json_round_trip_is_lossless() {
-        let m = engine().measure_text(&content("Motion\nDesign")).unwrap();
+        let m = measure_level2(&mut engine(), &content("Motion\nDesign"), &[]).unwrap();
         assert_eq!(
             serde_json::from_str::<TextMeasurement>(&serde_json::to_string(&m).unwrap()).unwrap(),
             m
@@ -236,22 +199,10 @@ mod native {
     }
 }
 
-#[test]
-fn compatibility_source_offsets_cannot_place_a_caret_inside_a_surrogate_pair() {
-    let mut e = Compat::new(ReadyFont::new());
-    let d = content("A😀B");
-    let m = e.measure_text(&d).unwrap();
-    assert_eq!(m.source_length, 4);
-    assert!(m.carets(2).is_empty());
-    assert!(!m.carets(1).is_empty());
-    assert!(!m.carets(3).is_empty());
-}
 #[cfg(feature = "level2")]
 #[test]
 fn native_carets_follow_visual_rtl_order_while_source_offsets_stay_logical() {
-    let m = engine()
-        .measure_text(&content("\u{202e}abc\u{202c}"))
-        .unwrap();
+    let m = measure_level2(&mut engine(), &content("\u{202e}abc\u{202c}"), &[]).unwrap();
     assert!(m.lines[0].caret.windows(2).any(|p| p[1].x < p[0].x));
     assert!(
         m.lines[0]

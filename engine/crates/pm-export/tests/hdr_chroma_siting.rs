@@ -13,7 +13,6 @@
 #![cfg(target_os = "macos")]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use pm_export::convert::{
     Chroma, ConvertParams, EncoderInput, WorkingFrame, convert_tagged, sample_ycbcra,

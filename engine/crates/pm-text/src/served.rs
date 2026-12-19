@@ -98,10 +98,6 @@ impl ServedResolver {
         }
     }
 
-    pub fn server(&self) -> &Arc<dyn FontServer> {
-        &self.server
-    }
-
     /// Whether every answer this resolver holds is from the server's
     /// current generation.
     pub fn is_current(&self) -> bool {
@@ -312,19 +308,6 @@ impl<R: FontResolver + 'static> DirectServer<R> {
             generation: Box::new(generation),
             last_generation: std::sync::atomic::AtomicU64::new(last),
         }
-    }
-
-    /// The registry (on the creating thread only).
-    pub fn with<T>(&self, f: impl FnOnce(&mut R) -> T) -> T {
-        assert_eq!(
-            std::thread::current().id(),
-            self.thread,
-            "a direct font server is used on the thread that made it"
-        );
-        let mut r = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let out = f(&mut r);
-        self.note_generation(&r);
-        out
     }
 
     fn note_generation(&self, r: &R) {
