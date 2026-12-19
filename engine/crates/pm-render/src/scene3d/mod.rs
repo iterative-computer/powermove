@@ -44,7 +44,7 @@ pub use model::{
 };
 
 pub(crate) use layers::{Pass3d, check, check_legacy_scene, order_pass, plan_layer};
-pub use layers::View3d;
+pub use layers::{View3d, scene_from_json};
 
 /// Planning options of the 3D pass: the view override of the render
 /// (editor camera, looks, Local View) and the mesh layer definitions known
