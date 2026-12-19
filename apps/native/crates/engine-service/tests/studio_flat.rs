@@ -260,6 +260,7 @@ fn the_menu_cube_shadow_side_reads_against_its_lit_side() {
     let published = actor.handle().published("p").unwrap();
     let mut root = from_model(&published.snapshot.root().unwrap().to_value()).unwrap();
     if let Some(cam) = layers(&mut root).iter_mut().find(|l| l["id"] == "cam") {
+        cam["d"]["data"]["camera"]["autoOrient"] = json!("target");
         cam["p"]["position.x"]["v"] = json!(3.);
         cam["p"]["position.y"]["v"] = json!(2.);
         cam["p"]["position.z"]["v"] = json!(6.);

@@ -852,6 +852,29 @@ impl View {
             self.dirty = true;
         }
     }
+    /// How the renderer draws this viewer's next picture: a `capture` is the
+    /// export's, and one that moves keeps 3D interactive.
+    fn look(&self, capture: bool, moving: bool) -> render::Look {
+        let camera_motion = !capture && self.camera_rest_at.is_some();
+        render::Look {
+            doc_id: self.stamp.doc_id,
+            studio_preview: if capture {
+                studio::Preview::Final
+            } else if (moving || camera_motion)
+                && matches!(self.studio_preview, studio::Preview::Refine | studio::Preview::Final)
+            {
+                studio::Preview::Live
+            } else {
+                self.studio_preview
+            },
+            studio_view: if capture { Default::default() } else { self.studio_view.clone() },
+            camera_motion,
+            focus_group: self.focus_group.clone().filter(|_| !capture),
+            point_edit_layer: self.point_edit_layer.clone().filter(|_| !capture),
+            mastering: self.mastering,
+            resources: self.resources.clone(),
+        }
+    }
     fn set_studio_preview(&mut self, preview: studio::Preview) {
         if self.studio_preview != preview {
             self.studio_preview = preview;
@@ -2623,10 +2646,7 @@ struct SettleAsk {
     stamp: Stamp,
     scene: Scene,
     spec: FrameSpec,
-    mastering: color::Mastering,
-    resources: Arc<resources::ResourceSnapshot>,
-    focus_group: Option<String>,
-    point_edit_layer: Option<String>,
+    look: render::Look,
 }
 /// The longest lead of a playing frame, in refreshes (50 ms at 120 Hz):
 /// what an edit made while playing waits at most before it is drawn.
@@ -2654,18 +2674,12 @@ struct Work {
     rendered_media: Arc<pm_export::render::MediaPaths>,
     spec: FrameSpec,
     keep_playback_loop: bool,
-    studio_preview: studio::Preview,
-    studio_view: studio::ViewCamera,
-    camera_motion: bool,
-    focus_group: Option<String>,
-    point_edit_layer: Option<String>,
+    look: render::Look,
     layer: Option<metal::MetalLayer>,
     overlays: OverlayGeometry,
     provider: Option<LockedOverlayProvider>,
     capture: bool,
     due: Option<f64>,
-    mastering: color::Mastering,
-    resources: Arc<resources::ResourceSnapshot>,
     input: Option<f64>,
     pipeline: trace::Pipeline,
     audio_host: Option<f64>,
@@ -2732,11 +2746,7 @@ fn request_settle(
     use std::sync::atomic::{AtomicBool, Ordering};
     let (id, stamp) = (ask.id, ask.stamp);
     let spec = ask.spec;
-    engine.focus_group(ask.focus_group.clone());
-    engine.point_edit_layer(ask.point_edit_layer.clone());
-    engine.mastering = ask.mastering;
-    engine.set_resources(ask.resources.clone());
-    engine.use_compat_document(stamp.doc_id);
+    engine.look(&ask.look);
     let cancel = Arc::new(AtomicBool::new(false));
     // Its viewer asked for something newer (a command not even taken yet
     // counts), went away, or the service is stopping.
@@ -4127,10 +4137,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         stamp: v.stamp,
                         scene,
                         spec,
-                        mastering: v.mastering,
-                        resources: v.resources.clone(),
-                        focus_group: v.focus_group.clone(),
-                        point_edit_layer: v.point_edit_layer.clone(),
+                        look: v.look(false, false),
                     });
                 }
             }
@@ -4314,19 +4321,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     settled,
                 },
                 keep_playback_loop,
-                studio_preview: if capture {
-                    studio::Preview::Final
-                } else if (playing || moment == Moment::Scrub || camera_motion)
-                    && matches!(v.studio_preview, studio::Preview::Refine | studio::Preview::Final)
-                {
-                    studio::Preview::Live
-                } else {
-                    v.studio_preview
-                },
-                studio_view: if capture { studio::ViewCamera::Active } else { v.studio_view.clone() },
-                camera_motion: !capture && v.camera_rest_at.is_some(),
-                focus_group: if capture { None } else { v.focus_group.clone() },
-                point_edit_layer: if capture { None } else { v.point_edit_layer.clone() },
+                look: v.look(capture, playing || moment == Moment::Scrub),
                 layer: v.config.layer.clone(),
                 overlays: if v.overlay_time.is_none_or(|t| t == time) {
                     v.overlays.clone()
@@ -4339,8 +4334,6 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     std::mem::take(&mut v.capture)
                 },
                 due,
-                mastering: v.mastering,
-                resources: v.resources.clone(),
                 input: v.input,
                 pipeline: v.pipeline,
                 audio_host: r
@@ -4460,18 +4453,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             rendered_media,
             spec,
             keep_playback_loop,
-            studio_preview,
-            studio_view,
-            camera_motion,
-            focus_group,
-            point_edit_layer,
+            look,
             layer,
             overlays,
             provider,
             capture,
             due,
-            mastering,
-            resources,
             input,
             pipeline,
             audio_host,
@@ -4501,14 +4488,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 count_work: recorder.is_some(),
                 ..Default::default()
             }));
-            engine.studio_preview(studio_preview);
-            engine.studio_camera(studio_view);
-            engine.camera_motion(camera_motion);
-            engine.focus_group(focus_group.clone());
-            engine.point_edit_layer(point_edit_layer.clone());
-            engine.mastering = mastering;
-            engine.set_resources(resources.clone());
-            engine.use_compat_document(stamp.doc_id);
+            engine.look(&look);
             engine.reuse_scene_setup(&scene, setup_edition);
             let overrides = engine
                 .compat()
@@ -4563,10 +4543,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     stamp,
                     scene: scene.clone(),
                     spec,
-                    mastering,
-                    resources,
-                    focus_group,
-                    point_edit_layer,
+                    look: look.clone(),
                 };
                 let asked = if settling.is_some() {
                     Ok(render::Asked::Busy)
@@ -4711,7 +4688,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 );
                 let was_interrupted = interrupted();
                 let allow_moved = !abandoned
-                    && only_moved(v, stamp, moves, spec.moment, camera_motion, capture);
+                    && only_moved(v, stamp, moves, spec.moment, look.camera_motion, capture);
                 let drag_starved = spec.moment == Moment::Scrub
                     && allow_moved
                     && (drag_commit
@@ -4886,7 +4863,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             stamp,
                             moves,
                             spec,
-                            camera_motion,
+                            camera_motion: look.camera_motion,
                             settled: spec.final_picture(&scene),
                             submission: s,
                             gpu_done: false,

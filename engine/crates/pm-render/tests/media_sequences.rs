@@ -966,7 +966,6 @@ fn associated_tiff(path: &std::path::Path, w: u32, h: u32, rgba: [u16; 4]) {
 /// red stays half-covered red, never darkened by a second multiply).
 #[test]
 fn an_associated_alpha_sequence_and_its_proxy_composite_alike() {
-    use pm_protocol::priority::{ProxyFormat, ProxySize};
     let dir = tempfile::tempdir().unwrap();
     let ffmpeg =
         std::path::PathBuf::from(std::env::var_os("PM_FFMPEG_DIR").unwrap()).join("bin/ffmpeg");
@@ -1010,44 +1009,7 @@ fn an_associated_alpha_sequence_and_its_proxy_composite_alike() {
         );
     }
     for (folder, suffix) in [(&exr, ".exr"), (&tif, ".tif")] {
-        let manifest = pm_media::image::sequence::Manifest {
-            powermove_image_sequence: 1,
-            dir: folder.clone(),
-            prefix: "shot.".into(),
-            suffix: suffix.into(),
-            padding: 4,
-            first: 1,
-            last: 2,
-            rate: [10, 1],
-        };
-        let retained = folder.join("retained");
-        std::fs::write(&retained, manifest.to_bytes()).unwrap();
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        let hash = pm_proxy::sequence_identity(&retained, &cancel)
-            .unwrap()
-            .unwrap();
-        let store = pm_proxy::ProxyStore::open(folder.join("store")).unwrap();
-        let proxy = pm_proxy::generate_with_disk_probe(
-            pm_proxy::GenerationRequest {
-                source: &retained,
-                source_hash: &hash,
-                format: ProxyFormat::ProResProxy,
-                size: ProxySize::Full,
-                ffmpeg: &ffmpeg,
-                ffprobe: &ffmpeg.with_file_name("ffprobe"),
-                store: &store,
-                control: pm_proxy::GenerationControl {
-                    cancel: &cancel,
-                    pause: &|| false,
-                    on_pause: &|_| {},
-                    on_progress: &|_| {},
-                },
-            },
-            &|_| Ok((40 << 30, 100 << 30)),
-        )
-        .unwrap()
-        .stored
-        .path;
+        let (retained, proxy) = sequence_and_proxy(folder, suffix, 2);
         // Over a white composition, where a second multiply shows most.
         let composited = |path: &std::path::Path, depth: u32| {
             let mut source = layer(
@@ -1095,22 +1057,156 @@ fn an_associated_alpha_sequence_and_its_proxy_composite_alike() {
     }
 }
 
-/// An HDR still sequence (PQ or HLG frames) in an SDR project: its proxy,
-/// pm-proxy's BT.2020 PQ carrier, names its frames' signal and is tone
-/// mapped as they are, so toggling proxies changes nothing (the 18 % grey
-/// half and the 3 × SDR white half alike). An EXR sequence's carrier is
-/// not marked and stays untone mapped, as its frames are.
-#[test]
-fn an_hdr_still_sequence_and_its_proxy_draw_alike() {
-    use pm_protocol::color::Transfer;
+/// The retained manifest of the sequence `folder/shot.####<suffix>` and the
+/// proxy the generator makes of it, at full size.
+fn sequence_and_proxy(
+    folder: &std::path::Path,
+    suffix: &str,
+    frames: i64,
+) -> (std::path::PathBuf, std::path::PathBuf) {
     use pm_protocol::priority::{ProxyFormat, ProxySize};
-    let dir = tempfile::tempdir().unwrap();
     let ffmpeg =
         std::path::PathBuf::from(std::env::var_os("PM_FFMPEG_DIR").unwrap()).join("bin/ffmpeg");
+    let manifest = pm_media::image::sequence::Manifest {
+        powermove_image_sequence: 1,
+        dir: folder.into(),
+        prefix: "shot.".into(),
+        suffix: suffix.into(),
+        padding: 4,
+        first: 1,
+        last: frames,
+        rate: [10, 1],
+    };
+    let retained = folder.join("retained");
+    std::fs::write(&retained, manifest.to_bytes()).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let hash = pm_proxy::sequence_identity(&retained, &cancel)
+        .unwrap()
+        .unwrap();
+    let store = pm_proxy::ProxyStore::open(folder.join("store")).unwrap();
+    let proxy = pm_proxy::generate_with_disk_probe(
+        pm_proxy::GenerationRequest {
+            source: &retained,
+            source_hash: &hash,
+            format: ProxyFormat::ProResHq,
+            size: ProxySize::Full,
+            ffmpeg: &ffmpeg,
+            ffprobe: &ffmpeg.with_file_name("ffprobe"),
+            store: &store,
+            control: pm_proxy::GenerationControl {
+                cancel: &cancel,
+                pause: &|| false,
+                on_pause: &|_| {},
+                on_progress: &|_| {},
+            },
+        },
+        &|_| Ok((40 << 30, 100 << 30)),
+    )
+    .unwrap()
+    .stored
+    .path;
+    (retained, proxy)
+}
+
+/// A 64 × 36 16-bit PNG of four colour bands, with H.273 code points and a
+/// mastering peak in cd/m² when given, RGBA when the bands have alpha.
+fn band_png(
+    path: &std::path::Path,
+    bands: [[f64; 4]; 4],
+    cicp: Option<[u8; 4]>,
+    peak: Option<u32>,
+) {
+    let alpha = bands.iter().any(|b| b[3] < 1.0);
+    let mut encoder = png::Encoder::new(std::fs::File::create(path).unwrap(), 64, 36);
+    encoder.set_color(if alpha {
+        png::ColorType::Rgba
+    } else {
+        png::ColorType::Rgb
+    });
+    encoder.set_depth(png::BitDepth::Sixteen);
+    let mut writer = encoder.write_header().unwrap();
+    if let Some(c) = cicp {
+        writer
+            .write_chunk(png::chunk::ChunkType(*b"cICP"), &c)
+            .unwrap();
+    }
+    if let Some(peak) = peak {
+        // BT.2020 primaries and D65 in 0.00002 steps, then the luminances.
+        let mut body = Vec::new();
+        for v in [35400u16, 14600, 8500, 39850, 6550, 2300, 15635, 16450] {
+            body.extend_from_slice(&v.to_be_bytes());
+        }
+        for v in [peak * 10_000, 50] {
+            body.extend_from_slice(&v.to_be_bytes());
+        }
+        writer
+            .write_chunk(png::chunk::ChunkType(*b"mDCV"), &body)
+            .unwrap();
+    }
+    let mut data = Vec::new();
+    for _ in 0..36 {
+        for x in 0..64 {
+            for v in &bands[x / 16][..if alpha { 4 } else { 3 }] {
+                data.extend_from_slice(&((v * 65535.0).round() as u16).to_be_bytes());
+            }
+        }
+    }
+    writer.write_image_data(&data).unwrap();
+}
+
+/// Turning proxies on or off never changes the picture of an image
+/// sequence, whatever its frames are (PQ, HLG, stated and differing peaks,
+/// HDR among SDR, scene-linear highlights, plain sRGB), whatever Interpret
+/// Footage says of them, and in SDR and HDR projects alike.
+#[test]
+fn a_sequence_and_its_proxy_draw_alike_under_every_choice() {
+    use pm_media::probe::color::SequenceFrames;
+    use pm_protocol::color::Transfer;
+    let dir = tempfile::tempdir().unwrap();
     let stills = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/hdr-stills");
-    for (name, signal) in [("pq", Transfer::Pq), ("hlg", Transfer::Hlg)] {
+    let folder = |name: &str| {
         let folder = dir.path().join(name);
         std::fs::create_dir(&folder).unwrap();
+        folder
+    };
+    let opaque = |c: [[f64; 3]; 4]| c.map(|[r, g, b]| [r, g, b, 1.0]);
+    // Mid grey, a bright grey, skin and a highlight: as PQ, HLG and sRGB.
+    let pq = opaque([
+        [0.35, 0.35, 0.35],
+        [0.62, 0.62, 0.62],
+        [0.5, 0.44, 0.39],
+        [0.74, 0.7, 0.6],
+    ]);
+    let hlg = opaque([
+        [0.4, 0.4, 0.4],
+        [0.8, 0.8, 0.8],
+        [0.61, 0.53, 0.45],
+        [0.95, 0.9, 0.8],
+    ]);
+    let srgb = opaque([
+        [0.2, 0.2, 0.2],
+        [0.8, 0.8, 0.8],
+        [0.75, 0.55, 0.45],
+        [0.3, 0.45, 0.7],
+    ]);
+    let mut cut = srgb;
+    cut[1][3] = 0.5;
+    let (pq_code, hlg_code) = (Some([9, 16, 0, 1]), Some([9, 18, 0, 1]));
+    type Frame = ([[f64; 4]; 4], Option<[u8; 4]>, Option<u32>);
+    let png = |name: &str, frames: [Frame; 2]| {
+        let folder = folder(name);
+        for (n, (bands, cicp, peak)) in frames.into_iter().enumerate() {
+            band_png(
+                &folder.join(format!("shot.{:04}.png", n + 1)),
+                bands,
+                cicp,
+                peak,
+            );
+        }
+        (folder, ".png")
+    };
+    let heic = |name: &str| {
+        let folder = folder(name);
         for n in 1..=2 {
             std::fs::copy(
                 stills.join(format!("still-hdr-{name}.heic")),
@@ -1118,51 +1214,118 @@ fn an_hdr_still_sequence_and_its_proxy_draw_alike() {
             )
             .unwrap();
         }
-        let manifest = pm_media::image::sequence::Manifest {
-            powermove_image_sequence: 1,
-            dir: folder.clone(),
-            prefix: "shot.".into(),
-            suffix: ".heic".into(),
-            padding: 4,
-            first: 1,
-            last: 2,
-            rate: [10, 1],
-        };
-        let retained = folder.join("retained");
-        std::fs::write(&retained, manifest.to_bytes()).unwrap();
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        let hash = pm_proxy::sequence_identity(&retained, &cancel)
+        (folder, ".heic")
+    };
+    let exr = {
+        let ffmpeg =
+            std::path::PathBuf::from(std::env::var_os("PM_FFMPEG_DIR").unwrap()).join("bin/ffmpeg");
+        let folder = folder("exr");
+        let light = [[0.18, 0.18, 0.18], [3.0, 3.0, 3.0], [0.6, 0.4, 0.3], [8.0, 5.0, 2.0f32]];
+        let mut planes = Vec::new();
+        for c in [1, 2, 0] {
+            for _ in 0..36 {
+                for x in 0..64 {
+                    planes.extend_from_slice(&light[x / 16][c].to_le_bytes());
+                }
+            }
+        }
+        let raw = dir.path().join("exr.raw");
+        std::fs::write(&raw, planes).unwrap();
+        for n in 1..=2 {
+            let status = std::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-y", "-f", "rawvideo"])
+                .args(["-pix_fmt", "gbrpf32le", "-s", "64x36", "-i"])
+                .arg(&raw)
+                .args(["-c:v", "exr", "-format", "half", "-frames:v", "1"])
+                .arg(folder.join(format!("shot.{n:04}.exr")))
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        (folder, ".exr")
+    };
+    let hdr = |signal, peak_nits| Some(SequenceFrames::Hdr { signal, peak_nits });
+    let sequences = [
+        ("pq heic", heic("pq"), None),
+        ("hlg heic", heic("hlg"), hdr(Transfer::Hlg, 1000.0)),
+        (
+            "pq",
+            png("pq-png", [(pq, pq_code, None); 2]),
+            hdr(Transfer::Pq, 1000.0),
+        ),
+        (
+            "pq mastered at 4000",
+            png("pq-4000", [(pq, pq_code, Some(4000)); 2]),
+            hdr(Transfer::Pq, 4000.0),
+        ),
+        (
+            "hlg",
+            png("hlg-png", [(hlg, hlg_code, None); 2]),
+            hdr(Transfer::Hlg, 1000.0),
+        ),
+        (
+            "pq, two peaks",
+            png(
+                "pq-peaks",
+                [(pq, pq_code, Some(4000)), (pq, pq_code, Some(600))],
+            ),
+            Some(SequenceFrames::Varied),
+        ),
+        (
+            "pq among srgb",
+            png("mixed", [(pq, pq_code, None), (srgb, None, None)]),
+            Some(SequenceFrames::Varied),
+        ),
+        ("exr highlights", exr, Some(SequenceFrames::Light)),
+        (
+            "srgb",
+            png("srgb", [(srgb, None, None); 2]),
+            Some(SequenceFrames::Codes),
+        ),
+        (
+            "srgb with alpha",
+            png("alpha", [(cut, None, None); 2]),
+            Some(SequenceFrames::Codes),
+        ),
+    ];
+    let mut choices = vec![None];
+    choices.extend(
+        pm_media::interpret::TONE_MAPPING
+            .iter()
+            .map(|t| Some(json!({ "toneMapping": t }))),
+    );
+    choices.extend(
+        [
+            json!({"transfer": "pq"}),
+            json!({"transfer": "hlg"}),
+            json!({"transfer": "displayE"}),
+            json!({"transfer": "sLog3"}),
+            json!({"primaries": "displayP3"}),
+            json!({"primaries": "bt2020", "transfer": "pq", "toneMapping": "bt2446a"}),
+            json!({"alpha": "premultiplied"}),
+            json!({"alpha": "ignore"}),
+            json!({"matrix": "bt601"}),
+            json!({"range": "full"}),
+            json!({"fieldOrder": "topFirst"}),
+            json!({"gainMap": "sdrBase"}),
+        ]
+        .map(Some),
+    );
+    let mut renderer = Renderer::headless().unwrap();
+    let mut failures = Vec::new();
+    for (name, (folder, suffix), expected) in sequences {
+        let (retained, proxy) = sequence_and_proxy(&folder, suffix, 2);
+        let says = pm_media::probe::probe(&proxy)
             .unwrap()
-            .unwrap();
-        let store = pm_proxy::ProxyStore::open(folder.join("store")).unwrap();
-        let proxy = pm_proxy::generate_with_disk_probe(
-            pm_proxy::GenerationRequest {
-                source: &retained,
-                source_hash: &hash,
-                format: ProxyFormat::ProResHq,
-                size: ProxySize::Full,
-                ffmpeg: &ffmpeg,
-                ffprobe: &ffmpeg.with_file_name("ffprobe"),
-                store: &store,
-                control: pm_proxy::GenerationControl {
-                    cancel: &cancel,
-                    pause: &|| false,
-                    on_pause: &|_| {},
-                    on_progress: &|_| {},
-                },
-            },
-            &|_| Ok((40 << 30, 100 << 30)),
-        )
-        .unwrap()
-        .stored
-        .path;
-        let probed = pm_media::probe::probe(&proxy).unwrap().probe;
-        assert_eq!(
-            probed.video.unwrap().color.hdr_frames,
-            Some(signal),
-            "{name}"
-        );
-        let drawn = |path: &std::path::Path| {
+            .probe
+            .video
+            .unwrap()
+            .color
+            .sequence_frames;
+        if expected.is_some() {
+            assert_eq!(says, expected, "{name}");
+        }
+        let mut drawn = |copy: bool, choice: &Option<serde_json::Value>, mode: &str| {
             let mut source = layer(
                 "seq",
                 "video",
@@ -1174,43 +1337,63 @@ fn an_hdr_still_sequence_and_its_proxy_draw_alike() {
             source["from"] = json!(0);
             let mut doc = project(64, 36, 1.0, no_fill(), vec![source]);
             doc["colorDepth"] = json!(32);
-            asset(&mut doc, "clip", "video", "heic", 64, 36, 0.2);
-            doc["assets"]["clip"]["imageSequence"] =
-                json!({"fps":10,"frames":2,"first":1,"last":2});
+            doc["color"] = json!({ "mode": mode });
+            asset(&mut doc, "clip", "video", "png", 64, 36, 0.2);
+            let clip = &mut doc["assets"]["clip"];
+            clip["imageSequence"] = json!({"fps":10,"frames":2,"first":1,"last":2});
+            if let Some(choice) = choice {
+                clip["interpret"] = choice.clone();
+            }
             let mut resolver = MapResolver::default();
-            resolver.paths.insert("clip".into(), path.into());
-            let document = load(&doc);
-            let mut renderer = Renderer::headless().unwrap();
+            let path = if copy { &proxy } else { &retained };
+            resolver.paths.insert("clip".into(), path.clone());
+            resolver.originals.insert("clip".into(), retained.clone());
             let request = RenderRequest::at_scale(Size::new(64, 36), 1.0, Precision::Float32);
-            let frame = renderer
-                .render(
-                    &document,
-                    "Ptest-root",
-                    support::ticks(0.0),
-                    &request,
-                    &resolver,
-                )
-                .unwrap();
-            assert!(frame.failures.is_empty(), "{:?}", frame.failures);
-            let rgba = renderer.read_rgba(&frame).unwrap();
-            [16usize, 48].map(|x| {
-                let at = (18 * 64 + x) * 4;
-                [rgba[at], rgba[at + 1], rgba[at + 2]]
+            let document = load(&doc);
+            [0.0, 0.1].map(|t| {
+                let frame = renderer
+                    .render(
+                        &document,
+                        "Ptest-root",
+                        support::ticks(t),
+                        &request,
+                        &resolver,
+                    )
+                    .unwrap();
+                assert!(frame.failures.is_empty(), "{name}: {:?}", frame.failures);
+                let rgba = renderer.read_rgba(&frame).unwrap();
+                renderer.recycle(frame);
+                [8usize, 24, 40, 56].map(|x| {
+                    let at = (18 * 64 + x) * 4;
+                    <[f32; 4]>::try_from(&rgba[at..at + 4]).unwrap()
+                })
             })
         };
-        let files = drawn(&retained);
-        let from_proxy = drawn(&proxy);
-        // The bright half is tone mapped below white, not 3.0 of scene light.
-        assert!(files[1][1] < 1.0, "{name}: files {files:?}");
-        for (half, (a, b)) in files.iter().zip(&from_proxy).enumerate() {
-            for c in 0..3 {
-                assert!(
-                    (a[c] - b[c]).abs() < 0.01,
-                    "{name} half {half}: files {files:?}, proxy {from_proxy:?}"
-                );
+        for mode in ["standard", "hdr"] {
+            for choice in &choices {
+                let files = drawn(false, choice, mode);
+                let copy = drawn(true, choice, mode);
+                let off = files
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .zip(copy.iter().flatten().flatten())
+                    .map(|(a, b)| (a - b).abs() / a.abs().max(1.0))
+                    .fold(0.0, f32::max);
+                if off >= 0.01 {
+                    failures.push(format!(
+                        "{name}, {mode}, {choice:?}: {off}\n  files {files:?}\n  proxy {copy:?}"
+                    ));
+                }
             }
         }
+        // An HDR frame's highlight is mapped into an SDR project's range.
+        if matches!(says, Some(SequenceFrames::Hdr { .. })) {
+            let files = drawn(false, &None, "standard");
+            assert!(files[0][3][1] <= 1.0, "{name}: {files:?}");
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// A project saved with an earlier build's sequence asset (its frames

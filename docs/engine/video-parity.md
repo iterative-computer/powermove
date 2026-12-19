@@ -37,12 +37,12 @@ departs from the standard, the standard wins. Cleanups against today are rows in
    SDR transfers are extended, so superwhites and sub-blacks survive for
    every reading; only 8-bit storage or display clips them. PQ and HLG
    are clipped to their 0..1 domain before the tone map.
-5. **HDR** (owner decision HDR-2, replacing HDR-1's BT.2390 per
-   component). PQ and HLG are decoded per BT.2100 (HLG through the OOTF for
-   a 1000 cd/m² display, BT.2408's route to PQ light) and tone mapped from
-   the content peak (mastering display, else 1000 cd/m²) to SDR white at
-   203 cd/m² by `pm_color::perceptual`: luminance shoulder with chromaticity
-   kept, then hue-preserving gamut compression into Rec.709. Unsupported HDR readings
+5. **HDR** (owner decision of 2026-12-02). In an SDR project, PQ and HLG
+   video take the reference conversion (`pm_color::reference`): macOS's own
+   HDR to SDR conversion, which ignores the stated mastering peak. HDR
+   stills and image sequences keep HDR-2's perceptual conversion
+   (`pm_color::perceptual`). `hdr.md` states the rule, also for proxies.
+   Unsupported HDR readings
    report a named capability failure; the native-engine setting never
    silently routes a frame to the legacy renderer.
 6. **Store.** The converted frame is stored at the project's working
@@ -75,6 +75,8 @@ gamut SDR, PQ/HLG, ProRes) at 8, 16 and 32 bits, and compares it with an
 f64 conversion of the decoded Y′CbCr and with today's paused and playing
 captures. The engine must be within its stated bound at each depth and
 at least as close as both captures, on average and on flat-chroma pixels.
+PQ and HLG have no capture bar: the captures predate the reference
+conversion, so only its independent f64 statement judges them.
 The reference shares no colour code with the engine (`pm-reference`,
 docs/engine/gate-policy.md): readings are written by hand in `cases.json`,
 and `pm-reference/tests/engine_formulas.rs` ties pm-color's matrices, EETF
