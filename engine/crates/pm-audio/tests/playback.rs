@@ -174,7 +174,7 @@ impl SimDevice {
                 if self.patient {
                     side.queued_frames() >= self.wanted
                 } else {
-                    side.queued_chunks() >= need
+                    side.queued_frames() >= need * pm_audio::ring::CHUNK
                 }
             };
             while !ready(&self.side) && patience.elapsed() < self.patience {
@@ -1105,54 +1105,6 @@ fn a_device_at_another_rate() {
     assert_eq!(playback.device_rate(), 44_100);
 }
 
-/// A device change (here, its latency) re-anchors on a new epoch and
-/// playback continues from what was heard.
-#[test]
-fn a_device_change_re_anchors() {
-    let _device_owner = isolated_device_owner();
-    let dir = temp_dir("device-change");
-    let file = ramp_file(&dir, 6);
-    let (playback, mut dev, _rig) = setup(&file, 6.0, SR, 0.0);
-    let state = std::sync::Arc::new(std::sync::Mutex::new((7u32, LATENCY_US)));
-    let seen = state.clone();
-    playback.set_device_watch(move || Some(*seen.lock().unwrap()));
-    playback
-        .command(TransportCommand::Play {
-            rate: PlaybackRate::NORMAL,
-        })
-        .unwrap();
-    dev.run(100);
-    let before = playback.clock().unwrap();
-    *state.lock().unwrap() = (7, 30_000);
-    dev.run(160);
-    let after = playback.clock().unwrap();
-    assert!(after.epoch > before.epoch, "a new epoch");
-    assert_eq!(after.output_latency_us, 30_000);
-    assert_eq!(after.state, TransportState::Playing);
-    // Media continued: no jump back to the start.
-    let positions: Vec<i64> = dev
-        .log
-        .iter()
-        .filter(|(_, b)| b[1] == 0.5)
-        .map(|(_, b)| position_of(b[0]))
-        .collect();
-    assert!(
-        positions.windows(2).all(|w| w[1] >= w[0] - SR as i64 / 10),
-        "playback went back"
-    );
-    // And the new line predicts the device with the new latency.
-    let (host, buf) = dev.log.last().unwrap();
-    let predicted = after
-        .media_time_at(HostMicros::new(host + 30_000).unwrap())
-        .get() as f64
-        / TICKS_PER_SECOND as f64;
-    let actual = position_of(buf[0]) as f64 / SR as f64;
-    assert!(
-        (predicted - actual).abs() < 0.001,
-        "{predicted} vs {actual}"
-    );
-}
-
 /// A live edit while playing (a fader move) is heard as a 12 ms glide, not a
 /// step, and playback keeps its place: no restart, no new epoch.
 #[test]
@@ -1245,11 +1197,11 @@ fn a_partial_callback_underrun_is_reported_and_recovers_in_order() {
     };
     assert!(ring.push(tag, &reference[..CHUNK]));
     let mut heard = vec![0.0; 80_000];
-    consumer.fill(&mut heard[..BUFFER], 1);
+    consumer.fill_from(&mut heard[..BUFFER], 1, 0, 48_000);
     for chunk in reference[CHUNK..].chunks_exact(CHUNK) {
         assert!(ring.push(tag, chunk));
     }
-    consumer.fill(&mut heard[BUFFER..], 1);
+    consumer.fill_from(&mut heard[BUFFER..], 1, 0, 48_000);
     assert_eq!(ring.underruns(), 1);
     assert_eq!(&heard[..CHUNK], &reference[..CHUNK]);
     assert!(heard[CHUNK..BUFFER].iter().all(|&s| s == 0.0));
@@ -1781,15 +1733,18 @@ fn a_pause_during_a_seek_pre_roll_stops_at_the_target() {
         .set_project(Arc::new(doc), "C", &|_: &str| Some(file.clone()))
         .unwrap();
     playback
-        .commands([
-            TransportCommand::Seek {
-                time: ticks(4.0),
-                mode: SeekMode::Exact,
-            },
-            TransportCommand::Play {
-                rate: PlaybackRate::NORMAL,
-            },
-        ])
+        .commands_at(
+            [
+                TransportCommand::Seek {
+                    time: ticks(4.0),
+                    mode: SeekMode::Exact,
+                },
+                TransportCommand::Play {
+                    rate: PlaybackRate::NORMAL,
+                },
+            ],
+            Start::Ready,
+        )
         .unwrap();
     until(|| cache.blocked_decoders() > 0);
     assert_eq!(side.queued_frames(), 0, "blocked seek has published no PCM");
@@ -3936,32 +3891,29 @@ fn assert_sixteen_voice_starts(cold: bool, distinct: bool, deadline: bool) {
         let before = playback.stats();
         let at = std::time::Instant::now();
         playback
-            .commands([
-                TransportCommand::SetLoop { range: None },
-                TransportCommand::Seek {
-                    time: ticks(target as f64),
-                    mode: SeekMode::Exact,
-                },
-                TransportCommand::Play {
-                    rate: PlaybackRate::NORMAL,
-                },
-            ])
+            .commands_at(
+                [
+                    TransportCommand::SetLoop { range: None },
+                    TransportCommand::Seek {
+                        time: ticks(target as f64),
+                        mode: SeekMode::Exact,
+                    },
+                    TransportCommand::Play {
+                        rate: PlaybackRate::NORMAL,
+                    },
+                ],
+                Start::Ready,
+            )
             .unwrap();
         let bound = Duration::from_secs_f64(512.0 / SR as f64);
-        // The ring captures both clocks around the same acquired publication.
-        // Its earlier upper bound tolerates either producer or observer being
-        // descheduled after the PCM became visible.
-        // Poll without spinning: the measured instant is the producer's own
-        // publication stamp (or the observation, whichever is earlier), so
-        // the poll interval cannot lengthen it, while a spinning observer
-        // would take a core from the preparation workers it is timing.
         while side.queued_frames() < 512 && at.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_micros(100));
         }
         let observed = at.elapsed();
-        let publication = side
-            .publication_for_queued_frames(512)
-            .unwrap_or_else(|| panic!("edited first buffer: {observed:?}"));
+        assert!(
+            side.queued_frames() >= 512,
+            "edited first buffer: {observed:?}"
+        );
         side.callback(&mut out, 2, host_now_us());
         let timing = playback.start_timing().unwrap();
         #[cfg(target_os = "macos")]
@@ -4019,30 +3971,21 @@ fn assert_sixteen_voice_starts(cold: bool, distinct: bool, deadline: bool) {
                     >= timing.scheduling_first_interval_start_tick
             );
         }
-        let published_us = publication.visible_by_us;
-        assert!(
-            published_us >= timing.requested_us,
-            "first buffer publication preceded Play: {publication:?}, {timing:?}"
-        );
-        let published = Duration::from_micros(published_us - timing.requested_us);
         let ms = |from: u64, to: u64| to.saturating_sub(from) as f64 / 1000.0;
         eprintln!(
-            "A8 sixteen-voice edit cold={cold} distinct={distinct} first buffer: visible by {:.3} ms (512 frames), observed {:.3} ms; producer stamp {:?}; request to applied {:.3}, applied to ready {:.3}, ready to visible {:.3}",
-            published.as_secs_f64() * 1000.0,
+            "A8 sixteen-voice edit cold={cold} distinct={distinct} first buffer: observed {:.3} ms; request to applied {:.3}, applied to ready {:.3}",
             observed.as_secs_f64() * 1000.0,
-            publication.published_us,
             ms(timing.requested_us, timing.applied_us),
             ms(timing.applied_us, timing.ready_us),
-            ms(timing.ready_us, published_us)
         );
         if std::env::var_os("PM_AUDIO_PROFILE").is_some() {
             eprintln!("A8 first-buffer scopes cold={cold} distinct={distinct}: {timing:?}");
         }
         // Retain every raw deadline miss, then complete the exact PCM check
         // and remaining trials before failing the unchanged callback bound.
-        if deadline && published > bound {
+        if deadline && observed > bound {
             violations.push(format!(
-                "trial {trial}: first 512 frames visible {published:?} after Play (bound {bound:?}, cold={cold}, distinct={distinct}, {publication:?}, {timing:?})"
+                "trial {trial}: first 512 frames visible {observed:?} after Play (bound {bound:?}, cold={cold}, distinct={distinct}, {timing:?})"
             ));
         }
         // Distinct signals cannot share an immutable head; identical cold

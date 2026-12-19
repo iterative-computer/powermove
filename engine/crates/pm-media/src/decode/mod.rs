@@ -202,15 +202,6 @@ impl Decoder {
             *permit = None;
         }
     }
-
-    /// Frames copied into GPU-shareable memory so far.
-    pub fn copies(&self) -> usize {
-        match self {
-            Decoder::Ff(d) => d.copies,
-            Decoder::Alpha(d) => d.copies(),
-            _ => 0,
-        }
-    }
 }
 
 /// Counts VideoToolbox's output buffers in the frame pool's report.

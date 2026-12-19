@@ -270,12 +270,6 @@ impl Manifest {
         Some(out)
     }
 
-    /// Numbers in the range with no file now, as inclusive ranges.
-    pub fn missing(&self) -> Vec<(i64, i64)> {
-        self.missing_until(&std::sync::atomic::AtomicBool::new(false))
-            .unwrap_or_else(|| vec![(self.first, self.last)])
-    }
-
     /// How the sequence is named in the Project panel:
     /// `shot.[0001-0048].png`.
     pub fn name(&self) -> String {
@@ -456,7 +450,10 @@ mod tests {
         assert_eq!((m.padding, m.first, m.last, m.frames()), (3, 9, 12, 4));
         assert_eq!(m.file(11), dir.path().join("Shot_v2.011.EXR"));
         assert_eq!(m.name(), "Shot_v2.[009-012].EXR");
-        assert_eq!(m.missing(), vec![(11, 11)]);
+        assert_eq!(
+            m.missing_until(&std::sync::atomic::AtomicBool::new(false)),
+            Some(vec![(11, 11)])
+        );
         let file = dir.path().join("sequence.json");
         std::fs::write(&file, m.to_bytes()).unwrap();
         assert_eq!(Manifest::read(&file).unwrap(), Some(m));
@@ -498,7 +495,10 @@ mod tests {
             pm_time::Rate::FPS_24,
         )
         .unwrap();
-        assert_eq!(m.missing(), vec![(2, 999_999)]);
+        assert_eq!(
+            m.missing_until(&std::sync::atomic::AtomicBool::new(false)),
+            Some(vec![(2, 999_999)])
+        );
         assert!(m.present());
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         let cancelled = std::sync::atomic::AtomicBool::new(true);

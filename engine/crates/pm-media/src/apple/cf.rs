@@ -237,10 +237,6 @@ unsafe extern "C" {
     pub fn CVMetalTextureGetTexture(texture: CVMetalTextureRef) -> *mut c_void;
     pub fn CVMetalTextureCacheFlush(cache: CVMetalTextureCacheRef, options: u64);
     pub fn CVPixelBufferGetDataSize(pb: CVPixelBufferRef) -> usize;
-    pub static kCVImageBufferYCbCrMatrixKey: CFStringRef;
-    pub static kCVImageBufferColorPrimariesKey: CFStringRef;
-    pub static kCVImageBufferTransferFunctionKey: CFStringRef;
-    pub static kCVImageBufferChromaLocationTopFieldKey: CFStringRef;
 }
 
 #[link(name = "VideoToolbox", kind = "framework")]

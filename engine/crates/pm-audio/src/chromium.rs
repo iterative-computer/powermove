@@ -88,7 +88,6 @@ type Free = unsafe extern "C" fn(*mut c_void);
 type Version = unsafe extern "C" fn() -> u32;
 
 struct Lib {
-    path: PathBuf,
     alloc_format: AllocFormat,
     malloc: Malloc,
     alloc_io: AllocIo,
@@ -172,7 +171,6 @@ fn load() -> Option<Lib> {
             return None;
         }
         Some(Lib {
-            path,
             alloc_format: sym!("avformat_alloc_context"),
             malloc: sym!("av_malloc"),
             alloc_io: sym!("avio_alloc_context"),
@@ -201,11 +199,6 @@ fn load() -> Option<Lib> {
 fn lib() -> Option<&'static Lib> {
     static LIB: OnceLock<Option<Lib>> = OnceLock::new();
     LIB.get_or_init(load).as_ref()
-}
-
-/// Whether today's decoder is loaded in this process, and from where.
-pub fn library() -> Option<&'static Path> {
-    lib().map(|l| l.path.as_path())
 }
 
 type FileKey = (PathBuf, u64, Option<std::time::SystemTime>);
@@ -567,30 +560,6 @@ fn wholes() -> &'static Wholes {
     WHOLES.get_or_init(Default::default)
 }
 
-/// Resident sample bytes outside SourceCache (zero: shared PCM is on disk).
-pub fn resident_bytes() -> usize {
-    let live: Vec<std::sync::Arc<Whole>> = wholes()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .filter_map(std::sync::Weak::upgrade)
-        .collect();
-    live.iter().map(|w| w.bytes()).sum()
-}
-
-/// Resident sample bytes of an open spool (zero); None after its last reader.
-pub fn resident_bytes_of(path: &Path) -> Option<usize> {
-    let key = file_key(path)?;
-    let live: Vec<std::sync::Arc<Whole>> = wholes()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter(|((k, _), _)| *k == key)
-        .filter_map(|(_, w)| w.upgrade())
-        .collect();
-    (!live.is_empty()).then(|| live.iter().map(|w| w.bytes()).sum())
-}
-
 impl Whole {
     /// The open decode of `path`, or a new one (its session opened here, so a
     /// file today's library cannot open fails now; the decode runs on its
@@ -634,11 +603,6 @@ impl Whole {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Decoded> {
         self.decoded.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn bytes(&self) -> usize {
-        // PCM lives in the temporary file. Only SourceCache's blocks are resident.
-        0
     }
 
     /// The decode: waits for a slot unless a reader wants it, then appends

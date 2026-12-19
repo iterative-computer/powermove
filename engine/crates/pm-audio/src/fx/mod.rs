@@ -76,10 +76,6 @@ impl Values {
         }
     }
 
-    pub fn keys(&self) -> &[String] {
-        &self.keys
-    }
-
     fn index(&self, key: &str) -> Option<usize> {
         self.keys.iter().position(|k| k == key)
     }
@@ -418,10 +414,6 @@ impl Chain {
 
     pub fn plan(&self) -> &Arc<ChainPlan> {
         &self.plan
-    }
-
-    pub fn channels(&self) -> usize {
-        self.channels
     }
 
     /// Resolves each sidechain to a strip index.

@@ -161,9 +161,6 @@ impl Transport {
     pub fn loop_range(&self) -> Option<TickRange> {
         self.loop_ticks
     }
-    pub fn audio_scrub(&self) -> bool {
-        self.audio_scrub
-    }
 
     /// Moves the playhead without a new epoch (playback syncs the transport
     /// to what is heard before a pause, a step, or a play around).

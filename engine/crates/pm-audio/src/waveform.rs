@@ -3,7 +3,6 @@
 use std::path::Path;
 
 use pm_media::audio::AudioDecoder;
-use serde::Serialize;
 
 use crate::error::{AudioError, Result};
 
@@ -208,106 +207,5 @@ pub(crate) fn count(d: &mut AudioDecoder) -> Result<u64> {
             return Ok(total);
         }
         total += n as u64;
-    }
-}
-
-/// Minimum and maximum per channel per bucket, at several resolutions.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Waveform {
-    pub sample_rate: u32,
-    pub channels: usize,
-    /// Program samples decoded.
-    pub frames: u64,
-    pub levels: Vec<Level>,
-}
-
-/// One resolution: bucket `b` of channel `c` is `[min, max]` at
-/// `data[b × channels + c]`.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Level {
-    pub samples_per_bucket: u64,
-    pub data: Vec<[f32; 2]>,
-}
-
-impl Waveform {
-    /// Decodes `path` and builds levels from `samples_per_bucket` (the
-    /// finest) up, each 4 times coarser, until a level has at most 64
-    /// buckets.
-    pub fn compute(path: &Path, samples_per_bucket: u64) -> Result<Waveform> {
-        if samples_per_bucket == 0 {
-            return Err(AudioError::invalid("samples per bucket must be positive"));
-        }
-        let mut d = AudioDecoder::open(path, None)?;
-        let channels = d.info().channels();
-        let sample_rate = d.info().sample_rate;
-        let mut data = Vec::new();
-        let mut cur = vec![[f32::INFINITY, f32::NEG_INFINITY]; channels];
-        let mut filled = 0u64;
-        let mut frames = 0u64;
-        let mut buf = vec![Vec::new(); channels];
-        loop {
-            for c in &mut buf {
-                c.clear();
-            }
-            let n = d.read(&mut buf, 1 << 15)?;
-            if n == 0 {
-                break;
-            }
-            for i in 0..n {
-                for (e, c) in cur.iter_mut().zip(&buf) {
-                    e[0] = e[0].min(c[i]);
-                    e[1] = e[1].max(c[i]);
-                }
-                filled += 1;
-                if filled == samples_per_bucket {
-                    data.extend_from_slice(&cur);
-                    cur.iter_mut()
-                        .for_each(|e| *e = [f32::INFINITY, f32::NEG_INFINITY]);
-                    filled = 0;
-                }
-            }
-            frames += n as u64;
-        }
-        if filled > 0 {
-            data.extend_from_slice(&cur);
-        }
-        let mut levels = vec![Level {
-            samples_per_bucket,
-            data,
-        }];
-        while levels.last().unwrap().data.len() / channels.max(1) > 64 {
-            let next = levels.last().unwrap().reduce(channels, 4);
-            levels.push(next);
-        }
-        Ok(Waveform {
-            sample_rate,
-            channels,
-            frames,
-            levels,
-        })
-    }
-}
-
-impl Level {
-    fn reduce(&self, channels: usize, factor: usize) -> Level {
-        let buckets = self.data.len() / channels.max(1);
-        let mut data = Vec::with_capacity(buckets.div_ceil(factor) * channels);
-        for start in (0..buckets).step_by(factor) {
-            for c in 0..channels {
-                let mut e = [f32::INFINITY, f32::NEG_INFINITY];
-                for b in start..(start + factor).min(buckets) {
-                    let v = self.data[b * channels + c];
-                    e[0] = e[0].min(v[0]);
-                    e[1] = e[1].max(v[1]);
-                }
-                data.push(e);
-            }
-        }
-        Level {
-            samples_per_bucket: self.samples_per_bucket * factor as u64,
-            data,
-        }
     }
 }

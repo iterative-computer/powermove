@@ -6,9 +6,7 @@
 //! does, and clips to the codable range: clipping happens only at output, so
 //! superwhites and sub-blacks survive everything before it.
 
-use pm_protocol::color::{
-    MatrixCoefficients, Range, SampleAlignment, normalization, ycbcr_codable_range,
-};
+use pm_protocol::color::{MatrixCoefficients, Range, SampleAlignment, normalization};
 
 /// Luma coefficients of a Y′CbCr matrix.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -116,7 +114,12 @@ impl Quantizer {
     /// 9): 8-bit 1..254, 10-bit 4..1019, 12-bit 16..4079; other depths the
     /// full code range.
     pub fn codable(&self) -> (u32, u32) {
-        ycbcr_codable_range(self.bits).unwrap_or((0, crate::transfer::code_max(self.bits)))
+        match self.bits {
+            8 => (1, 254),
+            10 => (4, 1019),
+            12 => (16, 4079),
+            _ => (0, crate::transfer::code_max(self.bits)),
+        }
     }
 
     /// The unrounded luma code of Y′.
@@ -150,12 +153,14 @@ impl Quantizer {
 
     /// Y′ of a luma code.
     pub fn luma_value(&self, code: u32) -> f64 {
-        self.norm().luma(f64::from(code))
+        let n = self.norm();
+        (f64::from(code) - n.luma_offset) / n.luma_scale
     }
 
     /// Cb or Cr of a chroma code.
     pub fn chroma_value(&self, code: u32) -> f64 {
-        self.norm().chroma(f64::from(code))
+        let n = self.norm();
+        (f64::from(code) - n.chroma_offset) / n.chroma_scale
     }
 }
 

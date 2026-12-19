@@ -265,24 +265,6 @@ pub fn log_space(logs: &[u8]) -> Option<(Transfer, Primaries)> {
     }
 }
 
-/// Reads tags from FFmpeg's codec parameters and the MOV `colr` and `logs`
-/// atoms, then applies section 9 ("Per-source interpretation"):
-///
-/// * untagged matrix, primaries, transfer and range follow [`video_reading`],
-///   the table the source monitor, composition and export share;
-/// * MJPEG, `yuvj`, and RGB codecs are full range;
-/// * untagged chroma siting is left (type 0);
-/// * BT.709, BT.601, BT.2020 SDR, and sRGB transfers read as display encoding E.
-pub fn interpret(
-    info: &CodecInfo,
-    colr: Option<&[u8]>,
-    logs: Option<&[u8]>,
-    side: &SideData,
-    alpha: Option<AlphaMode>,
-) -> ColorInfo {
-    interpret_with_camera_log(info, colr, logs, side, alpha, None)
-}
-
 pub(crate) fn interpret_with_camera_log(
     info: &CodecInfo,
     colr: Option<&[u8]>,
@@ -765,11 +747,12 @@ mod interpret_tests {
                 (256, 144, [2, 2, 1], Bt709),
                 (1920, 1080, [2, 2, 2], Bt709),
             ] {
-                let c = interpret(
+                let c = interpret_with_camera_log(
                     &info(codec, w, h, tags),
                     None,
                     None,
                     &SideData::default(),
+                    None,
                     None,
                 );
                 let table = video_reading(&c.tagged, w as u32, h as u32);
@@ -803,7 +786,7 @@ mod interpret_tests {
             let codec = info("hevc", 1920, 1080, [9, tag, 9]);
             assert_eq!(
                 interpret_with_camera_log(&codec, None, None, &SideData::default(), None, log),
-                interpret(&codec, None, None, &SideData::default(), None)
+                interpret_with_camera_log(&codec, None, None, &SideData::default(), None, None)
             );
         }
     }
@@ -826,7 +809,7 @@ mod electron_tests {
         info.color_primaries = tags[0] as _;
         info.color_trc = tags[1] as _;
         info.color_space = tags[2] as _;
-        interpret(&info, None, None, &SideData::default(), None)
+        interpret_with_camera_log(&info, None, None, &SideData::default(), None, None)
     }
 
     #[test]

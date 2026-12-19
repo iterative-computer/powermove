@@ -69,14 +69,6 @@ impl ClockCore {
         }
     }
 
-    pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    pub fn last(&self) -> Option<&ClockSample> {
-        self.last.as_ref()
-    }
-
     /// The device presents the first frame of a buffer at host time
     /// `presented_us` and it plays `heard`. Returns a sample to publish when
     /// the line changed or is due for a refresh.
@@ -171,8 +163,6 @@ fn newer(old: Option<ClockSample>, sample: &ClockSample) -> bool {
 #[derive(Default)]
 pub struct ClockSlot {
     latest: Mutex<Option<ClockSample>>,
-    /// Bumped on every store.
-    version: AtomicU64,
 }
 
 impl ClockSlot {
@@ -183,7 +173,6 @@ impl ClockSlot {
             Ok(mut g) => {
                 if newer(*g, &sample) {
                     *g = Some(sample);
-                    self.version.fetch_add(1, Ordering::Release);
                 }
                 true
             }
@@ -196,16 +185,11 @@ impl ClockSlot {
         let mut g = self.latest.lock().unwrap_or_else(|e| e.into_inner());
         if newer(*g, &sample) {
             *g = Some(sample);
-            self.version.fetch_add(1, Ordering::Release);
         }
     }
 
     pub fn latest(&self) -> Option<ClockSample> {
         *self.latest.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub fn version(&self) -> u64 {
-        self.version.load(Ordering::Acquire)
     }
 }
 

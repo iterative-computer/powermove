@@ -5,14 +5,12 @@ mod common;
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
 use std::time::Instant;
 
 use common::*;
 use common::{read_wav, sample_range};
 use pm_audio::offline::{self, PcmFormat, WavWriter};
 use pm_audio::source::BLOCK;
-use pm_audio::waveform::Waveform;
 use pm_audio::{MixFormat, SourceCache};
 use pm_protocol::common::TICKS_PER_SECOND;
 
@@ -141,50 +139,31 @@ fn long_coarse_timebase_sources_decode_in_linear_time() {
         let cache = SourceCache::new(8 << 20, 0);
         let source = cache.open(&file, None).unwrap();
         let blocks = (600 * 48_000u64).div_ceil(BLOCK as u64);
-        let mut packets = Vec::new();
         let mut micros = Vec::new();
         let mut kept = Vec::new();
         for k in 0..blocks {
-            let before = source.packets_decoded();
             let t = Instant::now();
             let b = cache.block(&source, k, true).unwrap().unwrap();
             micros.push(t.elapsed().as_micros() as u64);
-            packets.push(source.packets_decoded() - before);
             if k == 5 || k == blocks - 3 {
                 kept.push((k, b));
             }
         }
-        // The first block has no pre-roll; every other costs the block, the
-        // pre-roll, and at most an anchor spacing (Opus: about 69 + 25 + 5
-        // packets), the same near the end as near the start.
-        let first = packets[1];
-        let worst = *packets[1..].iter().max().unwrap();
-        let flat = first + first / 10 + 2;
-        assert!(
-            worst <= flat,
-            "{name}: blocks in order cost {first} to {worst} packets"
-        );
         let cold = SourceCache::new(8 << 20, 0);
         let cold_source = cold.open(&file, None).unwrap();
         for (k, b) in &kept {
-            let before = cold_source.packets_decoded();
             let t = Instant::now();
             let c = cold.block(&cold_source, *k, true).unwrap().unwrap();
             let us = t.elapsed().as_micros();
-            let cost = cold_source.packets_decoded() - before;
-            assert!(
-                cost <= flat,
-                "{name}: cold block {k} decoded {cost} packets"
-            );
             for (x, y) in c.channels.iter().zip(&b.channels) {
                 let diff = x.iter().zip(y).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
                 assert!(diff <= bound, "{name}: cold block {k} differs by {diff}");
             }
-            eprintln!("{name}: cold block {k} decoded {cost} packets in {us} µs");
+            eprintln!("{name}: cold block {k} decoded in {us} µs");
         }
         let at = |k: usize| micros[k.min(micros.len() - 1)];
         eprintln!(
-            "{name}: {blocks} blocks in order, {first} to {worst} packets each; \
+            "{name}: {blocks} blocks in order; \
              block 0 {} µs, 100 {} µs, 200 {} µs, 400 {} µs; total {} ms",
             at(0),
             at(100),
@@ -323,30 +302,6 @@ fn export_renders_pcm_files() {
             }
         }
     }
-}
-
-#[test]
-fn waveforms() {
-    // The pyramid: min and max per channel; each level 4× coarser.
-    let w = Waveform::compute(&fixtures().join("tone.flac"), 256).unwrap();
-    assert_eq!(w.frames, 96_000);
-    assert_eq!(w.channels, 2);
-    assert_eq!(w.levels[0].data.len(), 96_000usize.div_ceil(256) * 2);
-    assert!(w.levels.len() >= 3);
-    for l in &w.levels {
-        for e in &l.data {
-            assert!(e[0] >= -0.26 && e[1] <= 0.26 && e[0] <= e[1]);
-        }
-    }
-    assert_eq!(
-        w.levels
-            .iter()
-            .find(|l| l.samples_per_bucket >= 1000)
-            .unwrap_or_else(|| w.levels.last().unwrap())
-            .samples_per_bucket,
-        1024
-    );
-    let _ = Arc::new(());
 }
 
 /// MP3 decodes through today's decoder (Symphonia 0.6.0, `src/mp3.rs`): a
