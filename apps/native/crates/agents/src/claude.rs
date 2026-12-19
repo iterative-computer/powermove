@@ -1,6 +1,6 @@
 //! Claude's stream-json and stdio control protocol. One client per CLI run.
 use crate::{
-    Access, Effects, Event, RunResult,
+    Effects, Event, RunResult,
     approvals::{Approvals, Authority, question_card},
     codex::clip,
     continuation_guard::{self, ToolEffect, TurnGuardInput},
@@ -699,113 +699,10 @@ fn respond(id: &str, response: Value, e: &mut Effects) {
     e.outgoing.push(json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}}));
 }
 
-/// Documented native CLI flags only. MCP configuration is passed as JSON,
-/// never via a shell. The caller supplies the same isolated runtime home.
-pub struct Options {
-    pub authority: Authority,
-    pub schema: Value,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub session: Option<String>,
-    pub mcp: Value,
-    pub extensions: Option<String>,
-    pub instructions: String,
-    pub project_tools: Vec<String>,
-    pub editor_tools: Vec<String>,
-}
-impl Options {
-    pub fn argv(&self) -> Result<Vec<String>, String> {
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|s| !crate::valid_id(s, 200) || s.starts_with(['-', '_']))
-        {
-            return Err("Invalid Claude session id".into());
-        }
-        let mut args = vec![
-            "--print".into(),
-            "--input-format".into(),
-            "stream-json".into(),
-            "--output-format".into(),
-            "stream-json".into(),
-            "--permission-prompt-tool".into(),
-            "stdio".into(),
-            "--include-partial-messages".into(),
-            "--verbose".into(),
-            "--mcp-config".into(),
-            self.mcp.to_string(),
-            "--json-schema".into(),
-            self.schema.to_string(),
-        ];
-        if let Some(m) = &self.model {
-            args.extend(["--model".into(), m.clone()]);
-        }
-        if let Some(m) = &self.effort {
-            args.extend(["--effort".into(), m.clone()]);
-        }
-        if self.authority.access == Access::Editor {
-            args.push("--no-session-persistence".into());
-        }
-        if let Some(s) = &self.session {
-            args.extend(["--resume".into(), s.clone()]);
-        }
-        if self.authority.computer_allowed() {
-            args.extend([
-                "--dangerously-skip-permissions".into(),
-                "--tools".into(),
-                "default".into(),
-            ]);
-        } else {
-            let editor = self.authority.access == Access::Editor;
-            let mut sandbox = json!({"enabled":true,"autoAllowBashIfSandboxed":!editor,"allowUnsandboxedCommands":!editor,"failIfUnavailable":true});
-            if !editor {
-                sandbox["network"] = json!({"allowedDomains":["*"],"allowLocalBinding":true});
-            }
-            let base = if editor {
-                "Read,Glob,Grep,Skill,Agent,Task"
-            } else {
-                "Read,Glob,Grep,WebSearch,WebFetch,Skill,Agent,Task"
-            };
-            let mut allowed = vec![base.to_string()];
-            allowed.extend(if editor {
-                self.editor_tools.clone()
-            } else {
-                self.project_tools.clone()
-            });
-            args.extend([
-                "--permission-mode".into(),
-                if editor {
-                    "default".into()
-                } else if self.authority.approval == crate::ApprovalMode::Auto {
-                    "auto".into()
-                } else {
-                    "acceptEdits".into()
-                },
-                "--settings".into(),
-                json!({"sandbox":sandbox}).to_string(),
-                "--tools".into(),
-                "default".into(),
-                "--allowedTools".into(),
-                allowed.join(","),
-            ]);
-            if editor {
-                args.extend([
-                    "--disallowedTools".into(),
-                    "Bash,Monitor,PowerShell,Write,Edit,NotebookEdit".into(),
-                ]);
-            }
-        }
-        if let Some(dir) = &self.extensions {
-            args.extend(["--add-dir".into(), dir.clone()]);
-        }
-        args.extend(["--system-prompt".into(), self.instructions.clone()]);
-        Ok(args)
-    }
-}
-
 #[cfg(test)]
 mod steering_tests {
     use super::*;
+    use crate::Access;
     fn client() -> Client {
         Client::new(
             "run".into(),

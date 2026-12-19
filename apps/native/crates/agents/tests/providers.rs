@@ -337,12 +337,12 @@ fn chatgpt_sign_in_is_codexs_own_file_login_and_signed_out_from_it() {
     // 2. Codex's own file login (0600) in Powermove's Codex home.
     let auth = codex_item(&f).expect("Codex's login");
     assert_eq!(auth["tokens"]["account_id"], "acct-fake-1");
-    let file = codex_auth::codex_home(env).join("auth.json");
+    let file = env.profile.join("codex-runtime").join("auth.json");
     assert_eq!(
         std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    let config = std::fs::read_to_string(codex_auth::codex_home(env).join("config.toml")).unwrap();
+    let config = std::fs::read_to_string(env.profile.join("codex-runtime").join("config.toml")).unwrap();
     assert!(
         config.contains("cli_auth_credentials_store = \"file\""),
         "{config}"
@@ -519,7 +519,7 @@ fn read_store(f: &Fakes) -> String {
 /// The fake Codex's own login, looked at by the test (Powermove never reads
 /// it): `auth.json` in Powermove's Codex home.
 fn codex_item(f: &Fakes) -> Option<Value> {
-    let file = codex_auth::codex_home(&f.env).join("auth.json");
+    let file = f.env.profile.join("codex-runtime").join("auth.json");
     serde_json::from_slice(&std::fs::read(file).ok()?).ok()
 }
 fn signed_in(f: &Fakes) -> Arc<Accounts> {
@@ -613,7 +613,7 @@ fn with_the_switch_on_the_owners_codex_login_is_never_opened_or_used() {
     let logs = ["fake-backends.log", "fake-codex.log"]
         .map(|name| std::fs::read_to_string(env.profile.join(name)).unwrap_or_default())
         .join("\n");
-    let runtime = every_file(&codex_auth::codex_home(env));
+    let runtime = every_file(&env.profile.join("codex-runtime"));
     for sentinel in sentinels {
         assert!(
             !read_store(&f).contains(sentinel),
@@ -639,7 +639,7 @@ fn with_the_switch_on_the_owners_codex_login_is_never_opened_or_used() {
 fn a_login_an_earlier_build_parked_comes_back_and_the_store_is_codexs_file() {
     let _serial = serial();
     let f = fakes(3600);
-    let home = codex_auth::codex_home(&f.env);
+    let home = f.env.profile.join("codex-runtime");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(
         home.join("config.toml"),
@@ -841,7 +841,7 @@ fn switch_off_reads_no_provider_credentials_and_keeps_todays_codex_store() {
     );
     assert!(accounts.anthropic().masked.is_none());
     assert!(!vars.contains_key("CODEX_REFRESH_TOKEN_URL_OVERRIDE"));
-    let config = std::fs::read_to_string(codex_auth::codex_home(&env).join("config.toml")).unwrap();
+    let config = std::fs::read_to_string(env.profile.join("codex-runtime").join("config.toml")).unwrap();
     assert!(
         config.contains("cli_auth_credentials_store = \"file\""),
         "{config}"

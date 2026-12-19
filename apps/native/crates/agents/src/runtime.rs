@@ -230,18 +230,8 @@ fn digest_file(file: &Path) -> io::Result<String> {
 }
 /// A pin includes the exact npm SRI from the reviewed dependency lock. Neither
 /// a mutable dist-tag nor a registry-supplied replacement checksum grants trust.
-pub fn install(
-    root: &Path,
-    app_version: &str,
-    pin: &Pin,
-    registry: &mut impl Registry,
-    probe: &mut impl Probe,
-) -> io::Result<PathBuf> {
-    install_with(root, app_version, pin, registry, probe, &mut |_| true)
-}
-/// `install`, telling `progress` where it stands; `progress` returning false
-/// stops it with `cancelled()` and nothing installed. A checksum mismatch is
-/// `InvalidData`; a network failure `NotConnected`.
+/// `progress` returning false stops it with `cancelled()` and nothing installed.
+/// A checksum mismatch is `InvalidData`; a network failure `NotConnected`.
 pub fn install_with(
     root: &Path,
     app_version: &str,
@@ -374,16 +364,6 @@ pub fn install_with(
         &serde_json::to_vec(&installed)?,
     )?;
     Ok(binary)
-}
-/// Read only the managed versions tree. No caller-provided OAuth directory.
-pub fn candidate(root: &Path, provider: Runtime, app_version: &str) -> io::Result<Option<PathBuf>> {
-    let Some((installed, bin)) = resolve_installed(root, provider)? else {
-        return Ok(None);
-    };
-    if installed.app_version != app_version {
-        return Ok(None);
-    }
-    Ok(Some(bin))
 }
 /// The active managed runtime, whichever app version or pin installed it. An
 /// update that changes the pin (or the app's version) still finds the one a
@@ -596,19 +576,6 @@ fn extract(archive: &Path, target: &Path, pin: &Pin) -> io::Result<()> {
         return Err(error("Runtime tarball lacks native executable"));
     }
     Ok(())
-}
-pub fn newer(candidate: &str, current: &str) -> bool {
-    fn parts(s: &str) -> Vec<u64> {
-        let mut p = s
-            .split(|c: char| !c.is_ascii_digit())
-            .filter(|s| !s.is_empty())
-            .take(3)
-            .map(|s| s.parse().unwrap_or(0))
-            .collect::<Vec<_>>();
-        p.resize(3, 0);
-        p
-    }
-    parts(candidate) > parts(current)
 }
 
 /// Checksums come from reviewed, versioned public npm packages, never from
