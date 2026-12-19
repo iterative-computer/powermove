@@ -3185,7 +3185,7 @@ mod stamp_frame_tests {
         let path = dir.join("a.png");
         std::fs::write(&path, b"one").unwrap();
         let first = stamp(&path).unwrap();
-        let scope = pm_perf::Scope::begin();
+        let before = pm_perf::snapshot();
         {
             let _frame = StampFrame::begin();
             assert_eq!(stamp(&path), Some(first));
@@ -3199,7 +3199,7 @@ mod stamp_frame_tests {
             }
             assert_eq!(stamp(&path), Some(first));
         }
-        assert_eq!(scope.finish().get(pm_perf::Counter::FileStats), 1);
+        assert_eq!(pm_perf::snapshot().since(&before).get(pm_perf::Counter::FileStats), 1);
         // The next frame, and any read outside a frame, look again.
         let _frame = StampFrame::begin();
         assert_eq!(stamp(&path).map(|s| s.0), Some(5));

@@ -81,35 +81,6 @@ fn stress_enabled() -> bool {
     std::env::var_os("PM_AUDIO_PLAYBACK_STRESS").is_some()
 }
 
-fn native_dsp_diagnostics_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let enabled = std::env::var_os("PM_STRETCH_DSP_DIAGNOSTICS").is_some();
-        if enabled {
-            pm_stretch::enable_dsp_diagnostics();
-        }
-        enabled
-    })
-}
-
-fn log_native_dsp_diagnostics(label: &str) {
-    if native_dsp_diagnostics_enabled() {
-        let Some(rows) = pm_stretch::dsp_diagnostic_snapshot() else {
-            eprintln!("{label}: native DSP snapshot unavailable");
-            return;
-        };
-        eprintln!(
-            "{label}: native DSP diagnostic enabled; process-global maxima since enable, not per trial; regions={:?}",
-            pm_stretch::DSP_DIAGNOSTIC_REGIONS,
-        );
-        for (entry, row) in pm_stretch::DSP_DIAGNOSTIC_ENTRIES.iter().zip(rows) {
-            eprintln!(
-                "{label}: native DSP entry={entry} processGlobalSinceEnableNs max(ns,localStepMarker)={row:?}",
-            );
-        }
-    }
-}
-
 fn ticks(s: f64) -> Ticks {
     Ticks::new((s * TICKS_PER_SECOND as f64).round() as i64).unwrap()
 }
@@ -238,7 +209,6 @@ fn setup_doc(
     device_channels: usize,
     ppm: f64,
 ) -> (Playback, SimDevice, Rig) {
-    native_dsp_diagnostics_enabled();
     let mut rig = Rig::new(media);
     rig.cache = SourceCache::new(64 << 20, 2);
     if stress_enabled() {
@@ -684,7 +654,6 @@ fn automation_steps_from_the_play_start() {
 #[test]
 fn an_offline_only_clip_keeps_the_clock_fed() {
     let _device_owner = isolated_device_owner();
-    native_dsp_diagnostics_enabled();
     let cache = SourceCache::new(16 << 20, 2);
     let (mut playback, side) = Playback::start_headless(
         MixFormat::stereo(SR),
@@ -1483,7 +1452,6 @@ fn time_mapped_playback(loaded: bool) {
                 .as_ref()
                 .map(|t| &t.scheduling_max_dsp_unit_by_role_phase_ns[1]),
         );
-        log_native_dsp_diagnostics(name);
         assert_eq!(stats.starved_renders, 0, "{name}: starved renders");
         assert_eq!(stats.underruns, 0, "{name}: device ring underruns");
         assert_eq!(
@@ -3899,7 +3867,6 @@ fn assert_sixteen_voice_edit_starts(cold: bool, distinct: bool) {
 
 /// `deadline`: also hold the first buffer to one device buffer after Play.
 fn assert_sixteen_voice_starts(cold: bool, distinct: bool, deadline: bool) {
-    native_dsp_diagnostics_enabled();
     let _load = stress_enabled().then(CpuContention::start);
     let dir = temp_dir(match (cold, distinct) {
         (true, false) => "a8-cold-start",
@@ -4238,7 +4205,6 @@ fn assert_sixteen_voice_starts(cold: bool, distinct: bool, deadline: bool) {
             proof.scheduling_max_dsp_unit_by_role_phase_ns[0],
             proof.scheduling_max_dsp_unit_by_role_phase_ns[1],
         );
-        log_native_dsp_diagnostics(&format!("A8 cold={cold} distinct={distinct} trial={trial}"));
     }
     playback.command(TransportCommand::Pause).unwrap();
     #[cfg(target_os = "macos")]

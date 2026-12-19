@@ -1793,11 +1793,11 @@ mod tests {
             let span = Span::definition(DefinitionKind::Effect, "acme.dots", "l1", None, false);
             let queries = timer.begin(span);
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            let scope = pm_perf::Scope::begin();
+            let before = pm_perf::snapshot();
             let (b, e) = queries.unwrap_or((0, 1));
             timer.mark(&gpu.device, &mut encoder, &view, b);
             timer.mark(&gpu.device, &mut encoder, &view, e);
-            passes.push(scope.finish().get(pm_perf::Counter::ComputePasses));
+            passes.push(pm_perf::snapshot().since(&before).get(pm_perf::Counter::ComputePasses));
             watchdog.finish(&mut encoder, timer);
             gpu.queue.submit([encoder.finish()]);
             watchdog.submitted(&gpu.queue);

@@ -46,29 +46,6 @@ pub enum Primaries {
     Unspecified,
 }
 
-impl Primaries {
-    pub const fn h273(self) -> u8 {
-        match self {
-            Primaries::Bt709 => 1,
-            Primaries::Bt601_625 => 5,
-            Primaries::Bt601_525 => 6,
-            Primaries::Bt2020 => 9,
-            Primaries::DisplayP3 => 12,
-            Primaries::Bt470M => 4,
-            Primaries::GenericFilm => 8,
-            Primaries::DciP3 => 11,
-            Primaries::Ebu3213 => 22,
-            Primaries::SGamut3
-            | Primaries::SGamut3Cine
-            | Primaries::VGamut
-            | Primaries::AwgGen3
-            | Primaries::AwgGen4
-            | Primaries::AppleWideGamut
-            | Primaries::Unspecified => 2,
-        }
-    }
-}
-
 /// How code values map to light.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -174,17 +151,6 @@ pub enum ChromaSiting {
 }
 
 impl ChromaSiting {
-    pub const fn h273(self) -> u8 {
-        match self {
-            ChromaSiting::Left => 0,
-            ChromaSiting::Center => 1,
-            ChromaSiting::TopLeft => 2,
-            ChromaSiting::Top => 3,
-            ChromaSiting::BottomLeft => 4,
-            ChromaSiting::Bottom => 5,
-        }
-    }
-
     /// Whether chroma samples are horizontally co-sited with luma samples.
     /// Co-sited samples are kept exact by upsampling and by point decimation
     /// in the encoder-input shader.
@@ -230,29 +196,6 @@ pub struct ColorDescription {
     pub alpha: AlphaMode,
     /// Code value bit depth of the stored samples (8, 10, 12, 16, or 32 for float).
     pub bit_depth: u8,
-}
-
-impl ColorDescription {
-    /// The Standard reading of an sRGB still or a full-range RGB frame.
-    pub const SRGB_RGBA8: Self = Self {
-        primaries: Primaries::Bt709,
-        transfer: Transfer::DisplayE,
-        matrix: MatrixCoefficients::Identity,
-        range: Range::Full,
-        subsampling: Subsampling::S444,
-        siting: ChromaSiting::Center,
-        alpha: AlphaMode::Straight,
-        bit_depth: 8,
-    };
-
-    /// Whether reading this source into the working space is the identity:
-    /// BT.709 primaries and E transfer in Standard color. Premultiplied
-    /// identity sources are used as they are; others unpremultiply first.
-    pub fn input_is_identity(&self, working: WorkingEncoding) -> bool {
-        working == WorkingEncoding::Standard
-            && self.primaries == Primaries::Bt709
-            && self.transfer == Transfer::DisplayE
-    }
 }
 
 /// The encoding of intermediates (section 8).
@@ -573,17 +516,6 @@ pub fn may_unpremultiply(alpha: f64) -> bool {
     alpha >= UNPREMULTIPLY_ALPHA_FLOOR
 }
 
-/// The codable range Y′CbCr outputs clip to (section 9), inclusive.
-/// Superwhites and sub-blacks survive the pipeline and clip only here.
-pub const fn ycbcr_codable_range(bit_depth: u8) -> Option<(u32, u32)> {
-    match bit_depth {
-        8 => Some((1, 254)),
-        10 => Some((4, 1019)),
-        12 => Some((16, 4079)),
-        _ => None,
-    }
-}
-
 /// Offsets and scales that normalize integer code values to Y′ in 0..1 and
 /// Cb, Cr in −0.5..0.5 (section 13, normalization).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -593,16 +525,6 @@ pub struct Normalization {
     pub luma_scale: f64,
     pub chroma_offset: f64,
     pub chroma_scale: f64,
-}
-
-impl Normalization {
-    pub fn luma(&self, code: f64) -> f64 {
-        (code - self.luma_offset) / self.luma_scale
-    }
-
-    pub fn chroma(&self, code: f64) -> f64 {
-        (code - self.chroma_offset) / self.chroma_scale
-    }
 }
 
 /// How sample bits sit in their container word.
@@ -717,8 +639,8 @@ mod tests {
         let x420 = normalization(10, SampleAlignment::MsbIn16, Range::Limited);
         for c in [64.0, 512.0, 940.0, 1019.0] {
             let v = c * 64.0;
-            assert!(close(x420.luma(v), (c - 64.0) / 876.0, 1e-12));
-            assert!(close(x420.chroma(v), (c - 512.0) / 896.0, 1e-12));
+            assert!(close((v - x420.luma_offset) / x420.luma_scale, (c - 64.0) / 876.0, 1e-12));
+            assert!(close((v - x420.chroma_offset) / x420.chroma_scale, (c - 512.0) / 896.0, 1e-12));
         }
         // y416: Y' = (v − 4096) / 56064, C = (v − 32768) / 57344.
         let y416 = normalization(16, SampleAlignment::Full16, Range::Limited);
@@ -733,28 +655,12 @@ mod tests {
         let lsb8 = normalization(8, SampleAlignment::Lsb, Range::Limited);
         assert_eq!((lsb8.luma_offset, lsb8.luma_scale), (16.0, 219.0));
         let full8 = normalization(8, SampleAlignment::Lsb, Range::Full);
-        assert_eq!(full8.luma(255.0), 1.0);
-        assert_eq!(full8.chroma(128.0), 0.0);
+        assert_eq!((255.0 - full8.luma_offset) / full8.luma_scale, 1.0);
+        assert_eq!((128.0 - full8.chroma_offset) / full8.chroma_scale, 0.0);
     }
 
     #[test]
-    fn codable_ranges() {
-        assert_eq!(ycbcr_codable_range(8), Some((1, 254)));
-        assert_eq!(ycbcr_codable_range(10), Some((4, 1019)));
-        assert_eq!(ycbcr_codable_range(12), Some((16, 4079)));
-        assert_eq!(ycbcr_codable_range(16), None);
-    }
-
-    #[test]
-    fn identity_input_rule() {
-        let srgb = ColorDescription::SRGB_RGBA8;
-        assert!(srgb.input_is_identity(WorkingEncoding::Standard));
-        assert!(!srgb.input_is_identity(WorkingEncoding::LinearLight));
-        let bt1886 = ColorDescription {
-            transfer: Transfer::Bt1886,
-            ..srgb
-        };
-        assert!(!bt1886.input_is_identity(WorkingEncoding::Standard));
+    fn unpremultiply_alpha_floor() {
         assert!(may_unpremultiply(1.0 / 4096.0));
         assert!(!may_unpremultiply(0.0));
     }

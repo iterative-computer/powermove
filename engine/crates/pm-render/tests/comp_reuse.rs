@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use pm_model::Document;
 use pm_model::json::parse;
-use pm_perf::{Counter, Scope};
+use pm_perf::Counter;
 use pm_protocol::color::Precision;
 use pm_protocol::common::{Size, TICKS_PER_SECOND, Ticks};
 use pm_render::{AssetResolver, RenderRequest, Renderer};
@@ -72,11 +72,11 @@ fn frame(
     request: &RenderRequest,
 ) -> (Vec<f32>, u64) {
     let time = Ticks::new((seconds * TICKS_PER_SECOND as f64).round() as i64).unwrap();
-    let scope = Scope::begin();
+    let before = pm_perf::snapshot();
     let rendered = r
         .render(doc, "C", time, request, &NoMedia)
         .expect("renders");
-    let passes = scope.finish().get(Counter::RenderPasses);
+    let passes = pm_perf::snapshot().since(&before).get(Counter::RenderPasses);
     (r.read_rgba(&rendered).expect("reads"), passes)
 }
 

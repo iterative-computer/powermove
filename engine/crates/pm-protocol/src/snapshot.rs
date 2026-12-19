@@ -51,16 +51,6 @@ pub enum CompatFormat {
     Png,
 }
 
-impl CompatFormat {
-    pub const fn bytes_per_pixel(self) -> u64 {
-        match self {
-            CompatFormat::Rgba8Premultiplied | CompatFormat::Rgba8Straight => 4,
-            CompatFormat::Rgba16fPremultiplied => 8,
-            CompatFormat::Png => 0,
-        }
-    }
-}
-
 /// What produced compatibility pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
