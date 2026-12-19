@@ -2123,7 +2123,7 @@ impl Renderer {
             label: Some("studio post"),
             entries: &[uniform(0), storage(1, true), storage(2, true), storage(3, true), storage(4, true), storage(5, false), storage(6, false), storage(7, true), storage(8, true), storage(9, false), storage(10, true)],
         });
-        let resampling = rt_ok.then(|| resampling::Resampling::new(&device, width, height));
+        let resampling = rt_ok.then(|| resampling::Resampling::new(&device));
         let aov_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("studio aov"), entries: &[storage(0, false)] });
         let rt = rt_ok.then(|| {
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
