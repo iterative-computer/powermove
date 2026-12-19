@@ -352,6 +352,8 @@ pub(super) struct ZeroCopyOidn {
     smooth_dof_aux_h: wgpu::ComputePipeline,
     smooth_dof_aux_v: wgpu::ComputePipeline,
     prepare_layout: wgpu::BindGroupLayout,
+    /// refine.wgsl: `measure`, `mark`.
+    refine: [wgpu::ComputePipeline; 2],
     prepare_params: wgpu::Buffer,
     pack_layout: wgpu::BindGroupLayout,
     pack_params: wgpu::Buffer,
@@ -537,6 +539,20 @@ impl ZeroCopyOidn {
             compilation_options: Default::default(),
             cache: None,
         });
+        let refine_module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("refine"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/refine.wgsl").into()),
+        });
+        let refine = ["measure", "mark"].map(|entry| {
+            r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("refine"),
+                layout: Some(&prepare_pl),
+                module: &refine_module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        });
         let temporal_layout = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("oidn temporal layout"),
             entries: &[
@@ -651,6 +667,7 @@ impl ZeroCopyOidn {
             smooth_dof_aux_h,
             smooth_dof_aux_v,
             prepare_layout,
+            refine,
             prepare_params,
             pack_layout,
             pack_params,
@@ -1141,6 +1158,69 @@ impl Renderer {
         }
     }
 
+    /// Give the pixels the denoiser cannot settle by itself more samples. See
+    /// refine.wgsl. Costs next to nothing where a frame is already clean.
+    fn refine_native(&mut self) {
+        let Some((bounces, clamp, mapped)) = self.refine_noted.take() else { return };
+        let (w, h) = (self.width, self.height);
+        let zc = self.oidn_zc.as_ref().unwrap();
+        let params = AdaptivePrepare {
+            dims: [w, h, 16, 0],
+            backdrop: [0.; 4],
+            exposure: [0.012, 0.020, 0., 0.],
+        };
+        self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
+        let output = zc.output.as_ref().unwrap();
+        let groups = [(output, &self.accum), (&self.accum, output)].map(|(target, source)| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("refine"),
+                layout: &zc.prepare_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: target.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: source.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.gbuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: self.ebuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: self.aov.as_entire_binding() },
+                ],
+            })
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        // One invocation a tile, then one a pixel.
+        for ((pipeline, group), step) in zc.refine.iter().zip(&groups).zip([64, 8]) {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(step), h.div_ceil(step), 1);
+        }
+        self.queue.submit([enc.finish()]);
+
+        let cycles = std::mem::replace(&mut self.instant_cycles, true);
+        let live = std::mem::replace(&mut self.live, false);
+        let kernel = self.prepare_trace(3, self.uses_photons(false), bounces);
+        self.frame = self.frame.wrapping_add(1);
+        let mut p = self.trace_params(&kernel, 1, bounces, clamp, false, mapped);
+        p.ambient[3] = -2.;
+        self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
+        let group = self.trace_group().clone();
+        // Draw on the reservoirs of the first look, and leave them as the history
+        // of the next frame: these only cover the marked tiles.
+        let reservoirs = kernel.uses_reservoirs().then(|| {
+            let held = self.resampling.as_ref().unwrap().history();
+            let available = self.timings.gi_history_available;
+            let transport = super::resampling::IndirectTransport { bounces, clamp, photons: mapped };
+            let group = self.reservoir_group(3, kernel.di, kernel.gi, transport);
+            self.resampling.as_mut().unwrap().set_history(held);
+            self.timings.gi_history_available = available;
+            group
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.encode_trace(&mut enc, &kernel, &group, reservoirs.as_ref());
+        self.queue.submit([enc.finish()]);
+        self.instant_cycles = cycles;
+        self.live = live;
+    }
+
     /// `before`: prepare the filter's input. Otherwise finish its output.
     fn encode_export_temporal(&mut self, w: u32, h: u32, before: bool) {
         let camera = [self.base.cam_pos, self.base.cam_fwd, self.base.cam_right, self.base.cam_up];
@@ -1358,6 +1438,7 @@ impl Renderer {
             self.live = false;
             self.instant_neural = false;
             self.instant_cycles = true;
+            self.note_doubt = self.refine;
             self.trace_impl(sample_scale.max(1), bounces, true, 64, 0, 0, &stop, ic_timings || cancelled.is_some(), None);
             let ms = t_trace.elapsed().as_secs_f64() * 1000.0;
             self.live = prev_live;
@@ -1392,6 +1473,7 @@ impl Renderer {
         self.oidn_zc.as_mut().unwrap().ensure_bound(
             w, h, q_int, use_guides, &self.device, &self.queue, &self.oidn_mtl,
         )?;
+        self.refine_native();
 
         let t_guides = Instant::now();
         if use_adaptive {
@@ -1770,6 +1852,7 @@ fn native_planes_survive_resize_and_texture_output_without_changing_raw_samples(
     r.resampled_gi = false;
     r.resampled_lighting = false;
     r.caustics_enabled = false;
+    r.refine = false;
     let render = |r: &mut Renderer| r.render_instant_cycles(1, 4, Quality::High).unwrap().0;
     r.instant_cycles = true;
     r.trace(1, 4, true, 64);

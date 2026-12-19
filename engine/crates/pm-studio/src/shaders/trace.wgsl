@@ -5660,6 +5660,9 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   let h = P.dims.y;
   if (gid.x >= w || gid.y >= h) { return; }
   let idx = gid.y * w + gid.x;
+  // A second look at the pixels refine.wgsl marked in the first one.
+  let refine = select(0u, u32(accum[idx].w * 0.25), mode() == 3u && P.ambient.w < -1.5);
+  if (mode() == 3u && P.ambient.w < -1.5 && refine == 0u) { return; }
   if(!skip_convergence_check && mode()==0u && P.counts.z==0u && world_on()){
     let settings=world_row(5u);let a=accum[idx];
     // A filling photon grid is a correlated estimator: a quiet early pixel
@@ -5724,6 +5727,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   var receiver_count = 0.;
   var receiver_sum = vec3f(0.);
   var footprint = vec4f(0.);
+  var footprint_light = 0.;
   var first_sample = 0u;
   if (mode() == 0u && P.counts.z == 0u) { first_sample = u32(accum[idx].w); }
   hit_aniso = false;
@@ -5865,6 +5869,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
           }
         }
       }
+      if (refine > 0u) { total_samples = select(refine, 16u, opaque_native); }
       albedo_sum += sample_albedo;
       normal_sum += sample_normal;
     }
@@ -5909,7 +5914,9 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       mixed=mixed || smp.object!=first_object;
     }
     if (mode() == 3u && opaque_native && i < 16u) {
-      footprint += PIXEL_OFFSETS[i] * dot(smp.emit, vec3f(.2126, .7152, .0722));
+      let light = dot(smp.emit, vec3f(.2126, .7152, .0722));
+      footprint += PIXEL_OFFSETS[i] * light;
+      footprint_light += light;
     }
     em += smp.emit;
     // A fixed photon estimate divided by a different noisy light sum on
@@ -5964,13 +5971,18 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     // The native pass has no variance history. Reuse its plane for the
     // energy reaching each adjacent pixel, normalized by total emission.
     if (opaque_native && film_data()) {
-      let light = dot(em, vec3f(.2126, .7152, .0722));
+      let light = footprint_light;
       var transfer = vec4f(0.);
-      if (light > 1e-8 && total_samples <= 16u) { transfer = footprint / light; }
+      if (light > 1e-8 && (total_samples <= 16u || refine > 0u)) { transfer = footprint / light; }
       ebuf[w*h+idx] = transfer;
     }
-    let prev_steps = select(P.ambient.w, 0.0, P.counts.z == 1u);
-    let blend = 1.0 / (prev_steps + 1.0);
+    var prev_steps = select(P.ambient.w, 0.0, P.counts.z == 1u);
+    var blend = 1.0 / (prev_steps + 1.0);
+    if (refine > 0u) {
+      accum[idx].w -= 4. * f32(refine);
+      prev_steps = 1.;
+      blend = n / (n + 6.);
+    }
     let cur_ebuf = vec4f(em * inv_n * P.env_zenith.w, select(coverage, 1., P.backdrop.w >= 0.5));
     var cur_accum: vec4f;
     if (separate_receiver()) {
@@ -5991,6 +6003,14 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     // distance for export history (oidn-temporal.wgsl). OIDN reads RGB only.
     let cur_alb = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), select(-1.0, nd.w, object != 0u));
     let cur_nrm = vec4f(safe_normalize(normal_sum), mean_blur_px);
+    if (P.counts.z == 1u && P.ambient.w < -.5) {
+      // How far this pixel may still be from its answer, as the eye sees it.
+      let mean = dot(rad + em, vec3f(0.2126, 0.7152, 0.0722)) * inv_n;
+      let spread = sqrt(max(l2 * inv_n - mean * mean, 0.) / max(n - 1., 1.)) * P.env_zenith.w;
+      let seen = mean * P.env_zenith.w;
+      let doubt = 0.45 * spread / (pow(seen + 0.02, 0.55) * (1. + seen));
+      cur_accum.w += 4. * floor(min(doubt, 1.) * 255.);
+    }
     if (prev_steps > 0.0) {
       ebuf[idx] = mix(ebuf[idx], cur_ebuf, blend);
       accum[idx] = mix(accum[idx], cur_accum, blend);

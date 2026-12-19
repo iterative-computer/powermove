@@ -88,6 +88,12 @@ impl FinalQuality {
                 || (self.max_samples >= 256 && self.noise_threshold <= 0.03))
     }
 
+    /// How many times Production's sampling an authored ceiling asks of a video
+    /// frame, whose fixed passes do not count samples one by one.
+    pub fn video_passes(&self) -> u32 {
+        if self.custom { (self.max_samples / 128).clamp(1, 16) } else { 1 }
+    }
+
     pub fn validate(self) -> Result<Self, String> {
         if self.min_samples == 0
             || self.min_samples > self.max_samples

@@ -924,3 +924,76 @@ fn native_glow_in_haze_and_wax_matches_the_reference() {
     s.world.atmosphere.distance = 20.;
     native_matches_reference(&s, &[("haze", [4, 60], [2, 14], 0.4)]);
 }
+
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+fn boxed(center: Vec3, h: Vec3) -> mesh::Mesh {
+    let mut m = mesh::Mesh::default();
+    for (n, u, v) in [
+        (v3(1., 0., 0.), v3(0., 0., -1.), Vec3::Y),
+        (v3(-1., 0., 0.), v3(0., 0., 1.), Vec3::Y),
+        (Vec3::Y, v3(1., 0., 0.), v3(0., 0., -1.)),
+        (-Vec3::Y, v3(1., 0., 0.), v3(0., 0., 1.)),
+        (v3(0., 0., 1.), v3(1., 0., 0.), Vec3::Y),
+        (v3(0., 0., -1.), v3(-1., 0., 0.), Vec3::Y),
+    ] {
+        let at = m.positions.len() as u32;
+        for (a, b) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
+            let p = n + u * a + v * b;
+            m.positions.push(center + v3(p.x * h.x, p.y * h.y, p.z * h.z));
+            m.normals.push(n);
+            m.uvs.push([(a + 1.) / 2., (b + 1.) / 2.]);
+        }
+        m.indices.extend([[at, at + 1, at + 2], [at, at + 2, at + 3]]);
+    }
+    m
+}
+
+/// Light strips beside a polished floor, which the filter alone leaves ragged.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn second_look_steadies_thin_lights_and_leaves_clean_frames_alone() {
+    let mut strips = Scene {
+        camera: Camera::lens(v3(0.3, 1.3, 5.), v3(0., 1.1, -6.), 28., 0.),
+        ..base_scene()
+    };
+    let add = |s: &mut Scene, mesh, material| {
+        s.materials.push(material);
+        s.objects.push(Object { mesh, material: s.materials.len() - 1 });
+    };
+    add(&mut strips, boxed(v3(0., -0.05, -2.), v3(1.6, 0.05, 8.)), Material::dielectric(Vec3::splat(0.08), 0.08));
+    add(&mut strips, boxed(v3(0., 1.35, -10.), v3(1.6, 1.4, 0.05)), Material::dielectric(Vec3::splat(0.3), 0.6));
+    for i in 0..5 {
+        let mut strip = Material::dielectric(Vec3::ZERO, 0.5);
+        strip.emission = v3(6., 14., 22.);
+        add(&mut strips, boxed(v3(-1.58, 1.35, 3. - 2. * i as f32), v3(0.01, 1.2, 0.02)), strip);
+    }
+    let mut matte = base_scene();
+    matte.environment = (Vec3::splat(0.6), Vec3::splat(0.6));
+    add(&mut matte, boxed(Vec3::ZERO, v3(4., 4., 0.1)), Material::dielectric(Vec3::splat(0.5), 0.9));
+
+    let mut r = Renderer::new(320, 180).expect("GPU required");
+    let mut frames = |s: &Scene, refine: bool, scale: u32| -> Option<Vec<Vec<u8>>> {
+        r.refine = refine;
+        (0..6).map(|seed| {
+            r.set_time_seed(seed);
+            r.set_scene(s, &s.prepare());
+            r.uses_hardware_rt().then(|| r.render_instant_cycles(scale, 6, pm_studio::oidn::Quality::Balanced).unwrap().0)
+        }).collect()
+    };
+    // Mean level, and how much one seed differs from the next.
+    let judge = |f: &[Vec<u8>]| {
+        let n = (f[0].len() * f.len()) as f64;
+        let mean = f.iter().flatten().map(|&v| f64::from(v)).sum::<f64>() / n;
+        let noise = f.windows(2).flat_map(|w| w[0].iter().zip(&w[1])).map(|(&a, &b)| f64::from(a.abs_diff(b))).sum::<f64>()
+            / (n * (f.len() - 1) as f64 / f.len() as f64);
+        (mean, noise)
+    };
+    let Some(once) = frames(&strips, false, 1) else { return };
+    let twice = frames(&strips, true, 1).unwrap();
+    let long = frames(&strips, true, 64).unwrap();
+    let (once, twice, long) = (judge(&once), judge(&twice), judge(&long));
+    eprintln!("once {once:?} twice {twice:?} long {long:?}");
+    assert!(twice.1 < 0.85 * once.1, "noise {} then {}", once.1, twice.1);
+    assert!((twice.0 - long.0).abs() < (once.0 - long.0).abs() + 0.15, "level {} and {}, long {}", once.0, twice.0, long.0);
+    assert!(frames(&matte, false, 1) == frames(&matte, true, 1), "a clean frame changed");
+}

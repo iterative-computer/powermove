@@ -74,6 +74,16 @@ pub(super) struct Resampling {
 }
 
 impl Resampling {
+    /// What reservoir_group() changes about the stored indirect light, for a
+    /// trace that only fills in part of a frame.
+    pub(super) fn history(&self) -> (bool, u32, Option<IndirectTransport>) {
+        (self.gi_valid, self.gi_phase, self.gi_transport)
+    }
+
+    pub(super) fn set_history(&mut self, held: (bool, u32, Option<IndirectTransport>)) {
+        (self.gi_valid, self.gi_phase, self.gi_transport) = held;
+    }
+
     fn make_buffers(device: &wgpu::Device, size: u64) -> [wgpu::Buffer; 2] {
         ["reservoir a", "reservoir b"].map(|label| {
             device.create_buffer(&wgpu::BufferDescriptor {

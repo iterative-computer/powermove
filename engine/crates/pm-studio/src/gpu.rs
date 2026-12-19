@@ -1979,6 +1979,13 @@ pub struct Renderer {
     /// Instant Cycles mode (opts.x == 3): native-res adaptive R2 QMC trace +
     /// inline multi-sample AA guides fed into zero-copy Metal GPU OIDN.
     pub instant_cycles: bool,
+    /// Trace noisy detail in native frames twice. See refine.wgsl.
+    pub refine: bool,
+    /// The next native trace leaves each pixel's uncertainty in the film.
+    note_doubt: bool,
+    /// Bounces, clamp and caustic map of the native trace that did, for
+    /// refine_native() to continue.
+    refine_noted: Option<(u32, u32, bool)>,
     readback: wgpu::Buffer,
     f32_readback: std::cell::RefCell<Option<(u64, wgpu::Buffer)>>,
     scene_caps: u32,
@@ -2333,6 +2340,9 @@ impl Renderer {
             previous_instance_worlds: Vec::new(),
             instant_neural: false,
             instant_cycles: false,
+            refine: std::env::var_os("STUDIO_NO_REFINE").is_none(),
+            note_doubt: false,
+            refine_noted: None,
             readback: buf("readback", 64, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             f32_readback: std::cell::RefCell::new(None),
             scene_caps: 0,
@@ -5111,6 +5121,8 @@ impl Renderer {
         let min_samples = min_samples.max(self.adaptive_floor);
         let film_reset = std::mem::take(&mut self.film_reset);
         let reset = reset || film_reset;
+        self.refine_noted = None;
+        let note_doubt = std::mem::take(&mut self.note_doubt);
         self.timings = Default::default();
         self.refresh_shadow_masks();
         let (w, h) = (self.width, self.height);
@@ -5232,7 +5244,13 @@ impl Renderer {
                     3 => {
                         let s = self.native_steps as f32;
                         self.native_steps += 1;
-                        s
+                        // See refine.wgsl. Longer traces were asked for as they are.
+                        if note_doubt && reset && spp <= 4 && use_rt {
+                            self.refine_noted = Some((bounces, clamp, mapped));
+                            -1.
+                        } else {
+                            s
+                        }
                     }
                     _ => 0.,
                 };

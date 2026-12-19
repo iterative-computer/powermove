@@ -1467,6 +1467,7 @@ impl StudioService {
             } else {
                 features.native_scale(q.max_samples)
             };
+            let scale = if sequence_export { scale * q.video_passes() } else { scale };
             let adaptive_cfg = if cancellable_preview {
                 // Interactive Full Quality viewer stays responsive & cancellable
                 // while climbing up to the authored sample ceiling (capped at 1024 spp).
@@ -1713,6 +1714,7 @@ impl StudioService {
                         let target = 4u32.min(ceiling);
                         state.lighting_samples(instant_spp).max(target)
                     }
+                    .saturating_mul(q.video_passes())
                 }
             } else {
                 instant_spp
