@@ -35,43 +35,37 @@ mod scatter;
 /// Bounded strong cache for parsed Studio 3D models & converted meshes owned
 /// by an active `Engine` session so document edits / camera moves don't re-read
 /// and re-parse multi-megabyte `.glb` files from disk, and background prewarm
-/// can populate them before the playhead enters a 3D section. Cleared when the
-/// project closes (`Engine::release_project_memory_inner`).
+/// can populate them before the playhead enters a 3D section. The engine starts
+/// a new one when it lets a project go.
 #[derive(Clone, Default)]
 pub struct StudioResourceCache {
     inner: Arc<Mutex<StudioResourceCacheInner>>,
 }
+/// A file as it was read: path, length and modification time.
+type FileStamp = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+
 #[derive(Default)]
 struct StudioResourceCacheInner {
     resources: Vec<(
-        (std::path::PathBuf, u64, Option<std::time::SystemTime>),
+        FileStamp,
         Arc<pm_scene3d::render::Resource>,
     )>,
     environments: Vec<(
-        (std::path::PathBuf, u64, Option<std::time::SystemTime>),
+        FileStamp,
         Arc<pm_studio3d_engine::environment::EnvironmentMap>,
     )>,
     meshes: Vec<Arc<Mesh>>,
     images: Vec<Arc<Vec<u8>>>,
-    warming: std::collections::HashSet<(std::path::PathBuf, u64, Option<std::time::SystemTime>)>,
+    warming: std::collections::HashSet<FileStamp>,
 }
 impl StudioResourceCache {
-    pub fn clear(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.resources.clear();
-            inner.environments.clear();
-            inner.meshes.clear();
-            inner.images.clear();
-            inner.warming.clear();
-        }
-    }
-    fn file_stamp(path: &std::path::Path) -> Option<(std::path::PathBuf, u64, Option<std::time::SystemTime>)> {
+    fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
         let meta = std::fs::metadata(path).ok()?;
         Some((path.to_path_buf(), meta.len(), meta.modified().ok()))
     }
     fn get_environment(
         &self,
-        stamp: &(std::path::PathBuf, u64, Option<std::time::SystemTime>),
+        stamp: &FileStamp,
     ) -> Option<Arc<pm_studio3d_engine::environment::EnvironmentMap>> {
         let inner = self.inner.lock().ok()?;
         inner
@@ -82,7 +76,7 @@ impl StudioResourceCache {
     }
     fn put_environment(
         &self,
-        stamp: (std::path::PathBuf, u64, Option<std::time::SystemTime>),
+        stamp: FileStamp,
         map: Arc<pm_studio3d_engine::environment::EnvironmentMap>,
     ) {
         if let Ok(mut inner) = self.inner.lock() {
@@ -90,21 +84,12 @@ impl StudioResourceCache {
                 inner.environments.remove(pos);
             }
             inner.environments.push((stamp, map));
-            while inner.environments.len() > 4
-                || inner
-                    .environments
-                    .iter()
-                    .map(|(_, m)| m.pixel_slice().len() * std::mem::size_of::<Vec3>())
-                    .sum::<usize>()
-                    > 32 * 1024 * 1024
-            {
-                inner.environments.remove(0);
-            }
+            trim_environments(&mut inner.environments);
         }
     }
     fn get_resource(
         &self,
-        stamp: &(std::path::PathBuf, u64, Option<std::time::SystemTime>),
+        stamp: &FileStamp,
     ) -> Option<Arc<pm_scene3d::render::Resource>> {
         let inner = self.inner.lock().ok()?;
         inner
@@ -115,7 +100,7 @@ impl StudioResourceCache {
     }
     fn put_resource(
         &self,
-        stamp: (std::path::PathBuf, u64, Option<std::time::SystemTime>),
+        stamp: FileStamp,
         resource: Arc<pm_scene3d::render::Resource>,
     ) {
         if let Ok(mut inner) = self.inner.lock() {
@@ -125,16 +110,6 @@ impl StudioResourceCache {
             inner.resources.push((stamp, resource));
             while inner.resources.len() > 32 {
                 inner.resources.remove(0);
-            }
-        }
-    }
-    fn retain_mesh(&self, mesh: Arc<Mesh>) {
-        if let Ok(mut inner) = self.inner.lock() {
-            if !inner.meshes.iter().any(|m| Arc::ptr_eq(m, &mesh)) {
-                inner.meshes.push(mesh);
-                while inner.meshes.len() > 512 {
-                    inner.meshes.remove(0);
-                }
             }
         }
     }
@@ -157,6 +132,19 @@ impl StudioResourceCache {
                 inner.images.remove(0);
             }
         }
+    }
+}
+
+/// Keep the last four environment maps, within 32 MB.
+fn trim_environments<K>(maps: &mut Vec<(K, Arc<pm_studio3d_engine::environment::EnvironmentMap>)>) {
+    while maps.len() > 4
+        || maps
+            .iter()
+            .map(|(_, m)| m.pixel_slice().len() * std::mem::size_of::<Vec3>())
+            .sum::<usize>()
+            > 32 * 1024 * 1024
+    {
+        maps.remove(0);
     }
 }
 
@@ -639,15 +627,7 @@ impl DocumentSource {
             cache.remove(index);
         }
         cache.push((id.into(), image.clone()));
-        while cache.len() > 4
-            || cache
-                .iter()
-                .map(|(_, m)| m.pixel_slice().len() * std::mem::size_of::<Vec3>())
-                .sum::<usize>()
-                > 32 * 1024 * 1024
-        {
-            cache.remove(0);
-        }
+        trim_environments(&mut cache);
         Ok((*image).clone())
     }
     fn mesh(&self, source: &Value) -> Result<Arc<Mesh>, String> {
@@ -834,7 +814,7 @@ impl DocumentSource {
         // time sample here would retain an entire animation in the document.
         if !deformed {
             if let Some(shared_resources) = &self.shared_resources {
-                shared_resources.retain_mesh(mesh.clone());
+                shared_resources.retain_warmed(vec![mesh.clone()], Vec::new());
             }
             meshes.insert(key, mesh.clone());
         }
@@ -1217,35 +1197,22 @@ impl SceneSource for DocumentSource {
                     .collect()
             })
             .unwrap_or_default();
-        if preload_assets.is_empty() {
+        std::thread::scope(|scope| {
+            for slice in preload_assets.chunks(preload_assets.len().div_ceil(4).max(1)) {
+                scope.spawn(move || {
+                    for &asset in slice {
+                        let _ = self.resource(asset);
+                    }
+                });
+            }
             environment::apply(
                 &r,
                 &mut scene,
                 &request.composition,
                 &mut failures,
                 &|source| self.environment_image(source),
-            )?;
-        } else {
-            let env_result = std::thread::scope(|scope| {
-                let workers = preload_assets.len().min(4);
-                let chunk = preload_assets.len().div_ceil(workers);
-                for slice in preload_assets.chunks(chunk) {
-                    scope.spawn(move || {
-                        for &asset in slice {
-                            let _ = self.resource(asset);
-                        }
-                    });
-                }
-                environment::apply(
-                    &r,
-                    &mut scene,
-                    &request.composition,
-                    &mut failures,
-                    &|source| self.environment_image(source),
-                )
-            });
-            env_result?;
-        }
+            )
+        })?;
         let mut materials: Vec<GpuMaterial> = vec![];
         let mut map_layers = vec![];
         let mut map_indices = HashMap::new();
