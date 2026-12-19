@@ -582,20 +582,20 @@ fn worker_exact_cache_and_revision_resize_retirement() {
     wait_frame(&v, v.stamp().unwrap());
     v.command(C::Seek {
         time: Ticks::from_whole_seconds(1),
-        mode: SeekMode::Scrub,
+        mode: SeekMode::Exact,
     })
     .unwrap();
     let first = wait_frame(&v, v.stamp().unwrap());
     assert!(!first.cache_hit);
     v.command(C::Seek {
         time: Ticks::ZERO,
-        mode: SeekMode::Scrub,
+        mode: SeekMode::Exact,
     })
     .unwrap();
     wait_frame(&v, v.stamp().unwrap());
     v.command(C::Seek {
         time: Ticks::from_whole_seconds(1),
-        mode: SeekMode::Scrub,
+        mode: SeekMode::Exact,
     })
     .unwrap();
     assert!(wait_frame(&v, v.stamp().unwrap()).cache_hit);
@@ -644,7 +644,7 @@ fn two_viewers_keep_each_others_cached_frames() {
     let seek = |v: &pm_engine_service::Viewer, seconds| {
         v.command(C::Seek {
             time: Ticks::from_whole_seconds(seconds),
-            mode: SeekMode::Scrub,
+            mode: SeekMode::Exact,
         })
         .unwrap();
         wait_frame(v, v.stamp().unwrap())
@@ -659,6 +659,16 @@ fn two_viewers_keep_each_others_cached_frames() {
             "the other viewer's frame cleared this one's cache"
         );
     }
+    // Each rests on its own settled picture, shown once: one of the other
+    // viewer's 3D tier was not recognised, and both settled for ever.
+    let start = Instant::now();
+    while [&a, &b].iter().any(|v| !v.status().frame.is_some_and(|f| f.settled)) {
+        assert!(start.elapsed() < Duration::from_secs(20), "the viewers never settled");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let rested = [&a, &b].map(|v| v.status().presented);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!([&a, &b].map(|v| v.status().presented), rested);
     a.retire();
     b.retire();
 }
