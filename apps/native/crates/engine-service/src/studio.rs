@@ -15,14 +15,16 @@ pub use pm_studio3d_engine::service::{
 pub use pm_studio3d_engine::status::{Failure, LightKind, Progress, RefineProgress, RefineStage};
 /// Called on the engine worker; must not perform UI work or wait for the worker.
 pub type RefineObserver = std::sync::Arc<dyn Fn(&SceneRequest, RefineProgress) -> bool + Send + Sync>;
-/// Interactive viewport preview cancellation probe: `None` for captures/exports,
-/// `Some(false)` while active, `Some(true)` once newer input supersedes the frame.
-/// Returns `Some((fast_preview, cancelled))` while rendering an interactive
-/// viewer frame: `fast_preview` is true for Auto/reduced interactive previews
-/// (false for Full Quality viewer frames), and `cancelled` is true once newer
-/// viewer input has superseded the in-flight frame. Returns `None` for offline
-/// exports and captures.
-pub type PreviewCancel = std::sync::Arc<dyn Fn() -> Option<(bool, bool)> + Send + Sync>;
+/// What a Studio render needs to know about the viewer frame it draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewerFrame {
+    /// An Auto or reduced preview. False for Full Quality.
+    pub fast: bool,
+    /// Newer viewer input has replaced this frame.
+    pub superseded: bool,
+}
+/// The viewer frame being drawn now, or `None` for captures and exports.
+pub type ViewerFrameProbe = std::sync::Arc<dyn Fn() -> Option<ViewerFrame> + Send + Sync>;
 
 mod views;
 pub use views::{Axis, Pane, ViewCamera, ViewCommand, Views};
@@ -330,7 +332,7 @@ impl ViewerSource {
         camera: ViewCamera,
         fonts: Option<&pm_render::text::host::RenderFonts>,
         observer: Option<RefineObserver>,
-        preview_cancel: Option<PreviewCancel>,
+        viewer_frame: Option<ViewerFrameProbe>,
         cache: StudioResourceCache,
     ) -> Result<Option<std::sync::Arc<Self>>, String> {
         if pm_eval::node::is_str(pm_eval::node::member(doc.root(), "render3d"), "electron") {
@@ -341,7 +343,7 @@ impl ViewerSource {
             .with_native_fonts(fonts)
             .with_camera_for(&request.composition, camera)
             .with_refine_observer(observer)
-            .with_preview_cancel(preview_cancel)
+            .with_viewer_frame(viewer_frame)
             .with_resource_cache(cache)
             .with_capture_definitions(renderer.definitions());
         let tier = preview_tier(&document, request, preview)?;

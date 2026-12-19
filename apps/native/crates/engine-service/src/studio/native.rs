@@ -174,7 +174,7 @@ fn remember_identity<K, V>(cache: &mut IdentityCache<K, V>, key: &Arc<K>, value:
 
 pub struct DocumentSource {
     refine_observer: Option<super::RefineObserver>,
-    preview_cancel: Option<super::PreviewCancel>,
+    viewer_frame: Option<super::ViewerFrameProbe>,
     shared_resources: Option<StudioResourceCache>,
     text: Mutex<pm_render::text::TextContext>,
     capture_id: u64,
@@ -249,7 +249,7 @@ impl DocumentSource {
         text.set_weight(pm_render::text::TextWeight::Exact);
         Self {
             refine_observer: None,
-            preview_cancel: None,
+            viewer_frame: None,
             shared_resources: None,
             capture_id: NEXT_CAPTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             capture_fonts: None,
@@ -293,8 +293,8 @@ impl DocumentSource {
         self.refine_observer = observer;
         self
     }
-    pub fn with_preview_cancel(mut self, cancel: Option<super::PreviewCancel>) -> Self {
-        self.preview_cancel = cancel;
+    pub fn with_viewer_frame(mut self, probe: Option<super::ViewerFrameProbe>) -> Self {
+        self.viewer_frame = probe;
         self
     }
     pub fn with_video_sequence(mut self, video_sequence: bool) -> Self {
@@ -982,13 +982,13 @@ impl SceneSource for DocumentSource {
         self.refine_observer.as_ref().is_none_or(|f| f(request,progress))
     }
     fn is_interactive_preview(&self) -> bool {
-        self.preview_cancel.as_ref().is_some_and(|f| matches!(f(), Some((true, _))))
+        self.viewer_frame.as_ref().and_then(|f| f()).is_some_and(|v| v.fast)
     }
     fn is_cancellable_preview(&self) -> bool {
-        self.preview_cancel.as_ref().is_some_and(|f| f().is_some())
+        self.viewer_frame.as_ref().and_then(|f| f()).is_some()
     }
     fn preview_cancelled(&self, _request: &SceneRequest) -> bool {
-        self.preview_cancel.as_ref().is_some_and(|f| matches!(f(), Some((_, true))))
+        self.viewer_frame.as_ref().and_then(|f| f()).is_some_and(|v| v.superseded)
     }
     fn is_video_sequence(&self) -> bool {
         self.video_sequence

@@ -3045,11 +3045,19 @@ impl Drop for LoopPool {
 fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc::Receiver<()>) {
     // A stable observer survives cached sources; its work identity changes per frame.
     let mut studio_render_id = 0u64;
-    let progress_work = Arc::new(Mutex::new(None::<(u64, Stamp, bool, bool)>));
+    /// Whose frame is being drawn. `viewer` is `None` for a capture, else
+    /// whether it is a fast preview.
+    #[derive(Clone, Copy)]
+    struct Drawing {
+        id: u64,
+        stamp: Stamp,
+        viewer: Option<bool>,
+    }
+    let progress_work = Arc::new(Mutex::new(None::<Drawing>));
     let progress_context = progress_work.clone();
     let weak = Arc::downgrade(&shared);
     engine.studio_progress = Some(Arc::new(move |_request, progress| {
-        let Some((id, stamp, _, _)) = *progress_context.lock().unwrap() else { return true; };
+        let Some(Drawing { id, stamp, .. }) = *progress_context.lock().unwrap() else { return true; };
         let Some(shared) = weak.upgrade() else { return false; };
         let mut state = shared.state.lock().unwrap();
         if state.stop || state.halted.is_some() { return false; }
@@ -3064,18 +3072,19 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
     }));
     let cancel_context = progress_work.clone();
     let cancel_weak = Arc::downgrade(&shared);
-    engine.studio_cancel = Some(Arc::new(move || {
-        let Some((id, stamp, can_cancel, fast_preview)) = *cancel_context.lock().unwrap() else { return None; };
-        if !can_cancel {
-            return None;
-        }
-        let Some(shared) = cancel_weak.upgrade() else { return Some((fast_preview, true)); };
-        let state = shared.state.lock().unwrap();
-        if state.stop || state.halted.is_some() {
-            return Some((fast_preview, true));
-        }
-        let Some(v) = state.views.get(&id) else { return Some((fast_preview, true)); };
-        Some((fast_preview, v.stamp != stamp || !v.commands.is_empty()))
+    engine.studio_viewer_frame = Some(Arc::new(move || {
+        let Drawing { id, stamp, viewer } = (*cancel_context.lock().unwrap())?;
+        let fast = viewer?;
+        let superseded = cancel_weak.upgrade().is_none_or(|shared| {
+            let state = shared.state.lock().unwrap();
+            state.stop
+                || state.halted.is_some()
+                || state
+                    .views
+                    .get(&id)
+                    .is_none_or(|v| v.stamp != stamp || !v.commands.is_empty())
+        });
+        Some(studio::ViewerFrame { fast, superseded })
     }));
     engine.set_waker(Some(shared.wake.clone()));
     engine.disk = Some(shared.disk.clone());
@@ -4724,7 +4733,11 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // Whose frame a 3D refinement's progress and preview cancellation belong to.
             // Full Quality viewer frames stay cancellable if the user moves, but run
             // the full native adaptive Metal OIDN path instead of fast MetalFX preview.
-            *progress_work.lock().unwrap() = Some((id, stamp, !capture, !capture && !look.studio_full_quality));
+            *progress_work.lock().unwrap() = Some(Drawing {
+                id,
+                stamp,
+                viewer: (!capture).then_some(!look.studio_full_quality),
+            });
             let result = if !drag_commit && interrupted() {
                 Err(pm_render::RenderError::Abandoned.into())
             } else {
