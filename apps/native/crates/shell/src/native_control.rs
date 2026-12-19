@@ -1778,7 +1778,8 @@ fn snapshot_bitmap_on_ground(
         pixels,
     )])))
 }
-pub fn snapshot_image(image: &NSImage) -> Option<std::sync::Arc<RenderImage>> {
+#[cfg(test)]
+fn snapshot_image(image: &NSImage) -> Option<std::sync::Arc<RenderImage>> {
     let data = image.TIFFRepresentation()?;
     let rep = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data)?;
     snapshot_bitmap(&rep)

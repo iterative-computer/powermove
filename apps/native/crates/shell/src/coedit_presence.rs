@@ -180,6 +180,7 @@ impl Content {
         let end = text_x + shown;
         Layout {
             width,
+            #[cfg(test)]
             text: self.text.clone(),
             text_x,
             natural,
@@ -212,6 +213,7 @@ impl Content {
 pub(super) struct Layout {
     pub(super) width: f64,
     /// The whole line: never shortened, only faded where it is cut.
+    #[cfg(test)]
     pub(super) text: String,
     pub(super) text_x: f64,
     /// The line's own width, and how much of it shows.

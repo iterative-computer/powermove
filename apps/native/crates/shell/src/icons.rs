@@ -224,7 +224,6 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "square.stack.3d.up" | "square.stack.3d.down.right" => g(pierre!("Layers")),
         // Agent provider marks in the composer model picker.
         "provider.openai" => g(drawn!("provider-openai")),
-        "provider.claude" => g(drawn!("provider-claude")),
         // Onboarding's community links, monochrome.
         "brand.discord" => g(pierre!("BrandDiscord")),
         "brand.github" => g(pierre!("BrandGithub")),
