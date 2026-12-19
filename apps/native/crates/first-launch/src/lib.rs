@@ -9,7 +9,6 @@ mod extension_import;
 pub mod extension_transfer;
 pub mod later;
 pub mod preview;
-pub use extension_transfer::import_extensions;
 pub mod report;
 pub mod secrets;
 pub mod store_preparation;

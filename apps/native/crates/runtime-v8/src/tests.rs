@@ -1126,7 +1126,7 @@ fn builtin_panels_get_a_higher_heap_ceiling() {
     let f = fixture_with(|config| config.watchdog.prompt = Duration::from_secs(2));
     let timeline = f
         .pool
-        .builtin_panel_realm("timeline", Arc::new(|| {}))
+        .shared_builtin_panel_realm("timeline", Arc::new(|| {}))
         .unwrap();
     eval(&timeline, "1");
     assert_eq!(f.admission.used(), 16 * 1024 * 1024);

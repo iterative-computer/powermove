@@ -439,17 +439,3 @@ pub fn run(
     disk::atomic(&private.join("last-result.json"), &result)?;
     Ok(result)
 }
-
-/// Maintenance wrapper: copies only. Startup UI should call `run` with the app's
-/// isolated compiler/activation validator to get actual load-failure reasons.
-pub fn import_extensions(config: &Config) -> Result<State> {
-    run(
-        config,
-        |_| {},
-        |_, _| Ok("Copied; runtime activation has not been checked".into()),
-    )?;
-    state(
-        &config.native_profile.canonicalize()?,
-        &config.electron_profile.canonicalize()?,
-    )
-}

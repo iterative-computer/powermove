@@ -1,59 +1,8 @@
 //! Layer relations and cross-panel service requests, addressed only by id.
-use crate::view::{object, text};
+use crate::view::text;
 use crate::{Inspector, InspectorError, PropertyId, ServiceIntent};
-use pm_model::Value;
 
 impl Inspector {
-    fn parenting_layers(&self, layer: &str) -> Result<Vec<String>, InspectorError> {
-        self.layer_node(layer)?;
-        let ids = if self.published.selection.contains(layer) {
-            self.published.selection.layers().to_vec()
-        } else {
-            vec![layer.into()]
-        };
-        Ok(ids
-            .into_iter()
-            .filter(|id| self.layer(id).is_ok_and(|l| text(&l, "type") != "audio"))
-            .collect())
-    }
-    /// The layers `layer` (with the selection it belongs to) can be parented
-    /// to: no audio, none of the children, no cycle. Read from the layer list
-    /// itself; no layer is copied to read its type.
-    pub fn parent_candidates(&mut self, layer: &str) -> Result<Vec<String>, InspectorError> {
-        let children = self.parenting_layers(layer)?;
-        let root = self
-            .published
-            .snapshot
-            .root()
-            .ok_or(InspectorError::InvalidInput)?;
-        let locs = children
-            .iter()
-            .map(|child| {
-                pm_kernel::model::find_layer(root, child)
-                    .ok_or_else(|| InspectorError::MissingLayer(child.clone()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let layers = pm_kernel::model::list_layers(root, None);
-        let mut out = Vec::new();
-        'candidates: for info in layers {
-            if info.kind == "audio" || children.contains(&info.id) {
-                continue;
-            }
-            for loc in &locs {
-                if relation_at(
-                    &mut self.mirror,
-                    loc,
-                    "wouldCycle",
-                    "parent",
-                    info.id.clone().into(),
-                )? {
-                    continue 'candidates;
-                }
-            }
-            out.push(info.id);
-        }
-        Ok(out)
-    }
     /// A layer's name without copying the layer (a pop-up's current row).
     pub fn layer_name(&self, id: &str) -> Option<String> {
         let name = self.layer_node(id).ok()?.get("name")?;
@@ -104,26 +53,4 @@ impl Inspector {
             .map(|p| (PropertyId::new(layer, format!("{effect}.{}", p.key)), p))
             .collect())
     }
-}
-
-/// A kernel relation question about the layer at `loc` (resolved once by the
-/// caller, not once per candidate).
-fn relation_at(
-    mirror: &mut pm_kernel::QueryMirror,
-    loc: &pm_kernel::model::LayerLoc,
-    op: &str,
-    key: &str,
-    value: Value,
-) -> Result<bool, InspectorError> {
-    let mut request = object([
-        ("op", op.into()),
-        ("layer", (loc.index as f64).into()),
-        ("comp", loc.comp_id.clone().unwrap_or_default().into()),
-    ]);
-    request.as_object_mut().expect("object").insert(key, value);
-    mirror
-        .queries()
-        .query(&request)?
-        .as_bool()
-        .ok_or(InspectorError::InvalidInput)
 }

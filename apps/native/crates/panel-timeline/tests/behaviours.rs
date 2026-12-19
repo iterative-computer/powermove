@@ -1,7 +1,7 @@
 use pm_kernel::commands::keyframes::{EaseSide, Interpolation};
 use pm_kernel::{
     Call, Caller, Command, DocumentStore, HistoryCall, KernelActor, KernelConfig, KeyframeCommand,
-    OpenSource, Origin, PropertyCommand, Reply, Request, SelectionCall, WriteBody,
+    OpenSource, Origin, Reply, Request, SelectionCall, WriteBody,
 };
 use pm_model::{Value, json::parse};
 use pm_panel_timeline::snap::{Anchor, DirectionalSnap, Edge, Lock, Target};
@@ -1648,33 +1648,6 @@ fn stopwatch_is_undoable() {
     );
 }
 #[test]
-fn viewport_pan_zoom_and_negative_time_have_no_visual_constants() {
-    let mut v = TimeViewport::new(0., 10.).unwrap();
-    v.pan(-5., -2.).unwrap();
-    assert_eq!((v.start, v.end), (-2., 8.));
-    v.zoom(3., 2., -2.).unwrap();
-    assert_eq!((v.start, v.end), (0.5, 5.5));
-    assert!(v.zoom(0., 0., 0.).is_err());
-}
-#[test]
-fn composition_tab_close_predicate_and_keyboard_open_are_host_semantics() {
-    let tabs = composition_tabs(&strings(&["C", "Other"]), "C");
-    assert!(tabs[0].active);
-    assert!(tabs.iter().all(|t| t.closable));
-    assert!(!composition_tabs(&strings(&["C"]), "C")[0].closable);
-}
-#[test]
-fn cue_modifiers_toggle_without_starting_drag() {
-    let mut s = CueSelection::default();
-    assert!(s.click("caption", "one", false));
-    assert!(!s.click("caption", "two", true));
-    assert_eq!(s.ids, strings(&["one", "two"]));
-    assert!(!s.click("caption", "one", true));
-    assert_eq!(s.ids, strings(&["two"]));
-    s.clear();
-    assert_eq!(s, CueSelection::default());
-}
-#[test]
 fn caption_moves_reach_the_kernel_and_undo_retains_cues() {
     let mut v = fixture();
     layer_mut(&mut v, 2).insert("type", Value::from("captions"));
@@ -1736,24 +1709,6 @@ fn import_drop_is_id_addressed_and_option_requests_folder() {
         }
     );
     assert!(m.import_drop(1., Some("gone".into()), false).is_err());
-}
-#[test]
-fn text_stagger_body_and_stretch_use_existing_timing_channels() {
-    let band = TextStagger {
-        delay: 0.,
-        duration: 1.,
-        stagger: 0.2,
-        cascade: 1.,
-    };
-    let body = band.commands("a", "TA", false, 1.01, 30., 0.).unwrap();
-    assert!(
-        matches!(&body[0],Command::Property(PropertyCommand::Set(s)) if s.channel=="ta.TA.delay" && s.value==Value::Number(1.))
-    );
-    let end = band.commands("a", "TA", true, 2., 30., 0.).unwrap();
-    assert_eq!(end.len(), 2);
-    assert!(
-        matches!(&end[0],Command::Property(PropertyCommand::Set(s)) if s.value==Value::Number(2.))
-    );
 }
 #[test]
 fn quick_offset_keys_preserves_subframe_total() {

@@ -1037,17 +1037,6 @@ fn axis_materialization_and_keyframe_are_one_undo() {
     );
 }
 #[test]
-fn parent_candidates_exclude_self_and_descendants_but_include_groups() {
-    let mut f = Fixture::new();
-    f.select(&["a"]);
-    let options = f.model.parent_candidates("a").unwrap();
-    assert!(!options.contains(&"a".into()));
-    assert!(options.contains(&"g".into()));
-    f.set(layer("b", "parent"), "a");
-    let options = f.model.parent_candidates("a").unwrap();
-    assert!(!options.contains(&"b".into()));
-}
-#[test]
 fn matte_source_changes_are_undoable() {
     let mut f = Fixture::new();
     f.set(layer("a", "matteSource"), "b");

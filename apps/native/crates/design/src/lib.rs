@@ -1526,15 +1526,6 @@ impl Tokens {
         *self = next;
         Ok(())
     }
-    /// Panel edge as (colour, alpha): a `text` hairline, or the solid
-    /// `separator` at `metrics.border` under Increase Contrast.
-    pub fn edge(&self) -> (u32, f32) {
-        if self.accessibility.increase_contrast {
-            (self.colors.separator, 1.)
-        } else {
-            (self.colors.text, self.translucency.edge)
-        }
-    }
     /// The veil over the timeline's tracks outside the work area, as
     /// (colour, alpha): the canvas's second step, so strips there fade
     /// toward the ground in either appearance. Names are painted over it.

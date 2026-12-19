@@ -1104,18 +1104,6 @@ impl RuntimePool {
         }
         self.start_realm(kind)
     }
-    /// Shipped panel code gets a larger ceiling on the same shared account,
-    /// while the host remounts the panel after a terminal memory failure.
-    #[cfg(test)]
-    pub(crate) fn builtin_panel_realm(
-        &self,
-        panel: &str,
-        wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<Realm> {
-        let mut limits = self.config.limits.clone();
-        limits.heap_bytes = crate::host::builtin_heap_bytes(panel);
-        self.start_realm_with(RealmKind::V4Extension(panel.into()), limits, Some(wake), None)
-    }
     /// Shipped built-in panels share a single V8 isolate per window, each with
     /// its own isolated `v8::Context` and native host state. Eliminates ~15 MB
     /// of V8 sandbox memory and 2 threads per built-in panel.
