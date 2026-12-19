@@ -229,10 +229,6 @@ impl ViewerDecode {
         self
     }
 
-    pub fn service(&self) -> &Arc<DecodeService> {
-        &self.service
-    }
-
     /// Changes whenever a worker finished a target (decoded or failed): a
     /// frame drawn with stand-ins can be drawn again.
     pub fn landed(&self) -> u64 {

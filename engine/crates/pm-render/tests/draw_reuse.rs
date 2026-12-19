@@ -391,7 +391,7 @@ fn edit(doc: &mut Document, rng: &mut Rng, paths: &Paths, serial: &mut u32) -> S
                 c.insert("h", Value::Number(600.0 + (rng.below(3) * 60) as f64));
             }
             let revision = doc.revision() + 1;
-            doc.resync(Some(v), revision);
+            doc.resync_node(Some(pm_model::Node::from_value(v, revision)), revision);
             "resync".into()
         }
         24 => {

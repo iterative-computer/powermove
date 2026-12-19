@@ -84,23 +84,4 @@ impl Extent {
             Err(CatalogError("source extent overflow".into()))
         }
     }
-    /// Temporal samples and brush hulls expand the domain even off-composition.
-    pub fn union(self, other: Self) -> Result<Self, CatalogError> {
-        if !self.valid() || !other.valid() {
-            return Err(CatalogError("invalid source extent".into()));
-        }
-        let x = self.x.min(other.x);
-        let y = self.y.min(other.y);
-        let out = Self {
-            x,
-            y,
-            width: (self.x + self.width).max(other.x + other.width) - x,
-            height: (self.y + self.height).max(other.y + other.height) - y,
-        };
-        if out.valid() {
-            Ok(out)
-        } else {
-            Err(CatalogError("source extent overflow".into()))
-        }
-    }
 }

@@ -190,15 +190,6 @@ impl AtomicOutput {
         &self.temp
     }
 
-    pub fn destination(&self) -> &Path {
-        &self.destination
-    }
-
-    /// Whether this output is a folder.
-    pub fn is_folder(&self) -> bool {
-        self.folder
-    }
-
     /// Moves the finished temporary file into place and returns the destination.
     pub fn commit(mut self) -> Result<PathBuf, Error> {
         if self.folder {
@@ -734,7 +725,7 @@ mod tests {
         let dir = scratch("folder");
         let dest = dir.join("Frames");
         let out = AtomicOutput::folder(&dest, Overwrite::Fail, Some(0o600)).unwrap();
-        assert!(out.is_folder() && out.temp_path().is_dir());
+        assert!(out.temp_path().is_dir());
         fs::write(out.temp_path().join("Frames_00000.png"), b"png").unwrap();
         fs::write(out.temp_path().join("Frames_00001.png"), b"png").unwrap();
         assert!(

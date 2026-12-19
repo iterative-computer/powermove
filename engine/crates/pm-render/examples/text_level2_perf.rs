@@ -40,12 +40,6 @@ fn main() {
         }
     }
 
-    impl Drop for Fonts {
-        fn drop(&mut self) {
-            eprintln!("renderer cache: {:?}", self.0.level2_cache_stats());
-        }
-    }
-
     fn ch(v: Value) -> Value {
         json!({ "v": v, "kf": [], "expr": null })
     }
@@ -238,7 +232,7 @@ fn main() {
                     "{}",
                     json!({"scenario":name,"phase":phase,"compat":index+1,
                     "queries":percentiles(&cpu[index]),"render_gpu":percentiles(&gpu[index]),
-                    "combined":percentiles(&combined[index]),"query_cache":format!("{:?}",measures[index].level2_cache_stats())})
+                    "combined":percentiles(&combined[index])})
                 );
             }
         }

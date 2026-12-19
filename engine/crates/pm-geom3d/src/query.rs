@@ -815,12 +815,6 @@ impl Scene {
         }
         Some(b)
     }
-
-    /// The camera-space depth of each object's origin (`compositionOrderedLayers`).
-    pub fn origin(&self, id: &str) -> Option<Vec3> {
-        let o = self.objects.iter().find(|o| o.id == id)?;
-        Some([o.world[12], o.world[13], o.world[14]])
-    }
 }
 
 /// A canvas rectangle.

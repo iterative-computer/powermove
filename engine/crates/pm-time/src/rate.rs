@@ -51,11 +51,6 @@ impl Rate {
         Rate::new(n, 1)
     }
 
-    /// The exact rational.
-    pub const fn rational(self) -> Rational {
-        self.0
-    }
-
     pub const fn num(self) -> i64 {
         self.0.num()
     }

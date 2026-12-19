@@ -212,13 +212,6 @@ impl FrameDither {
     }
 }
 
-/// Quantizes `value` (in output code units, unrounded) with the dither of
-/// pixel (`x`, `y`) in `channel` of `frame`: the offset is added before
-/// rounding half to even, so values already on the output grid stay on it.
-pub fn apply(value: f64, frame: u32, x: u32, y: u32, channel: u32) -> f64 {
-    (value + dither_offset(frame, x, y, channel)).round_ties_even()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,21 +337,5 @@ mod tests {
         // pcg_hash from Jarzynski and Olano, "Hash Functions for GPU Rendering" (2020).
         assert_eq!(hash_u32(0), 129_708_002);
         assert_eq!(hash_u32(1), 2_831_084_092);
-    }
-
-    #[test]
-    fn values_on_the_grid_stay_on_the_grid() {
-        for frame in 0..4 {
-            for x in 0..64 {
-                for code in [0.0, 1.0, 128.0, 1019.0] {
-                    assert_eq!(apply(code, frame, x, 7, 0), code);
-                }
-            }
-        }
-        // Between codes, the dither picks one of the two neighbors.
-        for x in 0..64 {
-            let v = apply(10.3, 0, x, 3, 2);
-            assert!(v == 10.0 || v == 11.0);
-        }
     }
 }

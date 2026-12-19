@@ -3,7 +3,7 @@ mod doc;
 
 use pm_eval::{Comp, Evaluator, Scope};
 use pm_model::patch::{Patch, PathPart};
-use pm_perf::{Counter, Scope as Counters};
+use pm_perf::Counter;
 use pm_protocol::{
     color::Precision,
     common::{Size, TICKS_PER_SECOND, Ticks},
@@ -54,23 +54,23 @@ fn heavy_scrub_visits_only_active_passes_and_keeps_static_group_draws() {
     renderer.set_draw_reuse(true);
     let assets = MapResolver::default();
     let request = playback();
-    let trace = Counters::begin();
+    let before = pm_perf::snapshot();
     let (first, failures) = renderer
         .plan(&document, "Ptest-root", ticks(1.0), &request, &assets)
         .unwrap();
     assert!(failures.is_empty());
     assert_eq!(first.draws.len(), 10);
-    assert_eq!(trace.finish().get(Counter::CompPasses), 11);
+    assert_eq!(pm_perf::snapshot().since(&before).get(Counter::CompPasses), 11);
     let (second, _) = renderer
         .plan(&document, "Ptest-root", ticks(1.5), &request, &assets)
         .unwrap();
     assert_eq!(first, second);
-    let trace = Counters::begin();
+    let before = pm_perf::snapshot();
     let (third, _) = renderer
         .plan(&document, "Ptest-root", ticks(2.0), &request, &assets)
         .unwrap();
     assert_eq!(third, second);
-    assert_eq!(trace.finish().get(Counter::CompPasses), 1);
+    assert_eq!(pm_perf::snapshot().since(&before).get(Counter::CompPasses), 1);
     assert!(renderer.draw_reuse_stats().reused >= 10);
 
     for time in [2.0, 2.1] {
@@ -330,7 +330,7 @@ fn expired_boundary_in_a_3d_pass_keeps_its_order_without_building_a_group() {
     let mut renderer = Renderer::headless().unwrap();
     let mut settled = playback();
     settled.output_kind = OutputKind::Final;
-    let counters = Counters::begin();
+    let before = pm_perf::snapshot();
     let (plan, failures) = renderer
         .plan(
             &doc,
@@ -343,5 +343,5 @@ fn expired_boundary_in_a_3d_pass_keeps_its_order_without_building_a_group() {
     assert!(failures.is_empty());
     assert_eq!(plan.draws.len(), 1);
     assert_eq!(plan.draws[0].layer, "plane");
-    assert_eq!(counters.finish().get(Counter::CompPasses), 1);
+    assert_eq!(pm_perf::snapshot().since(&before).get(Counter::CompPasses), 1);
 }

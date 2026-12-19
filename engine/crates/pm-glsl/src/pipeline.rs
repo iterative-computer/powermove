@@ -96,16 +96,8 @@ pub enum FailureStage {
     Metal,
     /// Submission, readback, or device recovery failed.
     Draw,
-    /// Another guarded draw owns this device generation.
-    DrawBusy,
-    /// A submitted draw did not complete before its wall deadline.
-    DrawDeadline,
     /// The GPU reported device loss.
     DeviceLost,
-    /// Retiring or recreating a failed device did not complete successfully.
-    DeviceRecovery,
-    /// This unchanged source failed earlier and requires explicit host review.
-    DrawQuarantined,
     /// A stage panicked.
     Panic,
 }
@@ -128,11 +120,7 @@ impl FailureStage {
             FailureStage::CompilerResources => "compiler-resources",
             FailureStage::Metal => "metal",
             FailureStage::Draw => "draw",
-            FailureStage::DrawBusy => "draw-busy",
-            FailureStage::DrawDeadline => "draw-deadline",
             FailureStage::DeviceLost => "device-lost",
-            FailureStage::DeviceRecovery => "device-recovery",
-            FailureStage::DrawQuarantined => "draw-quarantined",
             FailureStage::Panic => "panic",
         }
     }

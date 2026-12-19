@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use pm_model::Document;
 use pm_model::canonical::{
-    COMP_FIELDS, canonical_path, canonical_project, normalize_compositions, realize_project,
+    COMP_FIELDS, canonical_path, canonical_project, realize_project,
 };
 use pm_model::hash::canonical_hash;
 use pm_model::json::{Value, parse, to_canonical_string};
@@ -91,17 +91,6 @@ fn project_forms_match_typescript() {
             hash_or_null(&realized),
             *entry.get("realized").unwrap(),
             "{name}: realized"
-        );
-        let mut counter = 0;
-        let mut normalized = project.clone();
-        normalize_compositions(&mut normalized, |prefix| {
-            counter += 1;
-            format!("{prefix}-test-{counter}")
-        });
-        assert_eq!(
-            hash_or_null(&normalized),
-            *entry.get("normalized").unwrap(),
-            "{name}: normalized"
         );
         // Well-formed projects round-trip exactly through the canonical form.
         if pm_model::canonical::open_comp_id(&project).is_some() {

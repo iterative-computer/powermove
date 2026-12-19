@@ -12,7 +12,7 @@
 //!   values directly to premultiplied outputs; otherwise unpremultiply,
 //!   transform, and write straight or re-premultiplied in the encoded domain.
 
-use pm_protocol::color::{AlphaMode, UNPREMULTIPLY_ALPHA_FLOOR, may_unpremultiply};
+use pm_protocol::color::{AlphaMode, may_unpremultiply};
 
 /// How a source's samples become premultiplied working values.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -108,9 +108,6 @@ pub fn transform_premultiplied(
     }
 }
 
-/// The unpremultiply floor (1/4096, safe at half float).
-pub const FLOOR: f64 = UNPREMULTIPLY_ALPHA_FLOOR;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,7 +137,7 @@ mod tests {
         let tiny = [0.0001, 0.0, 0.0, 1.0 / 8192.0];
         assert_eq!(transform_premultiplied(tiny, false, |v| v * 2.0), tiny);
         assert!(matches!(
-            unpremultiply([0.1, 0.1, 0.1, FLOOR]),
+            unpremultiply([0.1, 0.1, 0.1, pm_protocol::color::UNPREMULTIPLY_ALPHA_FLOOR]),
             Unpremultiplied::Straight(_)
         ));
     }

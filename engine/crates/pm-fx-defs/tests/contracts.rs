@@ -166,22 +166,6 @@ fn source_bounds_preserve_off_comp_padding_and_temporal_hulls() {
             height: 34.
         }
     );
-    assert_eq!(
-        padded
-            .union(Extent {
-                x: 0.,
-                y: 0.,
-                width: 10.,
-                height: 10.
-            })
-            .unwrap(),
-        Extent {
-            x: -112.,
-            y: 0.,
-            width: 122.,
-            height: 2022.
-        }
-    );
     assert!(source.pad(f64::INFINITY).is_err());
 }
 

@@ -23,7 +23,6 @@ use pm_color::css::named;
 pub type Rgba = [f64; 4];
 
 pub const BLACK: Rgba = [0.0, 0.0, 0.0, 1.0];
-pub const WHITE: Rgba = [1.0, 1.0, 1.0, 1.0];
 
 fn hex_digit(c: u8) -> Option<u8> {
     match c {
@@ -402,37 +401,25 @@ pub(super) fn named_rgba(name: &str) -> Option<Rgba> {
     })
 }
 
-/// Parses a CSS color as the canvas setter does, or `None` (the setter
-/// keeps its previous value, or the color is not reproduced; see
-/// [`classify`]).
-pub fn parse(value: &str) -> Option<Rgba> {
-    classify(value).ok()
-}
-
-/// Parses `value`, keeping `previous` when the setter would reject it.
-pub fn parse_or(value: &str, previous: Rgba) -> Rgba {
-    parse(value).unwrap_or(previous)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn parses_what_documents_hold() {
-        assert_eq!(parse("#fff"), Some(WHITE));
-        assert_eq!(parse("#FF000080"), Some([1.0, 0.0, 0.0, 128.0 / 255.0]));
-        assert_eq!(parse("rgba(255,0,0,0.5)"), Some([1.0, 0.0, 0.0, 0.5]));
+        assert_eq!(classify("#fff").ok(), Some([1.0, 1.0, 1.0, 1.0]));
+        assert_eq!(classify("#FF000080").ok(), Some([1.0, 0.0, 0.0, 128.0 / 255.0]));
+        assert_eq!(classify("rgba(255,0,0,0.5)").ok(), Some([1.0, 0.0, 0.0, 0.5]));
         assert_eq!(
-            parse(" rgb(0, 128, 255) "),
+            classify(" rgb(0, 128, 255) ").ok(),
             Some([0.0, 128.0 / 255.0, 1.0, 1.0])
         );
-        assert_eq!(parse("rgb(0 0 0 / 25%)"), Some([0.0, 0.0, 0.0, 0.25]));
-        assert_eq!(parse("Red"), Some([1.0, 0.0, 0.0, 1.0]));
-        assert_eq!(parse("transparent"), Some([0.0; 4]));
-        assert_eq!(parse("#12"), None);
-        assert_eq!(parse("nonsense"), None);
-        assert_eq!(parse_or("nonsense", BLACK), BLACK);
+        assert_eq!(classify("rgb(0 0 0 / 25%)").ok(), Some([0.0, 0.0, 0.0, 0.25]));
+        assert_eq!(classify("Red").ok(), Some([1.0, 0.0, 0.0, 1.0]));
+        assert_eq!(classify("transparent").ok(), Some([0.0; 4]));
+        assert_eq!(classify("#12").ok(), None);
+        assert_eq!(classify("nonsense").ok(), None);
+        assert_eq!(classify("nonsense").unwrap_or(BLACK), BLACK);
     }
 
     fn rgb8(r: u8, g: u8, b: u8, a: f64) -> Rgba {
@@ -446,19 +433,19 @@ mod tests {
 
     #[test]
     fn functional_colors_keep_fractional_channels() {
-        let c = parse("rgb(10.5 20.25 30.75 / 0.6)").unwrap();
+        let c = classify("rgb(10.5 20.25 30.75 / 0.6)").unwrap();
         assert_eq!(c, [10.5 / 255.0, 20.25 / 255.0, 30.75 / 255.0, 0.6]);
         assert_eq!(
-            parse("rgb(12.5%, 25%, 37.5%)"),
+            classify("rgb(12.5%, 25%, 37.5%)").ok(),
             Some([0.125, 0.25, 0.375, 1.0])
         );
-        let hsl = parse("hsl(120deg 100% 25%)").unwrap();
+        let hsl = classify("hsl(120deg 100% 25%)").unwrap();
         assert!((hsl[1] - 0.5).abs() < 1e-12);
         assert_ne!(hsl[1], 128.0 / 255.0);
-        let hwb = parse("hwb(120 20% 30%)").unwrap();
+        let hwb = classify("hwb(120 20% 30%)").unwrap();
         assert!((hwb[1] - 0.7).abs() < 1e-12);
         assert_eq!(
-            parse("#808080"),
+            classify("#808080").ok(),
             Some([128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0])
         );
         assert_eq!(classify("hsl(0, 100, 50)"), Err(Rejected::Unsupported));
@@ -501,14 +488,14 @@ mod tests {
         }
         // The modern syntax may mix numbers and percentages (Blink's
         // color model, `color4`).
-        assert_eq!(parse("rgb(255 50% 0)"), Some([1.0, 0.5, 0.0, 1.0]));
-        assert_eq!(parse("rgb(100%, 0%, 50%)"), Some([1.0, 0.0, 0.5, 1.0]));
-        assert_eq!(parse("rgb( 1 , 2 , 3 , .5 )"), Some(rgb8(1, 2, 3, 0.5)));
+        assert_eq!(classify("rgb(255 50% 0)").ok(), Some([1.0, 0.5, 0.0, 1.0]));
+        assert_eq!(classify("rgb(100%, 0%, 50%)").ok(), Some([1.0, 0.0, 0.5, 1.0]));
+        assert_eq!(classify("rgb( 1 , 2 , 3 , .5 )").ok(), Some(rgb8(1, 2, 3, 0.5)));
         // Every spelling of a CSS number still parses.
-        assert_eq!(parse("rgb(+1, 2e0, 3E+0, 5e-1)"), Some(rgb8(1, 2, 3, 0.5)));
-        assert_eq!(parse("rgb(-5 0 0 / -.5)"), Some(rgb8(0, 0, 0, 0.0)));
-        assert_eq!(parse("rgb(0 0 0 / 2.5e1%)"), Some(rgb8(0, 0, 0, 0.25)));
-        assert_eq!(parse("hsl(1.2e2deg 1e2% 25%)"), Some([0.0, 0.5, 0.0, 1.0]));
+        assert_eq!(classify("rgb(+1, 2e0, 3E+0, 5e-1)").ok(), Some(rgb8(1, 2, 3, 0.5)));
+        assert_eq!(classify("rgb(-5 0 0 / -.5)").ok(), Some(rgb8(0, 0, 0, 0.0)));
+        assert_eq!(classify("rgb(0 0 0 / 2.5e1%)").ok(), Some(rgb8(0, 0, 0, 0.25)));
+        assert_eq!(classify("hsl(1.2e2deg 1e2% 25%)").ok(), Some([0.0, 0.5, 0.0, 1.0]));
     }
 
     #[test]
@@ -543,10 +530,10 @@ mod tests {
     #[test]
     fn named_colors_are_sorted_for_the_search() {
         assert_eq!(
-            parse("yellowgreen"),
+            classify("yellowgreen").ok(),
             Some([154.0 / 255.0, 205.0 / 255.0, 50.0 / 255.0, 1.0])
         );
-        assert_eq!(parse("aliceblue").map(|c| c[0]), Some(240.0 / 255.0));
-        assert_eq!(parse("rebeccapurple").map(|c| c[2]), Some(153.0 / 255.0));
+        assert_eq!(classify("aliceblue").ok().map(|c| c[0]), Some(240.0 / 255.0));
+        assert_eq!(classify("rebeccapurple").ok().map(|c| c[2]), Some(153.0 / 255.0));
     }
 }

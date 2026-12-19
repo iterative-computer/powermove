@@ -40,10 +40,6 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    pub fn vertex_count(&self) -> usize {
-        self.positions.len() / 3
-    }
-
     /// The edge list `WebGLGeometries.getWireframeAttribute` draws for
     /// `material.wireframe`: `a, b, b, c, c, a` per triangle, in order.
     pub fn wireframe_indices(&self) -> Vec<u32> {
@@ -149,15 +145,6 @@ fn nullish(a: Option<f64>, b: f64) -> f64 {
 impl Primitive {
     /// `primitiveGeometry(source)` for `{ primitive, parameters }`. `None`
     /// for unknown names.
-    /// Whether `primitiveGeometry` builds anything for `name` (the schema's
-    /// primitives); for any other name it returns nothing.
-    pub fn known(name: &str) -> bool {
-        matches!(
-            name,
-            "box" | "sphere" | "plane" | "cone" | "cylinder" | "torus" | "capsule" | "icosahedron"
-        )
-    }
-
     pub fn from_parameters(name: &str, p: &Parameters) -> Option<Primitive> {
         let s = or(p.segments, 48.0);
         Some(match name {
@@ -868,19 +855,19 @@ mod tests {
     #[test]
     fn counts_match_three() {
         let g = box_geometry(1.0, 1.0, 1.0);
-        assert_eq!((g.vertex_count(), g.indices.len()), (24, 36));
+        assert_eq!((g.positions.len() / 3, g.indices.len()), (24, 36));
         let g = sphere_geometry(1.0, 48.0, 24.0);
-        assert_eq!(g.vertex_count(), 49 * 25);
+        assert_eq!(g.positions.len() / 3, 49 * 25);
         // Poles drop one triangle per segment.
         assert_eq!(g.indices.len(), (48 * 24 * 2 - 2 * 48) * 3);
         let g = plane_geometry(2.0, 1.0);
-        assert_eq!((g.vertex_count(), g.indices.len()), (4, 6));
+        assert_eq!((g.positions.len() / 3, g.indices.len()), (4, 6));
         let g = cylinder_geometry(0.0, 0.5, 1.0, 8.0);
         // Torso 2 × 9, bottom cap 8 centers + 9 ring.
-        assert_eq!(g.vertex_count(), 18 + 17);
+        assert_eq!(g.positions.len() / 3, 18 + 17);
         assert_eq!(g.indices.len(), (8 + 8) * 3);
         let g = torus_geometry(0.6, 0.18, 8.0, 16.0);
-        assert_eq!(g.vertex_count(), 9 * 17);
+        assert_eq!(g.positions.len() / 3, 9 * 17);
         assert_eq!(g.indices.len(), 8 * 16 * 6);
     }
 

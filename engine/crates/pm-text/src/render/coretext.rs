@@ -8,13 +8,9 @@ use std::collections::HashMap;
 use std::ptr::NonNull;
 
 use objc2_core_foundation::{
-    CFArray, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform,
-    CGPoint,
+    CFArray, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType,
 };
-use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGContext, CGFont, CGImageAlphaInfo, CGImageByteOrderInfo,
-    CGImageComponentInfo, kCGColorSpaceSRGB,
-};
+use objc2_core_graphics::CGFont;
 use objc2_core_text::{
     CTFont, CTFontDescriptor, CTFontManagerCreateFontDescriptorsFromData, kCTFontNameAttribute,
     kCTFontVariationAttribute,
@@ -35,9 +31,6 @@ pub struct RefRun<'a> {
 /// Which font bytes a cached CTFont was made from.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Source {
-    /// A caller's buffer by address (the reference renderer: the caller
-    /// keeps its fonts alive and unchanged while this renderer lives).
-    Address(usize),
     Identity(u64),
 }
 
@@ -114,14 +107,6 @@ impl CoreTextReference {
             self.graphics_variants.clear();
             self.variable_variants.clear();
         }
-    }
-
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn font(&mut self, run: &RefRun<'_>) -> Option<CFRetained<CTFont>> {
-        self.font_from(Source::Address(run.data.as_ptr() as usize), run)
     }
 
     pub(crate) fn font_of(&mut self, id: u64, run: &RefRun<'_>) -> Option<CFRetained<CTFont>> {
@@ -366,17 +351,17 @@ impl CoreTextReference {
             // Zero-copy CGDataProvider backed directly by FontBytes' shared
             // (typically read-only mmap'd) buffer so 25+ MB system fonts are
             // never duplicated into dirty heap RAM per renderer.
-            let provider = match id {
-                Source::Identity(font_id) => crate::font::FontBytes::lookup_shared(font_id)
-                    .filter(|shared| (**shared).as_ref().as_ptr() == run.data.as_ptr()
-                        && (**shared).as_ref().len() == run.data.len())
-                    .and_then(cg_data_provider_shared),
-                Source::Address(_) => None,
-            }
-            .or_else(|| {
-                let data = CFData::from_bytes(run.data);
-                CGDataProvider::with_cf_data(Some(&data))
-            })?;
+            let Source::Identity(font_id) = id;
+            let provider = crate::font::FontBytes::lookup_shared(font_id)
+                .filter(|shared| {
+                    (**shared).as_ref().as_ptr() == run.data.as_ptr()
+                        && (**shared).as_ref().len() == run.data.len()
+                })
+                .and_then(cg_data_provider_shared)
+                .or_else(|| {
+                    let data = CFData::from_bytes(run.data);
+                    CGDataProvider::with_cf_data(Some(&data))
+                })?;
             let cg = CGFont::with_data_provider(&provider)?;
             if run.data.len() <= FONT_SOURCE_BYTES {
                 self.source_bytes += run.data.len();
@@ -493,128 +478,6 @@ fn graphics_variant(base: &CGFont, run: &RefRun<'_>) -> Option<CFRetained<CGFont
     unsafe { CGFont::new_copy_with_variations(Some(base), Some(dict.as_opaque())) }
 }
 
-impl CoreTextReference {
-    /// Draws `runs` in order into a transparent `width` × `height` bitmap;
-    /// returns premultiplied f32 RGBA, top-down.
-    pub fn render(
-        &mut self,
-        runs: &[RefRun<'_>],
-        width: u32,
-        height: u32,
-        smoothing: bool,
-    ) -> Vec<f32> {
-        self.render_posed(runs, &[], width, height, smoothing)
-    }
-
-    /// [`Self::render`] with each run drawn through its own affine transform
-    /// (`[a, b, c, d, e, f]` in top-down pixel space, applied after the
-    /// glyph placement; runs past the end of `matrices` draw untransformed).
-    /// The reference for posed (rotated, scaled, skewed) glyphs.
-    pub fn render_posed(
-        &mut self,
-        runs: &[RefRun<'_>],
-        matrices: &[[f64; 6]],
-        width: u32,
-        height: u32,
-        smoothing: bool,
-    ) -> Vec<f32> {
-        let (w, h) = (width as usize, height as usize);
-        let mut data = vec![0.0f32; w * h * 4];
-        let Some(space) = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })) else {
-            return data;
-        };
-        let info = CGImageAlphaInfo::PremultipliedLast.0
-            | CGImageComponentInfo::Float.0
-            | CGImageByteOrderInfo::Order32Little.0;
-        let Some(ctx) = (unsafe {
-            CGBitmapContextCreate(
-                data.as_mut_ptr().cast(),
-                w,
-                h,
-                32,
-                w * 16,
-                Some(&space),
-                info,
-            )
-        }) else {
-            return data;
-        };
-        let c = Some(&*ctx);
-        CGContext::set_should_antialias(c, true);
-        CGContext::set_allows_font_smoothing(c, smoothing);
-        CGContext::set_should_smooth_fonts(c, smoothing);
-        CGContext::set_allows_font_subpixel_positioning(c, true);
-        CGContext::set_should_subpixel_position_fonts(c, true);
-        CGContext::set_allows_font_subpixel_quantization(c, false);
-        CGContext::set_should_subpixel_quantize_fonts(c, false);
-        // Glyphs draw in CoreGraphics' native bottom-left space (a flipped
-        // CTM with a flipped text matrix draws nothing).
-        CGContext::set_text_matrix(
-            c,
-            CGAffineTransform {
-                a: 1.0,
-                b: 0.0,
-                c: 0.0,
-                d: 1.0,
-                tx: 0.0,
-                ty: 0.0,
-            },
-        );
-        for (i, run) in runs.iter().enumerate() {
-            let Some(font) = self.font(run) else { continue };
-            CGContext::set_rgb_fill_color(
-                c,
-                run.color[0],
-                run.color[1],
-                run.color[2],
-                run.color[3],
-            );
-            let glyphs: Vec<u16> = run.glyphs.iter().map(|g| g.0).collect();
-            let pos: Vec<CGPoint> = run
-                .glyphs
-                .iter()
-                .map(|g| CGPoint {
-                    x: g.1,
-                    y: h as f64 - g.2,
-                })
-                .collect();
-            if glyphs.is_empty() {
-                continue;
-            }
-            // Top-down M in bottom-up space is F·M·F (F flips y about h).
-            let posed = matrices
-                .get(i)
-                .filter(|m| **m != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
-                .map(|m| CGAffineTransform {
-                    a: m[0],
-                    b: -m[1],
-                    c: -m[2],
-                    d: m[3],
-                    tx: m[4] + m[2] * h as f64,
-                    ty: h as f64 - m[5] - m[3] * h as f64,
-                });
-            if let Some(t) = posed {
-                CGContext::save_g_state(c);
-                CGContext::concat_ctm(c, t);
-            }
-            unsafe {
-                font.draw_glyphs(
-                    NonNull::new(glyphs.as_ptr() as *mut u16).expect("not empty"),
-                    NonNull::new(pos.as_ptr() as *mut CGPoint).expect("not empty"),
-                    glyphs.len(),
-                    &ctx,
-                )
-            };
-            if posed.is_some() {
-                CGContext::restore_g_state(c);
-            }
-        }
-        CGContext::flush(c);
-        drop(ctx);
-        data
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,7 +493,7 @@ mod tests {
             include_bytes!("../../tests/fixtures/Geist-Variable.ttf").to_vec(),
         ];
         for data in faces {
-            let mut cache = CoreTextReference::new();
+            let mut cache = CoreTextReference::default();
             for step in 0..600 {
                 let run = RefRun {
                     data: &data,
@@ -654,7 +517,7 @@ mod tests {
         let mut data =
             std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf").expect("Arial");
         data.resize(FONT_SOURCE_BYTES + 1, 0);
-        let mut cache = CoreTextReference::new();
+        let mut cache = CoreTextReference::default();
         for size in [20., 40.] {
             let run = RefRun {
                 data: &data,
@@ -676,7 +539,7 @@ mod tests {
     #[test]
     fn changing_font_sources_stays_within_the_byte_budget() {
         let data = std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf").expect("Arial");
-        let mut cache = CoreTextReference::new();
+        let mut cache = CoreTextReference::default();
         for id in 0..600 {
             let run = RefRun {
                 data: &data,
@@ -751,7 +614,7 @@ mod tests {
             .map(|c| cmap.map_codepoint(c as u32).unwrap().to_u32() as u16)
             .collect();
 
-        let mut reference = CoreTextReference::new();
+        let mut reference = CoreTextReference::default();
         for (weight, name) in [
             (400., "SFPro-Regular"),
             (510., "SFPro-Medium"),
@@ -769,7 +632,7 @@ mod tests {
                 glyphs: vec![],
                 color: [1.; 4],
             };
-            let actual = reference.font(&run).unwrap();
+            let actual = reference.font_of(1, &run).unwrap();
             let name = CFString::from_str(name);
             let expected = unsafe { CTFont::with_name(&name, 13., std::ptr::null()) };
             assert_eq!(unsafe { expected.post_script_name() }, name);
@@ -814,7 +677,7 @@ mod tests {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) => panic!("reading ThonburiUI: {e}"),
         };
-        let mut reference = CoreTextReference::new();
+        let mut reference = CoreTextReference::default();
         for (index, name) in [".ThonburiUI-Regular", ".ThonburiUIWatch-Regular"]
             .into_iter()
             .enumerate()
@@ -827,7 +690,7 @@ mod tests {
                 glyphs: vec![],
                 color: [1.; 4],
             };
-            let font = reference.font(&run).unwrap();
+            let font = reference.font_of(1, &run).unwrap();
             assert_eq!(unsafe { font.post_script_name() }.to_string(), name);
         }
     }
@@ -854,7 +717,7 @@ mod tests {
                     .map(|g| g.to_u32() as u16)
                     .collect()
             };
-            let mut warm = CoreTextReference::new();
+            let mut warm = CoreTextReference::default();
             let coords: Vec<Vec<(u32, f32)>> = [400f32, 450., 500., 550., 600., 650.]
                 .map(|w| vec![(WGHT, w)])
                 .into_iter()
@@ -881,7 +744,7 @@ mod tests {
                                 color: [0.1, 0.2, 0.3, 1.],
                             };
                             let what = format!("{coords:?} {size} pass {pass}");
-                            let mut fresh = CoreTextReference::new();
+                            let mut fresh = CoreTextReference::default();
                             let a = warm.font_of(1, &run).expect("warm font");
                             let b = fresh.font_of(1, &run).expect("fresh font");
                             assert_eq!(metrics(&a, &glyphs), metrics(&b, &glyphs), "{what}");
@@ -904,26 +767,11 @@ mod tests {
                                 };
                                 assert!(same, "{what}: outline of g{g}");
                             }
-                            let width = (glyphs.len() as f32 * size * 0.7) as u32 + 16;
-                            let bits = |img: Vec<f32>| {
-                                img.into_iter().map(f32::to_bits).collect::<Vec<_>>()
-                            };
-                            let a = bits(warm.render(std::slice::from_ref(&run), width, 56, true));
-                            let b = bits(CoreTextReference::new().render(
-                                std::slice::from_ref(&run),
-                                width,
-                                56,
-                                true,
-                            ));
-                            assert!(a == b, "{what}: reference pixels");
-                            assert!(a.iter().any(|&v| v != 0), "{what}: ink");
                         }
                     }
                 }
             }
-            // At most one instance per coordinates for
-            // each of the two sources `font_of` and `render` (`font`) use.
-            assert!(warm.variants_for_test() <= 2 * coords.len());
+            assert!(warm.variants_for_test() <= coords.len());
             assert!(warm.fonts.len() <= FONT_CACHE_ENTRIES);
         }
     }
@@ -932,7 +780,7 @@ mod tests {
     #[test]
     fn variation_instances_stay_bounded() {
         let data = std::fs::read("/System/Library/Fonts/SFNS.ttf").expect("SF Pro");
-        let mut cache = CoreTextReference::new();
+        let mut cache = CoreTextReference::default();
         for i in 0..2000 {
             let coords = [(WGHT, 100. + i as f32 * 0.4)];
             let run = RefRun {
@@ -948,39 +796,5 @@ mod tests {
             assert!(cache.fonts.len() <= FONT_CACHE_ENTRIES);
             assert_eq!(cache.source_bytes, data.len());
         }
-    }
-
-    /// Glyphs land where they are placed, and smoothing adds ink.
-    #[test]
-    fn glyphs_draw_at_their_positions() {
-        let data = std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf").expect("Arial");
-        let gid = {
-            use read_fonts::TableProvider;
-            read_fonts::FontRef::new(&data)
-                .unwrap()
-                .cmap()
-                .unwrap()
-                .map_codepoint('H' as u32)
-                .unwrap()
-                .to_u32() as u16
-        };
-        let run = |x: f64| RefRun {
-            data: &data,
-            index: 0,
-            size: 40.0,
-            coords: &[],
-            glyphs: vec![(gid, x, 50.0)],
-            color: [1.0; 4],
-        };
-        let mut r = CoreTextReference::new();
-        let plain = r.render(&[run(10.0)], 64, 64, false);
-        let smooth = r.render(&[run(10.0)], 64, 64, true);
-        let ink = |img: &[f32], rows: std::ops::Range<usize>| -> f32 {
-            rows.flat_map(|y| (0..64).map(move |x| img[(y * 64 + x) * 4 + 3]))
-                .sum()
-        };
-        assert!(ink(&plain, 22..50) > 100.0);
-        assert!(ink(&plain, 52..64) < 1.0 && ink(&plain, 0..18) < 1.0);
-        assert!(ink(&smooth, 0..64) > ink(&plain, 0..64));
     }
 }

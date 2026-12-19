@@ -77,13 +77,6 @@ impl Bitmaps {
         Self::default()
     }
 
-    pub fn clear(&mut self) {
-        self.map.clear();
-        self.colr.clear();
-        #[cfg(all(target_os = "macos", feature = "canvas2d"))]
-        self.canvas.clear();
-    }
-
     /// The color bitmap of `glyph` for a run at `requested` device px,
     /// drawn at `size` device px, or `None` when the glyph has no bitmap at
     /// any strike. `size` is the size CoreText draws the glyph at: for

@@ -53,13 +53,6 @@ enum Decoder {
 }
 
 impl Decoder {
-    fn packets_decoded(&self) -> u64 {
-        match self {
-            Decoder::Ffmpeg(d) => d.packets_decoded(),
-            Decoder::Mp3(_, n) | Decoder::Chromium(_, n) => *n,
-        }
-    }
-
     fn seek_anchored(&mut self, index: u64) -> Result<()> {
         match self {
             Decoder::Ffmpeg(d) => Ok(d.seek_anchored(index)?),
@@ -121,11 +114,6 @@ impl Source {
         self.length()
             .map(|n| n as f64 / f64::from(self.sample_rate()))
     }
-    /// Packets its decoder has sent to the codec (diagnostics: what the
-    /// blocks decoded so far cost).
-    pub fn packets_decoded(&self) -> u64 {
-        lock(&self.decoder).packets_decoded()
-    }
 }
 
 /// Decoded clip samples `[index × BLOCK, index × BLOCK + len)`, per channel.
@@ -137,9 +125,6 @@ pub struct Block {
 impl Block {
     pub fn len(&self) -> usize {
         self.channels.first().map_or(0, Vec::len)
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
     fn bytes(&self) -> usize {
         self.channels
@@ -607,31 +592,6 @@ impl SourceCache {
         }
         sources.insert(key, Arc::downgrade(&source));
         Ok(source)
-    }
-
-    /// Forgets open sources whose files changed or that no mix uses.
-    pub fn close(&self, path: &Path) {
-        let mut sources = lock(&self.sources);
-        let gone: Vec<u64> = sources
-            .iter()
-            .filter(|((p, _, _), _)| p == path)
-            .filter_map(|(_, s)| s.upgrade().map(|s| s.id))
-            .collect();
-        sources.retain(|(p, _, _), _| p != path);
-        lock(&self.source_ids).retain(|(p, _, _), _| p != path);
-        drop(sources);
-        let mut blocks = lock(&self.blocks);
-        let keys: Vec<BlockKey> = blocks
-            .map
-            .keys()
-            .filter(|k| gone.contains(&k.0))
-            .copied()
-            .collect();
-        for k in keys {
-            if let Some(e) = blocks.map.remove(&k) {
-                blocks.bytes -= e.block.bytes();
-            }
-        }
     }
 
     /// Release inactive decoded samples on host memory pressure. Blocks in

@@ -20,8 +20,6 @@ const fn gcd(mut a: u64, mut b: u64) -> u64 {
 }
 
 impl Rational {
-    pub const ZERO: Rational = Rational { num: 0, den: 1 };
-
     /// `num / den` reduced to lowest terms with a positive denominator.
     pub fn new(num: i64, den: i64) -> Result<Rational, TimeError> {
         if den == 0 {
@@ -48,11 +46,6 @@ impl Rational {
         Rational { num, den }
     }
 
-    /// An integer.
-    pub const fn integer(n: i64) -> Rational {
-        Rational { num: n, den: 1 }
-    }
-
     /// Numerator (carries the sign).
     pub const fn num(self) -> i64 {
         self.num
@@ -66,11 +59,6 @@ impl Rational {
     /// Nearest `f64` (one rounding when both parts are exactly representable).
     pub fn to_f64(self) -> f64 {
         self.num as f64 / self.den as f64
-    }
-
-    /// `[num, den]`, the document's `fpsRational` shape.
-    pub const fn to_pair(self) -> [i64; 2] {
-        [self.num, self.den]
     }
 }
 
@@ -129,14 +117,13 @@ mod tests {
             Rational::new(60000, 2002).unwrap(),
             Rational::from_reduced(30000, 1001)
         );
-        assert_eq!(Rational::new(3, -6).unwrap().to_pair(), [-1, 2]);
-        assert_eq!(Rational::new(0, -5).unwrap(), Rational::ZERO);
+        let r = Rational::new(3, -6).unwrap();
+        assert_eq!([r.num(), r.den()], [-1, 2]);
+        assert_eq!(Rational::new(0, -5).unwrap(), Rational::from_reduced(0, 1));
         assert_eq!(Rational::new(1, 0), Err(TimeError::ZeroDenominator));
         assert_eq!(Rational::new(i64::MIN, -1), Err(TimeError::Overflow));
-        assert_eq!(
-            Rational::new(i64::MIN, 2).unwrap().to_pair(),
-            [i64::MIN / 2, 1]
-        );
+        let r = Rational::new(i64::MIN, 2).unwrap();
+        assert_eq!([r.num(), r.den()], [i64::MIN / 2, 1]);
     }
 
     #[test]
@@ -144,7 +131,7 @@ mod tests {
         let a = Rational::from_reduced(30000, 1001);
         let b = Rational::from_reduced(2997, 100);
         assert!(a > b);
-        assert!(Rational::integer(-1) < Rational::ZERO);
+        assert!(Rational::from_reduced(-1, 1) < Rational::from_reduced(0, 1));
     }
 
     #[test]

@@ -4,9 +4,7 @@
 
 use pm_model::Document;
 use pm_model::json::{self, Value, parse};
-use pm_model::patch::{
-    Patch, PatchErrorKind, PathPart, apply_patches, diff_patches, patches_from_value,
-};
+use pm_model::patch::{Patch, PatchErrorKind, PathPart, patches_from_value};
 
 fn vectors() -> Value {
     let text = include_str!("vectors/patch-vectors.json");
@@ -64,22 +62,6 @@ fn check_cases(cases: &[Value]) {
         });
         let expected_result = case.get("result").unwrap();
 
-        // Plain values.
-        let mut root = doc.clone();
-        let outcome = apply_patches(&mut root, &patches);
-        let error = outcome
-            .err()
-            .map(|e| (e.index, kind_name(e.kind).to_owned()));
-        if error != expected_error {
-            failures.push(format!(
-                "{name} (values): error {error:?}, want {expected_error:?}"
-            ));
-            continue;
-        }
-        if let Err(message) = same_json(root.as_ref(), expected_result) {
-            failures.push(format!("{name} (values): {message}"));
-        }
-
         // The revisioned document.
         let mut document = Document::new(doc, 0);
         let outcome = document.apply(&patches);
@@ -107,129 +89,64 @@ fn check_cases(cases: &[Value]) {
 
 #[test]
 fn negative_zero_index_is_key_zero() {
-    let mut root = Some(parse(r#"{"a":[1,2]}"#).unwrap());
-    apply_patches(
-        &mut root,
-        &[Patch::set(
-            vec!["a".into(), PathPart::Index(-0.0)],
-            Value::from(9),
-        )],
-    )
+    let mut doc = Document::new(Some(parse(r#"{"a":[1,2]}"#).unwrap()), 0);
+    doc.apply(&[Patch::set(
+        vec!["a".into(), PathPart::Index(-0.0)],
+        Value::from(9),
+    )])
     .unwrap();
     assert_eq!(
-        json::to_canonical_string(root.as_ref().unwrap()),
+        json::to_canonical_string(&doc.to_value().unwrap()),
         r#"{"a":[9,2]}"#
     );
     // A numeric -0 delete is splice(-0, 1): the first element.
-    apply_patches(
-        &mut root,
-        &[Patch::delete(vec!["a".into(), PathPart::Index(-0.0)])],
-    )
-    .unwrap();
+    doc.apply(&[Patch::delete(vec!["a".into(), PathPart::Index(-0.0)])])
+        .unwrap();
     assert_eq!(
-        json::to_canonical_string(root.as_ref().unwrap()),
+        json::to_canonical_string(&doc.to_value().unwrap()),
         r#"{"a":[2]}"#
     );
 }
 
 #[test]
 fn nan_and_infinite_indices_coerce_like_javascript() {
-    let mut root = Some(parse(r#"{"a":[1,2,3]}"#).unwrap());
+    let mut doc = Document::new(Some(parse(r#"{"a":[1,2,3]}"#).unwrap()), 0);
     // splice(NaN, 1) removes index 0; the key "NaN" is not an index for sets.
-    apply_patches(
-        &mut root,
-        &[
-            Patch::delete(vec!["a".into(), PathPart::Index(f64::NAN)]),
-            Patch::set(vec!["a".into(), PathPart::Index(f64::NAN)], Value::from(7)),
-            Patch::delete(vec!["a".into(), PathPart::Index(f64::INFINITY)]),
-            Patch::delete(vec!["a".into(), PathPart::Index(f64::NEG_INFINITY)]),
-        ],
-    )
+    doc.apply(&[
+        Patch::delete(vec!["a".into(), PathPart::Index(f64::NAN)]),
+        Patch::set(vec!["a".into(), PathPart::Index(f64::NAN)], Value::from(7)),
+        Patch::delete(vec!["a".into(), PathPart::Index(f64::INFINITY)]),
+        Patch::delete(vec!["a".into(), PathPart::Index(f64::NEG_INFINITY)]),
+    ])
     .unwrap();
     assert_eq!(
-        json::to_canonical_string(root.as_ref().unwrap()),
+        json::to_canonical_string(&doc.to_value().unwrap()),
         r#"{"a":[3]}"#
     );
 }
 
 #[test]
 fn array_growth_is_bounded() {
-    let mut root = Some(parse(r#"{"a":[]}"#).unwrap());
-    let err = apply_patches(
-        &mut root,
-        &[Patch::set(
+    let mut doc = Document::new(Some(parse(r#"{"a":[]}"#).unwrap()), 0);
+    let err = doc
+        .apply(&[Patch::set(
             vec!["a".into(), PathPart::Index(1e9)],
             Value::from(1),
-        )],
-    )
-    .unwrap_err();
+        )])
+        .unwrap_err();
     assert_eq!(err.kind, PatchErrorKind::Limit);
-    let err = apply_patches(
-        &mut root,
-        &[Patch::set(
+    let err = doc
+        .apply(&[Patch::set(
             vec!["a".into(), "length".into()],
             Value::from(4_294_967_295u64),
-        )],
-    )
-    .unwrap_err();
+        )])
+        .unwrap_err();
     assert_eq!(err.kind, PatchErrorKind::Limit);
-    let err = apply_patches(
-        &mut root,
-        &[Patch::set(
+    let err = doc
+        .apply(&[Patch::set(
             vec!["a".into(), "length".into()],
             Value::from(4_294_967_296u64),
-        )],
-    )
-    .unwrap_err();
+        )])
+        .unwrap_err();
     assert_eq!(err.kind, PatchErrorKind::RangeError);
-}
-
-/// diffPatches' contract: forward turns before into after, backward undoes it,
-/// and same-length arrays with stable ids stay leaf-level.
-#[test]
-fn diff_patches_round_trip() {
-    let before = parse(
-        r#"{"layers":[{"id":"a","x":1,"p":{"v":0}},{"id":"b","x":2}],"name":"P","gone":true,"arr":[1,2,3]}"#,
-    )
-    .unwrap();
-    let after = parse(
-        r#"{"layers":[{"id":"a","x":5,"p":{"v":0}},{"id":"b","x":2}],"name":"Q","new":{"k":-0},"arr":[1,2]}"#,
-    )
-    .unwrap();
-    let (forward, backward) = diff_patches(Some(&before), Some(&after));
-    let paths: Vec<String> = forward
-        .iter()
-        .map(|p| {
-            json::to_canonical_string(&Value::Array(
-                p.path.iter().map(PathPart::to_value).collect(),
-            ))
-        })
-        .collect();
-    assert_eq!(
-        paths,
-        vec![
-            r#"["arr"]"#,
-            r#"["gone"]"#,
-            r#"["layers",0,"x"]"#,
-            r#"["name"]"#,
-            r#"["new"]"#
-        ]
-    );
-    let mut root = Some(before.clone());
-    apply_patches(&mut root, &forward).unwrap();
-    assert_eq!(
-        json::to_canonical_string(root.as_ref().unwrap()),
-        json::to_canonical_string(&after.json_normalized())
-    );
-    apply_patches(&mut root, &backward).unwrap();
-    assert_eq!(
-        json::to_canonical_string(root.as_ref().unwrap()),
-        json::to_canonical_string(&before)
-    );
-    // Reordered ids replace the whole array.
-    let reordered = parse(r#"{"layers":[{"id":"b","x":2},{"id":"a","x":1,"p":{"v":0}}]}"#).unwrap();
-    let start = parse(r#"{"layers":[{"id":"a","x":1,"p":{"v":0}},{"id":"b","x":2}]}"#).unwrap();
-    let (forward, _) = diff_patches(Some(&start), Some(&reordered));
-    assert_eq!(forward.len(), 1);
-    assert_eq!(forward[0].path, vec![PathPart::from("layers")]);
 }

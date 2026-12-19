@@ -114,16 +114,6 @@ fn low_disk_during_transcode_pauses_then_resumes_the_same_generation() {
         assert!(!generated.reused);
         assert!(generated.stored.path.is_file());
         assert!(generated.stored.byte_size > 0);
-        assert!(
-            store
-                .find_for_source_cancel(
-                    &hash,
-                    Some(ProxyFormat::ProResProxy),
-                    Some(ProxySize::Half),
-                    || false,
-                )
-                .unwrap()
-                .is_some()
-        );
+        assert!(store.lookup(&hash, &generated.stored.recipe).unwrap().is_some());
     });
 }

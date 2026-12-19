@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use pm_model::{Document, Node, NodeKind};
-use pm_protocol::color::{OutputColor, Precision, QuickTimeTag};
+use pm_protocol::color::{OutputColor, QuickTimeTag};
 use pm_protocol::common::{PixelRect, Size, TICKS_PER_SECOND, Ticks};
 use pm_protocol::priority::{
     AlphaOutput as WireAlpha, AudioCoding, Container as WireContainer, ExportFormat,
@@ -1974,7 +1974,6 @@ where
             let target_fmt = renderer.device_target_format(&document, &request);
             let target_size = request.target_size();
             let make_target = |renderer: &Renderer| {
-                GPU_TARGETS_MADE.with(|made| made.set(made.get() + 1));
                 pm_gpu::target::Target::new(
                     renderer.device(),
                     "pm export gpu target",
@@ -2689,15 +2688,6 @@ pub fn with_encoder_retry<T>(
 thread_local! {
     /// Set while [`with_cpu_conversion_retry`] runs its second attempt.
     static CPU_CONVERSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Whole-frame working targets the GPU conversion path made on this thread.
-    static GPU_TARGETS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// How many whole-frame working targets exports on this thread have made for
-/// GPU conversion (tests: a banded export makes none).
-#[doc(hidden)]
-pub fn gpu_working_targets_made() -> u64 {
-    GPU_TARGETS_MADE.with(std::cell::Cell::get)
 }
 
 /// Whether encoder input must be converted on the CPU: the
@@ -2886,18 +2876,6 @@ pub fn run_export(
 }
 
 
-/// The output size of an agent still: the composition scaled so its longest
-/// edge is at most `max_dimension`, never enlarged (today's
-/// `Export.snapshot`: `s = min(1, maxW / w)`), at least 2 × 2.
-pub fn still_size(comp_w: u32, comp_h: u32, max_dimension: u32) -> Size {
-    let (w, h) = (f64::from(comp_w.max(1)), f64::from(comp_h.max(1)));
-    let s = (f64::from(max_dimension) / w.max(h)).min(1.0);
-    Size::new(
-        ((w * s).round() as u32).max(2),
-        ((h * s).round() as u32).max(2),
-    )
-}
-
 /// The composition's own size (`w`, `h`), as the legacy compositor reads it.
 pub fn composition_size(document: &Document, composition: &str) -> Result<(u32, u32), JobError> {
     let comp = pm_eval::Comp::resolve(document, composition)
@@ -2913,26 +2891,6 @@ pub fn composition_size(document: &Document, composition: &str) -> Result<(u32, 
         }
     };
     Ok((dim("w")?, dim("h")?))
-}
-
-/// Premultiplied, already E-encoded frame values to opaque 8-bit sRGB RGBA.
-/// The shared SDR boundary maps the over-black RGB before quantizing.
-pub fn to_rgba8(rgba: &[f32]) -> Vec<u8> {
-    assert!(
-        rgba.len().is_multiple_of(4),
-        "RGBA has four channels per pixel"
-    );
-    rgba.chunks_exact(4)
-        .flat_map(|p| {
-            crate::convert::rgba8_pixel(
-                [p[0], p[1], p[2], p[3]],
-                WorkingEncoding::Standard,
-                AlphaOutput::None,
-                crate::settings::ColorTags::SrgbImage,
-                [0.0; 3],
-            )
-        })
-        .collect()
 }
 
 /// Encodes an opaque RGBA8 image as baseline JPEG (4:2:0) at `quality` in
@@ -2954,112 +2912,6 @@ pub fn encode_jpeg(
         .encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
         .map_err(|e| JobError::Render(format!("JPEG: {e}")))?;
     Ok(out)
-}
-
-/// Encodes RGBA8 as PNG.
-pub fn encode_png(rgba8: &[u8], width: u32, height: u32) -> Result<Vec<u8>, JobError> {
-    let mut out = Vec::new();
-    image::ImageEncoder::write_image(
-        image::codecs::png::PngEncoder::new(&mut out),
-        rgba8,
-        width,
-        height,
-        image::ExtendedColorType::Rgba8,
-    )
-    .map_err(|e| JobError::Render(format!("PNG: {e}")))?;
-    Ok(out)
-}
-
-/// Capability routing of agent stills (as [`plan_export`] routes exports):
-/// the renderer's own check (`Renderer::unsupported_with_media`: its
-/// definitions and fonts) for each composition, checked once per batch and
-/// definition set because it opens media headers.
-#[derive(Debug, Default)]
-pub struct StillRouting {
-    checked: std::collections::HashMap<(String, Option<u64>), Vec<String>>,
-}
-
-impl StillRouting {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// `Err(Unsupported)` when the engine cannot render `composition` with
-    /// `renderer` as configured.
-    pub fn check(
-        &mut self,
-        renderer: &Renderer,
-        document: &Document,
-        composition: &str,
-        media: &MediaPaths,
-    ) -> Result<(), JobError> {
-        let generation = renderer
-            .effects()
-            .configured()
-            .then(|| renderer.effects().generation().map_or(0, |g| g.get()));
-        let problems = self
-            .checked
-            .entry((composition.to_owned(), generation))
-            .or_insert_with(|| {
-                renderer
-                    .unsupported_with_media(document, composition, media)
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect()
-            });
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(JobError::Unsupported(problems.clone()))
-        }
-    }
-}
-
-/// One agent still: the composition at `time`, opaque (today's
-/// `renderFrameTo` with the background), 16-bit intermediates, motion blur
-/// off. Capability routing as for exports, through `routing`, before any
-/// GPU work is admitted.
-#[allow(clippy::too_many_arguments)]
-pub fn render_still(
-    renderer: &mut Renderer,
-    document: &Document,
-    composition: &str,
-    time: Ticks,
-    max_dimension: u32,
-    media: &MediaPaths,
-    routing: &mut StillRouting,
-    gate: &dyn GpuGate,
-    seed: u64,
-    cancel: &AtomicBool,
-) -> Result<ReadFrame, JobError> {
-    routing.check(renderer, document, composition, media)?;
-    let (cw, ch) = composition_size(document, composition)?;
-    let size = still_size(cw, ch, max_dimension);
-    let request = RenderRequest {
-        output_kind: OutputKind::Final,
-        ..RenderRequest::sized(size, Precision::Float16)
-    };
-    let frame = render_frame(
-        renderer,
-        document,
-        composition,
-        time,
-        &request,
-        media,
-        gate,
-        pass_key(seed, size),
-        cancel,
-    )?;
-    if !frame.failures.is_empty() {
-        return Err(JobError::Unsupported(
-            frame
-                .failures
-                .iter()
-                .map(|l| format!("layer {} in {}: {}", l.layer, l.composition, l.message))
-                .collect(),
-        ));
-    }
-    Ok(frame)
 }
 
 #[cfg(test)]
@@ -3135,18 +2987,6 @@ mod tests {
     }
 
     #[test]
-    fn still_sizes_follow_todays_snapshot() {
-        assert_eq!(still_size(1920, 1080, 720), Size::new(720, 405));
-        assert_eq!(still_size(1080, 1920, 720), Size::new(405, 720));
-        assert_eq!(
-            still_size(320, 180, 720),
-            Size::new(320, 180),
-            "never enlarged"
-        );
-        assert_eq!(still_size(4000, 2, 720), Size::new(720, 2), "at least 2");
-    }
-
-    #[test]
     fn pass_keys_differ_by_size_and_seed() {
         let a = pass_key(1, Size::new(1920, 1080));
         assert_ne!(a, pass_key(2, Size::new(1920, 1080)));
@@ -3155,21 +2995,13 @@ mod tests {
     }
 
     #[test]
-    fn rgba8_rounds_and_clamps() {
-        assert_eq!(to_rgba8(&[0.0, 0.0, 0.5, 1.0]), vec![0, 0, 128, 255]);
-        assert_eq!(to_rgba8(&[f32::NAN, 0.0, 0.0, 1.0]), vec![0, 0, 0, 255]);
-    }
-
-    #[test]
-    fn jpeg_and_png_encode() {
+    fn jpeg_encodes() {
         let (w, h) = (16u32, 8u32);
         let rgba: Vec<u8> = (0..w * h)
             .flat_map(|i| [i as u8, 128, 255 - i as u8, 255])
             .collect();
         let jpeg = encode_jpeg(&rgba, w, h, 0.74).unwrap();
         assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
-        let png = encode_png(&rgba, w, h).unwrap();
-        assert_eq!(&png[1..4], b"PNG");
     }
 
     // Retain the serial filter as the exact oracle, including its summation

@@ -526,63 +526,7 @@ impl MaterialPlan {
 /// Today's `PC_MAX_DEPTH`.
 pub const PRECOMP_MAX_DEPTH: u32 = 6;
 
-/// Builds the plan of `composition` at `time` (seconds) into a target of
-/// `width` × `height` at `scale` output pixels per composition pixel.
-#[allow(clippy::too_many_arguments)]
-pub fn build<'r>(
-    ev: &mut Evaluator,
-    root_comp: &Comp<'_>,
-    project: &Comp<'_>,
-    time: f64,
-    width: u32,
-    height: u32,
-    scale: (f64, f64),
-    assets: &'r dyn AssetResolver,
-) -> (CompPlan, Build<'r>) {
-    build_with(
-        ev,
-        root_comp,
-        project,
-        time,
-        width,
-        height,
-        scale,
-        assets,
-        None,
-        crate::scene3d::Options3d::default(),
-        None,
-        BuildOptions::default(),
-        None,
-    )
-}
-
-/// [`build`] with an effect host, the 3D pass's options (view override, mesh
-/// layer definitions), text layout, motion blur, and the level 2
-/// resampler: text and captions layers draw through `text` (its fonts and
-/// glyph caches; `None`: they are unsupported).
-#[allow(clippy::too_many_arguments)]
-pub fn build_with<'r>(
-    ev: &mut Evaluator,
-    root_comp: &Comp<'_>,
-    project: &Comp<'_>,
-    time: f64,
-    width: u32,
-    height: u32,
-    scale: (f64, f64),
-    assets: &'r dyn AssetResolver,
-    effects: Option<&'r dyn EffectHost>,
-    options3d: crate::scene3d::Options3d,
-    text: Option<&'r mut crate::text::TextContext>,
-    options: BuildOptions,
-    compat: Option<&'r dyn crate::compat::CompatRasters>,
-) -> (CompPlan, Build<'r>) {
-    build_reusing(
-        ev, root_comp, project, time, width, height, scale, assets, effects, options3d, text,
-        options, compat, None,
-    )
-}
-
-/// [`build_with`] with the renderer's draw reuse.
+/// Builds the plan of `composition` at `time` (seconds) with the renderer's draw reuse.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_reusing<'r>(
     ev: &mut Evaluator,
@@ -5312,7 +5256,7 @@ mod tests {
             let comp = Comp::resolve(doc, "c").unwrap();
             let mut ev = Evaluator::new();
             let assets = crate::MapResolver::default();
-            let (plan, b) = build_with(
+            let (plan, b) = build_reusing(
                 &mut ev,
                 &comp,
                 &comp,
@@ -5325,6 +5269,7 @@ mod tests {
                 crate::scene3d::Options3d::default(),
                 None,
                 options,
+                None,
                 None,
             );
             assert!(b.failures.is_empty(), "{:?}", b.failures);

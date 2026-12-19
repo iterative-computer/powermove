@@ -647,5 +647,4 @@ fn scene_camera_aims_through_the_parent_space() {
         .as_array()
         .unwrap();
     assert_eq!(lights.len(), 1, "no light layer: the studio sun");
-    assert_eq!(scope.clip_time(&comp.layers()[0], -1.0), 0.0);
 }

@@ -902,11 +902,6 @@ impl SceneBuilder {
         }
     }
 
-    /// Drops geometry no scene used since the last call.
-    pub fn retain(&mut self, keep: &[u64]) {
-        self.geometries.retain(|k, _| keep.contains(k));
-    }
-
     /// `materialPreview(definition)` then the material's values, maps, and
     /// placement, as `sync` sets a `MeshStandardMaterial`.
     #[allow(clippy::too_many_arguments)]

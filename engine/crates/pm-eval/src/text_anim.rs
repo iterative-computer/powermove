@@ -27,13 +27,6 @@ use crate::node;
 use crate::scope::{Scope, js_max, js_min};
 use crate::transform::Mat2d;
 
-/// `TEXT_ANIMATOR_PROPERTIES`: offsets are added at full weight; scale and
-/// opacity are target percentages.
-pub const PROPERTIES: [&str; 11] = [
-    "opacity", "x", "y", "scale", "scaleX", "scaleY", "rotation", "skew", "tracking", "blur",
-    "color",
-];
-
 /// Parse an animator effect-control channel key (`fx.<effectId>.<paramKey>`).
 pub fn parse_effect_channel(key: &str) -> Option<(&str, &str)> {
     let rest = key.strip_prefix("fx.")?;

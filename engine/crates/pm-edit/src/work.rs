@@ -97,11 +97,6 @@ impl<'o> Edit<'o> {
         })
     }
 
-    /// The composition being edited.
-    pub fn comp_id(&self) -> &JsString {
-        &self.comp
-    }
-
     /// The document as the kernel left it so far.
     pub fn document(&self) -> &Document {
         &self.doc

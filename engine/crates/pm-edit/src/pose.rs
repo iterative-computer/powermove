@@ -14,7 +14,7 @@ use pm_eval::js_sem::{self, JsResult, JsThrow, JsValue};
 use pm_eval::node;
 use pm_eval::parenting::{AIM_KEYS, Role3d, WorldPose, aim_properties3d};
 use pm_eval::space3d::{CHANNELS_3D, Mat4};
-use pm_eval::transform::{Mat2d, mul};
+use pm_eval::transform::mul;
 use pm_model::{Node, Patch, PathPart};
 
 use crate::channel::{self, at, join, key, lit, num, template};
@@ -504,6 +504,3 @@ pub(crate) fn aim_path(layer: &[PathPart], role: Role3d, k: &str) -> Vec<PathPar
         &[key("d"), key("data"), key(role.name()), key("p"), key(k)],
     )
 }
-
-/// `Mat2d` re-export for callers building flat poses.
-pub type Flat = Mat2d;

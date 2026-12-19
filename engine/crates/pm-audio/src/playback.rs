@@ -133,18 +133,6 @@ impl DeviceSide {
         }
     }
 
-    /// Producer publication and observer upper bounds for this epoch's PCM.
-    pub fn publication_for_queued_frames(&self, frames: usize) -> Option<crate::ring::Publication> {
-        self.consumer.publication_for_queued_frames(frames)
-    }
-
-    /// Chunks of [`CHUNK`] frames queued for the device (a chunk being played
-    /// counts whole). For hosts that drive a device themselves, such as a
-    /// simulated device that must not outrun a starved test machine.
-    pub fn queued_chunks(&self) -> usize {
-        self.consumer.ring().queued()
-    }
-
     /// Frames of the current epoch queued for the device: what the next
     /// callback can play without an underrun.
     pub fn queued_frames(&self) -> usize {
@@ -735,11 +723,6 @@ impl ClockHandle {
     pub fn latest(&self) -> Option<ClockSample> {
         self.0.clock.latest()
     }
-
-    /// Bumped whenever a new clock sample is published.
-    pub fn version(&self) -> u64 {
-        self.0.clock.version()
-    }
 }
 
 /// Playback of one composition.
@@ -1029,13 +1012,6 @@ impl Playback {
         ))
     }
 
-    /// The evaluators for building mix graphs and for the render thread's
-    /// automation and preparation workers. Configure the expression engine
-    /// and hooks in each evaluator the factory returns.
-    pub fn set_evaluator(&self, make: impl Fn() -> Evaluator + Send + Sync + 'static) {
-        self.evaluators(make, false);
-    }
-
     /// Standard channel evaluator, with no custom EvalHooks. Constant source
     /// maps may be compiled once for each detached preparation job. Expression
     /// maps still use the full configured evaluator at every control point.
@@ -1151,12 +1127,7 @@ impl Playback {
     }
 
     /// Applies related controls in order, without idle preparation between
-    /// them. Earlier controls remain applied if a later one is invalid.
-    pub fn commands(&self, commands: impl IntoIterator<Item = TransportCommand>) -> Result<()> {
-        self.commands_at(commands, Start::Ready)
-    }
-
-    /// [`Self::commands`] whose Play presents its first sample at `start`:
+    /// them, whose Play presents its first sample at `start`:
     /// the picture's line and the audio share one start
     /// ([`crate::ring::Consumer::fill_from`]).
     pub fn commands_at(
@@ -1185,14 +1156,6 @@ impl Playback {
         self.ring.time_held_start(at);
     }
 
-    /// Follows an output device the host owns: `watch` reports its id and
-    /// presentation latency (µs) and is polled about once a second. A change
-    /// re-anchors the clock on a new epoch from what is heard (playback
-    /// continues). [`Playback::start`] watches the default output itself.
-    pub fn set_device_watch(&self, watch: impl FnMut() -> Option<(u32, u32)> + Send + 'static) {
-        let _ = self.tx.send(Control::Watch(Box::new(watch)));
-    }
-
     /// The mixer's monitor solo (strip ids heard; empty or `None`: all).
     pub fn set_monitor_solo(&self, strips: Option<HashSet<String>>) {
         let _ = self.tx.send(Control::Solo(strips));
@@ -1207,11 +1170,6 @@ impl Playback {
     /// a control thread owns the playback).
     pub fn clock_handle(&self) -> ClockHandle {
         ClockHandle(self.shared.clone())
-    }
-
-    /// Bumped whenever a new clock sample is published.
-    pub fn clock_version(&self) -> u64 {
-        self.shared.clock.version()
     }
 
     /// The meters for what is heard now (the snapshot nearest the clock's
@@ -1365,11 +1323,6 @@ impl Playback {
 
     pub fn device(&self) -> Option<&crate::device::DeviceInfo> {
         self.stream.as_ref().map(|s| &s.info)
-    }
-
-    /// The output stream, when playback owns a device.
-    pub fn stream(&self) -> Option<&OutputStream> {
-        self.stream.as_ref()
     }
 
     /// Pauses the CoreAudio output stream while playback is idle so the HAL
@@ -3446,9 +3399,12 @@ mod tests {
                 .is_empty()
         );
         playback
-            .commands([TransportCommand::Play {
-                rate: PlaybackRate::NORMAL,
-            }])
+            .commands_at(
+                [TransportCommand::Play {
+                    rate: PlaybackRate::NORMAL,
+                }],
+                Start::Ready,
+            )
             .unwrap();
         assert!(pause.wait().is_ok());
         assert!(seek.wait().is_ok());
@@ -3465,7 +3421,7 @@ mod tests {
         // a device would until the final run's frames are queued.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while side.queued_frames() < 512 && std::time::Instant::now() < deadline {
-            if side.queued_frames() == 0 && side.queued_chunks() > 0 {
+            if side.queued_frames() == 0 && side.consumer.ring().queued() > 0 {
                 side.callback(&mut [0.0; 256], 2, host_now_us());
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -3474,7 +3430,7 @@ mod tests {
             side.queued_frames() >= 512,
             "queued {} frames of the final run, {} chunks",
             side.queued_frames(),
-            side.queued_chunks()
+            side.consumer.ring().queued()
         );
         side.callback(&mut [0.0; 1_024], 2, host_now_us());
         let clock = playback.clock().expect("first queued callback");
@@ -3636,15 +3592,19 @@ mod tests {
         );
         let target = (crate::source::BLOCK + 1_000) as f64 / 48_000.0;
         playback
-            .commands([
-                TransportCommand::Seek {
-                    time: Ticks::new((target * TICKS_PER_SECOND as f64).round() as i64).unwrap(),
-                    mode: SeekMode::Exact,
-                },
-                TransportCommand::Play {
-                    rate: PlaybackRate::NORMAL,
-                },
-            ])
+            .commands_at(
+                [
+                    TransportCommand::Seek {
+                        time: Ticks::new((target * TICKS_PER_SECOND as f64).round() as i64)
+                            .unwrap(),
+                        mode: SeekMode::Exact,
+                    },
+                    TransportCommand::Play {
+                        rate: PlaybackRate::NORMAL,
+                    },
+                ],
+                Start::Ready,
+            )
             .unwrap();
         let requested = playback
             .shared

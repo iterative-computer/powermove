@@ -473,11 +473,6 @@ impl<R: FontResolver> Recorder<R> {
             answers: self.answers.values().cloned().collect(),
         }
     }
-
-    /// Forgets recorded answers (the faces stay with the inner resolver).
-    pub fn clear(&mut self) {
-        self.answers.clear();
-    }
 }
 
 impl<R: FontResolver> FontResolver for Recorder<R> {

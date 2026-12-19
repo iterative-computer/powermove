@@ -4,7 +4,7 @@
 //! filters integer codes as FFmpeg does, so the output must be identical.
 
 use pm_gpu::decode_in::deinterlace::{CodeSpace, Deinterlacer, FieldPass};
-use pm_gpu::decode_in::{DecodeImporter, Normalized, required_features};
+use pm_gpu::decode_in::{DecodeImporter, Normalized};
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::probe::FieldOrder;
 use pm_media::vt::DecodePurpose;
@@ -20,7 +20,7 @@ fn device() -> (wgpu::Device, wgpu::Queue) {
     let instance = wgpu::Instance::new(desc);
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: required_features(),
+        required_features: wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
         ..Default::default()
     }))
     .unwrap()
@@ -140,7 +140,7 @@ fn compare(name: &str, pix_fmt: &str, frames: &[usize]) -> (i32, f64) {
         let (p, c, nx) = (norm(&ff.prev), norm(&ff.cur), norm(&ff.next));
         for second in [false, true] {
             let mut enc = device.create_command_encoder(&Default::default());
-            let codes = CodeSpace::of(&ff.cur.format);
+            let codes = CodeSpace::read_as(&ff.cur.format, ff.cur.format.range);
             let out = deint
                 .run(
                     &queue,

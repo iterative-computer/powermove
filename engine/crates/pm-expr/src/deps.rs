@@ -25,10 +25,6 @@ impl ContextReads {
         ContextReads(0)
     }
 
-    pub const fn bits(self) -> u8 {
-        self.0
-    }
-
     pub const fn contains(self, other: ContextReads) -> bool {
         self.0 & other.0 == other.0
     }

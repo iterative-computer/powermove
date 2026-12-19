@@ -134,21 +134,6 @@ pub fn from_linear(transfer: Transfer, linear: f64) -> Result<f64, TransferError
     })
 }
 
-/// A source value (Rec.709 primaries) under `transfer` into the working
-/// encoding. In Standard an E source is the identity: code values pass
-/// through unchanged (section 9's rule).
-pub fn to_working(
-    transfer: Transfer,
-    working: WorkingEncoding,
-    encoded: f64,
-) -> Result<f64, TransferError> {
-    match (working, transfer) {
-        (WorkingEncoding::Standard, Transfer::DisplayE) => Ok(encoded),
-        (WorkingEncoding::Standard, _) => Ok(display_encode(to_linear(transfer, encoded)?)),
-        (WorkingEncoding::LinearLight, _) => to_linear(transfer, encoded),
-    }
-}
-
 /// A working value into an output encoded with E (every Standard output).
 pub fn working_to_display(working: WorkingEncoding, value: f64) -> f64 {
     match working {
@@ -209,16 +194,6 @@ mod tests {
     }
 
     #[test]
-    fn standard_reads_e_sources_as_the_identity() {
-        for v in [-0.25, 0.0, 0.003, 0.5, 1.0, 1.7] {
-            assert_eq!(
-                to_working(Transfer::DisplayE, WorkingEncoding::Standard, v).unwrap(),
-                v
-            );
-        }
-    }
-
-    #[test]
     fn interpret_alternatives_round_trip() {
         for t in [
             Transfer::DisplayE,
@@ -247,8 +222,6 @@ mod tests {
         // the same code is less light under gamma 2.4 than under E.
         let code = 0.5;
         assert!(to_linear(Transfer::Bt1886, code).unwrap() < display_decode(code));
-        let w = to_working(Transfer::Bt1886, WorkingEncoding::Standard, code).unwrap();
-        assert!(w < code);
     }
 
     #[test]

@@ -43,10 +43,6 @@ fn aac_and_opus_decode_as_today() {
         let cache = pm_audio::SourceCache::new(64 << 20, 0);
         cache.set_blocking_lengths(true);
         let source = cache.open(&fixtures.join(file), None).unwrap();
-        assert!(
-            pm_audio::chromium::library().is_some(),
-            "today's decoder loads"
-        );
         let n = source.length().unwrap() as usize;
         let mut planar = vec![vec![0f32; n]; source.channels()];
         let b = pm_audio::source::BLOCK;
@@ -86,11 +82,6 @@ fn restored_sources_decode_lazily_and_count_length_on_first_read() {
     std::fs::copy(fixtures.join("tone.opus"), &file).unwrap();
     let cache = pm_audio::SourceCache::new(16 << 20, 0);
     let first = cache.open(&file, None).unwrap();
-    assert_eq!(
-        pm_audio::chromium::resident_bytes_of(&file),
-        None,
-        "metadata open must not decode"
-    );
     read_block(&cache, &first, 0, first.length().unwrap() as usize);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while pm_audio::chromium::known_length(&file).is_none() && std::time::Instant::now() < deadline
@@ -178,15 +169,6 @@ fn seeks_read_the_shared_whole_decode() {
     while seq.read(&mut reference, b).unwrap() > 0 {}
     assert_eq!(reference[0].len(), n);
 
-    // Memory: the decoded samples in whole blocks, not the file.
-    let resident = pm_audio::chromium::resident_bytes_of(&file).unwrap();
-    assert_eq!(
-        resident, 0,
-        "shared PCM is on disk; blocks alone consume the RAM budget"
-    );
-    let file_bytes = std::fs::metadata(&file).unwrap().len() as usize;
-    eprintln!("resident {resident} B for a {file_bytes} B file of {n} frames");
-
     // A cold cache (small budget, so blocks are evicted and read again):
     // the last block first, then far back, then forward.
     let cache = pm_audio::SourceCache::new(4 * b * 2 * 4, 0);
@@ -225,11 +207,6 @@ fn seeks_read_the_shared_whole_decode() {
     drop(source);
     drop(cache);
     drop(seq);
-    assert_eq!(
-        pm_audio::chromium::resident_bytes_of(&file),
-        None,
-        "freed with the last open"
-    );
 }
 
 /// A file longer than today plays (its decoded buffer is past today's
@@ -248,14 +225,12 @@ fn files_today_refuses_keep_random_access() {
     let cache = pm_audio::SourceCache::new(16 << 20, 0);
     let source = cache.open(&file, None).unwrap();
     assert!(!pm_audio::chromium::plays_today(&source.info));
-    assert_eq!(pm_audio::chromium::resident_bytes_of(&file), None);
     let n = source.length().unwrap() as usize;
     let b = pm_audio::source::BLOCK;
     let started = std::time::Instant::now();
     let got = read_block(&cache, &source, (n / b) - 1, n);
     eprintln!("cold read near the end: {:?}", started.elapsed());
     assert!(got[0].iter().any(|v| *v != 0.0));
-    assert_eq!(pm_audio::chromium::resident_bytes_of(&file), None);
     cache.shutdown();
 }
 
@@ -278,13 +253,6 @@ fn total_decode_memory_across_files_obeys_the_presenter_budget() {
         })
         .collect();
     let sources: Vec<_> = files.iter().map(|p| cache.open(p, None).unwrap()).collect();
-    for file in &files {
-        assert_eq!(
-            pm_audio::chromium::resident_bytes_of(file),
-            None,
-            "restored metadata is lazy"
-        );
-    }
     let mut total_decoded = 0;
     for source in &sources {
         let n = source.length().unwrap() as usize;
@@ -302,11 +270,6 @@ fn total_decode_memory_across_files_obeys_the_presenter_budget() {
         total_decoded > budget,
         "the test must exceed the budget across files"
     );
-    assert_eq!(
-        pm_audio::chromium::resident_bytes(),
-        0,
-        "no hidden whole-file sample allocation"
-    );
     assert!(cache.stats().evicted_blocks > 0);
     // An inactive old block was evicted; the newest remains warm.
     let before = cache.stats();
@@ -323,15 +286,4 @@ fn total_decode_memory_across_files_obeys_the_presenter_budget() {
     assert_eq!(cache.stats().bytes, 0);
     drop(sources);
     cache.shutdown();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while files
-        .iter()
-        .any(|p| pm_audio::chromium::resident_bytes_of(p).is_some())
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the last mix releases every spool"
-        );
-        std::thread::yield_now();
-    }
 }

@@ -898,11 +898,6 @@ impl VectorCache {
         self.entries.len()
     }
 
-    /// Whether nothing is cached.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     /// The cache's standing bound: at most `max_bytes` and `max_entries`
     /// outside the working set of the frame being recorded (a frame's own
     /// textures are never evicted while it records, so one frame may

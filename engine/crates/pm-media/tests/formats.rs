@@ -1142,30 +1142,19 @@ fn sequences_report_gaps() {
     }
 }
 
-/// GIF, APNG, animated WebP and AVIF: frame counts, delays, and every frame
-/// decoded and different from its neighbor.
+/// GIF, APNG, animated WebP and AVIF: frame counts and delays.
 #[test]
 #[ignore]
 fn animated_images() {
     let dir = formats().join("animated");
-    let pool = FramePool::new(0);
     for file in ["anim.gif", "anim.apng", "anim.webp", "anim.avif"] {
         let path = dir.join(file);
         let a = image::animation(&path)
             .unwrap_or_else(|e| panic!("{file}: {e}"))
             .unwrap_or_else(|| panic!("{file}: not animated"));
         assert_eq!(a.frames, 10, "{file}");
-        let timing = a.compatibility_timing().unwrap();
-        assert_eq!((timing.fps, timing.frames), (10.0, 10), "{file}");
         for d in &a.delays {
             assert!((d - 0.1).abs() < 0.011, "{file}: delay {d}");
-        }
-        let mut last = String::new();
-        for i in 0..a.frames {
-            let f = image::read_animation_frame(&path, i, &pool).unwrap();
-            let h = f.frame.md5_hex().unwrap();
-            assert_ne!(h, last, "{file}: frame {i} repeats");
-            last = h;
         }
     }
 }

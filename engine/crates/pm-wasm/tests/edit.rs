@@ -223,7 +223,10 @@ fn ungroup_bakes_keys_on_the_frame_grid() {
     }
     // Created key times are the document's float frame grid (n / 29.97),
     // and created ids come from the request's id source.
-    let doc = parse(&e.to_json()).unwrap();
+    let doc = parse(
+        &pm_model::json::write::to_canonical_string(e.document().root().unwrap()),
+    )
+    .unwrap();
     let m = &member(member(member(&doc, "comps"), "C1"), "layers")
         .as_array()
         .unwrap()[2];
@@ -397,7 +400,10 @@ fn baked_keys_settle_on_the_tick_grid_for_off_grid_starts() {
         r#"{"op":"edit.ungroup","comp":"C1","groups":[2],"t":0.25}"#,
     );
     apply(&mut e, &reply);
-    let doc = parse(&e.to_json()).unwrap();
+    let doc = parse(
+        &pm_model::json::write::to_canonical_string(e.document().root().unwrap()),
+    )
+    .unwrap();
     let m = &member(member(member(&doc, "comps"), "C1"), "layers")
         .as_array()
         .unwrap()[2];

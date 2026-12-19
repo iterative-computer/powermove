@@ -485,20 +485,10 @@ fn timecode_with_drop_frame() {
 }
 
 #[test]
-fn content_hash_and_fingerprint() {
+fn sampled_fingerprint_has_v2_prefix() {
     let f = fixtures_dir().join("h264-aac.mp4");
     let fp = pm_media::hash::sampled_fingerprint(&f).unwrap();
     assert!(fp.starts_with("v2:"));
-    let never = std::sync::atomic::AtomicBool::new(false);
-    let settle = pm_media::hash::Settle {
-        quiet: std::time::Duration::ZERO,
-        poll: std::time::Duration::from_millis(10),
-    };
-    let h = pm_media::hash::hash_file(&f, settle, &never, &|_| {}).unwrap();
-    assert_eq!(
-        h.blake3,
-        *blake3::hash(&std::fs::read(&f).unwrap()).as_bytes()
-    );
 }
 
 /// Import metadata comes from each stream's own timestamps: the clip runs

@@ -1,6 +1,5 @@
 //! Shared shader fallback request/pixel types.
 
-use crate::common::Bytes;
 use serde::{Deserialize, Serialize};
 
 /// One `glUniform*` call in issue order.
@@ -66,35 +65,6 @@ const fn default_color_depth() -> u8 {
 }
 const fn is_default_color_depth(value: &u8) -> bool {
     *value == 16
-}
-
-/// Rows `row .. row + rows` of texture `texture` of a request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ShaderFallbackInput {
-    pub key: String,
-    pub texture: u32,
-    pub width: u32,
-    pub height: u32,
-    pub row: u32,
-    pub rows: u32,
-    pub rgba16f: Bytes,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rgba32f: Option<Bytes>,
-}
-
-/// Rows `row .. row + rows` of a request's result.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ShaderFallbackPixels {
-    pub key: String,
-    pub width: u32,
-    pub height: u32,
-    pub row: u32,
-    pub rows: u32,
-    pub rgba16f: Bytes,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rgba32f: Option<Bytes>,
 }
 
 #[cfg(test)]

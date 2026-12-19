@@ -30,7 +30,6 @@ pub struct CanvasColor {
 impl CanvasColor {
     /// Canvas2D's initial `fillStyle` and `strokeStyle`.
     pub const BLACK: Self = Self::rgba8(0, 0, 0, 255);
-    pub const WHITE: Self = Self::rgba8(255, 255, 255, 255);
     pub const TRANSPARENT: Self = Self::rgba8(0, 0, 0, 0);
 
     pub const fn rgba8(r: u8, g: u8, b: u8, a: u8) -> Self {

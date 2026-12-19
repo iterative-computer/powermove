@@ -199,18 +199,6 @@ pub fn matrix(from: &[Speaker], to: &[Speaker]) -> Vec<Vec<f32>> {
     m
 }
 
-/// Applies a matrix to one frame (`input` has `from` channels).
-#[inline]
-pub fn apply(m: &[Vec<f32>], input: &[f32], output: &mut [f32]) {
-    for (o, row) in output.iter_mut().zip(m) {
-        let mut acc = 0.0f32;
-        for (g, x) in row.iter().zip(input) {
-            acc += g * x;
-        }
-        *o = acc;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

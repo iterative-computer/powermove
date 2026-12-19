@@ -750,25 +750,6 @@ impl Watchdog {
         self.inflight.len()
     }
 
-    /// Drops query and marker objects before a renderer moves its definition
-    /// state to a future device. Judged times and disabled programs remain.
-    pub fn release_device(&mut self) -> bool {
-        if !self.inflight.is_empty() {
-            return false;
-        }
-        self.marker = None;
-        self.slots.clear();
-        self.last_tick = 0;
-        self.last_done = None;
-        self.held_frame = false;
-        // The first frame on the next device is timed.
-        self.untimed = None;
-        self.last_timed = None;
-        self.census.clear();
-        self.recovery.clear();
-        true
-    }
-
     /// Whether the frame being encoded at `now` gets GPU timestamps (when
     /// the device can, no test source is set, and a query slot is free):
     /// every frame with an enforced budget, in a job, while a program has
@@ -1361,28 +1342,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    #[test]
-    fn device_release_waits_for_unjudged_frame_and_keeps_policy() {
-        let mut watchdog = Watchdog::default();
-        watchdog.set_budget(Duration::from_millis(7));
-        watchdog.inflight.push_back(Inflight {
-            spans: Vec::new(),
-            timed_span_indices: Vec::new(),
-            sparse: false,
-            census: None,
-            slot: None,
-            stage: Stage::Encoded,
-            submitted: None,
-            completed: Arc::new(Mutex::new(None)),
-            suspect: false,
-        });
-        assert!(!watchdog.release_device());
-        assert_eq!(watchdog.frames_in_flight(), 1);
-        watchdog.inflight.clear();
-        assert!(watchdog.release_device());
-        assert_eq!(watchdog.budget(), Some(Duration::from_millis(7)));
-    }
-
     /// A viewer that followed more frames than it keeps dropped the oldest,
     /// whose readback was mapped; the next frame given its slot resolved into
     /// the mapped buffer and every later submission was refused (a frozen
@@ -1793,11 +1752,11 @@ mod tests {
             let span = Span::definition(DefinitionKind::Effect, "acme.dots", "l1", None, false);
             let queries = timer.begin(span);
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            let scope = pm_perf::Scope::begin();
+            let before = pm_perf::snapshot();
             let (b, e) = queries.unwrap_or((0, 1));
             timer.mark(&gpu.device, &mut encoder, &view, b);
             timer.mark(&gpu.device, &mut encoder, &view, e);
-            passes.push(scope.finish().get(pm_perf::Counter::ComputePasses));
+            passes.push(pm_perf::snapshot().since(&before).get(pm_perf::Counter::ComputePasses));
             watchdog.finish(&mut encoder, timer);
             gpu.queue.submit([encoder.finish()]);
             watchdog.submitted(&gpu.queue);

@@ -1145,10 +1145,6 @@ impl Mixer {
         }
     }
 
-    pub fn cache(&self) -> &Arc<SourceCache> {
-        &self.cache
-    }
-
     pub fn graph(&self) -> &Arc<MixGraph> {
         &self.graph
     }
@@ -1604,11 +1600,6 @@ impl Mixer {
                     !p.finished.load(Ordering::Acquire) && !p.head.covers(a, (b - a) as usize)
                 })
         })
-    }
-
-    /// Whether a retune glide is in progress.
-    pub fn is_gliding(&self) -> bool {
-        !self.outgoing.is_empty()
     }
 
     fn install(&mut self, doc: Arc<Document>, graph: Arc<MixGraph>) {
@@ -4726,7 +4717,7 @@ mod prepared_tests {
         };
         let mut actual = vec![vec![]; 2];
         let mut expected = vec![vec![]; 2];
-        let mut reference = StretchRun::new(2, 48_000, producer.key());
+        let mut reference = StretchRun::new(2, 48_000, 0);
         assert!(
             producer
                 .render(at, 256, &mut map, &mut read, &mut actual)
@@ -4813,7 +4804,7 @@ mod prepared_tests {
         };
         let mut actual = vec![vec![]; 2];
         let mut expected = vec![vec![]; 2];
-        let mut reference = StretchRun::new(2, 48_000, producer.key());
+        let mut reference = StretchRun::new(2, 48_000, 0);
         assert!(
             producer
                 .render(at, 256, &mut map, &mut read, &mut actual)

@@ -58,9 +58,7 @@ mod string;
 mod value;
 
 pub use deps::{ContextReads, Dependencies, FieldRead, Reach, Root, Step};
-pub use diagnostic::{
-    LENGTH_MESSAGE, expression_diagnostic, expression_diagnostic_utf16, expression_names,
-};
+pub use diagnostic::{LENGTH_MESSAGE, expression_diagnostic_utf16};
 pub use eval::EvalError;
 pub use general::GeneralBinding;
 pub use host::{Host, JsonHost, JsonRef, Shape};
@@ -258,10 +256,6 @@ impl Expression {
             bytecode::Op::MemberKey(key) => Some(&key.string),
             _ => None,
         })
-    }
-
-    pub fn dialect(&self) -> Dialect {
-        self.dialect
     }
 
     /// Binds only document/fps/index inputs of the typed numeric plan. The

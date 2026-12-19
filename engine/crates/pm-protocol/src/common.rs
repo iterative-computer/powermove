@@ -95,10 +95,6 @@ safe_uint!(
     ByteSize
 );
 safe_uint!(
-    /// A count that can exceed 32 bits (audio samples of a long export).
-    Count
-);
-safe_uint!(
     /// A monotonic host clock instant in microseconds (`mach_absolute_time`
     /// converted to µs on macOS, `QueryPerformanceCounter` on Windows,
     /// `CLOCK_MONOTONIC` on Linux). All processes on one machine share it.
@@ -186,14 +182,6 @@ impl FrameRate {
 
     pub fn is_valid(&self) -> bool {
         self.num > 0 && self.den > 0
-    }
-
-    /// True when one frame is a whole number of ticks. New rates must divide
-    /// the flick (section 5, rule 1); unusual rates already in projects keep
-    /// working through pm-time's ceil and Euclidean math.
-    pub fn divides_flick(&self) -> bool {
-        self.is_valid()
-            && (TICKS_PER_SECOND as u128 * self.den as u128).is_multiple_of(self.num as u128)
     }
 }
 
@@ -347,43 +335,6 @@ mod tests {
         assert!(rmp_serde::from_slice::<Ticks>(&bytes).is_err());
         let bytes = rmp_serde::to_vec(&-5_i64).unwrap();
         assert_eq!(rmp_serde::from_slice::<Ticks>(&bytes).unwrap().get(), -5);
-    }
-
-    #[test]
-    fn every_supported_rate_divides_the_flick() {
-        // Section 5: the supported frame rates all divide 705,600,000.
-        let rates = [
-            (24000, 1001),
-            (24, 1),
-            (25, 1),
-            (30000, 1001),
-            (30, 1),
-            (48000, 1001),
-            (48, 1),
-            (50, 1),
-            (60000, 1001),
-            (60, 1),
-            (90, 1),
-            (100, 1),
-            (120000, 1001),
-            (120, 1),
-            (240000, 1001),
-            (240, 1),
-        ];
-        for (num, den) in rates {
-            assert!(FrameRate::new(num, den).divides_flick(), "{num}/{den}");
-        }
-        // Sample rates 8 kHz to 192 kHz as "frame rates" of one sample.
-        for sr in [
-            8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000,
-        ] {
-            assert!(FrameRate::new(sr, 1).divides_flick(), "{sr}");
-        }
-        assert!(FrameRate::new(7, 1).divides_flick());
-        assert!(!FrameRate::new(11, 1).divides_flick());
-        assert!(!FrameRate::new(13, 1).divides_flick());
-        assert!(!FrameRate::new(1_000_003, 1).divides_flick());
-        assert!(!FrameRate::new(0, 1).divides_flick());
     }
 
     #[test]

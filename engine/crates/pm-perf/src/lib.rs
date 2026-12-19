@@ -24,7 +24,6 @@
 
 pub mod stall;
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -113,12 +112,6 @@ counters! {
     GpuCopies = "gpu.copies",
     /// Bytes of texture-to-buffer copies recorded (the readbacks' GPU side).
     TextureToBufferBytes = "gpu.texture_to_buffer_bytes",
-
-    // Heap (counted when the binary installs `CountingAlloc`).
-    /// Heap allocations (`alloc`, `alloc_zeroed`, and growing `realloc`s).
-    HeapAllocs = "cpu.heap_allocs",
-    /// Bytes requested by those allocations (a `realloc` counts its new size).
-    HeapAllocBytes = "cpu.heap_alloc_bytes",
 
     // Engine work.
     /// GLSL programs compiled to naga IR (glslang and the rewrites).
@@ -320,10 +313,6 @@ impl Counters {
         self.v[counter as usize]
     }
 
-    pub fn set(&mut self, counter: Counter, value: u64) {
-        self.v[counter as usize] = value;
-    }
-
     /// `self - earlier`, counter by counter (saturating: a counter never
     /// goes down on one thread).
     pub fn since(&self, earlier: &Counters) -> Counters {
@@ -332,13 +321,6 @@ impl Counters {
             *out = self.v[i].saturating_sub(earlier.v[i]);
         }
         Counters { v }
-    }
-
-    /// Adds `other` counter by counter.
-    pub fn accumulate(&mut self, other: &Counters) {
-        for (a, b) in self.v.iter_mut().zip(other.v.iter()) {
-            *a = a.wrapping_add(*b);
-        }
     }
 
     /// Every counter and its value, in catalog order.
@@ -377,70 +359,6 @@ impl std::fmt::Debug for Counters {
     }
 }
 
-/// Counts the work between its creation and [`Scope::finish`] on this thread.
-pub struct Scope {
-    start: Counters,
-}
-
-impl Scope {
-    pub fn begin() -> Scope {
-        Scope { start: snapshot() }
-    }
-
-    /// This thread's counts since [`Scope::begin`].
-    pub fn finish(&self) -> Counters {
-        snapshot().since(&self.start)
-    }
-}
-
-/// A global allocator that counts this thread's heap allocations
-/// ([`Counter::HeapAllocs`], [`Counter::HeapAllocBytes`]) and otherwise is
-/// the system allocator. Bench and test binaries install it:
-///
-/// ```ignore
-/// #[global_allocator]
-/// static ALLOC: pm_perf::CountingAlloc = pm_perf::CountingAlloc;
-/// ```
-pub struct CountingAlloc;
-
-/// Counts one heap allocation of `bytes` on this thread: what
-/// [`CountingAlloc`] does, for allocators that wrap their own (profilers).
-#[inline]
-pub fn count_alloc(bytes: usize) {
-    add(Counter::HeapAllocs, 1);
-    add(Counter::HeapAllocBytes, bytes as u64);
-}
-
-// SAFETY: every call is forwarded to `System` unchanged; counting touches
-// only const-initialized thread-local cells without destructors (no
-// allocation, no reentrancy).
-unsafe impl GlobalAlloc for CountingAlloc {
-    #[inline]
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count_alloc(layout.size());
-        unsafe { System.alloc(layout) }
-    }
-
-    #[inline]
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        count_alloc(layout.size());
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    #[inline]
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    #[inline]
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if new_size > layout.size() {
-            count_alloc(new_size);
-        }
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
 #[cfg(all(test, not(feature = "noop")))]
 mod tests {
     use super::*;
@@ -456,10 +374,10 @@ mod tests {
     }
 
     #[test]
-    fn scopes_count_this_thread_only() {
+    fn snapshots_count_this_thread_only() {
         count_globally(true);
         let global_before = snapshot_global();
-        let scope = Scope::begin();
+        let before = snapshot();
         bump(Counter::DrawCalls);
         add(Counter::UploadBytes, 40);
         cache(Counter::MediaCacheHits, Counter::MediaCacheMisses, false);
@@ -467,7 +385,7 @@ mod tests {
             .join()
             .unwrap();
         assert!(snapshot_global().since(&global_before).get(Counter::DrawCalls) >= 1001);
-        let c = scope.finish();
+        let c = snapshot().since(&before);
         assert_eq!(c.get(Counter::DrawCalls), 1);
         assert_eq!(c.get(Counter::UploadBytes), 40);
         assert_eq!(c.get(Counter::MediaCacheMisses), 1);
@@ -476,17 +394,5 @@ mod tests {
             c.to_json(),
             r#"{"gpu.draw_calls":1,"gpu.upload_bytes":40,"cache.media.misses":1}"#
         );
-    }
-
-    #[test]
-    fn since_and_accumulate() {
-        let mut a = Counters::default();
-        a.set(Counter::Submits, 5);
-        let mut b = Counters::default();
-        b.set(Counter::Submits, 7);
-        assert_eq!(b.since(&a).get(Counter::Submits), 2);
-        assert_eq!(a.since(&b).get(Counter::Submits), 0);
-        a.accumulate(&b);
-        assert_eq!(a.get(Counter::Submits), 12);
     }
 }

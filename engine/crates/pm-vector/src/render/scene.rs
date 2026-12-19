@@ -860,14 +860,6 @@ impl AtlasLayout {
         cells.sort_by_key(|c| c.item);
         Self { cells, pages }
     }
-
-    /// Bytes of the `r32float` coverage pages.
-    pub fn bytes(&self) -> u64 {
-        self.pages
-            .iter()
-            .map(|&(w, h)| u64::from(w) * u64::from(h) * 4)
-            .sum()
-    }
 }
 
 #[cfg(test)]

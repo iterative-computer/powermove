@@ -900,7 +900,7 @@ fn source_scrub_reuses_decoded_video_and_counts_work() {
     let mut renderer = Renderer::headless().unwrap();
     let size = Size::new(64, 48);
     let times = [0, 7, 7, 7, 14, 14];
-    let scope = pm_perf::Scope::begin();
+    let before = pm_perf::snapshot();
     let began = std::time::Instant::now();
     let mut frames = Vec::new();
     for frame in times {
@@ -912,7 +912,7 @@ fn source_scrub_reuses_decoded_video_and_counts_work() {
         );
     }
     let elapsed = began.elapsed();
-    let counters = scope.finish();
+    let counters = pm_perf::snapshot().since(&before);
     assert_eq!(frames[1], frames[2]);
     assert_eq!(frames[1], frames[3]);
     assert_eq!(frames[4], frames[5]);
@@ -923,17 +923,7 @@ fn source_scrub_reuses_decoded_video_and_counts_work() {
     );
     assert!(counters.get(pm_perf::Counter::DrawCalls) >= times.len() as u64);
     assert!(counters.get(pm_perf::Counter::Readbacks) >= times.len() as u64);
-    let source_buffers = renderer.frame_reuse_bytes();
-    assert!(
-        source_buffers > 0,
-        "source target and staging buffer are reusable"
-    );
     renderer.trim(64 << 20);
-    assert_eq!(
-        renderer.frame_reuse_bytes(),
-        source_buffers,
-        "a prepared source keeps its bounded readback across job work"
-    );
     let end = renderer
         .source_rgba8_export(
             &path,
@@ -956,7 +946,6 @@ fn source_scrub_reuses_decoded_video_and_counts_work() {
         .unwrap();
     assert_eq!(end, last, "an End seek holds the last presented picture");
     renderer.trim(0);
-    assert_eq!(renderer.frame_reuse_bytes(), 0);
     eprintln!(
         "source scrub: 6 frames in {:.3} ms; {}",
         elapsed.as_secs_f64() * 1000.0,
@@ -1015,11 +1004,11 @@ fn source_batch_matches_individual_video_frames_in_order() {
     assert_ne!(expected[0], expected[1], "the fixture must show motion");
     assert_ne!(expected[1], expected[2], "the fixture must show motion");
     let mut batched = Renderer::headless().unwrap();
-    let scope = pm_perf::Scope::begin();
+    let before = pm_perf::snapshot();
     let actual = batched
         .source_rgba8_batch(&path, &times, size, SourceFit::Stretch, None, false)
         .unwrap();
-    let counters = scope.finish();
+    let counters = pm_perf::snapshot().since(&before);
     assert_eq!(actual, expected);
     assert_eq!(counters.get(pm_perf::Counter::Submits), 1);
     assert_eq!(counters.get(pm_perf::Counter::Readbacks), 1);
@@ -1086,13 +1075,13 @@ fn minified_source_draws_reuse_one_pyramid() {
         expected,
         "each batched frame samples its own levels"
     );
-    let scope = pm_perf::Scope::begin();
+    let before = pm_perf::snapshot();
     for &time in &times {
         renderer
             .source_rgba8_export(&path, time, size, SourceFit::Stretch, None, false)
             .unwrap();
     }
-    let counters = scope.finish();
+    let counters = pm_perf::snapshot().since(&before);
     assert_eq!(
         counters.get(pm_perf::Counter::ComputePasses),
         times.len() as u64,

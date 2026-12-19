@@ -886,12 +886,6 @@ pub fn nominal(probe: &MediaProbe) -> Option<Rate> {
     probe.video.as_ref()?.nominal_rate.as_ref().map(|n| n.rate)
 }
 
-impl MediaProbe {
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string_pretty(self).map_err(|e| MediaError::invalid(e.to_string()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

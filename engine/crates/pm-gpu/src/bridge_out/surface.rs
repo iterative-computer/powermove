@@ -64,11 +64,6 @@ pub struct ExportedSurface {
     pub format: SurfaceFormat,
 }
 
-/// The wgpu format of a viewer surface format.
-pub fn wgpu_format(format: SurfaceFormat) -> Result<wgpu::TextureFormat, BridgeOutError> {
-    surface_formats(format).map(|(wgpu, _, _)| wgpu)
-}
-
 fn surface_formats(
     format: SurfaceFormat,
 ) -> Result<(wgpu::TextureFormat, MTLPixelFormat, u32), BridgeOutError> {

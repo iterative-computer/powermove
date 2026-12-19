@@ -252,18 +252,6 @@ impl InputFormat {
     pub fn code(self) -> u32 {
         u32::from_be_bytes(self.fourcc())
     }
-
-    /// Whether the format has an alpha channel.
-    pub fn has_alpha(self) -> bool {
-        matches!(
-            self,
-            InputFormat::Y416
-                | InputFormat::V0a8
-                | InputFormat::I420a
-                | InputFormat::Rgba8
-                | InputFormat::Rgba16
-        )
-    }
 }
 
 /// Output color tags (section 9, "Output tags"; amendment 7).
@@ -493,10 +481,6 @@ pub enum AudioCodec {
 }
 
 impl AudioCodec {
-    pub fn is_pcm(self) -> bool {
-        self.pcm_layout().is_some()
-    }
-
     /// Bits per channel and floating-point flag for uncompressed output.
     pub(crate) fn pcm_layout(self) -> Option<(u32, bool)> {
         match self {

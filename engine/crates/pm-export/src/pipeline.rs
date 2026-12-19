@@ -189,20 +189,6 @@ impl<S: Sink> Pipeline<S> {
         })
     }
 
-    pub fn spec(&self) -> &ExportSpec {
-        &self.spec
-    }
-
-    /// Frames delivered so far.
-    pub fn frames(&self) -> u64 {
-        self.next
-    }
-
-    /// Audio sample frames delivered so far.
-    pub fn audio_frames(&self) -> u64 {
-        self.audio_frames
-    }
-
     fn admit(&self) -> Result<u64, Error> {
         if self.next >= self.spec.frames {
             return Err(Error::InvalidFrame(format!(
