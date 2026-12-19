@@ -1452,7 +1452,7 @@ pub fn run_child() -> Result<()> {
                 && !matches!(settings.format, pm_protocol::priority::ExportFormat::PngStill { .. })
         };
         #[cfg(feature = "kernel")]
-        crate::studio::attach_with_export_options_fonts_sequence(
+        crate::studio::attach_with_export_options(
             &mut renderer,Arc::new(doc.clone()),&media,composition.as_str(),
             request.studio_quality,request.studio_render_scale.unwrap_or(1.),Some(&fonts),
             is_video_sequence,

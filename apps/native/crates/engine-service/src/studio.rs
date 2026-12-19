@@ -495,22 +495,13 @@ pub fn attach_with_quality(
     composition: &str,
     quality: serde_json::Value,
 ) -> Result<(), String> {
-    attach_with_export_options_fonts(renderer, doc, media, composition, Some(quality), 1., None)
+    attach_with_export_options(renderer, doc, media, composition, Some(quality), 1., None, false)
 }
 /// Frozen export options; neither quality nor scale writes the document.
+/// `video_sequence` draws the first frame with the same pipeline as the rest.
 #[cfg(feature="kernel")]
-pub fn attach_with_export_options_fonts(
-    renderer:&mut pm_render::Renderer, doc:std::sync::Arc<pm_model::Document>,
-    media:&pm_export::render::MediaPaths, composition:&str,
-    quality:Option<serde_json::Value>, scale:f32,
-    fonts:Option<&pm_render::text::host::RenderFonts>,
-)->Result<(),String>{
-    attach_with_export_options_fonts_sequence(renderer, doc, media, composition, quality, scale, fonts, false)
-}
-/// Frozen export options with explicit multi-frame video sequence flag so Frame 0
-/// uses the exact same video pipeline as Frames 1+.
-#[cfg(feature="kernel")]
-pub fn attach_with_export_options_fonts_sequence(
+#[allow(clippy::too_many_arguments)]
+pub fn attach_with_export_options(
     renderer:&mut pm_render::Renderer, doc:std::sync::Arc<pm_model::Document>,
     media:&pm_export::render::MediaPaths, composition:&str,
     quality:Option<serde_json::Value>, scale:f32,
