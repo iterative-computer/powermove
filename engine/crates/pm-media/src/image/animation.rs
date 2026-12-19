@@ -8,7 +8,6 @@
 use super::Animation;
 use crate::{MediaError, Result};
 use serde::Serialize;
-use std::path::Path;
 
 pub const MAX_SEQUENCE_FRAMES: usize = 2400;
 
@@ -130,13 +129,6 @@ impl Animation {
             MAX_SEQUENCE_FRAMES,
         )
     }
-}
-
-/// Read timing from the original bytes rather than the browser rendition.
-pub fn read_timing(path: &Path) -> Result<Option<AnimationTiming>> {
-    super::animation(path)?
-        .map(|a| a.compatibility_timing())
-        .transpose()
 }
 
 #[cfg(test)]
