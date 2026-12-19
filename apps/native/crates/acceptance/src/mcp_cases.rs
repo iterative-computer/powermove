@@ -4,16 +4,24 @@ use serde_json::json;
 type Check = Result<(), String>;
 pub fn union() -> Check {
     let f = Fixture::new()?;
-    let actual = f.session.tools();
-    // The pinned main catalog, then the native window tools (run_command).
-    assert_eq!(actual, json!(pm_mcp::catalog::served_tools()));
-    let names = actual
-        .as_array()
-        .unwrap()
+    let served = pm_mcp::catalog::served_tools();
+    let names = served
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(names.len(), actual.as_array().unwrap().len());
+    assert_eq!(names.len(), served.len());
+    // Agents are shown run_script, then the served tools a script can't replace.
+    let mut listed = vec![pm_mcp::script::spec()];
+    listed.extend(
+        served
+            .iter()
+            .filter(|t| pm_mcp::script::AGENT_TOOLS.contains(&t["name"].as_str().unwrap()))
+            .cloned(),
+    );
+    assert_eq!(f.session.tools(), json!(listed));
+    for name in pm_mcp::script::AGENT_TOOLS {
+        assert!(names.contains(name), "{name}");
+    }
     for subset in ["external", "inspection", "app"] {
         // The frozen external union is represented by tools itself; allowlist
         // keys present in the production catalog must reference exposed tools.
@@ -178,6 +186,7 @@ pub fn manage() -> Check {
 
 /// Effect admission compiles the shader without registering it or editing the project.
 pub fn validate_effect() -> Check {
+    let _process = crate::fixture::processes();
     let mut f = Fixture::new()?;
     let before = f.document()?;
     let revision = f.revision();

@@ -1,62 +1,11 @@
-//! Portable production-crate probes. No UI, codec or live Store is fabricated.
+//! Services, media storage, recorder, remote DOM and Store crates driven directly.
 use serde_json::json;
-use std::{
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::path::{Path, PathBuf};
 type Check = Result<(), String>;
 fn checked<T, E: std::fmt::Debug>(result: Result<T, E>) -> Result<T, String> {
     result.map_err(|e| format!("{e:?}"))
 }
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Result<Self, String> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = checked(std::fs::canonicalize(std::env::temp_dir()))?.join(format!(
-            "pm-acceptance-worker-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        checked(std::fs::create_dir(&path))?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-pub const IDS: &[&str] = &[
-    "W001.service-entry",
-    "W012.service-storage",
-    "W019.background-tasks",
-    "W022.media-archive",
-    "W077.render-cache",
-    "W040.native-raster",
-    "W040.remote-router",
-    "W032.native-surface",
-    "W038.store-view",
-    "W022.proxy-identity",
-];
-pub fn check(id: &str) -> Option<Check> {
-    if !IDS.contains(&id) {
-        return None;
-    }
-    Some(match id {
-        "W001.service-entry" => entry(),
-        "W012.service-storage" => storage(),
-        "W019.background-tasks" => tasks(),
-        "W022.media-archive" => archive(),
-        "W077.render-cache" => cache(),
-        "W040.native-raster" => raster(),
-        "W040.remote-router" => remote(),
-        "W032.native-surface" => surface(),
-        "W038.store-view" => store_view(),
-        "W022.proxy-identity" => proxy(),
-        _ => return None,
-    })
-}
-fn entry() -> Check {
+pub fn entry() -> Check {
     use pm_services::{
         entrypoints::*,
         error::{Result, ServiceError, ServiceErrorCode},
@@ -110,11 +59,11 @@ fn entry() -> Check {
     assert!(queue.push_file("relative.pmv".into()).is_err());
     Ok(())
 }
-fn storage() -> Check {
-    #[cfg(test)]
-    let _process_gate = crate::FIXTURE_PROCESS_GATE.lock().unwrap();
+pub fn storage() -> Check {
+    // A child being started can hold this lock's file open for a moment.
+    let _process = crate::fixture::processes();
     use pm_services::storage::ServiceStorage;
-    let scratch = Scratch::new()?;
+    let scratch = checked(crate::fixture::Scratch::new())?;
     let root = scratch.0.join("services");
     let value = json!({"unknown":{"values":[null,true,1.23456789012345]},"extension":"authored"});
     let mut storage = checked(ServiceStorage::open(&root))?;
@@ -132,7 +81,7 @@ fn storage() -> Check {
     assert!(first.path.exists());
     Ok(())
 }
-fn tasks() -> Check {
+pub fn tasks() -> Check {
     use pm_promedia::tasks::*;
     let mut tasks = BackgroundTasks::default();
     let spec = TaskSpec {
@@ -163,9 +112,9 @@ fn tasks() -> Check {
     assert!(events.reset && events.snapshot.is_empty());
     Ok(())
 }
-fn archive() -> Check {
+pub fn archive() -> Check {
     use pm_promedia::storage::*;
-    let scratch = Scratch::new()?;
+    let scratch = checked(crate::fixture::Scratch::new())?;
     let settings = StorageSettings {
         locations: [
             StorageClass::Originals,
@@ -210,7 +159,7 @@ fn archive() -> Check {
     );
     Ok(())
 }
-fn proxy() -> Check {
+pub fn proxy() -> Check {
     use pm_promedia::media::*;
     let info = MediaInfo {
         width: 1920,
@@ -287,9 +236,9 @@ fn proxy() -> Check {
     );
     Ok(())
 }
-fn cache() -> Check {
+pub fn cache() -> Check {
     use pm_promedia::cache::*;
-    let scratch = Scratch::new()?;
+    let scratch = checked(crate::fixture::Scratch::new())?;
     let root = scratch.0.join("renders");
     let key = RenderKey {
         graph: [1; 32],
@@ -314,7 +263,7 @@ fn cache() -> Check {
     assert!(cache.put(&key, b"different bytes").is_err());
     Ok(())
 }
-fn raster() -> Check {
+pub fn raster() -> Check {
     use pm_recorder::*;
     let mut canvas = checked(Canvas::new(17, 2, 1))?;
     checked(canvas.set_fill_color("#ff0000"))?;
@@ -342,7 +291,7 @@ fn raster() -> Check {
     );
     Ok(())
 }
-fn remote() -> Check {
+pub fn remote() -> Check {
     use pm_remote_dom::{protocol::*, *};
     struct Queue<T> {
         values: Vec<T>,
@@ -466,7 +415,7 @@ pub fn admit_remote_evidence(
     assert_eq!(router.inspect().sent, 2);
     Ok(())
 }
-fn surface() -> Check {
+pub fn surface() -> Check {
     use pm_surface::{binding::*, *};
     #[derive(Default)]
     struct Sink {
@@ -521,7 +470,7 @@ fn surface() -> Check {
     );
     Ok(())
 }
-fn store_view() -> Check {
+pub fn store_view() -> Check {
     use pm_store_host::{identity::*, view::*};
     let id = checked(ExtensionId::new("synthetic-ext"))?;
     let identity = checked(DataStoreIdentity::new("synthetic-profile", id.clone()))?;
@@ -553,15 +502,4 @@ fn store_view() -> Check {
     );
     assert_eq!(identity.kernel_storage_key(), "ext.synthetic-ext");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    macro_rules! cases{($($name:ident=>$id:literal),*$(,)?)=>{$(#[test]fn $name(){check($id).unwrap().unwrap();})*}}
-    cases! {entry_retry=>"W001.service-entry",storage_reopen=>"W012.service-storage",task_cancellation=>"W019.background-tasks",archive_never_delete=>"W022.media-archive",cache_invalidation=>"W077.render-cache",raster_pixels=>"W040.native-raster",remote_backpressure=>"W040.remote-router",surface_cancel=>"W032.native-surface",store_recovery=>"W038.store-view",proxy_identity=>"W022.proxy-identity"}
-    #[test]
-    fn unknown_is_not_a_pass() {
-        assert!(check("unknown").is_none());
-    }
 }

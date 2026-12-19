@@ -1,11 +1,11 @@
 // Bundled for real V8, never run under a DOM or Node. Hosts below are explicit
 // service/recorder doubles; these assertions certify no native pixels or panels.
-import { CompatRealm, RecorderCanvas } from "../../../js/compat/src";
+import { CompatRealm, RecorderCanvas } from "../../../../js/compat/src";
 import { registries, registryIDs } from "./registry-probes";
 import { controls, controlIDs } from "./control-probes";
-import * as compat from "../../../js/compat/src";
-import { RemoteDOM } from "../../../js/remote-dom/src/shim";
-import type { RecorderHost, SurfaceVersion } from "../../../js/compat/src/canvas";
+import * as compat from "../../../../js/compat/src";
+import { RemoteDOM } from "../../../../js/remote-dom/src/shim";
+import type { RecorderHost, SurfaceVersion } from "../../../../js/compat/src/canvas";
 const assert = (condition: unknown, message: string) => { if (!condition) throw Error(message); };
 Object.assign(globalThis, { PowermoveCompat: { ...compat, RemoteDOM } });
 let remoteEvidence: unknown;
@@ -13,14 +13,14 @@ let remoteReceive: ((message: any) => void) | undefined;
 export function run(id: string): boolean | Promise<boolean> {
   if (registryIDs.includes(id)) return registries(id);
   if (controlIDs.includes(id)) return controls(id);
-  if (["A659", "A689", "A691"].includes(id)) {
+  if (["commands", "services", "events"].includes(id)) {
     for (const version of [1, 2, 3] as const) {
       const errors: unknown[] = [];
       const realm = new CompatRealm({ id: `contract-${version}`, generation: 1,
         initial: { revision: 0, document: {id:"synthetic",layers:[],comps:{}}, selection:{layers:[],keys:[]}, workspace:{}, facts:{historyBusy:false,canUndo:false,canRedo:false,editLive:false} },
         host: { call(request){assert(request.method==="realm.failed","unexpected kernel call");return {}}, query(){throw Error("unexpected query")},scheduleFlush(fn){queueMicrotask(fn)},reportError(error){errors.push(error)},pinGeneration(){},unpinGeneration(){} } });
       const first = realm.extension("first", version), second = realm.extension("second", version);
-      if (id === "A659") {
+      if (id === "commands") {
         const value = { authored: 12.3456789012345 }, argument = { keep: true };
         let caught = false;
         try { first.api.commands.register({ id: "", run() {} }); } catch { caught = true; }
@@ -41,7 +41,7 @@ export function run(id: string): boolean | Promise<boolean> {
         second.api.commands.register({ id: "throws", run() { throw error; } });
         assert(second.api.commands.run("throws") === undefined, "guarded command failure return");
         assert(errors.length === 1 && (errors[0] as any).error === error, "command exception identity and owner attribution"); errors.length = 0;
-      } else if (id === "A689") {
+      } else if (id === "services") {
         const value = { n: 7, call() { return this.n; } };
         assert(first.api.services.get("absent") === null, "missing service");
         const base = first.api.services.register("synthetic", value);
@@ -78,7 +78,7 @@ export function run(id: string): boolean | Promise<boolean> {
     }
     return true;
   }
-  if (id === "W040.compat-remote-dom") {
+  if (id === "remote_dom") {
     assert(typeof process === "undefined" && typeof document === "undefined", "bare native V8 realm");
     const batches: any[] = [], errors: unknown[] = [];
     let writable = false;
@@ -105,7 +105,7 @@ export function run(id: string): boolean | Promise<boolean> {
     };
     return true;
   }
-  if (id === "W037.compat-services") {
+  if (id === "live_services") {
     const realm = new CompatRealm({ id: "synthetic", generation: 1,
       initial: { revision: 0, document: {id:"synthetic",layers:[],comps:{}}, selection:{layers:[],keys:[]}, workspace:{}, facts:{historyBusy:false,canUndo:false,canRedo:false,editLive:false} },
       host: { call(request){assert(request.method==="realm.failed","unexpected kernel call");return {}}, query(){throw Error("unexpected query")}, scheduleFlush(fn){queueMicrotask(fn)},reportError(e){throw e},pinGeneration(){},unpinGeneration(){} },
@@ -122,7 +122,7 @@ export function run(id: string): boolean | Promise<boolean> {
     one.dispose();assert(two.api.services.get("sync")===null,"dispose owns registration");
     two.dispose();realm.dispose();return true;
   }
-  if (id === "W040.compat-recorder") {
+  if (id === "recorder") {
     let next=0;const surfaces=new Map<string,{version:number,commands:unknown[]}>();const pins=new Map<string,unknown>();
     const host:RecorderHost={create(){const id=`synthetic-${next++}`;surfaces.set(id,{version:0,commands:[]});return id},reset(id){const s=surfaces.get(id)!;s.commands=[];s.version++},command(id,name,args){const s=surfaces.get(id)!;s.commands.push([name,args]);s.version++},read(){throw Error("pixels unavailable")},retainVersion(id){const s=surfaces.get(id)!;const ref={surface:id,version:s.version};pins.set(JSON.stringify(ref),structuredClone(s.commands));return ref},releaseVersion(ref:SurfaceVersion){pins.delete(JSON.stringify(ref))},release(id){surfaces.delete(id)}};
     const source=new RecorderCanvas(host,4,4),target=new RecorderCanvas(host,4,4);

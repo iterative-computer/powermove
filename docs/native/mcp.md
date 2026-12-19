@@ -237,12 +237,11 @@ their respective host coordinators. Store reads and inert built-in fork staging
 now have concrete adapters; generic registry inventory remains insufficient for
 the other contracts.
 
-Acceptance integration: **do not use `edit_video` as W033.unavailable**.
 `render_frames` has an adapter but remains unavailable without EngineHook;
 `get_workspace_state` remains pending in every standalone configuration. Other
 stable pending choices are `import_media`, `replace_media`, `edit_3d`,
 `generate_captions`, `capture_panel`, `computer_use_panel` and the Store/agent
-families. This lane does not edit pm-acceptance.
+families.
 
 ## Wave 3 backing audit and native bindings
 
@@ -994,7 +993,6 @@ The Settings host must bind the native adapter and existing review/apply APIs to
 its command registry and consent UI. That registry/native shell is outside this
 lane's owned files. Actual installed-client restart, both signed architectures,
 configuration environment selection and descendant drainage remain Mac checks.
-No A02 or other main-delta row is marked fully closed by this component alone.
 
 ### Target any composition
 

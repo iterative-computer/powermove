@@ -8,8 +8,7 @@ Behaviour source (wins on behaviour and keys):
 `v1.2.0:apps/desktop/src/extensions/timeline/` (`timeline.ts`, `index.ts`,
 `comp-tabs.ts`, `markers.ts`, `property-reveal.ts`, `property-values.ts`,
 `keyframe-navigation.ts`, `directional-snap.ts`, `track-view.ts`,
-`graph-*.ts`). Workflows W051–W062, W079–W083 in
-[w1-workflows.md](../../w1-workflows.md).
+`graph-*.ts`).
 
 ## 1. Model contract (proposed names)
 

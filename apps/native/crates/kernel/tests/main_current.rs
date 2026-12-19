@@ -128,7 +128,7 @@ fn main_saved_project_opens_and_an_untouched_save_keeps_every_document_value() {
     assert!(store.media().get("owned").is_some());
     assert!(store.media().get("linked").is_none());
 
-    // The fixture carries main-delta.md's data section (guards regeneration).
+    // The fixture carries everything main added to the file (guards regeneration).
     let text = to_canonical_string(&original);
     for needle in [
         r#""version":99"#,

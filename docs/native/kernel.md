@@ -723,7 +723,7 @@ cargo test --locked -p pm-kernel -p pm-native-migrate -p pm-first-launch
 cargo run --locked -p pm-kernel --bin pm-journal-soak -- --rounds 1000 --seed 71
 cargo clippy --locked -p pm-kernel -p pm-native-migrate -p pm-first-launch --all-targets --no-deps -- -D warnings
 cargo fmt -p pm-kernel -p pm-native-migrate -p pm-first-launch --check
-cargo run --locked -p pm-acceptance -- --case W071.fractional-rate
+CASE=fractional_rate cargo test --locked -p pm-acceptance
 ```
 
 The tagged tests require local `v1.2.0` and `v1.3.0` tags, plus Node with

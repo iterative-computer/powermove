@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "crates/acceptance/runtime"]
+members = ["crates/*"]
 exclude = ["vendor/gpui-ce", "vendor/taffy"]
 
 [workspace.package]

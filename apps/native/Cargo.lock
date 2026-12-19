@@ -5715,20 +5715,10 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 name = "pm-acceptance"
 version = "0.1.0"
 dependencies = [
+ "pm-compat-runner",
  "pm-kernel",
  "pm-mcp",
  "pm-model",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "pm-acceptance-runtime"
-version = "0.1.0"
-dependencies = [
- "pm-acceptance",
- "pm-compat-runner",
- "pm-mcp",
  "pm-promedia",
  "pm-recorder",
  "pm-remote-dom",
@@ -5736,6 +5726,7 @@ dependencies = [
  "pm-services",
  "pm-store-host",
  "pm-surface",
+ "serde",
  "serde_json",
 ]
 

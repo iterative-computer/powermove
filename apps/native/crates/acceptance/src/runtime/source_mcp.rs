@@ -1,5 +1,5 @@
 //! Actual file-backed MCP source adapter, using only disposable synthetic input.
-use pm_acceptance::fixture::{Fixture, tool_error};
+use crate::fixture::{Fixture, tool_error};
 use pm_mcp::extensions::ExtensionHost;
 use serde_json::{Value, json};
 use std::{
@@ -137,11 +137,4 @@ pub fn fork() -> Check {
         assert_eq!(checked(fs::read(source.join("index.ts")))?, bytes);
     }
     Ok(())
-}
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn actual_mcp_fork_retains_source_base_and_archives() {
-        super::fork().unwrap();
-    }
 }

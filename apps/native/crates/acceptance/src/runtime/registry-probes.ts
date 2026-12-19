@@ -1,8 +1,8 @@
 // Public v1–3 contribution contracts, executed in native V8. No DOM is needed.
-import { CompatRealm } from "../../../js/compat/src";
+import { CompatRealm } from "../../../../js/compat/src";
 const assert = (ok: unknown, label: string) => { if (!ok) throw Error(label); };
 const refuses = (action: () => unknown) => { let threw = false; try { action(); } catch { threw = true; } assert(threw, "invalid contribution refused"); };
-export const registryIDs = ["A660", "A661", "A662", "A663", "A666", "A668", "A669", "A678", "A693", "A695", "A696", "A698"];
+export const registryIDs = ["keybindings", "effects", "transitions", "layers", "themes", "menus", "status", "inspector_sections", "vars", "menu_locations", "inspector_placements", "status_items"];
 export async function registries(id: string): Promise<boolean> {
   for (const version of [1, 2, 3] as const) {
     const errors: any[] = [];
@@ -12,7 +12,7 @@ export async function registries(id: string): Promise<boolean> {
     const vars = {authored:"λ",empty:"",invalid:7} as any;
     const first = realm.extension("first", version, {vars}), second = realm.extension("second", version);
     try {
-      if (id === "A660") {
+      if (id === "keybindings") {
         const api = first.api.keybindings, other = second.api.keybindings;
         refuses(() => api.bind({key:"",command:"one"})); refuses(() => api.bind({key:"x",command:""}));
         const base = api.bind({key:"Command+Shift+X",command:"one",args:[{exact:1.23456789012345}],priority:12,inFields:true,repeat:true});
@@ -26,10 +26,10 @@ export async function registries(id: string): Promise<boolean> {
         api.unbind("cmd+shift+x"); base.dispose(); assert(api.list().length === 0, "unbind and stale disposal");
         api.bind({key:"x",command:"one"}); other.unbind("x",true); assert(api.list().length === 0, "explicit all-owner unbind");
         api.bind({key:"y",command:"owned"}); first.dispose(); assert(other.list().length === 0, "owner binding disposal");
-      } else if (["A661", "A662", "A663"].includes(id)) {
-        const family = id === "A661" ? "effects" : id === "A662" ? "transitions" : "layers";
+      } else if (["effects", "transitions", "layers"].includes(id)) {
+        const family = id === "effects" ? "effects" : id === "transitions" ? "transitions" : "layers";
         const api = first.api[family], other = second.api[family];
-        const definition = id === "A663"
+        const definition = id === "layers"
           ? {id:"synthetic.layer",label:"Synthetic",version:1,params:[],defaults:{exact:1.23456789012345},renderer:{kind:"fragment",fragment:"void main(){}"}}
           : {id:"Synthetic.effect",label:"Synthetic",group:"Synthetic",params:[{k:"amount",def:1}],frag:"outColor=vec4(1.);"};
         assert(api.get("missing") === undefined, "missing registry definition");
@@ -42,7 +42,7 @@ export async function registries(id: string): Promise<boolean> {
         top.dispose(); top.dispose(); assert(other.get(definition.id) === definition, "definition restoration");
         other.register(replacement); base.dispose(); assert(api.get(definition.id) === replacement, "buried definition disposal");
         second.dispose(); assert(api.list().length === 0, "owner definition disposal");
-      } else if (id === "A666") {
+      } else if (id === "themes") {
         const api = first.api.theme;
         refuses(() => api.register({id:""})); refuses(() => api.register({id:"bad",tokens:{invalid:"synthetic"}}));
         // Authored opaque token values only; this check makes no design choice or pixels.
@@ -56,8 +56,8 @@ export async function registries(id: string): Promise<boolean> {
         const replacement = {...definition,scheme:"light"}, top = second.api.theme.register(replacement);
         assert(api.list()[0] === replacement, "theme override"); top.dispose(); assert(api.list()[0] === definition, "theme restoration");
         base.dispose(); first.dispose(); assert(second.api.theme.list().length === 0, "theme disposal");
-      } else if (id === "A668" || id === "A695") {
-        for (const location of id === "A695" ? ["titlebar:right","panel:context","layer:context","timeline:context","viewer:context"] : ["synthetic"]) {
+      } else if (id === "menus" || id === "menu_locations") {
+        for (const location of id === "menu_locations" ? ["titlebar:right","panel:context","layer:context","timeline:context","viewer:context"] : ["synthetic"]) {
         const contributor = realm.extension(`contributor-${location}`,version);
         const api = first.api.menus, context = {exact:1.23456789012345}, calls: string[] = [];
         refuses(() => api.contribute(location, null));
@@ -74,7 +74,7 @@ export async function registries(id: string): Promise<boolean> {
         assert(api.collect(location,context)[0] === item && errors.length === 1 && errors.pop().error === thrown, "menu exception attribution");
         base.dispose(); contributor.dispose(); assert(api.collect(location,context).length === 0, "owner menu disposal");
               }
-      } else if (id === "A669" || id === "A698") {
+      } else if (id === "status" || id === "status_items") {
         const api = first.api.status; let value = "first", clicks = 0;
         refuses(() => api.register({id:"",text:()=>""})); refuses(() => api.register({id:"bad",text:"bad"}));
         const base = api.register({id:"synthetic",side:"left",title:"Authored title",text:()=>value,onClick:()=>++clicks});
@@ -89,7 +89,7 @@ export async function registries(id: string): Promise<boolean> {
         const right = api.register({id:"right",side:"right",title:"Authored right title",text:()=>"right value"});
         const entry = api.list().find((item:any)=>item.id === "right"); assert(entry.side === "right" && entry.title === "Authored right title" && entry.text() === "right value", "right status metadata and callback");right.dispose();
         second.dispose(); assert(api.list().length === 0, "status owner disposal");
-      } else if (id === "A678" || id === "A696") {
+      } else if (id === "inspector_sections" || id === "inspector_placements") {
         const api = first.api.inspector; let cleaned = 0;
         refuses(() => api.registerSection({id:"bad",title:"Bad",build(){},after:"invalid"}));
         const context = {exact:"λ"}, target = {replaceChildren(){cleaned++}};
@@ -103,7 +103,7 @@ export async function registries(id: string): Promise<boolean> {
           const section = api.sections()[0]; assert(section.after === placement && section.when() === false,"explicit section placement and false condition"); visible = true; assert(section.when() === true,"live condition");registration.dispose();
         }
         second.api.inspector.registerSection({id:"owned",title:"Synthetic",build(){}}); second.dispose(); assert(api.sections().length === 0,"owner section disposal");
-      } else if (id === "A693") {
+      } else if (id === "vars") {
         const api = first.api.vars;
         vars.authored = "changed after activation";
         assert(api.get("authored") === "λ" && api.get("empty") === "" && api.get("missing") === undefined, "activation-owned exact variable values");

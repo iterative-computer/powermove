@@ -1,11 +1,17 @@
-//! Disposable synthetic profiles and read-only corpus inputs. Source bytes are
-//! copied before opening: locks, saves and recovery never touch the corpus.
+//! Disposable synthetic profiles and projects.
 use pm_mcp::{Automation, McpSession};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
+
+/// Held while a case starts a child process, and by the one that checks a
+/// service lock is released: a child being started shares open files briefly.
+pub fn processes() -> MutexGuard<'static, ()> {
+    static PROCESSES: Mutex<()> = Mutex::new(());
+    PROCESSES.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub struct Scratch(pub PathBuf);
 impl Scratch {
@@ -14,22 +20,6 @@ impl Scratch {
             .join(pm_kernel::new_id("pm-acceptance-synthetic"));
         std::fs::create_dir(&path)?;
         Ok(Self(path))
-    }
-    pub fn copy(&self, source: &Path, ordinal: usize) -> std::io::Result<PathBuf> {
-        if !std::fs::symlink_metadata(source)?.file_type().is_file() {
-            return Err(std::io::Error::other(
-                "corpus input must be an ordinary file",
-            ));
-        }
-        let destination = self.0.join(format!("corpus-{ordinal:04}.pmv"));
-        // create_new prevents an accidental overwrite even inside our scratch.
-        let mut input = std::fs::File::open(source)?;
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&destination)?;
-        std::io::copy(&mut input, &mut out)?;
-        Ok(destination)
     }
 }
 impl Drop for Scratch {
@@ -162,9 +152,8 @@ pub fn clip_project() -> Value {
     json!({"id":"P-synthetic","name":"Synthetic source handles","compId":"C-main","compName":"Main","w":320,"h":180,"fps":30,"dur":12,"bg":"#000000","work":[0,12],"markers":[],"comps":{},"assets":{"A-video":{"id":"A-video","kind":"video","name":"synthetic-frames.mov","dur":12}},"layers":[{"id":"L-clip","type":"video","name":"Synthetic numbered frames","from":2,"dur":3,"on":true,"d":{"asset":"A-video","fit":"cover","trim":1,"speed":2,"w":320,"h":180},"p":{"opacity":{"v":100,"kf":[{"i":"K-a","t":0,"v":25},{"i":"K-b","t":2,"v":75}],"expr":null}}}]})
 }
 
-/// These are public engine regression fixtures, never profile/project samples.
-/// Include bytes at compile time so the installed runner needs no source tree.
-pub const CORPUS: &[(&str, &[u8])] = &[
+/// Public synthetic projects in every container version the app has written.
+pub const PROJECTS: &[(&str, &[u8])] = &[
     (
         "json",
         include_bytes!(
@@ -180,15 +169,3 @@ pub const CORPUS: &[(&str, &[u8])] = &[
         include_bytes!("../../../../../engine/crates/pm-model/tests/fixtures/containers/pmv4.pmv"),
     ),
 ];
-pub fn corpus_fixture(name: &str) -> Result<(), String> {
-    let (_, bytes) = CORPUS
-        .iter()
-        .find(|(id, _)| *id == name)
-        .ok_or("unknown public corpus fixture")?;
-    let source = Scratch::new().map_err(|e| e.to_string())?;
-    let path = source.0.join("public-synthetic.pmv");
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    crate::scenarios::corpus_copy(&path, 0)?;
-    assert_eq!(std::fs::read(path).map_err(|e| e.to_string())?, *bytes);
-    Ok(())
-}
