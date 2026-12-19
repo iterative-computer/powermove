@@ -61,7 +61,7 @@ pub mod three;
 mod upload;
 pub mod vector;
 
-pub use assets::{AssetResolver, MapResolver, SourcePaths};
+pub use assets::{AssetResolver, MapResolver};
 pub use capability::{
     Feature, Unsupported, unsupported, unsupported_for, unsupported_with_definitions,
     unsupported_with_fonts, unsupported_with_media,

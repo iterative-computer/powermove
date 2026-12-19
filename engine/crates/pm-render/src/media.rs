@@ -2489,11 +2489,6 @@ impl MediaCache {
         self.stills.held() as u64
     }
 
-    /// Bytes of converted textures held (images and decoded frames).
-    pub fn texture_bytes(&self) -> u64 {
-        self.bytes
-    }
-
     /// Whether a still kept here is in `texture`.
     pub(crate) fn holds_image(&self, texture: &wgpu::Texture) -> bool {
         self.images.values().any(|image| image.texture == *texture)

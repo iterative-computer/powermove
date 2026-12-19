@@ -905,18 +905,6 @@ impl Renderer {
         out
     }
 
-    /// Applies a kernel update (`pushDefinitions`); the failures are
-    /// `DefinitionsApplied.failures`. In force for every later frame.
-    pub fn apply_definitions(
-        &mut self,
-        update: &pm_protocol::definitions::DefinitionsUpdate,
-    ) -> Result<Vec<pm_protocol::error::EngineError>, pm_protocol::definitions::UpdateError> {
-        let out = self.effects.apply(update);
-        self.reuse.geometry.clear_membership();
-        self.refresh_meshes();
-        out
-    }
-
     /// Forgets every definition: effects and transitions are routed again.
     pub fn clear_definitions(&mut self) {
         self.effects.clear();
@@ -1024,24 +1012,6 @@ impl Renderer {
         key: &str,
     ) -> Option<Vec<Arc<crate::shader_layers::FallbackPixels>>> {
         self.effects.fallback.textures(key)
-    }
-
-    /// What the shader UI is told about the shader and extension layers of
-    /// `composition` and the compositions it nests, at the document's
-    /// revision (`crate::shader_layers::reports`): shader layers whose code
-    /// does not compile and extension layers whose definition is missing.
-    pub fn layer_reports(
-        &self,
-        document: &pm_model::Document,
-        composition: &str,
-    ) -> Vec<pm_protocol::error::EngineError> {
-        let meshes = self.options3d.mesh_definitions.clone();
-        crate::shader_layers::layer_reports(
-            document,
-            composition,
-            effect_host(&self.effect_host, &self.effects).and_then(|e| e.layer_definitions()),
-            &|id| meshes.contains_key(id),
-        )
     }
 
     /// Shader-layer programs built and fallback pixels held.
@@ -1963,13 +1933,6 @@ impl Renderer {
         self.missing_effects.clear();
     }
 
-    /// Native SVG fallback diagnostic for the most recently resolved SVG.
-    /// The reason names the unsupported feature or resource/device limit;
-    /// it never requires an editor window or host raster request.
-    pub fn svg_fallback_reason(&self) -> Option<&str> {
-        self.vector.svg_fallback_reason()
-    }
-
     /// The vector cache's standing bound, enforced while frames render
     /// (default: today's raster cache, 192 MiB and 4096 entries).
     pub fn set_vector_cache_budget(&mut self, max_bytes: u64, max_entries: usize) {
@@ -2041,34 +2004,6 @@ impl Renderer {
             } else {
                 Precision::Float16
             });
-    }
-
-    /// Prewarms Studio's Fast raster pipelines and material-capture renderer
-    /// pipelines for `document` so the first frame entering a 3D section does
-    /// not stall compiling shaders.
-    pub fn prewarm_studio(&mut self, document: &Document, composition: &str, ticks: i64) {
-        let Some(settings) = self.options3d.studio else {
-            return;
-        };
-        let Some(pass) = self.scene3d.provider.as_mut() else {
-            return;
-        };
-        let request = crate::scene3d::provider::SceneRequest {
-            composition: composition.to_owned(),
-            revision: document.revision(),
-            ticks,
-            width: 1,
-            height: 1,
-        };
-        pass.prewarm(&self.device, &self.queue, document, &request, settings.preview);
-    }
-
-    /// Asks the font registry for the faces `document`'s text layers lay out
-    /// with ([`crate::text::TextContext::prefetch_fonts`]): the presenter
-    /// calls this at rest, so the first seek to a text layer does not wait
-    /// for them.
-    pub fn prefetch_fonts(&mut self, document: &Document) {
-        self.text.prefetch_fonts(document);
     }
 
     /// Renders `composition` at `time` into a new texture.
@@ -2992,28 +2927,6 @@ impl Renderer {
             .map(|t| pm_gpu::readback::read_f32(&self.device, &self.queue, &t.texture))
             .transpose()
             .map_err(Into::into)
-    }
-
-    /// Section 9's pass-through candidate: when the frame is one video
-    /// source drawn 1:1 over the whole output (no transform, crop,
-    /// resampling, or opacity), the source, its time, and the frame facts
-    /// `pm_color::chroma::pass_through` needs. The exporter then compares
-    /// the source's format, range, subsampling, and siting with the output
-    /// and copies its Y′CbCr planes when they match. `None` for any other
-    /// frame.
-    pub fn pass_through(
-        &mut self,
-        document: &Document,
-        composition: &str,
-        time: Ticks,
-        request: &RenderRequest,
-        assets: &dyn AssetResolver,
-    ) -> Result<Option<PassThrough>, RenderError> {
-        let footage = self.footage(document, composition, time, request, assets)?;
-        Ok(footage.candidate.map(|mut candidate| {
-            candidate.facts.untransformed &= request.region.is_none();
-            candidate
-        }))
     }
 
     /// The canvas raster of one text or captions layer at composition time

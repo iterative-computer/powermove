@@ -61,16 +61,6 @@ pub enum Node {
     Adjustment(AdjustmentNode),
 }
 
-impl Node {
-    /// The layer this node belongs to.
-    pub fn layer(&self) -> &str {
-        match self {
-            Node::Layer(l) => &l.layer,
-            Node::Adjustment(a) => &a.layer,
-        }
-    }
-}
-
 /// 2.5D per-pixel depth-of-field parameters on a projected layer or 3D group.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Dof25d {

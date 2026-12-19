@@ -29,7 +29,6 @@
 pub mod exec;
 pub mod fallback;
 pub mod plan;
-pub mod reports;
 pub mod translate;
 pub mod uniforms;
 
@@ -38,11 +37,10 @@ use std::sync::OnceLock;
 use pm_protocol::definitions::DefinitionSnapshot;
 
 pub use fallback::{
-    Bands, FallbackBand, FallbackFailure, FallbackHost, FallbackJob, FallbackPixels,
-    FallbackRequest, FallbackStore, FallbackUnit,
+    FallbackBand, FallbackFailure, FallbackHost, FallbackJob, FallbackPixels, FallbackRequest,
+    FallbackStore, FallbackUnit,
 };
 pub use plan::{ProgramRef, ShaderSource};
-pub use reports::layer_reports;
 pub use uniforms::{Control, UniformDef, UniformType, parse_float, parse_uniforms};
 
 /// What the engine embeds of the app's shader-layer runtime
@@ -153,9 +151,6 @@ pub fn mesh_definitions(
         .collect()
 }
 
-/// The built-in Studio Cube definition id.
-pub const STUDIO_CUBE: &str = "powermove.3d.studio-cube";
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,7 +165,11 @@ mod tests {
             b.presets[0].code, b.template,
             "Aurora Field is the template"
         );
-        assert!(b.layers.iter().any(|l| l.id.as_str() == STUDIO_CUBE));
+        assert!(
+            b.layers
+                .iter()
+                .any(|l| l.id.as_str() == "powermove.3d.studio-cube")
+        );
     }
 
     #[test]

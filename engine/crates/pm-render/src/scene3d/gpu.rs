@@ -623,16 +623,6 @@ impl Scene3dRenderer {
         self.prepass = None;
     }
 
-    /// The math mode the programs compile with on `device` (fast when the
-    /// device has no passthrough shaders).
-    pub fn math_mode(&self, device: &wgpu::Device) -> MathMode {
-        if self.math != MathMode::Fast && pm_gpu::msl::supported(device) {
-            self.math
-        } else {
-            MathMode::Fast
-        }
-    }
-
     /// Sets the MSAA sample count (4 as today's canvas; 1 only to classify
     /// MSAA edges for parity).
     pub fn set_samples(&mut self, samples: u32) {

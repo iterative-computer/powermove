@@ -54,12 +54,6 @@ pub struct Maps {
     pub ao: bool,
 }
 
-impl Maps {
-    pub fn any(&self) -> bool {
-        self.color || self.normal || self.roughness || self.metalness || self.emissive || self.ao
-    }
-}
-
 fn uv(on: bool) -> Option<String> {
     on.then(|| "uv".to_owned())
 }

@@ -1348,7 +1348,8 @@ fn a_conformed_rate_shows_frame_n_at_n_over_rate() {
         pm_time::Rate::FPS_30,
     );
     for n in 0..src.pts.len() {
-        assert_eq!(plain.pick(&src, src.time_of(n)).unwrap().frame, n);
+        let t = pm_media::time::ticks_of(src.pts[n], src.index.timebase);
+        assert_eq!(plain.pick(&src, t).unwrap().frame, n);
     }
 }
 
