@@ -1296,10 +1296,7 @@ pub fn run_child() -> Result<()> {
             composition,
             settings,
             ..
-        } = request.spec
-        else {
-            anyhow::bail!("expected export spec");
-        };
+        } = request.spec;
         use pm_protocol::validate::Validate;
         settings.validate().map_err(|e| anyhow::anyhow!("{e:?}"))?;
         ensure!(
