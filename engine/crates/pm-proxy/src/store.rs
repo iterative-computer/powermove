@@ -233,71 +233,6 @@ impl ProxyStore {
         }))
     }
 
-    /// Rebinds generated media after a move, relink or relaunch using the
-    /// original's full hash. Newest validated matching recipe wins.
-    /// Interruption is checked during directory scanning and after each hash
-    /// chunk. Viewer-owned workers use this to stop promptly when their view
-    /// closes.
-    pub fn find_for_source_cancel(
-        &self,
-        source_hash: &str,
-        format: Option<ProxyFormat>,
-        size: Option<ProxySize>,
-        cancelled: impl Fn() -> bool,
-    ) -> Result<Option<StoredProxy>> {
-        if source_hash.len() != 64 || !source_hash.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err(ProxyError::InvalidMedia(
-                "source hash must be BLAKE3 hex".into(),
-            ));
-        }
-        let mut matches = Vec::new();
-        for shard in fs::read_dir(&self.root)? {
-            if cancelled() {
-                return Err(ProxyError::Cancelled);
-            }
-            let shard = shard?;
-            if !shard.file_type()?.is_dir() {
-                continue;
-            }
-            for entry in fs::read_dir(shard.path())? {
-                if cancelled() {
-                    return Err(ProxyError::Cancelled);
-                }
-                let entry = entry?;
-                if entry.path().extension().is_none_or(|ext| ext != "json") {
-                    continue;
-                }
-                let Ok(data) = fs::read(entry.path()) else {
-                    continue;
-                };
-                let Ok(record) = serde_json::from_slice::<StoredRecord>(&data) else {
-                    continue;
-                };
-                if record.recipe.version != ProxyRecipe::VERSION
-                    || !record.source_hash.eq_ignore_ascii_case(source_hash)
-                    || format.is_some_and(|v| record.recipe.requested_format != v)
-                    || size.is_some_and(|v| record.recipe.requested_size != v)
-                {
-                    continue;
-                }
-                let modified = entry.metadata()?.modified()?;
-                matches.push((modified, record.recipe));
-            }
-        }
-        matches.sort_by_key(|b| std::cmp::Reverse(b.0));
-        for (_, recipe) in matches {
-            if cancelled() {
-                return Err(ProxyError::Cancelled);
-            }
-            match self.lookup_cancel(source_hash, &recipe, &cancelled) {
-                Ok(Some(stored)) => return Ok(Some(stored)),
-                Err(ProxyError::Cancelled) => return Err(ProxyError::Cancelled),
-                _ => {}
-            }
-        }
-        Ok(None)
-    }
-
     /// Commits a validated temporary MOV by atomic rename, then writes the
     /// record atomically. `media` must be in this store's filesystem.
     pub fn commit(
@@ -403,11 +338,6 @@ pub fn free_bytes(path: &Path) -> Result<(u64, u64)> {
         u64::from(stat.f_bavail).saturating_mul(stat.f_frsize),
         u64::from(stat.f_blocks).saturating_mul(stat.f_frsize),
     ))
-}
-
-/// Keep max(5 GiB, 1% capacity) free, plus room for the pending output.
-pub fn disk_guard(available: u64, capacity: u64) -> bool {
-    available >= disk_reserve(capacity)
 }
 
 /// Encoded-size planning estimate, in bytes per output pixel per frame.
