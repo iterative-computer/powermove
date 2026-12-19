@@ -4,6 +4,7 @@
 struct Guide { albedo:vec3f, normal:vec3f, coverage:f32, depth:f32, specular:f32 }
 fn denoising_guide(origin:vec3f, direction:vec3f) -> Guide {
   var ro=origin;var rd=direction;var tint=vec3f(1.);
+  var absorption=vec3f(0.);
   var result=Guide(vec3f(0.),vec3f(0.),0.,0.,0.);
   var primary=true;let band=floor(rnd()*3.);
   var minimum = ray_epsilon();
@@ -13,8 +14,21 @@ fn denoising_guide(origin:vec3f, direction:vec3f) -> Guide {
     else{h=secondary_intersect_from(ro,rd,minimum,BIG);}
     minimum = ray_epsilon();
     let tf=floor_t(ro,rd);
+    // Preserve the colour of the feature seen through the pane. Once
+    // inside, reflection continues in the same absorbing medium.
+    if(any(absorption>vec3f(0.))){
+      tint*=exp(-absorption*clamp(min(h.t,tf),0.,1e6));
+    }
     if(tf<h.t){result.albedo=tint*P.env_horizon.w;result.normal=vec3f(0.,1.,0.);return result;}
-    if(h.tri<0){result.albedo=select(tint,vec3f(0.),primary);return result;}
+    if(h.tri<0){
+      // A camera-visible environment contributes to the beauty buffer like
+      // an emissive surface. Leave its depth at infinity for reprojection.
+      if(primary && map_count()>0u && world_row(1u).z>0.5){
+        result.coverage=1.;result.normal=-rd;
+      }
+      result.albedo=select(tint,vec3f(0.),primary && result.coverage==0.);
+      return result;
+    }
     let sf=surface(ro,rd,h);let m=sf.m;
     let front=dot(rd,sf.ng)<0.;
     if ((m.extra.z < .999 && rnd() >= m.extra.z) || (!front && (u32(m.policy.y) & 4u) == 0u)) {
@@ -33,16 +47,23 @@ fn denoising_guide(origin:vec3f, direction:vec3f) -> Guide {
     if(!near_delta || (transmission<.5 && m.base.w<.5)){
       result.albedo=tint*m.base.xyz;result.normal=n;return result;
     }
-    let v=-rd;let tb=basis(n);
-    let hm=tb*sample_vndf(transpose(tb)*v,max(m.spec.x*m.spec.x,.0005),rnd2());
+    let v=-rd;
+    shading.tangent=shading.sampled_tangent;
+    let hm=interface_normal(m,n,v,max(m.spec.x*m.spec.x,.0005),rnd2());
     if(transmission>.5){
       let ior=max(1.0001,m.extra.x+m.layers.z*.04*(band-1.));
-      let eta=select(1./ior,ior,front);
+      let entering=front || thin_glass(m);
+      let eta=select(1./ior,ior,entering);
       let F=fresnel_dielectric(abs(dot(v,hm)),eta);
       var next=reflect(rd,hm);
       if(rnd()>=F){
-        let refracted=select(refract(rd,hm,1./eta),rd,(u32(m.policy.y)&64u)!=0u);
-        if(dot(refracted,refracted)>.5){next=refracted;tint*=m.base.xyz;}
+        let refracted=select(refract(rd,hm,1./eta),rd,thin_glass(m));
+        if(dot(refracted,refracted)>.5){
+          next=refracted;
+          tint*=m.base.xyz;
+          if(!entering){absorption=vec3f(0.);}
+          else if(shading.volume.w>0.){absorption=glass_absorption(shading.volume);}
+        }
       }
       rd=next;
     }else{rd=reflect(rd,hm);tint*=m.base.xyz;}
@@ -56,6 +77,7 @@ fn aovs(@builtin(global_invocation_id) gid:vec3u){
   let w=P.dims.x;let h=P.dims.y;if(gid.x>=w || gid.y>=h){return;}
   let idx=gid.y*w+gid.x;
   // Deterministic strata keep the lens guides stable across output frames.
+  cur_pixel_idx=idx;
   seed=pcg(idx^0x5bd1e995u);
   var albedo=vec3f(0.);var normal=vec3f(0.);var hits=0.;var dist=0.;var specular=0.;
   let count=u32(select(64.,clamp(-P.caustic.w,1.,64.),P.caustic.w<0.));
@@ -63,6 +85,7 @@ fn aovs(@builtin(global_invocation_id) gid:vec3u){
   loop {if(count%columns==0u){break;}columns-=1u;}
   let rows=count/columns;
   for(var k=0u;k<count;k++){
+    path_sample=k;
     let jitter=(vec2f(f32(k%columns),f32(k/columns))+rnd2())/vec2f(f32(columns),f32(rows));
     let ray=camera_ray(vec2f(gid.xy)+film_jitter(jitter));
     let guide=denoising_guide(ray[0],ray[1]);

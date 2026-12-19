@@ -21,7 +21,7 @@ export interface ViewerModel {
   studio?: {
     /** The composition draws Studio objects or extrusions. */
     hasScene?: boolean;
-    /** `fast` the raster preview (default), `live` the path tracer, `refine` Quality. */
+    /** Quality is automatic. View menu overrides can still select raster or live. */
     tier: "fast" | "live" | "refine";
     tool?: "move" | "rotate" | "scale" | "orbit" | "pan" | "zoom" | "light";
     look?: "camera" | "free";
@@ -39,10 +39,8 @@ export interface ViewerModel {
       samplesTarget: number;
       stage: "sampling" | "denoising" | "complete";
     };
-    /** Quality, paused, before the first progress report. */
-    pending?: boolean;
-    /** "guided" when this build has no Open Image Denoise (the engine's own filter). */
-    denoiser?: "oidn" | "guided";
+    /** One paused frame being rendered, through GPU completion. */
+    render?: { id: number; width: number; height: number };
   } | null;
 }
 /** Observed host facts, never inferred from an enqueued intent. No pixel data. */
@@ -118,8 +116,18 @@ export function snapshot(value: unknown): ViewerSnapshot {
     finite(m.effectiveQuality);
     if (m.effectiveQuality < 0.25 || m.effectiveQuality > 1)
       throw new RangeError("Invalid effective quality");
-    if (m.studio !== undefined && m.studio !== null)
-      oneOf(record(m.studio).tier, ["fast", "live", "refine"]);
+    if (m.studio !== undefined && m.studio !== null) {
+      const studio = record(m.studio);
+      oneOf(studio.tier, ["fast", "live", "refine"]);
+      if (studio.render !== undefined) {
+        const job = record(studio.render);
+        for (const field of [job.id, job.width, job.height]) {
+          finite(field);
+          if (!Number.isSafeInteger(field) || field <= 0)
+            throw new RangeError("Invalid preview job");
+        }
+      }
+    }
     finite(m.selectionCount);
     if (!Number.isSafeInteger(m.selectionCount) || m.selectionCount < 0)
       throw new RangeError("Invalid selection count");
@@ -173,18 +181,16 @@ export const channelViews = [
   { v: "viewer.showAlpha", label: "Alpha" },
   { v: "viewer.showAlphaOverlay", label: "Alpha Overlay" },
 ];
-/** How the viewer draws a 3D scene; exports always render in full. */
-export const studioTiers = [
-  { v: "fast", label: "Fast" },
-  { v: "live", label: "Rendered" },
-  { v: "refine", label: "Quality" },
-];
 export const zoomPresets = [0.05, 0.125, 0.25, 0.5, 1, 2, 4, 8] as const;
 export const resolutions = [
   { v: "auto", label: "Auto" },
   { v: "1", label: "Full" },
   { v: "0.5", label: "Half" },
   { v: "0.25", label: "Quarter" },
+];
+export const studioResolutions = [
+  { v: "auto", label: "Auto" },
+  { v: "1", label: "Full Quality" },
 ];
 export function percent(zoom: number) {
   const n = zoom * 100;
@@ -209,6 +215,7 @@ export function effectiveResolution(m: ViewerModel): string | null {
     : null;
 }
 export function resolutionTitle(m: ViewerModel) {
+  if (m.studio?.hasScene) return m.quality === "1" ? "Full Quality" : "Auto";
   const label = resolutions.find((o) => o.v === m.quality)!.label;
   const effective = effectiveResolution(m);
   return m.quality === "auto" && effective && effective !== "Full"

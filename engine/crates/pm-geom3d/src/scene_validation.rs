@@ -941,6 +941,22 @@ fn material(v: &Value, path: &str) -> Check {
     Ok(())
 }
 
+/// Keys retained when converting an object layer to a legacy scene.
+pub const OBJECT_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "parent",
+    "source",
+    "p",
+    "material",
+    "useSourceMaterials",
+    "blender",
+    "generation",
+    "slots",
+    "castShadow",
+    "receiveShadow",
+];
+
 /// Validate a scene object at the same boundary as `parseScene`.
 pub fn validate_scene(scene: &Map) -> Check {
     keys(
@@ -967,24 +983,7 @@ pub fn validate_scene(scene: &Map) -> Check {
     for (i, v) in objects.iter().enumerate() {
         let p = format!("scene.objects[{i}]");
         let o = object(v, &p)?;
-        keys(
-            o,
-            &p,
-            &[
-                "id",
-                "name",
-                "parent",
-                "source",
-                "p",
-                "material",
-                "useSourceMaterials",
-                "blender",
-                "generation",
-                "slots",
-                "castShadow",
-                "receiveShadow",
-            ],
-        )?;
+        keys(o, &p, OBJECT_FIELDS)?;
         let id = identifier(required(o, "id", &p)?, &format!("{p}.id"))?.to_owned();
         if !ids.insert(id.clone()) {
             return Err(format!("Duplicate 3D id: {id}"));

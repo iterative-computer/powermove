@@ -519,8 +519,18 @@ pub struct PlaybackTick {
     pub running: bool,
 }
 
+/// A paused 3D preview being drawn. Accelerated frames can finish without
+/// reporting any samples, so this lifetime is independent of RefineProgress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct StudioRender {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ViewerStatus {
+    pub studio_render: Option<StudioRender>,
     pub refine_progress: Option<studio::RefineProgress>,
     /// Explicit Studio calibration for the current immutable viewer scene.
     pub export_estimate: ExportEstimateState,
@@ -574,6 +584,16 @@ pub struct ViewerStatus {
     pub proxied: usize,
 }
 impl ViewerStatus {
+    // An older submission may complete after the same pose has been
+    // requested again. Never dismiss its replacement.
+    fn finish_studio_render(&mut self, id: u64) -> bool {
+        if self.studio_render.is_some_and(|job| job.id == id) {
+            self.studio_render = None;
+            return true;
+        }
+        false
+    }
+
     /// What the frame on screen leaves out, for the viewer's status line:
     /// the commonest reason and how many layers it hides. `None`: nothing.
     pub fn notice(&self) -> Option<String> {
@@ -831,6 +851,7 @@ impl View {
     fn current_status(&self) -> ViewerStatus {
         let mut status = self.status.clone();
         if self.refine_progress_stamp != Some(self.stamp) {
+            status.studio_render = None;
             status.refine_progress = None;
         }
         if self.export_estimate_stamp != Some(self.stamp) {
@@ -854,19 +875,24 @@ impl View {
     }
     /// How the renderer draws this viewer's next picture: a `capture` is the
     /// export's, and one that moves keeps 3D interactive.
-    fn look(&self, capture: bool, moving: bool) -> render::Look {
+    fn look(&self, capture: bool, playing: bool, scrubbing: bool) -> render::Look {
+        use studio::Preview;
         let camera_motion = !capture && self.camera_rest_at.is_some();
         render::Look {
             doc_id: self.stamp.doc_id,
             studio_preview: if capture {
-                studio::Preview::Final
-            } else if (moving || camera_motion)
-                && matches!(self.studio_preview, studio::Preview::Refine | studio::Preview::Final)
+                Preview::Final
+            } else if playing && !camera_motion && self.studio_preview == Preview::Refine {
+                Preview::Playback
+            } else if (playing || scrubbing || camera_motion)
+                && matches!(self.studio_preview, Preview::Refine | Preview::Final)
             {
-                studio::Preview::Live
+                Preview::Live
             } else {
                 self.studio_preview
             },
+            studio_full_quality: self.quality == Quality::Full
+                || self.studio_preview == Preview::Final,
             studio_view: if capture { Default::default() } else { self.studio_view.clone() },
             camera_motion,
             focus_group: self.focus_group.clone().filter(|_| !capture),
@@ -1362,7 +1388,7 @@ impl Viewer {
                     v.retry_now = true;
                 }
                 v.camera_rest_at =
-                    interactive.then(|| trace::now() + policy::SETTLE_IDLE_SECONDS);
+                    interactive.then(|| trace::now() + policy::CAMERA_SETTLE_IDLE_SECONDS);
                 v.studio_view = camera;
                 v.stamp.sequence += 1;
                 if interactive {
@@ -2430,6 +2456,7 @@ struct Runtime {
     /// A clock that stops on its own still owes the exact stopped frame.
     was_playing: bool,
     auto: policy::AutoQuality,
+    studio_auto: policy::StudioAuto,
     /// A transient refusal: draw again no earlier than this.
     not_before: f64,
     /// Frames in a row the layer gave no drawable (`nextDrawable` returned
@@ -2521,7 +2548,9 @@ mod lookahead_tests {
     }
 }
 struct Flight {
+    studio_epoch: Option<u64>,
     id: u64,
+    studio_render_id: Option<u64>,
     stamp: Stamp,
     moves: u64,
     spec: FrameSpec,
@@ -2650,6 +2679,7 @@ thread_local! {
 
 /// One frame taken from the shared state, drawn without its lock.
 struct Work {
+    studio_epoch: Option<u64>,
     transient: bool,
     id: u64,
     stamp: Stamp,
@@ -3014,11 +3044,20 @@ impl Drop for LoopPool {
 
 fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc::Receiver<()>) {
     // A stable observer survives cached sources; its work identity changes per frame.
-    let progress_work = Arc::new(Mutex::new(None::<(u64, Stamp)>));
+    let mut studio_render_id = 0u64;
+    /// Whose frame is being drawn. `viewer` is `None` for a capture, else
+    /// whether it is a fast preview.
+    #[derive(Clone, Copy)]
+    struct Drawing {
+        id: u64,
+        stamp: Stamp,
+        viewer: Option<bool>,
+    }
+    let progress_work = Arc::new(Mutex::new(None::<Drawing>));
     let progress_context = progress_work.clone();
     let weak = Arc::downgrade(&shared);
     engine.studio_progress = Some(Arc::new(move |_request, progress| {
-        let Some((id, stamp)) = *progress_context.lock().unwrap() else { return true; };
+        let Some(Drawing { id, stamp, .. }) = *progress_context.lock().unwrap() else { return true; };
         let Some(shared) = weak.upgrade() else { return false; };
         let mut state = shared.state.lock().unwrap();
         if state.stop || state.halted.is_some() { return false; }
@@ -3030,6 +3069,22 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             state.notify();
         }
         true
+    }));
+    let cancel_context = progress_work.clone();
+    let cancel_weak = Arc::downgrade(&shared);
+    engine.studio_viewer_frame = Some(Arc::new(move || {
+        let Drawing { id, stamp, viewer } = (*cancel_context.lock().unwrap())?;
+        let fast = viewer?;
+        let superseded = cancel_weak.upgrade().is_none_or(|shared| {
+            let state = shared.state.lock().unwrap();
+            state.stop
+                || state.halted.is_some()
+                || state
+                    .views
+                    .get(&id)
+                    .is_none_or(|v| v.stamp != stamp || !v.commands.is_empty())
+        });
+        Some(studio::ViewerFrame { fast, superseded })
     }));
     engine.set_waker(Some(shared.wake.clone()));
     engine.disk = Some(shared.disk.clone());
@@ -3112,6 +3167,13 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // and draw every viewer again on the new device. A device lost
             // again soon after a rebuild waits longer each time, and says so.
             flights.clear();
+            {
+                let mut state = shared.state.lock().unwrap();
+                for view in state.views.values_mut() {
+                    view.status.studio_render = None;
+                }
+                state.notify();
+            }
             backoff = if rebuilt_at.is_some_and(|t| t.elapsed() < LOSS_WINDOW) {
                 (backoff * 2).clamp(LOSS_BACKOFF.0, LOSS_BACKOFF.1)
             } else {
@@ -3202,6 +3264,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 }
                 trace.gpu_ok
             };
+            // Stop at GPU completion, even when a hidden or locked display
+            // cannot give us a presentation timestamp.
+            if let Some(job) = flights[i].studio_render_id.take()
+                && let Some(view) = state.views.get_mut(&flights[i].id)
+                && view.status.finish_studio_render(job)
+            {
+                state.notify();
+            }
             flights[i].gpu_done = true;
             if gpu_ok && flights[i].submission.drawable.is_some() {
                 let flight = &flights[i];
@@ -3274,7 +3344,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 if !t.gpu_ok && r.last == Some((f.stamp, f.spec.time)) {
                     r.last = None;
                 }
-                if t.gpu_ok && !t.cache_hit && f.spec.moment != Moment::Playing {
+                if let Some(epoch) = f.studio_epoch {
+                    if t.gpu_ok && !t.cache_hit && t.disk != 2 {
+                        r.studio_auto.completed(epoch, t.worker_start, t.completed);
+                    }
+                } else if t.gpu_ok && !t.cache_hit && f.spec.moment != Moment::Playing {
+                    r.studio_auto.note_busy_until(t.completed);
                     let cost = (t.completed - t.worker_start) * 1000.;
                     #[cfg(test)]
                     let cost = if shared
@@ -3288,7 +3363,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     r.auto.record_still(cost, r.interval * 1000., f.spec.scale);
                 }
                 // A playing frame drawn here (not read from either cache).
-                if t.gpu_ok && !t.cache_hit && t.disk != 2 && f.spec.moment == Moment::Playing {
+                if f.studio_epoch.is_none() && t.gpu_ok && !t.cache_hit && t.disk != 2 && f.spec.moment == Moment::Playing {
                     let cost = (t.completed - t.worker_start) * 1000.;
                     // The GPU's own work: from the render's submission to the
                     // present pass (any wait for the frame before is in it).
@@ -3835,6 +3910,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     preview_pending: None,
                     was_playing: false,
                     auto: Default::default(),
+                    studio_auto: Default::default(),
                     not_before: 0.,
                     drawable_misses: 0,
                     refusals: 0,
@@ -4124,12 +4200,19 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         stamp: v.stamp,
                         scene,
                         spec,
-                        look: v.look(false, false),
+                        look: v.look(false, false, false),
                     });
                 }
             }
             if v.camera_rest_at.is_some_and(|at| now >= at) {
                 v.camera_rest_at = None;
+                // The camera has already been idle for the settle interval.
+                // Replace the last live pose directly, without a second timer.
+                if !v.capture && !r.transport.running() && !r.scrub
+                    && v.studio_preview == studio::Preview::Refine
+                {
+                    (r.full_owed, r.settle_at, r.full_for) = (None, None, Some(v.stamp));
+                }
                 v.dirty = true;
             }
             if !v.dirty && (!playing || now < r.next - r.ahead * interval) {
@@ -4217,8 +4300,26 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             let camera_motion = !capture && v.camera_rest_at.is_some();
             let full = FrameSpec::paused_full_scale(&scene, &v.config.output);
             let settling = r.full_for == Some(v.stamp);
+            let studio_scene = !capture && v.studio_preview == studio::Preview::Refine
+                && engine.draws_studio(&scene, time);
+            let full_studio = studio_scene && v.quality == Quality::Full;
+            let adaptive = studio_scene && v.quality == Quality::Auto;
+            let transport_running = playing || r.transport.running();
+            let motion = adaptive && (camera_motion || moment != Moment::Paused || transport_running);
+            let opening = adaptive && !motion && !transport_running && v.status.frame.is_none()
+                && FrameSpec::exact(time, v.config.output).settles(&scene);
+            let grid = (motion || opening).then(|| {
+                let output = v.config.output;
+                r.studio_auto.motion(v.stamp.doc_id, &scene.comp, (output.width, output.height))
+            });
+            if studio_scene && !motion {
+                r.studio_auto.rest();
+            }
+            let studio_epoch = grid.filter(|_| motion).map(|(_, epoch)| epoch);
             let quality = if capture {
                 1.
+            } else if let Some((scale, _)) = grid.filter(|_| motion) {
+                scale
             } else {
                 v.quality.scale(
                     &r.auto,
@@ -4240,13 +4341,23 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // mode and auto-settles via `camera_rest_at`.
             let resting =
                 !camera_motion && quality == 1. && moment == Moment::Paused && !r.transport.running();
-            let text_grid = (!camera_motion
+            let text_grid = (!studio_scene && !camera_motion
                 && quality == 1.
                 && (moment != Moment::Scrub || v.editing || v.recent_edit))
                 .then(|| engine.text_grid_scale(&scene, &v.config.output))
                 .flatten();
+            // Prime the actual interactive MetalFX grid on open. Returning
+            // to it after the first full frame can reuse the parked scaler.
+            let warm_grid = grid.filter(|(scale, _)| opening && *scale < full);
             let (scale, settled) = if capture {
                 (full, false)
+            } else if let Some((scale, _)) = warm_grid {
+                r.full_owed = Some(v.stamp);
+                (scale, false)
+            } else if full_studio || (studio_scene && resting) {
+                // Go straight from motion to the production grid. Keep the
+                // displayed frame until its replacement finishes on the GPU.
+                (full, resting)
             } else if let Some(scale) = text_grid {
                 // Keep the native glyph grid at Play and at Stop; the
                 // paused worker can settle directly without flashing a
@@ -4273,6 +4384,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             {
                 continue;
             }
+            let mut look = v.look(capture, transport_running, moment == Moment::Scrub);
+            if full_studio && resting {
+                look.studio_preview = studio::Preview::Final;
+            } else if warm_grid.is_some() {
+                // The first transient frame primes the interactive scaler
+                // before idle refinement creates the full-size one.
+                look.studio_preview = studio::Preview::Live;
+            }
             v.dirty = false;
             let frame_ticks = v.config.rate.exact_frame_ticks().unwrap_or(0);
             let keep_playback_loop = sample.loop_range.is_some_and(|range| {
@@ -4280,6 +4399,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     <= frame_ticks.saturating_mul(render::CACHED_OUTPUT_FRAMES as i64)
             });
             work = Some(Work {
+                studio_epoch,
                 transient: v.transient_snapshot.is_some(),
                 id,
                 stamp: v.stamp,
@@ -4308,7 +4428,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     settled,
                 },
                 keep_playback_loop,
-                look: v.look(capture, playing || moment == Moment::Scrub),
+                look,
                 layer: v.config.layer.clone(),
                 overlays: if v.overlay_time.is_none_or(|t| t == time) {
                     v.overlays.clone()
@@ -4402,6 +4522,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             {
                 v.dirty = true;
                 (r.full_owed, r.settle_at, r.full_for) = (None, None, Some(v.stamp));
+                // The scan that picks work already ran. Wake it even if
+                // there is no further mouse event or GPU completion due.
+                shared.wake.try_send(()).ok();
             }
             false
         });
@@ -4431,6 +4554,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             continue;
         }
         if let Some(Work {
+            studio_epoch,
             transient,
             id,
             stamp,
@@ -4466,6 +4590,24 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             .is_some_and(|t| t.elapsed() < Duration::from_millis(120))
                 });
             let started = trace::now();
+            // Live playback, scrubbing and captures never publish per-frame UI.
+            let studio_job = if matches!(look.studio_preview, studio::Preview::Refine | studio::Preview::Final)
+                && !look.camera_motion
+                && spec.moment == Moment::Paused && !capture
+                && engine.draws_studio(&scene, spec.time)
+                && let Some(view) = state.views.get_mut(&id)
+            {
+                studio_render_id += 1;
+                let size = spec.render_size();
+                let job = StudioRender { id: studio_render_id, width: size.width, height: size.height };
+                view.refine_progress_stamp = Some(stamp);
+                view.status.refine_progress = None;
+                view.status.studio_render = Some(job);
+                state.notify();
+                Some(job)
+            } else {
+                None
+            };
             drop(state);
             let trace = Arc::new(Mutex::new(trace::Trace {
                 worker_start: now,
@@ -4588,8 +4730,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 panic!("injected frame failure");
             }
             let picture_only = trace_pictures && spec.moment == Moment::Playing && !capture;
-            // Whose frame a 3D refinement's progress belongs to.
-            *progress_work.lock().unwrap() = Some((id, stamp));
+            // Whose frame a 3D refinement's progress and preview cancellation belong to.
+            // Full Quality viewer frames stay cancellable if the user moves, but run
+            // the full native adaptive Metal OIDN path instead of fast MetalFX preview.
+            *progress_work.lock().unwrap() = Some(Drawing {
+                id,
+                stamp,
+                viewer: (!capture).then_some(!look.studio_full_quality),
+            });
             let result = if !drag_commit && interrupted() {
                 Err(pm_render::RenderError::Abandoned.into())
             } else {
@@ -4666,6 +4814,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // A picture presented with other layers: run after the lock.
             let mut present_after = None;
             let mut state = shared.state.lock().unwrap();
+            // Withdraw on every rejection or error, including early continues.
+            // A successful submission keeps the job under this same lock.
+            if let Some(job) = studio_job
+                && let Some(view) = state.views.get_mut(&id)
+                && view.status.finish_studio_render(job.id)
+            {
+                state.notify();
+            }
             if let Some(v) = state.views.get_mut(&id) {
                 // Input and the Metal handoff share this lock. No obsolete
                 // result can reach the drawable after newer input takes it.
@@ -4701,7 +4857,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     }
                     v.capture |= capture;
                     v.dirty = true;
-                    if spec.moment != Moment::Playing
+                    if studio_epoch.is_none() && spec.moment != Moment::Playing
                         && let Some(r) = runtime.get_mut(&id)
                     {
                         r.auto.record_interrupted(
@@ -4845,13 +5001,16 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         let played = (spec.moment == Moment::Playing)
                             .then(|| shared.disk.frame_id(&scene, spec.time))
                             .flatten();
+                        v.status.studio_render = studio_job;
                         flights.push_back(Flight {
+                            studio_epoch,
                             id,
+                            studio_render_id: studio_job.map(|job| job.id),
                             stamp,
                             moves,
                             spec,
                             camera_motion: look.camera_motion,
-                            settled: spec.final_picture(&scene),
+                            settled: !look.camera_motion && spec.final_picture(&scene),
                             submission: s,
                             gpu_done: false,
                             drag_bytes: (spec.moment == Moment::Scrub && !spec.exact)
@@ -5051,6 +5210,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     if let Some(r) = runtime.get_mut(&id) {
                         r.prepared = now;
                     }
+                    #[cfg(feature = "kernel")]
+                    engine.prepare_studio_ahead(&scene, spec.time, at);
                     if (large_scene || engine.has_visual_media(&scene))
                         && !shared.disk.rendered(&scene, at)
                     {
@@ -5940,7 +6101,7 @@ mod worker_tests {
         v.scrub_at(Ticks::from_whole_seconds(1), input).unwrap();
         signal.recv_timeout(Duration::from_secs(10)).unwrap();
         // Like a UI publication arriving while its first frame encodes.
-        v.studio_preview(studio::Preview::Refine).unwrap();
+        v.studio_preview(studio::Preview::Fast).unwrap();
         release.send(()).unwrap();
         let status = drawn(&v);
         assert!(status.stale_rejections > 0);
@@ -6938,6 +7099,47 @@ mod worker_tests {
             let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(5));
         }));
         (hold, resume)
+    }
+
+    #[test]
+    fn studio_render_completion_cannot_dismiss_a_new_frame() {
+        let job = StudioRender { id: 2, width: 1920, height: 1080 };
+        let mut status = ViewerStatus { studio_render: Some(job), ..Default::default() };
+        assert!(!status.finish_studio_render(1));
+        assert_eq!(status.studio_render, Some(job));
+        assert!(status.finish_studio_render(2));
+        assert_eq!(status.studio_render, None);
+    }
+
+    #[cfg(feature = "kernel")]
+    #[test]
+    fn studio_render_lasts_until_gpu_completion_without_sample_reports() {
+        use pm_scene3d::{schema::Role, service::new_layer};
+        use serde_json::json;
+        let mut comp = json!({"id":"test","w":160,"h":90,"fps":30,"dur":1,"layers":[]});
+        let sphere = new_layer(
+            &comp, "sphere", "Sphere", Role::Object,
+            json!({"object":{"source":{"primitive":"sphere","parameters":{"radius":1}}}}),
+            json!({}), true, None, 0.,
+        ).unwrap();
+        comp["layers"] = json!([sphere]);
+        let project = json!({"id":"project","compId":"test","comps":{"test":comp},"assets":{}});
+        let mut config = shapes_config(None);
+        config.snapshot = pm_kernel::DocumentStore::new_untitled(
+            pm_model::json::parse(&project.to_string()).unwrap(),
+        ).snapshot();
+        config.composition = "test".into();
+        let service = EngineService::start(pm_gpu::Gpu::new("studio-render").unwrap()).unwrap();
+        let (hold, resume) = hold_next_completion(&service);
+        let v = service.viewer(config).unwrap();
+        hold.recv_timeout(Duration::from_secs(20)).unwrap();
+        let status = v.status();
+        resume.send(()).unwrap();
+        let job = status.studio_render.expect("submitted 3D frame still on the GPU");
+        assert_eq!((job.width, job.height), (160, 90));
+        assert!(status.refine_progress.is_none(), "the production path reports no samples");
+        wait_for(&v, "3D preview ready", |s| s.presented > 0 && s.studio_render.is_none());
+        v.retire();
     }
 
     fn wait_for_pose(v: &Viewer, at: Ticks) {

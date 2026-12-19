@@ -17,18 +17,72 @@ fn main()->Result<(),String>{
         let scene_prepare_ms=setup.elapsed().as_secs_f64()*1000.;
         let upload=Instant::now();renderer.set_scene(&scene,&prepared);
         let scene_upload_ms=upload.elapsed().as_secs_f64()*1000.;
-        renderer.set_screen(&scene::screen_wallpaper(512,744,0.),512,744);
+        let (screen, sw, sh) = scene::preset_screen(name);
+        renderer.set_screen(&screen, sw, sh);
         renderer.trace(1,8,true,64);renderer.post_only(0);
         for preset in presets.split(',') {
-            if matches!(preset, "instant" | "instant-720" | "instant-video" | "instant-export") {
+            if matches!(preset, "instant-cycles" | "instant-cycles-fast") {
+                #[cfg(all(feature = "oidn", target_os = "macos"))]
+                {
+                    let quality = if preset == "instant-cycles-fast" { Quality::Fast } else { Quality::Balanced };
+                    let bounces = if preset == "instant-cycles-fast" { 6u32 } else { 8u32 };
+                    let scale = if preset == "instant-cycles-fast" { 1u32 } else { 2u32 };
+                    renderer.resize(width, height)?;
+                    renderer.caustics_enabled = value("--caustics", "on") != "off";
+                    renderer.set_precomputed_caustics(true);
+                    let first = value("--start-frame", "0").parse::<u32>().map_err(|e| e.to_string())?;
+                    let frames = value("--frames", "60").parse::<u32>().map_err(|e| e.to_string())?;
+                    // Warm up zero-copy Metal OIDN once before timing steady-state video export.
+                    let _ = renderer.render_instant_cycles(scale, bounces, quality)?;
+                    let seq_start = Instant::now();
+                    let mut frame_times = Vec::new();
+                    let out_dir = args.windows(2).find(|a| a[0] == "--out").map(|a| std::path::PathBuf::from(&a[1]));
+                    for f in first..first.saturating_add(frames) {
+                        let t0 = Instant::now();
+                        let mut anim_scene = scene.clone();
+                        anim_scene.camera = scene.camera.orbit_frame(f);
+                        renderer.set_camera(&anim_scene);
+                        let save_this = out_dir.is_some() && (f == first || matches!(f, 15 | 30 | 59));
+                        if save_this {
+                            let (pixels, _) = renderer.render_instant_cycles(scale, bounces, quality)?;
+                            frame_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                            let path = out_dir.as_ref().unwrap();
+                            std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
+                            let mut png = Vec::new();
+                            let mut encoder = png::Encoder::new(&mut png, width, height);
+                            encoder.set_color(png::ColorType::Rgba);
+                            encoder.set_depth(png::BitDepth::Eight);
+                            encoder.set_compression(png::Compression::Fast);
+                            encoder.write_header().map_err(|e| e.to_string())?.write_image_data(&pixels).map_err(|e| e.to_string())?;
+                            std::fs::write(path.join(format!("{name}-{preset}-f{f:02}.png")), &png).map_err(|e| e.to_string())?;
+                        } else {
+                            let _ = renderer.render_instant_cycles_texture(scale, bounces, quality, false)?;
+                            frame_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                    let _ = renderer.device().poll(wgpu::PollType::wait_indefinitely());
+                    let total_ms = seq_start.elapsed().as_secs_f64() * 1000.0;
+                    let steady_ms = total_ms / frames.max(1) as f64;
+                    println!("{}", serde_json::json!({
+                        "scene": name, "preset": preset, "width": width, "height": height,
+                        "frames": frames, "steady_ms": steady_ms, "fps": 1000.0 / steady_ms.max(0.001),
+                        "total_ms": total_ms, "init_ms": init_ms, "denoiser": "metal-oidn-zero-copy"
+                    }));
+                    renderer.set_camera(&scene);
+                }
+                continue;
+            }
+            if matches!(preset, "instant" | "instant-720" | "instant-video" | "instant-export" | "instant-export-900" | "instant-export-1080") {
                 #[cfg(all(feature = "metalfx", target_os = "macos"))]
                 {
-                    let animated = preset == "instant-export";
+                    let animated = matches!(preset, "instant-export" | "instant-export-900" | "instant-export-1080");
                     let (rw, rh, spp, bounces, warmup, frames) = match preset {
                         "instant" => (width, height, 2u32, 6u32, 4u32, 1u32),
                         "instant-720" => ((width * 2 / 3).max(64), (height * 2 / 3).max(64), 2u32, 6u32, 4u32, 1u32),
                         "instant-video" => ((width * 2 / 3).max(64), (height * 2 / 3).max(64), 2u32, 6u32, 3u32, 30u32),
                         "instant-export" => ((width * 2 / 3).max(64), (height * 2 / 3).max(64), 1u32, 8u32, 4u32, 60u32),
+                        "instant-export-900" => ((width * 3 / 4).max(64), (height * 3 / 4).max(64), 1u32, 8u32, 4u32, 60u32),
+                        "instant-export-1080" => (width, height, 1u32, 8u32, 4u32, 60u32),
                         _ => unreachable!(),
                     };
                     renderer.resize(rw, rh)?;
@@ -46,12 +100,7 @@ fn main()->Result<(),String>{
                         if animated {
                             // Smooth turntable orbit (360° over 180 frames at 30fps = 2°/frame)
                             let mut anim_scene = scene.clone();
-                            let angle = (f as f32) * (std::f32::consts::TAU / 180.0);
-                            let d = anim_scene.camera.position - anim_scene.camera.target;
-                            let c = angle.cos();
-                            let s = angle.sin();
-                            anim_scene.camera.position = anim_scene.camera.target
-                                + pm_studio::math::v3(d.x * c - d.z * s, d.y, d.x * s + d.z * c);
+                            anim_scene.camera = scene.camera.orbit_frame(f);
                             renderer.set_camera(&anim_scene);
                             let save_this = out_dir.is_some() && matches!(f, 0 | 15 | 30 | 59);
                             if save_this {

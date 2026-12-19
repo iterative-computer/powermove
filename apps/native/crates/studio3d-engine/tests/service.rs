@@ -12,6 +12,8 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 
+const FRAME_30: i64 = pm_protocol::common::TICKS_PER_SECOND / 30;
+
 struct Source {
     mesh: Arc<mesh::Mesh>,
     changed: AtomicU32,
@@ -156,7 +158,7 @@ fn provider_ids_layers_progress_and_resource_invalidation() {
         4
     );
     let mut moved = request();
-    moved.ticks = 29_400_000;
+    moved.ticks = pm_protocol::common::TICKS_PER_SECOND / 24;
     assert_eq!(service.render(&source, moved, refine).unwrap().samples, 2);
     assert_eq!(
         service.render(&source, request(), refine).unwrap().samples,
@@ -185,17 +187,6 @@ fn provider_ids_layers_progress_and_resource_invalidation() {
         assert!(pixels(&service, &fast).iter().flatten().any(|p| *p > 0));
     }
     assert_eq!(service.blas_builds(), builds, "Fast must not build a tracing BVH");
-}
-trait ErrorText {
-    fn unwrap_err_text(self) -> String;
-}
-impl<T> ErrorText for Result<T, String> {
-    fn unwrap_err_text(self) -> String {
-        match self {
-            Err(e) => e,
-            Ok(_) => panic!("expected an explicit failure"),
-        }
-    }
 }
 
 #[test]
@@ -292,6 +283,59 @@ fn multiple_live_screens_update_at_the_same_document_revision() {
     assert!(after[0].chunks_exact(4).filter(|p| p[2] > p[0]).count() > 20);
     assert!(after[1].chunks_exact(4).filter(|p| p[0] > p[2]).count() > 20);
     assert_eq!(service.geometry_uploads(), 1);
+    assert_eq!(service.texture_uploads(), 2);
+    assert_eq!(service.scene_updates(), 1, "screen pixels need no placement update");
+}
+
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn preview_reports_scaler_resets_during_continuous_camera_motion() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    struct Slide(Screens);
+    impl SceneSource for Slide {
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4,
+                max_samples: 32,
+                noise_threshold: 0.1,
+                max_bounces: 4,
+                caustics: false,
+                denoise: true,
+                fast_denoise: false,
+                half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+
+        fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+            let frame = request.ticks / FRAME_30;
+            self.0.swapped.store(frame >= 2, Ordering::SeqCst);
+            let mut input = self.0.scene(request)?;
+            input.scene.camera.position.x += frame as f32 * 0.01;
+            // Change the selected image without uploading any new pixels.
+            if frame >= 4 {
+                let materials = input.materials.as_mut().unwrap();
+                materials[0].maps[1] = 1.;
+                materials[1].maps[1] = 0.;
+            }
+            Ok(input)
+        }
+    }
+
+    let source = Slide(Screens {
+        source: Source::new(),
+        swapped: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut service = StudioService::default();
+    for i in 0..6 {
+        let req = SceneRequest { width: 256, height: 144, ticks: i * FRAME_30, ..request() };
+        let frame = service.render(&source, req, Tier::QualityPlayback).unwrap();
+        if i == 0 && (!frame.hardware_rt || frame.timings.export_path.is_none()) { return; }
+        assert_eq!(frame.timings.reused_history, matches!(i, 1 | 3 | 5), "frame {i}");
+        assert_eq!(service.texture_uploads(), if i < 2 { 1 } else { 2 });
+        assert_eq!(service.scene_updates(), if i < 4 { 1 } else { 2 });
+    }
 }
 
 #[cfg(feature = "oidn")]
@@ -405,6 +449,43 @@ fn srgb_screens_are_decoded_exactly_once() {
             );
         }
     }
+    }
+}
+
+#[test]
+fn first_frame_contains_the_last_compacted_mesh() {
+    // Distinct meshes force separate BLAS builds. Check the actual coverage
+    // before a placement update can rebuild the top-level tree and hide a miss.
+    struct Pair(Source, Arc<mesh::Mesh>);
+    impl SceneSource for Pair {
+        fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.0.scene(request)?;
+            input.instances[1].mesh = self.1.clone();
+            Ok(input)
+        }
+    }
+    let mut service = StudioService::default();
+    for slices in [128, 129, 130, 131] {
+        let source = Pair(
+            Source::new(),
+            Arc::new(mesh::sphere(Vec3::ZERO, 0.7, 128, slices)),
+        );
+        let frame = service
+            .render(
+                &source,
+                request(),
+                Tier::Final {
+                    samples: 1,
+                    salt: 0,
+                    denoise: Denoise::None,
+                },
+            )
+            .unwrap();
+        assert_eq!(frame.layers.len(), 2);
+        for (layer, rgba) in frame.layers.iter().zip(pixels(&service, &frame)) {
+            let solid = rgba.chunks_exact(4).filter(|p| p[3] == 255).count();
+            assert!(solid > 100, "{} has only {solid} solid pixels", layer.layer);
+        }
     }
 }
 
@@ -535,6 +616,7 @@ fn moving_instances_retain_images_and_same_revision_image_edits_still_land() {
     let edited = service.render(&source, request.clone(), tier).unwrap();
     assert_ne!(red, pixels(&service, &edited), "same-size pixel changes must replace the image");
     assert_eq!(service.texture_uploads(), 2);
+    assert_eq!(service.scene_updates(), 2, "only initial placement and motion require updates");
     source.image.store(2, Ordering::SeqCst);
     let removed = service.render(&source, request.clone(), tier).unwrap();
     assert_ne!(red, pixels(&service, &removed));
@@ -914,6 +996,7 @@ fn instant_metalfx_export_is_deterministic_and_fast_across_animated_1080p_frames
                 denoise: true,
                 fast_denoise: false,
                 half_resolution_guides: true,
+                custom: false,
             }))
         }
         fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
@@ -927,7 +1010,7 @@ fn instant_metalfx_export_is_deterministic_and_fast_across_animated_1080p_frames
                     ..Material::dielectric(v3(0.95, 0.98, 1.0), 0.02)
                 },
             ];
-            let secs = request.ticks as f32 / 29_400_000.0;
+            let secs = request.ticks as f32 / pm_protocol::common::TICKS_PER_SECOND as f32;
             let angle = secs * 1.2;
             let eye = v3(angle.sin() * 5.0, 1.2, angle.cos() * 5.0);
             scene.camera = Camera::lens(eye, Vec3::ZERO, 35., 0.);
@@ -977,7 +1060,7 @@ fn instant_metalfx_export_is_deterministic_and_fast_across_animated_1080p_frames
     let source = AnimatedProduction {
         mesh: Arc::new(mesh::sphere(Vec3::ZERO, 0.7, 24, 48)),
     };
-    let mut service = StudioService::default();
+    let mut service = StudioService::for_image_comparison();
     let req0 = SceneRequest {
         composition: "export".into(),
         revision: 1,
@@ -995,14 +1078,18 @@ fn instant_metalfx_export_is_deterministic_and_fast_across_animated_1080p_frames
     let pixels_a = pixels(&service, &a);
     let b = service.render(&source, req0.clone(), tier).unwrap();
     let pixels_b = pixels(&service, &b);
-    assert_eq!(pixels_a, pixels_b, "identical still frame must be deterministic");
+    for (a, b) in pixels_a.iter().zip(&pixels_b) {
+        let changes = a.iter().zip(b).filter(|(x,y)| x != y).count();
+        let peak = a.iter().zip(b).map(|(x,y)| x.abs_diff(*y)).max().unwrap();
+        assert_eq!(changes, 0, "identical still frame must be deterministic, peak difference {peak}");
+    }
     assert_eq!(a.layers.len(), 2);
     for layer in &pixels_a {
         assert!(layer.chunks_exact(4).filter(|p| p[3] > 0).count() > 10_000);
     }
 
     // Sequential 30fps animated export frames reuse MetalFX temporal history & BLAS.
-    let step_ticks = 980_000i64; // 1/30s in 29.4MHz ticks
+    let step_ticks = FRAME_30;
     let seq_start = std::time::Instant::now();
     for frame_idx in 1..=12i64 {
         let mut req = req0.clone();
@@ -1014,6 +1101,7 @@ fn instant_metalfx_export_is_deterministic_and_fast_across_animated_1080p_frames
         };
         let rendered = service.render(&source, req, frame_tier).unwrap();
         assert_eq!(rendered.layers.len(), 2);
+        assert!(rendered.timings.reused_history, "lost motion history at frame {frame_idx}");
     }
     let _ = service
         .device()
@@ -1026,5 +1114,1646 @@ fn instant_metalfx_export_is_deterministic_and_fast_across_animated_1080p_frames
     assert!(
         avg_ms < 250.0,
         "1080p instant MetalFX export should run at interactive speed, got {avg_ms:.1} ms/frame"
+    );
+}
+
+#[cfg(all(feature = "metalfx", feature = "oidn", target_os = "macos"))]
+#[test]
+fn production_transitions_and_same_revision_edits_reset_motion() {
+    use pm_studio::strategy::Path;
+    use pm_studio3d_engine::extract::FinalQuality;
+    struct Shot(Source, Option<i64>, u32);
+    impl SceneSource for Shot {
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4,
+                max_samples: 16,
+                noise_threshold: 0.12,
+                max_bounces: 4,
+                caustics: false,
+                denoise: true,
+                fast_denoise: false,
+                half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+        fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.0.scene(request)?;
+            input.instances.truncate(1);
+            let pose = self.1.unwrap_or(request.ticks) as f32 / FRAME_30 as f32 * 0.01;
+            input.instances[0].world.0[12] = pose;
+            // Keep the number of light records constant across the whole
+            // sequence, so changing illumination needs no geometry reallocation.
+            let lamp = input.scene.lights[0];
+            input.scene.lights = (0..self.2).map(|i| Softbox {
+                center: lamp.center + v3(i as f32, 0., 0.),
+                radiance: lamp.radiance / self.2 as f32,
+                ..lamp
+            }).collect();
+            input.scene.shadow_catcher = true;
+            match self.0.changed.load(Ordering::SeqCst) {
+                2 => input.scene.lights[0].radiance = Vec3::splat(7.),
+                3 => input.scene.world.atmosphere.density = 0.04,
+                edit @ (4 | 5) => {
+                    input.instances[0].world.0[12] = 0.;
+                    input.scene.camera.position.x = pose;
+                    input.scene.shadow_catcher = false;
+                    input.scene.materials[0] = Material::dielectric(Vec3::splat(0.75), 0.75);
+                    if edit == 5 {
+                        input.scene.lights[0].radiance = Vec3::splat(2.);
+                    }
+                }
+                _ => (),
+            }
+            Ok(input)
+        }
+    }
+    // Four lamps trace fresh bounces. Nine permit diffuse reuse on motion.
+    // At a stopped playhead an instance drag must discard the previous pose,
+    // including its reflection. The moved frame must match a cold render.
+    {
+        let mut source = Shot(Source::new(), Some(0), 4);
+        let req = SceneRequest { width: 640, height: 360, ticks: 0, ..request() };
+        let mut service = StudioService::for_image_comparison();
+        let start = service.render(&source, req.clone(), Tier::QualityLive).unwrap();
+        if start.hardware_rt {
+            let before = pixels(&service, &start);
+            source.1 = Some(40 * FRAME_30);
+            let moved = service.render(&source, req.clone(), Tier::QualityLive).unwrap();
+            assert_eq!(moved.timings.export_path, Some(Path::Temporal));
+            assert!(!moved.timings.reused_history);
+            let after = pixels(&service, &moved);
+            assert!(before != after);
+            let mut fresh = StudioService::for_image_comparison();
+            let clean = fresh.render(&source, req, Tier::QualityLive).unwrap();
+            assert!(after == pixels(&fresh, &clean), "old pose leaked into the new frame");
+        }
+    }
+    for lamps in [4, 9] {
+        check_sequence(Shot(Source::new(), None, lamps));
+    }
+    fn check_sequence(mut source: Shot) {
+        let mut service = StudioService::default();
+        for (frame, edit, path, reuse) in [
+            (0, 0, Path::Native, false),
+            // Frames that can denoise natively stay native in motion
+            // and lean on reprojected history instead (oidn-temporal.wgsl).
+            (1, 0, Path::Native, false),
+            (2, 0, Path::Native, false),
+            (3, 1, Path::Native, false),
+            (4, 2, Path::Native, false),
+            (5, 2, Path::Native, false),
+            (8, 2, Path::Native, false),
+            (9, 3, Path::Adaptive, false),
+            // Same geometry, diffuse surface and a camera pan.
+            (10, 4, Path::Native, false),
+            (11, 4, Path::Native, false),
+            (12, 4, Path::Native, false),
+            (13, 5, Path::Native, false),
+            (14, 5, Path::Native, false),
+            (15, 5, Path::Native, false),
+            (20, 5, Path::Native, false),
+        ] {
+            source.0.changed.store(edit, Ordering::SeqCst);
+            let req = SceneRequest {
+                width: 640,
+                height: 360,
+                ticks: frame * FRAME_30,
+                ..request()
+            };
+            let tier = Tier::Final {
+                samples: 16,
+                salt: 1,
+                denoise: Denoise::Oidn,
+            };
+            let result = service.render(&source, req, tier).unwrap();
+            assert_eq!(result.timings.export_path, Some(path), "frame {frame}");
+            assert_eq!(result.timings.reused_history, reuse, "frame {frame}");
+            let expect_gi = source.2 == 9 && matches!(frame, 12 | 15) && result.hardware_rt
+                && std::env::var_os("STUDIO_NO_RESTIR_GI").is_none();
+            assert_eq!(result.timings.pipeline.gi_history_available, expect_gi,
+                "unexpected indirect lighting history at frame {frame}");
+            assert!(
+                pixels(&service, &result)[0]
+                    .chunks_exact(4)
+                    .any(|p| p[3] > 0)
+            );
+        }
+        // Start a new shot, move, hold, then change the material on the same
+        // revision. Test both temporal reconstruction and native diffuse GI.
+        for (start, edit, changed) in [(30, 0, 1), (40, 4, 5)] {
+            let mut stopped = None;
+            for i in 0..6 {
+                source.0.changed.store(if i == 5 { changed } else { edit }, Ordering::SeqCst);
+                source.1 = Some(i.min(2) * FRAME_30);
+                let req = SceneRequest {
+                    width: 640, height: 360, ticks: (start + i) * FRAME_30, ..request()
+                };
+                let tier = Tier::Final { samples: 16, salt: 1, denoise: Denoise::Oidn };
+                let result = service.render(&source, req, tier).unwrap();
+                let frame = pixels(&service, &result);
+                match i {
+                    2 => stopped = Some(frame),
+                    3 | 4 => {
+                        assert!(result.timings.reused_history);
+                        assert!(Some(&frame) == stopped.as_ref(), "hold changed at frame {i}");
+                    }
+                    5 => {
+                        assert!(!result.timings.reused_history);
+                        assert!(Some(&frame) != stopped.as_ref(), "edit was hidden by hold");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(service.geometry_uploads(), 1);
+    }
+}
+
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn quality_playback_restarts_after_camera_cuts_and_lens_jumps() {
+    use pm_studio3d_engine::extract::FinalQuality;
+
+    struct Shots(Source);
+    impl SceneSource for Shots {
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 8,
+                max_samples: 128,
+                noise_threshold: 0.12,
+                max_bounces: 6,
+                caustics: true,
+                denoise: true,
+                fast_denoise: false,
+                half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+
+        fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.0.scene(request)?;
+            input.instances[1].layer = input.instances[0].layer.clone();
+            let frame = request.ticks / FRAME_30;
+            let eye = if frame < 4 {
+                v3(0.01 * frame as f32, 0., 5.)
+            } else {
+                v3(4.8, 0., 1.4 + (frame - 8).max(0) as f32 * 0.001)
+            };
+            let mm = if frame < 7 { 32. } else { 78. };
+            input.scene.camera = Camera::lens(eye, Vec3::ZERO, mm, 0.);
+            Ok(input)
+        }
+    }
+
+    let source = Shots(Source::new());
+    let mut service = StudioService::default();
+    for frame in 0..=8 {
+        let request = SceneRequest {
+            width: 256,
+            height: 144,
+            ticks: frame * FRAME_30,
+            ..request()
+        };
+        let rendered = service.render(&source, request.clone(), Tier::QualityPlayback).unwrap();
+        if frame == 0 && (!rendered.hardware_rt || rendered.timings.export_path.is_none()) {
+            return;
+        }
+        assert_eq!(rendered.timings.reused_history, !matches!(frame, 0 | 4 | 7), "frame {frame}");
+        if frame == 8 {
+            source.0.changed.store(1, Ordering::SeqCst);
+            let edit = service.render(&source, request, Tier::QualityPlayback).unwrap();
+            assert!(!edit.timings.reused_history, "same-tick material replacement");
+        }
+    }
+    // Long frames should not start a cycle of repeated warmups during
+    // gentle playback. A reverse seek or a longer jump must still reset.
+    for (frame, reuse) in [(14, true), (20, true), (14, false), (32, false)] {
+        let req = SceneRequest {
+            width: 256,
+            height: 144,
+            ticks: frame * FRAME_30,
+            ..request()
+        };
+        let rendered = service.render(&source, req, Tier::QualityPlayback).unwrap();
+        assert_eq!(rendered.timings.reused_history, reuse, "playback gap to {frame}");
+        assert!(rendered.timings.pipeline.trace_ms > 0., "moving frame must trace");
+    }
+}
+
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn quality_playback_reuses_static_intervals_and_invalidates_on_motion_or_edits() {
+    use pm_studio3d_engine::extract::FinalQuality;
+
+    struct StaticThenMove(Source);
+    impl SceneSource for StaticThenMove {
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 8,
+                max_samples: 64,
+                noise_threshold: 0.12,
+                max_bounces: 6,
+                caustics: false,
+                denoise: true,
+                fast_denoise: false,
+                half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+
+        fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.0.scene(request)?;
+            input.instances[1].layer = input.instances[0].layer.clone();
+            let frame = request.ticks / FRAME_30;
+            // Frames 0..=2 are a static hold; frames 3..=4 move smoothly;
+            // frames 5..=6 hold again.
+            let x = match frame {
+                0..=2 => 0.0,
+                3 => 0.05,
+                4 => 0.10,
+                _ => 0.10,
+            };
+            input.scene.camera = Camera::lens(v3(x, 0., 5.), Vec3::ZERO, 35., 0.);
+            Ok(input)
+        }
+    }
+
+    let source = StaticThenMove(Source::new());
+    let mut service = StudioService::default();
+    let req = |frame: i64| SceneRequest {
+        width: 256,
+        height: 144,
+        ticks: frame * FRAME_30,
+        ..request()
+    };
+
+    let f0 = service.render(&source, req(0), Tier::QualityPlayback).unwrap();
+    if !f0.hardware_rt || f0.timings.export_path.is_none() {
+        return;
+    }
+    let p0 = pixels(&service, &f0);
+
+    // Static hold reuses exact rendered pixels with zero trace/metalfx dispatch.
+    for frame in [1, 2] {
+        let held = service.render(&source, req(frame), Tier::QualityPlayback).unwrap();
+        assert!(held.timings.reused_history, "static hold frame {frame}");
+        assert_eq!(held.timings.pipeline.trace_ms, 0.0, "static hold must not trace");
+        assert_eq!(pixels(&service, &held), p0, "static hold must stay bit-exact");
+    }
+
+    // Motion after hold invalidates hold and smoothly resumes temporal history.
+    let f3 = service.render(&source, req(3), Tier::QualityPlayback).unwrap();
+    assert!(f3.timings.reused_history, "smooth motion after hold resumes temporal history");
+    assert!(f3.timings.pipeline.trace_ms > 0.0, "moving frame must trace");
+    let p3 = pixels(&service, &f3);
+    assert_ne!(p3, p0, "moving frame must differ from hold");
+
+    let f4 = service.render(&source, req(4), Tier::QualityPlayback).unwrap();
+    let p4 = pixels(&service, &f4);
+    let f5 = service.render(&source, req(5), Tier::QualityPlayback).unwrap();
+    assert!(f5.timings.reused_history, "second hold reuses frame 4");
+    assert_eq!(f5.timings.pipeline.trace_ms, 0.0);
+    assert_eq!(pixels(&service, &f5), p4);
+
+    // Material edit during hold invalidates immediately.
+    source.0.changed.store(1, Ordering::SeqCst);
+    let edited = service.render(&source, req(6), Tier::QualityPlayback).unwrap();
+    assert!(edited.timings.pipeline.trace_ms > 0.0, "edit during hold must re-trace");
+    assert_ne!(pixels(&service, &edited), p4, "edit during hold must reflect new material");
+}
+
+/// Glass raises the authored minimum sample count for the trace. That must not
+/// make the finished still look like a picture of some other quality.
+#[test]
+fn playback_holds_a_finished_still_of_a_glass_scene() {
+    use pm_studio3d_engine::extract::FinalQuality;
+
+    struct Glass(Source);
+    impl SceneSource for Glass {
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4,
+                max_samples: 16,
+                noise_threshold: 0.12,
+                max_bounces: 6,
+                caustics: false,
+                denoise: true,
+                fast_denoise: false,
+                half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+        fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.0.scene(request)?;
+            input.scene.materials[0] = Material::glass(Vec3::splat(1.), 0.);
+            Ok(input)
+        }
+    }
+
+    let source = Glass(Source::new());
+    let mut service = StudioService::default();
+    let still = Tier::Final { samples: 16, salt: 0, denoise: Denoise::Guided };
+    let paused = service.render(&source, request(), still).unwrap();
+    let next = SceneRequest { ticks: FRAME_30, ..request() };
+    let playing = service.render(&source, next, Tier::QualityPlayback).unwrap();
+    assert!(playing.timings.reused_history, "an unchanged scene must keep the finished still");
+    assert_eq!(pixels(&service, &playing), pixels(&service, &paused));
+}
+
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn quality_live_aligns_subpixel_jitter_and_denoises_oblique_reflective_screen() {
+    use pm_studio3d_engine::extract::FinalQuality;
+
+    fn quad(x0: f32, x1: f32, y0: f32, y1: f32, z: f32) -> mesh::Mesh {
+        mesh::Mesh {
+            positions: vec![
+                v3(x0, y0, z),
+                v3(x1, y0, z),
+                v3(x1, y1, z),
+                v3(x0, y1, z),
+            ],
+            normals: vec![v3(0., 0., 1.); 4],
+            uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+            ..Default::default()
+        }
+    }
+
+    // Part A: Thin vertical and horizontal strips against a bright backdrop
+    // verify that MetalFX unjitter cancels trace/guide jitter to 0 instead of doubling it.
+    struct Crosshair {
+        wall: Arc<mesh::Mesh>,
+        vert: Arc<mesh::Mesh>,
+        horiz: Arc<mesh::Mesh>,
+    }
+    impl SceneSource for Crosshair {
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4,
+                max_samples: 32,
+                noise_threshold: 0.1,
+                max_bounces: 4,
+                caustics: false,
+                denoise: true,
+                fast_denoise: false,
+                half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+        fn scene(&self, _: &SceneRequest) -> Result<SceneInput, String> {
+            let mut scene = preset("hero", "space-gray", 0.).unwrap();
+            scene.objects.clear();
+            scene.lights.clear();
+            scene.extra_lights.clear();
+            scene.shadow_catcher = false;
+            scene.environment = (Vec3::ZERO, Vec3::ZERO);
+            // At z=10 with fov=53.1301 deg (tan=0.5), height at z=0 is 10 units.
+            // At 256x144, 1 output pixel = 10/144 units; a 3px strip is 1.5 input pixels wide.
+            let mut camera = Camera::lens(v3(0., 0., 10.), Vec3::ZERO, 24., 0.);
+            camera.fov = 2.0 * (0.5f32).atan().to_degrees();
+            scene.camera = camera;
+            let mut bright = Material::dielectric(Vec3::ZERO, 0.9);
+            bright.emission = Vec3::splat(0.8);
+            bright.specular = 0.;
+            let dark = Material::dielectric(Vec3::splat(0.02), 0.9);
+            scene.materials = vec![bright, dark];
+            Ok(SceneInput {
+                scene,
+                instances: vec![
+                    MeshInstance {
+                        layer: "scene".into(),
+                        mesh: self.wall.clone(),
+                        material: 0,
+                        material_palette: None,
+                        attributes: None,
+                        primary_visible: true,
+                        world: Transform::default(),
+                    },
+                    MeshInstance {
+                        layer: "scene".into(),
+                        mesh: self.vert.clone(),
+                        material: 1,
+                        material_palette: None,
+                        attributes: None,
+                        primary_visible: true,
+                        world: Transform::default(),
+                    },
+                    MeshInstance {
+                        layer: "scene".into(),
+                        mesh: self.horiz.clone(),
+                        material: 1,
+                        material_palette: None,
+                        attributes: None,
+                        primary_visible: true,
+                        world: Transform::default(),
+                    },
+                ],
+                materials: None,
+                maps: None,
+                view: Default::default(),
+            })
+        }
+    }
+
+    let (w, h) = (256usize, 144usize);
+    let px = 10.0 / h as f32;
+    // Place strip edges at fractional input-pixel coordinates (e.g. .35 / .85)
+    // so sub-pixel Halton jitter actually samples the sub-pixel edge positions
+    // and tests exact cancellation with MetalFX jitterOffset on every frame.
+    let cross = Crosshair {
+        wall: Arc::new(quad(-12., 12., -7., 7., -0.05)),
+        vert: Arc::new(quad(-9.35 * px, 10.65 * px, -6., 6., 0.0)),
+        horiz: Arc::new(quad(-10., 10., -9.35 * px, 10.65 * px, 0.01)),
+    };
+    let req = SceneRequest {
+        width: w as u32,
+        height: h as u32,
+        ..request()
+    };
+    let mut service = StudioService::default();
+    let ref_frame = service
+        .render(
+            &cross,
+            req.clone(),
+            Tier::Final {
+                samples: 16,
+                salt: 1,
+                denoise: Denoise::None,
+            },
+        )
+        .unwrap();
+    let ref_px = pixels(&service, &ref_frame).remove(0);
+
+    let luma = |img: &[u8], x: usize, y: usize| -> f64 {
+        let i = (y * w + x) * 4;
+        0.2126 * img[i] as f64 + 0.7152 * img[i + 1] as f64 + 0.0722 * img[i + 2] as f64
+    };
+    let vert_centroid = |img: &[u8]| -> f64 {
+        let (mut num, mut den) = (0.0, 0.0);
+        for y in 16..48 {
+            for x in (w / 2 - 20)..=(w / 2 + 20) {
+                let d = (220.0 - luma(img, x, y)).max(0.0);
+                num += x as f64 * d;
+                den += d;
+            }
+        }
+        assert!(den > 500.0, "vertical strip disappeared (den={den})");
+        num / den
+    };
+    let horiz_centroid = |img: &[u8]| -> f64 {
+        let (mut num, mut den) = (0.0, 0.0);
+        for x in 32..80 {
+            for y in (h / 2 - 20)..=(h / 2 + 20) {
+                let d = (220.0 - luma(img, x, y)).max(0.0);
+                num += y as f64 * d;
+                den += d;
+            }
+        }
+        assert!(den > 500.0, "horizontal strip disappeared (den={den})");
+        num / den
+    };
+
+    let ref_cx = vert_centroid(&ref_px);
+    let ref_cy = horiz_centroid(&ref_px);
+
+    let mut live_service = StudioService::default();
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for frame in 0..=11i64 {
+        let r = SceneRequest {
+            ticks: frame * FRAME_30,
+            ..req.clone()
+        };
+        let rendered = live_service.render(&cross, r, Tier::QualityLive).unwrap();
+        if frame == 0 && (!rendered.hardware_rt || rendered.timings.export_path.is_none()) {
+            return;
+        }
+        let img = pixels(&live_service, &rendered).remove(0);
+        let cx = vert_centroid(&img);
+        let cy = horiz_centroid(&img);
+        xs.push(cx - ref_cx);
+        ys.push(cy - ref_cy);
+    }
+    let settled_dx = xs[6..].iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+    let settled_dy = ys[6..].iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+    let spread_x = xs[6..].iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        - xs[6..].iter().copied().fold(f64::INFINITY, f64::min);
+    let spread_y = ys[6..].iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        - ys[6..].iter().copied().fold(f64::INFINITY, f64::min);
+    eprintln!(
+        "CROSSHAIR_LIVE settled_dx={settled_dx:.3} settled_dy={settled_dy:.3} spread_x={spread_x:.3} spread_y={spread_y:.3}"
+    );
+    assert!(
+        settled_dx < 0.35 && settled_dy < 0.35 && spread_x < 0.35 && spread_y < 0.35,
+        "temporal alignment off: settled_dx={settled_dx:.3} settled_dy={settled_dy:.3} spread_x={spread_x:.3} spread_y={spread_y:.3} xs={xs:?} ys={ys:?}"
+    );
+
+    // Part B: Oblique glossy clearcoated emissive monitor screen reflecting bright lights.
+    // Must denoise the oblique reflection (low high-frequency speckle) while preserving
+    // the sharp emissive transition across the screen.
+    struct ObliqueMonitor {
+        left_screen: Arc<mesh::Mesh>,
+        right_screen: Arc<mesh::Mesh>,
+    }
+    impl SceneSource for ObliqueMonitor {
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4,
+                max_samples: 32,
+                noise_threshold: 0.1,
+                max_bounces: 4,
+                caustics: false,
+                denoise: true,
+                fast_denoise: false,
+                half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+        fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+            let mut scene = preset("hero", "space-gray", 0.).unwrap();
+            scene.objects.clear();
+            scene.shadow_catcher = false;
+            scene.environment = (Vec3::splat(0.15), Vec3::splat(0.05));
+            scene.lights = vec![
+                Softbox::aimed(Vec3::ZERO, -55., 25., 6., 3., 3., Vec3::splat(12.)),
+                Softbox::aimed(Vec3::ZERO, -35., 10., 7., 2., 4., Vec3::splat(10.)),
+            ];
+            let step = (request.ticks / FRAME_30) as f32 * 0.03;
+            // Oblique 55-degree view of the monitor screen so clearcoat Fresnel is strong.
+            scene.camera = Camera::lens(v3(4.2 + step, 0.3, 3.0), Vec3::ZERO, 35., 0.);
+            let mut warm = Material::dielectric(Vec3::ZERO, 0.6);
+            warm.emission = v3(0.65, 0.35, 0.20);
+            warm.specular = 0.0;
+            warm.coat = 1.0;
+            warm.coat_roughness = 0.08;
+            let mut cool = warm;
+            cool.emission = v3(0.06, 0.12, 0.28);
+            scene.materials = vec![warm, cool];
+            Ok(SceneInput {
+                scene,
+                instances: vec![
+                    MeshInstance {
+                        layer: "monitor".into(),
+                        mesh: self.left_screen.clone(),
+                        material: 0,
+                        material_palette: None,
+                        attributes: None,
+                        primary_visible: true,
+                        world: Transform::default(),
+                    },
+                    MeshInstance {
+                        layer: "monitor".into(),
+                        mesh: self.right_screen.clone(),
+                        material: 1,
+                        material_palette: None,
+                        attributes: None,
+                        primary_visible: true,
+                        world: Transform::default(),
+                    },
+                ],
+                materials: None,
+                maps: None,
+                view: Default::default(),
+            })
+        }
+    }
+    let monitor = ObliqueMonitor {
+        left_screen: Arc::new(quad(-3.0, 0.0, -2.0, 2.0, 0.0)),
+        right_screen: Arc::new(quad(0.0, 3.0, -2.0, 2.0, 0.0)),
+    };
+    let mut mon_service = StudioService::default();
+    // Preserve every frame before the renderer reuses its texture. Waiting
+    // for a CPU readback between frames would serialize the queue under test.
+    const FRAMES: usize = 7;
+    let mut strip = None;
+    for frame in 0..FRAMES {
+        let r = SceneRequest {
+            ticks: frame as i64 * FRAME_30,
+            ..req.clone()
+        };
+        let rendered = mon_service.render(&monitor, r, Tier::QualityLive).unwrap();
+        assert!(rendered.failures.is_empty());
+        let src = &rendered.layers[0].texture;
+        let device = mon_service.device().unwrap();
+        let dst = strip.get_or_insert_with(|| device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("oblique monitor motion sequence"),
+            size: wgpu::Extent3d { height: (h * FRAMES) as u32, ..src.size() },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: src.format(),
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        }));
+        let mut to = dst.as_image_copy();
+        to.origin.y = (frame * h) as u32;
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_texture(src.as_image_copy(), to, src.size());
+        mon_service.queue().unwrap().submit([enc.finish()]);
+    }
+    let sequence = common::read(
+        mon_service.device().unwrap(), mon_service.queue().unwrap(), strip.as_ref().unwrap(),
+    );
+    let frames = sequence.chunks_exact(w * h * 4);
+    assert_eq!(frames.len(), FRAMES);
+    for (i, image) in frames.clone().enumerate() {
+        let sample = |x: usize| &image[(h / 2 * w + x) * 4..][..4];
+        let warm = sample(w / 2 - 24);
+        let cool = sample(w / 2 + 24);
+        assert!(
+            warm[3] == 255 && cool[3] == 255 && warm[0] > cool[0].saturating_add(60),
+            "missing screen contrast at frame {i}: warm={warm:?} cool={cool:?}",
+        );
+    }
+    let last_img = frames.last().unwrap();
+    // Check high-frequency horizontal neighbor differences inside the warm oblique half
+    // and confirm the warm/cool screen halves remain cleanly separated.
+    let mut speckle_sum = 0.0;
+    let mut speckle_n = 0usize;
+    let mut warm_r = 0.0;
+    let mut cool_r = 0.0;
+    let mut half_n = 0usize;
+    for y in (h / 2 - 16)..(h / 2 + 16) {
+        for x in (w / 2 - 40)..(w / 2 - 10) {
+            let l0 = luma(last_img, x, y);
+            let l1 = luma(last_img, x + 1, y);
+            speckle_sum += (l0 - l1).abs();
+            speckle_n += 1;
+            warm_r += last_img[(y * w + x) * 4] as f64;
+            half_n += 1;
+        }
+        for x in (w / 2 + 10)..(w / 2 + 40) {
+            cool_r += last_img[(y * w + x) * 4] as f64;
+        }
+    }
+    let speckle = speckle_sum / speckle_n as f64;
+    let warm_mean = warm_r / half_n as f64;
+    let cool_mean = cool_r / half_n as f64;
+    eprintln!("OBLIQUE_MONITOR speckle={speckle:.2} warm_r={warm_mean:.1} cool_r={cool_mean:.1}");
+    assert!(speckle < 6.0, "oblique clearcoat reflection too speckled: {speckle:.2}");
+    assert!(
+        warm_mean - cool_mean > 60.0,
+        "emissive screen halves lost contrast: warm={warm_mean:.1} cool={cool_mean:.1}"
+    );
+}
+
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn interactive_focus_cuts_reset_history_but_smooth_pulls_keep_it() {
+    use pm_studio3d_engine::extract::FinalQuality;
+
+    struct FocusScene {
+        source: Source,
+        distance: f32,
+    }
+    impl SceneSource for FocusScene {
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4,
+                max_samples: 32,
+                noise_threshold: 0.1,
+                max_bounces: 4,
+                caustics: false,
+                denoise: true,
+                fast_denoise: false,
+                half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+        fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.source.scene(request)?;
+            input.instances[1].layer = input.instances[0].layer.clone();
+            input.scene.meters_per_unit = 0.1;
+            input.scene.camera = Camera::lens(v3(0., 0., 5.), Vec3::ZERO, 35., 2.);
+            input.scene.camera.focus = Some(v3(0., 0., 5. - self.distance));
+            Ok(input)
+        }
+    }
+    let mut source = FocusScene {
+        source: Source::new(),
+        distance: 5.,
+    };
+    let mut live = StudioService::default();
+    // Only change the focal plane at this tick. Test both entering and leaving strong defocus.
+    let distances = [5., 5.005, 5.01, 5.015, 1., 1.001, 4.95, 4.951];
+    for (idx, distance) in distances.into_iter().enumerate() {
+        source.distance = distance;
+        let req = SceneRequest {
+            ticks: 0,
+            revision: idx as u64 + 1,
+            width: 640,
+            height: 360,
+            ..request()
+        };
+        let frame = live.render(&source, req.clone(), Tier::QualityLive).unwrap();
+        assert!(frame.failures.is_empty());
+        if idx == 0 && (!frame.hardware_rt || frame.timings.export_path.is_none()) {
+            return;
+        }
+        let cut = matches!(idx, 4 | 6);
+        assert_eq!(frame.timings.reused_history, idx != 0 && !cut, "frame {idx}");
+        if cut {
+            let actual = pixels(&live, &frame);
+            let mut fresh = StudioService::default();
+            let reference = fresh.render(&source, req, Tier::QualityLive).unwrap();
+            let expected = pixels(&fresh, &reference);
+            assert_eq!(actual.len(), 1);
+            assert_eq!(actual[0].len(), expected[0].len());
+            let error: u64 = actual[0].iter().zip(&expected[0])
+                .map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+            // Allow for small run-to-run MetalFX rounding differences.
+            assert!(error < actual[0].len() as u64, "stale blur at frame {idx}");
+        }
+    }
+}
+
+#[test]
+fn quality_live_keeps_history_across_camera_revisions_and_resets_on_edits() {
+    use pm_studio3d_engine::extract::FinalQuality;
+
+    struct OrbitScene {
+        source: Source,
+    }
+    impl SceneSource for OrbitScene {
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4,
+                max_samples: 32,
+                noise_threshold: 0.1,
+                max_bounces: 4,
+                caustics: false,
+                denoise: true,
+                fast_denoise: false,
+                half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+        fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.source.scene(request)?;
+            input.instances[1].layer = input.instances[0].layer.clone();
+            let step = request.revision as f32 * 0.02;
+            input.scene.camera = Camera::lens(v3(step, 0.2, 5.0), Vec3::ZERO, 35., 0.);
+            Ok(input)
+        }
+    }
+
+    let source = OrbitScene {
+        source: Source::new(),
+    };
+    let mut service = StudioService::default();
+    let (w_match, h_match) = (1600u32, 900u32);
+    for rev in 1..=4u64 {
+        let req = SceneRequest {
+            revision: rev,
+            ticks: 0,
+            width: w_match,
+            height: h_match,
+            ..request()
+        };
+        let rendered = service.render(&source, req, Tier::QualityLive).unwrap();
+        if rev == 1 && (!rendered.hardware_rt || rendered.timings.export_path.is_none()) {
+            return;
+        }
+        assert_eq!(
+            rendered.timings.reused_history,
+            rev > 1,
+            "camera-only revision {rev} should keep temporal history"
+        );
+    }
+
+    // Switching QualityLive -> QualityPlayback at a matching trace grid keeps history.
+    let playback = service
+        .render(
+            &source,
+            SceneRequest {
+                revision: 5,
+                ticks: 0,
+                width: w_match,
+                height: h_match,
+                ..request()
+            },
+            Tier::QualityPlayback,
+        )
+        .unwrap();
+    assert!(
+        playback.timings.reused_history,
+        "matching interactive trace grid should keep history across Live -> Playback"
+    );
+
+    // Switching back to a viewport where Live and Playback trace grids differ resets history.
+    let diff_grid = service
+        .render(
+            &source,
+            SceneRequest {
+                revision: 5,
+                ticks: 0,
+                width: 714,
+                height: 402,
+                ..request()
+            },
+            Tier::QualityPlayback,
+        )
+        .unwrap();
+    assert!(!diff_grid.timings.reused_history);
+    let live_half = service
+        .render(
+            &source,
+            SceneRequest {
+                revision: 5,
+                ticks: 0,
+                width: 714,
+                height: 402,
+                ..request()
+            },
+            Tier::QualityLive,
+        )
+        .unwrap();
+    assert!(
+        live_half.timings.reused_history,
+        "unified interactive trace grid should reuse history across Playback -> Live"
+    );
+
+    // Material edit at the same tick with a bumped revision must reset history.
+    source.source.changed.store(1, Ordering::SeqCst);
+    let edited = service
+        .render(
+            &source,
+            SceneRequest {
+                revision: 6,
+                ticks: 0,
+                width: 714,
+                height: 402,
+                ..request()
+            },
+            Tier::QualityLive,
+        )
+        .unwrap();
+    assert!(
+        !edited.timings.reused_history,
+        "material edit must reset temporal history even when revision increments"
+    );
+}
+
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn export_reprojects_smooth_softbox_motion_but_relights_every_frame() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    struct Sweep(Source);
+    impl SceneSource for Sweep {
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4,
+                max_samples: 32,
+                noise_threshold: 0.12,
+                max_bounces: 4,
+                caustics: false,
+                denoise: true,
+                fast_denoise: false,
+                half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.0.scene(req)?;
+            let frame = req.ticks / FRAME_30;
+            let lamp = &mut input.scene.lights[0];
+            lamp.center.x += 0.1 * frame as f32;
+            if frame >= 3 {
+                lamp.center.x += 5.;
+            }
+            if frame >= 5 {
+                lamp.radiance = lamp.radiance * 0.25;
+            }
+            if frame >= 6 {
+                input.scene.environment.0 = Vec3::splat(0.02);
+            }
+            Ok(input)
+        }
+    }
+
+    let mut service = StudioService::default();
+    let source = Sweep(Source::new());
+    let tier = Tier::Final { samples: 32, salt: 1, denoise: Denoise::Oidn };
+    let mut last = None;
+    for (frame, reuse) in [false, true, true, false, true, false, false].into_iter().enumerate() {
+        // Multi-layer render exercises the MetalFX temporal motion export
+        // path even when Metal zero-copy OIDN is enabled for combined scenes.
+        let req = SceneRequest {
+            width: 648, height: 360, ticks: frame as i64 * FRAME_30, ..request()
+        };
+        let result = service.render(&source, req, tier).unwrap();
+        assert_eq!(result.timings.reused_history, reuse, "frame {frame}");
+        if reuse {
+            assert_eq!(result.samples, 6, "moving lights need fresh shadow samples");
+        }
+        assert!(!result.timings.pipeline.gi_history_available);
+        let current = pixels(&service, &result);
+        if let Some(before) = last {
+            assert!(before != current, "light animation held stale pixels at {frame}");
+        }
+        last = Some(current);
+    }
+    assert_eq!(service.geometry_uploads(), 1);
+}
+
+#[test]
+fn rotating_environment_reuses_only_unchanged_analytic_caustics() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    struct Glass(Source);
+    impl SceneSource for Glass {
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 4, noise_threshold: 0.01, max_bounces: 6,
+                caustics: true, denoise: true, fast_denoise: false, half_resolution_guides: false,
+                custom: false,
+            }))
+        }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let frame = req.ticks / FRAME_30;
+            let mut input = self.0.scene(req)?;
+            input.scene.world.hdri = Some(pm_studio3d_engine::environment::EnvironmentMap {
+                width: 8, height: 4, rotation: frame as f32 * 17.,
+                pixels: (0..32).map(|i| Vec3::splat(0.05 + i as f32 * 0.015)).collect(),
+                ..Default::default()
+            });
+            input.scene.shadow_catcher = true;
+            input.view.floor_y = if frame >= 8 { -0.85 } else { -0.75 };
+            let tint = if frame >= 6 { v3(0.6, 1., 0.5) } else { Vec3::splat(0.97) };
+            input.scene.materials[0] = Material::glass(tint, 0.03);
+            if frame >= 2 { input.scene.lights[0].center.x += 0.7; }
+            if frame >= 4 { input.instances[0].world.0[12] += 0.3; }
+            Ok(input)
+        }
+    }
+    let Ok(r) = pm_studio3d_engine::gpu::Renderer::new(64, 48) else { return };
+    if !r.has_hardware_rt() { return; }
+    let mut live = StudioService::with_device(r.device().clone(), r.queue().clone(), 64, 48).unwrap();
+    let source = Glass(Source::new());
+    let tier = Tier::Final { samples: 4, salt: 1, denoise: Denoise::Guided };
+    let mut prior = Vec::new();
+    for frame in 0..10 {
+        let req = SceneRequest { ticks: frame * FRAME_30, ..request() };
+        let f = live.render(&source, req, tier).unwrap();
+        assert!(f.failures.is_empty());
+        // Even frames edit an emitter, transform, material or receiver.
+        // Odd frames change only the environment map orientation.
+        assert_eq!(f.timings.pipeline.photon_setup_ms > 0., frame % 2 == 0, "frame {frame}");
+        let current = pixels(&live, &f);
+        assert!(current != prior, "stale sky at frame {frame}");
+        prior = current;
+    }
+    assert_eq!(live.geometry_uploads(), 1);
+}
+
+struct MovingPanels {
+    source: Source,
+    sky: pm_studio3d_engine::environment::EnvironmentMap,
+    count: usize,
+}
+impl SceneSource for MovingPanels {
+    fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        let mut input = self.source.scene(request)?;
+        let frame = (request.ticks / FRAME_30) as f32;
+        input.scene.world.hdri = Some(self.sky.clone());
+        input.scene.lights = (0..self.count)
+            .map(|i| {
+                Softbox::aimed(
+                    Vec3::ZERO,
+                    -60. + 10. * i as f32 + frame * 3.,
+                    30.,
+                    8.,
+                    2.,
+                    2.,
+                    Vec3::splat(if i == 0 {
+                        8. + frame
+                    } else {
+                        0.1 + i as f32 * 0.05
+                    }),
+                )
+            })
+            .collect();
+        Ok(input)
+    }
+}
+
+#[test]
+fn animated_lights_with_resident_sky_match_fresh_uploads() {
+    let w = 32;
+    let mut source = MovingPanels {
+        source: Source::new(),
+        sky: pm_studio3d_engine::environment::EnvironmentMap {
+            width: w,
+            height: w / 2,
+            pixels: (0..w * w / 2)
+                .map(|i| Vec3::splat(0.01 + (i % 127) as f32 / 400.))
+                .collect(),
+            ..Default::default()
+        }
+        .into_shared()
+        .unwrap(),
+        count: 7,
+    };
+    let Ok(r) = pm_studio3d_engine::gpu::Renderer::new(64, 48) else {
+        return;
+    };
+    if !r.has_hardware_rt() {
+        return;
+    }
+    let service =
+        || StudioService::with_device(r.device().clone(), r.queue().clone(), 64, 48).unwrap();
+    let mut live = service();
+    let tier = Tier::Final {
+        samples: 4,
+        salt: 1,
+        denoise: Denoise::Guided,
+    };
+    let mut prior = Vec::new();
+    for (frame, count) in [7, 7, 9, 8, 0, 1, 8, 9, 7, 33, 9, 0, 7].into_iter().enumerate() {
+        let frame = frame as i64;
+        source.count = count;
+        if frame == 1 {
+            source.sky.intensity *= 1.7;
+        }
+        if frame == 4 {
+            source.sky.rotation += 120.;
+        }
+        if frame == 5 {
+            source.sky.visible = !source.sky.visible;
+        }
+        if frame == 6 {
+            source.sky = pm_studio3d_engine::environment::EnvironmentMap {
+                width: w,
+                height: w / 2,
+                pixels: vec![v3(1., 0.05, 0.1); (w * w / 2) as usize],
+                rotation: source.sky.rotation,
+                ..Default::default()
+            }
+            .into_shared()
+            .unwrap();
+        }
+        if frame == 8 {
+            source.source.mesh = Arc::new(mesh::sphere(Vec3::ZERO, 0.55, 8, 12));
+        }
+        let mut req = request();
+        req.ticks = frame * FRAME_30;
+        let f = live.render(&source, req.clone(), tier).unwrap();
+        assert!(f.failures.is_empty());
+        assert_eq!(live.geometry_uploads(), if frame < 8 { 1 } else { 2 },
+            "only the frame 8 mesh edit should rebuild geometry (frame {frame})");
+        let data = pixels(&live, &f);
+        assert!(data != prior);
+        prior = data;
+        if frame > 0 {
+            let mut fresh = service();
+            let reference = fresh.render(&source, req, tier).unwrap();
+            assert!(
+                prior == pixels(&fresh, &reference),
+                "stale data at frame {frame}"
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn preview_discards_stale_illumination_on_color_and_position_cuts() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    struct Flash(Source);
+    impl SceneSource for Flash {
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4,
+                max_samples: 32,
+                noise_threshold: 0.1,
+                max_bounces: 4,
+                caustics: false,
+                denoise: true,
+                fast_denoise: false,
+                half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+        fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.0.scene(request)?;
+            input.instances[1].layer = input.instances[0].layer.clone();
+            let frame = (request.ticks / FRAME_30) as usize;
+            let red = [0.02, 0.03, 0.04, 0.05, 19.98, 19.95][frame.min(5)];
+            let azimuth = [-60., -59., -58., -57., -57., -56., 58., 59.][frame.min(7)];
+            // Shrink only the emitter at frame 12, then resize it gradually.
+            let size = match frame {
+                12 => 0.5,
+                13.. => 0.51,
+                _ => 4.,
+            };
+            input.scene.lights[0] = Softbox::aimed(
+                Vec3::ZERO, azimuth, 25., 8., size, size, v3(red, 0.02, 20. - red),
+            );
+            // Frames 8–11 only change camera uniforms and reuse the scene upload.
+            if frame >= 8 {
+                let sky = v3(0.04, 0.12, 0.8 + (frame.min(9) - 8) as f32 * 0.01);
+                input.scene.environment = (sky, sky);
+            }
+            if frame >= 10 {
+                input.scene.exposure *= if frame == 10 { 4. } else { 3.9 };
+            }
+            // Change one reflection property at a time, then ramp it smoothly.
+            if frame >= 14 {
+                input.scene.materials[0].roughness = if frame == 14 { 0.9 } else { 0.89 };
+            }
+            if frame >= 16 {
+                input.scene.materials[0].metallic = if frame == 16 { 0.1 } else { 0.12 };
+            }
+            // Only the left sphere changes emission. The right sphere's
+            // reflection also needs to lose the prior color on each flash.
+            input.scene.materials.push(Material::metal(Vec3::splat(0.96), 0.06));
+            input.instances[1].material = 1;
+            input.scene.materials[0].emission = match frame {
+                18 => v3(4., 0., 0.),
+                19 => v3(3.9, 0., 0.),
+                20 => v3(0., 0., 4.),
+                21 => v3(0., 0., 3.9),
+                _ => Vec3::ZERO,
+            };
+            Ok(input)
+        }
+    }
+
+    let source = Flash(Source::new());
+    for tier in [Tier::QualityLive, Tier::QualityPlayback] {
+        let mut live = StudioService::default();
+        for i in 0..24 {
+            let req = SceneRequest {
+                ticks: i * FRAME_30,
+                width: 640,
+                height: 360,
+                ..request()
+            };
+            let frame = live.render(&source, req.clone(), tier).unwrap();
+            assert!(frame.failures.is_empty());
+            if i == 0 && (!frame.hardware_rt || frame.timings.export_path.is_none()) { return; }
+            let cut = matches!(i, 4 | 6 | 8 | 10 | 12 | 14 | 16 | 18 | 20 | 22);
+            assert_eq!(frame.timings.reused_history, i != 0 && !cut, "frame {i}");
+            if cut {
+                let actual = pixels(&live, &frame);
+                let mut clean = StudioService::default();
+                let reference = clean.render(&source, req, tier).unwrap();
+                let expected = pixels(&clean, &reference);
+                assert_eq!(actual.len(), 1);
+                assert_eq!(actual[0].len(), expected[0].len());
+                let errors = actual[0].iter().zip(&expected[0])
+                    .filter(|(a, b)| a.abs_diff(**b) > 16).count();
+                assert!(errors < actual[0].len() / 1000, "stale shading in {errors} channels");
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn preview_forgets_shadows_when_visibility_changes_on_the_timeline() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    struct Shadow(Source);
+    impl SceneSource for Shadow {
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+        fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.0.scene(request)?;
+            let i = request.ticks / FRAME_30;
+            // The occluder never covers the receiver in camera space. Only the
+            // shadow changes, so reprojection cannot tell that history is stale.
+            input.instances[0].world = Transform::default();
+            input.instances[1].layer = input.instances[0].layer.clone();
+            input.instances[1].material = 1;
+            input.instances[1].primary_visible = false;
+            input.instances[1].world.0[12] = 0.75;
+            input.instances[1].world.0[14] = 1.6;
+            input.scene.lights[0] = Softbox::aimed(
+                Vec3::ZERO, 24., 0., 5., 1.8, 1.8, Vec3::splat(35.),
+            );
+            input.scene.environment = (Vec3::splat(0.02), Vec3::splat(0.02));
+            input.scene.camera.position.x += i as f32 * 0.0001;
+            input.scene.materials = vec![Material::dielectric(Vec3::splat(0.75), 0.8); 2];
+            let mut mats = input.scene.gpu_materials();
+            input.view.shadows = !(4..6).contains(&i);
+            if (8..10).contains(&i) { mats[1].policy[1] = 6.; }
+            if (12..14).contains(&i) { mats[0].policy[1] = 5.; }
+            if (16..18).contains(&i) { mats[1].extra[2] = 0.; }
+            mats[1].maps[0] = match i {
+                20 | 21 => 1., // resident transparent map
+                26..=31 => 3., // same resident alpha mask throughout the test below
+                24.. => 2., // different RGB but identical opaque coverage
+                _ => 0.,
+            };
+            // The material itself stays fully opaque. The mask has alpha
+            // 192/255, so a threshold change can make its shadow disappear.
+            if (26..32).contains(&i) {
+                mats[1].policy[2] = if (28..30).contains(&i) { 0.8 } else { 0.7 };
+            }
+            input.maps = Some(pm_studio3d_engine::extract::TextureMaps {
+                width: 1,
+                height: 1,
+                layers: vec![
+                    Arc::new(vec![255, 255, 255, 255]),
+                    Arc::new(vec![255, 255, 255, 0]),
+                    Arc::new(vec![250, 250, 250, 255]),
+                    Arc::new(vec![255, 255, 255, 192]),
+                ],
+            });
+            input.materials = Some(mats);
+            Ok(input)
+        }
+    }
+    let source = Shadow(Source::new());
+    for tier in [Tier::QualityLive, Tier::QualityPlayback] {
+        let mut live = StudioService::for_image_comparison();
+        let mut failures = vec![];
+        for i in 0..34 {
+            let req = SceneRequest { ticks: i * FRAME_30, width: 320, height: 180, ..request() };
+            let frame = live.render(&source, req.clone(), tier).unwrap();
+            if i == 0 && (!frame.hardware_rt || frame.timings.export_path.is_none()) { return; }
+            assert!(frame.failures.is_empty());
+            let cut = ((4..=22).contains(&i) || (26..=32).contains(&i)) && i % 2 == 0;
+            if cut {
+                let mut fresh = StudioService::for_image_comparison();
+                let reference = fresh.render(&source, req, tier).unwrap();
+                let expected = pixels(&fresh, &reference);
+                let actual = pixels(&live, &frame);
+                assert_eq!(actual.len(), 1);
+                assert_eq!(actual[0].len(), expected[0].len());
+                let errors = actual[0].iter().zip(&expected[0])
+                    .filter(|(a, b)| a != b).count();
+                eprintln!("{tier:?} shadow transition {i}: history={} differing channels={errors}", frame.timings.reused_history);
+                if errors != 0 || frame.timings.reused_history { failures.push(i); }
+            } else if i > 0 {
+                assert!(frame.timings.reused_history, "lost smooth motion at frame {i}");
+            }
+        }
+        assert!(failures.is_empty(), "shadow transitions retaining stale history: {failures:?}");
+    }
+}
+
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn grouped_models_preserve_separate_world_and_individual_mask_requests() {
+    use pm_studio3d_engine::extract::{AuxiliaryLayer, FinalQuality};
+    struct Set(BackdropSource, bool);
+    impl SceneSource for Set {
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            self.0.scene(req)
+        }
+        fn auxiliary_layers(&self, _: &SceneRequest) -> Result<Vec<AuxiliaryLayer>, String> {
+            let mut layers = vec![AuxiliaryLayer { id: "sky".into(), include_void: self.1 }];
+            if !self.1 {
+                layers.push(AuxiliaryLayer { id: "left".into(), include_void: true });
+            }
+            Ok(layers)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    for sky_visible in [true, false] {
+        let source = Set(BackdropSource { source: Source::new(), owners: vec![] }, sky_visible);
+        let req = SceneRequest { width: 320, height: 180, ..request() };
+        let tier = Tier::QualityPlayback;
+        let mut plain = StudioService::for_image_comparison();
+        let frame = plain.render_bottom_up(&source, req.clone(), tier).unwrap();
+        if !frame.hardware_rt || frame.timings.export_path.is_none() { return; }
+        let parts = pixels(&plain, &frame);
+        assert_eq!(parts.len(), 3);
+        let mut service = StudioService::for_image_comparison();
+        let group = service.render_bottom_up_combined(&source, req.clone(), tier, &["right","left"]).unwrap();
+        assert_eq!(group.layers.len(), 2);
+        assert_eq!(group.layers[0].layer, "");
+        assert_eq!(group.layers[1].layer, "sky");
+        let images = pixels(&service, &group);
+        assert!(images[1] == parts[2], "world pixels changed");
+        assert_eq!(images[1][3] > 0, sky_visible);
+        assert!(images[0].iter().zip(parts[0].iter().zip(&parts[1])).all(|(x,(a,b))| *x == (*a).max(*b)));
+        let single = service.render_bottom_up(&source, req.clone(), tier).unwrap();
+        assert_eq!(single.layers.len(), 3, "a combined hold must not replace the original masks");
+        let subset = service.render_bottom_up_combined(&source, req, tier, &["right","sky"]).unwrap();
+        assert_eq!(subset.layers.len(), 3, "a partial geometry group cannot include the other model");
+    }
+}
+
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn native_video_hands_over_its_background_without_changing_the_frame() {
+    use pm_studio3d_engine::extract::{AuxiliaryLayer, FinalQuality};
+    use pm_studio::strategy::Path;
+    struct Film { inner: BackdropSource, owner: &'static str, shadow_lens: bool, single: bool }
+    impl SceneSource for Film {
+        fn is_video_sequence(&self) -> bool { true }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.inner.scene(req)?;
+            if self.single { input.instances.truncate(1); }
+            if self.shadow_lens {
+                input.scene.shadow_catcher = true;
+                input.scene.camera = Camera::lens(v3(0., 0.4, 5.), Vec3::ZERO, 32., 1.4);
+            }
+            Ok(input)
+        }
+        fn auxiliary_layers(&self, req: &SceneRequest) -> Result<Vec<AuxiliaryLayer>, String> {
+            let mut layers = self.inner.auxiliary_layers(req)?;
+            layers[0].include_void = self.owner == "sky";
+            if self.owner == "left" {
+                layers.push(AuxiliaryLayer { id: "left".into(), include_void: true });
+            }
+            Ok(layers)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    let tier = Tier::Final { samples: 16, salt: 1, denoise: Denoise::Oidn };
+    let req = SceneRequest { width: 320, height: 180, ..request() };
+    for (owner, shadow_lens, single) in [
+        ("sky", false, false), ("sky", true, false), ("sky", false, true), ("left", false, false), ("", false, false),
+    ] {
+        let source = Film {
+            inner: BackdropSource { source: Source::new(), owners: vec!["sky".into()] },
+            owner, shadow_lens, single,
+        };
+        let models: &[&str] = if single { &["left"] } else { &["left", "right"] };
+        let mut whole = StudioService::for_image_comparison();
+        let all: Vec<_> = models.iter().copied().chain(["sky"]).collect();
+        let frame = whole.render_bottom_up_combined(&source, req.clone(), tier, &all).unwrap();
+        if !frame.hardware_rt { return; }
+        assert_eq!(frame.timings.export_path, Some(Path::Native));
+        let frame = pixels(&whole, &frame).remove(0);
+
+        let mut service = StudioService::for_image_comparison();
+        let parts = if single {
+            service.render_bottom_up(&source, req.clone(), tier).unwrap()
+        } else {
+            service.render_bottom_up_combined(&source, req.clone(), tier, models).unwrap()
+        };
+        assert_eq!(parts.timings.export_path, Some(Path::Native));
+        let names: Vec<_> = parts.layers.iter().map(|l| l.layer.as_str()).collect();
+        assert_eq!(names, [if single { "left" } else { "" }, "sky"]);
+        let images = pixels(&service, &parts);
+        let (mut model, mut background) = (0, 0);
+        for (i, pixel) in frame.chunks_exact(4).enumerate() {
+            let layer = |n: usize| &images[n][i * 4..i * 4 + 4];
+            if layer(0)[3] > 0 {
+                model += 1;
+                assert_eq!((layer(0), layer(1)), (pixel, &[0; 4][..]), "pixel {i}");
+            } else {
+                background += 1;
+                let kept = if owner == "sky" { pixel } else { &[0; 4] };
+                assert_eq!(layer(1), kept, "pixel {i}");
+            }
+        }
+        // The corners are background and the models cover the middle.
+        if owner == "left" {
+            assert_eq!(background, 0);
+        } else {
+            assert!(images[0][3] == 0 && model > 2000 && background > 20_000, "{model} {background}");
+        }
+    }
+}
+
+#[test]
+fn live_orbit_never_cancels_even_when_preview_cancelled_is_true() {
+    struct OrbitingViewer {
+        inner: Source,
+        interactive: bool,
+    }
+    impl SceneSource for OrbitingViewer {
+        fn is_interactive_preview(&self) -> bool {
+            self.interactive
+        }
+        fn is_cancellable_preview(&self) -> bool {
+            true
+        }
+        fn preview_cancelled(&self, _: &SceneRequest) -> bool {
+            true
+        }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            self.inner.scene(req)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<pm_studio3d_engine::extract::FinalQuality>, String> {
+            Ok(Some(pm_studio3d_engine::extract::FinalQuality {
+                sampling: Default::default(),
+                min_samples: 8,
+                max_samples: 64,
+                noise_threshold: 0.08,
+                max_bounces: 4,
+                caustics: false,
+                denoise: true,
+                fast_denoise: false,
+                half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    let req = SceneRequest { width: 320, height: 180, ..request() };
+    let mut service = StudioService::for_image_comparison();
+    // Live orbit/playback frames must NEVER abort on preview_cancelled.
+    let live_src = OrbitingViewer { inner: Source::new(), interactive: true };
+    let live_frame = service
+        .render_bottom_up_combined(&live_src, req.clone(), Tier::QualityLive, &["left", "right"])
+        .expect("live orbit frame must not cancel on pose stamp change");
+    assert_eq!(live_frame.layers.len(), 1);
+    // Paused Full Quality viewer frames (interactive=false, cancellable=true) MUST abort.
+    let full_src = OrbitingViewer { inner: Source::new(), interactive: false };
+    let err = service
+        .render_bottom_up_combined(
+            &full_src,
+            req,
+            Tier::Final { samples: 64, salt: 1, denoise: Denoise::Oidn },
+            &["left", "right"],
+        )
+        .err()
+        .expect("paused Full Quality viewer frame must cancel");
+    assert_eq!(err, pm_studio::SUPERSEDED);
+}
+
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_service() {
+    use pm_studio3d_engine::extract::FinalQuality;
+    use pm_studio::strategy::Path;
+    struct CustomStill {
+        inner: Source,
+        quality: FinalQuality,
+        dof_catcher: bool,
+    }
+    impl SceneSource for CustomStill {
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.inner.scene(req)?;
+            if self.dof_catcher {
+                input.scene.shadow_catcher = true;
+                input.scene.backdrop = Vec3::splat(0.5);
+                input.scene.camera.f_stop = 2.0;
+                input.view.backdrop_opaque = Some(true);
+            }
+            Ok(input)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(self.quality))
+        }
+    }
+    let req = SceneRequest { width: 160, height: 90, ..request() };
+    let mut service = StudioService::for_image_comparison();
+
+    // 1) Custom low-sample range [12, 20] must honor authored bounds on the
+    //    zero-copy Metal OIDN path instead of falling back to fixed mode-3.
+    let low_src = CustomStill {
+        inner: Source::new(),
+        dof_catcher: false,
+        quality: FinalQuality {
+            sampling: Default::default(),
+            min_samples: 12,
+            max_samples: 20,
+            noise_threshold: 0.02,
+            max_bounces: 4,
+            caustics: false,
+            denoise: true,
+            fast_denoise: false,
+            half_resolution_guides: true,
+            custom: true,
+        },
+    };
+    let low = service
+        .render_bottom_up_combined(
+            &low_src,
+            req.clone(),
+            Tier::Final { samples: 20, salt: 1, denoise: Denoise::Oidn },
+            &["left", "right"],
+        )
+        .expect("custom 12..20 still");
+    assert_eq!(low.timings.export_path, Some(Path::Native));
+    assert!(
+        (12..=20).contains(&low.samples),
+        "custom [12, 20] still violated authored bounds: got {}",
+        low.samples
+    );
+
+    // 2) noiseThreshold == 0 must disable adaptive termination and run full max_samples.
+    let zero_src = CustomStill {
+        inner: Source::new(),
+        dof_catcher: false,
+        quality: FinalQuality {
+            sampling: Default::default(),
+            min_samples: 4,
+            max_samples: 16,
+            noise_threshold: 0.0,
+            max_bounces: 4,
+            caustics: false,
+            denoise: true,
+            fast_denoise: false,
+            half_resolution_guides: true,
+            custom: true,
+        },
+    };
+    let exact = service
+        .render_bottom_up_combined(
+            &zero_src,
+            SceneRequest { revision: 2, ..req.clone() },
+            Tier::Final { samples: 16, salt: 1, denoise: Denoise::Oidn },
+            &["left", "right"],
+        )
+        .expect("zero-threshold still");
+    assert_eq!(exact.timings.export_path, Some(Path::Native));
+    assert_eq!(exact.samples, 16, "noiseThreshold=0 must run full max_samples");
+
+    // 3) Uncombined multi-layer custom still [18, 20] disables zero-copy OIDN
+    //    early (service.rs:786) and must route through classic adaptive OIDN
+    //    (Path::Adaptive), NEVER downgrading to fixed-budget MetalFX.
+    let multi_src = CustomStill {
+        inner: Source::new(),
+        dof_catcher: false,
+        quality: FinalQuality {
+            sampling: Default::default(),
+            min_samples: 18,
+            max_samples: 20,
+            noise_threshold: 0.04,
+            max_bounces: 4,
+            caustics: false,
+            denoise: true,
+            fast_denoise: false,
+            half_resolution_guides: true,
+            custom: true,
+        },
+    };
+    let multi = service
+        .render(
+            &multi_src,
+            SceneRequest { revision: 3, ..req.clone() },
+            Tier::Final { samples: 20, salt: 1, denoise: Denoise::Oidn },
+        )
+        .expect("uncombined multi-layer custom 18..20 still");
+    assert_eq!(multi.layers.len(), 2);
+    assert_eq!(multi.timings.export_path, Some(Path::Adaptive));
+    assert!(
+        (18..=20).contains(&multi.samples),
+        "uncombined multi-layer custom [18, 20] still violated authored bounds: got {}",
+        multi.samples
+    );
+
+    // 4) When zero-copy adaptive OIDN rejects a configuration (e.g. DoF +
+    //    shadow catcher + opaque backdrop), fallback must route through classic
+    //    adaptive OIDN (Path::Adaptive) and honor [18, 20] instead of MetalFX.
+    let fallback_src = CustomStill {
+        inner: Source::new(),
+        dof_catcher: true,
+        quality: FinalQuality {
+            sampling: Default::default(),
+            min_samples: 18,
+            max_samples: 20,
+            noise_threshold: 0.04,
+            max_bounces: 4,
+            caustics: false,
+            denoise: true,
+            fast_denoise: false,
+            half_resolution_guides: true,
+            custom: true,
+        },
+    };
+    let fallback = service
+        .render_bottom_up_combined(
+            &fallback_src,
+            SceneRequest { revision: 4, ..req },
+            Tier::Final { samples: 20, salt: 1, denoise: Denoise::Oidn },
+            &["left", "right"],
+        )
+        .expect("adaptive fallback custom 18..20 still");
+    assert_eq!(fallback.timings.export_path, Some(Path::Adaptive));
+    assert!(
+        (18..=20).contains(&fallback.samples),
+        "adaptive fallback custom [18, 20] still violated authored bounds: got {}",
+        fallback.samples
     );
 }

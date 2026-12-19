@@ -337,6 +337,7 @@ pub trait Host: 'static {
     fn pick_surface(
         &self,
         _: [f32; 2],
+        _: pm_engine_service::SurfaceQueryKind,
         _: &App,
     ) -> Option<async_channel::Receiver<Result<pm_engine_service::SurfaceReply, String>>> {
         None
@@ -1766,11 +1767,12 @@ impl GizmoSurface {
                     {
                         Arc::make_mut(sc).shot = end;
                     }
+                    s.sync_focus(scene.as_deref(), cx);
                     s.studio.scene = scene;
+                    if free_look && s.studio.free.is_none() {
+                        s.studio.free = s.studio.scene.as_ref().map(|sc| sc.editor_pose());
+                    }
                     if let Some(want) = adopt {
-                        if want && s.studio.free.is_none() {
-                            s.studio.free = s.studio.scene.as_ref().map(|sc| sc.shot);
-                        }
                         s.studio_ui("studioLook", if want { "free" } else { "camera" }, cx);
                     }
                     s.studio.selected = selected;
@@ -2040,6 +2042,7 @@ impl GizmoSurface {
         // viewer.ts updateStageCursor: each tool's own cursor; with Select,
         // a handle's resize or rotate cursor, and move inside the selection.
         let cursor = match tool {
+            _ if self.studio.focus_pick.is_some() => CursorStyle::Crosshair,
             _ if ruler.is_some() => ruler.unwrap_or(CursorStyle::Arrow),
             _ if in_text => CursorStyle::IBeam,
             Tool::Hand => CursorStyle::OpenHand,
@@ -2266,6 +2269,11 @@ impl GizmoSurface {
             return;
         }
         let at = self.to_comp(event.position, frame);
+        if self.studio.focus_pick.is_some() && event.button == MouseButton::Left && !event.modifiers.alt {
+            self.host.focus_canvas(window, cx);
+            self.pick_focus(at, frame, cx);
+            return;
+        }
         let time = self.host.time(cx);
         let mut tool = self.host.tool(cx);
         // An open text edit owns presses on its text; any other press commits
@@ -3133,11 +3141,17 @@ impl GizmoSurface {
             || self.marquee.is_some()
             || self.studio.busy()
             || self.studio.part_pick.is_some()
+            || self.studio.focus_pick.is_some()
             || self.drag.is_some()
             || self.sketch.is_some()
             || self.text_sketch.is_some()
     }
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.studio.focus_pick.take().is_some() {
+            self.cursor = CursorStyle::Arrow;
+            self.redraw(cx);
+            return true;
+        }
         if self.studio.part_pick.take().is_some() {
             self.studio.hovered_part = None;
             self.studio.hovered_part_seq = self.studio.hovered_part_seq.wrapping_add(1);

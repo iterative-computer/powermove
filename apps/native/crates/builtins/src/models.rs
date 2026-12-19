@@ -698,14 +698,17 @@ impl Backend {
                     .and_then(pm_model::Value::as_str)
                     == Some("on")
             );
-            model["studio"]["denoiser"] = self.native.facts["studioDenoiser"].clone();
-            let refine = &self.native.facts["studioRefineProgress"];
-            if refine.is_object() {
-                model["studio"]["refine"] = refine.clone();
-            } else if model["studio"]["tier"] == "refine" && self.native.facts["playing"] != true {
-                // Quality before its first progress report: the picture is
-                // on its way (a heavy scene can take a while), not missing.
-                model["studio"]["pending"] = json!(true);
+            // The accelerated renderer reports no sample counts. Absence
+            // of progress alone says nothing about whether a job is active.
+            let render = &self.native.facts["studioRender"];
+            if render.is_object() && model["studio"]["tier"] == "refine"
+                && self.native.facts["playing"] != true
+            {
+                model["studio"]["render"] = render.clone();
+                let refine = &self.native.facts["studioRefineProgress"];
+                if refine.is_object() {
+                    model["studio"]["refine"] = refine.clone();
+                }
             }
         }
         // The bar's transport: the same time, run and loop the timeline's

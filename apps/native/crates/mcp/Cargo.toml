@@ -12,6 +12,7 @@ tempfile = "3"
 pm-glsl = { path = "../../../../engine/crates/pm-glsl" }
 pm-fx-defs = { path = "../../../../engine/crates/pm-fx-defs" }
 pm-scene3d = { path = "../scene3d" }
+pm-modeling = { path = "../modeling" }
 pm-panel-studio3d = { path = "../panel-studio3d" }
 pm-kernel = { path = "../kernel" }
 pm-shell = { path = "../shell" }

@@ -581,6 +581,73 @@ declare namespace pm {
     function remove(index: number): Promise<void>;
   }
 
+  // #topic model
+  /** Y-up, in Studio scene units. A profile is a list of pairs. */
+  type Point3 = readonly [number, number, number];
+  type Profile3 = readonly (readonly [number, number])[];
+  type Shape3 =
+    | { kind: "box"; size: Point3 }
+    | { kind: "sphere"; radius: number; segments?: number }
+    | { kind: "cylinder"; radius: number; height: number; segments?: number }
+    | { kind: "revolve"; profile: Profile3; segments?: number }
+    | { kind: "sweep"; profile: Profile3; path: readonly Point3[] }
+    | { kind: "loft"; sections: readonly (readonly [number, Profile3])[] }
+    | { kind: "tube"; radius: number; path: readonly Point3[]; segments?: number };
+  type ModelFace = "all" | "top" | "bottom" | "front" | "back" | "left" | "right" | "sides" | `tag:${string}`;
+  type ModelOp =
+    | { op: "bevel"; edges: "all" | "vertical" | "horizontal" | "top_rim" | "bottom_rim" | "outer_rim" | "sharp" | "seam"; width: number; segments?: number }
+    | { op: "inset"; faces: ModelFace; amount: number; depth?: number }
+    | { op: "extrude"; faces: ModelFace; distance: number }
+    | { op: "shell"; thickness: number; openTop?: boolean }
+    | { op: "boolean"; mode: "cut" | "union" | "intersect"; tool: Shape3; at?: Point3; rotation?: Point3 }
+    | { op: "array"; count: number; step: Point3 }
+    | { op: "radial"; count: number; radius: number }
+    | { op: "subdivide" }
+    | { op: "simplify"; ratio: number };
+  interface Solid3 { shape: Shape3; ops?: readonly ModelOp[]; smooth?: number; unwrap?: boolean }
+  namespace model {
+    /** Use in pm.scene.build([{id:"body", solid:{shape:pm.model.box(2,4,1), ops:[{op:"bevel",edges:"vertical",width:0.1}]}}]). */
+    function box(width: number, height: number, depth: number): Shape3;
+    function cylinder(radius: number, height: number, segments?: number): Shape3;
+    function sphere(radius: number, segments?: number): Shape3;
+    /** Revolve [radius, height] samples about Y. */
+    function revolve(profile: Profile3, segments?: number): Shape3;
+    function sweep(profile: Profile3, path: readonly Point3[]): Shape3;
+    /** Sections are [height, profile], with profile coordinates along X and negative Z. */
+    function loft(sections: readonly (readonly [number, Profile3])[]): Shape3;
+    function tube(path: readonly Point3[], radius: number, segments?: number): Shape3;
+  }
+  // #topic scene
+  /** on centers a part atop its support. at is a relative offset if on or floor is set. Pass a complete recipe when replacing a part. */
+  interface ModelPart { id: string; name?: string; solid: Solid3; at?: Point3; floor?: boolean; on?: string; material?: { preset: "anodized" | "brushed" | "polished" | "gold" | "glass" | "frosted" | "lacquer" | "soft-touch" | "ceramic" | "rubber" | "screen"; p?: JsonObject } }
+  interface ModelChecks { features?: boolean; strict?: boolean; pairs?: readonly (readonly [string, string])[]; section?: number }
+  interface ModelFeatures {
+    symmetry: [boolean,boolean,boolean]; planes: number;
+    wallThickness: {min: number; p01: number; median: number; samples: number} | null;
+    cylinderCount: number; cylinders: {kind: string; radius: number; height: number; center: Point3; axis: Point3}[];
+  }
+  interface ModelReport {
+    parts: { id: string; position: Point3; min: Point3; max: Point3; triangles: number; volume: number; genus: number; watertight: boolean; features?: ModelFeatures; warnings: string[]; section?: {y: number; loops: number; area: number; perimeter: number} }[];
+    contacts: { a: string; b: string; kind: "INTERSECTING" | "CONTACT" | "NEAR_GAP" }[];
+    clearances: { a: string; b: string; distance: number; intersecting: boolean; pointA: Point3; pointB: Point3 }[];
+  }
+  namespace scene {
+    /** World bounds of active Studio models and projected [left, top, right, bottom] pixels at composition seconds. Conservative boxes, no occlusion. */
+    function measure(time?: Seconds): Promise<{ time: number; width: number; height: number; objects: {id: string; min: Point3; max: Point3; framing: "inside" | "cropped" | "outside" | "depthClipped"; rect: [number,number,number,number] | null}[] }>;
+    /** Imported-model material under the shot pixel at the playhead. */
+    function pick(x: number, y: number): Promise<{layerId: string; materialIndex: number; slotName: string; point: Point3; distance: number} | null>;
+    /** Read saved procedural recipes. Materials and timeline edits live separately on layers. See types ["model"] for operators. */
+    function parts(): Promise<ModelPart[]>;
+    /** Check proposed or saved recipe geometry before animation. strict rejects intersections. pairs measures gaps, section slices at Y. */
+    function inspect(parts?: readonly ModelPart[], options?: ModelChecks): Promise<ModelReport>;
+    /** pm.show(await pm.scene.preview(parts)). Geometry only. Use pm.look.frames for the animated, lit shot. */
+    function preview(parts?: readonly ModelPart[], view?: "quad" | "iso" | "front" | "right" | "top" | "back" | "left"): Promise<FrameHandle>;
+    /** Bake up to 64 parts as editable layers. Revising a support also repositions its dependants. Build before animating. */
+    function build(parts: readonly ModelPart[], options?: ModelChecks): Promise<ModelReport & {changed: string[]}>;
+    /** Frame all models or one ID. Reuses generated key, fill and rim lights. */
+    function studio(target?: string): Promise<JsonObject>;
+  }
+
   // #topic scene3d
   namespace scene3d {
     /** 3D model, light and camera layers with geometry and materials. */

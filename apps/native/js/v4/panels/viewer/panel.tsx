@@ -16,7 +16,7 @@ import {
   percent,
   resolutionTitle,
   resolutions,
-  studioTiers,
+  studioResolutions,
   zoomPresets,
   zoomTitle,
   type ViewerSnapshot,
@@ -114,6 +114,76 @@ function Transport({
   );
 }
 
+type Studio = NonNullable<NonNullable<ViewerSnapshot["model"]>["studio"]>;
+
+// Mount once per job. Fast frames never paint a badge, and removing the job
+// cancels the delay even when the renderer skips all sample reports.
+function RenderStatus({
+  job,
+  progress,
+}: {
+  job: NonNullable<Studio["render"]>;
+  progress: Studio["refine"];
+}) {
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setVisible(true), 300);
+    return () => clearTimeout(timer);
+  }, []);
+  if (!visible) return null;
+
+  const sampling = progress?.stage === "sampling" && progress.samplesTarget > 0;
+  const stage = sampling
+    ? "Refining"
+    : progress?.stage === "denoising"
+      ? "Reducing noise"
+      : "Rendering preview";
+  const detail = sampling
+    ? `${progress.samplesDone} / ${progress.samplesTarget} samples`
+    : `${job.width} × ${job.height}`;
+  return (
+    <div
+      id="viewer.studio.status"
+      role="status"
+      label={`${stage}, ${detail}`}
+      style={{
+        ...row,
+        position: "absolute",
+        right: token("metrics.inset"),
+        bottom: token("metrics.inset"),
+        height: token("metrics.field"),
+        gap: token("metrics.gap"),
+        paddingLeft: token("metrics.inset"),
+        paddingRight: token("metrics.inset"),
+        background: token("colors.floating"),
+        borderRadius: token("metrics.pill_radius"),
+      }}
+    >
+      <div
+        style={{
+          width: token("metrics.gap"),
+          height: token("metrics.gap"),
+          borderRadius: token("metrics.inner_radius"),
+          background: token("colors.accent"),
+        }}
+      />
+      <text style={{ color: token("colors.text"), fontSize: token("typography.body"), whiteSpace: "nowrap" }}>
+        {stage}
+      </text>
+      <text
+        style={{
+          color: token("colors.secondary"),
+          fontSize: token("typography.body"),
+          fontVariantNumeric: "tabular-nums",
+          whiteSpace: "nowrap",
+        }}
+      >
+        {detail}
+      </text>
+    </div>
+  );
+}
+
 /** Built-in viewer v4 worker tree. Unsupported media/gizmo/overlay visuals stay
  * neutral placeholders; metadata is inspection data, never a rendering recipe.
  * All output is provisional until Opus review. See README for exact section gates.
@@ -159,6 +229,14 @@ export function ViewerPanel({
     ].map(([v, label]) => ({ v, label })),
   ];
   const effective = effectiveResolution(m);
+  const scene = m.studio?.hasScene;
+  const options = scene ? studioResolutions : resolutions;
+  const quality = scene && m.quality !== "1" ? "auto" : m.quality;
+  const previewTitle = !scene
+    ? "Preview Resolution"
+    : quality === "1"
+      ? "Full Quality uses export settings. Playback may be slower."
+      : `Auto adjusts detail during motion and restores full quality when paused.${effective ? ` Current resolution ${effective}.` : ""}`;
   const spoken = (text: string) => text.replace(/ %$/, " percent");
   // D3: an unnamed composition is spoken as "Untitled Composition"; the authored
   // empty name is never rewritten.
@@ -167,30 +245,8 @@ export function ViewerPanel({
   // full screen, in the ViewerOverlay capsule (viewer-chrome.md §2 Overlay),
   // so keyboard focus follows them across presentations (design review D5).
   const channels = state.host.channels ?? "viewer.showRGB";
-  const tier = m.studio?.tier ?? "fast";
-  const tierLabel = studioTiers.find((t) => t.v === tier)?.label ?? "Fast";
   const popups = (
     <>
-      {m.studio && m.studio.hasScene !== false && !source ? (
-        <PopUpButton
-          id="viewer.studio.tier"
-          data-pm-variant="inline"
-          binding="viewer.studio.tier"
-          label={`3D preview, ${tierLabel}`}
-          title={
-            "3D Preview\nFast draws the scene instantly while you work. Rendered and Quality trace light. Exports always render in full."
-          }
-          value={tier}
-          options={studioTiers}
-          style={popupStyle}
-          onChange={(event) => {
-            if (studioTiers.some((t) => t.v === event.value))
-              actions.drive("viewer.studio.tier", String(event.value));
-          }}
-        >
-          {tierLabel}
-        </PopUpButton>
-      ) : null}
       <PopUpButton
         id="viewer.channels"
         data-pm-variant="inline"
@@ -254,13 +310,13 @@ export function ViewerPanel({
         id="viewer.quality"
         data-pm-variant="inline"
         binding="viewer.quality"
-        label={`Preview resolution, ${m.quality === "auto" ? `Auto${effective ? `, currently ${spoken(effective)}` : ""}` : resolutionTitle(m)}`}
-        title="Preview Resolution"
-        value={m.quality}
-        options={resolutions}
+        label={`Preview resolution, ${quality === "auto" ? `Auto${effective ? `, currently ${spoken(effective)}` : ""}` : resolutionTitle(m)}`}
+        title={previewTitle}
+        value={quality}
+        options={options}
         style={popupStyle}
         onChange={(event) => {
-          if (resolutions.some((o) => o.v === event.value))
+          if (options.some((o) => o.v === event.value))
             actions.drive("viewer.quality", event.value);
         }}
       >
@@ -268,69 +324,15 @@ export function ViewerPanel({
       </PopUpButton>
     </>
   );
-  // 3d-studio.md §3 status capsule: Quality's progress, bottom-trailing over
-  // the image. Hidden in Fast and while Live; "Clean" shows briefly, then goes.
-  const refine = m.studio?.hasScene !== false && m.studio?.tier === "refine" ? m.studio.refine : undefined;
-  const [clean, setClean] = useState(false);
-  const stage = refine?.stage;
-  useEffect(() => {
-    if (stage !== "complete") {
-      setClean(false);
-      return;
-    }
-    setClean(true);
-    const timer = setTimeout(() => setClean(false), 2000);
-    return () => clearTimeout(timer);
-  }, [stage, refine?.samplesTarget]);
-  const percentDone =
-    refine && refine.samplesTarget > 0
-      ? Math.min(99, Math.floor((refine.samplesDone / refine.samplesTarget) * 100))
-      : 0;
-  // Before the first sample lands (a heavy scene can take a while) the
-  // capsule says so, rather than leave a dark stage that looks broken.
-  const pending =
-    m.studio?.hasScene !== false &&
-    m.studio?.tier === "refine" &&
-    (m.studio?.pending === true || (stage === "sampling" && refine?.samplesDone === 0));
-  const capsuleText =
-    stage === "sampling" && refine && refine.samplesDone > 0
-      ? `Refining · ${percentDone} %`
-      : stage === "denoising"
-        ? m.studio?.denoiser === "guided"
-          ? "Refining · Built-in denoiser"
-          : "Refining · Denoising"
-        : stage === "complete" && clean
-          ? "Clean"
-          : pending
-            ? "Rendering…"
-            : null;
-  const capsule = capsuleText ? (
-    <div
-      id="viewer.studio.status"
-      role="status"
-      label={capsuleText}
-      style={{
-        position: "absolute",
-        right: token("metrics.inset"),
-        bottom: token("metrics.inset"),
-        height: token("metrics.field"),
-        display: "flex",
-        flexDirection: "row",
-        alignItems: "center",
-        gap: token("metrics.inner_radius"),
-        paddingLeft: token("metrics.inset"),
-        paddingRight: token("metrics.inset"),
-        background: token("colors.floating"),
-        borderRadius: token("metrics.pill_radius"),
-      }}
-    >
-      <text style={{ color: token("colors.secondary"), fontSize: token("typography.body"), fontVariantNumeric: "tabular-nums" }}>
-        {capsuleText === "Clean" ? "✓ Clean" : capsuleText}
-      </text>
-    </div>
-  ) : null;
-  // 2D | 3D, the bar's leading control: the composition as shot, or the 3D
-  // scene's editor view (the same switch as View camera and looking around).
+  const studio = m.studio;
+  const capsule =
+    !source && !transport?.playing && !state.host.frame.failed &&
+    studio?.tier === "refine" && studio.hasScene !== false &&
+    !studio.fly && studio.render && studio.refine?.stage !== "complete" ? (
+      <RenderStatus key={studio.render.id} job={studio.render} progress={studio.refine} />
+    ) : null;
+  // Camera | Free View, the bar's leading control: the composition as shot,
+  // or the 3D scene's editor view (the same switch as View camera and looking around).
   // Only compositions with a 3D scene need this control.
   const dimension = source || !m.studio ? null : (
     <SegmentedControl
@@ -340,12 +342,12 @@ export function ViewerPanel({
       options={[
         {
           id: "2d",
-          label: "2D",
+          label: "Camera",
           help: "The composition, as its camera sees it.",
         },
         {
           id: "3d",
-          label: "3D",
+          label: "Free View",
           ...(m.studio
             ? {
                 help: "The 3D scene: look around and frame it without moving the camera.",

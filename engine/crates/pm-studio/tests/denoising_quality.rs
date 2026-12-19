@@ -185,6 +185,28 @@ fn temporal_export_never_reuses_front_surface_motion_for_glass() {
 }
 
 #[test]
+fn shadow_matte_cannot_overexpose_the_composited_backdrop() {
+    let mut scene = glass_detail();
+    scene.objects.clear();
+    scene.shadow_catcher = true;
+    scene.backdrop = v3(0.4, 0.6, 0.8);
+    scene.camera = Camera::lens(v3(0., 2., 5.), Vec3::ZERO, 50., 0.);
+    let mut r = Renderer::new(48, 32).expect("GPU");
+    r.set_scene(&scene, &scene.prepare());
+    r.trace(4, 8, true, 64);
+    let frame = r
+        .finish_with_layers(&|_, shadow, _, _| {
+            // Simulate a focused caustic in the floating-point shadow pass.
+            for p in shadow.chunks_exact_mut(4) {
+                p[..3].fill(2.0);
+            }
+            Ok(())
+        })
+        .0;
+    assert!(frame.chunks_exact(4).all(|p| p == [102, 153, 204, 255]));
+}
+
+#[test]
 fn temporal_export_stabilizes_shadow_catcher_caustics_too() {
     let mut scene = glass_detail();
     scene.objects.clear();
@@ -405,5 +427,28 @@ fn adaptive_matte_caustic_receivers_preserve_reference_policy_and_sample_ceiling
         assert!(counts.iter().zip(ids).any(|(&n,id)|id==2 && n<24.),"legacy/reference policy changed");
         r.sampling_policy=pm_studio::sampling::SamplingPolicy::PRODUCTION;r.trace(16,8,true,64);
         assert!(r.sample_counts().iter().all(|&n|n<=16.),"explicit sample ceiling must remain authoritative");
+    }
+}
+
+#[test]
+fn visible_environment_has_a_denoising_guide_but_the_void_does_not() {
+    let mut scene = glass_detail();
+    scene.objects.clear();
+    scene.shadow_catcher = false;
+    let mut r = Renderer::new(48, 32).expect("GPU");
+    for visible in [true, false] {
+        scene.world.hdri.as_mut().unwrap().visible = visible;
+        r.set_scene(&scene, &scene.prepare());
+        r.trace(4, 3, true, 64);
+        r.finish_with(&|_, albedo, normal| {
+            let i = (16 * 48 + 24) * 4;
+            if visible {
+                assert!(albedo[i] > 0.99 && normal[i + 2] > 0.9);
+            } else {
+                assert_eq!(albedo[i], 0.);
+                assert_eq!(normal[i + 2], 0.);
+            }
+            Ok(())
+        });
     }
 }

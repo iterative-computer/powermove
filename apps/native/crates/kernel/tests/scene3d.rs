@@ -1473,6 +1473,45 @@ fn constant_scene_channels_match_the_expression_evaluator_with_animation() {
 }
 
 #[test]
+fn animated_channels_stay_separate_per_layer_and_follow_edits() {
+    let track = |from: f64, to: f64| json!({"v":from,"kf":[{"t":0,"v":from,"i":"linear"},{"t":2,"v":to,"i":"linear"}],"expr":null});
+    let mut s = store();
+    for (id, from, to) in [("a", 10., 30.), ("b", 100., 300.)] {
+        apply(&mut s, json!({"operation":"add_light","id":id,"light":{"type":"area","p":{"intensity":track(from,to)}}}));
+    }
+    apply(&mut s, json!({"operation":"add_camera","id":"cam"}));
+    let read = |s: &DocumentStore, id: &str, t: f64| {
+        let scene = pm_kernel::commands::scene3d::resolve_scene(&s.snapshot(), None, t).unwrap().scene;
+        let lights = scene["lights"].as_array().unwrap();
+        let light = lights.iter().find(|l| l["id"] == id).unwrap();
+        light["p"]["intensity"]["v"].as_f64().unwrap()
+    };
+    // Repeated frames of one revision reuse the prepared tracks.
+    for _ in 0..3 {
+        for (t, a, b) in [(0., 10., 100.), (1., 20., 200.), (2., 30., 300.)] {
+            assert!((read(&s, "a", t) - a).abs() < 1e-6);
+            assert!((read(&s, "b", t) - b).abs() < 1e-6);
+        }
+    }
+    s.execute(
+        KeyframeCommand::Add {
+            layer_id: "a".into(),
+            channel: "light.intensity".into(),
+            time: 1.,
+            key_id: "edit".into(),
+            value: Some(50.0.into()),
+        }
+        .into(),
+        Origin::Interface,
+    )
+    .unwrap();
+    assert!((read(&s, "a", 1.) - 50.).abs() < 1e-6);
+    assert!((read(&s, "b", 1.) - 200.).abs() < 1e-6);
+    s.undo().unwrap();
+    assert!((read(&s, "a", 1.) - 20.).abs() < 1e-6);
+}
+
+#[test]
 fn enabling_untouched_legacy_landscape_fog_migrates_with_undo_and_reopen() {
     let mut s = store();
     apply(&mut s, json!({"operation":"set_world","id":"world"}));

@@ -210,8 +210,32 @@ pub(crate) struct Held {
     id: FrameId,
 }
 
-/// A scene's document, revision, content and composition.
-type SceneState = (usize, u64, u64, String);
+/// A weak key keeps a closed document's address from being recycled while
+/// its 3D classification is cached, without retaining its layers or media.
+struct SceneState {
+    doc: Weak<pm_model::Document>,
+    revision: u64,
+    content: u64,
+    comp: String,
+}
+
+impl SceneState {
+    fn new(scene: &Scene) -> Self {
+        Self {
+            doc: Arc::downgrade(&scene.doc),
+            revision: scene.doc.revision(),
+            content: scene.content,
+            comp: scene.comp.clone(),
+        }
+    }
+
+    fn matches(&self, scene: &Scene) -> bool {
+        self.doc.as_ptr() == Arc::as_ptr(&scene.doc)
+            && self.revision == scene.doc.revision()
+            && self.content == scene.content
+            && self.comp == scene.comp
+    }
+}
 
 /// The composition state a fingerprint is taken of.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -864,19 +888,13 @@ impl DiskFrames {
     /// ([`crate::frame_inputs::draws_studio`]), looked up once per scene
     /// state: the frame loop asks again for every frame.
     pub(crate) fn draws_studio(&self, scene: &Scene) -> bool {
-        let at: SceneState = (
-            Arc::as_ptr(&scene.doc) as usize,
-            scene.doc.revision(),
-            scene.content,
-            scene.comp.clone(),
-        );
         if let Some((known, studio)) = &self.inner.state.lock().unwrap().studio
-            && *known == at
+            && known.matches(scene)
         {
             return *studio;
         }
         let studio = crate::frame_inputs::draws_studio(&scene.doc, &scene.comp);
-        self.inner.state.lock().unwrap().studio = Some((at, studio));
+        self.inner.state.lock().unwrap().studio = Some((SceneState::new(scene), studio));
         studio
     }
 
@@ -3543,6 +3561,23 @@ mod tests {
             released.upgrade().is_none(),
             "storage changes release old read-ahead too"
         );
+    }
+
+    #[test]
+    fn studio_classification_follows_the_document_without_keeping_it_open() {
+        let mut first = scene();
+        let key = SceneState::new(&first);
+        assert!(key.matches(&first.clone()));
+        first.content += 1;
+        assert!(!key.matches(&first));
+        first.content -= 1;
+        first.comp.push_str("-nested");
+        assert!(!key.matches(&first));
+        drop(first);
+        assert!(key.doc.upgrade().is_none());
+        let reopened = scene();
+        assert_eq!(key.revision, reopened.doc.revision());
+        assert!(!key.matches(&reopened));
     }
 
     fn scene() -> Scene {

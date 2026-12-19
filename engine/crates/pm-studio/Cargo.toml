@@ -17,11 +17,18 @@ image = { version = "0.25", default-features = false, features = ["hdr", "exr", 
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-metal = { version = "0.3.2", optional = true, default-features = false, features = [
+    "std", "MTLAllocation", "MTLBlitCommandEncoder", "MTLBuffer", "MTLCommandBuffer",
+    "MTLCommandEncoder", "MTLCommandQueue", "MTLDevice", "MTLResource",
+] }
+
 [features]
 yardstick = []
 # Final-frame denoising with Intel Open Image Denoise (Apache-2.0), linked
 # from OIDN_DIR or Homebrew's open-image-denoise.
-oidn = []
+oidn = ["dep:objc2", "dep:objc2-metal"]
 # macOS 26+ temporal denoising/upscaling; older systems use WGSL history/à-trous.
 metalfx = []
 

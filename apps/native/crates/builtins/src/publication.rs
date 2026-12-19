@@ -20,7 +20,7 @@ impl Inputs {
             "viewer" => &[
                 "stage",
                 "effectiveQuality",
-                "studioDenoiser",
+                "studioRender",
                 "studioRefineProgress",
                 "timelineShown",
                 "playing",

@@ -1435,19 +1435,19 @@ fn served_catalog_output_is_pinned_for_every_client_kind() {
     });
     assert_eq!(
         pm_model::hash::sha256_hex(&serde_json::to_vec(catalog::catalog()).unwrap()),
-        "ce95b600d3fe53055f797e49014106befb84734f95a527e71ce970f1941749f2"
+        "7d57ba4bd4d1999f6ac99a8afc1309763ab484ea140986e89ee9b38a5f0a0169"
     );
     assert_eq!(
         pm_model::hash::sha256_hex(&serde_json::to_vec(&catalog::served_tools()).unwrap()),
-        "b69119dc921afdf7329cc118b1529fae3db912b5975569b1b15de4d076b93713"
+        "3597c81c21701f99c4023ad62a72a9384e43871b01bb39ae7273fae9b8d527f7"
     );
     assert_eq!(
         pm_model::hash::sha256_hex(&serde_json::to_vec(&agent_list).unwrap()),
-        "090d023d44b034c8aef5f81e8353d0d609dc6251014cacf50529a4a4c73973ea"
+        "682ac42bd6a3de6d65f036b747f620e2c90dd598a0a3efb3a9e5f628e3a5b5c0"
     );
     assert_eq!(
         pm_model::hash::sha256_hex(&serde_json::to_vec(&bundle).unwrap()),
-        "9b52c3aa6949f9cce886774649b0ccce6f75937dd11e304c86e8cbee0c967a5f"
+        "deba29e0dbe5388ff9648886bec2fc6eaea694fda19a9cbcc27ae3e6e4e2b392"
     );
 }
 

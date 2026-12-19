@@ -59,3 +59,34 @@ fn transparent_ordering_retains_barriers_and_stable_ties() {
     let ordered = service::ordered_layers(&layers, &worlds, identity()).unwrap();
     assert_eq!(ordered[0]["id"], "far");
 }
+
+#[test]
+fn normalized_and_authored_layers_resolve_the_same_without_mutating_channels() {
+    let mut comp = json!({"dur": 3, "fps": 30});
+    let mut layer = service::new_layer(
+        &comp,
+        "model",
+        "Cabinet",
+        schema::Role::Object,
+        json!({"object":{"source":{"primitive":"box"},"material":{"p":{"roughness":0.37}}}}),
+        json!({"position.y":3.5, "rotation":15., "orientation.z":4.}),
+        true,
+        None,
+        0.,
+    ).unwrap();
+    layer["p"].as_object_mut().unwrap().remove("scale.x");
+    comp["layers"] = json!([layer]);
+    let reference = service::composition(&comp, 0., &mut Host).unwrap();
+    comp["layers"][0]["d"]["_pm_normalized"] = json!(true);
+    let before = comp.clone();
+    let result = service::composition(&comp, 0., &mut Host).unwrap();
+    assert_eq!(comp, before);
+    assert_eq!(serde_json::to_vec(&result).unwrap(), serde_json::to_vec(&reference).unwrap());
+    let model = &result["objects"][0];
+    assert_eq!(model["p"]["sx"], schema::channel(json!(1.)));
+    assert_eq!(model["p"]["rz"], schema::channel(json!(19.)));
+    assert_eq!(model["material"]["p"]["roughness"], schema::channel(json!(0.37)));
+    assert_eq!(schema::parse_scene(result.clone()).unwrap(), result);
+    comp["layers"][0]["d"]["data"]["object"]["material"]["p"]["roughness"]["v"] = json!(2.);
+    assert!(service::composition(&comp, 0., &mut Host).is_err());
+}

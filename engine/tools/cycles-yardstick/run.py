@@ -227,6 +227,7 @@ def main():
     parser.add_argument('--size')
     parser.add_argument('--samples', type=int)
     parser.add_argument('--cycles-samples', type=int)
+    parser.add_argument('--orbit-frame', type=int, default=0, help='camera frame from studio-timing (2 degrees per frame)')
     parser.add_argument('--blender')
     parser.add_argument('--studio', type=Path)
     parser.add_argument('--reuse-cycles', type=Path)
@@ -255,7 +256,11 @@ def main():
     import numpy  # Delay optional dependencies until after clean absence skip.
     import PIL
     names = args.scenes.split(',')
-    if any(name not in SCENES for name in names):
+    if not 0 <= args.orbit_frame < 180:
+        parser.error('orbit frame must be 0..179')
+    if args.orbit_frame and (args.regression or args.score_only or args.cycles_only):
+        parser.error('orbit frame requires a fresh comparison outside the fixed regression corpus')
+    if any(name not in SCENES and name != 'macbook' for name in names):
         parser.error('unknown corpus scene')
     if args.regression and any(name not in tolerances['scenes'] for name in names):
         parser.error('regression mode requires a scene listed in tolerances.json')
@@ -296,7 +301,7 @@ def main():
             if shutil.disk_usage(args.out).free < reserve:
                 raise RuntimeError(f'less than {reserve / 1e9:g} GB free; stopping before further renders')
             if not args.cycles_only:
-                run_logged([studio,'--scene',name,'--out',out,'--size',args.size,'--spp',studio_samples],out/'studio.log',175)
+                run_logged([studio,'--scene',name,'--out',out,'--size',args.size,'--spp',studio_samples,'--orbit-frame',args.orbit_frame],out/'studio.log',175)
             if args.reuse_cycles:
                 original = args.reuse_cycles/name
                 reuse_reference(original,out)

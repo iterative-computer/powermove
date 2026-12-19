@@ -27,16 +27,7 @@ struct Params {
   caustic: vec4f,      // x: grid cell size, y: photons emitted so far, z: caustics on (1), w: photons this pass
   bounds: vec4f,       // scene centre (xyz) and radius, for sun photons
   iris: vec4f,        // blades (0: circle), rotation radians, roundness, aspect
-  ambient: vec4f,     // dedicated AE Ambient layers: uniform diffuse illumination
-}
-
-// opts.w keeps the legacy projection bit; its high bit enables clipping.
-// The remaining bits are the positive f32 near plane (one mantissa bit unused).
-fn camera_clip_on() -> bool { return (P.opts.w & 0x80000000u) != 0u; }
-fn camera_near() -> f32 { return bitcast<f32>(P.opts.w & 0x7ffffffeu); }
-fn camera_limit(ro:vec3f, rd:vec3f) -> f32 {
-  if (!camera_clip_on()) { return BIG; }
-  return max(0.0, (abs(P.backdrop.w) - dot(ro - P.cam_pos.xyz, P.cam_fwd.xyz)) / max(dot(rd, P.cam_fwd.xyz), 1e-6));
+  ambient: vec4f,     // xyz: ambient light, w: offline policy or prior neural jitter weight
 }
 
 // Per-triangle shading data in BVH order (positions live in `pos`).
@@ -50,8 +41,9 @@ struct Node { lmin: vec3f, left: u32, lmax: vec3f, lcount: u32, rmin: vec3f, rig
 // maps2: independent roughness, metalness, AO indices, normal-map scale
 // Keep the hot BSDF payload at its original 128 bytes. After sampling, maps
 // carry specular color/sheen roughness; policy.z carries film IOR and
-// policy.y bit 64 marks thin transmission. policy.w retains procedural IDs. Sheen color/film weight use private shading state so the hot
-// by-value material payload stays stable across Metal secondary ray queries.
+// policy.y bits 64 and 256 mark thin transmission and native microfiber.
+// policy.w retains procedural IDs. Private sheen.xyz holds either the
+// imported tint or the native microfiber transform. w is the film weight.
 struct Material { base:vec4f, spec:vec4f, emit:vec4f, extra:vec4f, maps:vec4f, layers:vec4f, policy:vec4f, maps2:vec4f }
 struct Imported { specular_color:vec4f, sheen_color:vec4f, volume:vec4f, physical:vec4f, physical2:vec4f, physical3:vec4f }
 struct TextureMap { info:vec4f, u:vec4f, v:vec4f }
@@ -85,7 +77,51 @@ struct Light { pos: vec4f, u: vec4f, v: vec4f, radiance: vec4f }
 // rows of the normal matrix (n0.w: the instance's BVH root node), rows of the
 // object→world linear part (for tangents).
 @group(0) @binding(4) var<storage, read> sdata: array<vec4f>;
-fn light_at(i: u32) -> Light { let o = 4u * i; return Light(sdata[o], sdata[o + 1u], sdata[o + 2u], sdata[o + 3u]); }
+// In the panel-only neural pipeline the light kind is always zero. Reuse
+// pos.w for the distance floor and extra.w for luminance times area. The
+// other pipelines keep the original light kind and unscaled luminance.
+struct CachedLight {
+  pos: vec4f,
+  u: vec4f,
+  v: vec4f,
+  radiance: vec4f,
+  extra: vec4f,
+}
+var<workgroup> wg_lights: array<CachedLight, 8>;
+var<private> wg_lights_ready: bool = false;
+
+fn load_wg_lights(local_idx: u32) {
+  let n = P.counts.x;
+  if (n > 0u && n <= 8u) {
+    if (local_idx < n) {
+      let o = 4u * local_idx;
+      let lp = sdata[o];
+      let lu = sdata[o + 1u];
+      let lv = sdata[o + 2u];
+      let lr = sdata[o + 3u];
+      let lum = dot(lr.xyz, vec3f(0.2126, 0.7152, 0.0722));
+      let area = abs(lu.w);
+      let power = select(max(0., lum) * area, lum, has_non_panel_light());
+      let pos = select(vec4f(lp.xyz, area * 0.25 + 1.), lp, has_non_panel_light());
+      wg_lights[local_idx] = CachedLight(pos, lu, lv, lr, vec4f(cross(lu.xyz, lv.xyz), power));
+    }
+    workgroupBarrier();
+    wg_lights_ready = true;
+  }
+}
+
+fn unpack_light(c: CachedLight) -> Light {
+  let pos = select(vec4f(c.pos.xyz, 0.), c.pos, has_non_panel_light());
+  return Light(pos, c.u, c.v, c.radiance);
+}
+
+fn light_at(i: u32) -> Light {
+  if (wg_lights_ready) {
+    return unpack_light(wg_lights[i]);
+  }
+  let o = 4u * i;
+  return Light(sdata[o], sdata[o + 1u], sdata[o + 2u], sdata[o + 3u]);
+}
 fn inst_base(i: u32) -> u32 { return 4u * P.counts.x + 9u * i; }
 fn to_object(i: u32, p: vec3f, w: f32) -> vec3f {
   let o = inst_base(i);
@@ -95,9 +131,15 @@ fn normal_to_world(i: u32, n: vec3f) -> vec3f {
   let o = inst_base(i) + 3u;
   return safe_normalize(vec3f(dot(sdata[o].xyz, n), dot(sdata[o + 1u].xyz, n), dot(sdata[o + 2u].xyz, n)));
 }
-fn vector_to_world(i: u32, v: vec3f) -> vec3f {
+// Reflecting the instance reverses the tangent frame independently of
+// mirrored UVs. Preserve both signs when reconstructing the bitangent.
+fn world_tangent(i: u32, local: vec4f) -> vec4f {
   let o = inst_base(i) + 6u;
-  return vec3f(dot(sdata[o].xyz, v), dot(sdata[o + 1u].xyz, v), dot(sdata[o + 2u].xyz, v));
+  let x = sdata[o].xyz;
+  let y = sdata[o + 1u].xyz;
+  let z = sdata[o + 2u].xyz;
+  let handed = select(local.w, -local.w, dot(x, cross(y, z)) < 0.);
+  return vec4f(dot(x, local.xyz), dot(y, local.xyz), dot(z, local.xyz), handed);
 }
 @group(0) @binding(5) var maps: texture_2d_array<f32>;
 @group(0) @binding(6) var map_samp: sampler;
@@ -115,10 +157,32 @@ fn vector_to_world(i: u32, v: vec3f) -> vec3f {
 // Corner positions, 3 per triangle in BVH order (intersection reads only these).
 @group(0) @binding(11) var<storage, read> pos: array<vec4f>;
 // Caustics: a hashed photon grid at two cell sizes, 8 words per slot: flux
-// (rgb, f32 bits), cell key, photon count, local-centroid sums (xyz).
+// (rgb, f32 bits), cell key, photon count, local position sums (xyz).
+// When path guiding is active without caustics, the first 1 MB stores a
+// 16384-cell 4x4 equal-area directional radiance cache.
 @group(0) @binding(12) var<storage, read_write> grid: array<atomic<u32>>;
+struct PhotonCell { power_key: vec4u, count_moment: vec4u }
+fn load_photon_cell(slot: u32) -> PhotonCell {
+  let i = slot * 8u;
+  return PhotonCell(
+    vec4u(atomicLoad(&grid[i]), atomicLoad(&grid[i + 1u]), atomicLoad(&grid[i + 2u]), atomicLoad(&grid[i + 3u])),
+    vec4u(atomicLoad(&grid[i + 4u]), atomicLoad(&grid[i + 5u]), atomicLoad(&grid[i + 6u]), atomicLoad(&grid[i + 7u])),
+  );
+}
+@group(0) @binding(13) var env_tex: texture_2d<f32>;
+@group(0) @binding(14) var env_samp: sampler;
 const GRID_CELLS: u32 = 524288u;
 
+// Only the native RT pipeline with opaque casters and no environment map
+// sets this override. All other pipelines retain the full material path.
+override opaque_native: bool = false;
+override cap_mask: u32 = 0xffffffffu;
+override cap_mask2: u32 = 0xffffffffu;
+override trace_mode: u32 = 255u;
+override defer_aniso: bool = false;
+fn mode() -> u32 { return select(trace_mode, P.opts.x, trace_mode == 255u); }
+fn spec_on(bit: u32) -> bool { return (cap_mask & bit) != 0u; }
+fn spec2_on(bit: u32) -> bool { return (cap_mask2 & bit) != 0u; }
 const PI: f32 = 3.14159265;
 const LEGACY_EPS: f32 = 0.004;
 const BIG: f32 = 1e30;
@@ -137,8 +201,41 @@ var<private> seed: u32;
 var<private> sampling_lobes:vec2f=vec2f(1.);
 var<private> specular_observation:f32=0.;
 var<private> hard_pixel_spp:u32=1u;
+var<private> cur_pixel_idx:u32=0u;
+var<private> primary_lighting: bool = false;
+// Keep the light proposal's receiver until the complementary BSDF ray
+// has evaluated the same selection probability at the next light hit.
+var<private> receiver_normal: vec3f;
+var<private> indirect_light_sampling: bool = false;
+// The last vertex weighed every lamp in a medium rig. See sample_rig().
+var<private> rig_lighting: bool = false;
+// What the photon map added to this path, for caustic-watch.wgsl.
+var<private> caustic_light: vec3f = vec3f(0.);
+// Nothing but glass and mirrors lies between this vertex and the camera.
+var<private> plain_sight: bool = true;
+// How blurred the view already is when a path arrives, as a roughness.
+var<private> view_blur: f32 = 0.;
+// How much of this vertex's light still reaches the camera, for roulette.
+var<private> path_share: f32 = 1.;
+var<private> path_depth: u32;
+var<private> hit_aniso: bool = false;
+var<private> sample_mip_lod: f32 = 0.0;
+var<private> cur_sample_idx:u32=0u;
+// Count actual observations, including a previous short dispatch.
+var<private> path_sample: u32;
+var<private> sample_albedo:vec3f=vec3f(0.);
+var<private> sample_normal:vec3f=vec3f(0.);
+var<private> glass_guide_pending:bool=false;
+var<private> primary_unshadowed:f32=0.;
+var<private> primary_shadowed:f32=0.;
+// Exiting rough glass NEE state (active only at the exit interface of a rough dielectric).
+var<private> glass_exit_nee: bool = false;
+var<private> glass_exit_p: vec3f = vec3f(0.);
+// Active shading position for spatial equal-area path guiding PDFs.
+var<private> guide_pos: vec3f = vec3f(0.);
+var<private> guide_read_active: bool = false;
 // The shading tangent of the surface being lit (anisotropic highlights follow it).
-struct ShadingState { tangent:vec3f, coat_normal:vec3f, sampled_tangent:vec3f, sampled_coat_normal:vec3f, volume:vec4f, sampled_sheen:vec4f, sheen:vec4f }
+struct ShadingState { tangent:vec3f, coat_normal:vec3f, sampled_tangent:vec3f, sampled_coat_normal:vec3f, volume:vec4f, sampled_sheen:vec4f, sheen:vec4f, sampled_light_group:u32, light_group:u32, prev_light_group:u32 }
 var<private> shading:ShadingState;
 // Randomly rotated three-sample wavelength strata, set by the camera kernel.
 var<private> spectral_band: i32;
@@ -150,6 +247,15 @@ fn pcg(v: u32) -> u32 {
 }
 fn rnd() -> f32 { seed = pcg(seed); return f32(seed >> 8u) * (1.0 / 16777216.0); }
 fn rnd2() -> vec2f { return vec2f(rnd(), rnd()); }
+// The GPU runs 32 neighbouring pixels in step, and one that goes on keeps the
+// others waiting. Let them decide together whether to stop. The number each
+// block draws steps evenly from frame to frame, so a rare ray comes back on a
+// regular beat, which history averages well.
+var<private> tile_seed: u32;
+fn tile_block(pixel: vec2u) -> u32 { return pcg(pixel.x | (pixel.y << 16u)); }
+fn tile_rnd(salt: u32) -> f32 {
+  return fract(f32(pcg(tile_seed ^ pcg(salt)) >> 8u) / 16777216. + f32(P.dims.z & 1023u) * .61803399);
+}
 fn halton_seq(index_in: u32, base: u32) -> f32 {
   var index = index_in;
   var f = 1.0;
@@ -163,35 +269,79 @@ fn halton_seq(index_in: u32, base: u32) -> f32 {
 }
 fn metalfx_jitter(frame: u32) -> vec2f {
   let k = (frame % 16u) + 1u;
+  // Keep the same primary sequence for tracing with or without MetalFX.
+  // The host sends 0.5 - halton to the guide pass and the scaler.
   return vec2f(halton_seq(k, 2u), halton_seq(k, 3u));
+}
+// Reserve a fixed block per frame. An adaptive change in the number
+// of rays must not move all later samples when a bevel enters a pixel.
+// Native camera and guide passes share up to 128 rays. MetalFX reserves
+// the same six paths as the spectral sampler, even on flat surfaces.
+// Integer wrap retains the low bits on long sequences.
+fn qmc_index() -> u32 {
+  let stride = select(max(6u, P.dims.w), 128u, mode() == 3u);
+  return (P.dims.z - 1u) * stride + cur_sample_idx;
+}
+fn qmc_point(pixel: u32, stream: u32, k: u32) -> vec2f {
+  let shift = vec2u(
+    pcg(pixel ^ (stream * 0x9e3779b9u + 0x517cc1b7u)),
+    pcg(pixel ^ (stream * 0x85ebca6bu + 0x243f6a88u)),
+  );
+  // R2 lattice increments in 32-bit fixed point.
+  let point = shift + k * vec2u(0xc13fa9a9u, 0x91e10da6u);
+  return vec2f(point >> vec2u(8u)) * (1. / 16777216.);
+}
+fn qmc_rnd2(stream: u32) -> vec2f {
+  return qmc_point(cur_pixel_idx, stream, qmc_index());
+}
+fn qmc_rnd1(stream: u32) -> f32 {
+  let shift = pcg(cur_pixel_idx ^ (stream * 0x9e3779b9u + 0x6c62272eu));
+  return f32((shift + qmc_index() * 0x9e3779b9u) >> 8u) * (1. / 16777216.);
+}
+// In a progressive render path_sample is the per-pixel sample count.
+// A dispatch-based stride would leave gaps when a frame is split into
+// short batches. The 1D lobe decision and 2D direction use distinct steps.
+fn camera_lobe() -> f32 {
+  if (mode() != 0u) { return qmc_rnd1(4u); }
+  let shift = pcg(cur_pixel_idx ^ pcg(P.dims.z / 4099u + 0x74bbe8edu));
+  return f32((shift + path_sample * 0x9e3779b9u) >> 8u) * (1. / 16777216.);
+}
+fn camera_direction(stream: u32) -> vec2f {
+  if (mode() != 0u) { return qmc_rnd2(stream); }
+  return qmc_point(cur_pixel_idx ^ pcg(P.dims.z / 4099u + 0x4199d5e3u), stream, path_sample);
+}
+
+fn inv_neutral_trace(y0: vec3f) -> vec3f {
+  let y = max(y0, vec3f(0.0));
+  let np_raw = max(y.x, max(y.y, y.z));
+  let np = min(np_raw, 0.975);
+  let y_clamped = y * (np / max(np_raw, 1e-6));
+  var c1 = y_clamped;
+  if (np >= 0.76) {
+    let peak = 0.52 + 0.0576 / max(1.0 - np, 1e-4);
+    let d = 1.0 - 1.0 / (0.15 * (peak - np) + 1.0);
+    c1 = max(vec3f(0.0), (y_clamped - vec3f(np) * d) / max(1.0 - d, 1e-5)) * (peak / np);
+  }
+  if (np_raw > 0.975) {
+    c1 += vec3f((np_raw - 0.975) * 80.0);
+  }
+  let m1 = min(c1.x, min(c1.y, c1.z));
+  let x = select(m1 + 0.04, sqrt(max(m1, 0.0) / 6.25), m1 < 0.04);
+  return c1 + vec3f(x - m1);
 }
 
 // Older WebGPU hosts keep the original 16-byte emission allocation. Rust
 // additionally keeps RGB second moments/edge flags and a 1024-entry film CDF.
 fn film_data() -> bool { return arrayLength(&ebuf) >= 2u*P.dims.x*P.dims.y+256u; }
-fn film_offset(u:f32)->f32 {
-  let at=clamp(u,0.,1.)*1023.;let lo=u32(at);let hi=min(lo+1u,1023u);
-  let base=2u*P.dims.x*P.dims.y;
-  return mix(ebuf[base+lo/4u][lo%4u],ebuf[base+hi/4u][hi%4u],fract(at));
+// The host owns eligibility. A software trace must never leave its
+// emission or coverage for a hardware pass that will not run.
+fn native_guides() -> bool {
+  return (P.opts.y & 8192u) != 0u;
 }
 fn film_jitter(u:vec2f)->vec2f {
-  if(P.opts.x!=0u || !film_data()){return u;}
+  if((mode()!=0u && !(native_guides() && mode()==3u)) || !film_data()){return u;}
   return vec2f(0.5)+vec2f(film_offset(u.x),film_offset(u.y));
 }
-// Digitally shifted Sobol points keep finite pixel footprints stratified across
-// all batches. The independent pixel shift preserves each sample's marginal.
-fn film_sample(pixel:u32,index:u32)->vec2f {
-  var direction=0x80000000u;var bits=index;var y=0u;
-  for(var bit=0u;bit<32u;bit++) {
-    if((bits&1u)!=0u){y^=direction;}
-    bits>>=1u;if(bits==0u){break;}direction^=direction>>1u;
-  }
-  let salt=P.dims.z/4099u;
-  return vec2f(f32((reverseBits(index)^pcg(pixel^pcg(salt+0x51633e2du)))>>8u),
-    f32((y^pcg(pixel^pcg(salt+0x68bc21ebu)))>>8u))*(1./16777216.);
-}
-
-
 struct Hit { t: f32, tri: i32, b: vec2f, inst: u32 }
 
 fn hit_tri(ro: vec3f, rd: vec3f, i: u32, minimum: f32, best: f32) -> vec3f {
@@ -311,8 +461,169 @@ fn coverage_minimum(point: vec3f, distance: f32) -> f32 {
 
 fn tri_material(tri: i32) -> Material { return materials[u32(tris[u32(tri)].uv2m.z)].base; }
 
+fn shadowless(l: Light) -> bool { return spec_on(1073741824u) && l.u.w < 0.; }
+fn path_guiding_on() -> bool {
+  return mode() == 0u && !opaque_native && (P.opts.y & 65536u) != 0u;
+}
+const GUIDE_CELLS: u32 = 16384u;
+const GUIDE_TRAIN_SPP: u32 = 16u;
+
+// Clarberg / PBRT v4 equal-area octahedral square <-> sphere mapping (exact Jacobian 4*PI).
+fn equal_area_square_to_sphere(p_in: vec2f) -> vec3f {
+  let u = 2.0 * p_in.x - 1.0;
+  let v = 2.0 * p_in.y - 1.0;
+  let up = abs(u);
+  let vp = abs(v);
+  let sd = 1.0 - (up + vp);
+  let d = abs(sd);
+  let r = 1.0 - d;
+  let angle = select(1.0, (vp - up) / max(r, 1e-8) + 1.0, r > 1e-8) * (PI * 0.25);
+  let z = select(-1.0, 1.0, sd >= 0.0) * (1.0 - r * r);
+  let sin_t = r * sqrt(max(2.0 - r * r, 0.0));
+  let cos_p = select(-1.0, 1.0, u >= 0.0) * cos(angle);
+  let sin_p = select(-1.0, 1.0, v >= 0.0) * sin(angle);
+  return safe_normalize(vec3f(sin_t * cos_p, z, sin_t * sin_p));
+}
+
+fn equal_area_sphere_to_square(d: vec3f) -> vec2f {
+  let x = abs(d.x);
+  let y = abs(d.y);
+  let z = abs(d.z);
+  let r = sqrt(max(1.0 - y, 0.0));
+  let a = max(x, z);
+  let b = min(x, z);
+  let b_over_a = select(0.0, b / max(a, 1e-8), a > 1e-8);
+  var phi = atan(b_over_a) * (2.0 / PI);
+  if (x < z) { phi = 1.0 - phi; }
+  var v = phi * r;
+  var u = r - v;
+  if (d.y < 0.0) {
+    let tmp = u;
+    u = 1.0 - v;
+    v = 1.0 - tmp;
+  }
+  u = select(-u, u, d.x >= 0.0);
+  v = select(-v, v, d.z >= 0.0);
+  return clamp(vec2f(0.5 * (u + 1.0), 0.5 * (v + 1.0)), vec2f(0.0), vec2f(0.999999));
+}
+
+fn guide_cell_base(p: vec3f) -> u32 {
+  let cell_sz = max(P.bounds.w * 0.08, 1e-3);
+  let c = bitcast<vec3u>(vec3i(floor((p - P.bounds.xyz) / cell_sz)));
+  let h = pcg((c.x * 73856093u) ^ pcg((c.y * 19349663u) ^ pcg(c.z * 83492791u + 0x9e3779b9u)));
+  return (h & (GUIDE_CELLS - 1u)) * 16u;
+}
+
+fn guide_bin_dir(bin: u32) -> vec3f {
+  let uv = (vec2f(f32(bin & 3u), f32(bin >> 2u)) + vec2f(0.5)) * 0.25;
+  return equal_area_square_to_sphere(uv);
+}
+
+fn guide_diffuse_pdf(p: vec3f, n: vec3f, l: vec3f, nl: f32) -> f32 {
+  let cos_pdf = nl / PI;
+  if (!guide_read_active) { return cos_pdf; }
+  let base = guide_cell_base(p);
+  var total = 0.0;
+  var peak = 0.0;
+  var valid_count = 0.0;
+  var weights: array<f32, 16>;
+  for (var k = 0u; k < 16u; k++) {
+    let valid = dot(guide_bin_dir(k), n) > 0.15;
+    let wk = select(0.0, f32(atomicLoad(&grid[base + k])), valid);
+    weights[k] = wk;
+    total += wk;
+    peak = max(peak, wk);
+    valid_count += select(0.0, 1.0, valid);
+  }
+  if (total < 64.0 || valid_count < 2.0) { return cos_pdf; }
+  let contrast = peak * valid_count / total;
+  let alpha = clamp((contrast - 2.0) * 0.2, 0.0, 0.5);
+  if (alpha <= 0.0) { return cos_pdf; }
+  let uv = equal_area_sphere_to_square(l);
+  let bx = min(u32(uv.x * 4.0), 3u);
+  let by = min(u32(uv.y * 4.0), 3u);
+  let bin = (by << 2u) | bx;
+  let g_pdf = (weights[bin] / total) * (4.0 / PI);
+  return (1.0 - alpha) * cos_pdf + alpha * g_pdf;
+}
+
+fn sample_guided_diffuse(p: vec3f, n: vec3f, u_in: vec2f) -> vec3f {
+  if (!guide_read_active) { return cosine_dir(n, u_in); }
+  let base = guide_cell_base(p);
+  var total = 0.0;
+  var peak = 0.0;
+  var valid_count = 0.0;
+  var weights: array<f32, 16>;
+  for (var k = 0u; k < 16u; k++) {
+    let valid = dot(guide_bin_dir(k), n) > 0.15;
+    let wk = select(0.0, f32(atomicLoad(&grid[base + k])), valid);
+    weights[k] = wk;
+    total += wk;
+    peak = max(peak, wk);
+    valid_count += select(0.0, 1.0, valid);
+  }
+  if (total < 64.0 || valid_count < 2.0) { return cosine_dir(n, u_in); }
+  let contrast = peak * valid_count / total;
+  let alpha = clamp((contrast - 2.0) * 0.2, 0.0, 0.5);
+  if (alpha <= 0.0) { return cosine_dir(n, u_in); }
+  let cos_p = 1.0 - alpha;
+  if (u_in.x < cos_p) {
+    return cosine_dir(n, vec2f(u_in.x / cos_p, u_in.y));
+  }
+  let pick_w = ((u_in.x - cos_p) / alpha) * total;
+  var acc = 0.0;
+  var chosen = 15u;
+  for (var k = 0u; k < 16u; k++) {
+    acc += weights[k];
+    if (acc >= pick_w && weights[k] > 0.0) {
+      chosen = k;
+      break;
+    }
+  }
+  let u_sub = rnd2();
+  let uv = (vec2f(f32(chosen & 3u), f32(chosen >> 2u)) + u_sub) * 0.25;
+  return equal_area_square_to_sphere(uv);
+}
+
+fn exiting_rough_glass(m: Material, front: bool) -> bool {
+  return spec_on(131072u) && !opaque_native && !front && !thin_glass(m)
+      && m.spec.w * (1.0 - m.base.w) > 0.0 && m.spec.x >= 0.075
+      && m.layers.z == 0.0 && m.extra.w == 0.0;
+}
+
+fn eval_transmit_pdf(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> ReflectionPdf {
+  let nv = dot(n, v);
+  let nl = dot(n, l);
+  if (nv <= 1e-4 || nl >= -1e-4 || w.trans <= 1e-6) {
+    return ReflectionPdf(vec3f(0.0), vec3f(0.0), 0.0);
+  }
+  let ior = max(m.extra.x, 1.001);
+  let ht = ior * v + l;
+  let ht_len = length(ht);
+  if (ht_len <= 1e-6) { return ReflectionPdf(vec3f(0.0), vec3f(0.0), 0.0); }
+  let h = ht / ht_len;
+  let nh = dot(n, h);
+  let vh = dot(v, h);
+  let lh = dot(l, h);
+  if (nh <= 1e-5 || vh <= 1e-5 || lh >= -1e-5) {
+    return ReflectionPdf(vec3f(0.0), vec3f(0.0), 0.0);
+  }
+  let a = max(m.spec.x * m.spec.x, 0.0005);
+  let F = fresnel_dielectric(vh, 1.0 / ior);
+  let p_hm = smith_g1(nv, a) * ggx_d(nh, a) * vh / nv;
+  let denom = ior * vh + lh;
+  let jac = abs(lh) / max(denom * denom, 1e-8);
+  let p_trans = w.trans * (1.0 - F) * p_hm * jac;
+  let glass_w = (1.0 - m.spec.y * fresnel_dielectric(nv, 1.5)) * m.spec.w * (1.0 - m.base.w);
+  let f_trans = glass_w * m.base.xyz * (1.0 - F) * p_hm * jac;
+  return ReflectionPdf(f_trans, f_trans, p_trans);
+}
+
 fn shadows_on() -> bool { return (P.opts.y & 1u) == 0u; }
-fn cap_on(bit: u32) -> bool { return (P.opts.y & 0x80000000u) == 0u || (P.opts.y & bit) != 0u; }
+fn cap_on(bit: u32) -> bool {
+  if ((cap_mask & bit) == 0u) { return false; }
+  return !opaque_native && ((P.opts.y & 0x80000000u) == 0u || (P.opts.y & bit) != 0u);
+}
 
 // How much light gets from `ro` to a point `dist` along `rd`: opaque surfaces
 // block it; glass and partly transparent surfaces tint and dim it.
@@ -367,47 +678,213 @@ fn opaque_coverage(h:Hit)->bool {
   let mi=u32(tris[u32(h.tri)].uv2m.z);let m=materials[mi].base;
   if((u32(m.policy.y)&1u)==0u || m.extra.z<1. || (u32(m.policy.y)&16u)!=0u){return false;}
   if(materials[mi].imported.physical3.w>0.5){return materials[mi].physical_maps[0u].info.x<0.;}
-  return m.maps.x<0.;
+  return m.maps.x<0. || !cap_on(512u);
+}
+
+// Match surface().m.extra.z for shadows and emission without loading
+// vertex positions, normals, tangents, emissive/ORM/normal maps or running
+// sRGB decodes or procedural shading.
+fn hit_coverage(h: Hit, mi: u32, m: Material) -> f32 {
+  var alpha = m.extra.z;
+  if (alpha <= 0.0) { return 0.0; }
+  let i = u32(h.tri);
+  let w = 1.0 - h.b.x - h.b.y;
+  var is_imported = false;
+  if (cap_on(16u)) {
+    let p3 = materials[mi].imported.physical3;
+    if (p3.w > 0.5) {
+      is_imported = true;
+      let map_mask = u32(p3.z);
+      if (cap_on(512u) && (map_mask & 1u) != 0u) {
+        let uv01 = tris[i].uv01;
+        let uv2m = tris[i].uv2m;
+        let uv = uv01.xy * w + uv01.zw * h.b.x + uv2m.xy * h.b.y;
+        var uv_secondary = uv;
+        if (spec_on(2097152u) && (map_mask & 1048576u) != 0u && materials[mi].physical_maps[0u].info.y > 0.5) {
+          let uv01_s = tris[i].uv01_secondary;
+          let uv2_s = tris[i].uv2_secondary;
+          uv_secondary = uv01_s.xy * w + uv01_s.zw * h.b.x + uv2_s.xy * h.b.y;
+        }
+        alpha *= imported_texel(mi, 0u, uv, uv_secondary).a;
+      }
+    }
+  }
+  if (!is_imported && spec_on(524288u) && cap_on(512u) && m.maps.x >= 0.0) {
+    let uv01 = tris[i].uv01;
+    let uv2m = tris[i].uv2m;
+    let uv = uv01.xy * w + uv01.zw * h.b.x + uv2m.xy * h.b.y;
+    let map_uv = select(uv, vec2f(uv.x, 1. - uv.y), (u32(m.policy.y) & 128u) != 0u);
+    alpha *= map_texel(m.maps.x, map_uv).a;
+  }
+  if (spec_on(16777216u) && (u32(m.policy.y) & 16u) != 0u) {
+    let a = unpack4x8unorm(bitcast<u32>(tris[i].n0.w)).a * w
+          + unpack4x8unorm(bitcast<u32>(tris[i].n1.w)).a * h.b.x
+          + unpack4x8unorm(bitcast<u32>(tris[i].n2.w)).a * h.b.y;
+    alpha *= a;
+  }
+  if (spec_on(67108864u) && alpha < m.policy.z) { alpha = 0.0; }
+  return alpha;
+}
+
+// A double-sided thin sheet has no interior. Both sides face the
+// incident medium, even when the geometric winding is reversed.
+fn thin_glass(m: Material) -> bool { return (u32(m.policy.y) & 64u) != 0u; }
+
+// Only glass paths actually traced by the photon pass replace direct
+// transmission. A weaker filter still passes light beside a glass object.
+fn shadow_transmission(m: Material) -> f32 {
+  let tr = m.spec.w * (1. - m.base.w);
+  return select(tr, 0., tr > 0.5 && P.caustic.z > 0.5 && mode() != 1u);
 }
 fn opaque_shadow(h:Hit)->bool {
   if(!opaque_coverage(h)){return false;}
   let m=tri_material(h.tri);
-  if(cap_on(32u) && m.policy.w>0.){return false;}
-  return m.spec.w*(1.-m.base.w)<=0. || (P.caustic.z>0.5 && P.opts.x!=1u);
+  if(cap_on(32u) && m.policy.w>0. && m.policy.w!=8.){return false;}
+  // A transmission texture can reduce an otherwise clear interface
+  // below the threshold used by photon transport.
+  if (cap_on(16u) && m.spec.w > 0.) { return false; }
+  return shadow_transmission(m) <= 0.;
+}
+// What a shadow ray needs to know about the surface it crosses. surface()
+// loads every map and layer, and inlining all of that into each shadow test
+// slows the whole kernel down even for rays that never meet a clear object.
+// Bumps only move the Fresnel loss a little, so smooth normals are enough.
+struct Filter {
+  casts: bool,
+  coverage: f32,
+  // Light carried through the covered part, and the absorption behind it.
+  through: vec3f,
+  enters: bool,
+  sigma: vec3f,
+}
+fn shadow_filter(ro: vec3f, rd: vec3f, h: Hit) -> Filter {
+  let i = u32(h.tri);
+  let w = 1. - h.b.x - h.b.y;
+  let mi = u32(tris[i].uv2m.z);
+  let m = materials[mi].base;
+  var f = Filter((u32(m.policy.y) & 1u) != 0u, 0., vec3f(0.), false, vec3f(0.));
+  if (!f.casts) { return f; }
+  let p0 = pos[3u * i].xyz;
+  let e1 = pos[3u * i + 1u].xyz - p0;
+  let e2 = pos[3u * i + 2u].xyz - p0;
+  let ng = normal_to_world(h.inst, cross(e1, e2));
+  let front = dot(rd, ng) < 0.;
+  if (is_hair(m) && !front) { f.casts = false; return f; }
+  f.coverage = clamp(hit_coverage(h, mi, m), 0., 1.);
+  if (!spec_on(131072u) || m.spec.w <= 0. || f.coverage <= 0.) { return f; }
+
+  var tint = m.base.xyz;
+  var trans = m.spec.w;
+  var metal = m.base.w;
+  var thin = thin_glass(m);
+  let uv01 = tris[i].uv01;
+  let uv = uv01.xy * w + uv01.zw * h.b.x + tris[i].uv2m.xy * h.b.y;
+  let rec = materials[mi].imported.physical3;
+  if (cap_on(16u) && rec.w > 0.5) {
+    let mask = u32(rec.z);
+    let maps = cap_on(512u);
+    let s0 = tris[i].uv01_secondary;
+    let uv_b = select(uv, s0.xy * w + s0.zw * h.b.x + tris[i].uv2_secondary.xy * h.b.y, (mask & 1048576u) != 0u);
+    if (maps && (mask & 1u) != 0u) { tint *= decode_srgb(imported_texel(mi, 0u, uv, uv_b).rgb); }
+    if (maps && spec_on(2097152u)) {
+      if ((mask & 8u) != 0u) { metal *= imported_texel(mi, select(3u, 2u, (mask & 262144u) != 0u), uv, uv_b).b; }
+      if ((mask & 512u) != 0u) { trans *= imported_texel(mi, 9u, uv, uv_b).r; }
+    }
+    if (materials[mi].imported.physical.x > 0.) {
+      let volume = materials[mi].imported.volume;
+      if (volume.w > 0.) { f.enters = front; f.sigma = glass_absorption(volume); }
+    } else {
+      thin = true;
+    }
+  } else if (spec_on(524288u)) {
+    let map_uv = select(uv, vec2f(uv.x, 1. - uv.y), (u32(m.policy.y) & 128u) != 0u);
+    if (m.maps.x >= 0.) { tint *= decode_srgb(map_texel(m.maps.x, map_uv).rgb); }
+    let metalness = select(select(-1., m.maps.z, m.maps2.x < 0.), m.maps2.y, m.maps2.y >= 0.);
+    if (metalness >= 0.) { metal *= map_texel(metalness, map_uv).b; }
+  }
+  if (spec_on(16777216u) && (u32(m.policy.y) & 16u) != 0u) {
+    tint *= unpack4x8unorm(bitcast<u32>(tris[i].n0.w)).rgb * w
+          + unpack4x8unorm(bitcast<u32>(tris[i].n1.w)).rgb * h.b.x
+          + unpack4x8unorm(bitcast<u32>(tris[i].n2.w)).rgb * h.b.y;
+  }
+  if (spec_on(33554432u)) {
+    let o = inst_base(h.inst);
+    if ((u32(max(sdata[o + 4u].w, 0.)) & 1u) != 0u) {
+      tint *= vec3f(sdata[o + 6u].w, sdata[o + 7u].w, sdata[o + 8u].w);
+    }
+  }
+  var glass = m;
+  glass.spec.w = trans;
+  glass.base.w = metal;
+  let tr = shadow_transmission(glass);
+  if (tr <= 0.) { f.enters = false; return f; }
+  var n = smooth_normal(h);
+  if (dot(n, n) < 0.5 || dot(n, rd) * dot(ng, rd) <= 0.) { n = safe_normalize(ng); }
+  let eta = select(1. / m.extra.x, m.extra.x, front || thin);
+  f.through = tint * (tr * (1. - fresnel_dielectric(abs(dot(rd, n)), eta)));
+  return f;
 }
 
+// With hardware queries, solid instances carry their own ray mask (RT_WGSL in
+// gpu.rs). The portable tree has no masks and walks everything.
+// BEGIN SHADOW HOOKS
+fn solid_between(ro: vec3f, rd: vec3f, tmax: f32) -> bool { return false; }
+fn intersect_clear(ro: vec3f, rd: vec3f, tmax: f32) -> Hit { return intersect(ro, rd, tmax, false); }
+// END SHADOW HOOKS
 fn surface_transmittance(ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
+  if (opaque_native || (!cap_on(128u) && !cap_on(512u) && !cap_on(32u))) {
+    let h = intersect(ro, rd, dist - 2.0 * ray_epsilon(), true);
+    return vec3f(select(0.0, 1.0, h.tri < 0));
+  }
   var o = ro;
   var left = dist - 2.0 * ray_epsilon();
+  // Most rays meet nothing, or something solid. Any-hit can also return a
+  // clear surface in front of a solid one, so rule those out before walking.
+  let first = intersect(ro, rd, left, true);
+  if (first.tri < 0) { return vec3f(1.); }
+  if (opaque_shadow(first) || solid_between(ro, rd, left)) { return vec3f(0.); }
   var t = vec3f(1.0);
-  var nearest = false;
+  // Straight shadow rays visit the same absorbing glass as camera rays.
+  // Keep light that entered through a coverage hole outside the medium.
+  let volumes = cap_on(16u) && spec_on(131072u);
+  var inside = vec3f(0.);
+  var sigma = vec3f(0.);
   for (var k = 0; k < 6; k++) {
-    let h = intersect(o, rd, left, !nearest);
-    if (h.tri < 0) { return t; }
-    if (opaque_shadow(h)) { return vec3f(0.); }
-    let sf = surface(o, rd, h);
-    let m = sf.m;
-    if ((u32(m.policy.y) & 1u) == 0u) {
-      o += rd * (h.t + ray_epsilon()); left -= h.t + ray_epsilon(); nearest = true;
-      if (left <= 0.0) { return t; } continue;
+    let h = intersect_clear(o, rd, left);
+    if (volumes && any(inside > vec3f(0.))) {
+      inside *= exp(-sigma * clamp(min(h.t, left) + ray_epsilon(), 0., 1e6));
     }
-    // With caustics on, light through glass arrives as photons (bent and
-    // focused); here glass then blocks it like any solid. Live has no
-    // photons and lets it through tinted instead.
-    let tr = select(m.spec.w * (1.0 - m.base.w), 0.0, P.caustic.z > 0.5 && P.opts.x != 1u);
-    let through = tr * 0.92 + (1.0 - m.extra.z);
-    if (through <= 0.001) { return vec3f(0.0); }
-    t *= mix(vec3f(1.0), m.base.xyz, tr) * min(through, 1.0);
-    // Continue past this surface; nearest-first from now on so none is skipped.
-    nearest = true;
-    o = o + rd * (h.t + ray_epsilon());
+    if (h.tri < 0) { return t + inside; }
+    if (opaque_shadow(h)) { return vec3f(0.); }
+    let f = shadow_filter(o, rd, h);
+    if (f.casts) {
+      // The uncovered area passes white light, independently of the
+      // covered area's tint, Fresnel loss and transmission weight.
+      let through = mix(vec3f(1.), f.through, f.coverage);
+      if (volumes && any(f.sigma > vec3f(0.))) {
+        let incident = t + inside;
+        if (f.enters) {
+          sigma = f.sigma;
+          inside = incident * f.through * f.coverage;
+          t = incident * (1. - f.coverage);
+        } else {
+          inside = vec3f(0.);
+          t = incident * through;
+        }
+      } else {
+        t *= through;
+        if (volumes) { inside *= through; }
+      }
+      if (all(t + inside <= vec3f(0.))) { return vec3f(0.); }
+    }
+    o += rd * (h.t + ray_epsilon());
     left -= h.t + ray_epsilon();
-    if (left <= 0.0) { return t; }
+    if (left <= 0.0) { return t + inside; }
   }
-  return t;
+  return t + inside;
 }
 
-struct Medium { sigma:f32, albedo:vec3f, g:f32 }
+struct Medium { sigma:f32, albedo:vec3f, g:f32, emission:vec3f }
 // The global atmosphere is one finite volume, shared by every camera,
 // continuation and shadow segment. Restarting a distance budget at each bounce
 // changes the light's optical depth and makes overlapping paths disagree.
@@ -420,22 +897,66 @@ fn fog_interval(ro:vec3f,rd:vec3f,end:f32)->vec2f {
   let radius=world_row(3u).w;
   return volume_interval(vec4f(P.cam_pos.xyz,1.),vec4f(vec3f(radius),0.),ro,rd,end);
 }
+fn volume_fbm(p: vec3f) -> f32 {
+  return nature_noise(p) * 0.5714 + nature_noise(p * 2.03 + vec3f(17.1, 31.7, 11.3)) * 0.2857
+       + nature_noise(p * 4.07 + vec3f(53.3, 19.9, 41.2)) * 0.1429;
+}
+fn volume_density_at(at: u32, p: vec3f) -> f32 {
+  let center = world_row(at);
+  let size = world_row(at + 1u);
+  let q = p - center.xyz;
+  var dist_norm: f32;
+  if (center.w > 0.5) {
+    let r2 = dot(q, q);
+    let max_r2 = size.x * size.x;
+    if (r2 > max_r2) { return 0.; }
+    dist_norm = sqrt(r2) / max(size.x, 1e-6);
+  } else {
+    let rel = abs(q) / max(size.xyz, vec3f(1e-6));
+    dist_norm = max(rel.x, max(rel.y, rel.z));
+    if (dist_norm > 1.) { return 0.; }
+  }
+  var factor = 1.;
+  if (spec2_on(4u)) {
+    let noise = world_row(at + 3u);
+    if (noise.z > 0.) {
+      factor *= 1. - smoothstep(max(1. - noise.z, 0.), 1., dist_norm);
+    }
+    if (noise.x > 0. && noise.y > 0.) {
+      let f = volume_fbm(p * noise.x);
+      factor *= mix(1., smoothstep(0.18, 0.85, f), noise.y);
+    }
+  }
+  return size.w * factor;
+}
+fn has_heterogeneous_volumes() -> bool {
+  if (!spec2_on(4u) || !cap_on(8u) || !world_on()) { return false; }
+  let config = world_row(4u);
+  for (var i = 0u; i < u32(config.y); i++) {
+    let noise = world_row(u32(config.x) + 4u * i + 3u);
+    if ((noise.x > 0. && noise.y > 0.) || noise.z > 0. || noise.w > 0.) { return true; }
+  }
+  return false;
+}
 fn medium_at(p:vec3f)->Medium {
-  var sigma=0.;var albedo=vec3f(0.);var g=0.;
-  if(!world_on()){return Medium(0.,vec3f(0.),0.);}
+  var sigma=0.;var albedo=vec3f(0.);var g=0.;var emission=vec3f(0.);
+  if(!world_on()){return Medium(0.,vec3f(0.),0.,vec3f(0.));}
   let fog=world_row(2u);let h=world_row(3u);
   let global=global_fog_density(p);
   sigma=global;albedo=fog.xyz*global;g=h.x*global;
   let config=world_row(4u);
   for(var i=0u;i<u32(config.y);i++){
-    let at=u32(config.x)+3u*i;let center=world_row(at);let size=world_row(at+1u);let color=world_row(at+2u);
-    let q=p-center.xyz;
-    var inside=all(abs(q)<=size.xyz);
-    if(center.w>0.5){inside=dot(q,q)<=size.x*size.x;}
-    if(inside){sigma+=size.w;albedo+=color.xyz*size.w;g+=color.w*size.w;}
+    let at=u32(config.x)+4u*i;
+    let d=volume_density_at(at,p);
+    if(d>0.){
+      let color=world_row(at+2u);
+      let noise=world_row(at+3u);
+      sigma+=d;albedo+=color.xyz*d;g+=color.w*d;
+      emission+=color.xyz*(noise.w*d);
+    }
   }
-  if(sigma<=0.){return Medium(0.,vec3f(0.),0.);}
-  return Medium(sigma,albedo/sigma,g/sigma);
+  if(sigma<=0.){return Medium(0.,vec3f(0.),0.,vec3f(0.));}
+  return Medium(sigma,albedo/sigma,g/sigma,emission/sigma);
 }
 // At a real collision, select one overlapping medium by extinction. Carrying
 // its albedo and phase yields the exact sum of colored HG scattering kernels;
@@ -444,25 +965,47 @@ fn sample_medium(p:vec3f)->Medium {
   let combined=medium_at(p);if(combined.sigma<=0.){return combined;}
   var choice=rnd()*combined.sigma;let fog=world_row(2u);let h=world_row(3u);
   let global=global_fog_density(p);
-  if(choice<global){return Medium(combined.sigma,fog.xyz,h.x);}choice-=global;
+  if(choice<global){return Medium(combined.sigma,fog.xyz,h.x,vec3f(0.));}choice-=global;
   let config=world_row(4u);
   for(var i=0u;i<u32(config.y);i++){
-    let at=u32(config.x)+3u*i;let center=world_row(at);let size=world_row(at+1u);let color=world_row(at+2u);let q=p-center.xyz;
-    var inside=all(abs(q)<=size.xyz);if(center.w>0.5){inside=dot(q,q)<=size.x*size.x;}
-    if(inside){if(choice<size.w){return Medium(combined.sigma,color.xyz,color.w);}choice-=size.w;}
+    let at=u32(config.x)+4u*i;
+    let d=volume_density_at(at,p);
+    if(d>0.){
+      if(choice<d){
+        let color=world_row(at+2u);
+        let noise=world_row(at+3u);
+        return Medium(combined.sigma,color.xyz,color.w,color.xyz*noise.w);
+      }
+      choice-=d;
+    }
   }
   return combined;
 }
 fn medium_majorant()->f32 {
   if(!cap_on(8u) || !world_on()){return 0.;}
   var m=world_row(2u).w;let c=world_row(4u);
-  for(var i=0u;i<u32(c.y);i++){m+=world_row(u32(c.x)+3u*i+1u).w;}
+  for(var i=0u;i<u32(c.y);i++){m+=world_row(u32(c.x)+4u*i+1u).w;}
   return m;
 }
 fn volume_interval(center:vec4f,size:vec4f,ro:vec3f,rd:vec3f,end:f32)->vec2f {
   let q=ro-center.xyz;var near=0.;var far=0.;
-  if(center.w>0.5){let b=dot(q,rd);let disc=b*b-dot(q,q)+size.x*size.x;if(disc<=0.){return vec2f(0.);}near=-b-sqrt(disc);far=-b+sqrt(disc);}
-  else {let inv=select(1./rd,vec3f(1e30),abs(rd)<vec3f(1e-30));let a=(-size.xyz-q)*inv;let b=(size.xyz-q)*inv;near=max(max(min(a.x,b.x),min(a.y,b.y)),min(a.z,b.z));far=min(min(max(a.x,b.x),max(a.y,b.y)),max(a.z,b.z));}
+  if (center.w > 0.5) {
+    // As for sphere lights, subtract the squared perpendicular offset.
+    // The difference of two squared ray distances loses small smoke plumes.
+    let offset = cross(q, rd);
+    let disc = size.x * size.x - dot(offset, offset);
+    if (disc <= 0.) { return vec2f(0.); }
+    let closest = -dot(q, rd);
+    let half_chord = sqrt(disc);
+    near = closest - half_chord;
+    far = closest + half_chord;
+  } else {
+    let inv = select(1. / rd, vec3f(1e30), abs(rd) < vec3f(1e-30));
+    let a = (-size.xyz - q) * inv;
+    let b = (size.xyz - q) * inv;
+    near = max(max(min(a.x,b.x),min(a.y,b.y)),min(a.z,b.z));
+    far = min(min(max(a.x,b.x),max(a.y,b.y)),max(a.z,b.z));
+  }
   return vec2f(max(0.,near),min(end,far));
 }
 // Clip null-collision tracking to potentially occupied space and use a
@@ -478,16 +1021,14 @@ fn tracking_segment(ro:vec3f,rd:vec3f,dist:f32)->vec3f {
   }
   let config=world_row(4u);
   for(var i=0u;i<u32(config.y);i++){
-    let at=u32(config.x)+3u*i;let interval=volume_interval(world_row(at),world_row(at+1u),ro,rd,end);
+    let at=u32(config.x)+4u*i;let interval=volume_interval(world_row(at),world_row(at+1u),ro,rd,end);
     if(interval.y>interval.x){near=min(near,interval.x);far=max(far,interval.y);majorant+=world_row(at+1u).w;}
   }
   return vec3f(near,far,majorant);
 }
 // Exact optical depth for exponential height fog plus homogeneous local shapes.
-// All current media have analytic integrals. Use these for shadow rays in every
-// tier: ratio tracking is unbiased but adds avoidable Bernoulli noise, especially
-// when a homogeneous medium equals its majorant. Free-flight collision sampling
-// still uses delta tracking, so multiple volume scattering is unchanged.
+// Homogeneous volumes use analytic integrals to avoid unnecessary Bernoulli noise.
+// Heterogeneous 3D noise volumes use unbiased ratio tracking (Novak et al. 2014).
 fn live_optical_depth(ro:vec3f,rd:vec3f,end:f32)->f32 {
   let fog=world_row(2u);let h=world_row(3u);var optical=0.;
   let global=fog_interval(ro,rd,end);let length=max(0.,global.y-global.x);
@@ -502,17 +1043,43 @@ fn live_optical_depth(ro:vec3f,rd:vec3f,end:f32)->f32 {
   }
   let config=world_row(4u);
   for(var i=0u;i<u32(config.y);i++){
-    let at=u32(config.x)+3u*i;let size=world_row(at+1u);let interval=volume_interval(world_row(at),size,ro,rd,end);
+    let at=u32(config.x)+4u*i;let size=world_row(at+1u);let interval=volume_interval(world_row(at),size,ro,rd,end);
     optical+=size.w*max(0.,interval.y-interval.x);
   }
   return optical;
 }
+fn ratio_transmittance(ro: vec3f, rd: vec3f, dist: f32) -> f32 {
+  let seg = tracking_segment(ro, rd, dist);
+  let majorant = seg.z;
+  if (majorant <= 0. || seg.y <= seg.x) { return 1.; }
+  var tr = 1.;
+  var t = seg.x;
+  for (var step = 0u; step < 512u; step++) {
+    t += -log(max(1. - rnd(), 1e-7)) / majorant;
+    if (t >= seg.y) { break; }
+    let sigma = medium_at(ro + rd * t).sigma;
+    tr *= max(0., 1. - sigma / majorant);
+    if (tr < 1e-4) { return 0.; }
+  }
+  if (t < seg.y) {
+    tr *= exp(-medium_at(ro + rd * (0.5 * (t + seg.y))).sigma * (seg.y - t));
+  }
+  return tr;
+}
 fn medium_transmittance(ro:vec3f,rd:vec3f,dist:f32)->f32 {
   if(!cap_on(8u) || !world_on()){return 1.;}
+  if (mode() != 1u && has_heterogeneous_volumes()) {
+    return ratio_transmittance(ro, rd, dist);
+  }
   return exp(-live_optical_depth(ro,rd,dist));
 }
 fn transmittance(ro:vec3f,rd:vec3f,dist:f32)->vec3f {
   return surface_transmittance(ro,rd,dist)*medium_transmittance(ro,rd,dist);
+}
+fn lamp_visibility(light: Light, p: vec3f, dir: vec3f, dist: f32) -> vec3f {
+  // Disabling a light's shadows removes blockers, but not fog.
+  if (shadowless(light)) { return vec3f(medium_transmittance(p, dir, dist)); }
+  return transmittance(p, dir, dist);
 }
 fn phase_hg(mu:f32,g:f32)->f32 {let q=max(1.+g*g-2.*g*mu,1e-8);return (1.-g*g)/(4.*PI*q*sqrt(q));}
 fn sample_hg(axis:vec3f,g:f32)->vec3f {
@@ -520,18 +1087,20 @@ fn sample_hg(axis:vec3f,g:f32)->vec3f {
   if(abs(g)>0.001){let q=(1.-g*g)/(1.-g+2.*g*u);mu=clamp((1.+g*g-q*q)/(2.*g),-1.,1.);}
   let phi=2.*PI*rnd();let st=sqrt(max(0.,1.-mu*mu));return basis(axis)*vec3f(st*cos(phi),st*sin(phi),mu);
 }
-fn medium_direct(p:vec3f,rd:vec3f,g:f32)->vec3f {
+fn medium_direct(p:vec3f,rd:vec3f,g:f32,first:bool)->vec3f {
   var e=vec3f(0.);
   let has_env = map_count() > 0u;
   let samples=light_sample_count();
   for(var i=0u;i<samples;i++){
-    var li=i;if(samples==1u){li=choose_light(p);}
-    let l=sample_light(light_at(li),p);
+    var pick = LightPick(i, 1.);
+    if (samples == 1u) { pick = pick_light(p, first); }
+    let lamp=light_at(pick.index);
+    let l=sample_light(lamp,p);
     if(l.pdf>0.){
       let pp=phase_hg(dot(rd,l.dir),g);
-      let pl=l.pdf*light_selection_pdf(li,p);
-      let mis=select(1.,pl*pl/max(pl*pl+pp*pp,1e-20),has_env);
-      e+=l.radiance*transmittance(p,l.dir,l.dist)*pp*mis/pl;
+      let pl=l.pdf*pick.pmf;
+      let mis=select(1.,pl*pl/max(pl*pl+pp*pp,1e-20),has_env && !shadowless(lamp));
+      e+=l.radiance*lamp_visibility(lamp,p,l.dir,l.dist)*pp*mis/pl;
     }
   }
   if(has_env){let d=sample_environment_direction();let pdf=environment_pdf(d);
@@ -558,36 +1127,295 @@ fn medium_direct_live(p:vec3f,rd:vec3f,g:f32,albedo:vec3f)->vec3f {
   let tr_rd=exp(-live_optical_depth(p,rd,BIG)*absorb);
   let tr_up=exp(-live_optical_depth(p,up,BIG)*absorb);
   var e=(environment(rd)*tr_rd+environment(up)*tr_up)*0.5;
-  if(P.counts.x>0u){let li=choose_light(p);let l=sample_light(light_at(li),p);
-    if(l.pdf>0.){e+=l.radiance*transmittance(p,l.dir,l.dist)*phase_hg(dot(rd,l.dir),g)/(l.pdf*light_selection_pdf(li,p));}}
+  if(P.counts.x>0u){let pick=pick_light(p,false);let lamp=light_at(pick.index);let l=sample_light(lamp,p);
+    if(l.pdf>0.){e+=l.radiance*lamp_visibility(lamp,p,l.dir,l.dist)*phase_hg(dot(rd,l.dir),g)/(l.pdf*pick.pmf);}}
   return e;
 }
-// Delta-tracked real event; w=distance, negative means no event before the surface.
-fn medium_event(ro:vec3f,rd:vec3f,dist:f32)->f32 {
+
+// Invert the integrated height density along the ray. 'flight' is the
+// sampled distance in fog at full density. Below the base the density
+// stays constant. Above it the density changes linearly in optical depth.
+fn height_flight(height: f32, dy: f32, falloff: f32, flight: f32) -> f32 {
+  if (falloff == 0. || (height <= 0. && dy <= 0.)) { return flight; }
+  var start = 0.;
+  if (height < 0.) {
+    start = -height / dy;
+    if (flight <= start) { return flight; }
+  }
+  let remaining = flight - start;
+  let slope = falloff * dy;
+  let y = falloff * max(height, 0.);
+  let density = exp(-y);
+  let delta = slope * remaining;
+  let event_density = density - delta;
+  if (event_density <= 0.) { return BIG; }
+  if (slope < 0.) {
+    // A descending ray may re-enter constant fog before the event.
+    // Integrate to the base, using a series when the start is close.
+    let base = height / -dy;
+    var to_base = (1. - density) / -slope;
+    if (y < 0.01) { to_base = base * (1. - y * (0.5 - y / 6.)); }
+    if (flight >= to_base) { return base + (flight - to_base); }
+  }
+  // Avoid subtracting nearly equal logarithms for horizontal rays.
+  if (abs(delta) <= 0.001 * density) {
+    let x = delta / density;
+    return start + (remaining / density) * (1. + x * (0.5 + x / 3.));
+  }
+  return start + (-log(event_density) - y) / slope;
+}
+
+// The film already takes both coordinates of the first Sobol pair.
+// Sample the first occupied local interval on the third dimension
+// (x² + x + 1, initial numerators 1 and 3) so plume edges do not
+// couple camera position to the probability of a collision.
+fn local_flight_sample(index: u32) -> f32 {
+  var value = pcg(cur_pixel_idx ^ pcg(P.dims.z / 4099u + 0x527ae1c5u + index));
+  var a = 0x80000000u;
+  var b = 0xc0000000u;
+  for (var bits = path_sample; bits != 0u; bits >>= 1u) {
+    if ((bits & 1u) != 0u) { value ^= a; }
+    let next = a ^ (a >> 2u) ^ b;
+    a = b;
+    b = next;
+  }
+  return f32(value >> 8u) * (1. / 16777216.);
+}
+
+// Sample independent free flights inside the actual volume intervals.
+// Their minimum has survival exp(-sum(optical_depth)). No null trials
+// in empty space between disjoint volumes, even with dense local fog.
+fn camera_event(ro:vec3f, rd:vec3f, dist:f32) -> f32 {
+  var end = dist;
+  let fog = world_row(2u);
+  let h = world_row(3u);
+  let interval = fog_interval(ro,rd,end);
+  if (fog.w > 0. && interval.y > interval.x) {
+    // The golden-ratio stride is already used for surface and Fresnel
+    // decisions. A different shift alone would lock them to fog survival.
+    // Use a separate rotation, fract(sqrt(12280)) in 32-bit fixed point,
+    // with low joint discrepancy against the lens and both glass branches.
+    let shift = pcg(cur_pixel_idx ^ pcg(P.dims.z / 4099u + 0x781c39e5u));
+    let u = f32((path_sample * 0xd0ae6b2du + shift) >> 8u) * (1. / 16777216.);
+    let flight = -log(1. - u) / fog.w;
+    let height = ro.y + rd.y * interval.x - h.y;
+    let t = interval.x + height_flight(height, rd.y, h.z, flight);
+    if (t < interval.y) { end = t; }
+  }
+  var first_local = true;
+  let config = world_row(4u);
+  for (var i = 0u; i < u32(config.y); i++) {
+    let at = u32(config.x) + 4u*i;
+    let size = world_row(at+1u);
+    let span = volume_interval(world_row(at), size, ro, rd, end);
+    if (size.w <= 0. || span.y <= span.x) { continue; }
+    // Only use the third Sobol dimension once per ray. Keep the other
+    // volumes independently scrambled even when the intervals overlap.
+    var u: f32;
+    if (first_local) {
+      u = local_flight_sample(i);
+      first_local = false;
+    } else {
+      u = light_uv_stratum(0x527ae1c5u + i).x;
+    }
+    let t = span.x - log(max(1. - u, 1e-7)) / size.w;
+    if (t < span.y) { end = t; }
+  }
+  return select(-1., end, end < dist);
+}
+
+// The distance at which a ray has crossed 'depth' of optical depth through
+// homogeneous media. The depth only ever grows along the ray, so halving the
+// occupied interval always closes in on it.
+fn fog_event(ro: vec3f, rd: vec3f, dist: f32, depth: f32) -> f32 {
+  let span = tracking_segment(ro, rd, dist);
+  var near = span.x;
+  var far = span.y;
+  for (var i = 0; i < 18; i++) {
+    let middle = 0.5 * (near + far);
+    if (live_optical_depth(ro, rd, middle) < depth) { near = middle; } else { far = middle; }
+  }
+  return 0.5 * (near + far);
+}
+
+// The lamp whose glow in the haze matters most along a ray, seen from where it
+// comes closest: distance along the ray, distance from it, and the angles at
+// which the ray enters and leaves the haze.
+struct Halo { middle: f32, reach: f32, start: f32, angle: f32 }
+fn fog_halo(ro: vec3f, rd: vec3f, dist: f32) -> Halo {
+  var none: Halo;
+  if (P.counts.x == 0u || P.counts.x > EXPORT_RIG_LIGHTS) { return none; }
+  let span = tracking_segment(ro, rd, dist);
+  if (!(span.y > span.x)) { return none; }
+  var total = 0.;
+  var pick = rnd();
+  var best = vec2f(0.);
+  for (var i = 0u; i < P.counts.x; i++) {
+    let lamp = light_at(i);
+    if (light_kind(lamp) == 3u) { continue; }
+    let middle = dot(lamp.pos.xyz - ro, rd);
+    let near = ro + rd * clamp(middle, span.x, span.y);
+    let s = sample_light_uv(lamp, near, vec2f(.5));
+    if (!(s.pdf > 0.)) { continue; }
+    let reach = max(distance(lamp.pos.xyz, ro + rd * middle), 10. * ray_epsilon());
+    let weight = dot(s.radiance, vec3f(.2126, .7152, .0722)) / s.pdf * reach;
+    if (!(weight > 0.) || weight > 1e20) { continue; }
+    total += weight;
+    let chance = weight / total;
+    if (pick < chance) { pick /= chance; best = vec2f(middle, reach); }
+    else { pick = (pick - chance) / (1. - chance); }
+  }
+  if (best.y <= 0.) { return none; }
+  let start = atan((span.x - best.x) / best.y);
+  let angle = atan((span.y - best.x) / best.y) - start;
+  if (!(angle > 1e-5)) { return none; }
+  return Halo(best.x, best.y, start, angle);
+}
+fn halo_distance(h: Halo, u: f32) -> f32 { return h.middle + h.reach * tan(h.start + u * h.angle); }
+fn halo_pdf(h: Halo, t: f32) -> f32 {
+  let x = t - h.middle;
+  return h.reach / (h.angle * (h.reach * h.reach + x * x));
+}
+
+// Delta-tracked real event. Negative means no event before the surface.
+fn medium_event(ro:vec3f,rd:vec3f,dist:f32,first:bool)->f32 {
+  if (first && stratify_camera() && !has_heterogeneous_volumes()) { return camera_event(ro,rd,dist); }
   let segment=tracking_segment(ro,rd,dist);let majorant=segment.z;if(majorant<=0.){return -1.;}
   let end=segment.y;var t=segment.x;
-  loop{t+=-log(max(1.-rnd(),1e-7))/majorant;if(t>=end){return -1.;}
-    if(rnd()*majorant<medium_at(ro+rd*t).sigma){return t;}}
+  for (var step = 0u; step < 1024u; step++) {
+    t+=-log(max(1.-rnd(),1e-7))/majorant;
+    if(t>=end){return -1.;}
+    if(rnd()*majorant<medium_at(ro+rd*t).sigma){return t;}
+  }
   return -1.;
+}
+
+// Fire and glowing smoke light a scene like any lamp. Bounces alone find a
+// small flame once in hundreds of tries, so aim at glowing volumes too and
+// share the result with the bounces that reach them anyway.
+fn fire_on() -> bool {
+  if (mode() == 1u || !spec2_on(4u) || !cap_on(8u) || !world_on()) { return false; }
+  let config = world_row(4u);
+  for (var i = 0u; i < u32(config.y); i++) {
+    if (world_row(u32(config.x) + 4u * i + 3u).w > 0.) { return true; }
+  }
+  return false;
+}
+// A flame's bounding sphere as seen from a point.
+struct FireCone { axis: vec3f, omc: f32, weight: f32 }
+fn fire_cone(at: u32, p: vec3f) -> FireCone {
+  let noise = world_row(at + 3u);
+  if (noise.w <= 0.) { return FireCone(vec3f(0., 1., 0.), 2., 0.); }
+  let center = world_row(at);
+  let size = world_row(at + 1u);
+  let radius = select(length(size.xyz), size.x, center.w > 0.5);
+  let to = center.xyz - p;
+  let d2 = dot(to, to);
+  var omc = 2.;
+  var axis = vec3f(0., 1., 0.);
+  if (d2 > radius * radius) {
+    let s2 = radius * radius / d2;
+    omc = s2 / (1. + sqrt(1. - s2));
+    axis = to * inverseSqrt(d2);
+  }
+  let glow = dot(world_row(at + 2u).xyz, vec3f(.2126, .7152, .0722)) * noise.w;
+  return FireCone(axis, omc, glow * (1. - exp(-size.w * radius)) * omc);
+}
+fn fire_pdf(p: vec3f, d: vec3f) -> f32 {
+  let config = world_row(4u);
+  var total = 0.;
+  var pdf = 0.;
+  for (var i = 0u; i < u32(config.y); i++) {
+    let c = fire_cone(u32(config.x) + 4u * i, p);
+    total += c.weight;
+    if (c.weight > 0. && 1. - dot(d, c.axis) <= c.omc) { pdf += c.weight / (2. * PI * c.omc); }
+  }
+  return select(0., pdf / total, total > 0.);
+}
+fn fire_direction(p: vec3f) -> vec3f {
+  let config = world_row(4u);
+  var total = 0.;
+  var pick = rnd();
+  var chosen = FireCone();
+  for (var i = 0u; i < u32(config.y); i++) {
+    let c = fire_cone(u32(config.x) + 4u * i, p);
+    if (c.weight <= 0.) { continue; }
+    total += c.weight;
+    let chance = c.weight / total;
+    if (pick < chance) { pick /= chance; chosen = c; } else { pick = (pick - chance) / (1. - chance); }
+  }
+  if (total <= 0.) { return vec3f(0.); }
+  return cone_dir(chosen.axis, chosen.omc, rnd2());
+}
+// Light a ray gathers from flames before it meets anything else.
+fn fire_radiance(ro: vec3f, rd: vec3f, dist: f32, steps: u32) -> vec3f {
+  let config = world_row(4u);
+  var near = dist;
+  var far = 0.;
+  for (var i = 0u; i < u32(config.y); i++) {
+    let at = u32(config.x) + 4u * i;
+    if (world_row(at + 3u).w <= 0.) { continue; }
+    let span = volume_interval(world_row(at), world_row(at + 1u), ro, rd, dist);
+    if (span.y > span.x) { near = min(near, span.x); far = max(far, span.y); }
+  }
+  if (far <= near) { return vec3f(0.); }
+  let dt = (far - near) / f32(steps);
+  var clear = ratio_transmittance(ro, rd, near);
+  var light = vec3f(0.);
+  let jitter = rnd();
+  for (var i = 0u; i < steps && clear > 1e-3; i++) {
+    let med = medium_at(ro + rd * (near + (f32(i) + jitter) * dt));
+    let through = exp(-med.sigma * dt);
+    light += clear * (1. - through) * med.emission;
+    clear *= through;
+  }
+  return light;
+}
+// One flame sample at a surface. `f` follows by the caller's material.
+struct FireSample { d: vec3f, light: vec3f, pdf: f32 }
+fn fire_sample(p: vec3f) -> FireSample {
+  let d = fire_direction(p);
+  if (dot(d, d) < 0.5) { return FireSample(d, vec3f(0.), 0.); }
+  return FireSample(d, vec3f(1.), fire_pdf(p, d));
+}
+fn fire_arriving(p: vec3f, d: vec3f) -> vec3f {
+  var end = min(floor_t(p, d), 1e6);
+  if (shadows_on()) { end = min(end, intersect(p, d, end, false).t); }
+  return fire_radiance(p, d, end, 4u);
 }
 
 // Contact occlusion measures coverage, while the direct-light estimate above
 // follows transmission. Glass still occludes the dome: focused transmitted
 // light is supplied by photons, rather than an unbent ambient shortcut.
 fn ambient_visibility(ro:vec3f,rd:vec3f,dist:f32) -> f32 {
-  var origin=ro;var left=dist;var visible=1.0;
-  for(var k=0;k<8;k++){
-    var hit=intersect(origin,rd,left,k==0);if(hit.tri<0){return visible;}
-    if(opaque_coverage(hit)){return 0.;}
-    if(k==0){hit=intersect(origin,rd,left,false);}
-    let sf=surface(origin,rd,hit);
-    if((u32(sf.m.policy.y)&1u)!=0u){visible*=1.0-sf.m.extra.z;if(visible<0.001){return 0.0;}}
-    origin+=rd*(hit.t+ray_epsilon());left-=hit.t+ray_epsilon();if(left<=0.0){return visible;}
+  if (opaque_native || (!cap_on(128u) && !cap_on(512u) && !cap_on(32u))) {
+    return select(0.0, 1.0, intersect(ro, rd, dist, true).tri < 0);
+  }
+  let first = intersect(ro, rd, dist, true);
+  if (first.tri < 0) { return 1.; }
+  if (opaque_coverage(first) || solid_between(ro, rd, dist)) { return 0.; }
+  var origin = ro;
+  var left = dist;
+  var visible = 1.;
+  for (var k = 0; k < 8; k++) {
+    let hit = intersect_clear(origin, rd, left);
+    if (hit.tri < 0) { return visible; }
+    if (opaque_coverage(hit)) { return 0.; }
+    let mi = u32(tris[u32(hit.tri)].uv2m.z);
+    let m = materials[mi].base;
+    if ((u32(m.policy.y) & 1u) != 0u) {
+      visible *= 1. - clamp(hit_coverage(hit, mi, m), 0., 1.);
+      if (visible < 0.001) { return 0.; }
+    }
+    origin += rd * (hit.t + ray_epsilon());
+    left -= hit.t + ray_epsilon();
+    if (left <= 0.) { return visible; }
   }
   return visible;
 }
 
 fn floor_t(ro: vec3f, rd: vec3f) -> f32 {
+  if (!spec_on(16384u)) { return BIG; }
   let y = ro.y - P.ground.w;
   if (P.backdrop.w <= 0.0 || rd.y >= -1e-6 || y <= 0.0) { return BIG; }
   return -y / rd.y;
@@ -598,26 +1426,36 @@ fn world_base() -> u32 { return 4u*P.counts.x+9u*P.opts.z; }
 fn world_on() -> bool {
   let o=world_base();
   if(arrayLength(&sdata)<o+6u){return false;}
-  return sdata[o].x==735031. && sdata[o].y==1.;
-}
-// Product scenes retain their established tolerance. Environment scenes use
-// the world extent/coordinate magnitude, so millimetre glass and trim in a
-// metre-sized room are not skipped by the old 0.004-unit near threshold.
-var<private> cached_epsilon:f32;
-fn ray_epsilon()->f32 {
-  if(cached_epsilon>0.){return cached_epsilon;}
-  cached_epsilon=LEGACY_EPS;
-  if(world_on()){
-    let h=world_row(0u);let fog=world_row(2u);let volumes=world_row(4u);
-    if(h.z*h.w>0. || fog.w>0. || volumes.y>0.){
-      let magnitude=max(P.bounds.w,max(max(abs(P.bounds.x),abs(P.bounds.y)),abs(P.bounds.z)));
-      cached_epsilon=clamp(magnitude*1e-6,1e-6,LEGACY_EPS);
-    }
-  }
-  return cached_epsilon;
+  return sdata[o].x==735031. && sdata[o].y>=1.;
 }
 fn world_row(i:u32)->vec4f {return sdata[world_base()+i];}
-fn map_count()->u32 {if(!world_on()){return 0u;}return u32(world_row(0u).z)*u32(world_row(0u).w);}
+fn light_link_offset() -> u32 {
+  if (!spec2_on(8u) || !world_on()) { return 0u; }
+  let v = u32(world_row(0u).y);
+  return select(0u, v - 1u, v > 1u);
+}
+fn material_light_group(mi: u32) -> u32 {
+  let off = light_link_offset();
+  if (off == 0u) { return 0u; }
+  let ctrl = world_row(off);
+  let n_mats = u32(ctrl.y);
+  if (mi >= n_mats) { return 0u; }
+  let mat_off = off + 1u + ((u32(ctrl.x) + 3u) >> 2u);
+  let row = world_row(mat_off + (mi >> 2u));
+  return u32(row[mi & 3u]);
+}
+fn light_links_surface(li: u32, surface_group: u32) -> bool {
+  if (surface_group == 0xffffffffu) { return true; }
+  let off = light_link_offset();
+  if (off == 0u) { return true; }
+  let ctrl = world_row(off);
+  if (li >= u32(ctrl.x)) { return true; }
+  let row = world_row(off + 1u + (li >> 2u));
+  let mask = u32(row[li & 3u]);
+  if (mask == 0u) { return true; }
+  return (mask & surface_group) != 0u;
+}
+fn map_count()->u32 {if(opaque_native || !cap_on(256u) || !world_on()){return 0u;}return u32(world_row(0u).z)*u32(world_row(0u).w);}
 fn environment_uv(d:vec3f)->vec2f {
   let rotation=world_row(1u).x;
   var longitude=0.;if(abs(d.x)+abs(d.z)>1e-8){longitude=atan2(d.x,d.z);}
@@ -633,6 +1471,11 @@ fn environment_pdf(d:vec3f)->f32 {
 }
 fn environment(d: vec3f) -> vec3f {
   if(map_count()>0u){
+    // Only a specialized pipeline knows that the HDR image fits the texture.
+    // Portable and reference rays always use the original full-precision map.
+    if (cap_mask != 0xffffffffu && mode() != 0u && spec_on(1048576u)) {
+      return textureSampleLevel(env_tex, env_samp, environment_uv(d), 0.0).xyz * world_row(1u).y;
+    }
     let wh=vec2i(world_row(0u).zw);let q=environment_uv(d)*vec2f(wh)-0.5;let xy=vec2i(floor(q));let f=fract(q);
     let x0=u32((xy.x%wh.x+wh.x)%wh.x);let x1=(x0+1u)%u32(wh.x);let y0=u32(clamp(xy.y,0,wh.y-1));let y1=u32(clamp(xy.y+1,0,wh.y-1));let base=u32(world_row(1u).w);
     let a=mix(world_row(base+y0*u32(wh.x)+x0).xyz,world_row(base+y0*u32(wh.x)+x1).xyz,f.x);
@@ -649,6 +1492,16 @@ fn cdf_search(base:u32,count:u32,u:f32)->u32 {
 }
 fn light_tree_importance(index:u32,p:vec3f)->f32 {
   let base=u32(world_row(4u).w)+3u*index;let a=world_row(base);let b=world_row(base+1u);let power=world_row(base+2u);
+  // At a leaf the panel plane determines sidedness for its entire
+  // rectangle. Retain the probability floor at each fork for grazing hits.
+  if (b.w < 0.) {
+    let l = light_at(u32(a.w));
+    if (light_kind(l) == 0u) {
+      let delta = p - l.pos.xyz;
+      let facing = dot(delta, rect_normal(l));
+      if (facing <= 0.) { return 1e-20; }
+    }
+  }
   let d=max(max(a.xyz-p,p-b.xyz),vec3f(0.));let extent=b.xyz-a.xyz;
   return max(1e-20,power.x/max(dot(d,d)+0.25*dot(extent,extent),1e-6)+power.y);
 }
@@ -661,41 +1514,189 @@ fn light_tree_left_probability(index:u32,p:vec3f)->f32 {
 // Small Final and Instant Neural rigs stratify over emitters rather than randomly choosing one.
 // Every emitter gets one NEE sample, so its MIS density has no selection PMF.
 // Live and large light hierarchies retain the single-light estimator.
+fn indirect_single_light() -> bool {
+  return ((mode() == 2u || mode() == 3u || (mode() == 0u && (P.opts.y & 131072u) != 0u)) && P.counts.x > 1u && P.counts.x <= 8u) || gi_single_indirect_light();
+}
+// Approximate panel irradiance for both selection and the matching hit
+// density. Keep wide lights whose centres fall below the receiver horizon.
+fn panel_weight(d: vec3f, normal: vec3f, power: f32, min_d2: f32) -> f32 {
+  let d2 = max(dot(d, d), 1e-12);
+  let inv_d = inverseSqrt(d2);
+  let emit_cos = dot(d, normal) * inv_d * inverseSqrt(max(dot(normal, normal), 1e-12));
+  let incidence = dot(-d, receiver_normal) * inv_d;
+  let factor = select(1., max(incidence, 0.1), mode() == 2u) * max(emit_cos, 0.05);
+  return select(0., power * factor / max(d2, min_d2), dot(d, normal) > 0.);
+}
+fn indirect_light_weight(i: u32, p: vec3f) -> f32 {
+  var pos: vec4f;
+  var lu: vec4f;
+  var lv: vec4f;
+  var n_cross: vec3f;
+  var lum: f32;
+  if (wg_lights_ready) {
+    let c = wg_lights[i];
+    if (!has_non_panel_light()) {
+      return panel_weight(p - c.pos.xyz, c.extra.xyz, c.extra.w, c.pos.w);
+    }
+    lum = c.extra.w;
+    if (lum <= 0.0) { return 0.0; }
+    pos = c.pos;
+    lu = c.u;
+    lv = c.v;
+    n_cross = c.extra.xyz;
+  } else {
+    let l = light_at(i);
+    lum = dot(l.radiance.xyz, vec3f(0.2126, 0.7152, 0.0722));
+    if (lum <= 0.0) { return 0.0; }
+    pos = l.pos;
+    lu = l.u;
+    lv = l.v;
+    n_cross = cross(lu.xyz, lv.xyz);
+  }
+  let kind = select(0u, u32(pos.w), has_non_panel_light());
+  if (kind == 0u) {
+    let area = abs(lu.w);
+    return panel_weight(p - pos.xyz, n_cross, lum * area, area * 0.25 + 1.);
+  }
+  if (kind == 3u) {
+    let incidence = select(1., max(dot(pos.xyz, receiver_normal), 0.1), mode() == 2u);
+    return lum * 2.0 * PI * one_minus_cos(1.0 - lu.x * lu.x) * incidence;
+  }
+  let d = p - pos.xyz;
+  let r = max(lu.x, 1e-3);
+  let d2 = max(dot(d, d), 1e-12);
+  let incidence = select(1., max(dot(-d, receiver_normal) * inverseSqrt(d2), 0.1), mode() == 2u);
+  return lum * 4.0 * PI * r * r * incidence / max(d2, r * r);
+}
+fn indirect_light_pmf(i: u32, p: vec3f) -> f32 {
+  var sum = 0.0;
+  var wi = 0.0;
+  for (var k = 0u; k < P.counts.x; k++) {
+    let w = indirect_light_weight(k, p);
+    sum += w;
+    if (k == i) { wi = w; }
+  }
+  if (sum <= 0.0) { return 0.0; }
+  return wi / sum;
+}
+fn choose_indirect_light(p: vec3f) -> vec2f {
+  var sum = 0.0;
+  var picked = -1.0;
+  var picked_w = 0.0;
+  for (var k = 0u; k < P.counts.x; k++) {
+    let w = indirect_light_weight(k, p);
+    if (w > 0.0) {
+      sum += w;
+      if (picked < 0.0 || rnd() * sum < w) {
+        picked = f32(k);
+        picked_w = w;
+      }
+    }
+  }
+  if (sum <= 0.0) { return vec2f(-1.0, 0.0); }
+  return vec2f(picked, picked_w / sum);
+}
 fn light_sample_count()->u32 {
-  if((P.opts.x==0u || P.opts.x==2u) && P.counts.x<=8u){return P.counts.x;}
+  if((mode()==0u || mode()==2u || mode()==3u) && P.counts.x<=8u){return P.counts.x;}
   return min(P.counts.x,1u);
 }
 fn light_selection_pdf(i:u32,p:vec3f)->f32 {
+  if(rig_lighting){return 1.;}
+  if(indirect_light_sampling){return indirect_light_pmf(i,p);}
   if(light_sample_count()>1u){return 1.;}
   if(!world_on()){return 1./max(f32(P.counts.x),1.);}
   let c=world_row(4u);let leaf=world_row(u32(c.z)+i);
-  if(c.w<=0.){return leaf.y;}
+  if(!spec_on(65536u) || c.w<=0.){return leaf.y;}
   var node=u32(leaf.z);var pdf=1.;
   while(node!=0u){let parent=u32(world_row(u32(c.w)+3u*node+2u).z);let probability=light_tree_left_probability(parent,p);
     let left=u32(world_row(u32(c.w)+3u*parent).w);pdf*=select(1.-probability,probability,node==left);node=parent;}
   return pdf;
 }
-fn choose_light(p:vec3f)->u32 {
-  if(!world_on()){return min(u32(rnd()*f32(P.counts.x)),P.counts.x-1u);}
-  let c=world_row(4u);if(c.w<=0.){return cdf_search(u32(c.z),P.counts.x,rnd());}
-  var node=0u;
-  loop {let base=u32(c.w)+3u*node;let a=world_row(base);let b=world_row(base+1u);
-    if(b.w<0.){return u32(a.w);}
-    node=select(u32(b.w),u32(a.w),rnd()<light_tree_left_probability(node,p));}
-  return 0u;
+fn stratify_camera() -> bool {
+  return mode() == 0u && world_on() && world_row(5u).x > 1.5;
 }
-fn sample_environment_direction()->vec3f {
+struct LightPick { index: u32, pmf: f32 }
+
+// Accumulate the selection probability on the way down. Only reverse MIS
+// (e.g. a BSDF ray hitting a lamp) needs to climb from a leaf to the root.
+fn pick_light(p: vec3f, camera: bool) -> LightPick {
+  if (!world_on()) {
+    let i = min(u32(rnd() * f32(P.counts.x)), P.counts.x - 1u);
+    return LightPick(i, 1. / f32(P.counts.x));
+  }
+  let c = world_row(4u);
+  let stratified = camera && P.counts.x > 8u && mode() != 1u;
+  var u = 0.;
+  if (stratified) {
+    if (mode() == 2u) {
+      // The motion path counter restarts each frame. Advance the
+      // light coordinate with the same frame stride as the emitter UVs.
+      u = qmc_rnd1(0xf2a573cdu);
+    } else {
+      u = light_uv_stratum(0xf2a573cdu).x;
+    }
+  }
+  if (!spec_on(65536u) || c.w <= 0.) {
+    if (!stratified) { u = rnd(); }
+    let i = cdf_search(u32(c.z), P.counts.x, u);
+    return LightPick(i, world_row(u32(c.z) + i).y);
+  }
+
+  var node = 0u;
+  var pmf = 1.;
+  loop {
+    let base = u32(c.w) + 3u * node;
+    let a = world_row(base);
+    let b = world_row(base + 1u);
+    if (b.w < 0.) { return LightPick(u32(a.w), pmf); }
+    let left = light_tree_left_probability(node, p);
+    if (!stratified) { u = rnd(); }
+    let take_left = u < left;
+    let prob = select(1. - left, left, take_left);
+    // One stratified coordinate selects the whole path by remapping
+    // into each chosen interval. Unstratified draws keep one RNG call per fork.
+    if (stratified) { u = select(u - left, u, take_left) / prob; }
+    pmf *= prob;
+    node = select(u32(b.w), u32(a.w), take_left);
+  }
+  return LightPick(0u, 0.);
+}
+fn choose_light(p: vec3f) -> u32 { return pick_light(p, false).index; }
+struct EnvSample { d: vec3f, pdf: f32 }
+fn sample_environment_with_pdf()->EnvSample {
   let wh=vec2u(world_row(0u).zw);let count=wh.x*wh.y;
-  let i=cdf_search(u32(world_row(1u).w)+count,count,rnd());
+  let base=u32(world_row(1u).w)+count;
+  let k=min(u32(rnd()*f32(count)),count-1u);
+  let row=world_row(base+k);
+  var i=k;
+  var pdf=row.y;
+  if(row.w>0.){
+    if(rnd()>=row.z){
+      i=u32(row.w-1.);
+      pdf=world_row(base+i).y;
+    }
+  } else {
+    i=cdf_search(base,count,rnd());
+    pdf=world_row(base+i).y;
+  }
   let y=i/wh.x;let x=i%wh.x;
   let mu=mix(cos(PI*f32(y)/f32(wh.y)),cos(PI*f32(y+1u)/f32(wh.y)),rnd());
   let phi=2.*PI*(f32(x)+rnd())/f32(wh.x)+world_row(1u).x;
-  let st=sqrt(max(0.,1.-mu*mu));return vec3f(st*sin(phi),mu,st*cos(phi));
+  let st=sqrt(max(0.,1.-mu*mu));
+  return EnvSample(vec3f(st*sin(phi),mu,st*cos(phi)), pdf);
+}
+fn sample_environment_direction()->vec3f {
+  return sample_environment_with_pdf().d;
 }
 
 // ── Lights ──────────────────────────────────────────────
-fn light_kind(l: Light) -> u32 { return u32(l.pos.w); }
-fn rect_normal(l: Light) -> vec3f { return safe_normalize(cross(l.u.xyz, l.v.xyz)); }
+// Only specialize the neural motion pipeline. The generic mask keeps all
+// emitters, including solar discs seen through a visible environment.
+fn has_non_panel_light() -> bool { return trace_mode != 2u || spec_on(268435456u); }
+fn light_kind(l: Light) -> u32 { return select(0u, u32(l.pos.w), has_non_panel_light()); }
+// u.w stores the signed area of the complete panel, four times the
+// parallelogram spanned by its half-extent vectors.
+fn rect_normal(l: Light) -> vec3f { return cross(l.u.xyz, l.v.xyz) * (4. / abs(l.u.w)); }
 
 // 1 − cos θ of a cone whose half-angle has sin² = s2, accurate when tiny.
 fn one_minus_cos(s2: f32) -> f32 {
@@ -706,8 +1707,10 @@ fn one_minus_cos(s2: f32) -> f32 {
 fn sphere_t(ro: vec3f, rd: vec3f, c: vec3f, r: f32) -> f32 {
   let oc = ro - c;
   let b = dot(oc, rd);
-  let q = dot(oc, oc) - r * r;
-  let disc = b * b - q;
+  // Closest approach avoids subtracting two squared scene distances
+  // when a small, distant lamp occupies a fraction of a pixel.
+  let offset = cross(oc, rd);
+  let disc = r * r - dot(offset, offset);
   if (disc < 0.0) { return BIG; }
   let s = sqrt(disc);
   var t = -b - s;
@@ -720,45 +1723,215 @@ fn sphere_t(ro: vec3f, rd: vec3f, c: vec3f, r: f32) -> f32 {
 fn hit_light(ro: vec3f, rd: vec3f, l: Light) -> f32 {
   let kind = light_kind(l);
   if (kind == 0u) {
-    let n = rect_normal(l);
-    let dn = dot(rd, n);
-    if (dn >= 0.0) { return BIG; } // one-sided, emits along n
-    let t = dot(l.pos.xyz - ro, n) / dn;
-    if (t <= ray_epsilon()) { return BIG; }
-    let q = ro + rd * t - l.pos.xyz;
-    let uu = dot(q, l.u.xyz) / dot(l.u.xyz, l.u.xyz);
-    let vv = dot(q, l.v.xyz) / dot(l.v.xyz, l.v.xyz);
-    if (abs(uu) > 1.0 || abs(vv) > 1.0) { return BIG; }
+    // Intersect in the panel's own basis. Comparing the numerators
+    // before division rejects misses cheaply and handles sheared panels.
+    let d = ro - l.pos.xyz;
+    let p = cross(rd, l.v.xyz);
+    let det = dot(l.u.xyz, p);
+    if (abs(det) <= abs(l.u.w) * 2.5e-9) { return BIG; }
+    if (abs(dot(d, p)) > abs(det)) { return BIG; }
+    let q = cross(d, l.u.xyz);
+    if (abs(dot(rd, q)) > abs(det)) { return BIG; }
+    let t = dot(q, l.v.xyz) / det;
+    return select(BIG, t, t > ray_epsilon());
+  }
+  if (kind == 1u || kind == 2u) { return sphere_t(ro, rd, l.pos.xyz, l.u.x); }
+  return BIG;
+}
+
+// Panels terminate a reflection, including on their dark backs. Bulbs
+// and spots do not shadow each other. Track the nearest of each so a
+// bulb never shortens the search for another light or the panel behind it.
+struct EmittingHit { t: f32, light: u32 }
+struct LightHits {
+  panel: EmittingHit, // Defaults to the surface or floor distance.
+  bulb: EmittingHit,
+  overlap: bool,      // More than one bulb along this direction.
+  sun: bool,          // The rig contains a solar disc.
+}
+fn hit_light_cached(ro: vec3f, rd: vec3f, l: Light, n_cross: vec3f, limit: f32) -> f32 {
+  let kind = light_kind(l);
+  if (kind == 0u) {
+    // Scalar triple product: dot(u, cross(rd, v)) = -dot(rd, cross(u, v)),
+    // dot(cross(d, u), v) = dot(d, cross(u, v)). Reject before computing
+    // the two in-plane cross products when the plane hit is outside (eps, limit).
+    let det = -dot(rd, n_cross);
+    if (abs(det) <= abs(l.u.w) * 2.5e-9) { return BIG; }
+    let d = ro - l.pos.xyz;
+    let t = dot(d, n_cross) / det;
+    if (t <= ray_epsilon() || t >= limit) { return BIG; }
+    let p = cross(rd, l.v.xyz);
+    if (abs(dot(d, p)) > abs(det)) { return BIG; }
+    let q = cross(d, l.u.xyz);
+    if (abs(dot(rd, q)) > abs(det)) { return BIG; }
     return t;
   }
   if (kind == 1u || kind == 2u) { return sphere_t(ro, rd, l.pos.xyz, l.u.x); }
   return BIG;
 }
 
-struct EmittingHit {t:f32,light:u32}
-fn closest_light(ro:vec3f,rd:vec3f,limit:f32)->EmittingHit {
-  var hit=EmittingHit(limit,0u);
-  if(!world_on() || world_row(4u).w<=0.){
-    for(var i=0u;i<P.counts.x;i++){let t=hit_light(ro,rd,light_at(i));if(t<hit.t){hit=EmittingHit(t,i);}}return hit;
+fn record_light(h: LightHits, ro: vec3f, rd: vec3f, i: u32) -> LightHits {
+  if (!light_links_surface(i, shading.prev_light_group)) { return h; }
+  var l: Light;
+  var t: f32;
+  if (wg_lights_ready) {
+    let c = wg_lights[i];
+    l = unpack_light(c);
+    if (light_kind(l) == 3u) { return LightHits(h.panel, h.bulb, h.overlap, true); }
+    t = hit_light_cached(ro, rd, l, c.extra.xyz, h.panel.t);
+  } else {
+    l = light_at(i);
+    if (light_kind(l) == 3u) { return LightHits(h.panel, h.bulb, h.overlap, true); }
+    t = hit_light(ro, rd, l);
   }
-  let base=u32(world_row(4u).w);var stack:array<u32,32>;var size=1u;stack[0]=0u;let inv=1./rd;
-  while(size>0u){size-=1u;let index=stack[size];let a=world_row(base+3u*index);let b=world_row(base+3u*index+1u);let power=world_row(base+3u*index+2u);
-    if(power.x<=0. || box_t(ro,inv,a.xyz,b.xyz,hit.t)>=BIG){continue;}
-    if(b.w<0.){let light=u32(a.w);let t=hit_light(ro,rd,light_at(light));if(t<hit.t){hit=EmittingHit(t,light);}}
-    else{stack[size]=u32(a.w);stack[size+1u]=u32(b.w);size+=2u;}
+  if (t >= h.panel.t) { return h; }
+  if (light_kind(l) == 0u) { return LightHits(EmittingHit(t, i), h.bulb, h.overlap, h.sun); }
+  var bulb = h.bulb;
+  if (t < bulb.t) { bulb = EmittingHit(t, i); }
+  return LightHits(h.panel, bulb, h.bulb.t < BIG, h.sun);
+}
+fn light_hits(ro: vec3f, rd: vec3f, limit: f32) -> LightHits {
+  var hits = LightHits(EmittingHit(limit, 0u), EmittingHit(BIG, 0u), false, false);
+  if (!spec_on(65536u) || !world_on() || world_row(4u).w <= 0.) {
+    for (var i = 0u; i < P.counts.x; i++) {
+      hits = record_light(hits, ro, rd, i);
+    }
+    return hits;
   }
-  return hit;
+  let base = u32(world_row(4u).w);
+  var stack: array<u32, 32>;
+  var size = 1u;
+  stack[0] = 0u;
+  let inv = 1. / rd;
+  for (var left = 2u * P.counts.x; size > 0u && left > 0u; left--) {
+    size -= 1u;
+    let node = base + 3u * stack[size];
+    let a = world_row(node);
+    let b = world_row(node + 1u);
+    if (world_row(node + 2u).x <= 0. || box_t(ro, inv, a.xyz, b.xyz, hits.panel.t) >= BIG) { continue; }
+    if (b.w < 0.) {
+      hits = record_light(hits, ro, rd, u32(a.w));
+    } else {
+      stack[size] = u32(a.w);
+      stack[size + 1u] = u32(b.w);
+      size += 2u;
+    }
+  }
+  hits.sun = world_row(base + 2u).y > 0.;
+  return hits;
+}
+
+// Under uniform square sampling t = max(|u|, |v|)^2 is uniform.
+// Approximate the diffuser with a flat centre and a linear tail in t.
+// This has a closed-form inverse CDF and requires no rejection or extra
+// samples. Light evaluation still uses the exact smoothstep profile.
+const BOX_INNER = 0.82;
+const BOX_CORE = BOX_INNER * BOX_INNER;
+const BOX_MASS = 0.5 * (1. + BOX_CORE);
+fn box_density(t: f32) -> f32 {
+  return clamp((1. - t) / (1. - BOX_CORE), 1e-6, 1.) / BOX_MASS;
+}
+fn box_falloff(r: f32) -> f32 {
+  return smoothstep(0., 1. - BOX_INNER, 1. - r);
+}
+// Return local coordinates, relative area density and diffuser power.
+// Direct and photon samples already know the radius, with no reprojection.
+fn box_sample(u: vec2f) -> vec4f {
+  let q = 2. * u - 1.;
+  let r = max(abs(q.x), abs(q.y));
+  if (mode() == 1u || mode() == 2u) { return vec4f(q, 1., box_falloff(r)); }
+  let a = r * r;
+  if (a * BOX_MASS <= BOX_CORE) {
+    return vec4f(q * sqrt(BOX_MASS), 1. / BOX_MASS, 1.);
+  }
+  let t = 1. - sqrt(2. * (1. - BOX_CORE) * BOX_MASS * (1. - a));
+  let radius = sqrt(t);
+  return vec4f(q * (radius / r), box_density(t), box_falloff(radius));
+}
+// Guide the softbox proposal toward the narrow second reflection.
+// Only active between the two MIS estimates in mirror_radiance.
+struct PanelGlint { n: vec3f, axis: vec3f, width: f32 }
+var<private> glint: PanelGlint;
+
+// The marginal of an isotropic GGX slope has CDF (1 + x/sqrt(1+x²))/2.
+// Restrict it to [-1, 1] on the light. Return position and density relative
+// to uniform. Widen the proposal outside the panel to retain tail coverage.
+// For distant or very broad lobes use uniform sampling to avoid cancellation.
+fn glint_interval(center: f32, scale: f32, value: f32, draw: bool) -> vec2f {
+  let w = max(scale, max(0.0005, abs(center) - 1.));
+  if (abs(center) > 4. || w > 4.) {
+    return vec2f(select(value, 2. * value - 1., draw), 1.);
+  }
+  let d = vec2f(-1., 1.) - center;
+  let bounds = d * inverseSqrt(w * w + d * d);
+  var x = value;
+  if (draw) {
+    let y = mix(bounds.x, bounds.y, value);
+    x = clamp(center + w * y * inverseSqrt(max(1. - y * y, 1e-8)), -1., 1.);
+  }
+  let dx = x - center;
+  let r = inverseSqrt(w * w + dx * dx);
+  return vec2f(x, 2. * w * w * r * r * r / (bounds.y - bounds.x));
+}
+
+// Linearize the half-vector around the perfect reflection. Project a
+// displacement perpendicular to the ray, then onto the metal tangent plane.
+fn glint_project(d: vec3f) -> vec3f {
+  return cross(glint.n, d - glint.axis * dot(glint.axis, d));
+}
+
+// Same transform and density for a direct sample (random variates) and a
+// reflected hit (panel coordinates). The actual BSDF and diffuser stay exact.
+fn glint_panel(l: Light, p: vec3f, value: vec2f, draw: bool) -> vec4f {
+  let normal = rect_normal(l);
+  let cosine = -dot(glint.axis, normal);
+  let height = dot(normal, p - l.pos.xyz);
+  if (cosine < 0.1 || height <= 0.) {
+    if (draw) { return box_sample(value); }
+    let r = max(abs(value.x), abs(value.y));
+    return vec4f(value, select(box_density(r * r), 1., mode() == 2u), box_falloff(r));
+  }
+  let width = glint.width * height / cosine;
+  let offset = glint_project(l.pos.xyz - p);
+  let du = glint_project(l.u.xyz);
+  let dv = glint_project(l.v.xyz);
+  // Sample across the shorter projected axis, then along the resulting
+  // line. Orthogonalize in slope space so skewed panels work too.
+  let swap = dot(du, du) > dot(dv, dv);
+  let u = select(du, dv, swap);
+  let v = select(dv, du, swap);
+  let q = select(value, value.yx, swap);
+  let vv = max(dot(v, v), 1e-20);
+  let across = u - v * (dot(u, v) / vv);
+  let uu = max(dot(across, across), 1e-20);
+  let first = glint_interval(-dot(offset, across) / uu, width * inverseSqrt(uu), q.x, draw);
+  let line = offset + u * first.x;
+  let center = -dot(line, v) / vv;
+  let residual = line + v * center;
+  // The conditional GGX profile falls as (1+x²)^-2. Match its central
+  // density with the same invertible marginal (scale pi/4).
+  let scale = (PI / 4.) * sqrt((width * width + dot(residual, residual)) / vv);
+  let second = glint_interval(center, scale, q.y, draw);
+  let xy = select(vec2f(first.x, second.x), vec2f(second.x, first.x), swap);
+  return vec4f(xy, first.y * second.y, box_falloff(max(abs(xy.x), abs(xy.y))));
+}
+
+fn box_radius(l: Light, q: vec3f) -> f32 {
+  let d = q - l.pos.xyz;
+  let u = cross(d, l.v.xyz);
+  let v = cross(l.u.xyz, d);
+  return sqrt(max(dot(u, u), dot(v, v))) * (4. / abs(l.u.w));
 }
 
 // Radiance leaving a light toward `-rd` at point q.
 fn light_emit(l: Light, q: vec3f, rd: vec3f) -> vec3f {
   let kind = light_kind(l);
   if (kind == 0u) {
+    // A panel has a dark backing. It terminates a reflected or bounced
+    // ray even on its unlit side, without casting direct-light shadows.
+    if (dot(rd, rect_normal(l)) >= 0.) { return vec3f(0.); }
     // Soft edges: falloff toward the softbox rim, like a diffusion panel.
-    let d = q - l.pos.xyz;
-    let uu = abs(dot(d, l.u.xyz) / dot(l.u.xyz, l.u.xyz));
-    let vv = abs(dot(d, l.v.xyz) / dot(l.v.xyz, l.v.xyz));
-    return l.radiance.xyz * smoothstep(1.0, 0.82, max(uu, vv));
+    return l.radiance.xyz * box_falloff(box_radius(l, q));
   }
   if (kind == 2u) {
     return l.radiance.xyz * smoothstep(l.v.w, l.radiance.w, dot(rd, l.v.xyz));
@@ -766,41 +1939,101 @@ fn light_emit(l: Light, q: vec3f, rd: vec3f) -> vec3f {
   return l.radiance.xyz;
 }
 
+// A bulb already produces inverse-square irradiance. Its editable radial
+// mask must weight all estimators at the receiver, including BSDF hits
+// and photons. Physical lights (inverse square, unlimited) need no math.
+fn bulb_falloff(l: Light, p: vec3f) -> f32 {
+  let kind = light_kind(l);
+  if ((kind != 1u && kind != 2u) || (l.u.y <= 0. && l.u.z == 2.)) { return 1.; }
+  let d = distance(l.pos.xyz, p);
+  var attenuation = pow(max(d, 0.01), 2. - l.u.z);
+  if (l.u.y > 0.) {
+    let x = min(d / l.u.y, 1.);
+    let mask = 1. - x * x * x * x;
+    attenuation *= mask * mask;
+  }
+  return attenuation;
+}
+
+fn incident_light(l: Light, p: vec3f, rd: vec3f, t: f32) -> vec3f {
+  return light_emit(l, p + rd * t, rd) * bulb_falloff(l, p);
+}
+
 // Solid-angle pdf of sampling the direction `rd` (which reaches the light
 // at distance t) with light sampling, before dividing by the light count.
+// A shading point inside a luminous shell sees every direction. Use
+// the same solid angle for explicit samples and BSDF-hit MIS weights.
+fn sphere_cone(radius: f32, distance_squared: f32) -> f32 {
+  let r2 = radius * radius;
+  if (distance_squared < r2) { return 2.; }
+  return one_minus_cos(min(r2 / max(distance_squared, 1e-20), 1.));
+}
+
+// As in Cycles' spherical spotlight sampler, the lit directions lie in
+// both the apparent disk and the beam. Sample the narrower of the two.
+// Use the same solid angle for a BSDF hit. The spot axis points towards
+// the source and light_emit tests its original (possibly non-unit) length.
+fn bulb_cone(l: Light, disk: f32) -> f32 {
+  if (light_kind(l) != 2u || disk > 1. || l.v.w <= 0.) { return disk; }
+  let edge = l.v.w * inverseSqrt(max(dot(l.v.xyz, l.v.xyz), 1e-20));
+  // Include the rim even when a dot product rounds up by a few ulps.
+  return min(disk, max(0., 1. - edge) + 1e-6);
+}
+
 fn light_pdf(l: Light, ro: vec3f, rd: vec3f, t: f32) -> f32 {
   let kind = light_kind(l);
   if (kind == 0u) {
     let cl = max(dot(-rd, rect_normal(l)), 1e-4);
-    return t * t / (cl * abs(l.u.w));
+    var density = 1.;
+    if (glint.width > 0.) {
+      // Invert the panel basis, including shear, at the actual ray hit.
+      let d = (ro - l.pos.xyz) + rd * t;
+      let normal = rect_normal(l);
+      let xy = vec2f(dot(d, cross(l.v.xyz, normal)), dot(d, cross(normal, l.u.xyz)))
+             * (4. / abs(l.u.w));
+      density = glint_panel(l, ro, xy, false).z;
+    } else if (mode() != 1u && mode() != 2u) {
+      let r = box_radius(l, ro + rd * t);
+      density = box_density(r * r);
+    }
+    return density * t * t / (cl * abs(l.u.w));
   }
   if (kind == 3u) { return 1.0 / (2.0 * PI * one_minus_cos(1.0 - l.u.x * l.u.x)); }
   let d = l.pos.xyz - ro;
-  let s2 = min(l.u.x * l.u.x / max(dot(d, d), 1e-12), 1.0);
-  return 1.0 / (2.0 * PI * one_minus_cos(s2));
+  return 1.0 / (2.0 * PI * bulb_cone(l, sphere_cone(l.u.x, dot(d, d))));
 }
 
 struct LightSample { dir: vec3f, dist: f32, radiance: vec3f, pdf: f32 }
 
 fn cone_dir(axis: vec3f, omc: f32, u: vec2f) -> vec3f {
-  let c = 1.0 - u.x * omc;
-  let s = sqrt(max(0.0, 1.0 - c * c));
+  let delta = u.x * omc;
+  let c = 1.0 - delta;
+  let s = sqrt(max(0.0, delta * (2.0 - delta)));
   let phi = 2.0 * PI * u.y;
   return basis(axis) * vec3f(s * cos(phi), s * sin(phi), c);
 }
 
 fn sample_light(l: Light, p: vec3f) -> LightSample {
+  return sample_light_uv(l, p, rnd2());
+}
+
+fn sample_light_uv(l: Light, p: vec3f, u: vec2f) -> LightSample {
   let kind = light_kind(l);
-  let u = rnd2();
   if (kind == 0u) {
-    let q = l.pos.xyz + l.u.xyz * (u.x * 2.0 - 1.0) + l.v.xyz * (u.y * 2.0 - 1.0);
+    var uv: vec4f;
+    if (primary_lighting && glint.width > 0.) {
+      uv = glint_panel(l, p, u, true);
+    } else {
+      uv = box_sample(u);
+    }
+    let q = l.pos.xyz + l.u.xyz * uv.x + l.v.xyz * uv.y;
     let d = q - p;
     let dist2 = dot(d, d);
     let dist = sqrt(dist2);
     let dir = d / dist;
     let cl = dot(-dir, rect_normal(l));
     if (cl <= 0.0) { return LightSample(dir, dist, vec3f(0.0), 0.0); }
-    return LightSample(dir, dist, light_emit(l, q, dir), dist2 / (cl * abs(l.u.w)));
+    return LightSample(dir, dist, l.radiance.xyz * uv.w, uv.z * dist2 / (cl * abs(l.u.w)));
   }
   if (kind == 3u) {
     let omc = one_minus_cos(1.0 - l.u.x * l.u.x);
@@ -809,16 +2042,18 @@ fn sample_light(l: Light, p: vec3f) -> LightSample {
   }
   let d = l.pos.xyz - p;
   let dist2 = dot(d, d);
-  let s2 = min(l.u.x * l.u.x / max(dist2, 1e-12), 1.0);
-  let omc = one_minus_cos(s2);
-  let dir = cone_dir(d * inverseSqrt(dist2), omc, u);
+  let disk = sphere_cone(l.u.x, dist2);
+  let omc = bulb_cone(l, disk);
+  var axis = vec3f(0., 1., 0.);
+  if (omc < disk) { axis = normalize(l.v.xyz); }
+  else if (disk < 2.) { axis = d * inverseSqrt(max(dist2, 1e-20)); }
+  let dir = cone_dir(axis, omc, u);
   let t = sphere_t(p, dir, l.pos.xyz, l.u.x);
+  // A beam sample can miss the actual bulb. Such a direction carries no
+  // energy, even if it lies completely inside the spotlight's spread.
+  if (omc < disk && t >= BIG) { return LightSample(dir, BIG, vec3f(0.), 0.); }
   let dist = select(sqrt(dist2), t, t < BIG);
-  // Preserve editable point/spot falloff and finite range. Sampling a sphere
-  // already contributes inverse-square attenuation; correct only the exponent.
-  var attenuation = pow(max(sqrt(dist2), 0.01), 2.0 - l.u.z);
-  if (l.u.y > 0.0) { attenuation *= pow(clamp(1.0 - pow(sqrt(dist2) / l.u.y, 4.0), 0.0, 1.0), 2.0); }
-  return LightSample(dir, dist, light_emit(l, p + dir * dist, dir) * attenuation, 1.0 / (2.0 * PI * omc));
+  return LightSample(dir, dist, incident_light(l, p, dir, dist), 1.0 / (2.0 * PI * omc));
 }
 
 // ── Microfacet BSDF ─────────────────────────────────────
@@ -852,11 +2087,22 @@ fn fresnel_dielectric(cosi: f32, eta: f32) -> f32 {
   return 0.5 * (rs * rs + rp * rp);
 }
 
-fn basis(n: vec3f) -> mat3x3f {
-  let s = select(-1.0, 1.0, n.z >= 0.0);
-  let a = -1.0 / (s + n.z);
-  let b = n.x * n.y * a;
-  return mat3x3f(vec3f(1.0 + s * n.x * n.x * a, s * b, -s * n.x), vec3f(b, s + n.y * n.y * a, -n.y), n);
+
+// Reflection has a common direction for all three wavelengths. Sampling
+// with the mean Fresnel probability allows one ray to carry the whole
+// reflected spectrum. Only transmission needs a wavelength-specific ray.
+fn glass_spectrum(ior: f32, dispersion: f32, cos_h: f32, front: bool) -> vec3f {
+  let indices = ior + vec3f(-1., 0., 1.) * (dispersion * 0.04);
+  let ratios = select(1. / indices, indices, front);
+  return vec3f(fresnel_dielectric(cos_h, ratios.x),
+               fresnel_dielectric(cos_h, ratios.y),
+               fresnel_dielectric(cos_h, ratios.z));
+}
+
+fn transmitted_band(reflectance: vec3f, probability: f32, band: i32) -> vec3f {
+  var weight = vec3f(0.);
+  weight[band] = 3. * (1. - reflectance[band]) / (1. - probability);
+  return weight;
 }
 
 // Visible-normal sampling (spherical caps), local frame z = normal.
@@ -871,22 +2117,253 @@ fn sample_vndf(v: vec3f, a: f32, u: vec2f) -> vec3f {
 
 fn spec_pdf(nv: f32, nh: f32, a: f32) -> f32 { return smith_g1(nv, a) * ggx_d(nh, a) / (4.0 * nv); }
 
-// Base-layer Fresnel: metal tints it (Schlick from the base color); a
-// dielectric's specular weight scales all of it, so specular 0 means no
-// reflection at any angle (OpenPBR).
-fn fresnel_base(m: Material, c: f32) -> vec3f {
-  return mix(min(m.maps.xyz * (m.extra.y*fresnel_dielectric(c,max(m.extra.x,1e-4))),vec3f(1.)), schlick(m.base.xyz, c), m.base.w);
+// Transmission replaces dielectric material only. Normalize the metal
+// share within the remaining reflective lobe before multiplying by its
+// area. Multiplying the original blend by that area dims the metal twice.
+fn opaque_metallic(m: Material) -> f32 {
+  if (opaque_native || !spec_on(131072u)) { return m.base.w; }
+  let area = 1. - m.spec.w * (1. - m.base.w);
+  return m.base.w / max(area, 1e-8);
 }
-fn fresnel_dielectric_base(m: Material, c: f32) -> f32 { return min(1.,max(m.maps.x,max(m.maps.y,m.maps.z))*m.extra.y*fresnel_dielectric(c,max(m.extra.x,1e-4))); }
+// Cycles Principled BSDF adjusts the dielectric IOR from Specular IOR Level
+// (m.extra.y = 2 * level), preserving full grazing Fresnel (F90 = 1) for any
+// positive specular weight while keeping specular = 0 strictly reflection-free.
+fn dielectric_spec_eta(m: Material) -> f32 {
+  let ior = max(m.extra.x, 1e-4);
+  if (m.extra.y == 1.0) { return ior; }
+  if (m.extra.y <= 0.0) { return 1.0; }
+  let r = (1.0 - ior) / (1.0 + ior);
+  let f0 = min(m.extra.y * r * r, 0.9999);
+  let s = sqrt(f0);
+  let eta = (1.0 + s) / max(1.0 - s, 1e-4);
+  return select(eta, 1.0 / eta, ior < 1.0);
+}
+// Base-layer Fresnel: metal tints it (Schlick from the base color); a
+// dielectric's specular weight adjusts its effective IOR (Cycles Principled).
+fn fresnel_base(m: Material, c: f32) -> vec3f {
+  return mix(min(m.maps.xyz * fresnel_dielectric(c, dielectric_spec_eta(m)), vec3f(1.)), schlick(m.base.xyz, c), opaque_metallic(m));
+}
+fn fresnel_dielectric_base(m: Material, c: f32) -> f32 { return min(1., max(m.maps.x, max(m.maps.y, m.maps.z)) * fresnel_dielectric(c, dielectric_spec_eta(m))); }
 
-struct Lobes { coat: f32, spec: f32, diff: f32, trans: f32 }
+// Shader-local flag, set only after texture sampling. Avoid carrying
+// another vector through the portable traversal and secondary queries.
+const NATIVE_FIBER = 256u;
 
-fn thin_leaf(m:Material)->bool {return m.policy.w==4. || m.policy.w==5.;}
+// Inverse transform (scale, shear), weighted reflectance, surface share.
+fn fabric_fit(m:Material) -> vec4f {
+  if (!cap_on(2048u) || (u32(m.policy.y) & NATIVE_FIBER) == 0u) { return vec4f(0.); }
+  return vec4f(shading.sheen.xyz, (1. - m.base.w) * (1. - m.spec.w));
+}
+fn fabric_tint(m:Material) -> vec3f {
+  return select(shading.sheen.xyz,vec3f(1.), (u32(m.policy.y) & NATIVE_FIBER) != 0u);
+}
+
+struct Lobes { coat: f32, spec: f32, diff: f32, trans: f32, fiber: f32 }
+
+fn thin_leaf(m:Material)->bool {return spec_on(8388608u) && (m.policy.w==4. || m.policy.w==5.);}
+fn is_hair(m:Material)->bool {return cap_on(32u) && spec2_on(1u) && m.policy.w==7.;}
+fn hair_tangent(n: vec3f) -> vec3f {
+  var t = shading.tangent;
+  t = t - n * dot(n, t);
+  if (dot(t, t) > 1e-8) { return normalize(t); }
+  let up = select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(n.y) > 0.9);
+  return normalize(cross(n, up));
+}
+// Scaled modified Bessel function I0(x) * exp(-x), overflow-free for all x >= 0.
+fn hair_i0_scaled(x: f32) -> f32 {
+  let ax = abs(x);
+  if (ax < 3.75) {
+    let t = (ax / 3.75) * (ax / 3.75);
+    let i0 = 1.0 + t * (3.5156229 + t * (3.0899424 + t * (1.2067492
+           + t * (0.2659732 + t * (0.0360768 + t * 0.0045813)))));
+    return i0 * exp(-ax);
+  }
+  let inv = 3.75 / ax;
+  let poly = 0.39894228 + inv * (0.01328592 + inv * (0.00225319
+           + inv * (-0.00157565 + inv * (0.00916281 + inv * (-0.02057706
+           + inv * (0.02635537 + inv * (-0.01647633 + inv * 0.00392377)))))));
+  return poly * inverseSqrt(ax);
+}
+fn hair_mp(sin_ti: f32, cos_ti: f32, sin_to: f32, cos_to: f32, v: f32) -> f32 {
+  let a = cos_ti * cos_to / v;
+  let expo = (cos_ti * cos_to - sin_ti * sin_to - 1.0) / v;
+  let denom = v * max(1.0 - exp(-2.0 / v), 1e-6);
+  return hair_i0_scaled(a) * exp(min(expo, 0.0)) / denom;
+}
+fn hair_logistic_cdf(x: f32, s: f32) -> f32 {
+  return 1.0 / (1.0 + exp(-clamp(x / s, -30.0, 30.0)));
+}
+fn hair_wrap_pi(phi_in: f32) -> f32 {
+  var p = phi_in;
+  p = p - (2.0 * PI) * floor((p + PI) / (2.0 * PI));
+  return p;
+}
+fn hair_np(dphi: f32, s: f32) -> f32 {
+  let x = abs(hair_wrap_pi(dphi)) / s;
+  let e = exp(-min(x, 30.0));
+  let pdf = e / (s * (1.0 + e) * (1.0 + e));
+  let norm = max(hair_logistic_cdf(PI, s) - hair_logistic_cdf(-PI, s), 1e-6);
+  return pdf / norm;
+}
+fn hair_sigma_a(base_color: vec3f, beta_n: f32) -> vec3f {
+  let b = beta_n;
+  let denom = 5.969 - 0.215 * b + 2.532 * b * b - 10.73 * b * b * b
+            + 5.574 * b * b * b * b + 0.245 * b * b * b * b * b;
+  let ln_c = log(clamp(base_color, vec3f(1e-4), vec3f(0.9999))) / denom;
+  return ln_c * ln_c;
+}
+fn hair_tilt_sin_cos(sin_t: f32, cos_t: f32, alpha: f32) -> vec2f {
+  let sa = sin(alpha);
+  let ca = cos(alpha);
+  let s_out = clamp(sin_t * ca + cos_t * sa, -0.9999, 0.9999);
+  return vec2f(s_out, sqrt(max(1.0 - s_out * s_out, 1e-6)));
+}
+// Chiang et al. 2016 Principled Hair BSDF (R, TT, TRT, TRRT+) matching
+// Cycles' bsdf_principled_hair_chiang.h with exact MIS reciprocity.
+fn eval_hair_pdf(m: Material, n: vec3f, v: vec3f, l: vec3f) -> ReflectionPdf {
+  let u_dir = hair_tangent(n);
+  let b_dir = cross(n, u_dir);
+  let sin_to = clamp(dot(v, u_dir), -0.9999, 0.9999);
+  let cos_to = sqrt(max(1.0 - sin_to * sin_to, 1e-6));
+  let sin_ti = clamp(dot(l, u_dir), -0.9999, 0.9999);
+  let cos_ti = sqrt(max(1.0 - sin_ti * sin_ti, 1e-6));
+  let vo_p = vec2f(dot(v, n), dot(v, b_dir));
+  let li_p = vec2f(dot(l, n), dot(l, b_dir));
+  let phi_o = select(0.0, atan2(vo_p.y, vo_p.x), dot(vo_p, vo_p) > 1e-10);
+  let phi_i = select(0.0, atan2(li_p.y, li_p.x), dot(li_p, li_p) > 1e-10);
+  let phi = hair_wrap_pi(phi_i - phi_o);
+  let beta_m = clamp(m.spec.x, 0.05, 1.0);
+  let beta_n = clamp(select(m.spec.x, m.spec.z, m.spec.y > 0.0), 0.05, 1.0);
+  let ior = max(m.extra.x, 1.1);
+  let sigma_a = hair_sigma_a(m.base.xyz, beta_n);
+  let bm2 = beta_m * beta_m;
+  let bm4 = bm2 * bm2;
+  let bm20 = bm4 * bm4 * bm4 * bm4 * bm4;
+  let vr_sqrt = 0.726 * beta_m + 0.812 * bm2 + 3.7 * bm20;
+  let v0 = max(vr_sqrt * vr_sqrt, 0.002);
+  let v1 = max(0.25 * v0, 0.002);
+  let v2 = max(4.0 * v0, 0.004);
+  let bn2 = beta_n * beta_n;
+  let bn4 = bn2 * bn2;
+  let bn22 = bn4 * bn4 * bn4 * bn4 * bn4 * bn2;
+  let s = max(sqrt(PI / 8.0) * (0.265 * beta_n + 1.194 * bn2 + 5.372 * bn22), 0.015);
+  let alpha = 2.0 * PI / 180.0;
+  let t0 = hair_tilt_sin_cos(sin_to, cos_to, 2.0 * alpha);
+  let t1 = hair_tilt_sin_cos(sin_to, cos_to, -alpha);
+  let t2 = hair_tilt_sin_cos(sin_to, cos_to, -4.0 * alpha);
+  let m0 = hair_mp(sin_ti, cos_ti, t0.x, t0.y, v0);
+  let m1 = hair_mp(sin_ti, cos_ti, t1.x, t1.y, v1);
+  let m2 = hair_mp(sin_ti, cos_ti, t2.x, t2.y, v2);
+  let m3 = hair_mp(sin_ti, cos_ti, sin_to, cos_to, v2);
+  let sin_tt = sin_to / ior;
+  let cos_tt = sqrt(max(1.0 - sin_tt * sin_tt, 1e-4));
+  let eta_p = sqrt(max(ior * ior - sin_to * sin_to, 1e-4)) / max(cos_to, 1e-4);
+  // Match Cycles Principled Hair on mesh geometry: compute fibre offset h
+  // directly from the local surface normal/tangent/view frame (sin(gamma_o)).
+  let h = clamp(select(0.0, vo_p.y / sqrt(max(dot(vo_p, vo_p), 1e-10)), dot(vo_p, vo_p) > 1e-10), -0.999, 0.999);
+  let gamma_o = asin(h);
+  let gamma_t = asin(clamp(h / eta_p, -0.999, 0.999));
+  let fr = fresnel_dielectric(cos_to * cos(gamma_o), ior);
+  let tr = exp(-sigma_a * (2.0 * cos(gamma_t) / cos_tt));
+  let a0 = vec3f(fr);
+  let a1 = (1.0 - fr) * (1.0 - fr) * tr;
+  let a2 = a1 * fr * tr;
+  let a3 = a2 * fr * tr / max(vec3f(1.0) - fr * tr, vec3f(1e-4));
+  let n0 = hair_np(phi - (-2.0 * gamma_o), s);
+  let n1 = hair_np(phi - (2.0 * gamma_t - 2.0 * gamma_o + PI), s);
+  let n2 = hair_np(phi - (4.0 * gamma_t - 2.0 * gamma_o + 2.0 * PI), s);
+  let n3 = 1.0 / (2.0 * PI);
+  let total = a0 * (m0 * n0) + a1 * (m1 * n1) + a2 * (m2 * n2) + a3 * (m3 * n3);
+  let l0 = dot(a0, vec3f(0.2126, 0.7152, 0.0722));
+  let l1 = dot(a1, vec3f(0.2126, 0.7152, 0.0722));
+  let l2 = dot(a2, vec3f(0.2126, 0.7152, 0.0722));
+  let l3 = dot(a3, vec3f(0.2126, 0.7152, 0.0722));
+  let lsum = max(l0 + l1 + l2 + l3, 1e-6);
+  let pdf_acc = (l0 * m0 * n0 + l1 * m1 * n1 + l2 * m2 * n2 + l3 * m3 * n3) / lsum;
+  return ReflectionPdf(total, total, pdf_acc);
+}
+fn sample_hair_dir(m: Material, n: vec3f, v: vec3f, u1: vec2f, u2: vec2f) -> vec3f {
+  let u_dir = hair_tangent(n);
+  let b_dir = cross(n, u_dir);
+  let sin_to = clamp(dot(v, u_dir), -0.9999, 0.9999);
+  let cos_to = sqrt(max(1.0 - sin_to * sin_to, 1e-6));
+  let vo_p = vec2f(dot(v, n), dot(v, b_dir));
+  let phi_o = select(0.0, atan2(vo_p.y, vo_p.x), dot(vo_p, vo_p) > 1e-10);
+  let beta_m = clamp(m.spec.x, 0.05, 1.0);
+  let beta_n = clamp(select(m.spec.x, m.spec.z, m.spec.y > 0.0), 0.05, 1.0);
+  let ior = max(m.extra.x, 1.1);
+  let sigma_a = hair_sigma_a(m.base.xyz, beta_n);
+  let bm2 = beta_m * beta_m;
+  let bm4 = bm2 * bm2;
+  let bm20 = bm4 * bm4 * bm4 * bm4 * bm4;
+  let vr_sqrt = 0.726 * beta_m + 0.812 * bm2 + 3.7 * bm20;
+  let v0 = max(vr_sqrt * vr_sqrt, 0.002);
+  let v1 = max(0.25 * v0, 0.002);
+  let v2 = max(4.0 * v0, 0.004);
+  let bn2 = beta_n * beta_n;
+  let bn4 = bn2 * bn2;
+  let bn22 = bn4 * bn4 * bn4 * bn4 * bn4 * bn2;
+  let s = max(sqrt(PI / 8.0) * (0.265 * beta_n + 1.194 * bn2 + 5.372 * bn22), 0.015);
+  let alpha = 2.0 * PI / 180.0;
+  let h = clamp(select(0.0, vo_p.y / sqrt(max(dot(vo_p, vo_p), 1e-10)), dot(vo_p, vo_p) > 1e-10), -0.999, 0.999);
+  let gamma_o = asin(h);
+  let sin_tt = sin_to / ior;
+  let cos_tt = sqrt(max(1.0 - sin_tt * sin_tt, 1e-4));
+  let eta_p = sqrt(max(ior * ior - sin_to * sin_to, 1e-4)) / max(cos_to, 1e-4);
+  let gamma_t = asin(clamp(h / eta_p, -0.999, 0.999));
+  let fr = fresnel_dielectric(cos_to * cos(gamma_o), ior);
+  let tr = exp(-sigma_a * (2.0 * cos(gamma_t) / cos_tt));
+  let l0 = fr;
+  let a1 = (1.0 - fr) * (1.0 - fr) * tr;
+  let a2 = a1 * fr * tr;
+  let a3 = a2 * fr * tr / max(vec3f(1.0) - fr * tr, vec3f(1e-4));
+  let l1 = dot(a1, vec3f(0.2126, 0.7152, 0.0722));
+  let l2 = dot(a2, vec3f(0.2126, 0.7152, 0.0722));
+  let l3 = dot(a3, vec3f(0.2126, 0.7152, 0.0722));
+  let lsum = max(l0 + l1 + l2 + l3, 1e-6);
+  let pick = rnd() * lsum;
+  var vl = v0;
+  var st = hair_tilt_sin_cos(sin_to, cos_to, 2.0 * alpha);
+  var phi_center = -2.0 * gamma_o;
+  var uniform_phi = false;
+  if (pick < l0) {
+    vl = v0;
+  } else if (pick < l0 + l1) {
+    vl = v1;
+    st = hair_tilt_sin_cos(sin_to, cos_to, -alpha);
+    phi_center = 2.0 * gamma_t - 2.0 * gamma_o + PI;
+  } else if (pick < l0 + l1 + l2) {
+    vl = v2;
+    st = hair_tilt_sin_cos(sin_to, cos_to, -4.0 * alpha);
+    phi_center = 4.0 * gamma_t - 2.0 * gamma_o + 2.0 * PI;
+  } else {
+    vl = v2;
+    st = vec2f(sin_to, cos_to);
+    uniform_phi = true;
+  }
+  let u_lon = max(u1.x, 1e-6);
+  let cos_th = 1.0 + vl * log(u_lon + (1.0 - u_lon) * exp(-2.0 / vl));
+  let sin_th = sqrt(max(1.0 - cos_th * cos_th, 0.0));
+  let sin_ti = clamp(-cos_th * st.x + sin_th * cos(2.0 * PI * u1.y) * st.y, -0.9999, 0.9999);
+  let cos_ti = sqrt(max(1.0 - sin_ti * sin_ti, 1e-6));
+  var phi_i: f32;
+  if (uniform_phi) {
+    phi_i = phi_o + (2.0 * u2.y - 1.0) * PI;
+  } else {
+    let cdf_min = hair_logistic_cdf(-PI, s);
+    let cdf_max = hair_logistic_cdf(PI, s);
+    let ut = mix(cdf_min, cdf_max, clamp(u2.y, 1e-5, 1.0 - 1e-5));
+    let dphi = -s * log(max(1.0 / ut - 1.0, 1e-7));
+    phi_i = phi_o + phi_center + dphi;
+  }
+  return normalize(u_dir * sin_ti + (n * cos(phi_i) + b_dir * sin(phi_i)) * cos_ti);
+}
 fn lobe_probs(m: Material, nv: f32, coat_nv:f32) -> Lobes {
-  if(thin_leaf(m)){return Lobes(0.,0.,0.65,0.35);}
+  if(thin_leaf(m)){return Lobes(0.,0.,0.65,0.35,0.);}
+  if(is_hair(m)){return Lobes(0.,1.,0.,0.,0.);}
   let metallic = m.base.w;
   let tr = m.spec.w * (1.0 - metallic);
-  let fc = m.spec.y * fresnel_dielectric(coat_nv, 1.5);
+  let fc = select(0.0, m.spec.y * fresnel_dielectric(coat_nv, 1.5), spec_on(134217728u));
   let fs = fresnel_base(m, nv);
   let under = 1.0 - fc;
   // A narrow coat above a rough base sees a much spikier incident signal.
@@ -894,10 +2371,37 @@ fn lobe_probs(m: Material, nv: f32, coat_nv:f32) -> Lobes {
   // retain the actual Fresnel weights, so this changes variance, not energy.
   let sharp_coat=smoothstep(0.05,0.3,m.spec.x-m.spec.z);
   let coat_sample=mix(fc,sqrt(max(fc,0.)),sharp_coat);
-  var w = Lobes(coat_sample, under * (1.0 - tr) * max(dot(fs, vec3f(0.333)), 0.04), under * (1.0 - metallic) * (1.0 - tr) * dot(m.base.xyz, vec3f(0.333)) * (1.0 - fs.x), under * tr);
-  let s = w.coat + w.spec + w.diff + w.trans;
-  if (s <= 0.0) { return Lobes(0.0, 1.0, 0.0, 0.0); }
-  return Lobes(w.coat / s, w.spec / s, w.diff / s, w.trans / s);
+  // A matte base has no glossy continuation. Giving it the usual
+  // minimum sampling probability mislabels diffuse paths as specular,
+  // allowing them to collect caustics already supplied by the photon map.
+  let has_spec = metallic > 0. || m.extra.y > 0. || m.layers.y > 0.;
+  let spec = select(0., max(dot(fs, vec3f(0.333)), 0.04), has_spec);
+  var w = Lobes(coat_sample, under * (1.0 - tr) * spec,
+                under * (1.0 - metallic) * (1.0 - m.spec.w) * dot(m.base.xyz, vec3f(0.333)) * (1.0 - fs.x),
+                under * tr, 0.);
+  // A rough dielectric lobe is almost as wide as the hemisphere, yet many of
+  // its visible-normal samples reflect into the surface and return black.
+  // Cosine samples cover the same light without that loss. Both evaluation
+  // and the mixture PDF stay exact. Keep the glossy samples near grazing,
+  // where the lobe narrows, and wherever the diffuse branch does not
+  // evaluate the whole surface.
+  if (m.spec.x > 0.4 && m.spec.w <= 0. && m.emit.w <= 0. && m.extra.w == 0. &&
+      sampling_lobes.x > 0. && !gi_active()) {
+    let moved = w.spec * smoothstep(0.4, 0.7, m.spec.x) * smoothstep(0.1, 0.35, nv) *
+                saturate(1. - 4. * metallic);
+    w.spec -= moved;
+    w.diff += moved;
+  }
+  let fit = fabric_fit(m);
+  // Sample even on a black base, where the diffuse probability is zero.
+  if (fit.z > 0.) {
+    w.fiber = under * fit.z;
+    w.spec *= 1. - fit.z;
+    w.diff *= 1. - fit.z;
+  }
+  let s = w.coat + w.spec + w.diff + w.trans + w.fiber;
+  if (s <= 0.0) { return Lobes(0.0, 1.0, 0.0, 0.0, 0.0); }
+  return Lobes(w.coat / s, w.spec / s, w.diff / s, w.trans / s, w.fiber / s);
 }
 
 // BEGIN GGX ENERGY LUT (generate_energy_lut.py, 16x16, 65536 samples/cell)
@@ -941,11 +2445,7 @@ const GGX_FRESNEL_B = array<f32,256>(
 const GGX_FRESNEL_B_AVG = array<f32,16>(0.0476190, 0.0467935, 0.0457278, 0.0426717, 0.0378951, 0.0321600, 0.0263033, 0.0209327, 0.0163528, 0.0126337, 0.0097099, 0.0074579, 0.0057439, 0.0044465, 0.0034654, 0.0027218);
 // END GGX ENERGY LUT
 
-// Kulla-Conty isotropic conductor compensation. E is the directional albedo
-// of this exact single-scatter correlated-Smith GGX with Fresnel=1. The extra
-// reciprocal lobe restores missing inter-microfacet reflections. Colored Favg
-// accounts for absorption between those reflections. Film/anisotropy require
-// their own energy integrals and deliberately retain the original model.
+// Isotropic single-scatter directional albedo for correlated Smith GGX.
 fn ggx_energy(roughness:f32, cosine:f32)->f32 {
   let q=clamp(vec2f(cosine,roughness),vec2f(0.),vec2f(1.))*15.;
   let p=vec2u(floor(q));let hi=min(p+vec2u(1u),vec2u(15u));let f=fract(q);
@@ -956,109 +2456,366 @@ fn ggx_energy(roughness:f32, cosine:f32)->f32 {
 // specular layer. The evaluated specular BSDF itself uses exact dielectric
 // Fresnel. This removes smooth-surface Fresnel attenuation from rough diffuse
 // layers, where it incorrectly absorbs energy at every wall bounce.
+fn fresnel_dielectric_normal(eta: f32) -> f32 {
+  let r = (1.0 - eta) / (1.0 + eta);
+  return r * r;
+}
+fn fresnel_dielectric_f0(m: Material) -> f32 {
+  return min(1., max(m.maps.x, max(m.maps.y, m.maps.z)) * m.extra.y * fresnel_dielectric_normal(max(m.extra.x, 1e-4)));
+}
+fn dielectric_layer_albedo_slope(roughness: f32, f0: f32, slope: f32, cosine: f32) -> f32 {
+  let q = clamp(vec2f(cosine, roughness), vec2f(0.), vec2f(1.)) * 15.;
+  let p = vec2u(floor(q));
+  let hi = min(p + vec2u(1u), vec2u(15u));
+  let f = fract(q);
+  let r0 = p.y * 16u;
+  let r1 = hi.y * 16u;
+  let i00 = r0 + p.x;
+  let i10 = r0 + hi.x;
+  let i01 = r1 + p.x;
+  let i11 = r1 + hi.x;
+  let e = mix(mix(GGX_ENERGY[i00], GGX_ENERGY[i10], f.x), mix(GGX_ENERGY[i01], GGX_ENERGY[i11], f.x), f.y);
+  let b = mix(mix(GGX_FRESNEL_B[i00], GGX_FRESNEL_B[i10], f.x), mix(GGX_FRESNEL_B[i01], GGX_FRESNEL_B[i11], f.x), f.y);
+  return clamp(f0 * e + slope * b, 0., 0.999);
+}
+fn dielectric_layer_slope(m: Material, f0: f32) -> f32 {
+  if (m.extra.y <= 0.) { return 0.; }
+  return max((fresnel_dielectric_base(m, 1. / 3.) - f0) * 7.59375, 0.);
+}
 fn dielectric_layer_albedo(m:Material,cosine:f32)->f32 {
-  let q=clamp(vec2f(cosine,m.spec.x),vec2f(0.),vec2f(1.))*15.;
-  let p=vec2u(floor(q));let hi=min(p+vec2u(1u),vec2u(15u));let f=fract(q);
-  let b=mix(mix(GGX_FRESNEL_B[p.y*16u+p.x],GGX_FRESNEL_B[p.y*16u+hi.x],f.x),
-            mix(GGX_FRESNEL_B[hi.y*16u+p.x],GGX_FRESNEL_B[hi.y*16u+hi.x],f.x),f.y);
-  let f0=fresnel_dielectric_base(m,1.);
-  return clamp(f0*ggx_energy(m.spec.x,cosine)+(m.extra.y-f0)*b,0.,0.999);
+  let f0 = fresnel_dielectric_f0(m);
+  return dielectric_layer_albedo_slope(m.spec.x, f0, dielectric_layer_slope(m, f0), cosine);
 }
-fn diffuse_layer_weight(m:Material,nv:f32,nl:f32)->f32 {
-  if(m.extra.w!=0. || m.layers.y>0.){return (1.-fresnel_dielectric_base(m,nv))*(1.-fresnel_dielectric_base(m,nl));}
-  let q=clamp(m.spec.x,0.,1.)*15.;let index=u32(floor(q));let hi=min(index+1u,15u);
-  let average=mix(GGX_ENERGY_AVG[index],GGX_ENERGY_AVG[hi],fract(q));
-  let b=mix(GGX_FRESNEL_B_AVG[index],GGX_FRESNEL_B_AVG[hi],fract(q));
-  let f0=fresnel_dielectric_base(m,1.);
-  let reflected=clamp(f0*average+(m.extra.y-f0)*b,0.,0.999);
-  // Reciprocal layered-diffuse normalization returns internally reflected
-  // energy instead of losing both entry and exit Fresnel factors forever.
-  return (1.-dielectric_layer_albedo(m,nv))*(1.-dielectric_layer_albedo(m,nl))/(1.-reflected);
+fn coat_layer_albedo(roughness: f32, cosine: f32) -> f32 {
+  let f0 = 0.04;
+  let slope = (fresnel_dielectric(1. / 3., 1.5) - f0) * 7.59375;
+  return dielectric_layer_albedo_slope(roughness, f0, slope, cosine);
 }
-fn ggx_multiscatter(m:Material,nv:f32,nl:f32)->vec3f {
-  if(m.base.w<=0. || m.layers.y>0.){return vec3f(0.);}
-  var rough=m.spec.x;
-  if(m.extra.w!=0.){let ax=aniso_alpha(rough*rough,m.extra.w);rough=sqrt(sqrt(ax.x*ax.y));}
-  let q=clamp(rough,0.,1.)*15.;let index=u32(floor(q));
-  let average=mix(GGX_ENERGY_AVG[index],GGX_ENERGY_AVG[min(index+1u,15u)],fract(q));
+fn isotropic_diffuse_weight(m:Material,nv:f32,nl:f32)->f32 {
+  let f0=fresnel_dielectric_f0(m);
+  let slope=dielectric_layer_slope(m,f0);
+  if(m.layers.y>0.){
+    // Match Cycles Principled BSDF view-side layering weight for thin-film dielectric.
+    let tf = thin_film(m, nv);
+    let film_albedo = clamp(dot(tf, vec3f(1. / 3.)) * ggx_energy(m.spec.x, nv), 0., 0.999);
+    return 1. - film_albedo;
+  }
+  // Match Cycles Principled BSDF (svm/closure.h:470 / closure_layering_weight):
+  // attenuate the diffuse substrate by the view-side specular directional albedo only.
+  return 1. - dielectric_layer_albedo_slope(m.spec.x, f0, slope, nv);
+}
+
+// BEGIN ANISO LOSS (generate_aniso_energy.py, 65536 samples/direction)
+const ANISO_LOSS = array<mat4x4f,66>(
+  mat4x4f(0.00001294, 0.00641020, 0.09223993, 0.23410882, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 3.76414923, 1.00000000, 0.00000000, 0.00000000, 0.00000000),
+  mat4x4f(0.00001294, 0.00641020, 0.09223993, 0.23410882, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 3.76414923, 1.00000000, 0.00000000, 0.00000000, 0.00000000),
+  mat4x4f(0.00001294, 0.00641020, 0.09223993, 0.23410882, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 3.76414923, 1.00000000, 0.00000000, 0.00000000, 0.00000000),
+  mat4x4f(0.00001294, 0.00641020, 0.09223993, 0.23410882, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 3.76414923, 1.00000000, 0.00000000, 0.00000000, 0.00000000),
+  mat4x4f(0.00001294, 0.00641020, 0.09223993, 0.23410882, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 3.76414923, 1.00000000, 0.00000000, 0.00000000, 0.00000000),
+  mat4x4f(0.00001294, 0.00641020, 0.09223993, 0.23410882, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 3.76414923, 1.00000000, 0.00000000, 0.00000000, 0.00000000),
+  mat4x4f(0.00001286, 0.00642476, 0.09227745, 0.23403383, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00010703, 2.52483823, 1.00000000, 0.00000000, 0.00000000, 0.00000000),
+  mat4x4f(0.00001299, 0.00642340, 0.09234043, 0.23394929, -0.00000002, -0.00000234, -0.00010125, 0.00005033, -0.00000158, 0.00005499, 0.00012264, 2.49499596, 1.00047524, -0.00155508, -0.00000225, 0.00000000),
+  mat4x4f(0.00001292, 0.00643544, 0.09232492, 0.23407249, -0.00000001, -0.00000695, -0.00014076, 0.00002827, -0.00000109, 0.00004351, 0.00012255, 2.41933427, 1.00094800, -0.00336497, -0.00003077, -0.00000014),
+  mat4x4f(0.00001292, 0.00644390, 0.09234871, 0.23411750, 0.00000004, -0.00001435, -0.00014628, -0.00004863, -0.00000050, 0.00002861, 0.00014188, 2.32229691, 1.00080404, -0.00302254, -0.00008000, -0.00000103),
+  mat4x4f(0.00001299, 0.00644881, 0.09240650, 0.23408004, 0.00000010, -0.00002393, -0.00013498, -0.00015937, -0.00000008, 0.00001796, 0.00018373, 2.22582468, 1.00029734, -0.00114490, -0.00006196, -0.00000165),
+  mat4x4f(0.00001266, 0.00647878, 0.09230865, 0.23438589, 0.00000028, -0.00004031, -0.00006548, -0.00038227, -0.00000014, 0.00002110, 0.00018466, 2.14555965, 1.00038648, -0.00146680, -0.00012625, -0.00000544),
+  mat4x4f(0.00001148, 0.00670793, 0.09252456, 0.23407307, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00170256, 1.47923075, 1.00000000, 0.00000000, 0.00000000, 0.00000000),
+  mat4x4f(0.00001165, 0.00677120, 0.09300738, 0.23425331, -0.00000024, -0.00010586, -0.00069762, -0.00077107, 0.00000022, 0.00003921, 0.00179957, 1.45016429, 1.01063538, -0.03498267, -0.00142436, -0.00003056),
+  mat4x4f(0.00001152, 0.00688615, 0.09344835, 0.23461706, -0.00000023, -0.00020503, -0.00130576, -0.00161710, -0.00000079, 0.00009548, 0.00201747, 1.37652087, 1.01910241, -0.05905659, -0.01649289, -0.00261777),
+  mat4x4f(0.00001179, 0.00700155, 0.09409302, 0.23467344, -0.00000036, -0.00027745, -0.00190454, -0.00243406, -0.00000221, 0.00013642, 0.00240933, 1.28283290, 1.01362755, -0.03504227, -0.02095480, -0.02408074),
+  mat4x4f(0.00001206, 0.00713598, 0.09477137, 0.23462561, -0.00000055, -0.00034737, -0.00242599, -0.00320874, -0.00000212, 0.00012270, 0.00293740, 1.19134335, 1.00478493, -0.02434684, 0.03784600, -0.06055796),
+  mat4x4f(0.00001181, 0.00731599, 0.09529238, 0.23485444, -0.00000045, -0.00044303, -0.00286318, -0.00413950, -0.00000296, 0.00015135, 0.00359067, 1.11331278, 1.00094770, -0.01441994, 0.03415921, -0.02938410),
+  mat4x4f(0.00000984, 0.00770833, 0.09492948, 0.23010576, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00933447, 0.90615773, 1.00000000, 0.00000000, 0.00000000, 0.00000000),
+  mat4x4f(0.00001086, 0.00803888, 0.09693664, 0.23138418, -0.00000070, -0.00055035, -0.00290279, -0.00428099, -0.00000315, 0.00021202, 0.00983436, 0.87853817, 1.01060536, -0.03612323, -0.00182672, -0.00004510),
+  mat4x4f(0.00001297, 0.00845991, 0.09972303, 0.23126250, -0.00000118, -0.00104527, -0.00549414, -0.00857991, -0.00001002, 0.00060233, 0.01128820, 0.80806360, 1.01949034, -0.05898710, -0.02128552, -0.00451359),
+  mat4x4f(0.00001614, 0.00891931, 0.10320647, 0.22946146, -0.00000079, -0.00149471, -0.00754848, -0.01313907, -0.00001631, 0.00087804, 0.01375979, 0.71887430, 1.01395701, -0.03646690, -0.01003811, -0.04923313),
+  mat4x4f(0.00001931, 0.00944947, 0.10686953, 0.22702251, -0.00000046, -0.00189855, -0.00941393, -0.01766740, -0.00002172, 0.00105468, 0.01706067, 0.63347556, 1.00713442, -0.07190486, 0.16047106, -0.16575675),
+  mat4x4f(0.00002300, 0.01001788, 0.11068573, 0.22359331, -0.00000031, -0.00233387, -0.01110358, -0.02210155, -0.00002591, 0.00126512, 0.02126132, 0.56162957, 1.00213675, -0.04042001, 0.09434372, -0.06954483),
+  mat4x4f(0.00002060, 0.00942348, 0.10595937, 0.20605097, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.03230156, 0.53216127, 1.00000000, 0.00000000, 0.00000000, 0.00000000),
+  mat4x4f(0.00002372, 0.01041877, 0.11128635, 0.20954824, 0.00000023, -0.00178866, -0.00681351, -0.01446481, -0.00001424, 0.00079695, 0.03415176, 0.50557384, 1.00679758, -0.02435395, -0.00092557, -0.00001081),
+  mat4x4f(0.00003247, 0.01151260, 0.11968544, 0.20592331, 0.00000079, -0.00336312, -0.01277092, -0.02839615, -0.00004344, 0.00236331, 0.03957150, 0.43824171, 1.01394783, -0.04479548, -0.01363072, -0.00200941),
+  mat4x4f(0.00004523, 0.01267385, 0.13004631, 0.19652611, 0.00000160, -0.00468360, -0.01757689, -0.04147223, -0.00007193, 0.00367949, 0.04824951, 0.35587725, 1.01089296, -0.02791115, -0.01487171, -0.02822197),
+  mat4x4f(0.00006009, 0.01391351, 0.14141471, 0.18272864, 0.00000341, -0.00590355, -0.02141725, -0.05371580, -0.00010106, 0.00481392, 0.05985841, 0.27880511, 1.00538697, -0.04789204, 0.10306448, -0.11339261),
+  mat4x4f(0.00007647, 0.01522592, 0.15316581, 0.16560213, 0.00000375, -0.00708041, -0.02521149, -0.06426414, -0.00013483, 0.00620854, 0.07409485, 0.21689218, 1.00063603, -0.01204091, 0.02809834, -0.02069427),
+  mat4x4f(0.00006520, 0.01148752, 0.13526557, 0.13488652, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.08418757, 0.26659224, 1.00000000, 0.00000000, 0.00000000, 0.00000000),
+  mat4x4f(0.00007107, 0.01382613, 0.14533223, 0.14236481, 0.00000299, -0.00419634, -0.01218919, -0.03243753, -0.00004434, 0.00232476, 0.08871668, 0.24314433, 1.00363520, -0.01371523, -0.00021609, 0.00001119),
+  mat4x4f(0.00009137, 0.01630047, 0.16221559, 0.13193668, 0.00000272, -0.00762408, -0.02389122, -0.05975916, -0.00014183, 0.00715081, 0.10173609, 0.18551609, 1.00887485, -0.03058182, -0.00676839, -0.00024536),
+  mat4x4f(0.00012194, 0.01886625, 0.18329894, 0.10767876, -0.00000178, -0.01010806, -0.03462244, -0.07974892, -0.00024438, 0.01166804, 0.12181283, 0.11920031, 1.00786836, -0.02019560, -0.01560404, -0.01140172),
+  mat4x4f(0.00015664, 0.02166228, 0.20582814, 0.07510090, -0.00000975, -0.01199413, -0.04470294, -0.09212946, -0.00034469, 0.01570386, 0.14729333, 0.06281182, 1.00376322, -0.02693718, 0.05314496, -0.06618640),
+  mat4x4f(0.00019287, 0.02472923, 0.22838912, 0.03758380, -0.00002241, -0.01360808, -0.05505117, -0.09663140, -0.00045086, 0.02015180, 0.17691023, 0.02309583, 1.00023126, -0.00437893, 0.01021831, -0.00752483),
+  mat4x4f(0.00015157, 0.01465571, 0.18637974, 0.00599900, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.17547330, 0.08418786, 1.00000000, 0.00000000, 0.00000000, 0.00000000),
+  mat4x4f(0.00016459, 0.01906452, 0.20321920, 0.01677580, -0.00000746, -0.00717365, -0.02366334, -0.04338789, -0.00010696, 0.00542581, 0.18289603, 0.06861318, 1.00128239, -0.00516002, 0.00023650, 0.00002116),
+  mat4x4f(0.00019934, 0.02419227, 0.22941373, 0.00136179, -0.00002463, -0.01256092, -0.04736984, -0.07209777, -0.00034305, 0.01684338, 0.20387092, 0.03208170, 1.00463967, -0.01758350, -0.00151208, 0.00074064),
+  mat4x4f(0.00025115, 0.02968462, 0.26182386, -0.03536454, -0.00005154, -0.01584550, -0.06910391, -0.08174871, -0.00058054, 0.02747285, 0.23519713, -0.00592449, 1.00510400, -0.01358239, -0.01290844, -0.00007015),
+  mat4x4f(0.00031174, 0.03563260, 0.29633249, -0.08420470, -0.00008291, -0.01799303, -0.08665384, -0.07632616, -0.00077888, 0.03603805, 0.27331289, -0.03326580, 1.00236152, -0.01078928, 0.01521150, -0.02820563),
+  mat4x4f(0.00037492, 0.04213928, 0.33025286, -0.13820644, -0.00011471, -0.01999053, -0.09915817, -0.06079870, -0.00094110, 0.04385560, 0.31549916, -0.04751338, 1.00009368, -0.00177386, 0.00413977, -0.00304956),
+  mat4x4f(0.00026070, 0.02184409, 0.25346675, -0.15045208, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.30224964, -0.01948943, 1.00000000, 0.00000000, 0.00000000, 0.00000000),
+  mat4x4f(0.00029613, 0.02862656, 0.28140892, -0.14640880, -0.00005068, -0.00969271, -0.04482267, -0.02275009, -0.00018605, 0.00986603, 0.31054148, -0.02500866, 0.99970129, 0.00096485, 0.00046550, 0.00002399),
+  mat4x4f(0.00035407, 0.03771411, 0.31766348, -0.16468600, -0.00010048, -0.01713256, -0.08101389, -0.03240575, -0.00058216, 0.03024324, 0.33406102, -0.03729939, 1.00132405, -0.00650226, 0.00195335, 0.00117744),
+  mat4x4f(0.00043456, 0.04789527, 0.35997103, -0.20598619, -0.00014458, -0.02201971, -0.10133921, -0.02810700, -0.00093454, 0.04776854, 0.36921487, -0.04813830, 1.00263740, -0.00766639, -0.00850754, 0.00662718),
+  mat4x4f(0.00053070, 0.05879103, 0.40422448, -0.26218330, -0.00017785, -0.02583859, -0.10264669, -0.01854103, -0.00114584, 0.05910984, 0.41158253, -0.05296152, 1.00117583, 0.00068992, -0.01076678, 0.00006292),
+  mat4x4f(0.00063415, 0.07039878, 0.44663385, -0.32414368, -0.00020012, -0.03000303, -0.08597262, -0.01206075, -0.00122369, 0.06650967, 0.45762269, -0.05187030, 1.00003912, -0.00074082, 0.00172935, -0.00127496),
+  mat4x4f(0.00038678, 0.03572273, 0.33956543, -0.29725814, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.44483191, -0.05971138, 1.00000000, 0.00000000, 0.00000000, 0.00000000),
+  mat4x4f(0.00045938, 0.04521178, 0.37709811, -0.31316474, -0.00010394, -0.01298352, -0.05512581, 0.01959279, -0.00021478, 0.01377597, 0.45126266, -0.05809456, 0.99873328, 0.00488974, 0.00055680, 0.00002438),
+  mat4x4f(0.00055937, 0.05905719, 0.42163910, -0.33871986, -0.00017529, -0.02402882, -0.08087623, 0.02365371, -0.00065658, 0.04146719, 0.47019267, -0.05420464, 0.99887335, 0.00230161, 0.00392960, 0.00132971),
+  mat4x4f(0.00068541, 0.07517798, 0.46848710, -0.37916733, -0.00021125, -0.03231023, -0.06706688, 0.00814772, -0.00098931, 0.06288089, 0.50014991, -0.04919497, 1.00053844, -0.00230584, -0.00412792, 0.01017445),
+  mat4x4f(0.00083510, 0.09227246, 0.51482285, -0.43364455, -0.00023212, -0.03852598, -0.02201199, -0.02250590, -0.00107473, 0.07276034, 0.53808890, -0.04347567, 1.00021622, 0.00825677, -0.02671657, 0.01933851),
+  mat4x4f(0.00100035, 0.10995753, 0.55695316, -0.49418210, -0.00025784, -0.04379253, 0.04160509, -0.06381338, -0.00093893, 0.07512363, 0.58057279, -0.03738184, 1.00001595, -0.00030213, 0.00070569, -0.00052103),
+  mat4x4f(0.00056648, 0.05641126, 0.46583034, -0.44126131, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.58003483, -0.06277560, 1.00000000, 0.00000000, 0.00000000, 0.00000000),
+  mat4x4f(0.00067024, 0.06999598, 0.49212106, -0.46918875, -0.00012299, -0.01949123, -0.01717861, 0.02864918, -0.00012872, 0.01492183, 0.58330545, -0.05843641, 0.99820481, 0.00709624, 0.00058307, 0.00002425),
+  mat4x4f(0.00082940, 0.08919326, 0.53170614, -0.50226751, -0.00020804, -0.03527849, 0.00151682, 0.01320203, -0.00039662, 0.04436076, 0.59394968, -0.04844933, 0.99721639, 0.00859203, 0.00488618, 0.00136744),
+  mat4x4f(0.00102575, 0.11163361, 0.57124119, -0.53721697, -0.00026460, -0.04511825, 0.06131474, -0.04928565, -0.00055786, 0.06507909, 0.61356978, -0.03793737, 0.99890550, 0.00222533, -0.00078882, 0.01187605),
+  mat4x4f(0.00125652, 0.13512317, 0.60755591, -0.58052068, -0.00033517, -0.04923109, 0.14071570, -0.12965784, -0.00046296, 0.07070712, 0.64224353, -0.02952886, 0.99948656, 0.01297556, -0.03563078, 0.03146112),
+  mat4x4f(0.00151522, 0.15866378, 0.63838614, -0.63009639, -0.00044858, -0.04929860, 0.21862243, -0.20483575, -0.00012880, 0.06675430, 0.67767474, -0.02337464, 1.00000583, -0.00011086, 0.00025927, -0.00019199),
+  mat4x4f(0.00082850, 0.08391615, 0.64150259, -0.61408077, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.69314718, -0.05115191, 1.00000000, 0.00000000, 0.00000000, 0.00000000),
+  mat4x4f(0.00095521, 0.10284664, 0.62415132, -0.62034648, -0.00013306, -0.02740387, 0.07342927, -0.03018211, 0.00006755, 0.01271924, 0.69364343, -0.04685110, 0.99797576, 0.00807024, 0.00058285, 0.00002390),
+  mat4x4f(0.00118606, 0.12771367, 0.63391082, -0.64440759, -0.00027497, -0.04543085, 0.14945397, -0.08984634, 0.00017042, 0.03764227, 0.69649016, -0.03683563, 0.99622710, 0.01249621, 0.00527252, 0.00136381),
+  mat4x4f(0.00148505, 0.15571502, 0.65118350, -0.66666974, -0.00043624, -0.05071775, 0.22610706, -0.18014029, 0.00026331, 0.05413001, 0.70529904, -0.02637635, 0.99773153, 0.00573163, 0.00142165, 0.01260352),
+  mat4x4f(0.00183433, 0.18442611, 0.66712106, -0.69108928, -0.00063908, -0.04575518, 0.29076495, -0.26884372, 0.00048147, 0.05556422, 0.72358850, -0.01863027, 0.99894190, 0.01588836, -0.04029639, 0.03879945),
+  mat4x4f(0.00222563, 0.21228719, 0.67980532, -0.72309462, -0.00089344, -0.03485302, 0.33168927, -0.32845119, 0.00089318, 0.04715092, 0.75125679, -0.01381791, 1.00000119, -0.00002315, 0.00005453, -0.00004093),
+);
+// END ANISO LOSS
+
+// Rows in roughness, columns in |anisotropy|. Interpolate one column at a time
+// to avoid materializing 3x mat4x4f (48 registers) in Apple GPU register files.
+fn aniso_loss_col(i: u32, f: vec2f, col: u32) -> vec4f {
+  let lo = mix(ANISO_LOSS[i][col], ANISO_LOSS[i + 1u][col], f.y);
+  let hi = mix(ANISO_LOSS[i + 6u][col], ANISO_LOSS[i + 7u][col], f.y);
+  return mix(lo, hi, f.x);
+}
+
+// c = cos(theta), u = cos²(phi) measured after the VNDF stretch.
+// The azimuth term vanishes at the pole, where all tangents agree.
+fn aniso_loss_at(i: u32, f: vec2f, slopes: vec2f, lambda: f32, swap_axes: bool) -> f32 {
+  let c = 1. / (1. + 2. * lambda);
+  let wide = select(slopes.x, slopes.y, swap_axes);
+  let u = wide * wide / max(dot(slopes, slopes), 1e-20);
+  let c0 = aniso_loss_col(i, f, 0u);
+  let c1 = aniso_loss_col(i, f, 1u);
+  let c2 = aniso_loss_col(i, f, 2u);
+  let poly = dot(vec4f(1., c, c*c, c*c*c), c0 + u * c1);
+  let bend = u * (1. - u) * (c2.x + c * c2.y);
+  let den = (c + .005) * (c + .06) * (c + .35) * (1.15 - c);
+  return saturate(c * c2.z + c * (1. - c) * (poly + bend) / den);
+}
+
+// Fade between the two approximations as the axes become indistinguishable.
+// An animated brush can pass through zero without switching layer models
+// in a single frame. Interference still uses the thin-film fallback.
+fn brushed_base_blend(m:Material) -> f32 {
+  if (!spec_on(262144u) || m.layers.y > 0. || m.extra.y <= 0.) { return 0.; }
+  return smoothstep(0., .1, abs(m.extra.w));
+}
+
+// Approximate the Fresnel average over the escaping GGX reflections by one
+// effective incidence angle, then apply the same Smith escape fraction
+// used for conductors. The fit minimizes directional albedo error
+// over 7,500 GGX VNDF integrals (IOR 1.5, 4096 samples per direction).
+// w and h are the projected slope widths along and across
+// the ray. Their covariance matters off-axis on a highly brushed surface.
+// As both widths vanish the incidence cosine reduces to the smooth one.
+fn brushed_albedo(m:Material, ax:vec2f, dir:vec3f, escape:f32) -> f32 {
+  let along = ax * dir.xy;
+  let across = ax * vec2f(dir.y, -dir.x);
+  let w = length(along);
+  let h2 = dot(across, across);
+  let shear = dot(along, across) / max(w, 1e-8);
+  let mu = saturate(dir.z);
+  let t = w / max(w + mu, 1e-8);
+  let root = sqrt(w);
+  let den = .15 + .72 * root + .23 * w + .22 * sqrt(h2)
+          + shear * shear * (.071 / (root + .02) + .42 * (1. - t));
+  let cosine = mu * (1. - .06 * h2 / (.01 + h2)) + w * t * (1. - .306 * t - .386 * mu) / den;
+  return escape * fresnel_dielectric_base(m, saturate(cosine));
+}
+
+fn brushed_diffuse_weight(m:Material, ax:vec2f, view:vec3f, light:vec3f,
+                          escape:vec2f, average:f32) -> f32 {
+  // Match Cycles Principled BSDF view-side layering weight on brushed dielectrics.
+  let outgoing = brushed_albedo(m, ax, view, escape.x);
+  return 1. - outgoing;
+}
+
+// Reciprocal Kulla-Conty lobe. The cosine-weighted mean of the same
+// directional loss normalizes the lobe. Favg accounts for absorption
+// between microfacet reflections. Thin film needs separate integrals.
+fn ggx_multiscatter(m:Material, nl:f32, average:f32, loss:vec2f)->vec3f {
   let favg=m.base.xyz+(vec3f(1.)-m.base.xyz)/21.;
   let color=favg*favg*average/max(vec3f(1.)-favg*(1.-average),vec3f(1e-6));
-  let shape=(1.-ggx_energy(rough,nv))*(1.-ggx_energy(rough,nl))/max(1.-average,1e-6);
+  let shape=loss.x*loss.y/max(1.-average,1e-6);
   return color*(m.base.w*shape*nl/PI);
 }
 
-// BEGIN SHEEN ENERGY LUT (generate_sheen_lut.py, 65536 samples/cell)
+// BEGIN SHEEN ENERGY LUT (generate_sheen_lut.py, 128x128 Gauss-Legendre)
 const SHEEN_ENERGY = array<f32,256>(
-  1.50847010, 0.99402264, 0.70757273, 0.51275362, 0.37216965, 0.26829940, 0.19093669, 0.13337999, 0.09089168, 0.05995812, 0.03788951, 0.02258374, 0.01237701, 0.00594384, 0.00222686, 0.00038563,
-  1.50847010, 0.99402264, 0.70757273, 0.51275362, 0.37216965, 0.26829940, 0.19093669, 0.13337999, 0.09089168, 0.05995812, 0.03788951, 0.02258374, 0.01237701, 0.00594384, 0.00222686, 0.00038563,
-  1.15284207, 0.83612111, 0.64902717, 0.51338629, 0.40835824, 0.32448035, 0.25640478, 0.20070781, 0.15501122, 0.11756470, 0.08702351, 0.06231970, 0.04258276, 0.02708807, 0.01522218, 0.00645845,
-  0.98550639, 0.74870419, 0.60568813, 0.49927878, 0.41441698, 0.34436765, 0.28539071, 0.23513768, 0.19201038, 0.15485714, 0.12281155, 0.09519944, 0.07148174, 0.05121760, 0.03403956, 0.01963629,
-  0.88894499, 0.69403206, 0.57520293, 0.48567138, 0.41318888, 0.35231717, 0.30006198, 0.25456141, 0.21456224, 0.17917231, 0.14772935, 0.11972555, 0.09476129, 0.07251538, 0.05272509, 0.03517231,
-  0.82519305, 0.65613984, 0.55265878, 0.47416501, 0.41006978, 0.35569010, 0.30845880, 0.26678726, 0.22961182, 0.19617965, 0.16593550, 0.13845662, 0.11341297, 0.09054165, 0.06962979, 0.05050275,
-  0.77962766, 0.62814817, 0.53529394, 0.46459973, 0.40657253, 0.35702377, 0.31366284, 0.27507574, 0.24031806, 0.20872303, 0.17980007, 0.15317655, 0.12856229, 0.10572665, 0.08448337, 0.06467998,
-  0.74529572, 0.60654346, 0.52149101, 0.45660852, 0.40318076, 0.35736818, 0.31707415, 0.28100606, 0.24830158, 0.21835234, 0.19071095, 0.16503761, 0.14106746, 0.11858976, 0.09743389, 0.07745969,
-  0.71842978, 0.58932292, 0.51024518, 0.44986439, 0.40004617, 0.35721080, 0.31940537, 0.28542680, 0.25447283, 0.22597751, 0.19952444, 0.17479694, 0.15154775, 0.12957943, 0.10873140, 0.08887096,
-  0.69679671, 0.57525312, 0.50089934, 0.44411034, 0.39720216, 0.35679613, 0.32105028, 0.28883040, 0.25938024, 0.23216617, 0.20679521, 0.18296802, 0.16045023, 0.13905404, 0.11862583, 0.09903785,
-  0.67898263, 0.56352931, 0.49300527, 0.43914987, 0.39463875, 0.35625351, 0.32224049, 0.29152018, 0.26337281, 0.23729025, 0.21289793, 0.18991008, 0.16810233, 0.14729419, 0.12733723, 0.10810733,
-  0.66404595, 0.55360236, 0.48624635, 0.43483283, 0.39233120, 0.35565386, 0.32311915, 0.29369213, 0.26668269, 0.24160342, 0.21809471, 0.19588170, 0.17474808, 0.15451919, 0.13505070, 0.11622139,
-  0.65133391, 0.54508386, 0.48039240, 0.43104356, 0.39025130, 0.35503682, 0.32377832, 0.29547790, 0.26947007, 0.24528466, 0.22257443, 0.20107360, 0.18057253, 0.16090140, 0.14191922, 0.12350729,
-  0.64037901, 0.53769084, 0.47527186, 0.42769197, 0.38837186, 0.35442469, 0.32427924, 0.29696887, 0.27184894, 0.24846380, 0.22647670, 0.20562955, 0.18571835, 0.16657740, 0.14806859, 0.13007547,
-  0.63083715, 0.53121203, 0.47075421, 0.42470704, 0.38666827, 0.35382982, 0.32466377, 0.29823027, 0.27390251, 0.25123732, 0.22990696, 0.20965993, 0.19029716, 0.17165648, 0.15360231, 0.13602035,
-  0.62244923, 0.52548630, 0.46673833, 0.42203214, 0.38511892, 0.35325877, 0.32496127, 0.29930978, 0.27569295, 0.25367845, 0.23294636, 0.21325097, 0.19439748, 0.17622689, 0.15860585, 0.14142215,
+  1.58544378, 1.44953501, 1.27984080, 1.09674696, 0.91376993, 0.73948240, 0.57963187, 0.43805803, 0.31710102, 0.21779212, 0.13996593, 0.08236696, 0.04279038, 0.01827632, 0.00536232, 0.00038697,
+  1.46440291, 1.34692923, 1.19944611, 1.03928077, 0.87786201, 0.72241938, 0.57784373, 0.44751029, 0.33365354, 0.23753914, 0.15954807, 0.09923263, 0.05537811, 0.02608924, 0.00891156, 0.00099069,
+  1.35475396, 1.25295782, 1.12456402, 0.98434877, 0.84199377, 0.70358548, 0.57325082, 0.45389577, 0.34755167, 0.25553803, 0.17853745, 0.11663213, 0.06932892, 0.03558949, 0.01387520, 0.00221255,
+  1.25560060, 1.16712362, 1.05510586, 0.93219858, 0.80662659, 0.68351226, 0.56631556, 0.45749634, 0.35883423, 0.27158509, 0.19655529, 0.13413453, 0.08430948, 0.04667108, 0.02042359, 0.00440084,
+  1.16612025, 1.08894734, 0.99095224, 0.88301800, 0.77215844, 0.66268911, 0.55749779, 0.45863788, 0.36762266, 0.28557531, 0.21330463, 0.15134074, 0.09994932, 0.05913461, 0.02863739, 0.00793209,
+  1.08555580, 1.01796688, 0.93195739, 0.83694038, 0.73892571, 0.64155838, 0.54724251, 0.45767288, 0.37410418, 0.29749341, 0.22857597, 0.16790539, 0.11587214, 0.07271020, 0.03849632, 0.01314458,
+  1.01320776, 0.95373609, 0.87795267, 0.79404929, 0.70720540, 0.62051202, 0.53596967, 0.45496469, 0.37851462, 0.30740146, 0.24224626, 0.18355124, 0.13172307, 0.08708464, 0.04987963, 0.02027200,
+  0.94842683, 0.89582303, 0.82874905, 0.75438255, 0.67721743, 0.59988940, 0.52406587, 0.45087364, 0.38112164, 0.31542425, 0.25427241, 0.19807601, 0.14718960, 0.10192815, 0.06257667, 0.02939592,
+  0.89060701, 0.84380808, 0.78413909, 0.71793587, 0.64912715, 0.57997609, 0.51187793, 0.44574504, 0.38220898, 0.32173346, 0.26468073, 0.21135225, 0.16201472, 0.11691751, 0.07630527, 0.04042797,
+  0.83917946, 0.79728209, 0.74389857, 0.68466611, 0.62304801, 0.56100375, 0.49970806, 0.43989918, 0.38206210, 0.32653165, 0.27355338, 0.22332130, 0.17600247, 0.13175397, 0.09073591, 0.05312272,
+  0.79360736, 0.75584482, 0.70778813, 0.65449462, 0.59904466, 0.54315091, 0.48781089, 0.43362350, 0.38095585, 0.33003700, 0.28101336, 0.23398287, 0.18901697, 0.14617565, 0.10551858, 0.06711455,
+  0.75338177, 0.71910414, 0.67555514, 0.62731082, 0.57713658, 0.52654498, 0.47639211, 0.42716703, 0.37914429, 0.33246946, 0.28720930, 0.24338215, 0.20097697, 0.15996534, 0.12030941, 0.08196718,
+  0.71801886, 0.68667590, 0.64693619, 0.60297625, 0.55730245, 0.51126545, 0.46560912, 0.42073713, 0.37685317, 0.33403932, 0.29230153, 0.25159653, 0.21184774, 0.17295405, 0.13479385, 0.09722496,
+  0.68705835, 0.65818480, 0.62166017, 0.58132922, 0.53948528, 0.49734817, 0.45557326, 0.41449867, 0.37427518, 0.33493845, 0.29645043, 0.25872325, 0.22163215, 0.18502138, 0.14870410, 0.11245692,
+  0.66006312, 0.63326604, 0.59945195, 0.56218997, 0.52359821, 0.48479085, 0.44635374, 0.40857536, 0.37156798, 0.33533477, 0.29980778, 0.26486920, 0.23036198, 0.19609296, 0.16182946, 0.12728879,
+  0.63661977, 0.61156768, 0.58003647, 0.54536624, 0.50953086, 0.47355923, 0.43798283, 0.40305297, 0.36885470, 0.33536962, 0.30251107, 0.27014326, 0.23809000, 0.20613583, 0.17401986, 0.14142138,
 );
-const SHEEN_ENERGY_AVG = array<f32,16>(0.09787395, 0.09787395, 0.13201923, 0.15598465, 0.17336176, 0.18664373, 0.19716006, 0.20570674, 0.21279585, 0.21877400, 0.22388498, 0.22830562, 0.23216749, 0.23557057, 0.23859225, 0.24129339);
-const SHEEN_NORMALIZATION = array<f32,16>(1.50847010, 1.50847010, 1.15284207, 1.00000000, 1.00000000, 1.00000000, 1.00000000, 1.00000000, 1.00000000, 1.00000000, 1.00000000, 1.00000000, 1.00000000, 1.00000000, 1.00000000, 1.00000000);
+const SHEEN_ENERGY_AVG = array<f32,16>(0.10021142, 0.10885677, 0.11799402, 0.12757820, 0.13754726, 0.14782051, 0.15829836, 0.16886423, 0.17938916, 0.18973857, 0.19978051, 0.20939385, 0.21847540, 0.22694497, 0.23474784, 0.24185481);
+const SHEEN_NORMALIZATION = array<f32,16>(1.58544378, 1.46440291, 1.35475396, 1.25560060, 1.16612025, 1.08555580, 1.01320776, 1.00000000, 1.00000000, 1.00000000, 1.00000000, 1.00000000, 1.00000000, 1.00000000, 1.00000000, 1.00000000);
 // END SHEEN ENERGY LUT
+// Match the geometric roughness grid and lifted square-root cosine grid
+// in generate_sheen_lut.py. The Charlie closure clamps roughness to .07.
+fn sheen_row(r:f32)->f32 {
+  return clamp(15. - log2(max(r,.07)) * (15. / log2(.07)), 0., 15.);
+}
 fn sheen_normalization(roughness:f32)->f32 {
-  let q=clamp(roughness,0.,1.)*15.;let lo=u32(floor(q));let hi=min(lo+1u,15u);
+  let q=sheen_row(roughness);let lo=u32(floor(q));let hi=min(lo+1u,15u);
   return mix(SHEEN_NORMALIZATION[lo],SHEEN_NORMALIZATION[hi],fract(q));
 }
 fn sheen_energy(roughness:f32,cosine:f32)->f32 {
-  let q=clamp(vec2f(cosine,roughness),vec2f(0.),vec2f(1.))*15.;
+  let col = (sqrt(saturate(cosine) + .001) - sqrt(.001)) * (15. / (sqrt(1.001) - sqrt(.001)));
+  let q = vec2f(clamp(col, 0., 15.), sheen_row(roughness));
   let p=vec2u(floor(q));let hi=min(p+vec2u(1u),vec2u(15u));let f=fract(q);
   return mix(mix(SHEEN_ENERGY[p.y*16u+p.x],SHEEN_ENERGY[p.y*16u+hi.x],f.x),
              mix(SHEEN_ENERGY[hi.y*16u+p.x],SHEEN_ENERGY[hi.y*16u+hi.x],f.x),f.y);
 }
+// Native dielectric fabric uses Zeltner, Burley & Chiang (2022),
+// Practical Multiple-Scattering Sheen Using Linearly Transformed Cosines.
+// Analytic coefficients from MaterialX's volumetric fits:
+// libraries/pbrlib/genglsl/lib/mx_microfacet_sheen.glsl (mx_zeltner_*).
+// Like the fitted LTC, this is approximately reciprocal.
+// Cache the view-dependent inverse transform and directional reflectance
+// once per hit. Keep the existing minimum width for smooth fabric.
+fn microfiber(mu:f32, roughness:f32, amount:f32) -> vec3f {
+  let x = saturate(mu);
+  let r = clamp(roughness, .07, 1.);
+  let r2 = r*r;
+  let sigma = r*(.0206607 + 1.58491*r) / (.0379424 + r*(1.32227 + r));
+  let mean = r*(-.193854 + r*(-1.14885 + r*(1.7932 - .95943*r2))) / (.046391 + r);
+  let offset = r*(.000654023 + r*(.119681*r - .0207818)) / (1.26264 + r*(r - 1.92021));
+  let z = (x - mean) / sigma;
+  let energy = saturate(offset + exp(-.5*z*z) / (sqrt(2.*PI)*sigma));
+  let a = r*(2.58126*x + .813703*r) / (1. + x*(.310327*x + 2.60994*r));
+  // B times the unit tangent toward the eye. Cancel sqrt(1-mu) against
+  // the tangent length so the shear vanishes smoothly at normal incidence.
+  let shear = (r-1.)*r*r2 * inverseSqrt(1.+x) /
+              (.0000254053 + x*(1.71228 - 1.71506*r) + 1.34174*r2);
+  return vec3f(a, shear, amount * energy);
+}
+
+// Transform a cosine density including its solid angle Jacobian. z is
+// unchanged by the inverse transform, giving four powers of its length.
+fn microfiber_pdf(f:vec4f, n:vec3f, v:vec3f, l:vec3f) -> f32 {
+  let nl = dot(n,l);
+  let tangent = v - n*dot(n,v);
+  let xy = f.x*(l - n*nl) + (f.y*nl)*tangent;
+  let scale = f.x / (dot(xy,xy) + nl*nl);
+  return (nl / PI) * scale * scale;
+}
+
+fn microfiber_dir(f:vec4f, n:vec3f, v:vec3f, u:vec2f) -> vec3f {
+  let d = cosine_dir(n,u);
+  let tangent = v - n*dot(n,v);
+  return normalize(d + dot(n,d)*((f.x-1.)*n - f.y*tangent));
+}
+
+// Microfiber is a directional mixture. Reserve the reflected fraction
+// once for the entire substrate, including a correlated mirror return.
+// The two-sided Charlie normalization is for a diffuse substrate only.
 fn sheen_layer_weight(m:Material,nv:f32,nl:f32)->f32 {
-  if(m.layers.x<=0.){return 1.;}
-  let q=clamp(m.maps.w,0.,1.)*15.;let index=u32(floor(q));let hi=min(index+1u,15u);
-  let strength=m.layers.x*clamp(max(shading.sheen.x,max(shading.sheen.y,shading.sheen.z)),0.,1.);
+  if(!cap_on(2048u) || m.layers.x<=0.){return 1.;}
+  let fit = fabric_fit(m);
+  if (fit.w == 1.) { return 1. - fit.z; }
+  let q=sheen_row(m.maps.w);let index=u32(floor(q));let hi=min(index+1u,15u);
+  let color = fabric_tint(m);
+  let strength=m.layers.x*clamp(max(color.x,max(color.y,color.z)),0.,1.);
   let average=strength*mix(SHEEN_ENERGY_AVG[index],SHEEN_ENERGY_AVG[hi],fract(q))/sheen_normalization(m.maps.w);
   let incoming=clamp(strength*sheen_energy(m.maps.w,nl)/sheen_normalization(m.maps.w),0.,1.);
   let outgoing=clamp(strength*sheen_energy(m.maps.w,nv)/sheen_normalization(m.maps.w),0.,1.);
-  return (1.-incoming)*(1.-outgoing)/max(1.-average,1e-6);
+  let charlie = (1.-incoming)*(1.-outgoing)/max(1.-average,1e-6);
+  if (fit.w == 0.) { return charlie; }
+  return (1. - fit.w)*charlie + (fit.w - fit.z);
 }
 
-// BSDF × cos for reflection (coat over specular + diffuse).
-fn eval_reflect(m: Material, n: vec3f, v: vec3f, l: vec3f) -> vec3f {
-  // A two-sided thin Lambert sheet: reflection + diffuse transmission sum to
-  // the leaf albedo. It has no fictitious solid-glass interior or random walk.
-  if(thin_leaf(m)){return sampling_lobes.x*m.base.xyz * abs(dot(n,l))/PI * select(0.35,0.65,dot(n,l)>=0.);}
+fn sheen_exit_energy(m:Material, nv:f32) -> f32 {
+  let fit = fabric_fit(m);
+  if (fit.w == 1.) { return fit.z; }
+  let color = fabric_tint(m);
+  let tint = max(color.x, max(color.y, color.z));
+  let charlie = saturate(m.layers.x*tint*sheen_energy(m.maps.w,nv)/sheen_normalization(m.maps.w));
+  return (1. - fit.w)*charlie + fit.z;
+}
+
+// Successive reflections in parallel grooves retain the component of
+// propagation along the grooves (the narrow slope axis). Fade the model
+// out near the mirror limit and bound its sharpness at full anisotropy.
+fn brush_correlation(m:Material) -> f32 {
+  return .95 * smoothstep(.05, .25, m.spec.x) * saturate(abs(m.extra.w));
+}
+
+// Symmetric Poisson kernel for the projected disk. Both directions point
+// away from the hit, so the peak is at v + l = 0. The fitted even factors
+// normalize the kernel against the directional loss on each side.
+fn brush_kernel(rho:f32, vl:vec2f, scale:vec4f) -> f32 {
+  let q = vl * vl;
+  let norm = scale.x + scale.y*q + scale.z*q*q + scale.w*q*q*q*q;
+  let width = (1. - rho) * (1. - rho);
+  let offset = 2. * rho * (vl.x + vl.y);
+  let den = width * (width + 4. * rho * (1. + vl.x*vl.y)) + offset*offset;
+  return norm.x * norm.y * (1. - rho*rho) / den;
+}
+
+// Multiple reflections also retain some direction across the grooves.
+// Approximate the first angular moment of a Smith GGX height walk with
+// two linear ramps in the wider slope. Fade to the isotropic model as
+// the axes become indistinguishable. The correction is reciprocal and
+// nonnegative. Its odd part integrates to zero by reflection symmetry
+// across the narrow axis, so it leaves the furnace integral unchanged.
+fn brush_cross_factor(k:f32, ax:vec2f, v:vec2f, l:vec2f) -> f32 {
+  let width = max(ax.x, ax.y);
+  let polished = 1.2 - 3.5 * width;
+  let rough = abs(k) * min(0.8, 1.2 * (width - 0.65));
+  let weight = smoothstep(0., 0.25, abs(k)) * saturate(max(polished, rough));
+  let across = select(v.y * l.y, v.x * l.x, k > 0.);
+  return max(0., 1. - weight * across);
+}
+
+// Only the first GGX reflection is traced by metal photons. The coating,
+// diffuse substrate, sheen and recovered multiple scattering still need
+// both ordinary light sampling and the matching BSDF-hit estimate.
+var<private> photon_lighting: bool = false;
+
+fn isotropic_multiple_scattering(m: Material, nv: f32, nl: f32) -> vec3f {
+  let q = clamp(m.spec.x, 0., 1.) * 15.;
+  let index = u32(floor(q));
+  let average = mix(GGX_ENERGY_AVG[index], GGX_ENERGY_AVG[min(index + 1u, 15u)], fract(q));
+  let loss = vec2f(1. - ggx_energy(m.spec.x, nv), 1. - ggx_energy(m.spec.x, nl));
+  return ggx_multiscatter(m, nl, average, loss);
+}
+
+// The single bare GGX lobe uses one distribution for both estimates.
+// At near-mirror roughness, 1 - cos² loses the slope to rounding. Evaluate
+// sin² from the cross product instead. Return BSDF times cosine and PDF.
+fn polished_response(m: Material, n: vec3f, v: vec3f, l: vec3f) -> vec4f {
   let nl = dot(n, l);
   let nv = dot(n, v);
-  if (nl <= 0.0 || nv <= 0.0) { return vec3f(0.0); }
+  if (nl <= 0. || nv <= 0.) { return vec4f(0.); }
   let h = safe_normalize(v + l);
-  let nh = max(dot(n, h), 0.0);
-  let vh = max(dot(v, h), 0.0);
-  let metallic = m.base.w;
   let a = m.spec.x * m.spec.x;
-  let F = thin_film(m, vh);
-  var spec = F * ggx_d(nh, a) * smith_g2(nv, nl, a) / (4.0 * nv);
-  if (m.extra.w != 0.0) {
-    let fr = aniso_frame(n);
-    spec = F * aniso_dg(fr, v, l, h, a, m.extra.w) / (4.0 * nv);
+  let tangent = cross(n, h);
+  let d = dot(n, h) * a;
+  let denom = d * d + dot(tangent, tangent);
+  let ndf_factor = a * a / (4. * PI * nv * denom * denom);
+  var f = thin_film(m, max(dot(v, h), 0.)) * (ndf_factor * smith_g2(nv, nl, a));
+  if (m.layers.y <= 0.) {
+    f += isotropic_multiple_scattering(m, nv, nl);
   }
-  let tr = m.spec.w * (1.0 - metallic);
-  // Glass reflects through its transmission lobe (Fresnel-weighted with the
-  // refraction); here only the opaque part's specular remains.
-  spec = spec * (1.0 - tr) + ggx_multiscatter(m, nv, nl);
-  let diff = select(m.base.xyz * (1.0 - metallic) * (1.0 - tr) * diffuse_layer_weight(m, nv, nl) * nl / PI, vec3f(0.0), m.emit.w > 0.0);
-  let ca = m.spec.z * m.spec.z;
-  let fc = m.spec.y * fresnel_dielectric(vh, 1.5);
-  let cnv=max(dot(shading.coat_normal,v),1e-4);let cnl=max(dot(shading.coat_normal,l),0.);let cnh=max(dot(shading.coat_normal,h),0.);
-  let coat = fc * ggx_d(cnh, ca) * smith_g2(cnv, cnl, ca) / (4.0 * cnv);
-  let atten = (1.0 - m.spec.y * fresnel_dielectric(cnv, 1.5)) * (1.0 - m.spec.y * fresnel_dielectric(cnl, 1.5));
-  return sampling_lobes.y*vec3f(coat) + (sampling_lobes.x*sheen(m, nh, nl, nv) + (sampling_lobes.y*spec + sampling_lobes.x*diff)*sheen_layer_weight(m,nv,nl)) * atten;
+  return vec4f(f, ndf_factor * smith_g1(nv, a)) * sampling_lobes.y;
 }
 
 // Thin-film interference integrates polarized Airy reflectance over the
@@ -1112,7 +2869,7 @@ fn thin_film(m:Material,cosv:f32)->vec3f {
   let root=sqrt(f0);
   var eta=(vec3f(1.)+root)/(vec3f(1.)-root);
   var extinction=vec3f(0.);
-  if(m.base.w>0.5){
+  if(opaque_metallic(m)>0.5){
     // RGB F0 alone has no unique complex IOR. Preserve its Schlick reflectance
     // at 82 degrees as the second constraint, solving exact conductor Fresnel.
     // This defines phase shifts without introducing a new material parameter.
@@ -1154,37 +2911,232 @@ fn thin_film(m:Material,cosv:f32)->vec3f {
   return mix(F,clamp(result*F/max(bare,vec3f(1e-6)),vec3f(0.),vec3f(1.)),clamp(shading.sheen.w,0.,1.));
 }
 
-// Sheen (fabric, soft-touch): the "Charlie" distribution with a soft
-// visibility term, a white rim that grows at grazing angles.
-fn sheen(m: Material, nh: f32, nl: f32, nv: f32) -> vec3f {
-  if (m.layers.x <= 0.0) { return vec3f(0.0); }
+fn sheen(m: Material, n: vec3f, v: vec3f, l: vec3f, nh: f32, nl: f32, nv: f32) -> vec3f {
+  if (!cap_on(2048u) || m.layers.x <= 0.0) { return vec3f(0.0); }
+  let fit = fabric_fit(m);
+  var fiber = vec3f(0.);
+  if (fit.z > 0.) {
+    fiber = vec3f(fit.z * microfiber_pdf(fit, n, v, l));
+  }
+  if (fit.w == 1.) { return fiber; }
+  // Charlie distribution with soft visibility for the remaining share.
   let r = max(m.maps.w, 0.07);
   let inv = 1.0 / r;
   let s2 = max(1.0 - nh * nh, 0.0);
   let d = (2.0 + inv) * pow(s2, inv * 0.5) / (2.0 * PI);
   let vis = 1.0 / (4.0 * (nl + nv - nl * nv));
-  return shading.sheen.xyz * (m.layers.x * d * vis * nl / sheen_normalization(m.maps.w));
+  let charlie = fabric_tint(m) * (m.layers.x * d * vis * nl / sheen_normalization(m.maps.w));
+  if (fit.w == 0.) { return charlie; }
+  return fiber + (1. - fit.w)*charlie;
+}
+
+// A VNDF sample alone can almost never reach the broad multiple-scatter
+// lobe of a strongly brushed conductor. Reserve part of the same specular
+// sample for it. These estimates affect variance only: both proposals use
+// the complete BRDF and the same mixture PDF, including emitter MIS.
+fn aniso_broad_probability(m:Material, nv:f32) -> f32 {
+  if (m.base.w <= 0. || m.layers.y > 0.) { return 0.; }
+  let ax = aniso_alpha(m.spec.x * m.spec.x, m.extra.w);
+  let spread = 0.5 * dot(ax, ax);
+  let tint = max(m.base.x, max(m.base.y, m.base.z));
+  let rough = 0.75 * spread / (spread + 0.5);
+  let grazing = 0.125 * spread / (spread + nv * nv);
+  return saturate(m.base.w * (tint + (1. - tint)/21.)) * (rough + grazing);
+}
+
+// For a strong brush, sample across the narrow slope axis y with a
+// truncated density proportional to 1 / (scale + abs(view.y + light.y))².
+// Then sample the projected disk chord uniformly along the other axis.
+fn brush_strip(v:f32, rho:f32) -> vec3f {
+  let scale = (1. - rho) * sqrt(max(1. - rho*(2. - rho)*v*v, 1e-6));
+  let ends = vec2f(-1., 1.) + v;
+  return vec3f(ends / (abs(ends) + scale), scale);
+}
+
+fn brush_dir(m:Material, n:vec3f, v:vec3f, rho:f32, u:vec2f) -> vec3f {
+  let frame = aniso_frame(n);
+  let narrow = select(frame[0], frame[1], m.extra.w > 0.);
+  let wide = select(frame[1], frame[0], m.extra.w > 0.);
+  let view = dot(narrow, v);
+  let strip = brush_strip(view, rho);
+  let t = mix(strip.x, strip.y, u.x);
+  let y = clamp(strip.z*t / (1. - abs(t)) - view, -1., 1.);
+  let r2 = max(1. - y*y, 0.);
+  let x = (2.*u.y - 1.) * sqrt(r2);
+  return x*wide + y*narrow + sqrt(max(0., r2 - x*x))*n;
 }
 
 fn pdf_reflect(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> f32 {
   if(thin_leaf(m)){return sampling_lobes.x*abs(dot(n,l))/PI * select(0.35,0.65,dot(n,l)>=0.);}
+  if(is_hair(m)){return eval_hair_pdf(m, n, v, l).pdf;}
   let nl = dot(n, l);
   let nv = dot(n, v);
   if (nl <= 0.0 || nv <= 0.0) { return 0.0; }
+  var fiber_pdf = 0.;
+  if (w.fiber > 0.) {
+    fiber_pdf = sampling_lobes.x * w.fiber * microfiber_pdf(fabric_fit(m), n, v, l);
+  }
   let h = safe_normalize(v + l);
   let nh = max(dot(n, h), 0.0);
   let a = m.spec.x * m.spec.x;
   let ca = m.spec.z * m.spec.z;
   var sp = spec_pdf(nv, nh, a);
-  if (m.extra.w != 0.0) {
+  if (spec_on(262144u) && m.extra.w != 0.0) {
     let fr = aniso_frame(n);
     let ax = aniso_alpha(a, m.extra.w);
     let vl = transpose(fr) * v;
     let hl = transpose(fr) * h;
     sp = aniso_g1(vl, ax) * aniso_d(hl, ax) / (4.0 * max(vl.z, 1e-4));
+    let broad = aniso_broad_probability(m, nv);
+    if (broad > 0.) {
+      let rho = brush_correlation(m);
+      let narrow = select(fr[0], fr[1], m.extra.w > 0.);
+      let vy = select(vl.x, vl.y, m.extra.w > 0.);
+      let ly = dot(l, narrow);
+      let strip = brush_strip(vy, rho);
+      let dist = abs(vy + ly) + strip.z;
+      let strip_pdf = 0.5 * nl * strip.z * inverseSqrt(max(1. - ly*ly, 1e-8)) /
+                      ((strip.y - strip.x) * dist*dist);
+      // Outside the strip proposal, interpolate between uniform (smooth
+      // metals lose most near grazing) and cosine (rough metals).
+      let broad_pdf = mix(0.5, nl, saturate(2. * a)) / PI;
+      sp = mix(sp, mix(broad_pdf, strip_pdf, rho), broad);
+    }
   }
-  let diff_pdf = select(sampling_lobes.x * w.diff * nl / PI, 0.0, m.emit.w > 0.0);
-  return sampling_lobes.y*(w.coat * spec_pdf(max(dot(shading.coat_normal,v),1e-4),max(dot(shading.coat_normal,h),0.),ca) + w.spec * sp) + diff_pdf;
+  let diff_pdf = select(sampling_lobes.x * w.diff * guide_diffuse_pdf(guide_pos, n, l, nl), 0.0, m.emit.w > 0.0);
+  var coat_pdf = 0.0;
+  if (spec_on(134217728u) && w.coat > 0.0) {
+    coat_pdf = w.coat * spec_pdf(max(dot(shading.coat_normal,v),1e-4),max(dot(shading.coat_normal,h),0.),ca);
+  }
+  return sampling_lobes.y*(coat_pdf + w.spec * sp) + (diff_pdf + fiber_pdf);
+}
+
+struct ReflectionPdf { total: vec3f, residual: vec3f, pdf: f32 }
+
+fn eval_reflect_pdf(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> ReflectionPdf {
+  if (thin_leaf(m)) {
+    let p_leaf = sampling_lobes.x * abs(dot(n, l)) / PI * select(0.35, 0.65, dot(n, l) >= 0.);
+    let f_leaf = m.base.xyz * p_leaf;
+    return ReflectionPdf(f_leaf, f_leaf, p_leaf);
+  }
+  if (is_hair(m)) { return eval_hair_pdf(m, n, v, l); }
+  let nl = dot(n, l);
+  let nv = dot(n, v);
+  if (nl <= 0.0 || nv <= 0.0) { return ReflectionPdf(vec3f(0.), vec3f(0.), 0.0); }
+  let hs = v + l;
+  let hl2 = dot(hs, hs);
+  let h = select(vec3f(0.0), hs * inverseSqrt(hl2), hl2 > 1e-12);
+  let nh = max(dot(n, h), 0.0);
+  let vh = max(dot(v, h), 0.0);
+  let metallic = m.base.w;
+  let a = m.spec.x * m.spec.x;
+  let F = thin_film(m, vh);
+  var spec: vec3f;
+  var sp: f32;
+  var multi = vec3f(0.);
+  let recover = metallic > 0. && m.layers.y <= 0.;
+  let diffuse_base = metallic < 1. && m.spec.w < 1. && m.emit.w <= 0.;
+  let blend = select(0., brushed_base_blend(m), diffuse_base);
+  var diffuse_weight = 1.;
+  if (diffuse_base && blend < 1.) {
+    diffuse_weight = isotropic_diffuse_weight(m, nv, nl);
+  }
+  if (spec_on(262144u) && m.extra.w != 0.0) {
+    let fr = aniso_frame(n);
+    let local = transpose(fr);
+    let ax = aniso_alpha(a, m.extra.w);
+    let view = local * v;
+    let light = local * l;
+    let hl = local * h;
+    let lambda_v = aniso_lambda(view, ax);
+    let lambda_l = aniso_lambda(light, ax);
+    let d_aniso = aniso_d(hl, ax);
+    let dg = d_aniso / (1. + lambda_v + lambda_l);
+    spec = F * dg / (4.0 * nv);
+    sp = (d_aniso / (1.0 + lambda_v)) / (4.0 * max(view.z, 1e-4));
+    let broad = aniso_broad_probability(m, nv);
+    if (broad > 0.) {
+      let rho = brush_correlation(m);
+      let vy = select(view.x, view.y, m.extra.w > 0.);
+      let ly = select(light.x, light.y, m.extra.w > 0.);
+      let strip = brush_strip(vy, rho);
+      let dist = abs(vy + ly) + strip.z;
+      let strip_pdf = 0.5 * nl * strip.z * inverseSqrt(max(1. - ly * ly, 1e-8)) /
+                      ((strip.y - strip.x) * dist * dist);
+      let broad_pdf = mix(0.5, nl, saturate(2. * a)) / PI;
+      sp = mix(sp, mix(broad_pdf, strip_pdf, rho), broad);
+    }
+    if (recover || blend > 0.) {
+      let q_fit = saturate(vec2f(m.spec.x, abs(m.extra.w))) * vec2f(10., 5.);
+      let p_fit = min(vec2u(q_fit), vec2u(9u, 4u));
+      let f_fit = q_fit - vec2f(p_fit);
+      let i_fit = p_fit.x * 6u + p_fit.y;
+      let loss = vec2f(aniso_loss_at(i_fit, f_fit, view.xy * ax, lambda_v, m.extra.w < 0.),
+                       aniso_loss_at(i_fit, f_fit, light.xy * ax, lambda_l, m.extra.w < 0.));
+      let c2_fit = aniso_loss_col(i_fit, f_fit, 2u);
+      let mean_loss = c2_fit.z + c2_fit.w * dot(ax, ax);
+      if (recover) {
+        let narrow = select(vec2f(view.x, light.x), vec2f(view.y, light.y), m.extra.w > 0.);
+        let angular = brush_kernel(brush_correlation(m), narrow, aniso_loss_col(i_fit, f_fit, 3u));
+        let across = brush_cross_factor(m.extra.w, ax, view.xy, light.xy);
+        multi = ggx_multiscatter(m, nl, 1. - mean_loss, loss) * (angular * across);
+      }
+      if (blend > 0.) {
+        let weight = brushed_diffuse_weight(m, ax, view, light, 1. - loss, 1. - mean_loss);
+        diffuse_weight = mix(diffuse_weight, weight, blend);
+      }
+    }
+  } else {
+    let a2 = a * a;
+    let d_iso = ggx_d(nh, a);
+    let sv = sqrt(nv * nv * (1.0 - a2) + a2);
+    let sl = sqrt(nl * nl * (1.0 - a2) + a2);
+    let g2_over_4nv = (0.5 * nl) / (nl * sv + nv * sl);
+    spec = F * (d_iso * g2_over_4nv);
+    sp = (0.5 * d_iso) / (nv + sv);
+    if (recover) {
+      multi = isotropic_multiple_scattering(m, nv, nl);
+    }
+  }
+  let tr = m.spec.w * (1.0 - metallic);
+  spec = spec * (1.0 - tr) + multi;
+  let diff = select(m.base.xyz * (1.0 - metallic) * (1.0 - m.spec.w) * diffuse_weight * nl / PI, vec3f(0.0), m.emit.w > 0.0);
+  var coat = 0.0;
+  var atten = 1.0;
+  var coat_pdf = 0.0;
+  if (spec_on(134217728u) && (m.spec.y > 0.0 || w.coat > 0.0)) {
+    let ca = m.spec.z * m.spec.z;
+    let ca2 = ca * ca;
+    let cnv = max(dot(shading.coat_normal, v), 1e-4);
+    let cnh = max(dot(shading.coat_normal, h), 0.0);
+    let cd = ggx_d(cnh, ca);
+    let csv = sqrt(cnv * cnv * (1.0 - ca2) + ca2);
+    if (m.spec.y > 0.0) {
+      let fc = m.spec.y * fresnel_dielectric(vh, 1.5);
+      let cnl = max(dot(shading.coat_normal, l), 0.0);
+      let csl = sqrt(cnl * cnl * (1.0 - ca2) + ca2);
+      coat = fc * cd * (0.5 * cnl) / (cnl * csv + cnv * csl);
+      atten = 1.0 - m.spec.y * coat_layer_albedo(m.spec.z, cnv);
+    }
+    if (w.coat > 0.0) {
+      coat_pdf = w.coat * (0.5 * cd) / (cnv + csv);
+    }
+  }
+  let layer = sheen_layer_weight(m, nv, nl);
+  let top = sampling_lobes.y * vec3f(coat);
+  let fabric = sampling_lobes.x * sheen(m, n, v, l, nh, nl, nv);
+  let matte = sampling_lobes.x * diff;
+  let diff_pdf = select(sampling_lobes.x * w.diff * guide_diffuse_pdf(guide_pos, n, l, nl), 0.0, m.emit.w > 0.0);
+  var fiber_pdf = 0.0;
+  if (cap_on(2048u) && w.fiber > 0.0) {
+    fiber_pdf = sampling_lobes.x * w.fiber * microfiber_pdf(fabric_fit(m), n, v, l);
+  }
+  let pdf = sampling_lobes.y * (coat_pdf + w.spec * sp) + (diff_pdf + fiber_pdf);
+  return ReflectionPdf(
+    top + (fabric + (sampling_lobes.y * spec + matte) * layer) * atten,
+    top + (fabric + (sampling_lobes.y * multi + matte) * layer) * atten,
+    pdf,
+  );
 }
 
 // ── Subsurface random walk (Cycles/Chiang et al. 2016 calibrated BSSRDF) ──
@@ -1213,7 +3165,8 @@ fn random_walk(start: vec3f, dir0: vec3f, m: Material) -> vec4f {
       let p0 = pos[3u * i].xyz;
       var ng = normal_to_world(h.inst, cross(pos[3u * i + 1u].xyz - p0, pos[3u * i + 2u].xyz - p0));
       if (dot(ng, d) < 0.0) { ng = -ng; }
-      exit_n = ng;
+      let ns = smooth_normal(h);
+      exit_n = select(ng, select(ns, -ns, dot(ns, ng) < 0.0), dot(ns, ns) > 0.5);
       walk_tp = throughput;
       return vec4f(p + d * h.t, 1.0);
     }
@@ -1252,13 +3205,6 @@ fn aniso_lambda(v: vec3f, ax: vec2f) -> f32 {
   return 0.5 * (-1.0 + sqrt(1.0 + (ax.x * ax.x * v.x * v.x + ax.y * ax.y * v.y * v.y) / z2));
 }
 fn aniso_g1(v: vec3f, ax: vec2f) -> f32 { return 1.0 / (1.0 + aniso_lambda(v, ax)); }
-fn aniso_dg(fr: mat3x3f, v: vec3f, l: vec3f, h: vec3f, a: f32, k: f32) -> f32 {
-  let ax = aniso_alpha(a, k);
-  let vl = transpose(fr) * v;
-  let ll = transpose(fr) * l;
-  let hl = transpose(fr) * h;
-  return aniso_d(hl, ax) / (1.0 + aniso_lambda(vl, ax) + aniso_lambda(ll, ax));
-}
 fn sample_vndf2(v: vec3f, ax: vec2f, u: vec2f) -> vec3f {
   let vs = safe_normalize(vec3f(v.x * ax.x, v.y * ax.y, v.z));
   let phi = 2.0 * PI * u.x;
@@ -1268,6 +3214,17 @@ fn sample_vndf2(v: vec3f, ax: vec2f, u: vec2f) -> vec3f {
   return safe_normalize(vec3f(h.x * ax.x, h.y * ax.y, max(h.z, 1e-6)));
 }
 
+// Glass, reflected highlights and denoiser guides must share a slope
+// distribution. The tangent follows the UVs (including imported rotation).
+fn interface_normal(m: Material, n: vec3f, v: vec3f, alpha: f32, u: vec2f) -> vec3f {
+  if (spec_on(262144u) && m.extra.w != 0.) {
+    let frame = aniso_frame(n);
+    return frame * sample_vndf2(transpose(frame) * v, aniso_alpha(alpha, m.extra.w), u);
+  }
+  let frame = basis(n);
+  return frame * sample_vndf(transpose(frame) * v, alpha, u);
+}
+
 fn cosine_dir(n: vec3f, u: vec2f) -> vec3f {
   let r = sqrt(u.x);
   let phi = 2.0 * PI * u.y;
@@ -1275,48 +3232,394 @@ fn cosine_dir(n: vec3f, u: vec2f) -> vec3f {
 }
 
 // One light sample with MIS against the BSDF.
+// Neural frames skip most shadow rays whose light would change the picture by
+// less than one part in fifty. The survivors carry the energy of the rest, so
+// scale the light by what this returns.
+fn worth_a_ray(light: vec3f, salt: u32) -> f32 {
+  if (mode() != 2u || path_depth == 0u) { return 1.; }
+  let seen = dot(light, vec3f(.2126, .7152, .0722)) * P.env_zenith.w * path_share;
+  let keep = clamp(seen * 10., .20, 1.);
+  return select(0., 1. / keep, tile_rnd(path_depth * 4u + salt) < keep);
+}
 fn sample_lights(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit: bool) -> vec3f {
-  let samples=light_sample_count();
-  var result=vec3f(0.);
-  for(var i=0u;i<samples;i++){
-    var li=i;if(samples==1u){li=choose_light(p);}
-    result+=sample_one_light(li,p,n,v,m,w,floor_hit);
+  receiver_normal = n;
+  var samples = light_sample_count();
+  var ind_li = 0u;
+  var ind_pmf = 0.0;
+  if (indirect_light_sampling) {
+    let pick = choose_indirect_light(p);
+    if (pick.x < 0.0 || pick.y <= 0.0) { return vec3f(0.0); }
+    samples = 1u;
+    ind_li = u32(pick.x);
+    ind_pmf = pick.y;
+  }
+  var result = vec3f(0.);
+  for (var i = 0u; i < samples; i++) {
+    var li = i;
+    var sel_pmf = 1.0;
+    if (indirect_light_sampling) {
+      li = ind_li;
+      sel_pmf = ind_pmf;
+    } else if (samples == 1u) {
+      let pick = pick_light(p, primary_lighting);
+      li = pick.index;
+      sel_pmf = pick.pmf;
+    }
+    result += sample_one_light_pmf(li, sel_pmf, p, n, v, m, w, floor_hit);
   }
   return result;
 }
-fn sample_one_light(li:u32,p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit: bool) -> vec3f {
+// A quick guess at what a surface reflects of a distant light, for choosing
+// among many. Only the chosen one is worth the full material.
+struct GlowReceiver { p: vec3f, n: vec3f, v: vec3f, diff: f32, spec: f32, peak: f32, a2: f32, coat: f32, coat_a2: f32 }
+fn glow_receiver(p: vec3f, n: vec3f, v: vec3f, m: Material) -> GlowReceiver {
+  let lum = vec3f(.2126, .7152, .0722);
+  let nv = max(dot(n, v), 1e-4);
+  let facing = pow(1. - nv, 5.);
+  let f0 = mix(fresnel_dielectric_f0(m), dot(m.base.xyz, lum), m.base.w);
+  let top = mix(select(0., 1., m.extra.y > 0.), 1., m.base.w);
+  let spec = f0 + max(top - f0, 0.) * facing;
+  let diff = dot(m.base.xyz, lum) * (1. - m.base.w) * (1. - m.spec.w) / PI;
+  let a = max(m.spec.x * m.spec.x, .002);
+  var r = GlowReceiver(p, n, v, diff + 1e-4, spec, spec / (4. * max(nv, .08)), a * a, 0., 1.);
+  if (spec_on(134217728u) && m.spec.y > 0.) {
+    let b = max(m.spec.z * m.spec.z, .002);
+    r.coat = m.spec.y * (.04 + .96 * facing);
+    r.coat_a2 = b * b;
+  }
+  return r;
+}
+
+// Reflectance toward a light of angular radius `size`, as a whole.
+fn glow_response(r: GlowReceiver, dir: vec3f, cosine: f32, size: f32) -> f32 {
+  let half_v = r.v + dir;
+  let half_length = max(length(half_v), .05);
+  let nh = clamp(dot(r.n, half_v) / half_length, 0., 1.);
+  let off = max(sqrt(1. - nh * nh) - size / half_length, 0.);
+  let tail = r.a2 + off * off * (1. - r.a2);
+  // A lobe narrower than the node only meets part of its light.
+  var lobe = min(r.peak * r.a2 / (PI * tail * tail), r.spec / (PI * size * size));
+  // Varnish or a film of water mirrors lamps that the surface below does not.
+  if (spec_on(134217728u) && r.coat > 0.) {
+    let film = r.coat_a2 + off * off * (1. - r.coat_a2);
+    let peak = r.coat / (4. * max(dot(r.n, r.v), .08));
+    lobe += min(peak * r.coat_a2 / (PI * film * film), r.coat / (PI * size * size));
+  }
+  return r.diff * cosine + lobe;
+}
+
+// A wet road at night mirrors whichever lamp lies along its highlight. Picking
+// one by power alone finds that lamp once in many frames. A medium rig is
+// cheap to weigh in full: guess what every lamp brings, then sample one picked
+// in proportion and trace a single shadow ray.
+// Each lamp has its own sampling domain, so its MIS partner sees a PMF of 1.
+const RIG_LIGHTS: u32 = 32u;
+// An export frame can afford to weigh a larger rig at what the camera sees.
+const EXPORT_RIG_LIGHTS: u32 = 128u;
+fn medium_rig() -> bool {
+  return (mode() == 2u && P.counts.x > 8u && P.counts.x <= RIG_LIGHTS)
+      || (mode() == 3u && !opaque_native && P.counts.x >= 4u && P.counts.x <= EXPORT_RIG_LIGHTS);
+}
+struct RigDraw { light: vec3f, dir: vec3f, dist: f32, shadowless: bool }
+fn draw_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> RigDraw {
+  receiver_normal = n;
+  let r = glow_receiver(p, n, v, m);
+  var total = 0.;
+  // Stratify light selection across samples in mode=3 so every dominant lamp
+  // in a 4..32-light rig is sampled proportionally with minimal variance.
+  // Mix the frame seed so selection never locks to screen coordinates in motion.
+  var pick = select(
+    rnd(),
+    fract(f32(pcg(cur_pixel_idx ^ pcg(P.dims.z * 0x9e3779b9u + 0x85ebca6bu)) >> 8u) * (1. / 16777216.) + f32(cur_sample_idx) * 0.61803399),
+    mode() == 3u,
+  );
+  var score = 0.;
+  var lamp = 0u;
+  for (var i = 0u; i < P.counts.x; i++) {
+    if (!light_links_surface(i, shading.light_group)) { continue; }
+    let s = sample_light_uv(light_at(i), p, vec2f(.5));
+    if (!(s.pdf > 0.)) { continue; }
+    let size = min(inverseSqrt(PI * s.pdf), 1.);
+    // A lamp whose middle has set may still show its upper edge.
+    let cosine = dot(n, s.dir) + size;
+    if (cosine <= 0. && !thin_leaf(m) && !is_hair(m)) { continue; }
+    let light = dot(s.radiance, vec3f(.2126, .7152, .0722)) / s.pdf;
+    let weight = light * glow_response(r, s.dir, clamp(cosine, .02, 1.), size);
+    if (!(weight > 0.) || weight > 1e20) { continue; }
+    total += weight;
+    // Remap one stratified number instead of drawing another per lamp.
+    let chance = weight / total;
+    if (pick < chance) {
+      pick /= chance;
+      score = weight; lamp = i;
+    } else {
+      pick = (pick - chance) / (1. - chance);
+    }
+  }
+  if (score <= 0.) { return RigDraw(); }
+  let l = light_at(lamp);
+  let s = sample_light_uv(l, p, qmc_rnd2(5u + lamp));
+  if (s.pdf <= 0. || all(s.radiance <= vec3f(0.)) || (dot(n, s.dir) <= 0. && !thin_leaf(m) && !is_hair(m))) { return RigDraw(); }
+  let rp = eval_reflect_pdf(m, w, n, v, s.dir);
+  let f = select(rp.total, rp.residual, photon_lighting);
+  let mis = select(1., s.pdf * s.pdf / (s.pdf * s.pdf + rp.pdf * rp.pdf), !shadowless(l));
+  return RigDraw(f * s.radiance * (mis / s.pdf) * (total / score), s.dir, s.dist, shadowless(l));
+}
+// Lamps mirrored in the varnish or water film of a surface whose reflection
+// is followed on its own. That one ray finds a small lamp by luck, so aim at
+// one as well. Returns light before the film's own reflectance.
+fn film_lobe(m: Material) -> Material {
+  var film = m;
+  film.spec.x = m.spec.z;
+  film.layers.y = 0.;
+  return film;
+}
+fn film_pdf(m: Material, n: vec3f, v: vec3f, l: vec3f) -> f32 {
+  return polished_response(film_lobe(m), n, v, l).w;
+}
+fn film_lamps_on(m: Material) -> bool {
+  return mode() == 3u && m.spec.z > 0.02 && P.counts.x > 0u && P.counts.x <= EXPORT_RIG_LIGHTS;
+}
+fn film_lamps(p: vec3f, n: vec3f, v: vec3f, m: Material) -> vec3f {
+  let film = film_lobe(m);
+  var total = 0.;
+  var pick = rnd();
+  var score = 0.;
+  var lamp = 0u;
+  for (var i = 0u; i < P.counts.x; i++) {
+    let light = light_at(i);
+    if (!light_links_surface(i, shading.light_group)) { continue; }
+    let s = sample_light_uv(light, p, vec2f(.5));
+    if (!(s.pdf > 0.)) { continue; }
+    // How much of the film's lobe this lamp covers, at most.
+    let size = min(inverseSqrt(PI * s.pdf), 1.);
+    let h = safe_normalize(v + s.dir);
+    let off = max(length(cross(n, h)) - size, 0.);
+    let a2 = film.spec.x * film.spec.x * film.spec.x * film.spec.x;
+    let tail = a2 + off * off;
+    let weight = dot(s.radiance, vec3f(.2126, .7152, .0722)) * min(a2 / (tail * tail * s.pdf), 4.);
+    if (!(weight > 0.) || weight > 1e20) { continue; }
+    total += weight;
+    let chance = weight / total;
+    if (pick < chance) { pick /= chance; score = weight; lamp = i; }
+    else { pick = (pick - chance) / (1. - chance); }
+  }
+  if (score <= 0.) { return vec3f(0.); }
+  let chosen = light_at(lamp);
+  let s = sample_light_uv(chosen, p, qmc_rnd2(5u + lamp));
+  if (s.pdf <= 0. || dot(n, s.dir) <= 0.) { return vec3f(0.); }
+  let bounce = film_pdf(m, n, v, s.dir);
+  // The reflected ray leaves lamps without shadows to this sample.
+  let mis = select(s.pdf * s.pdf / (s.pdf * s.pdf + bounce * bounce), 1., shadowless(chosen));
+  let light = s.radiance * (bounce * mis / s.pdf * total / score);
+  if (dot(light, vec3f(.2126, .7152, .0722)) * P.env_zenith.w < 1e-4) { return vec3f(0.); }
+  return light * lamp_visibility(chosen, p, s.dir, s.dist);
+}
+fn sample_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> vec3f {
+  let s = draw_rig(p, n, v, m, w);
+  var value = s.light;
+  if (all(value <= vec3f(0.))) { return vec3f(0.); }
+  if (s.shadowless) { return value * medium_transmittance(p, s.dir, s.dist); }
+  value *= worth_a_ray(value, 0u);
+  if (all(value <= vec3f(0.))) { return vec3f(0.); }
+  if (shadows_on() && (u32(m.policy.y) & 2u) != 0u) {
+    value *= transmittance(p - select(vec3f(0.), n * ray_epsilon() * 2., (thin_leaf(m) || is_hair(m)) && dot(n, s.dir) < 0.), s.dir, s.dist);
+  }
+  return value;
+}
+fn sample_one_light_pmf(li:u32,sel_pmf:f32,p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit: bool) -> vec3f {
+  if (!light_links_surface(li, select(shading.light_group, 0u, floor_hit))) { return vec3f(0.0); }
   let l = light_at(li);
-  let s = sample_light(l, p);
+  var uv = rnd2();
+  if (primary_lighting) {
+    // Independent, low-discrepancy points on each emitter. Keep the
+    // original random draws above so later bounces stay decorrelated.
+    uv = qmc_rnd2(5u + li);
+    if (mode() == 0u) { uv = light_uv_stratum(2u + li); }
+  }
+  let s = sample_light_uv(l, p, uv);
   if (s.pdf <= 0.0 || all(s.radiance <= vec3f(0.0))) { return vec3f(0.0); }
   var f = vec3f(0.0);
   var pb = 0.0;
+  var shadow_origin = p;
   if (floor_hit) {
     let nl = dot(n, s.dir);
     if (nl <= 0.0) { return vec3f(0.0); }
     f = vec3f(P.env_horizon.w * nl / PI);
     pb = nl / PI;
+  } else if (glass_exit_nee && dot(n, s.dir) < 0.0) {
+    let tp_tr = eval_transmit_pdf(m, w, n, v, s.dir);
+    f = tp_tr.total;
+    pb = tp_tr.pdf;
+    shadow_origin = glass_exit_p;
+  } else if (glint.width > 0.) {
+    let value = polished_response(m, n, v, s.dir);
+    f = value.xyz;
+    pb = value.w;
   } else {
-    f = eval_reflect(m, n, v, s.dir);
-    pb = pdf_reflect(m, w, n, v, s.dir);
+    let rp = eval_reflect_pdf(m, w, n, v, s.dir);
+    f = select(rp.total, rp.residual, photon_lighting);
+    pb = rp.pdf;
   }
   if (all(f <= vec3f(0.0))) { return vec3f(0.0); }
-  // With shadows off (the environment's switch), every light reaches every surface.
-  var t = vec3f(1.0);
-  if (shadows_on() && l.u.w >= 0.0 && (floor_hit || (u32(m.policy.y) & 2u) != 0u)) { t = transmittance(p-select(vec3f(0.),n*ray_epsilon()*2.,thin_leaf(m) && dot(n,s.dir)<0.), s.dir, s.dist); }
-  if (all(t <= vec3f(0.0))) { return vec3f(0.0); }
-  let pl = s.pdf * light_selection_pdf(li,p);
-  let mis = pl * pl / (pl * pl + pb * pb);
-  return f * t * s.radiance * mis / pl;
+  // A BSDF ray cannot reach a lamp through a blocker. For a shadowless
+  // lamp give its direct sample all the weight, paired with lamp_radiance.
+  let pl = s.pdf * sel_pmf;
+  let mis = select(1., pl * pl / (pl * pl + pb * pb), !shadowless(l));
+  var contrib = f * s.radiance * mis / pl;
+  if (shadowless(l)) { return contrib * medium_transmittance(p, s.dir, s.dist); }
+  if (!primary_lighting) {
+    contrib *= worth_a_ray(contrib, 0u);
+    if (all(contrib <= vec3f(0.))) { return vec3f(0.); }
+  }
+  if (shadows_on() && (floor_hit || (u32(m.policy.y) & 2u) != 0u)) {
+    if (mode() == 3u) {
+      let u_lum = dot(contrib, vec3f(0.2126, 0.7152, 0.0722));
+      if (u_lum * max(P.env_zenith.w, 1e-4) < 0.0005) { return vec3f(0.0); }
+      if (u_lum < 0.02) {
+        let p_trace = select(
+          clamp(u_lum * 50.0, 0.05, 1.0),
+          clamp(u_lum * 50.0, 0.15, 1.0),
+          primary_lighting,
+        );
+        if (rnd() > p_trace) { return vec3f(0.0); }
+        contrib /= p_trace;
+      }
+    }
+    let track_shadow = mode() == 2u && primary_lighting && !floor_hit
+        && m.base.w < 0.5 && m.spec.w < 0.5 && m.spec.x >= 0.35;
+    if (track_shadow) {
+      let kind = light_kind(l);
+      let ang_size = select(
+        select(min(inverseSqrt(PI * s.pdf), 1.), l.u.x / max(s.dist, 1e-3), kind == 1u || kind == 2u),
+        sqrt(max(0., 1. - l.u.x * l.u.x)),
+        kind == 3u,
+      );
+      if (ang_size < 0.12) {
+        primary_unshadowed += dot(contrib, vec3f(0.2126, 0.7152, 0.0722));
+      }
+    }
+    let t = transmittance(shadow_origin-select(vec3f(0.),n*ray_epsilon()*2.,(thin_leaf(m) || is_hair(m)) && dot(n,s.dir)<0.), s.dir, s.dist);
+    if (all(t <= vec3f(0.0))) { return vec3f(0.0); }
+    contrib *= t;
+    if (track_shadow) {
+      let kind = light_kind(l);
+      let ang_size = select(
+        select(min(inverseSqrt(PI * s.pdf), 1.), l.u.x / max(s.dist, 1e-3), kind == 1u || kind == 2u),
+        sqrt(max(0., 1. - l.u.x * l.u.x)),
+        kind == 3u,
+      );
+      if (ang_size < 0.12) {
+        primary_shadowed += dot(contrib, vec3f(0.2126, 0.7152, 0.0722));
+      }
+    }
+  }
+  return contrib;
 }
 
 fn sample_environment(p:vec3f,n:vec3f,v:vec3f,m:Material,w:Lobes)->vec3f {
   if(map_count()==0u){return vec3f(0.);}
-  let d=sample_environment_direction();let pe=environment_pdf(d);
-  let f=eval_reflect(m,n,v,d);let pb=pdf_reflect(m,w,n,v,d);
+  let es=sample_environment_with_pdf();
+  let d=es.d;
+  let exit_trans = glass_exit_nee && dot(n, d) < 0.0;
+  let origin = select(p, glass_exit_p, exit_trans);
+  // A reflected ray sees the diffuse floor instead of the environment
+  // below it. The direct sky estimator must use the same visibility.
+  if((dot(n,d)<=0. && !thin_leaf(m) && !is_hair(m) && !exit_trans) || floor_t(origin,d)<BIG){return vec3f(0.);}
+  let pe=es.pdf;
+  var f: vec3f;
+  var pb: f32;
+  if (exit_trans) {
+    let tp_tr = eval_transmit_pdf(m, w, n, v, d);
+    f = tp_tr.total;
+    pb = tp_tr.pdf;
+  } else {
+    let rp = eval_reflect_pdf(m, w, n, v, d);
+    // Photons never carry environment/sky light, so always use the full BSDF.
+    f = rp.total;
+    pb = rp.pdf;
+  }
   if(pe<=0. || all(f<=vec3f(0.))){return vec3f(0.);}
+  var light=f*environment(d)*(pe/(pe*pe+pb*pb));
+  if (path_depth > 0u) { light*=worth_a_ray(light, 1u); }
+  if(all(light<=vec3f(0.))){return vec3f(0.);}
   var tr=vec3f(1.);
-  if(shadows_on() && (u32(m.policy.y)&2u)!=0u){tr=transmittance(p-select(vec3f(0.),n*ray_epsilon()*2.,thin_leaf(m) && dot(n,d)<0.),d,BIG);}
-  return f*tr*environment(d)*(pe/(pe*pe+pb*pb));
+  if(shadows_on() && (u32(m.policy.y)&2u)!=0u){
+    tr=transmittance(origin-select(vec3f(0.),n*ray_epsilon()*2.,(thin_leaf(m) || is_hair(m)) && dot(n,d)<0.),d,BIG);
+    if(all(tr<=vec3f(0.))){return vec3f(0.);}
+  }
+  return light*tr;
+}
+
+// A cosine-weighted floor bounce that escapes to the map receives an
+// MIS weight on a miss. Include its complementary direct map estimate.
+// The analytic receiver is Lambertian, without a dielectric interface.
+fn floor_environment(p:vec3f) -> vec3f {
+  if (map_count() == 0u) { return vec3f(0.); }
+  let sky = sample_environment_with_pdf();
+  let cosine_pdf = sky.d.y / PI;
+  if (cosine_pdf <= 0. || sky.pdf <= 0.) { return vec3f(0.); }
+  var tr = vec3f(1.);
+  if (shadows_on()) { tr = transmittance(p, sky.d, BIG); }
+  let mis = sky.pdf * cosine_pdf / (sky.pdf * sky.pdf + cosine_pdf * cosine_pdf);
+  return tr * environment(sky.d) * (P.env_horizon.w * mis);
+}
+
+// The native lens pass keeps a second plane for direct and indirect
+// receiver irradiance. Divide only after pooling the light observations.
+var<private> receiver_energy: vec2f;
+var<private> receiver_ray: vec3f;
+fn separate_receiver() -> bool {
+  return native_guides() && P.backdrop.w > 0.0 && film_data();
+}
+
+// A specular object can send light back to the shadow catcher, including
+// light from other diffuse surfaces that the caustic photon pass never sees.
+// Media need their own camera-ray radiance, so keep them on the original path.
+fn bounce_receiver() -> bool {
+  return separate_receiver() ||
+    ((mode() == 0u || mode() == 2u || mode() == 3u) && medium_majorant() <= 0.);
+}
+
+// Scramble the sample order separately for each light.
+// The odd multiplier on reversed bits permutes every power-of-two prefix.
+// A separate digital shift preserves a uniform marginal on each axis.
+fn light_uv_stratum(stream: u32) -> vec2f {
+  let key = pcg(cur_pixel_idx ^ pcg(stream + 0x3217d8adu));
+  let permuted = reverseBits(reverseBits(path_sample) * (key | 1u));
+  return film_sample(pcg(key ^ 0x7491a52bu), permuted);
+}
+
+// One lamp's light on the studio floor, with and without the objects. The
+// temporal resolve works on the inverse of a steep display curve, where a
+// single shadow ray turns a penumbra into bright and dark specks and pulls
+// its average toward white. Average here, before that curve. Four spread
+// rays settle lit and fully shadowed floor. Only a mixed result, a real
+// penumbra, pays for the rest.
+fn catcher_light(p: vec3f, light: Light, index: u32) -> vec2f {
+  let n = vec3f(0., 1., 0.);
+  let luma = vec3f(0.2126, 0.7152, 0.0722);
+  let casts = shadows_on() && !shadowless(light);
+  let first = (P.dims.z * max(P.dims.w, 1u) + cur_sample_idx) * 16u;
+  var sum = vec2f(0.);
+  var low = 1.;
+  var high = 0.;
+  var count = 4u;
+  var k = 0u;
+  while (k < count) {
+    let s = sample_light_uv(light, p, qmc_point(cur_pixel_idx, 5u + index, first + k));
+    k++;
+    if (s.pdf > 0.) {
+      let e = max(dot(n, s.dir), 0.) * dot(s.radiance, luma) / s.pdf;
+      var seen = 1.;
+      if (e > 0. && casts) { seen = dot(transmittance(p, s.dir, s.dist), luma); }
+      low = min(low, seen);
+      high = max(high, seen);
+      sum += e * vec2f(seen, 1.);
+    }
+    if (k == 4u && high - low > 0.02) { count = 16u; }
+  }
+  return sum / f32(count);
 }
 
 // Shadow catcher: how much of the floor's light at `p` the objects leave.
@@ -1324,37 +3627,72 @@ fn catcher_ratio(p: vec3f) -> f32 {
   var free = 0.0;
   var lit = 0.0;
   let n = vec3f(0.0, 1.0, 0.0);
-  let live = P.opts.x == 1u;
+  let live = mode() == 1u;
   // Live: one light, picked at random, stands in for all of them.
   // Final and Instant Neural evaluate all lights for noise-free studio floor shadows.
   var first = 0u;
   var last = P.counts.x;
   if (live && P.counts.x > 0u) { first = min(u32(rnd() * f32(P.counts.x)), P.counts.x - 1u); last = first + 1u; }
   for (var i = first; i < last; i++) {
+    if (!light_links_surface(i, 0u)) { continue; }
     let light = light_at(i);
-    let s = sample_light(light, p);
+    if (mode() == 2u && P.counts.x <= 8u) {
+      let e = catcher_light(p, light, i);
+      free += e.y;
+      lit += e.x;
+      continue;
+    }
+    var uv = rnd2();
+    if (bounce_receiver() && mode() == 3u) { uv = qmc_rnd2(5u + i); }
+    if (mode() == 0u && bounce_receiver()) { uv = light_uv_stratum(2u + i); }
+    let s = sample_light_uv(light, p, uv);
     if (s.pdf <= 0.0) { continue; }
-    let e = max(dot(n, s.dir), 0.0) * dot(s.radiance, vec3f(0.333)) / s.pdf;
+    let e = max(dot(n, s.dir), 0.0) * dot(s.radiance, vec3f(0.2126, 0.7152, 0.0722)) / s.pdf;
     free += e;
-    if (e > 0.0) { lit += e * select(1.0, dot(transmittance(p, s.dir, s.dist), vec3f(0.333)), shadows_on() && light.u.w >= 0.0); }
+    if (e > 0.0) { lit += e * select(1.0, dot(transmittance(p, s.dir, s.dist), vec3f(0.2126, 0.7152, 0.0722)), shadows_on() && !shadowless(light)); }
   }
   if (live) { free *= f32(P.counts.x); lit *= f32(P.counts.x); }
   // Cosine-weighted dome samples: soft contact occlusion.
-  // Instant Neural uses a stratified 2x2 dome grid so disoccluded floor shadows
-  // have low single-frame variance without re-tracing primary rays.
-  let dome = select(select(2, 1, live), 4, P.opts.x == 2u);
+  // Native export takes at least four primary samples. Split the dome
+  // grid over opposite pairs of rays instead of repeating it for each one.
+  let native = mode() == 3u;
+  let dome = select(select(2, 1, live), 4, mode() == 2u);
   for (var k = 0; k < dome; k++) {
     var u = rnd2();
-    if (P.opts.x == 2u) { u = (vec2f(f32(k & 1), f32((k >> 1) & 1)) + u) * 0.5; }
+    if (mode() == 0u && bounce_receiver()) {
+      // The two cosine samples cover opposite quadrants. The first
+      // covers the full hemisphere for indirect return.
+      u = light_uv_stratum(0u);
+      if (k == 1) { u = fract(u + vec2f(0.5)); }
+    } else if (mode() == 2u || native) {
+      let cell = select(k, 3 * k ^ i32(cur_sample_idx & 1u), native);
+      u = (vec2f(f32(cell & 1), f32((cell >> 1) & 1)) + u) * 0.5;
+    }
     let dir = cosine_dir(n, u);
-    var e = 2.4 / f32(dome);
-    if(map_count()>0u){e=PI*dot(environment(dir),vec3f(0.2126,0.7152,0.0722))/f32(dome);}
+    // A cosine-weighted sample estimates irradiance as pi times radiance.
+    // Use the authored sky for analytic gradients as well as HDR maps.
+    let e = PI * dot(environment(dir), vec3f(0.2126, 0.7152, 0.0722)) / f32(dome);
     free += e;
-    lit += e * select(1.0, ambient_visibility(p, dir, 4000.0), shadows_on());
+    let visible = select(1.0, ambient_visibility(p, dir, 4000.0), shadows_on());
+    lit += e * visible;
+    // Follow a blocked cosine sample through the same path integrator.
+    // Rotate the chosen stratum so its marginal covers the hemisphere.
+    let chosen = select(
+      select(i32((pcg(cur_pixel_idx ^ 0x875ff179u) ^ (cur_sample_idx / 2u)) & 1u),
+             i32((pcg(cur_pixel_idx ^ 0x875ff179u) ^ P.dims.z ^ cur_sample_idx) & 3u),
+             mode() == 2u),
+      0, mode() == 0u);
+    if (bounce_receiver() && visible == 0. && k == chosen) {
+      receiver_ray = dir;
+    }
   }
   if (free <= 0.0) { return 1.0; }
-  // Focused light on the studio floor brightens it past the backdrop.
-  if (P.caustic.z > 0.5 && P.opts.x != 1u) { lit += dot(caustic_at(p, vec3f(0.,1.,0.)), vec3f(0.333)); }
+  // Retain full energy until the final display matte is resolved. A
+  // physical receiver or reflected floor uses the unclamped irradiance.
+  if (P.caustic.z > 0.5 && mode() != 1u) { lit += dot(floor_caustic(p), vec3f(0.2126, 0.7152, 0.0722)); }
+  if (bounce_receiver() || (mode() == 0u && P.caustic.z > 1.5)) {
+    receiver_energy = vec2f(lit, free);
+  }
   return lit / free;
 }
 
@@ -1363,7 +3701,7 @@ fn decode_srgb(c: vec3f) -> vec3f {
 }
 
 fn map_texel(layer: f32, uv: vec2f) -> vec4f {
-  return textureSampleLevel(maps, map_samp, fract(uv), i32(layer), 0.0);
+  return textureSampleLevel(maps, map_samp, fract(uv), i32(layer), sample_mip_lod);
 }
 
 // Continuous object-space noise, shared by native Metal and portable WebGPU.
@@ -1379,26 +3717,34 @@ fn wrap_imported(value:f32,mode:f32,dimension:f32)->f32 {
   if(mode<1.5){return clamp(value,half_pixel,1.-half_pixel);}
   return clamp(1.-abs(2.*fract(value*0.5)-1.),half_pixel,1.-half_pixel);
 }
-fn imported_texel(material:u32,slot:u32,uv0:vec2f,uv1:vec2f)->vec4f {
-  let map=materials[material].physical_maps[slot];
+fn sample_imported_map(map:TextureMap,uv0:vec2f,uv1:vec2f)->vec4f {
   if(map.info.x<0.){return vec4f(1.);}
   let uv=vec3f(select(uv0,uv1,map.info.y>0.5),1.);
   let transformed=vec2f(dot(map.u.xyz,uv),dot(map.v.xyz,uv));
-  let dimensions=vec2f(textureDimensions(maps));
-  let at=vec2f(wrap_imported(transformed.x,map.info.z,dimensions.x),wrap_imported(transformed.y,map.info.w,dimensions.y));
+  var at = fract(transformed);
+  if (map.info.z >= 0.5 || map.info.w >= 0.5) {
+    let dimensions=vec2f(textureDimensions(maps));
+    at=vec2f(wrap_imported(transformed.x,map.info.z,dimensions.x),wrap_imported(transformed.y,map.info.w,dimensions.y));
+  }
   return textureSampleLevel(maps,map_samp,at,i32(map.info.x),0.);
 }
-fn imported_normal(material:u32,slot:u32,uv0:vec2f,uv1:vec2f,n:vec3f,ng:vec3f,instance:u32,t:Tri,scale:vec2f)->vec3f {
+fn imported_texel(material:u32,slot:u32,uv0:vec2f,uv1:vec2f)->vec4f {
+  return sample_imported_map(materials[material].physical_maps[slot],uv0,uv1);
+}
+fn imported_normal(material:u32,slot:u32,uv0:vec2f,uv1:vec2f,n:vec3f,ng:vec3f,instance:u32,tri_idx:u32,scale:vec2f)->vec3f {
   let map=materials[material].physical_maps[slot];
-  let raw=select(t.tangent,t.tangent_secondary,map.info.y>0.5);
-  let tangent=vector_to_world(instance,raw.xyz);
+  var local_tangent:vec4f;
+  if(map.info.y>0.5){local_tangent=tris[tri_idx].tangent_secondary;}
+  else{local_tangent=tris[tri_idx].tangent;}
+  let raw=world_tangent(instance,local_tangent);
+  let tangent=raw.xyz;
   if(dot(tangent,tangent)<1e-10){return n;}
   let tg=safe_normalize(tangent-n*dot(n,tangent));let bt=cross(n,tg)*raw.w;
   let determinant=map.u.x*map.v.y-map.u.y*map.v.x;
   if(abs(determinant)<1e-10){return n;}
   let transformed=safe_normalize(tg*map.v.y-bt*map.v.x)*sign(determinant);
   let bitangent=cross(n,transformed)*raw.w*sign(determinant);
-  let pixel=imported_texel(material,slot,uv0,uv1).xyz*2.-1.;
+  let pixel=sample_imported_map(map,uv0,uv1).xyz*2.-1.;
   let normal=transformed*pixel.x*scale.x+bitangent*pixel.y*scale.y+n*pixel.z;
   if(dot(normal,normal)<1e-10){return n;}
   let mapped=safe_normalize(normal);return select(n,mapped,dot(mapped,ng)>0.);
@@ -1412,7 +3758,32 @@ fn hit_object(h:Hit)->u32 {
   return u32(tris[u32(h.tri)].uv2m.w);
 }
 
+// Keep perturbed/smooth normals from reflecting rays below the geometric face
+// (matching Cycles' ensure_valid_reflection), eliminating grazing dark fringes.
+fn ensure_valid_reflection(ng: vec3f, v: vec3f, n: vec3f) -> vec3f {
+  let nv = dot(n, v);
+  let ngv = dot(ng, v);
+  if (ngv <= 1e-6) { return select(n, ng, nv <= 0.); }
+  let threshold = min(0.9 * ngv, 0.01);
+  if (nv > 0.) {
+    let r = 2. * nv * n - v;
+    if (dot(ng, r) >= threshold) { return n; }
+  }
+  let r_raw = select(reflect(-v, ng), 2. * nv * n - v, nv > 0.);
+  let r_tan = r_raw - dot(ng, r_raw) * ng;
+  let t2 = dot(r_tan, r_tan);
+  if (t2 <= 1e-12) { return ng; }
+  let r_new = r_tan * (sqrt(max(1. - threshold * threshold, 0.)) * inverseSqrt(t2)) + ng * threshold;
+  let fixed = v + r_new;
+  return select(ng, safe_normalize(fixed), dot(fixed, fixed) > 1e-12);
+}
+
 struct Surface { p: vec3f, n: vec3f, ng: vec3f, uv: vec2f, m: Material, object: u32 }
+
+fn smooth_normal(h: Hit) -> vec3f {
+  let t = tris[u32(h.tri)];
+  return safe_normalize(normal_to_world(h.inst, t.n0.xyz * (1. - h.b.x - h.b.y) + t.n1.xyz * h.b.x + t.n2.xyz * h.b.y));
+}
 
 // The hit's position, normals and material with its texture maps applied.
 fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
@@ -1420,50 +3791,136 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
   let w = 1.0 - h.b.x - h.b.y;
   let p = ro + rd * h.t;
   let p0 = pos[3u * i].xyz;
+  let e1 = pos[3u * i + 1u].xyz - p0;
+  let e2 = pos[3u * i + 2u].xyz - p0;
+  // Include triangle extent in world space so huge planes near the origin keep
+  // enough offset above Metal RT BLAS quantization precision.
+  let ow = inst_base(h.inst) + 6u;
+  let world_scale = max(length(sdata[ow].xyz), max(length(sdata[ow + 1u].xyz), length(sdata[ow + 2u].xyz)));
+  let local_span = max(max(abs(e1.x), max(abs(e1.y), abs(e1.z))), max(abs(e2.x), max(abs(e2.y), abs(e2.z))));
+  note_epsilon(p, h.t, local_span * world_scale);
   // Geometry is stored in its model's space; normals go to world space.
-  let ng = normal_to_world(h.inst, cross(pos[3u * i + 1u].xyz - p0, pos[3u * i + 2u].xyz - p0));
+  let no = inst_base(h.inst) + 3u;
+  let nm0 = sdata[no].xyz;
+  let nm1 = sdata[no + 1u].xyz;
+  let nm2 = sdata[no + 2u].xyz;
+  let ng_l = cross(e1, e2);
+  let ng = safe_normalize(vec3f(dot(nm0, ng_l), dot(nm1, ng_l), dot(nm2, ng_l)));
   let tn0 = tris[i].n0;
   let tn1 = tris[i].n1;
   let tn2 = tris[i].n2;
-  let uv01 = tris[i].uv01;
   let uv2m = tris[i].uv2m;
-  var n = normal_to_world(h.inst, tn0.xyz * w + tn1.xyz * h.b.x + tn2.xyz * h.b.y);
+  let n_l = tn0.xyz * w + tn1.xyz * h.b.x + tn2.xyz * h.b.y;
+  var n = safe_normalize(vec3f(dot(nm0, n_l), dot(nm1, n_l), dot(nm2, n_l)));
   if (dot(n,n) < 0.5) { n=ng; }
   if (dot(n, ng) < 0.0) { n = -n; } // normals and winding may disagree
-  let uv = uv01.xy * w + uv01.zw * h.b.x + uv2m.xy * h.b.y;
   let mi = u32(uv2m.z);
   var m=materials[mi].base;
+  var spec_color = vec4f(1., 1., 1., m.spec.x);
+  var sheen_color = vec4f(1.);
+  var thickness = 0.;
+  var aniso_rot = 0.;
+  var normal_scale_y = 1.;
+  var uv = vec2f(0.0);
+  var uv_secondary = vec2f(0.0);
+  var map_mask = 0u;
+  var is_imported = false;
+  if (cap_on(16u)) {
+    let p3 = materials[mi].imported.physical3;
+    if (p3.w > 0.5) {
+      is_imported = true;
+      map_mask = u32(p3.z);
+      normal_scale_y = p3.x;
+      spec_color = materials[mi].imported.specular_color;
+      if (cap_on(2048u) || cap_on(64u)) {
+        sheen_color = materials[mi].imported.sheen_color;
+      }
+      if (spec_on(131072u)) {
+        thickness = materials[mi].imported.physical.x;
+      }
+      if (spec_on(262144u)) {
+        aniso_rot = materials[mi].imported.physical.y;
+      }
+      if (map_mask != 0u) {
+        let uv01 = tris[i].uv01;
+        uv = uv01.xy * w + uv01.zw * h.b.x + uv2m.xy * h.b.y;
+        uv_secondary = uv;
+        if (spec_on(2097152u) && (map_mask & 1048576u) != 0u) {
+          let uv01_s = tris[i].uv01_secondary;
+          let uv2_s = tris[i].uv2_secondary;
+          uv_secondary = uv01_s.xy * w + uv01_s.zw * h.b.x + uv2_s.xy * h.b.y;
+        }
+      }
+    }
+  }
+  if (!is_imported && (spec_on(524288u) || cap_on(32u) || cap_on(4096u))) {
+    let uv01 = tris[i].uv01;
+    uv = uv01.xy * w + uv01.zw * h.b.x + uv2m.xy * h.b.y;
+  } else if (is_imported && map_mask == 0u && (cap_on(32u) || cap_on(4096u))) {
+    let uv01 = tris[i].uv01;
+    uv = uv01.xy * w + uv01.zw * h.b.x + uv2m.xy * h.b.y;
+  }
   // Legacy Three/OBJ maps upload top-down rows into native textures. Sampling
   // V with the opposite origin preserves the original tangent basis. Physical
   // glTF slots below have their own UV transform and must not inherit this.
   let map_uv=select(uv,vec2f(uv.x,1.-uv.y),(u32(m.policy.y)&128u)!=0u);
-  var imported: Imported;
-  var uv_secondary = uv;
-  if (cap_on(16u)) {
-    imported = imported_defaults(materials[mi].imported, m);
-    let uv01_s = tris[i].uv01_secondary;
-    let uv2_s = tris[i].uv2_secondary;
-    uv_secondary = uv01_s.xy * w + uv01_s.zw * h.b.x + uv2_s.xy * h.b.y;
-  } else {
-    imported = Imported(vec4f(1.,1.,1.,m.spec.x), vec4f(1.), vec4f(1.,1.,1.,0.), vec4f(0.,0.,1.38,100.), vec4f(400.,1.,1.,1.), vec4f(1.,0.,0.,0.));
-  }
-  if(cap_on(16u) && imported.physical3.w>0.5){
-    let c=imported_texel(mi,0u,uv,uv_secondary);
-    m.base=vec4f(m.base.xyz*decode_srgb(c.rgb),m.base.w);m.extra.z*=c.a;
-    m.emit=vec4f(m.emit.xyz*decode_srgb(imported_texel(mi,1u,uv,uv_secondary).rgb),m.emit.w);
-    m.spec.x*=imported_texel(mi,2u,uv,uv_secondary).g;m.base.w*=imported_texel(mi,3u,uv,uv_secondary).b;
-    m.policy.x*=mix(1.,imported_texel(mi,5u,uv,uv_secondary).r,imported.physical2.w);
-    m.spec.y*=imported_texel(mi,6u,uv,uv_secondary).r;m.spec.z*=imported_texel(mi,7u,uv,uv_secondary).g;
-    m.spec.w*=imported_texel(mi,9u,uv,uv_secondary).r;imported.physical.x*=imported_texel(mi,10u,uv,uv_secondary).g;
-    m.extra.y*=imported_texel(mi,11u,uv,uv_secondary).a;
-    imported.specular_color=vec4f(imported.specular_color.rgb*decode_srgb(imported_texel(mi,12u,uv,uv_secondary).rgb),imported.specular_color.w*imported_texel(mi,14u,uv,uv_secondary).a);
-    imported.sheen_color=vec4f(imported.sheen_color.rgb*decode_srgb(imported_texel(mi,13u,uv,uv_secondary).rgb),imported.sheen_color.w*imported_texel(mi,15u,uv,uv_secondary).r);
-    m.layers.y=select(0.,mix(imported.physical.w,imported.physical2.x,imported_texel(mi,16u,uv,uv_secondary).g),imported.sheen_color.w>0.);
-    if(materials[mi].physical_maps[17u].info.x>=0.){
-      let a=imported_texel(mi,17u,uv,uv_secondary);m.extra.w*=a.b;
-      let direction=a.rg*2.-1.;if(dot(direction,direction)>1e-8){imported.physical.y+=atan2(direction.y,direction.x);}
+  if(cap_on(16u) && is_imported){
+    if (map_mask != 0u) {
+      if ((map_mask & 1u) != 0u) {
+        let c=imported_texel(mi,0u,uv,uv_secondary);
+        m.base=vec4f(m.base.xyz*decode_srgb(c.rgb),m.base.w);m.extra.z*=c.a;
+      }
+      if ((map_mask & 2u) != 0u) {
+        m.emit=vec4f(m.emit.xyz*decode_srgb(imported_texel(mi,1u,uv,uv_secondary).rgb),m.emit.w);
+      }
+      if (spec_on(2097152u)) {
+        var orm_tex = vec4f(1.0);
+        if ((map_mask & 4u) != 0u) {
+          orm_tex = imported_texel(mi,2u,uv,uv_secondary);
+          m.spec.x*=orm_tex.g;
+        }
+        if ((map_mask & 8u) != 0u) {
+          if ((map_mask & 262144u) != 0u) { m.base.w*=orm_tex.b; }
+          else { m.base.w*=imported_texel(mi,3u,uv,uv_secondary).b; }
+        }
+        if ((map_mask & 32u) != 0u) {
+          var ao_r = orm_tex.r;
+          if ((map_mask & 524288u) == 0u) { ao_r = imported_texel(mi,5u,uv,uv_secondary).r; }
+          m.policy.x*=mix(1.,ao_r,materials[mi].imported.physical2.w);
+        }
+        if (spec_on(134217728u) && (map_mask & 64u) != 0u) { m.spec.y*=imported_texel(mi,6u,uv,uv_secondary).r; }
+        if (spec_on(134217728u) && (map_mask & 128u) != 0u) { m.spec.z*=imported_texel(mi,7u,uv,uv_secondary).g; }
+        if (spec_on(131072u) && (map_mask & 512u) != 0u) { m.spec.w*=imported_texel(mi,9u,uv,uv_secondary).r; }
+        if (spec_on(131072u) && (map_mask & 1024u) != 0u) { thickness*=imported_texel(mi,10u,uv,uv_secondary).g; }
+        if ((map_mask & 2048u) != 0u) { m.extra.y*=imported_texel(mi,11u,uv,uv_secondary).a; }
+        if ((map_mask & 4096u) != 0u) {
+          spec_color=vec4f(spec_color.rgb*decode_srgb(imported_texel(mi,12u,uv,uv_secondary).rgb),spec_color.w);
+        }
+        if (cap_on(2048u) && (map_mask & 16384u) != 0u) {
+          spec_color.w*=imported_texel(mi,14u,uv,uv_secondary).a;
+        }
+        if (cap_on(2048u) && (map_mask & 8192u) != 0u) {
+          sheen_color=vec4f(sheen_color.rgb*decode_srgb(imported_texel(mi,13u,uv,uv_secondary).rgb),sheen_color.w);
+        }
+        if (cap_on(64u) && (map_mask & 32768u) != 0u) {
+          sheen_color.w*=imported_texel(mi,15u,uv,uv_secondary).r;
+        }
+        if (spec_on(262144u) && (map_mask & 131072u) != 0u) {
+          let a=imported_texel(mi,17u,uv,uv_secondary);m.extra.w*=a.b;
+          let direction=a.rg*2.-1.;if(dot(direction,direction)>1e-8){aniso_rot+=atan2(direction.y,direction.x);}
+        }
+      }
     }
-  }else{
+    if (cap_on(64u)) {
+      if (spec_on(2097152u) && sheen_color.w > 0.) {
+        var irid_g = 1.0;
+        if ((map_mask & 65536u) != 0u) { irid_g = imported_texel(mi,16u,uv,uv_secondary).g; }
+        m.layers.y = mix(materials[mi].imported.physical.w, materials[mi].imported.physical2.x, irid_g);
+      } else {
+        m.layers.y = 0.;
+      }
+    }
+  }else if(spec_on(524288u)){
   if (m.maps.x >= 0.0) {
     let c = map_texel(m.maps.x, map_uv);
     m.base = vec4f(m.base.xyz * decode_srgb(c.rgb), m.base.w);
@@ -1479,43 +3936,57 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
   if (m.maps2.y >= 0.0) { m.base.w *= map_texel(m.maps2.y, map_uv).b; }
   if (m.maps2.z >= 0.0) { m.policy.x *= map_texel(m.maps2.z, map_uv).r; }
   }
-  if ((u32(m.policy.y) & 16u) != 0u) {
+  if (spec_on(16777216u) && (u32(m.policy.y) & 16u) != 0u) {
     let c = unpack4x8unorm(bitcast<u32>(tn0.w)) * w + unpack4x8unorm(bitcast<u32>(tn1.w)) * h.b.x + unpack4x8unorm(bitcast<u32>(tn2.w)) * h.b.y;
     m.base = vec4f(m.base.xyz * c.rgb, m.base.w); m.extra.z *= c.a;
     if ((u32(m.policy.y) & 8u) != 0u) { m.emit = vec4f(m.emit.xyz*c.rgb,m.emit.w); }
   }
-  let instance_base=P.counts.x*4u+h.inst*9u;
-  if((u32(max(sdata[instance_base+4u].w,0.))&1u)!=0u){
-    let color=vec3f(sdata[instance_base+6u].w,sdata[instance_base+7u].w,sdata[instance_base+8u].w);
-    m.base=vec4f(m.base.xyz*color,m.base.w);
-    if((u32(m.policy.y)&8u)!=0u){m.emit=vec4f(m.emit.xyz*color,m.emit.w);}
+  if (spec_on(33554432u)) {
+    let instance_base=P.counts.x*4u+h.inst*9u;
+    if((u32(max(sdata[instance_base+4u].w,0.))&1u)!=0u){
+      let color=vec3f(sdata[instance_base+6u].w,sdata[instance_base+7u].w,sdata[instance_base+8u].w);
+      m.base=vec4f(m.base.xyz*color,m.base.w);
+      if((u32(m.policy.y)&8u)!=0u){m.emit=vec4f(m.emit.xyz*color,m.emit.w);}
+    }
   }
-  if (m.extra.z < m.policy.z) { m.extra.z = 0.0; }
+  if (spec_on(67108864u) && m.extra.z < m.policy.z) { m.extra.z = 0.0; }
   var coat_normal=n;
-  let tri_tangent = tris[i].tangent;
-  var tangent=vector_to_world(h.inst,tri_tangent.xyz);
-  if(cap_on(16u) && imported.physical3.w>0.5){
-    let t_full = tris[i];
-    let normal=materials[mi].physical_maps[4u];
-    if(normal.info.x>=0.){n=imported_normal(mi,4u,uv,uv_secondary,n,ng,h.inst,t_full,vec2f(m.maps2.w,imported.physical3.x));}
-    if(materials[mi].physical_maps[8u].info.x>=0. && m.spec.y>0.){
-      coat_normal=imported_normal(mi,8u,uv,uv_secondary,coat_normal,ng,h.inst,t_full,imported.physical2.yz);
-    }
-    let anisotropy=materials[mi].physical_maps[17u];
-    if(anisotropy.info.y>0.5){tangent=vector_to_world(h.inst,t_full.tangent_secondary.xyz);}
-    if(dot(tangent,tangent)>1e-10){
-      let raw=select(t_full.tangent,t_full.tangent_secondary,anisotropy.info.y>0.5);
-      tangent=safe_normalize(tangent-n*dot(n,tangent));var handed=raw.w;
-      if(anisotropy.info.x>=0.){
-        let determinant=anisotropy.u.x*anisotropy.v.y-anisotropy.u.y*anisotropy.v.x;
-        if(abs(determinant)>1e-10){tangent=safe_normalize(tangent*anisotropy.v.y-cross(n,tangent)*raw.w*anisotropy.v.x)*sign(determinant);handed*=sign(determinant);}
+  var tangent=vec3f(0.);
+  if (spec_on(4194304u) || spec_on(262144u) || spec_on(524288u) || spec2_on(1u)) {
+    if(cap_on(16u) && is_imported){
+      if (spec_on(4194304u)) {
+        if ((map_mask & 16u) != 0u) {
+          n=imported_normal(mi,4u,uv,uv_secondary,n,ng,h.inst,i,vec2f(m.maps2.w,normal_scale_y));
+        }
+        if (spec_on(134217728u) && (map_mask & 256u) != 0u && m.spec.y>0.) {
+          coat_normal=imported_normal(mi,8u,uv,uv_secondary,coat_normal,ng,h.inst,i,materials[mi].imported.physical2.yz);
+        }
       }
-      tangent=tangent*cos(imported.physical.y)+cross(n,tangent)*handed*sin(imported.physical.y);
+      if (spec_on(262144u) && m.extra.w != 0.) {
+        let anisotropy=materials[mi].physical_maps[17u];
+        var aniso_tangent:vec4f;
+        if(anisotropy.info.y>0.5){aniso_tangent=tris[i].tangent_secondary;}
+        else{aniso_tangent=tris[i].tangent;}
+        let raw=world_tangent(h.inst,aniso_tangent);
+        tangent=raw.xyz;
+        if(dot(tangent,tangent)>1e-10){
+          tangent=safe_normalize(tangent-n*dot(n,tangent));var handed=raw.w;
+          if(spec_on(2097152u) && (map_mask & 131072u) != 0u){
+            let determinant=anisotropy.u.x*anisotropy.v.y-anisotropy.u.y*anisotropy.v.x;
+            if(abs(determinant)>1e-10){tangent=safe_normalize(tangent*anisotropy.v.y-cross(n,tangent)*raw.w*anisotropy.v.x)*sign(determinant);handed*=sign(determinant);}
+          }
+          tangent=tangent*cos(aniso_rot)+cross(n,tangent)*handed*sin(aniso_rot);
+        }
+      }
+    }else if((spec_on(524288u) && m.maps.w>=0.) || (spec_on(262144u) && m.extra.w != 0.) || (cap_on(32u) && spec2_on(1u) && m.policy.w == 7.)){
+      let tri_tangent = world_tangent(h.inst,tris[i].tangent);
+      tangent=tri_tangent.xyz;
+      if(spec_on(524288u) && m.maps.w>=0. && dot(tangent,tangent)>0.){
+        let texnormal=map_texel(m.maps.w,map_uv).xyz*2.-1.;let tn=vec3f(texnormal.xy*m.maps2.w,texnormal.z);
+        let tg=safe_normalize(tangent-n*dot(n,tangent));let bt=cross(n,tg)*tri_tangent.w;
+        let mapped=safe_normalize(tg*tn.x+bt*tn.y+n*tn.z);if(dot(mapped,ng)>0.){n=mapped;}
+      }
     }
-  }else if(m.maps.w>=0. && dot(tangent,tangent)>0.){
-    let texnormal=map_texel(m.maps.w,map_uv).xyz*2.-1.;let tn=vec3f(texnormal.xy*m.maps2.w,texnormal.z);
-    let tg=safe_normalize(tangent-n*dot(n,tangent));let bt=cross(n,tg)*tri_tangent.w;
-    let mapped=safe_normalize(tg*tn.x+bt*tn.y+n*tn.z);if(dot(mapped,ng)>0.){n=mapped;}
   }
   if(cap_on(32u) && m.policy.w>0.){
     let local=to_object(h.inst,p,1.);let kind=u32(m.policy.w);
@@ -1526,7 +3997,7 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
       m.base=vec4f(m.base.xyz*mix(0.72,1.22,broad)*mix(0.86,1.12,grain),m.base.w);
       m.spec.x=clamp(m.spec.x+(grain-.5)*.15,.02,1.);
       let fade=1.-smoothstep(.015,.12,footprint);
-      if(fade>0. && P.opts.x!=1u){
+      if(fade>0. && mode()!=1u){
         let q=local*38.;let h0=nature_noise(q);
         let grad=vec3f(nature_noise(q+vec3f(.08,0.,0.))-h0,nature_noise(q+vec3f(0.,.08,0.))-h0,nature_noise(q+vec3f(0.,0.,.08))-h0);
         let o=inst_base(h.inst)+3u;let bump=vec3f(dot(sdata[o].xyz,grad),dot(sdata[o+1u].xyz,grad),dot(sdata[o+2u].xyz,grad));let candidate=safe_normalize(n-(bump-n*dot(n,bump))*1.8*fade);
@@ -1541,61 +4012,155 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
       let midrib=1.-smoothstep(.012,.045,abs(uv.x-.5));
       let veins=pow(max(0.,cos((uv.y+abs(uv.x-.5)*.7)*80.)),12.)*.09;
       m.base=vec4f(m.base.xyz*(.84+.22*uv.y+veins+midrib*.12),m.base.w);
+    }else if(spec2_on(2u) && kind==8u){
+      // Band-limited procedural bead-blasted anodized aluminum micro-grain
+      // (Apple CNC anodized glass-bead finish: ~75-180 um micro-sparkle).
+      // Multi-scale isotropic 3D bead frequencies resolve crisp fine grain in
+      // macro close-ups on both mm-scale (MacBook preset) and m-scale (glTF)
+      // geometry while prefiltering smoothly into GGX roughness at distance.
+      let freqs = array<f32, 4>(5.5, 13.0, 5500.0, 13000.0);
+      let amps = array<f32, 4>(0.022, 0.028, 0.022, 0.028);
+      var grain_acc = 0.0;
+      var grain_w = 0.0;
+      var faded_var = 0.0;
+      var bump_grad = vec3f(0.0);
+      for (var oct = 0u; oct < 4u; oct++) {
+        let f = freqs[oct];
+        let pf = f * footprint;
+        // Fade in only near the physical grain band (prevents mm-scale octaves
+        // from creating coarse blotches in metre-scale scenes), fade out before Nyquist.
+        let lo_in = smoothstep(0.08, 0.20, pf);
+        let hi_out = 1.0 - smoothstep(0.45, 1.05, pf);
+        let vis = lo_in * hi_out;
+        let filtered = lo_in * (1.0 - hi_out);
+        faded_var += filtered * (amps[oct] * amps[oct] * 0.35);
+        if (vis > 0.001) {
+          let q = local * f;
+          let h0 = nature_noise(q);
+          grain_acc += (h0 - 0.5) * vis;
+          grain_w += vis;
+          if (mode() != 1u) {
+            let eps = 0.18;
+            let gx = nature_noise(q + vec3f(eps, 0., 0.)) - h0;
+            let gy = nature_noise(q + vec3f(0., eps, 0.)) - h0;
+            let gz = nature_noise(q + vec3f(0., 0., eps)) - h0;
+            bump_grad += vec3f(gx, gy, gz) * (amps[oct] * vis / eps);
+          }
+        }
+      }
+      if (grain_w > 0.0) {
+        let g = grain_acc / max(grain_w, 1.0);
+        m.base = vec4f(m.base.xyz * (1.0 + g * 0.045), m.base.w);
+        m.spec.x = clamp(m.spec.x + g * 0.075, 0.04, 0.95);
+      }
+      if (faded_var > 0.0) {
+        m.spec.x = clamp(sqrt(m.spec.x * m.spec.x + faded_var), 0.04, 0.95);
+      }
+      if (dot(bump_grad, bump_grad) > 1e-10) {
+        let o = inst_base(h.inst) + 3u;
+        let bump = vec3f(dot(sdata[o].xyz, bump_grad), dot(sdata[o+1u].xyz, bump_grad), dot(sdata[o+2u].xyz, bump_grad));
+        let candidate = safe_normalize(n - (bump - n * dot(n, bump)));
+        if (dot(candidate, ng) > 0.) { n = candidate; }
+      }
     }
     // Procedural tint must remain a bounded surface reflectance (including snow).
     m.base=vec4f(clamp(m.base.xyz,vec3f(0.),vec3f(1.)),m.base.w);
   }
-  if (cap_on(32u) && m.layers.w > 0.0) { n = droplets(n, uv, m.layers.w);coat_normal=droplets(coat_normal,uv,m.layers.w); }
-  if(imported.physical3.w<0.5){coat_normal=n;}
+  if (cap_on(4096u) && m.layers.w > 0.0) {
+    n = droplets(n, uv, m.layers.w);
+    if (spec_on(134217728u)) { coat_normal=droplets(coat_normal,uv,m.layers.w); }
+  }
+  if (spec_on(134217728u) && !is_imported) { coat_normal=n; }
   // Interpolated or mapped normals may face behind this ray on an otherwise
   // visible polygon (notably coarse terrain ridges). Such a shading frame
   // makes every reflective BSDF return zero. Fall back to the real face normal
   // only for that invalid frame; retain authored smooth/bump normals elsewhere.
-  let facing = select(-1.,1.,dot(ng,-rd)>=0.);
-  if(dot(n,-rd)*facing<=0.){n=ng;}
-  if(dot(coat_normal,-rd)*facing<=0.){coat_normal=ng;}
+  let facing = select(-1., 1., dot(ng, -rd) >= 0.);
+  if (dot(n, -rd) * facing <= 0.) { n = ng; }
+  if (spec_on(134217728u) && dot(coat_normal, -rd) * facing <= 0.) { coat_normal = ng; }
   m.spec.x = max(m.spec.x, 0.002);
-  let volume=select(vec4f(1.,1.,1.,0.),imported.volume,imported.physical3.w>0.5 && imported.physical.x>0.);
-  if(imported.physical3.w<0.5){imported.specular_color.w=m.spec.x;}
-  m.maps=imported.specular_color;shading.sampled_sheen=imported.sheen_color;
-  m.policy.z=imported.physical.z;
-  if(imported.physical3.w>0.5 && imported.physical.x<=0.){m.policy.y=f32(u32(m.policy.y)|64u);}
-  shading.sampled_tangent=tangent;shading.sampled_coat_normal=coat_normal;shading.volume=volume;
+  if(!is_imported){spec_color.w=m.spec.x;}
+  m.maps=spec_color;
+  if (cap_on(2048u) || cap_on(64u)) {
+    shading.sampled_sheen = sheen_color;
+    // Native sheen is white. Reuse its tint slots for the LTC transform,
+    // keeping the film weight in w. Imported materials retain their tint.
+    if (cap_on(2048u) && m.layers.x > 0. && !is_imported) {
+      let fraction = (1. - m.base.w) * (1. - m.spec.w);
+      if (fraction > 0.) {
+        let f = microfiber(abs(dot(n,rd)), m.maps.w, fraction * m.layers.x);
+        shading.sampled_sheen = vec4f(f, sheen_color.w);
+        m.policy.y = f32(u32(m.policy.y) | NATIVE_FIBER);
+      }
+    }
+  }
+  if (cap_on(64u)) {
+    if (is_imported) { m.policy.z = materials[mi].imported.physical.z; }
+    else { m.policy.z = 1.38; }
+  }
+  if (spec_on(131072u)) {
+    var volume = vec4f(1.,1.,1.,0.);
+    if (is_imported && thickness > 0.) { volume = materials[mi].imported.volume; }
+    shading.volume = volume;
+    if (is_imported && thickness <= 0.) { m.policy.y = f32(u32(m.policy.y) | 64u); }
+  }
+  if (spec_on(262144u) || spec2_on(1u)) { shading.sampled_tangent = tangent; }
+  if (spec_on(134217728u)) { shading.sampled_coat_normal = coat_normal; }
+  shading.sampled_light_group = material_light_group(mi);
   return Surface(p,n,ng,uv,m,hit_object(h));
 }
 
-fn hash2(c: vec2f) -> vec2f {
-  let h = vec2u(pcg((bitcast<u32>(c.x) * 1597334677u) ^ pcg(bitcast<u32>(c.y))), pcg((bitcast<u32>(c.y) * 3812015801u) ^ bitcast<u32>(c.x)));
-  return vec2f(h) * (1.0 / 4294967296.0);
+// A deterministic glass/coat reflection stops here, so there is no
+// second BSDF technique to balance against. Integrate the whole lamp
+// sample plus the dome and focused light on the physical floor.
+fn mirror_floor(q: vec3f) -> vec3f {
+  let n = vec3f(0., 1., 0.);
+  let origin = q + n * ray_epsilon();
+  var irradiance = vec3f(0.);
+  let count = light_sample_count();
+  for (var i = 0u; i < count; i++) {
+    var li = i;
+    if (count == 1u && P.counts.x > 1u) { li = choose_light(origin); }
+    if (!light_links_surface(li, 0u)) { continue; }
+    let light = light_at(li);
+    let ls = sample_light(light, origin);
+    if (ls.pdf <= 0. || ls.dir.y <= 0.) { continue; }
+    var value = ls.radiance * (ls.dir.y / (ls.pdf * light_selection_pdf(li, origin)));
+    if (shadows_on() || shadowless(light)) {
+      value *= lamp_visibility(light, origin, ls.dir, ls.dist);
+    }
+    irradiance += value;
+  }
+  if (P.caustic.z > 0.5 && mode() != 1u) { irradiance += floor_caustic(q); }
+  let sky_dir = cosine_dir(n, rnd2());
+  let sky = environment(sky_dir);
+  if (any(sky > vec3f(0.))) {
+    var visibility = 1.;
+    if (shadows_on()) { visibility = ambient_visibility(origin, sky_dir, BIG); }
+    irradiance += PI * sky * visibility;
+  }
+  return irradiance * (P.env_horizon.w / PI);
 }
 
-// Water droplets on a surface: beads in a jittered grid over UV space. Inside
-// a bead the normal tilts like a lens, so it bends reflections and the content
-// behind it. `amount` sets how many cells carry a bead and how large they are.
-fn droplets(n: vec3f, uv: vec2f, amount: f32) -> vec3f {
-  let scale = 36.0;
-  let q = uv * scale;
-  let cell = floor(q);
-  var best = vec3f(0.0, 0.0, 1e9); // offset xy, distance²
-  var radius = 0.0;
-  for (var j = -1; j <= 1; j++) {
-    for (var i = -1; i <= 1; i++) {
-      let c = cell + vec2f(f32(i), f32(j));
-      let h = hash2(c);
-      if (h.x > amount) { continue; }
-      let centre = c + 0.2 + 0.6 * hash2(c + 17.0);
-      let r = 0.18 + 0.32 * h.y * amount;
-      let d = q - centre;
-      let d2 = dot(d, d);
-      if (d2 < r * r && d2 < best.z) { best = vec3f(d / r, d2); radius = r; }
-    }
+// The extra bounce ends at the emitter. Apply its coverage and exit
+// layers as in path_core, without another ray or a stochastic alpha test.
+fn split_emission(p: vec3f, d: vec3f, h: Hit) -> vec3f {
+  if (all(tri_material(h.tri).emit.xyz <= vec3f(0.))) { return vec3f(0.); }
+  let sf = surface(p, d, h);
+  if (defer_aniso && sf.m.extra.w != 0.0) {
+    hit_aniso = true;
+    return vec3f(0.0);
   }
-  if (radius <= 0.0) { return n; }
-  // A spherical cap: the slope grows toward the bead's rim.
-  let off = best.xy;
-  let h = sqrt(max(1.0 - dot(off, off), 0.02));
-  let tb = basis(n);
-  return safe_normalize(tb * vec3f(off.x * 0.9, off.y * 0.9, h));
+  let front = dot(d, sf.ng) < 0.;
+  if (!front && (u32(sf.m.policy.y) & 4u) == 0u) { return vec3f(0.); }
+  let nv = max(abs(dot(d, shading.sampled_coat_normal)), 1e-4);
+  let coat = 1. - sf.m.spec.y * fresnel_dielectric(nv, 1.5);
+  var fiber = 1.;
+  if (cap_on(2048u) && sf.m.layers.x > 0.) {
+    shading.sheen = shading.sampled_sheen;
+    fiber -= sheen_exit_energy(sf.m, max(abs(dot(d, sf.n)), 1e-4));
+  }
+  return sf.m.emit.xyz * (coat * fiber * sf.m.extra.z);
 }
 
 // Radiance arriving along a mirror direction: a light, the dome, the floor
@@ -1603,117 +4168,415 @@ fn droplets(n: vec3f, uv: vec2f, amount: f32) -> vec3f {
 fn mirror_radiance(p: vec3f, d: vec3f) -> vec3f {
   let h = secondary_intersect(p, d, BIG);
   let tf = floor_t(p, d);
-  let light_hit=closest_light(p,d,min(h.t,tf));
-  if(light_hit.t<h.t && light_hit.t<tf){return light_emit(light_at(light_hit.light),p+d*light_hit.t,d);}
-  if (h.tri < 0 && tf >= BIG) { return environment(d) + sun_seen(d); }
+  let lamps = light_hits(p, d, min(h.t, tf));
+  if (min(lamps.panel.t, lamps.bulb.t) < min(h.t, tf)) {
+    return reflected_lights(lamps, p, d, min(h.t, tf), 0., vec3f(0.), vec3f(1.));
+  }
+  if (h.tri < 0 && tf >= BIG) {
+    var sky = environment(d);
+    if (lamps.sun) { sky += sun_seen(d); }
+    return sky;
+  }
   if (tf < h.t) {
-    let q = p + d * tf;
-    let n = vec3f(0.0, 1.0, 0.0);
-    let dummy = floor_material();
-    return sample_lights(q + n * ray_epsilon(), n, -d, dummy, Lobes(0.0, 0.0, 1.0, 0.0), true);
+    return mirror_floor(p + d * tf);
   }
   let sf = surface(p, d, h);
+  if (defer_aniso && sf.m.extra.w != 0.0) {
+    hit_aniso = true;
+    return vec3f(0.0);
+  }
   var n = sf.n;
   var ng = sf.ng;
   if (dot(d, ng) > 0.0) { n = -n; ng = -ng; }
+  if (sf.m.base.w > 0. || sf.m.extra.y > 0.) { n = ensure_valid_reflection(ng, -d, n); }
   let nv = max(dot(n, -d), 1e-4);
-  let saved_sheen=shading.sheen;shading.sheen=shading.sampled_sheen;
-  shading.tangent=shading.sampled_tangent;shading.coat_normal=select(shading.sampled_coat_normal,-shading.sampled_coat_normal,dot(d,sf.ng)>0.);
-  var result=sf.m.emit.xyz + sample_lights(sf.p + ng * ray_epsilon(), n, -d, sf.m, lobe_probs(sf.m, nv,max(dot(shading.coat_normal,-d),1e-4)), false);
-  // Mirror/polished metal seen in a split glass or coat reflection: follow one
-  // extra reflection bounce so chrome reflects the dome and softboxes accurately.
-  if (sf.m.base.w > 0.5 && sf.m.spec.x < 0.25) {
-    let r2 = reflect(d, n);
-    let o2 = sf.p + ng * ray_epsilon();
+  let saved_sheen = shading.sheen;
+  let saved_lg = shading.light_group;
+  let saved_prev_lg = shading.prev_light_group;
+  shading.sheen = shading.sampled_sheen;
+  shading.tangent = shading.sampled_tangent;
+  shading.light_group = shading.sampled_light_group;
+  shading.prev_light_group = shading.light_group;
+  var cn = select(shading.sampled_coat_normal, -shading.sampled_coat_normal, dot(d, sf.ng) > 0.);
+  if (sf.m.spec.y > 0.) { cn = ensure_valid_reflection(ng, -d, cn); }
+  shading.coat_normal = cn;
+  let m = sf.m;
+  let o2 = sf.p + ng * ray_epsilon();
+  let w = lobe_probs(m, nv, max(dot(shading.coat_normal, -d), 1e-4));
+  let polished = m.base.w > 0.5 && m.spec.x < 0.25;
+  // A bare isotropic conductor has exactly one continuation proposal.
+  // Stratify both sides of MIS on split glass and clearcoat reflections.
+  // Keep the existing mirror approximation for mixed and brushed surfaces.
+  let single_lobe = polished && (mode() == 2u || mode() == 3u) &&
+      m.base.w == 1. && m.extra.w == 0. && m.spec.y == 0. && m.layers.x == 0.;
+  // At the mirror direction |v + l| = 2 N·V. Convert the GGX slope
+  // width to a ray displacement per unit distance to the light.
+  if (single_lobe && !thin_leaf(m) && P.counts.x > 0u) {
+    glint = PanelGlint(n, reflect(d, n), 2. * nv * m.spec.x * m.spec.x);
+  }
+  primary_lighting = single_lobe;
+  indirect_light_sampling = !single_lobe && indirect_single_light();
+  var result = sf.m.emit.xyz + sample_lights(o2, n, -d, m, w, false);
+  indirect_light_sampling = false;
+  primary_lighting = false;
+  if (polished) {
+    var r2 = reflect(d, n);
+    var weight = fresnel_base(m, nv) * (1. - m.spec.w * (1. - m.base.w));
+    var pdf = 0.;
+    if (single_lobe) {
+      // The lamp sample above is already weighted against this GGX
+      // density. A second unweighted perfect reflection counts the
+      // lamp twice and produces a sharp flash inside a wider highlight.
+      let tb = basis(n);
+      let u = light_uv_stratum(0x591558edu ^ P.dims.z);
+      r2 = reflect(d, tb * sample_vndf(transpose(tb) * -d, m.spec.x * m.spec.x, u));
+      if (glint.width > 0.) {
+        let value = polished_response(m, n, -d, r2);
+        pdf = value.w;
+        weight = value.xyz;
+      } else {
+        let rp = eval_reflect_pdf(m, w, n, -d, r2);
+        pdf = rp.pdf;
+        weight = select(rp.total, rp.residual, photon_lighting);
+      }
+      if (pdf <= 1e-8 || dot(r2, ng) <= 0.) {
+        glint.width = 0.;
+        shading.sheen = saved_sheen;
+        shading.light_group = saved_lg;
+        shading.prev_light_group = saved_prev_lg;
+        return result;
+      }
+      weight /= pdf;
+    }
     let h2 = secondary_intersect(o2, r2, BIG);
     let tf2 = floor_t(o2, r2);
-    let lh2 = closest_light(o2, r2, min(h2.t, tf2));
-    var r2_rad = vec3f(0.0);
-    if (lh2.t < h2.t && lh2.t < tf2) {
-      r2_rad = light_emit(light_at(lh2.light), o2 + r2 * lh2.t, r2);
+    let lh2 = light_hits(o2, r2, min(h2.t, tf2));
+    if (min(lh2.panel.t, lh2.bulb.t) < min(h2.t, tf2)) {
+      result += reflected_lights(lh2, o2, r2, min(h2.t, tf2), pdf, vec3f(0.), weight);
     } else if (h2.tri < 0 && tf2 >= BIG) {
-      r2_rad = environment(r2) + sun_seen(r2);
+      result += weight * environment(r2);
+      if (lh2.sun) { result += weight * other_lights(o2, r2, pdf, lh2, vec3f(0.)); }
     } else if (tf2 < h2.t) {
-      let q2 = o2 + r2 * tf2;
-      r2_rad = sample_lights(q2 + vec3f(0.0, ray_epsilon(), 0.0), vec3f(0.0, 1.0, 0.0), -r2, floor_material(), Lobes(0.0, 0.0, 1.0, 0.0), true);
+      result += weight * mirror_floor(o2 + r2 * tf2);
+    } else if (single_lobe) {
+      // Emissive geometry has no competing explicit light sample.
+      result += weight * split_emission(o2, r2, h2);
     }
-    result += fresnel_base(sf.m, nv) * r2_rad;
   }
-  shading.sheen=saved_sheen;return result;
+  glint.width = 0.;
+  shading.sheen = saved_sheen;
+  shading.light_group = saved_lg;
+  shading.prev_light_group = saved_prev_lg;
+  return result;
 }
 
-// The sun disc as seen along an escaping ray (no MIS: used where light
-// sampling cannot reach, such as mirror reflections).
-fn sun_contribution(i:u32,p:vec3f,d:vec3f,bsdf_pdf:f32)->vec3f {
-  let l=light_at(i);
-  if(light_kind(l)!=3u || dot(d,safe_normalize(l.pos.xyz))<l.u.x){return vec3f(0.);}
-  var mis=1.;if(bsdf_pdf>0.){let pl=light_pdf(l,p,d,BIG)*light_selection_pdf(i,p);mis=bsdf_pdf*bsdf_pdf/(bsdf_pdf*bsdf_pdf+pl*pl);}
-  return l.radiance.xyz*mis;
+// Each light sample has a complementary BSDF estimate with its own PDF.
+// Fog and glass absorption have already covered the common segment to
+// the first bulb, so attenuate only the extra distance beyond it.
+fn lamp_transmission(ro: vec3f, rd: vec3f, near: f32, far: f32, absorption: vec3f) -> vec3f {
+  var tr = vec3f(medium_transmittance(ro + near * rd, rd, far - near));
+  if (any(absorption > vec3f(0.))) {
+    tr *= exp(-absorption * (min(far, 1e6) - min(near, 1e6)));
+  }
+  return tr;
 }
-fn sun_radiance(p:vec3f,d:vec3f,bsdf_pdf:f32)->vec3f {
-  var e=vec3f(0.);
-  if(!world_on() || world_row(4u).w<=0.){for(var i=0u;i<P.counts.x;i++){e+=sun_contribution(i,p,d,bsdf_pdf);}return e;}
-  let base=u32(world_row(4u).w);var stack:array<u32,32>;var size=1u;stack[0]=0u;
-  while(size>0u){size-=1u;let index=stack[size];if(world_row(base+3u*index+2u).y<=0.){continue;}
-    let a=world_row(base+3u*index);let b=world_row(base+3u*index+1u);
-    if(b.w<0.){e+=sun_contribution(u32(a.w),p,d,bsdf_pdf);}else{stack[size]=u32(a.w);stack[size+1u]=u32(b.w);size+=2u;}}
+fn lamp_radiance(hit: EmittingHit, ro: vec3f, rd: vec3f, pdf: f32, weight: vec3f) -> vec3f {
+  if (!light_links_surface(hit.light, shading.prev_light_group)) { return vec3f(0.); }
+  let light = light_at(hit.light);
+  var mis = 1.;
+  if (pdf > 0.) {
+    // Delta reflections and BSDF-only paths have no direct-light sample.
+    if (shadowless(light)) { return vec3f(0.); }
+    let pl = light_pdf(light, ro, rd, hit.t) * light_selection_pdf(hit.light, ro);
+    mis = pdf * pdf / (pdf * pdf + pl * pl);
+  }
+  if (light_kind(light) == 3u) { return weight * light.radiance.xyz * mis; }
+  return weight * incident_light(light, ro, rd, hit.t) * mis;
+}
+fn reflected_lights(hits: LightHits, ro: vec3f, rd: vec3f, limit: f32,
+                    pdf: f32, absorption: vec3f, weight: vec3f) -> vec3f {
+  if (!has_non_panel_light() || hits.panel.t <= hits.bulb.t) { return lamp_radiance(hits.panel, ro, rd, pdf, weight); }
+  let near = hits.bulb.t;
+  var total = lamp_radiance(hits.bulb, ro, rd, pdf, weight);
+  if (hits.panel.t < limit) {
+    total += lamp_radiance(hits.panel, ro, rd, pdf, weight)
+           * lamp_transmission(ro, rd, near, hits.panel.t, absorption);
+  }
+  if (hits.overlap || (hits.sun && hits.panel.t >= BIG)) {
+    total += weight * other_lights(ro, rd, pdf, hits, absorption);
+  }
+  return total;
+}
+
+// Revisit finite leaves only on actual bulb overlap. A clear ray may also
+// see solar discs. Never intersect the scene or trace a new shadow ray.
+fn other_light(i: u32, ro: vec3f, rd: vec3f, pdf: f32, hits: LightHits, absorption: vec3f) -> vec3f {
+  let l = light_at(i);
+  var t = BIG;
+  if (light_kind(l) == 3u) {
+    if (hits.panel.t < BIG || dot(rd, safe_normalize(l.pos.xyz)) < l.u.x) { return vec3f(0.); }
+  } else {
+    if (!hits.overlap || i == hits.bulb.light || light_kind(l) == 0u) { return vec3f(0.); }
+    t = hit_light(ro, rd, l);
+    if (t >= hits.panel.t) { return vec3f(0.); }
+  }
+  var value = lamp_radiance(EmittingHit(t, i), ro, rd, pdf, vec3f(1.));
+  if (hits.bulb.t < BIG) { value *= lamp_transmission(ro, rd, hits.bulb.t, t, absorption); }
+  return value;
+}
+fn other_lights(ro: vec3f, rd: vec3f, pdf: f32, hits: LightHits, absorption: vec3f) -> vec3f {
+  var e = vec3f(0.);
+  if (!spec_on(65536u) || !world_on() || world_row(4u).w <= 0.) {
+    for (var i = 0u; i < P.counts.x; i++) { e += other_light(i, ro, rd, pdf, hits, absorption); }
+    return e;
+  }
+  let base = u32(world_row(4u).w);
+  var stack: array<u32, 32>;
+  var size = 1u;
+  stack[0] = 0u;
+  let inv = 1. / rd;
+  for (var left = 2u * P.counts.x; size > 0u && left > 0u; left--) {
+    size -= 1u;
+    let node = base + 3u * stack[size];
+    let power = world_row(node + 2u);
+    let a = world_row(node);
+    let b = world_row(node + 1u);
+    if ((hits.panel.t < BIG || power.y <= 0.) &&
+        (!hits.overlap || power.x <= 0. || box_t(ro, inv, a.xyz, b.xyz, hits.panel.t) >= BIG)) { continue; }
+    if (b.w < 0.) {
+      e += other_light(u32(a.w), ro, rd, pdf, hits, absorption);
+    } else {
+      stack[size] = u32(a.w);
+      stack[size + 1u] = u32(b.w);
+      size += 2u;
+    }
+  }
   return e;
 }
-fn sun_seen(d:vec3f)->vec3f {return sun_radiance(vec3f(0.),d,0.);}
+// Primary rays only see the sun through a visible environment.
+fn sun_seen(d: vec3f) -> vec3f {
+  if (!has_non_panel_light()) { return vec3f(0.); }
+  let miss = EmittingHit(BIG, 0u);
+  return other_lights(vec3f(0.), d, 0., LightHits(miss, miss, false, true), vec3f(0.));
+}
 
 struct Sample { radiance:vec3f, bg:vec3f, normal:vec3f, depth:f32, void_hit:f32, emit:vec3f, object:u32 }
 
+// Preserve temporal jitter and the random stream used by motion preview.
+fn motion_iris_sample(u: vec2f) -> vec3f {
+  let blades = round(P.iris.x);
+  let polar = vec2f(sqrt(u.x), 2. * PI * u.y);
+  let a = polar.y;
+  if (blades >= 3. && P.iris.z < 1.) {
+    let sector = 2. * PI / blades;
+    let local = a - floor(a / sector) * sector - 0.5 * sector;
+    let boundary = mix(cos(PI / blades) / cos(local), 1., clamp(P.iris.z, 0., 1.));
+    if (polar.x > boundary) { return vec3f(0.); }
+  }
+  return vec3f(polar.x * vec2f(cos(a), sin(a)), 1.);
+}
+
+// Rotate the disk pattern per frame with a separate shift per pixel. Opposite
+// angles straddle a silhouette, and the first four paths cover one point
+// in each quadrant and each equal-area annulus. A final pair for dispersion
+// sits halfway between the first two axes. Keep the bounce RNG independent.
+fn motion_disk_sample() -> vec2f {
+  let key = cur_pixel_idx ^ pcg(12301u);
+  // This stride keeps successive frames about an eighth-turn apart
+  // instead of nearly swapping the two sides of the same diameter.
+  let offset = qmc_point(key, 37u, P.dims.z * 9u);
+  let pair = cur_sample_idx / 2u;
+  let turn = select(0.25 * f32(pair), 0.125, pair == 2u);
+  let point = fract(offset + vec2f(turn + 0.5 * f32(cur_sample_idx & 1u)));
+  let angle = 2. * PI * point.y;
+  return sqrt(point.x) * vec2f(cos(angle), sin(angle));
+}
+
 fn camera_ray(px: vec2f) -> array<vec3f, 2> {
-  let dims = vec2f(f32(P.dims.x), f32(P.dims.y));
-  let ndc = (px / dims) * 2.0 - 1.0;
-  let fwd = P.cam_fwd.xyz;
-  let d = safe_normalize(fwd + P.cam_right.xyz * ndc.x * P.cam_right.w - P.cam_up.xyz * ndc.y * P.cam_up.w);
-  var ro = P.cam_pos.xyz;
-  var rd = d;
-  if ((P.opts.w & 1u) != 0u) {
-    ro += P.cam_right.xyz * ndc.x * P.cam_right.w - P.cam_up.xyz * ndc.y * P.cam_up.w;
-    rd = fwd;
-  }
-  // Live uses a pinhole: depth of field appears as the view refines.
-  if (P.cam_pos.w > 0.0 && P.opts.x != 1u) {
-    let focus = ro + d * (P.cam_fwd.w / dot(d, fwd));
-    let u = rnd2();
-    var aperture=vec2f(0.);
-    let blades=u32(round(P.iris.x));
-    // Rejection sampling is uniform over the rounded polygon's area. The
-    // circumscribed disc gives bounded, efficient sampling even at 3 blades.
-    var lens_sample=u;
-    for(var attempt=0;attempt<64;attempt++){
-      let a=2.0*PI*lens_sample.y;let radius=sqrt(lens_sample.x);
-      var boundary=1.;
-      if(blades>=3u){let sector=2.0*PI/f32(blades);let local=a-floor(a/sector)*sector-sector*0.5;
-        boundary=mix(cos(PI/f32(blades))/cos(local),1.,clamp(P.iris.z,0.,1.));}
-      if(radius<=boundary){aperture=radius*vec2f(cos(a),sin(a));break;}
-      lens_sample=rnd2();
+  // Live uses a pinhole. The temporal path keeps its original random
+  // sequence while native and progressive paths share the lens lattice.
+  let use_lens = spec_on(32768u) && P.cam_pos.w > 0. && mode() != 1u;
+  var aperture = vec2f(0.);
+  if (use_lens) {
+    var u = rnd2();
+    if (mode() == 3u || mode() == 0u) {
+      aperture = lens_aperture(cur_pixel_idx, path_sample);
+    } else if (round(P.iris.x) < 3. || P.iris.z >= 1.) {
+      aperture = motion_disk_sample();
+    } else {
+      for (var attempt = 0u; attempt < 64u; attempt++) {
+        let point = motion_iris_sample(u);
+        if (point.z > 0.) { aperture = point.xy; break; }
+        u = rnd2();
+      }
     }
-    let cr=cos(P.iris.y);let sr=sin(P.iris.y);
-    aperture=vec2f(cr*aperture.x-sr*aperture.y,sr*aperture.x+cr*aperture.y);
-    aperture.x*=max(P.iris.w,0.1);
-    ro = ro + P.cam_pos.w*(P.cam_right.xyz*aperture.x+P.cam_up.xyz*aperture.y);
-    rd = safe_normalize(focus - ro);
   }
-  if (camera_clip_on()) { ro += rd * max(0.0, camera_near() - dot(ro - P.cam_pos.xyz, fwd)) / max(dot(rd, fwd), 1e-6); }
-  return array<vec3f, 2>(ro, rd);
+  return project_camera(px, aperture, use_lens);
 }
 
 // Suppress rare indirect outliers without clipping directly visible light
 // sources or direct primary-bounce reflections (matching Cycles sample_clamp_indirect).
 fn limit_indirect(value:vec3f,indirect:bool)->vec3f {
-  if(P.opts.x==1u || !indirect || P.counts.w==0u){return value;}
-  let cap = select(f32(P.counts.w), min(f32(P.counts.w), 16.0), P.opts.x == 2u);
+  if(mode()==1u || !indirect || P.counts.w==0u){return value;}
+  let display_cap = 48.0 / max(P.env_zenith.w, 1e-4);
+  let cap = select(f32(P.counts.w), min(f32(P.counts.w), display_cap), mode() == 2u || mode() == 3u);
   let l=dot(value,vec3f(.2126,.7152,.0722));
   return value*min(1.,cap/max(l,1e-6));
 }
 
-fn path(px: vec2f)->Sample {
+// Glowing meshes are sampled as lights on the hardware path (glow.wgsl
+// replaces this block there). Elsewhere bounces alone find them.
+// BEGIN GLOW HOOKS
+const GLOW_NONE: u32 = 0xffffffffu;
+const GLOW_VEILED: u32 = 0x40000000u;
+const GLOW_CHANCE: u32 = 0x80000000u;
+const GLOW_MARKS: u32 = 0xc0000000u;
+fn glow_on() -> bool { return false; }
+fn glow_inline_on() -> bool { return false; }
+fn glow_inline_sample(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> vec3f { return vec3f(0.); }
+fn glow_inline_mis(h: Hit, prev_r: GlowReceiver, last_pdf: f32) -> f32 { return 1.; }
+fn glow_notes_on() -> bool { return false; }
+fn glow_notes(i: u32) -> u32 { return 0u; }
+fn glow_note_at(i: u32) -> vec2u { return vec2u(GLOW_NONE); }
+fn glow_seen_at(i: u32) -> vec2u { return vec2u(GLOW_NONE); }
+fn glow_resolved_at(i: u32) -> u32 { return 0u; }
+fn glow_stroke_at(i: u32) -> vec2u { return vec2u(0u); }
+fn glow_write_resolved(i: u32, v: u32) {}
+fn glow_write_stroke(i: u32, v: vec2u) {}
+fn noted_hit(ro: vec3f, rd: vec3f, seen: vec2u) -> Hit { return Hit(BIG, -1, vec2f(0.), 0u); }
+fn glow_detail(p: vec3f, n: vec3f, level: vec3f, v: vec3f, m: Material, pixel: vec2u, want_motion: bool) -> vec3f { return vec3f(1., 0., 0.); }
+fn glow_start() {}
+fn glow_see(h: Hit) {}
+fn glow_see_through(by_chance: bool) {}
+fn glow_meets(h: Hit) -> bool { return false; }
+fn glow_meet(lamps: vec3f) {}
+fn glow_put_aside(h: Hit, pdf: f32, light: vec3f) -> bool { return false; }
+fn glow_finish(i: u32, weight: f32) {}
+// END GLOW HOOKS
+
+// Native ReSTIR DI/GI call-site hooks (no-ops in the portable/reference tracer;
+// overridden when resampled.wgsl is attached for eligible native paths).
+fn resampling_begin_pixel(idx: u32) {}
+fn gi_active() -> bool { return false; }
+fn gi_single_indirect_light() -> bool { return false; }
+fn gi_fast_rr() -> bool { return false; }
+fn gi_covers_rough(roughness: f32) -> bool { return false; }
+fn gi_try_reuse_diffuse(p: vec3f, n: vec3f, ng: vec3f, coeff: vec3f, rough: f32, obj: u32, recv_shadow: bool, rad: ptr<function, vec3f>) -> bool { return false; }
+fn gi_begin_candidate(p: vec3f, n: vec3f, coeff: vec3f, rough: f32, obj: u32, recv_shadow: bool, init_nl: f32, saved_rad: vec3f) -> bool { return false; }
+fn gi_record_direct_hit() {}
+fn gi_record_miss(rd: vec3f, analytic_only: bool) {}
+fn gi_record_surface_hit(pos: vec3f, ng: vec3f, diffuse_like: bool) {}
+fn gi_finalize(rad: ptr<function, vec3f>) {}
+
+fn path(px: vec2f) -> Sample {
+  receiver_energy = vec2f(0.);
+  receiver_ray = vec3f(0.);
+  var s = path_core(px);
+  if (!separate_receiver() && receiver_ray.y > 0. && receiver_energy.y > 0. && s.void_hit > 0.) {
+    // A cosine-sampled return contributes pi * radiance to irradiance.
+    // The floor is a matte, so never add it to the foreground HDR layer.
+    let bounce = PI * dot(s.radiance, vec3f(.2126, .7152, .0722));
+    receiver_energy.x += bounce;
+    s.bg += P.backdrop.xyz * (bounce / receiver_energy.y);
+    s.radiance = vec3f(0.);
+  }
+  return s;
+}
+
+// Attenuation distance uses scene units. A unit-length segment in the
+// glass transmits exp(-sigma), on both light and camera paths.
+fn glass_absorption(volume:vec4f) -> vec3f {
+  return -log(clamp(volume.rgb, vec3f(1e-6), vec3f(1.0))) / volume.w;
+}
+
+// Stratify Fresnel choices in progressive renders. Share a decision
+// across an RGB triplet after dispersion, with independent shifts for
+// entry and exit so internal reflections have the correct probability.
+fn glass_branch(random: f32, band: i32, bounce: u32, pick: f32, area: f32) -> f32 {
+  if (mode() != 0u || bounce > 1u) { return random; }
+  // The first Fresnel rotation uses the same step as camera_lobe.
+  // For a mixture those two tests would stay locked at a fixed offset.
+  // Subdivide the selected glass interval directly. Dispersive rays
+  // keep their independent, shared triplet decision below.
+  if (bounce == 0u && band < 0 && area < 1.) { return pick / area; }
+  let index = select(path_sample, path_sample / 3u, band >= 0);
+  let salt = cur_pixel_idx ^ pcg(P.dims.z / 4099u + 0x998e611bu + bounce);
+  // Use different irrational rotations on each interface. Do the
+  // rotations in fixed point to avoid losing precision on long renders.
+  // A spectral triplet takes every third lobe sample. Repeating the
+  // lobe increment here would still correlate the two choices 3:1.
+  // A small irrational offset preserves the short golden-ratio pattern
+  // and breaks the resonance on long runs. Use sqrt(2) for the exit.
+  let golden = 0x9e3779b9u;
+  let exit_step = 0x6a09e667u;
+  let entry_step = select(golden, golden + (exit_step >> 8u), area < 1.);
+  let step = select(entry_step, exit_step, bounce > 0u);
+  return f32((index * step + pcg(salt)) >> 8u) * (1. / 16777216.);
+}
+
+fn motion_sample_budget(m: Material) -> u32 {
+  let tr = m.spec.w * (1. - m.base.w);
+  if (tr > 0.5 && m.layers.z > 0.) { return 6u; }
+  if (tr > 0.5 || m.base.w > 0.5 || m.emit.w > 0.) { return 4u; }
+  if (m.layers.y > 0. || m.spec.y > 0.05 || (m.spec.x < 0.55 && !gi_covers_rough(m.spec.x))) { return 2u; }
+  return 1u;
+}
+
+// A first lens ray that hits metal would get 1/4 weight while the same
+// ray missing it could get full weight. Choose work from a pinhole ray at
+// the same film position, independent of every sampled aperture position.
+fn motion_lens_budget(px: vec2f) -> u32 {
+  let ray = project_camera(px, vec2f(0.), false);
+  var ro = ray[0];
+  let rd = ray[1];
+  var remaining = min(camera_limit(ro, rd), floor_t(ro, rd));
+  var minimum = ray_epsilon();
+  for (var i = 0u; i < 16u; i++) {
+    let h = primary_intersect_from(ro, rd, minimum, remaining);
+    if (h.tri < 0 || h.t >= remaining) {
+      // A thin defocused object can fall entirely outside the pinhole.
+      // Resolve all four pupil strata on an exposed, broad silhouette.
+      if (P.backdrop.w <= 0. && (map_count() == 0u || world_row(1u).z <= 0.5)) {
+        let z = dot(P.bounds.xyz - P.cam_pos.xyz, P.cam_fwd.xyz);
+        let coc = max(blur_radius_pixels(z), blur_radius_pixels(z + P.bounds.w));
+        if (coc * max(1., P.iris.w) > 1.) { return 4u; }
+      }
+      return 1u;
+    }
+    let sf = surface(ro, rd, h);
+    if (sf.m.extra.z >= 0.5 && (dot(rd, sf.ng) < 0. || (u32(sf.m.policy.y) & 4u) != 0u)) {
+      var budget = motion_sample_budget(sf.m);
+      if ((P.opts.y & 32768u) == 0u && budget >= 2u) {
+        let z = dot(sf.p - P.cam_pos.xyz, P.cam_fwd.xyz);
+        if (blur_radius_pixels(z) * max(1., P.iris.w) > 2.0) {
+          budget = max(budget, 4u);
+        }
+      }
+      return budget;
+    }
+    minimum = coverage_minimum(sf.p, h.t);
+    ro = sf.p;
+    remaining -= h.t;
+    if (remaining <= minimum) { return 1u; }
+  }
+  return 1u;
+}
+
+fn path_core(px: vec2f)->Sample {
+  near_epsilon = 1e30;
   sampling_lobes=vec2f(1.);
   specular_observation=0.;
   hard_pixel_spp=1u;
+  indirect_light_sampling=false;
+  rig_lighting=false;
+  caustic_light=vec3f(0.);
+  plain_sight=true;
+  view_blur = 0.;
+  sample_albedo=vec3f(0.);
+  sample_normal=vec3f(0.);
+  glass_guide_pending=false;
+  primary_unshadowed=0.;
+  primary_shadowed=0.;
   var s=Sample(vec3f(0.),vec3f(0.),vec3f(0.),-1.,0.,vec3f(0.),0u);
   let ray = camera_ray(px);
   var ro = ray[0];
@@ -1722,20 +4585,100 @@ fn path(px: vec2f)->Sample {
   var volume_absorption=vec3f(0.);
   var ambient_response = 1.0;
   var last_pdf = 0.0;   // BSDF pdf of the last bounce (0: camera or delta)
+  var glow_shared = false;
+  var prev_glow_sampled = false;
+  // Whether the last surface already took its share of light from flames.
+  var fire_shared = false;
+  // The same, when haze rather than a surface scattered the light.
+  var haze_pdf = 0.;
+  var prev_glow_r: GlowReceiver; // the last surface will draw glowing triangles too
   var primary = true;   // still on the camera ray (passes through cut-outs keep it)
+  var reflection_detail = 0.;
   var indirect = false; // true after leaving the first non-delta surface (for indirect firefly clamping)
   var band = -1;        // dispersion: the RGB channel this path carries (-1: all)
   // Caustics: 1 after a matte bounce, 2 once glass or a mirror follows it.
   // Photons already deliver that light, so the path must not count it twice.
   var chain = 0;
-  let photons_on = P.caustic.z > 0.5 && P.opts.x != 1u;
+  // Fraction of this segment's throughput still owed by explicit lights.
+  // The environment and further surface bounces use the full throughput.
+  var lamp_share = vec3f(1.);
+  let photons_on = spec_on(8192u) && P.caustic.z > 0.5 && mode() != 1u;
   let max_b = P.counts.y;
-  let policy=u32(P.ambient.w);
+  // Neural exposures reuse ambient.w for jitter weights. Native dispatches
+  // set it to zero. Both keep the shared bounce limit in P.counts.y.
+  let policy = select(u32(P.ambient.w), 0u, mode() == 2u || mode() == 3u);
   let limits=vec3u((policy>>4u)&63u,(policy>>10u)&63u,(policy>>16u)&63u);
   var used=vec3u(0u);
   var minimum = ray_epsilon();
-  for (var b = 0u; b <= max_b + 2u; b++) {
-    if (b > max_b && !primary) { break; }
+  var split_tp = vec3f(0.0);
+  // How likely that reflection was, where film_lamps() aimed at lamps too.
+  var film_chance = 0.0;
+  var split_ro = vec3f(0.0);
+  var split_rd = vec3f(0.0);
+  var split_lg = 0u;
+  // The haze between the camera and the surface, followed as its own path.
+  var fog_tp = vec3f(0.0);
+  var fog_ro = vec3f(0.0);
+  var fog_rd = vec3f(0.0);
+  var fog_pdf = 0.0;
+  var guide_train_slot: u32 = 0xffffffffu;
+  var guide_train_rad: vec3f = vec3f(0.0);
+  var guide_train_tp: f32 = 1.0;
+  let guide_training = path_guiding_on() && path_sample < GUIDE_TRAIN_SPP;
+  guide_read_active = path_guiding_on() && path_sample >= GUIDE_TRAIN_SPP;
+  shading.light_group = 0u;
+  shading.prev_light_group = 0xffffffffu;
+  var split_leg = false;
+  // Looking through several panes uses up bounces before the view begins.
+  var clear_bounces = 0u;
+  let leg_count = select(select(1u, 2u, (mode() == 2u || mode() == 3u) && (spec_on(134217728u) || spec_on(131072u))),
+      3u, mode() == 3u && cap_on(8u));
+  for (var leg = 0u; leg < leg_count; leg++) {
+    if (leg >= 1u) {
+      if (leg == 2u) {
+        split_tp = fog_tp;
+        split_ro = fog_ro;
+        split_rd = fog_rd;
+        split_lg = 0xffffffffu;
+      }
+      if (defer_aniso && hit_aniso) { break; }
+      if (all(split_tp <= vec3f(0.0))) { continue; }
+      ro = split_ro;
+      rd = split_rd;
+      tp = split_tp;
+      primary = false;
+      indirect = false;
+      fire_shared = false;
+      glow_shared = false;
+      prev_glow_sampled = false;
+      shading.prev_light_group = split_lg;
+      last_pdf = 0.0;
+      // Every lamp was a candidate at the film this leg left.
+      rig_lighting = leg == 1u && film_chance > 0.;
+      if (leg != 1u) { film_chance = 0.; }
+      band = -1;
+      chain = 0;
+      lamp_share = vec3f(1.0);
+      volume_absorption = vec3f(0.0);
+      used = vec3u(0u);
+      minimum = ray_epsilon();
+      reflection_detail = 0.0;
+      glass_guide_pending = false;
+      split_leg = true;
+      view_blur = select(0., 1., leg == 2u);
+      if (mode() == 3u) { plain_sight = leg == 1u; clear_bounces = 0u; }
+      if (leg == 2u) {
+        // Leaving the fog, not a mirror: the light there is already counted.
+        last_pdf = fog_pdf;
+        indirect = true;
+        chain = select(3, 0, map_count() > 0u);
+      }
+    }
+    let leg_max = select(max_b, select(min(max_b, 2u), max_b, mode() == 3u), split_leg);
+    var hair_exits = 0u;
+  for (var b = 0u; b <= leg_max + 2u + clear_bounces; b++) {
+    path_depth = b;
+    if (b > leg_max + clear_bounces && !primary) { break; }
     sampling_lobes=vec2f(select(1.,0.,limits.x>0u && used.x>=limits.x),select(1.,0.,limits.y>0u && used.y>=limits.y));
     var h:Hit;
     if (primary) {
@@ -1745,13 +4688,16 @@ fn path(px: vec2f)->Sample {
     }
     minimum = ray_epsilon();
     let tf = floor_t(ro, rd);
-    // Finite emitters terminate a secondary segment at the closest light.
-    var light_distance=BIG;var seen_light=0u;
-    if(!primary){let light_hit=closest_light(ro,rd,min(h.t,tf));light_distance=light_hit.t;seen_light=light_hit.light;}
-    let segment=min(min(h.t,tf),light_distance);
-    if(any(volume_absorption>vec3f(0.))){tp*=exp(-volume_absorption*min(max(segment,0.),1e6));}
+    var light_distance = BIG;
+    var lights: LightHits;
+    if (!primary) {
+      lights = light_hits(ro, rd, min(h.t, tf));
+      light_distance = min(lights.panel.t, lights.bulb.t);
+    }
+    let segment = min(min(h.t, tf), light_distance);
+    if(spec_on(131072u) && any(volume_absorption>vec3f(0.))){tp*=exp(-volume_absorption*min(max(segment,0.),1e6));}
     if(medium_majorant()>0.){
-      if(P.opts.x==1u){
+      if(mode()==1u){
         let occupied=tracking_segment(ro,rd,segment);let end=occupied.y;
         let begin=occupied.x;let dt=max(0.,end-begin)/2.;
         if(primary && dt>0.){
@@ -1763,276 +4709,829 @@ fn path(px: vec2f)->Sample {
           }
         }else{tp*=exp(-live_optical_depth(ro,rd,end));}
       }else{
-        let event=medium_event(ro,rd,segment);
+      let fire = fire_on();
+      if (fire) {
+        var share = 1.;
+        let chosen = select(last_pdf, haze_pdf, haze_pdf > 0.);
+        if (fire_shared && chosen > 0.) {
+          let aimed = fire_pdf(ro, rd);
+          share = chosen * chosen / (chosen * chosen + aimed * aimed);
+        }
+        haze_pdf = 0.;
+        s.radiance += limit_indirect(tp * share * fire_radiance(ro, rd, segment, select(8u, 24u, primary)), indirect);
+      }
+      if (mode() == 3u && b == 0u && !split_leg && !has_heterogeneous_volumes()) {
+        // A few samples cannot average a coin toss between the haze and the
+        // surface behind it. Take both, each with its exact share.
+        let clear = exp(-live_optical_depth(ro, rd, segment));
+        let hazy = 1. - clear;
+        if (hazy > 1e-5) {
+          // Haze glows brightest right beside a lamp, where its density alone
+          // seldom puts a point. Half the time, pick by the angle the lamp
+          // sees the ray pass at instead (Kulla and Fajardo 2012).
+          let halo = fog_halo(ro, rd, segment);
+          var distance = 0.;
+          if (halo.reach > 0. && rnd() < 0.5) { distance = halo_distance(halo, rnd()); }
+          else { distance = fog_event(ro, rd, segment, -log(1. - rnd() * hazy)); }
+          let point = ro + rd * distance;
+          let med = sample_medium(point);
+          var share = hazy;
+          if (halo.reach > 0.) {
+            let here = med.sigma * exp(-live_optical_depth(ro, rd, distance));
+            share = here / max(0.5 * here / hazy + 0.5 * halo_pdf(halo, distance), 1e-20);
+          }
+          // The sky behind costs little; the haze before it needs the rays.
+          hard_pixel_spp = max(hard_pixel_spp, 8u * max(P.dims.w, 1u));
+          let seen = tp * share;
+          let scattered = seen * med.albedo;
+          s.radiance += scattered * medium_direct(point, rd, med.g, true);
+          // Follow the haze further in proportion to how much of it there is.
+          let follow = clamp(2. * hazy, 0.2, 1.);
+          if (rnd() < follow) {
+            fog_tp = scattered / follow;
+            fog_ro = point;
+            fog_rd = sample_hg(rd, med.g);
+            fog_pdf = select(0., phase_hg(dot(rd, fog_rd), med.g), map_count() > 0u);
+          }
+          tp *= clear;
+        }
+      }else{
+        let event=medium_event(ro,rd,segment,b == 0u && !split_leg);
         if(event>=0.){
-          let point=ro+rd*event;let med=sample_medium(point);tp*=med.albedo;
-          s.radiance+=limit_indirect(tp*medium_direct(point,rd,med.g),indirect);
+          let point=ro+rd*event;let med=sample_medium(point);
+          tp*=med.albedo;
+          shading.light_group = 0xffffffffu;
+          shading.prev_light_group = 0xffffffffu;
+          s.radiance+=limit_indirect(tp*medium_direct(point,rd,med.g,b == 0u),indirect);
           let next_rd=sample_hg(rd,med.g);
           let has_env=map_count()>0u;
           last_pdf=select(0.,phase_hg(dot(rd,next_rd),med.g),has_env);
+          glow_shared=false;
+          prev_glow_sampled=false;
+          lamp_share = vec3f(1.);
+          if (fire) {
+            let aim = fire_sample(point);
+            if (aim.pdf > 0.) {
+              let toward = phase_hg(dot(rd, aim.d), med.g);
+              let gain = toward * aim.pdf / (aim.pdf * aim.pdf + toward * toward);
+              s.radiance += limit_indirect(tp * gain * fire_arriving(point, aim.d), indirect);
+            }
+            haze_pdf = phase_hg(dot(rd, next_rd), med.g);
+          }
+          fire_shared = fire;
           ro=point;rd=next_rd;primary=false;indirect=true;chain=select(3,0,has_env);
-          if(b>=3u){let q=clamp(max(tp.x,max(tp.y,tp.z)),0.05,0.95);if(rnd()>q){return s;}tp/=q;}
+          if(b>=3u){let q=clamp(max(tp.x,max(tp.y,tp.z)),0.05,0.95);if(rnd()>q){break;}tp/=q;}
           continue;
         }
       }
+      }
     }
+    if (!split_leg && bounce_receiver() && b == 1u && s.void_hit > 0. &&
+        (h.tri < 0 || light_distance < h.t)) { break; }
     if(light_distance<h.t && light_distance<tf){
-      if(chain==2 || chain==3){return s;}
-      let light=light_at(seen_light);var mis=1.;
-      if(last_pdf>0.){let pl=light_pdf(light,ro,rd,light_distance)*light_selection_pdf(seen_light,ro);mis=last_pdf*last_pdf/(last_pdf*last_pdf+pl*pl);}
-      s.radiance+=limit_indirect(tp*light_emit(light,ro+rd*light_distance,rd)*mis,indirect);return s;
+      if (!split_leg) { gi_record_direct_hit(); }
+      if(chain==3 || all(lamp_share <= vec3f(0.))){break;}
+      let incoming = reflected_lights(lights, ro, rd, min(h.t, tf), select(last_pdf, film_chance, split_leg && film_chance > 0.), volume_absorption, tp * lamp_share);
+      let value = limit_indirect(incoming, indirect);
+      let detail = value * select(0., reflection_detail, b == 1u);
+      s.emit += detail;
+      s.radiance += value - detail;
+      break;
     }
     // A clipped miss carries the camera's finite far distance. The analytic
     // floor may exist beyond it; that is still a miss, never surface(-1).
     if (h.tri < 0 && tf >= h.t) {
       if (primary) {
+        if (mode() == 3u) {
+          sample_albedo = decode_srgb(P.backdrop.xyz);
+          sample_normal = -rd;
+        }
         if(map_count()>0u && world_row(1u).z>0.5){s.radiance+=tp*(environment(rd)+sun_seen(rd));}
         else{let transmission=clamp(max(tp.x,max(tp.y,tp.z)),0.,1.);s.bg = P.backdrop.xyz*transmission;s.void_hit = transmission;}
       } else {
         let pe=environment_pdf(rd);
         var mis=1.;if(last_pdf>0. && pe>0.){mis=last_pdf*last_pdf/(last_pdf*last_pdf+pe*pe);}
         if(chain!=3){s.radiance += limit_indirect(tp * environment(rd) * ambient_response * mis,indirect);}
-        // The infinite-light branches avoid scanning every practical on misses.
-        if(chain!=2 && chain!=3){s.radiance+=limit_indirect(tp*sun_radiance(ro,rd,last_pdf),indirect);}
+        var sun_r = vec3f(0.);
+        if (lights.sun && chain != 3) {
+          sun_r = lamp_share * other_lights(ro, rd, select(last_pdf, film_chance, split_leg && film_chance > 0.), lights, volume_absorption);
+        }
+        s.radiance+=limit_indirect(tp*sun_r,indirect);
+        if (!split_leg) { gi_record_miss(rd, pe <= 0.0 && chain != 3 && all(sun_r == vec3f(0.0))); }
       }
-      return s;
+      break;
     }
-    if (tf < h.t) {
+    glint.width = 0.;
+    // Keep the explicit specialization here. Even with floor_t folded to
+    // BIG, the GPU compiler cannot bound the hardware intersection distance.
+    if (spec_on(16384u) && tf < h.t) {
+      lamp_share = vec3f(1.);
       let p = ro + rd * tf;
       if (primary) {
         specular_observation=16.;
+        if (mode() == 3u) {
+          sample_albedo = decode_srgb(P.backdrop.xyz);
+          sample_normal = vec3f(0.0, 1.0, 0.0);
+          hard_pixel_spp = select(2u, 4u, separate_receiver()) * max(P.dims.w, 1u);
+        }
         let transmission=clamp(max(tp.x,max(tp.y,tp.z)),0.,1.);
         s.bg = P.backdrop.xyz * catcher_ratio(p)*transmission;
         s.void_hit = transmission;
-        return s;
+        if (bounce_receiver() && receiver_ray.y > 0. && max_b > 0u) {
+          ro = p;
+          rd = receiver_ray;
+          primary = false;
+          indirect = true;
+          prev_glow_sampled = false;
+          chain = select(0, 1, photons_on);
+          continue;
+        }
+        break;
+      }
+      if (glass_guide_pending) {
+        sample_albedo = vec3f(P.env_horizon.w);
+        sample_normal = vec3f(0.0, 1.0, 0.0);
+        glass_guide_pending = false;
       }
       indirect = true;
-      if(limits.x>0u && used.x>=limits.x){return s;}
+      if (!split_leg) { gi_record_surface_hit(p, vec3f(0.0, 1.0, 0.0), true); }
+      if(limits.x>0u && used.x>=limits.x){break;}
       used.x++;
       // A matte floor in reflections: one diffuse bounce, lit by the lights.
       let n = vec3f(0.0, 1.0, 0.0);
       let dummy = floor_material();
-      s.radiance += limit_indirect(tp * sample_lights(p + n * ray_epsilon(), n, -rd, dummy, Lobes(0.0, 0.0, 1.0, 0.0), true),indirect);
-      if (photons_on) { s.radiance += limit_indirect(tp * P.env_horizon.w / PI * caustic_at(p, vec3f(0.,1.,0.)),true); }
+      rig_lighting = false;
+      indirect_light_sampling = indirect_single_light();
+      path_share = max(tp.x, max(tp.y, tp.z));
+      let origin = p + n * ray_epsilon();
+      shading.light_group = 0u;
+      shading.prev_light_group = 0u;
+      let direct = sample_lights(origin, n, -rd, dummy, Lobes(0.0, 0.0, 1.0, 0.0, 0.0), true);
+      s.radiance += limit_indirect(tp * (direct + floor_environment(origin)), indirect);
+      ambient_response = 1.;
+      if (photons_on) {
+        let focus = limit_indirect(tp * P.env_horizon.w / PI * floor_caustic(p),true);
+        s.radiance += focus;
+        caustic_light += focus;
+      }
       tp *= P.env_horizon.w;
-      ro = p + n * ray_epsilon();
+      ro = origin;
       rd = cosine_dir(n, rnd2());
       chain = select(0, 1, photons_on);
+      prev_glow_sampled = false;
       last_pdf = dot(n, rd) / PI;
+      view_blur = 1.;
+      fire_shared = fire_on();
+      if (fire_shared) {
+        let aim = fire_sample(origin);
+        let cosine = aim.d.y;
+        if (aim.pdf > 0. && cosine > 0.) {
+          let other = cosine / PI;
+          let gain = other * aim.pdf / (aim.pdf * aim.pdf + other * other);
+          s.radiance += limit_indirect(tp * gain * fire_arriving(origin, aim.d), indirect);
+        }
+      }
       continue;
     }
+    sample_mip_lod = select(0.0, 2.5, (opaque_native || gi_fast_rr()) && !primary);
     let sf = surface(ro, rd, h);
-    shading.sheen=shading.sampled_sheen;
-    let tangent=shading.sampled_tangent;let coat_normal=shading.sampled_coat_normal;let volume=shading.volume;
+    if (defer_aniso && sf.m.extra.w != 0.0) {
+      hit_aniso = true;
+      break;
+    }
+    sample_mip_lod = 0.0;
+    if (cap_on(2048u) || cap_on(64u)) { shading.sheen = shading.sampled_sheen; }
+    shading.light_group = shading.sampled_light_group;
+    let tangent = select(vec3f(0.), shading.sampled_tangent, spec_on(262144u) || spec2_on(1u));
+    let coat_normal = select(sf.n, shading.sampled_coat_normal, spec_on(134217728u));
+    let volume = select(vec4f(1.,1.,1.,0.), shading.volume, spec_on(131072u));
     var m = sf.m;
-    shading.tangent=tangent;
+    // A sharp lens or mirror behind a blurred reflection focuses a lamp into
+    // specks that a few paths find by luck. Blur it a little as well: the
+    // view cannot show the difference, and lamps can then be aimed at.
+    // Its colours need not part either.
+    if (mode() == 3u && view_blur > 0.) {
+      var least = min(0.35 * view_blur, 0.24);
+      // From here on lamps are sampled at the surface, not only by bounces.
+      if (view_blur > 0.12) { least = max(least, 0.08); }
+      // Photons already bring focused light to matte surfaces.
+      if (m.spec.w > 0.5 && view_blur < 0.9) { least = min(0.8 * view_blur, 0.45); }
+      m.spec.x = max(m.spec.x, least);
+      if (view_blur > 0.15) { m.layers.z = 0.; }
+    }
+    if (spec_on(262144u) || spec2_on(1u)) { shading.tangent = tangent; }
     // Partly transparent surfaces: pass straight through with 1 − opacity.
     let front = dot(rd, sf.ng) < 0.0;
-    if ((m.extra.z < 0.999 && rnd() >= m.extra.z) || (!front && (u32(m.policy.y) & 4u) == 0u)) {
+    if ((spec_on(67108864u) && m.extra.z < 0.999 && rnd() >= m.extra.z) || (!front && ((u32(m.policy.y) & 4u) == 0u || is_hair(m)))) {
+      if (primary) { glow_see_through(spec_on(67108864u) && m.extra.z >= 0.5 && (front || (u32(m.policy.y) & 4u) != 0u)); }
+      // Exiting the back wall of a cylindrical hair strand is a geometric pass-through,
+      // not a physical scatter event; do not consume bounce depth.
+      if (!front && is_hair(m) && b > 0u && hair_exits < 8u) {
+        b -= 1u;
+        hair_exits += 1u;
+      }
       minimum = coverage_minimum(sf.p, h.t);
       ro = sf.p;
       continue;
     }
+    lamp_share = vec3f(1.);
     ambient_response = m.policy.x;
     var n = sf.n;
     var ng = sf.ng;
     if (!front) { n = -n; ng = -ng; }
+    if (!primary && !split_leg) {
+      let diffuse_like = m.spec.w * (1.0 - m.base.w) < 0.5 && !(m.base.w > 0.5 && m.spec.x < 0.15);
+      gi_record_surface_hit(sf.p, ng, diffuse_like);
+    }
     if (primary) {
+      glow_see(h);
+      if (spec_on(67108864u) && m.extra.z < 0.999) { glow_see_through(m.extra.z < 0.5); }
       s.object=hit_object(h)+1u;s.normal=n;
       // A quiet first batch cannot rule out rare light paths through glass.
       specular_observation=select(0.,16.,m.spec.y>.5 && m.spec.z<.05);
       // Finite matte receivers behind glass need enough independent shadow
       // observations. This does not change analytic catchers or MC policy.
-      if(photons_on && (u32(m.policy.y)&8u)==0u && m.base.w<.5 && m.spec.w<.5 && m.spec.y<.5){specular_observation=max(specular_observation,24.);}
+      if((P.opts.y & 131072u) == 0u && photons_on && (u32(m.policy.y)&8u)==0u && m.base.w<.5 && m.spec.w<.5 && m.spec.y<.5){specular_observation=max(specular_observation,24.);}
       if(m.base.w>.5 && m.spec.x<.1){specular_observation=32.;}
+      if((P.opts.y & 131072u) != 0u && m.base.w>.5 && m.spec.x<.45){specular_observation=max(specular_observation,16.);}
       if(m.spec.w*(1.-m.base.w)>.5 && m.spec.x<.2 && !thin_leaf(m)){specular_observation=128.;}
-      if (P.opts.x == 2u) {
+      if (mode() == 2u) {
+        hard_pixel_spp = motion_sample_budget(m);
+        // Motion through a heavy scene. See Renderer::lean_paths.
+        if ((P.opts.y & 32768u) != 0u) { hard_pixel_spp = 1u; }
+      } else if (mode() == 3u) {
         let tr_primary = m.spec.w * (1.0 - m.base.w);
-        if (tr_primary > 0.5 && m.layers.z > 0.0) {
-          hard_pixel_spp = 6u;
-        } else if (tr_primary > 0.5 || m.base.w > 0.5 || m.emit.w > 0.0 || m.layers.y > 0.0 || m.spec.y > 0.3) {
-          hard_pixel_spp = 2u;
+        let sc = max(P.dims.w, 1u);
+        // Keep primary surface guides clean and continuous across curved glass
+        // so OIDN cleanAux=true runs in a single ~28ms Metal pass without
+        // mistaking stochastic internal-reflection hits for surface texture.
+        sample_albedo = m.base.xyz;
+        sample_normal = n;
+        if (native_guides()) {
+          // Separate adaptive guides_native pass handles DoF/edge AA;
+          // focus multi-bounce path samples where lighting/reflection variance lives.
+          if ((u32(m.policy.y) & 8u) != 0u) {
+            hard_pixel_spp = 1u;
+          } else if (all(m.base == vec4f(0.)) && m.extra.y == 0. && m.spec.y > 0.0) {
+            hard_pixel_spp = 3u * sc;
+          } else if (m.base.w > 0.5 || m.spec.y > 0.05 || m.spec.x < 0.55) {
+            hard_pixel_spp = 4u * sc;
+          } else {
+            hard_pixel_spp = 3u * sc;
+          }
+        } else if (tr_primary > 0.5 && m.layers.z > 0.0) {
+          hard_pixel_spp = 6u * sc;
+        } else if (tr_primary > 0.5 || m.base.w > 0.5 || m.emit.w > 0.0) {
+          hard_pixel_spp = 4u * sc;
+        } else if (m.layers.y > 0.0 || m.spec.y > 0.05 || m.spec.x < 0.55) {
+          hard_pixel_spp = 2u * sc;
+        } else {
+          hard_pixel_spp = 1u * sc;
         }
       }
       s.depth=select(distance(sf.p,P.cam_pos.xyz),dot(sf.p-P.cam_pos.xyz,P.cam_fwd.xyz),(P.opts.w&1u)!=0u);
+    } else if (glass_guide_pending) {
+      let tr_sec = m.spec.w * (1.0 - m.base.w);
+      if (!(tr_sec > 0.5 && m.spec.x < 0.075)) {
+        sample_albedo = m.base.xyz;
+        sample_normal = n;
+        glass_guide_pending = false;
+      }
     }
     let v = -rd;
-    shading.coat_normal=select(-coat_normal,coat_normal,front);
+    // Keep guide normals (s.normal / sample_normal above) faithful to authored
+    // normal maps, and apply Cycles' reflection validity fix only to shading.
+    if (m.base.w > 0. || m.extra.y > 0.) {
+      n = ensure_valid_reflection(ng, v, n);
+    }
+    if (spec_on(134217728u)) {
+      var cn = select(-coat_normal, coat_normal, front);
+      if (m.spec.y > 0.) { cn = ensure_valid_reflection(ng, v, cn); }
+      shading.coat_normal = cn;
+    }
     var nv = max(dot(n, v), 1e-4);
     // Emission originates below the reflective layers and loses their exiting share.
     if (any(m.emit.xyz > vec3f(0.0)) && (front || (u32(m.policy.y) & 4u) != 0u)) {
-      let sheen_exit=clamp(m.layers.x*max(shading.sheen.x,max(shading.sheen.y,shading.sheen.z))*sheen_energy(m.maps.w,nv)/sheen_normalization(m.maps.w),0.,1.);
+      var sheen_exit = 0.0;
+      if (cap_on(2048u) && m.layers.x > 0.0) {
+        sheen_exit = sheen_exit_energy(m,nv);
+      }
       let emitted = m.emit.xyz * (1.0 - m.spec.y * fresnel_dielectric(max(dot(shading.coat_normal,v),1e-4), 1.5)) * (1.-sheen_exit);
-      if (primary) { s.emit += tp * emitted; } else { s.radiance += limit_indirect(tp * emitted, indirect); }
+      if (primary) {
+        // The guide pass adds defocused emission to HDR itself. Only
+        // split it here when no guide pass will run for this frame.
+        var filtered = 0.0;
+        if (mode() == 3u && !native_guides() && P.cam_pos.w > 0.0) {
+          let depth = max(dot(sf.p - P.cam_pos.xyz, P.cam_fwd.xyz), 1e-5);
+          let radius = blur_radius_pixels(depth);
+          filtered = smoothstep(0.7, 1.8, radius);
+          // Match the white albedo of directly visible emitters in aovs().
+          sample_albedo = mix(sample_albedo, vec3f(1.0), filtered);
+        }
+        s.radiance += tp * emitted * filtered;
+        s.emit += tp * emitted * (1.0 - filtered);
+      } else {
+        var value = limit_indirect(tp * emitted, indirect);
+        if (glow_on() && glow_shared && glow_put_aside(h, last_pdf, value)) { value = vec3f(0.); }
+        if (prev_glow_sampled) { value *= glow_inline_mis(h, prev_glow_r, last_pdf); }
+        let detail = value * select(0., reflection_detail, b == 1u);
+        s.emit += detail;
+        s.radiance += value - detail;
+      }
     }
-    if ((u32(m.policy.y) & 8u) != 0u) { return s; }
+    if ((u32(m.policy.y) & 8u) != 0u) { break; }
     let was_primary = primary;
+    glow_shared = false;
+    prev_glow_sampled = false;
+    fire_shared = false;
+    if (split_leg) { film_chance = 0.; }
+    plain_sight = plain_sight && last_pdf == 0.;
     let p = sf.p + ng * ray_epsilon();
-    // Live splits near-mirror coats to keep highlights stable at one sample.
-    // Final/Refine follow the full coat BSDF: the shortcut only follows one
-    // reflection bounce and omits the incoming coat attenuation of the base.
-    if (m.spec.y > 0.0 && m.spec.z < 0.05 && front && primary && P.opts.x == 1u) {
+    // In opaque_native, follow pure-black display cover glass reflections
+    // through the main path loop (multi-bounce, zero mirror_radiance code).
+    if (opaque_native && mode() == 3u && !is_hair(m) && m.spec.y > 0.0 && front && primary &&
+        all(m.base == vec4f(0.)) && m.extra.y == 0. && m.spec.w == 0. && m.emit.w == 0.) {
+      let fc = m.spec.y * fresnel_dielectric(max(dot(shading.coat_normal, v), 1e-4), 1.5);
+      var coat_d = reflect(-v, shading.coat_normal);
+      if (m.spec.z > 0.005) {
+        let tb_c = basis(shading.coat_normal);
+        let hm_c = tb_c * sample_vndf(transpose(tb_c) * v, m.spec.z * m.spec.z, qmc_rnd2(1u));
+        coat_d = reflect(-v, hm_c);
+      }
+      if (dot(coat_d, ng) <= 0.0) { break; }
+      tp *= fc;
+      ro = p;
+      rd = coat_d;
+      primary = false;
+      last_pdf = 0.0;
+      indirect_light_sampling = indirect_single_light();
+      continue;
+    }
+    // Live and Instant modes split primary clearcoat to eliminate coat-vs-base
+    // coin-flip blotches on lacquered panels, glass trackpads, and keycaps.
+    // Skip splitting during lean interactive playback so coated metals stay
+    // single-path and rely on temporal accumulation across frames.
+    let fast_split = !opaque_native && ((mode() == 2u && (P.opts.y & 32768u) == 0u) || mode() == 3u);
+    if (spec_on(134217728u) && !opaque_native && !is_hair(m) && m.spec.y > 0.0 && front && primary && ((mode() == 1u && m.spec.z < 0.05) || (fast_split && m.spec.z < 0.30))) {
       let fc = m.spec.y * fresnel_dielectric(max(dot(shading.coat_normal,v),1e-4), 1.5);
-      s.radiance += tp * fc * mirror_radiance(p, reflect(-v, shading.coat_normal));
+      var coat_d = reflect(-v, shading.coat_normal);
+      if (fast_split && m.spec.z > 0.005) {
+        let tb_c = basis(shading.coat_normal);
+        let hm_c = tb_c * sample_vndf(transpose(tb_c) * v, m.spec.z * m.spec.z, qmc_rnd2(1u));
+        coat_d = reflect(-v, hm_c);
+      }
+      if (dot(coat_d, ng) > 0.0) {
+        shading.prev_light_group = shading.light_group;
+        if (mode() == 1u) {
+          s.radiance += tp * fc * mirror_radiance(p, coat_d);
+        } else {
+          split_tp = tp * fc;
+          if (film_lamps_on(m)) {
+            s.radiance += split_tp * film_lamps(p, shading.coat_normal, v, m);
+            film_chance = film_pdf(m, shading.coat_normal, v, coat_d);
+          }
+          split_ro = p;
+          split_rd = coat_d;
+          split_lg = shading.light_group;
+        }
+      }
+      // Once the glass reflection is resolved, a pure black display
+      // backing has no diffuse, specular or transmitted energy left.
+      if ((mode() == 2u || mode() == 3u) && all(m.base == vec4f(0.)) && m.extra.y == 0. &&
+          m.spec.w == 0. && m.emit.w == 0. && all(m.layers == vec4f(0.)) && !thin_leaf(m)) {
+        break;
+      }
       tp *= 1.0 - fc;
       m.spec.y = 0.0;
     }
     primary = false;
+    // Still on the camera's own path: everything so far was a sharp bounce.
+    let was_indirect = indirect;
     if (!was_primary && !(m.spec.w * (1.0 - m.base.w) > 0.5 && m.spec.x < 0.05)) { indirect = true; }
-    shading.tangent=tangent;shading.coat_normal=select(-coat_normal,coat_normal,front);
-    let w = lobe_probs(m, nv,max(dot(shading.coat_normal,v),1e-4));
+    if (spec_on(262144u) || spec2_on(1u)) { shading.tangent = tangent; }
+    if (spec_on(134217728u)) { shading.coat_normal = select(-coat_normal, coat_normal, front); }
+    let w = lobe_probs(m, nv, select(nv, max(dot(shading.coat_normal, v), 1e-4), spec_on(134217728u)));
     s.radiance += sampling_lobes.x*tp*m.base.xyz*(1.-m.base.w)*(1.-m.spec.w)*P.ambient.xyz*m.policy.x;
     // Near-mirror conductors use their complete visible-normal BSDF estimator.
     // Emitter samples almost always miss its narrow lobe. Disable complementary
     // MIS on the next segment too; dropping NEE without that would lose energy.
     // Live, rough and layered surfaces retain emitter/environment NEE and MIS.
-    let direct_bsdf_only=P.opts.x!=1u && m.base.w>=1. && m.spec.x<.075 && m.spec.y<=0. && m.layers.x<=0.;
-    // Direct light.
-    if (!direct_bsdf_only && w.trans < 0.999) { s.radiance += limit_indirect(tp * (sample_lights(p, n, v, m, w, false)+sample_environment(p,n,v,m,w)), indirect); }
-    // Caustics: light focused onto this surface by glass or mirrors.
-    if (photons_on && w.diff > 0.0 && m.emit.w <= 0.0 && sampling_lobes.x>0.) {
-      s.radiance += limit_indirect(tp * m.base.xyz * (1.0 - m.base.w) * (1.0 - m.spec.w) / PI * caustic_at(sf.p, n), true);
+    let direct_bsdf_only=mode()!=1u && m.base.w>=1. && m.spec.x<.075 && m.spec.y<=0. && m.layers.x<=0.;
+    // A pinhole can resolve lettering and light panels in polished metal.
+    // Keep half the first reflected emitter out of the denoiser, fading
+    // to full filtering as the GGX lobe reaches a pixel. Opaque Native
+    // reserves this layer for its directional camera-emission filter.
+    if (!opaque_native && mode() == 3u && b == 0u && direct_bsdf_only &&
+        m.extra.w == 0. && P.cam_pos.w <= 0. && (P.opts.w & 1u) == 0u) {
+      let slope = m.spec.x * m.spec.x * f32(P.dims.y);
+      reflection_detail = 0.5 * (1. - smoothstep(0.5 * P.cam_up.w, P.cam_up.w, slope));
     }
-    // Russian roulette after the third bounce.
-    if (b >= 3u) {
-      let q = clamp(max(tp.x, max(tp.y, tp.z)), 0.05, 0.95);
-      if (rnd() > q) { return s; }
+    // A matte bounce followed by polished metal is also sampled from
+    // the light by photons(). Exclude its single scatter from both MIS
+    // techniques, including next-event estimation at the metal itself.
+    let focused = photons_on && (chain == 1 || chain == 2) && m.base.w > 0.5 && m.spec.x < 0.25;
+    // Low-budget interaction samples a single emitter. In higher-sample
+    // temporal exports cover the whole small rig at the visible surface.
+    // The same flag controls the selection PDF on the subsequent BSDF hit.
+    let stratified_rig = mode() == 2u && P.counts.x <= 8u;
+    let single_primary = false;
+    let split_glint = split_leg && leg == 1u && b == 0u && (mode() == 2u || mode() == 3u) &&
+        m.base.w == 1. && m.spec.x < 0.25 && m.extra.w == 0. && m.spec.y == 0. && m.layers.x == 0.;
+    if (split_glint && !thin_leaf(m) && P.counts.x > 0u) {
+      glint = PanelGlint(n, reflect(-v, n), 2. * nv * m.spec.x * m.spec.x);
+    }
+    rig_lighting = was_primary && medium_rig();
+    path_share = max(tp.x, max(tp.y, tp.z));
+    indirect_light_sampling = (!was_primary || single_primary) && !split_glint && indirect_single_light();
+    guide_pos = sf.p;
+    let photon_caustic_chain = photons_on && (chain == 1 || chain == 2);
+    glass_exit_nee = exiting_rough_glass(m, front) && !photon_caustic_chain;
+    glass_exit_p = sf.p - ng * ray_epsilon();
+    if (!direct_bsdf_only && (w.trans < 0.999 || glass_exit_nee)) {
+      // Stratify the visible emitter even when the scene needs neither
+      // precomputed caustics nor a large light tree.
+      primary_lighting = split_glint || (was_primary && (mode() == 3u || mode() == 0u || stratified_rig || (mode() == 2u && P.counts.x > 8u)));
+      photon_lighting = focused;
+      var lamps = vec3f(0.);
+      let in_glow_pass = was_primary && !thin_leaf(m) && m.emit.w <= 0. && glow_meets(h);
+      if (rig_lighting && !glass_exit_nee) { if (!in_glow_pass) { lamps = sample_rig(p, n, v, m, w); } }
+      else { lamps = sample_lights(p, n, v, m, w, false); }
+      if (glow_inline_on() && (mode() != 2u || was_primary) && (mode() != 3u || !was_indirect) && w.trans < 0.999 && !thin_leaf(m) && !is_hair(m) && m.emit.w <= 0. && !glass_exit_nee) {
+        lamps += glow_inline_sample(p, n, v, m, w);
+        prev_glow_r = glow_receiver(p, n, v, m);
+        prev_glow_sampled = true;
+      }
+      photon_lighting = false;
+      var flames = vec3f(0.);
+      let fire_here = w.trans < 0.999 && m.emit.w <= 0. && !glass_exit_nee && fire_on();
+      if (fire_here) {
+        let aim = fire_sample(p);
+        if (aim.pdf > 0.) {
+          let rp = eval_reflect_pdf(m, w, n, v, aim.d);
+          if (any(rp.total > vec3f(0.))) {
+            let beneath = (thin_leaf(m) || is_hair(m)) && dot(n, aim.d) < 0.;
+            let from_p = p - select(vec3f(0.), n * ray_epsilon() * 2., beneath);
+            flames = rp.total * (aim.pdf / (aim.pdf * aim.pdf + rp.pdf * rp.pdf)) * fire_arriving(from_p, aim.d);
+          }
+        }
+        fire_shared = true;
+      }
+      s.radiance += limit_indirect(tp * (lamps + flames + sample_environment(p,n,v,m,w)), indirect);
+      primary_lighting = false;
+      if (in_glow_pass) {
+        glow_shared = true;
+        glow_meet(tp * lamps);
+      }
+    }
+    glass_exit_nee = false;
+    // Caustics: light focused onto this surface by glass or mirrors.
+    // Neural frames look the map up where the camera can see it, directly or
+    // through glass and mirrors. Each gather costs as much as a ray, and a
+    // second-hand focus is far below the noise of one sample.
+    if ((plain_sight || mode() != 2u) && photons_on && w.diff > 0.0 && m.emit.w <= 0.0 && !thin_leaf(m) && sampling_lobes.x>0.) {
+      let focus = limit_indirect(tp * m.base.xyz * (1.0 - m.base.w) * (1.0 - m.spec.w) / PI * caustic_at(sf.p, n), true);
+      s.radiance += focus;
+      caustic_light += focus;
+    }
+    // Russian roulette after the third bounce, the second in fast opaque
+    // native and GI candidate paths, or the first in neural frames.
+    let rr_start = select(select(3u, 2u, mode() == 3u || (mode() == 0u && (P.opts.y & 131072u) != 0u) || gi_fast_rr()), 1u, mode() == 2u);
+    // Neural frames mostly decide at the end of this loop, knowing what the
+    // next bounce will bring.
+    if (b >= rr_start && (mode() != 2u || w.trans > 0. || thin_leaf(m) || m.emit.w > 0.)) {
+      let q = clamp(max(tp.x, max(tp.y, tp.z)) * select(1., .5, mode() == 2u), select(0.10, 0.05, mode() == 2u), 0.95);
+      if (select(rnd(), tile_rnd(b * 4u + 2u), mode() == 2u) > q) { break; }
       tp /= q;
     }
     if(thin_leaf(m)){
-      if(sampling_lobes.x<=0.){return s;}
+      if(sampling_lobes.x<=0.){break;}
       used.x++;
       let through=rnd()<0.35;rd=cosine_dir(select(n,-n,through),rnd2());
       tp*=m.base.xyz;last_pdf=abs(dot(n,rd))/PI*select(0.65,0.35,through);
-      ro=sf.p+select(ng,-ng,through)*ray_epsilon();chain=0;continue;
+      view_blur = 1.;
+      ro=sf.p+select(ng,-ng,through)*ray_epsilon();chain=0;shading.prev_light_group=shading.light_group;continue;
     }
-    let pick = rnd();
-    if (pick < w.trans) {
+    if (is_hair(m)) {
+      if (sampling_lobes.y <= 0.) { break; }
+      used.y++;
+      rd = sample_hair_dir(m, n, v, rnd2(), rnd2());
+      let hp = eval_hair_pdf(m, n, v, rd);
+      if (hp.pdf <= 1e-6 || all(hp.total <= vec3f(0.))) { break; }
+      tp *= hp.total / hp.pdf;
+      last_pdf = hp.pdf;
+      view_blur = 1.;
+      ro = sf.p + select(ng, -ng, dot(ng, rd) < 0.) * ray_epsilon();
+      chain = 0;
+      shading.prev_light_group = shading.light_group;
+      continue;
+    }
+    shading.prev_light_group = shading.light_group;
+    let use_qmc = was_primary && mode() != 1u;
+    let pick = select(rnd(), camera_lobe(), use_qmc);
+    if (!opaque_native && spec_on(131072u) && pick < w.trans) {
       // This lobe is the glass share of the surface (under any coat), chosen with probability w.trans.
-      tp *= (1.0 - m.spec.y * fresnel_dielectric(nv, 1.5)) * m.spec.w * (1.0 - m.base.w) / w.trans;
+      let cnv = max(dot(shading.coat_normal, v), 1e-4);
+      tp *= (1.0 - m.spec.y * coat_layer_albedo(m.spec.z, cnv)) * m.spec.w * (1.0 - m.base.w) / w.trans;
       // Couple the three wavelength strata after their first dispersive
       // interface. Shared random numbers preserve each marginal path while
       // preventing identical neutral reflections from becoming RGB speckles.
-      if(m.layers.z>0. && band<0){seed=spectral_seed;}
+      if (m.layers.z > 0. && band < 0) {
+        // A reflected path may meet another dispersive surface before it
+        // refracts. Never replay the previous interface's random decisions.
+        seed = select(pcg(spectral_seed ^ pcg(b)), spectral_seed, b == 0u);
+      }
       // Rough dielectric transmission/reflection through a sampled microfacet.
       let a = max(m.spec.x * m.spec.x, 0.0005);
-      let tb = basis(n);
-      let hm = tb * sample_vndf(transpose(tb) * v, a, rnd2());
+      // Keep the shared RGB facet for dispersive interfaces. Stratify
+      // rough glass independently of the film, lens and lobe choice.
+      let rough_glass = m.layers.z == 0. && m.spec.x >= .075;
+      let slope_sample = select(rnd2(), camera_direction(2u), use_qmc && (mode() != 0u || rough_glass));
+      let hm = interface_normal(m, n, v, a, slope_sample);
+      view_blur = max(view_blur, m.spec.x);
       // Dispersion: blue bends more than red. The first refraction picks one
       // channel for the rest of the path (weighted ×3 so the average holds).
+      let entering = front || thin_glass(m);
       var ior = m.extra.x;
+      let cos_h = abs(dot(v, hm));
+      let full_color = band < 0 && m.layers.z > 0. && mode() == 0u;
+      var reflectance = vec3f(0.);
+      // A reflection leaves before the colours part.
+      let whole = tp;
+      let parting = band < 0 && m.layers.z > 0.;
       if (m.layers.z > 0.0) {
         if (band < 0) {
           band = spectral_band;
-          var pick_w = vec3f(0.0);
-          pick_w[band] = 3.0;
-          tp *= pick_w;
+          if (full_color) {
+            reflectance = glass_spectrum(m.extra.x, m.layers.z, cos_h, entering);
+          } else {
+            var pick_w = vec3f(0.);
+            pick_w[band] = 3.;
+            tp *= pick_w;
+          }
         }
         ior += m.layers.z * 0.04 * (f32(band) - 1.0);
       }
-      let eta = select(1.0 / ior, ior, front);
-      let F = fresnel_dielectric(abs(dot(v, hm)), eta);
-      let refr_d = select(refract(-v, hm, 1.0 / eta),-v,(u32(m.policy.y)&64u)!=0u);
-      // In Instant Neural mode, deterministically split the primary dielectric
+      let eta = select(1.0 / ior, ior, entering);
+      var F = fresnel_dielectric(cos_h, eta);
+      if (full_color) { F = dot(reflectance, vec3f(1. / 3.)); }
+      let refr_d = select(refract(-v, hm, 1.0 / eta), -v, thin_glass(m));
+      // In Instant modes, deterministically split the primary dielectric
       // entry into reflection + refraction to eliminate binary grazing Fresnel noise.
-      if (was_primary && front && P.opts.x == 2u && dot(refr_d, refr_d) >= 0.5 && F > 0.001 && F < 0.999) {
+      var trans_pdf = 0.0;
+      if (!opaque_native && was_primary && front && (mode() == 2u || mode() == 3u) && all(split_tp <= vec3f(0.0)) && dot(refr_d, refr_d) >= 0.5 && F > 0.001 && F < 0.999) {
         if (sampling_lobes.y > 0.0) {
-          s.radiance += tp * F * mirror_radiance(sf.p + ng * ray_epsilon(), reflect(-v, hm));
+          shading.prev_light_group = shading.light_group;
+          split_tp = tp * F;
+          if (parting) { split_tp = whole * glass_spectrum(m.extra.x, m.layers.z, cos_h, entering); }
+          split_ro = sf.p + ng * ray_epsilon();
+          split_rd = reflect(-v, hm);
+          split_lg = shading.light_group;
         }
-        if (limits.z > 0u && used.z >= limits.z) { return s; }
+        if (limits.z > 0u && used.z >= limits.z) { break; }
         used.z++;
         rd = refr_d; ro = sf.p - ng * ray_epsilon(); tp *= (1.0 - F) * m.base.xyz;
         if (volume.w > 0.0) {
-          volume_absorption = -log(clamp(volume.rgb, vec3f(1e-6), vec3f(1.0))) / volume.w;
+          volume_absorption = glass_absorption(volume);
         }
-      } else if (rnd() < F) {
-        if(sampling_lobes.y<=0.){return s;}
+      } else if (glass_branch(rnd(), band, b, pick, w.trans) < F) {
+        if(sampling_lobes.y<=0.){break;}
+        if (full_color) {
+          tp *= reflectance / F;
+          band = -1;
+        }
         used.y++;
         rd = reflect(-v, hm);
         ro = sf.p + ng * ray_epsilon();
       } else {
-        if (dot(refr_d, refr_d) < 0.5) { if(sampling_lobes.y<=0.){return s;} used.y++; rd = reflect(-v, hm); ro = sf.p + ng * ray_epsilon(); }
+        if (full_color) {
+          if (reflectance[band] >= 1.) { break; }
+          tp *= transmitted_band(reflectance, F, band);
+        }
+        if (dot(refr_d, refr_d) < 0.5) { if(sampling_lobes.y<=0.){break;} used.y++; rd = reflect(-v, hm); ro = sf.p + ng * ray_epsilon(); }
         else {
-          if(limits.z>0u && used.z>=limits.z){return s;}
+          if(limits.z>0u && used.z>=limits.z){break;}
           used.z++;
           rd = refr_d; ro = sf.p - ng * ray_epsilon(); tp *= m.base.xyz;
+          if (exiting_rough_glass(m, front) && !photon_caustic_chain) {
+            trans_pdf = eval_transmit_pdf(m, w, n, v, rd).pdf;
+          }
           if(volume.w>0.){
-            volume_absorption=select(vec3f(0.),-log(clamp(volume.rgb,vec3f(1e-6),vec3f(1.)))/volume.w,front);
-          }else if(!front){volume_absorption=vec3f(0.);}
+            volume_absorption = select(vec3f(0.), glass_absorption(volume), front);
+          }else if(!entering){volume_absorption=vec3f(0.);}
         }
       }
-      if (chain == 1) { chain = 2; } else if (chain == 3) { chain = 0; }
-      last_pdf = 0.0;
+      if (mode() == 3u && plain_sight && m.spec.x < 0.1) { clear_bounces = min(clear_bounces + 1u, 8u); }
+      let photon_glass = m.spec.w * (1.0 - m.base.w) > 0.5;
+      if (chain == 1 || chain == 2) { chain = select(0, 2, photon_glass); } else if (chain == 3) { chain = 0; }
+      if (chain == 2) { lamp_share = vec3f(0.); }
+      prev_glow_sampled = false;
+      fire_shared = false;
+      last_pdf = trans_pdf;
       continue;
     }
     var l = vec3f(0.0);
     let r = (pick - w.trans) / max(1.0 - w.trans, 1e-6);
     let wr = 1.0 - w.trans;
     if (r < w.coat / wr) {
-      if(sampling_lobes.y<=0.){return s;}
+      if(sampling_lobes.y<=0.){break;}
       used.y++;
       let tb = basis(shading.coat_normal);
-      l = reflect(-v, tb * sample_vndf(transpose(tb) * v, m.spec.z * m.spec.z, rnd2()));
+      l = reflect(-v, tb * sample_vndf(transpose(tb) * v, m.spec.z * m.spec.z, select(rnd2(), camera_direction(1u), use_qmc)));
+      view_blur = max(view_blur, m.spec.z);
     } else if (r < (w.coat + w.spec) / wr) {
-      if(sampling_lobes.y<=0.){return s;}
+      if(sampling_lobes.y<=0.){break;}
       used.y++;
-      if (m.extra.w != 0.0) {
-        let fr = aniso_frame(n);
-        l = reflect(-v, fr * sample_vndf2(transpose(fr) * v, aniso_alpha(m.spec.x * m.spec.x, m.extra.w), rnd2()));
-      } else {
-        let tb = basis(n);
-        l = reflect(-v, tb * sample_vndf(transpose(tb) * v, m.spec.x * m.spec.x, rnd2()));
+      let u_spec = select(select(rnd2(), camera_direction(2u), use_qmc), light_uv_stratum(0x591558edu ^ P.dims.z), split_glint);
+      var broad = 0.;
+      if (spec_on(262144u) && m.extra.w != 0.) {
+        broad = w.spec * aniso_broad_probability(m, dot(n, v));
       }
+      let within_spec = r * wr - w.coat;
+      if (broad > 0. && within_spec < broad) {
+        let rho = brush_correlation(m);
+        let strip = rho * broad;
+        if (within_spec < strip) {
+          l = brush_dir(m, n, v, rho, u_spec);
+        } else {
+          let cosine = within_spec - strip < (broad - strip) * saturate(2. * m.spec.x * m.spec.x);
+          let radial = select(1. - u_spec.x * u_spec.x, u_spec.x, cosine);
+          l = cosine_dir(n, vec2f(radial, u_spec.y));
+        }
+      } else {
+        l = reflect(-v, interface_normal(m, n, v, m.spec.x * m.spec.x, u_spec));
+      }
+      view_blur = max(view_blur, m.spec.x);
       // Polished metal continues a caustic chain; anything else ends it.
-      if ((chain == 1 || chain == 2) && m.base.w > 0.5 && m.spec.x < 0.25) { chain = 2; } else { chain = 0; }
-    } else if (m.emit.w > 0.0) {
-      if(sampling_lobes.x<=0.){return s;}
+      chain = select(0, 2, focused);
+    } else if (w.fiber > 0. && r < (w.coat + w.spec + w.fiber) / wr) {
+      if (sampling_lobes.x <= 0.) { break; }
+      used.x++;
+      l = microfiber_dir(fabric_fit(m), n, v, select(rnd2(), camera_direction(3u), use_qmc));
+      view_blur = 1.;
+      chain = select(0, 1, photons_on);
+    } else if (cap_on(1024u) && m.emit.w > 0.0) {
+      if(sampling_lobes.x<=0.){break;}
       used.x++;
       // Subsurface: calibrated random walk inside the object with exit NEE.
       let cnv = max(dot(shading.coat_normal, v), 1e-4);
-      let under_coat = 1.0 - m.spec.y * fresnel_dielectric(cnv, 1.5);
+      let under_coat = 1.0 - m.spec.y * coat_layer_albedo(m.spec.z, cnv);
       let entry_trans = (1.0 - m.base.w) * (1.0 - m.spec.w) * (1.0 - dielectric_layer_albedo(m, nv));
-      let sheen_exit = 1.0 - clamp(m.layers.x * max(shading.sheen.x, max(shading.sheen.y, shading.sheen.z)) * sheen_energy(m.maps.w, nv) / sheen_normalization(m.maps.w), 0.0, 1.0);
-      let walk = random_walk(sf.p - ng * ray_epsilon(), cosine_dir(-n, rnd2()), m);
-      if (walk.w <= 0.0) { return s; }
+      let sheen_exit = 1.0 - sheen_exit_energy(m, nv);
+      // Enter the medium through the same rough dielectric as the
+      // reflected part. Refraction steers grazing rays into the object.
+      let frame = basis(n);
+      let entry_h = frame * sample_vndf(transpose(frame) * v, max(m.spec.x * m.spec.x, 0.0005), rnd2());
+      let entry_dir = refract(-v, entry_h, 1. / max(m.extra.x, 1.));
+      if (dot(entry_dir, ng) >= 0.) { break; }
+      let walk = random_walk(sf.p - ng * ray_epsilon(), entry_dir, m);
+      if (walk.w <= 0.0) { break; }
       tp *= walk_tp * under_coat * entry_trans * sheen_exit / max(w.diff, 1e-6);
       let exit_p = walk.xyz + exit_n * ray_epsilon();
       var exit_m = floor_material();
       exit_m.base = vec4f(1.0, 1.0, 1.0, 0.0);
       exit_m.extra = vec4f(1.5, 0.0, 1.0, 0.0);
       exit_m.policy = m.policy;
-      let exit_w = Lobes(0.0, 0.0, 1.0, 0.0);
+      let exit_w = Lobes(0.0, 0.0, 1.0, 0.0, 0.0);
+      let saved_guide_sss = guide_read_active;
+      guide_read_active = false;
       s.radiance += limit_indirect(tp * (sample_lights(exit_p, exit_n, exit_n, exit_m, exit_w, false) + sample_environment(exit_p, exit_n, exit_n, exit_m, exit_w)), indirect);
+      guide_read_active = saved_guide_sss;
       ro = exit_p;
       rd = cosine_dir(exit_n, rnd2());
       last_pdf = max(dot(exit_n, rd), 1e-4) / PI;
-      chain = select(0, 1, photons_on);
+      chain = 0;
+      view_blur = 1.;
+      prev_glow_sampled = false;
+      fire_shared = false;
       continue;
     } else {
-      if(sampling_lobes.x<=0.){return s;}
+      if(sampling_lobes.x<=0.){break;}
       used.x++;
-      l = cosine_dir(n, rnd2());
+      let gi_eligible = gi_active() && was_primary && medium_majorant() <= 0.0 && m.base.w < 0.25 && m.spec.w < 0.05 && m.spec.x >= 0.25 && w.diff >= 0.5;
+      var gi_coeff = vec3f(0.0);
+      if (gi_eligible) {
+        let coat_atten = 1.0 - m.spec.y * coat_layer_albedo(m.spec.z, max(dot(shading.coat_normal, v), 1e-4));
+        let blend = brushed_base_blend(m);
+        var base_weight = 1.;
+        if (blend < 1.) { base_weight = isotropic_diffuse_weight(m, nv, 0.65); }
+        if (blend > 0.) {
+          // Reuse stores irradiance, so integrate over incident directions.
+          let view = transpose(aniso_frame(n)) * v;
+          let ax = aniso_alpha(m.spec.x * m.spec.x, m.extra.w);
+          let q_fit = saturate(vec2f(m.spec.x, abs(m.extra.w))) * vec2f(10., 5.);
+          let p_fit = min(vec2u(q_fit), vec2u(9u, 4u));
+          let f_fit = q_fit - vec2f(p_fit);
+          let i_fit = p_fit.x * 6u + p_fit.y;
+          let loss = aniso_loss_at(i_fit, f_fit, view.xy * ax, aniso_lambda(view, ax), m.extra.w < 0.);
+          let weight = 1. - brushed_albedo(m, ax, view, 1. - loss);
+          base_weight = mix(base_weight, weight, blend);
+        }
+        let fiber_energy = fabric_fit(m).z;
+        if (fiber_energy > 0.) { base_weight *= 1. - fiber_energy; }
+        gi_coeff = tp * m.base.xyz * (1.0 - m.base.w) * (1.0 - m.spec.w) * base_weight * coat_atten / max(w.diff * PI, 1e-6);
+        if (gi_try_reuse_diffuse(p, n, ng, gi_coeff, m.spec.x, s.object, (u32(m.policy.y) & 2u) != 0u, &s.radiance)) {
+          break;
+        }
+      }
+      let diff_u = select(rnd2(), camera_direction(3u), use_qmc);
+      view_blur = 1.;
+      l = sample_guided_diffuse(sf.p, n, diff_u);
+      if (dot(l, ng) <= 0.0) { break; }
+      if (guide_training && guide_train_slot == 0xffffffffu && b < 2u) {
+        let uv_g = equal_area_sphere_to_square(l);
+        let bin_g = (min(u32(uv_g.y * 4.0), 3u) << 2u) | min(u32(uv_g.x * 4.0), 3u);
+        guide_train_slot = guide_cell_base(sf.p) + bin_g;
+        guide_train_rad = s.radiance;
+        guide_train_tp = max(dot(tp, vec3f(0.2126, 0.7152, 0.0722)), 1e-4);
+      }
+      if (gi_eligible && gi_begin_candidate(p, n, gi_coeff, m.spec.x, s.object, (u32(m.policy.y) & 2u) != 0u, max(dot(n, l), 1e-4), s.radiance)) {
+        tp = vec3f(1.0);
+        s.radiance = vec3f(0.0);
+        last_pdf = select(pdf_reflect(m, w, n, v, l), 0.0, direct_bsdf_only);
+        chain = select(0, 1, photons_on);
+        ro = p;
+        rd = l;
+        continue;
+      }
       chain = select(0, 1, photons_on);
     }
     if (r < w.coat / wr) { chain = 0; }
-    if (dot(l, ng) <= 0.0) { return s; }
-    let f = eval_reflect(m, n, v, l);
-    let pdf = pdf_reflect(m, w, n, v, l);
-    if (pdf <= 1e-8) { return s; }
+    if (dot(l, ng) <= 0.0) { break; }
+    var f: vec3f;
+    var pdf: f32;
+    if (split_glint && glint.width > 0.) {
+      let value = polished_response(m, n, v, l);
+      f = value.xyz;
+      pdf = value.w;
+    } else {
+      let rp = eval_reflect_pdf(m, w, n, v, l);
+      f = rp.total;
+      if (focused) {
+        lamp_share = rp.residual / max(f, vec3f(1e-30));
+      }
+      pdf = rp.pdf;
+    }
+    if (pdf <= 1e-8) { break; }
     tp *= f / pdf;
+    if (mode() == 2u && b >= 1u) {
+      let reach = max(tp.x, max(tp.y, tp.z));
+      let q = clamp(reach, .20, .95);
+      if (q < 1.) {
+        if (tile_rnd(b * 4u + 3u) >= q) { break; }
+        tp /= q;
+      }
+    }
     last_pdf = select(pdf,0.,direct_bsdf_only);
     ro = p;
     rd = l;
   }
+  glint.width = 0.;
+  if (leg == 0u) { gi_finalize(&s.radiance); }
+  }
+  if (mode() != 2u && mode() != 3u && !(defer_aniso && hit_aniso) && any(split_tp > vec3f(0.0))) {
+    shading.prev_light_group = split_lg;
+    s.radiance += split_tp * mirror_radiance(split_ro, split_rd);
+  }
+  if (guide_train_slot != 0xffffffffu) {
+    let gained = max(s.radiance - guide_train_rad, vec3f(0.0));
+    let inc_lum = dot(gained, vec3f(0.2126, 0.7152, 0.0722)) / guide_train_tp;
+    let quant = u32(clamp(inc_lum * 64.0 + 0.5, 0.0, 65535.0));
+    if (quant > 0u && atomicLoad(&grid[guide_train_slot]) < 0x40000000u) {
+      atomicAdd(&grid[guide_train_slot], quant);
+    }
+  }
+  guide_read_active = false;
   return s;
 }
+
+// Separable Blackman-Harris filter at the grid positions below. Each
+// row holds the weights for left, right, up, down (width 1.5 pixels).
+const PIXEL_OFFSETS = array<vec4f, 16>(
+  vec4f(0.05601, 0.01581, 0.33255, 0.00055),vec4f(0.01581, 0.05601, 0.00055, 0.33255),
+  vec4f(0.33255, 0.00055, 0.01581, 0.05601),vec4f(0.00055, 0.33255, 0.05601, 0.01581),
+  vec4f(0.18973, 0.00347, 0.13325, 0.00641),vec4f(0.00347, 0.18973, 0.00641, 0.13325),
+  vec4f(0.13325, 0.00641, 0.00347, 0.18973),vec4f(0.00641, 0.13325, 0.18973, 0.00347),
+  vec4f(0.30400, 0.00008, 0.15449, 0.00096),vec4f(0.00008, 0.30400, 0.00096, 0.15449),
+  vec4f(0.15449, 0.00096, 0.00008, 0.30400),vec4f(0.00096, 0.15449, 0.30400, 0.00008),
+  vec4f(0.05536, 0.03639, 0.12009, 0.01426),vec4f(0.03639, 0.05536, 0.01426, 0.12009),
+  vec4f(0.12009, 0.01426, 0.03639, 0.05536),vec4f(0.01426, 0.12009, 0.05536, 0.03639),
+);
+// Opposite pairs keep the centroid fixed. Each four-ray group covers
+// every quadrant. The full set occupies each 1/16-pixel row and column
+// once so a moving stroke advances in even increments.
+const PIXEL_GRID = array<vec2f, 16>(
+  vec2f(6.50, 1.50),vec2f(9.50, 14.50),vec2f(1.50, 9.50),vec2f(14.50, 6.50),
+  vec2f(3.50, 4.50),vec2f(12.50, 11.50),vec2f(4.50, 12.50),vec2f(11.50, 3.50),
+  vec2f(0.50, 2.50),vec2f(15.50, 13.50),vec2f(2.50, 15.50),vec2f(13.50, 0.50),
+  vec2f(7.50, 5.50),vec2f(8.50, 10.50),vec2f(5.50, 8.50),vec2f(10.50, 7.50),
+);
 
 fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   let w = P.dims.x;
   let h = P.dims.y;
   if (gid.x >= w || gid.y >= h) { return; }
   let idx = gid.y * w + gid.x;
-  if(!skip_convergence_check && P.opts.x==0u && P.counts.z==0u && world_on()){
+  if(!skip_convergence_check && mode()==0u && P.counts.z==0u && world_on()){
     let settings=world_row(5u);let a=accum[idx];
     // A filling photon grid is a correlated estimator: a quiet early pixel
     // can still change as neighbouring bins fill. Stopping those pixels at
@@ -2070,6 +5569,8 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     }
   }
   seed = pcg(idx ^ pcg(P.dims.z * 9781u + 1u));
+  tile_seed = tile_block(gid);
+  resampling_begin_pixel(idx);
   var rad = vec3f(0.0);
   var bg = vec3f(0.0);
   var nbg = 0.0;
@@ -2080,57 +5581,237 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   var first_object=select(0u,u32(gbuf[idx].z+0.5),P.counts.z==0u);
   var nd = vec4f(0.0, 0.0, 0.0, -1.0);
   var object = 0u;
-  var total_samples = P.dims.w;
+  cur_pixel_idx = idx;
+  var total_samples = select(P.dims.w, 1u, mode() == 3u);
+  var caustic_sum = 0.;
+  var shadow_vis_sum = 0.;
+  var albedo_sum = vec3f(0.0);
+  var normal_sum = vec3f(0.0);
+  var pixel_dispersive = false;
+  var glow_seen = 0.;
+  var blur_sum = 0.0;
+  var blur_n = 0.0;
+  var receiver = vec2f(0.);
+  var receiver_count = 0.;
+  var receiver_sum = vec3f(0.);
+  var footprint = vec4f(0.);
+  var first_sample = 0u;
+  if (mode() == 0u && P.counts.z == 0u) { first_sample = u32(accum[idx].w); }
+  hit_aniso = false;
+  glow_start();
   var i = 0u;
   while (i < total_samples) {
+    path_sample = first_sample + i;
+    cur_sample_idx = i;
     var jitter = rnd2();
     // Four-sample batches cover all pixel quadrants. Thin artwork and live
     // texture edges must not disappear because every ray landed on one side.
-    if (P.dims.w == 4u && P.opts.x != 2u) { jitter = (vec2f(f32(i & 1u), f32((i >> 1u) & 1u)) + jitter) * 0.5; }
-    // Instant Neural mode locks its primary sub-pixel sample to the exact
-    // Halton(2,3) jitter passed to MetalFX and metalfx-guides so depth,
-    // motion, normal, coverage, and color match bit-for-bit on silhouettes.
-    if (P.opts.x == 2u) { jitter = metalfx_jitter(P.dims.z); }
+    if (P.dims.w == 4u && mode() != 2u && mode() != 3u) { jitter = (vec2f(f32(i & 1u), f32((i >> 1u) & 1u)) + jitter) * 0.5; }
+    // MetalFX temporal paths (mode 2 and single-sample Live mode 1) lock their
+    // primary sub-pixel sample to the Halton(2,3) position matching
+    // metalfx-guides and MTLFXTemporalDenoisedScaler.jitterOffset so depth,
+    // motion, normal, coverage, and color align bit-for-bit across frames.
+    if (mode() == 2u || (mode() == 1u && P.dims.w == 1u)) {
+      jitter = metalfx_jitter(P.dims.z);
+      // Multi-sample neural exports without the glowing-mesh pass spread
+      // samples 1..N in a tight rotated grid around the frame's Halton jitter,
+      // keeping sample 0 pinned to exact metalfx_jitter so glow_memory, depth,
+      // and motion guides align bit-for-bit with metalfx-guides.
+      // When glow_on() is active, keep every sample on metalfx_jitter so
+      // glow_meets(h) matches glow_first and preserves 100% of emissive energy.
+      if (mode() == 2u && P.dims.w >= 4u && !glow_on()) {
+        let rgss = array<vec2f, 4>(
+          vec2f(0.0, 0.0), vec2f(-0.18, 0.10),
+          vec2f(0.14, 0.14), vec2f(0.04, -0.24),
+        );
+        jitter = clamp(jitter + rgss[i & 3u], vec2f(0.01), vec2f(0.99));
+      }
+    }
+    if (mode() == 3u) {
+      if (native_guides() && film_data()) {
+        // Native guide reconstruction integrates the Blackman-Harris pixel
+        // footprint directly via digitally shifted Sobol points (no grid moiré).
+        jitter = film_jitter(film_sample(idx, i));
+      } else {
+        // Rotate subsequent groups across the pixel, keeping the pattern
+        // stable between frames. Light transport still uses randomized QMC.
+        let period = select(8u, 16u, opaque_native);
+        let group = f32(i / period);
+        jitter = fract(PIXEL_GRID[i % period] * 0.0625 + group * vec2f(0.381966, 0.754878));
+      }
+    }
     // Exactly one of each RGB wavelength per three paths. Each stratum gets
     // an independent random cyclic rotation, preserving each path's uniform
     // marginal while removing channel-count noise in dispersive highlights.
-    let path_index = select((P.dims.z - 1u) * P.dims.w + i, (P.dims.z - 1u) * 6u + i, P.opts.x == 2u);
+    var path_index = select((P.dims.z - 1u) * P.dims.w + i, (P.dims.z - 1u) * 6u + i, mode() == 2u || mode() == 3u);
+    if (mode() == 0u) { path_index = path_sample + (P.dims.z / 4099u) * (4099u * 4u); }
     let rotation=pcg(idx ^ pcg(path_index/3u+0xa511e9b3u))%3u;
     spectral_band=i32((path_index%3u+rotation)%3u);
     spectral_seed=pcg(idx ^ pcg(path_index/3u+0x63d83595u));
-    if(P.opts.x==0u && film_data()){
-      let sample_index=((P.dims.z-1u)%4099u)*P.dims.w+i;
+    if(mode()==0u && film_data()){
+      let sample_index=path_sample;
       jitter=film_jitter(film_sample(idx,sample_index));
     }
+    let independent_budget = mode() == 2u && spec_on(32768u) && P.cam_pos.w > 0. &&
+        (P.dims.w < 4u || spec_on(131072u));
+    if (i == 0u && independent_budget) {
+      total_samples = max(total_samples, motion_lens_budget(vec2f(gid) + jitter));
+    }
     var smp=path(vec2f(f32(gid.x),f32(gid.y))+jitter);
-    if (i == 0u && P.opts.x == 2u) {
+    if (defer_aniso && hit_aniso) { return; }
+    if (i == 0u && mode() == 2u && !independent_budget) {
       total_samples = max(total_samples, hard_pixel_spp);
     }
+    if (mode() == 3u) {
+      let dof_inline = spec_on(32768u) && P.cam_pos.w > 0.;
+      pixel_dispersive = pixel_dispersive || (hard_pixel_spp == 6u * max(P.dims.w, 1u));
+      if (dof_inline && smp.depth > 0.) {
+        blur_sum += blur_radius_pixels(smp.depth) * max(1., P.iris.w);
+        blur_n += 1.0;
+      }
+      if (i == 0u) {
+        first_object = smp.object;
+        glow_seen = dot(smp.emit, vec3f(0.2126, 0.7152, 0.0722)) * P.env_zenith.w;
+        if (native_guides()) {
+          total_samples = max(1u, hard_pixel_spp);
+        } else {
+          // A miss on the first pair does not rule out a thin foreground
+          // feature in the other two quadrants. Depth-of-field without the
+          // separate guide pass needs more samples to keep shaded bokeh and
+          // inline albedo/normal guides clean.
+          total_samples = max(select(4u, 6u, dof_inline), hard_pixel_spp);
+          // Initial rays can all miss a narrow luminous primitive. The
+          // projected bounds only change the budget, never visibility.
+          if (opaque_native && (P.opts.y & 16384u) != 0u && accum[idx].x > 0.5) {
+            total_samples = max(total_samples, 16u);
+          }
+        }
+      } else {
+        // The nearest surface decides how blurred this pixel is: a sharp
+        // edge in front of a defocused background is still a sharp edge,
+        // and keeps its edge samples and unsmoothed guides.
+        let mean_blur = select(select(0.0, blur_sum / blur_n, blur_n > 0.0),
+            blur_radius_pixels(nd.w) * max(1., P.iris.w), object != 0u && nd.w > 0.);
+        let heavy_bokeh = dof_inline && mean_blur > 3.5;
+        let albedo_edge = !native_guides() && !heavy_bokeh && i > 0u
+          && dot(abs(sample_albedo - albedo_sum / f32(i)), vec3f(1.0)) > 0.35;
+        let sample_l = dot(smp.radiance, vec3f(0.2126, 0.7152, 0.0722)) * P.env_zenith.w;
+        let mean_l = dot(rad, vec3f(0.2126, 0.7152, 0.0722)) * P.env_zenith.w / f32(i);
+        let lum_edge = !native_guides() && dof_inline && i > 0u
+          && abs(sample_l - mean_l) > max(0.75, 0.75 * max(mean_l, sample_l));
+        // The rim of something brighter than white shows every missing
+        // sample, and what the camera sees directly is never denoised.
+        let glow = dot(smp.emit, vec3f(0.2126, 0.7152, 0.0722)) * P.env_zenith.w;
+        if (!native_guides() && !heavy_bokeh && min(glow, glow_seen) < 0.5 && max(glow, glow_seen) > 1.) {
+          total_samples = max(total_samples, 16u);
+        }
+        let geom_edge = !heavy_bokeh && (first_object != smp.object || (smp.object != 0u && dot(nd.xyz, smp.normal) < 0.92));
+        if (geom_edge || albedo_edge || lum_edge) {
+          if (native_guides()) {
+            // Bevels can belong to the same mesh as the front face. The
+            // denoiser sees their normals, but still needs enough lighting
+            // samples to resolve the shadow along the turn.
+            let bevel = first_object == smp.object;
+            let budget = select(6u, 8u, bevel);
+            total_samples = max(total_samples, budget * max(P.dims.w, 1u));
+          } else {
+            // Refine silhouettes, bevels, and high-contrast thin features
+            // (e.g. blind slats & pull-cords within one mesh). Preserve
+            // complete RGB sets if either side of this edge is dispersive.
+            // Heavily defocused bokeh relies on DoF-smoothed aux guides
+            // and caps at 8 spp on luminance outliers (6 spp baseline).
+            let dispersive = pixel_dispersive;
+            let edge_target = select(
+              select(8u, 12u, dispersive || albedo_edge || lum_edge),
+              select(select(10u, 8u, heavy_bokeh), 12u, dispersive),
+              dof_inline,
+            );
+            total_samples = max(total_samples, edge_target);
+            // Refine thin, luminous artwork crossing another surface. Ordinary
+            // silhouettes, floor pixels and dispersive paths keep their budgets.
+            if (opaque_native && !dispersive && first_object != 0u && smp.object != 0u &&
+                first_object != smp.object && any(smp.emit + em > vec3f(0.))) {
+              total_samples = max(total_samples, 16u);
+            }
+          }
+        }
+      }
+      albedo_sum += sample_albedo;
+      normal_sum += sample_normal;
+    }
     specular_pixel=max(specular_pixel,specular_observation);
+    caustic_sum += dot(caustic_light, vec3f(0.2126, 0.7152, 0.0722));
+    if (mode() == 2u) {
+      let u_exp = primary_unshadowed * P.env_zenith.w;
+      let sharp_w = clamp(u_exp / (u_exp + 0.08), 0.0, 1.0);
+      let vis = select(1.0, clamp(primary_shadowed / max(primary_unshadowed, 1e-6), 0.0, 1.0), primary_unshadowed > 1e-5);
+      shadow_vis_sum += mix(1.0, vis, sharp_w);
+    }
     // A non-finite sample would spread through the denoiser; drop it.
     if (any(smp.radiance != smp.radiance) || any(abs(smp.radiance) > vec3f(1e20))) { smp.radiance = vec3f(0.0); }
     if(any(smp.emit!=smp.emit) || any(abs(smp.emit)>vec3f(1e20))){smp.emit=vec3f(0.);}
     if(any(smp.bg!=smp.bg) || any(abs(smp.bg)>vec3f(1e20))){smp.bg=vec3f(0.);}
     if(any(smp.normal!=smp.normal) || any(abs(smp.normal)>vec3f(1e20))){smp.normal=vec3f(0.);}
-    // Clamp fireflies from tiny bright paths (Live clamps harder).
+    if (separate_receiver() && smp.void_hit > 0.) {
+      receiver += receiver_energy;
+      receiver.x += PI * dot(smp.radiance, vec3f(.2126, .7152, .0722));
+      smp.radiance = vec3f(0.);
+    }
+    // Clamp fireflies from tiny bright paths. Keep reference mode 0 unclamped;
+    // cap extreme single-sample outliers in Live (mode 1) and denoised
+    // low-spp paths (modes 2 & 3), tighter when lens bokeh is active so rare
+    // glossy/emissive hits cannot punch firefly sparks through OIDN or MetalFX.
     let lum = dot(smp.radiance, vec3f(0.2126, 0.7152, 0.0722));
-    let clamped=select(lum,min(lum,f32(P.counts.w)),P.opts.x==1u);
-    rad += smp.radiance * select(1.,min(1.,f32(P.counts.w)/max(lum,1e-6)),P.opts.x==1u);
+    var sample_cap = f32(P.counts.w);
+    var do_clamp = mode() == 1u;
+    if ((mode() == 2u || mode() == 3u) && P.counts.w > 0u) {
+      let dof_on = spec_on(32768u) && P.cam_pos.w > 0.;
+      let display_limit = select(128.0, 64.0, dof_on) / max(P.env_zenith.w, 1e-4);
+      sample_cap = min(f32(P.counts.w), display_limit);
+      do_clamp = true;
+    }
+    let clamped = select(lum, min(lum, sample_cap), do_clamp);
+    rad += smp.radiance * select(1., min(1., sample_cap / max(lum, 1e-6)), do_clamp);
     let x = clamped + dot(smp.emit+smp.bg, vec3f(0.2126, 0.7152, 0.0722));
     l2 += x * x;
-    if(P.opts.x==0u && film_data()){
+    if(mode()==0u && film_data()){
       let total=smp.radiance+smp.emit+smp.bg;rgb2+=total*total;
       if(i==0u && P.counts.z!=0u){first_object=smp.object;}
       mixed=mixed || smp.object!=first_object;
     }
+    if (mode() == 3u && opaque_native && i < 16u) {
+      footprint += PIXEL_OFFSETS[i] * dot(smp.emit, vec3f(.2126, .7152, .0722));
+    }
     em += smp.emit;
-    bg += smp.bg;
+    // A fixed photon estimate divided by a different noisy light sum on
+    // every camera ray exaggerates caustics. Pool the irradiance pairs
+    // within each batch. Sky and foreground samples keep their own weights.
+    if (!separate_receiver() && (P.caustic.z > 1.5 || bounce_receiver()) && receiver_energy.y > 0. && smp.void_hit > 0.) {
+      receiver += smp.void_hit * receiver_energy;
+      receiver_count += smp.void_hit;
+      receiver_sum += smp.bg;
+    } else {
+      bg += smp.bg;
+    }
     nbg += smp.void_hit;
     if (i == 0u && object == 0u) { nd = vec4f(smp.normal,smp.depth); }
     if (smp.object != 0u && (object == 0u || smp.depth < nd.w)) { nd = vec4f(smp.normal,smp.depth); object = smp.object; }
     i++;
   }
-  if(P.opts.x==0u && film_data()){
+  if (receiver_count > 0.) {
+    let pooled = P.backdrop.xyz * (receiver_count * receiver.x / receiver.y);
+    // Translate both second moments to the new batch mean while retaining
+    // within-batch variance for adaptive sampling. Sum(x^2) = M2 + n*mean^2.
+    let prior = rad + em + bg + receiver_sum;
+    let delta = pooled - receiver_sum;
+    let inv_n = 1. / f32(total_samples);
+    let luma = vec3f(.2126, .7152, .0722);
+    let dl = dot(delta, luma);
+    rgb2 += (2. * prior + delta) * delta * inv_n;
+    l2 += (2. * dot(prior, luma) + dl) * dl * inv_n;
+    bg += pooled;
+  }
+  if(mode()==0u && film_data()){
     let previous=select(ebuf[w*h+idx],vec4f(0.),P.counts.z!=0u);
     // Low bit: detail edge. Remaining bits: a rare-path safety floor.
     // Keep flags separate so classifying an edge cannot erase a glass floor.
@@ -2141,21 +5822,116 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     ebuf[w*h+idx]=vec4f(previous.xyz+rgb2,f32(flags));
   }
   let n = f32(total_samples);
+  if (mode() == 3u) {
+    let inv_n = 1.0 / max(n, 1.0);
+    let coverage = clamp((n - nbg) * inv_n, 0.0, 1.0);
+    var shade = 1.0;
+    if (nbg > 0.0) {
+      shade = dot(bg / nbg, vec3f(1.0)) / max(dot(P.backdrop.xyz, vec3f(1.0)), 1e-6);
+    }
+    // Directly visible screens and lettering are already antialiased.
+    // Filter noisy reflections separately, then composite before tone mapping.
+    let scene_lin = rad * inv_n * P.env_zenith.w;
+    // The native pass has no variance history. Reuse its plane for the
+    // energy reaching each adjacent pixel, normalized by total emission.
+    if (opaque_native && film_data()) {
+      let light = dot(em, vec3f(.2126, .7152, .0722));
+      var transfer = vec4f(0.);
+      if (light > 1e-8 && total_samples <= 16u) { transfer = footprint / light; }
+      ebuf[w*h+idx] = transfer;
+    }
+    let prev_steps = select(P.ambient.w, 0.0, P.counts.z == 1u);
+    let blend = 1.0 / (prev_steps + 1.0);
+    let cur_ebuf = vec4f(em * inv_n * P.env_zenith.w, select(coverage, 1., P.backdrop.w >= 0.5));
+    var cur_accum: vec4f;
+    if (separate_receiver()) {
+      let cur_recv = vec4f(receiver * inv_n, 0., 0.);
+      ebuf[w*h+idx] = select(mix(ebuf[w*h+idx], cur_recv, blend), cur_recv, prev_steps <= 0.0);
+      cur_accum = vec4f(clamp(scene_lin, vec3f(0.), vec3f(60000.)), coverage);
+    } else if (P.backdrop.w >= 0.5) {
+      let bg_target = decode_srgb(clamp(P.backdrop.xyz * min(shade, 1.), vec3f(0.0), vec3f(1.0)));
+      let hdr = scene_lin + inv_neutral_trace(bg_target) * (1.0 - coverage);
+      cur_accum = vec4f(min(max(hdr, vec3f(0.0)), vec3f(60000.0)), 1.0);
+    } else {
+      cur_accum = vec4f(min(max(scene_lin, vec3f(0.0)), vec3f(60000.0)), coverage);
+    }
+    // As above, the nearest surface's blur (see heavy_bokeh).
+    let mean_blur_px = select(select(0.0, blur_sum / blur_n, blur_n > 0.0),
+        blur_radius_pixels(nd.w) * max(1., P.iris.w), blur_n > 0.0 && object != 0u && nd.w > 0.);
+    // The albedo guide's spare channel carries the nearest first-hit
+    // distance for export history (oidn-temporal.wgsl). OIDN reads RGB only.
+    let cur_alb = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), select(-1.0, nd.w, object != 0u));
+    let cur_nrm = vec4f(safe_normalize(normal_sum), mean_blur_px);
+    if (prev_steps > 0.0) {
+      ebuf[idx] = mix(ebuf[idx], cur_ebuf, blend);
+      accum[idx] = mix(accum[idx], cur_accum, blend);
+      bgsum[idx] = vec4f(mix(bgsum[idx].xyz, cur_alb.xyz, blend), cur_alb.w);
+      gbuf[idx] = vec4f(safe_normalize(mix(gbuf[idx].xyz, cur_nrm.xyz, blend)), mix(gbuf[idx].w, mean_blur_px, blend));
+    } else {
+      ebuf[idx] = cur_ebuf;
+      accum[idx] = cur_accum;
+      bgsum[idx] = cur_alb;
+      gbuf[idx] = cur_nrm;
+    }
+    return;
+  }
+  // See caustic_watch.rs. The second plane of ebuf is free in this mode.
+  if (mode() == 2u && P.caustic.w > 0.) {
+    let seen = dot(rad + em, vec3f(0.2126, 0.7152, 0.0722));
+    ebuf[w*h+idx] = vec4f(caustic_sum, seen, 0., 0.) * (P.env_zenith.w / n);
+  }
   if (P.counts.z == 1u) {
+    // Negative variance is a marker only for one-pass temporal guides.
+    // Read the projection before overwriting the scratch plane.
+    if (mode() == 2u && (P.opts.y & 16384u) != 0u && accum[idx].x > 0.5) { l2 = -accum[idx].x; }
+    else if (mode() == 2u) { l2 = shadow_vis_sum; }
     accum[idx] = vec4f(rad, n);
+    glow_finish(idx, 1.);
     bgsum[idx] = vec4f(bg, nbg);
     gbuf[idx] = vec4f(oct_encode(nd.xyz), f32(object), nd.w);
     ebuf[idx] = vec4f(em, l2);
   } else {
-    accum[idx] += vec4f(rad, n);
-    bgsum[idx] += vec4f(bg, nbg);
-    ebuf[idx] += vec4f(em, l2);
+    // MetalFX expects each subpixel position to contribute its share of
+    // exposure_jitter. Extra paths at a single position reduce variance,
+    // but must not move the film footprint toward a glossy silhouette.
+    if (mode() == 2u && P.ambient.w > 0.0) {
+      let prev = accum[idx];
+      let previous_samples = P.ambient.w;
+      let samples = f32(P.dims.w);
+      let scale = (prev.w + n) / (previous_samples + samples);
+      let prior = (previous_samples * scale) / prev.w;
+      let current = (samples * scale) / n;
+      accum[idx] = vec4f(prev.xyz * prior + rad * current, prev.w + n);
+      glow_finish(idx, current);
+      bgsum[idx] = bgsum[idx] * prior + vec4f(bg, nbg) * current;
+      let e_w = select(l2, shadow_vis_sum, ebuf[idx].w >= 0.0);
+      ebuf[idx] = ebuf[idx] * prior + vec4f(em, e_w) * current;
+    } else {
+      accum[idx] += vec4f(rad, n);
+      bgsum[idx] += vec4f(bg, nbg);
+      ebuf[idx] += vec4f(em, l2);
+    }
     if (object != 0u && (gbuf[idx].z == 0.0 || nd.w < gbuf[idx].w)) { gbuf[idx] = vec4f(oct_encode(nd.xyz), f32(object), nd.w); }
+  }
+  // A pure catcher has no surface normal. Retain both irradiance sums
+  // across batches there so the display divides once per exposure. The
+  // batch observations in bgsum still drive adaptive convergence.
+  if (mode() == 0u && P.caustic.z > 1.5) {
+    let prior = gbuf[idx];
+    let reset = P.counts.z != 0u;
+    if (receiver_count == n && object == 0u && (reset || prior.w == -2.)) {
+      gbuf[idx] = vec4f(receiver + select(prior.xy, vec2f(0.), reset), 0., -2.);
+    } else if (prior.w == -2.) {
+      // A sky or clipped miss mixed with floor samples needs its exact
+      // coverage back. A foreground hit already wrote its normal above.
+      gbuf[idx] = vec4f(0., 0., 0., -1.);
+    }
   }
 }
 
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
+fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) lid: u32) {
+  load_wg_lights(lid);
   trace_pixel(gid.xy, false);
 }
 
@@ -2173,22 +5949,63 @@ fn oct_encode(n: vec3f) -> vec2f {
 // uses half that spacing to retain focused peaks without enlarging the grid.
 fn cell_size(level: i32) -> f32 { return P.caustic.x * select(0.5, 2.0, level == 1); }
 fn cell_of(p: vec3f, level: i32) -> vec3i { return vec3i(floor(p / cell_size(level))); }
-fn cell_hash(c: vec3i, level: i32) -> u32 {
-  return pcg((bitcast<u32>(c.x) * 73856093u) ^ pcg((bitcast<u32>(c.y) * 19349663u) ^ pcg(bitcast<u32>(c.z) * 83492791u + u32(level))));
+fn cell_hash(c: vec3i, level: i32, group: u32) -> u32 {
+  let g = select(0u, group * 2654435761u, group != 0u);
+  return pcg((bitcast<u32>(c.x) * 73856093u) ^ pcg((bitcast<u32>(c.y) * 19349663u) ^ pcg(bitcast<u32>(c.z) * 83492791u + u32(level)) ^ g));
 }
-// The cell's slot: cells that hash to the same slot probe onward instead of
-// sharing light. `claim` takes a free slot.
-fn cell_slot(c: vec3i, level: i32, claim: bool) -> i32 {
-  let h = cell_hash(c, level);
-  let key = pcg(h ^ 0x9e3779b9u) | 1u;
-  for (var k = 0u; k < 12u; k++) {
-    let i = ((h + k * k) % GRID_CELLS) * 8u;
+// Use the low bits for the first slot and the upper bits for the
+// stride. Odd strides cannot revisit a slot in a power-of-two table.
+// Readers and writers stop early at empty slots, with a finite bound
+// on work even if the grid is saturated.
+const PHOTON_PROBES = 64u;
+const_assert ((GRID_CELLS & (GRID_CELLS - 1u)) == 0u);
+fn photon_slot(h: u32, k: u32) -> u32 {
+  let stride = (h / GRID_CELLS) | 1u;
+  return (h + k * stride) % GRID_CELLS;
+}
+// The hash chooses the starting slot, not the identity. Two distinct
+// cells can have the same 32-bit hash. Pack coordinates independently.
+// Mesh levels span up to 640 cells across the scene diameter. Ten
+// bits per axis keep even the fine level and its halo distinct. Floor
+// levels use only XZ, leaving 14 bits per axis on the unbounded plane.
+// Outside those spans the full coordinate hash still selects the probe
+// sequence. The high bits separate the levels and reserve zero for empty.
+fn photon_key(c: vec3i, level: i32, group: u32) -> u32 {
+  let u = bitcast<vec3u>(c);
+  let g = select(0u, pcg(group) & 0x3fffffffu, group != 0u);
+  if (level < 2) {
+    return (((u32(level) + 1u) << 30u) | (u.x & 1023u)
+      | ((u.y & 1023u) << 10u) | ((u.z & 1023u) << 20u)) ^ g;
+  }
+  return 0xc0000000u | ((u32(level) - 2u) << 28u)
+    | (u.x & 16383u) | ((u.z & 16383u) << 14u);
+}
+fn find_cell(c: vec3i, level: i32, group: u32) -> i32 {
+  let h = cell_hash(c, level, group);
+  let key = photon_key(c, level, group);
+  for (var k = 0u; k < PHOTON_PROBES; k++) {
+    let slot = photon_slot(h, k);
+    let cur = atomicLoad(&grid[slot * 8u + 3u]);
+    if (cur == key) { return i32(slot); }
+    if (cur == 0u) { return -1; }
+  }
+  return -1;
+}
+fn claim_cell(c: vec3i, level: i32, group: u32) -> i32 {
+  let h = cell_hash(c, level, group);
+  let key = photon_key(c, level, group);
+  for (var k = 0u; k < PHOTON_PROBES; k++) {
+    let i = photon_slot(h, k) * 8u;
     let cur = atomicLoad(&grid[i + 3u]);
     if (cur == key) { return i32(i); }
     if (cur == 0u) {
-      if (!claim) { return -1; }
-      let r = atomicCompareExchangeWeak(&grid[i + 3u], 0u, key);
-      if (r.exchanged || r.old_value == key) { return i32(i); }
+      // A weak exchange can fail on an empty slot. Skipping it would
+      // hide later deposits because find_cell stops at the first hole.
+      loop {
+        let r = atomicCompareExchangeWeak(&grid[i + 3u], 0u, key);
+        if (r.exchanged || r.old_value == key) { return i32(i); }
+        if (r.old_value != 0u) { break; }
+      }
     }
   }
   return -1;
@@ -2202,49 +6019,107 @@ fn add_f32(i: u32, v: f32) {
     old = r.old_value;
   }
 }
-fn deposit(p: vec3f, flux: vec3f) {
+fn projection_axis(n: vec3f) -> u32 {
+  return select(select(2u, 1u, abs(n.y) > abs(n.z)), 0u, abs(n.x) > max(abs(n.y),abs(n.z)));
+}
+
+// A fine mesh cell stores one position for all three colours. Only the
+// energy shared by all three channels can move the footprint. This
+// keeps a moving red caustic from dragging an overlapping blue one.
+// Preserve the full moment along n for the receiver depth test.
+fn photon_moment(local: vec3f, flux: vec3f, n: vec3f) -> vec3f {
+  let mass = dot(flux, vec3f(1.));
+  let shared_flux = 3. * min(flux.x, min(flux.y, flux.z));
+  var moment = local * shared_flux;
+  if (mass > shared_flux) {
+    let axis = projection_axis(n);
+    if (abs(n[axis]) > 1e-6) {
+      moment[axis] += (mass - shared_flux) * dot(local, n) / n[axis];
+    }
+  }
+  return moment;
+}
+fn deposit(p: vec3f, flux: vec3f, n: vec3f, group: u32) {
+  let g = select(0u, group, spec2_on(8u));
   for (var level = 0; level < 2; level++) {
-    let s = cell_slot(cell_of(p, level), level, true);
+    let s = claim_cell(cell_of(p, level), level, g);
     if (s < 0) { continue; }
     let i = u32(s);
     add_f32(i, flux.x); add_f32(i + 1u, flux.y); add_f32(i + 2u, flux.z);
     atomicAdd(&grid[i + 4u], 1u);
     let local = p / cell_size(level) - (vec3f(cell_of(p,level)) + 0.5);
-    add_f32(i + 5u, local.x); add_f32(i + 6u, local.y); add_f32(i + 7u, local.z);
+    var moment = local;
+    if (P.caustic.z > 1.5 && level == 0) {
+      moment = photon_moment(local, flux, n);
+    }
+    add_f32(i + 5u, moment.x); add_f32(i + 6u, moment.y); add_f32(i + 7u, moment.z);
   }
 }
-// Surface density uses a quadratic B-spline in the receiver's dominant-axis
-// projection. Each projected bin represents size² / |n_major| surface area.
-// Unlike a normalized 3D stencil, this partitions unity on a flat receiver:
-// translating the grid or tilting the surface cannot absorb photon energy.
-// The stored centroid rejects deposits on a nearby, separate parallel surface.
+fn spline_weights(f: vec2f) -> array<vec2f, 3> {
+  return array<vec2f, 3>(0.5 * (1. - f) * (1. - f),
+                         0.75 - (f - 0.5) * (f - 0.5), 0.5 * f * f);
+}
+
+// The two minor axes span the projected filter. Centre the depth search
+// separately for each column on the tangent plane. Its slope is at most
+// one per axis, so three cells per column cover even a diagonal plane.
 fn gather(p: vec3f, n: vec3f, level: i32) -> vec4f {
   let size = cell_size(level);
-  let c = cell_of(p, level);
-  let axis = select(select(2u, 1u, abs(n.y) > abs(n.z)), 0u, abs(n.x) > max(abs(n.y),abs(n.z)));
-  let major = max(abs(n[axis]), 1e-6);
+  let locate = P.caustic.z > 1.5 && level == 0;
+  let axis = projection_axis(n);
+  let major = abs(n[axis]);
+  if (major < 1e-6) { return vec4f(0.); }
+  let point = select(select(p, p.xzy, axis == 1u), p.zyx, axis == 0u) / size;
+  let normal = select(select(n, n.xzy, axis == 1u), n.zyx, axis == 0u);
+  let slope = -normal.xy / normal.z;
+  let weights = spline_weights(fract(point.xy));
   var sum = vec3f(0.0);
   var count = 0.0;
-  for (var z = -1; z <= 1; z++) { for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
-    let cc = c + vec3i(x,y,z);
-    let centre = vec3f(cc) + 0.5;
-    let d=abs(centre-p/size);
-    // Continuous first derivatives avoid visible cell seams. The three-bin
-    // spline preserves unit area while reducing sparse-map shot noise.
-    var kernel=select(.5*max(vec3f(1.5)-d,vec3f(0.))*max(vec3f(1.5)-d,vec3f(0.)),vec3f(.75)-d*d,d<vec3f(.5));
-    kernel[axis] = 1.;
-    let w = kernel.x * kernel.y * kernel.z;
-    if (w <= 0.) { continue; }
-    let slot = cell_slot(cc,level,false);
-    if (slot < 0) { continue; }
-    let i = u32(slot);
-    let photons = f32(atomicLoad(&grid[i+4u]));
-    if (photons <= 0.) { continue; }
-    let local = vec3f(bitcast<f32>(atomicLoad(&grid[i+5u])),bitcast<f32>(atomicLoad(&grid[i+6u])),bitcast<f32>(atomicLoad(&grid[i+7u]))) / photons;
-    if (abs(dot((centre + local)*size-p,n)) > 0.5*size) { continue; }
-    sum += w * vec3f(bitcast<f32>(atomicLoad(&grid[i])),bitcast<f32>(atomicLoad(&grid[i+1u])),bitcast<f32>(atomicLoad(&grid[i+2u])));
-    count += w * photons;
-  } } }
+  for (var y = 0; y < 3; y++) { for (var x = 0; x < 3; x++) {
+    let col = floor(point.xy) + vec2f(f32(x - 1), f32(y - 1));
+    let depth = floor(point.z + dot(slope, col + 0.5 - point.xy));
+    let w = weights[x].x * weights[y].y;
+    // A sloping surface can span three depth cells. Combine them before
+    // locating the light so the voxel boundaries cannot imprint stripes.
+    var column = vec4f(0.);
+    var moment = vec3f(0.);
+    for (var z = -1; z <= 1; z++) {
+      let cell = vec3i(vec2i(col), i32(depth) + z);
+      let cc = select(select(cell, cell.xzy, axis == 1u), cell.zyx, axis == 0u);
+      let centre = vec3f(cc) + 0.5;
+      let slot = find_cell(cc, level, select(0u, shading.light_group, spec2_on(8u)));
+      if (slot < 0) { continue; }
+      let i = u32(slot);
+      let pc = load_photon_cell(i);
+      let data = pc.count_moment;
+      let photons = f32(data.x);
+      if (photons <= 0.) { continue; }
+      let local = bitcast<vec3f>(data.yzw);
+      let flux = bitcast<vec3f>(pc.power_key.xyz);
+      let mass = select(photons, dot(flux, vec3f(1.)), locate);
+      if (mass <= 0. || abs(dot((centre + local / mass) * size - p, n)) > 0.5 * size) { continue; }
+      if (!locate) {
+        sum += w * flux;
+        count += w * photons;
+      } else {
+        column += vec4f(flux, photons);
+        moment += local;
+      }
+    }
+    if (column.w == 0.) { continue; }
+    // A unit-area tent shifted by at most half a cell fits the original
+    // three taps. Blend by the column's own population, so every point
+    // uses the same mixture for that column, even at zero displacement.
+    var kernel = w;
+    if (column.w > 32.) {
+      let xy = select(select(moment.xy, moment.xz, axis == 1u), moment.zy, axis == 0u);
+      let delta = clamp(xy / dot(column.xyz, vec3f(1.)), vec2f(-0.5), vec2f(0.5));
+      let tent = max(1. - abs(point.xy - (col + 0.5 + delta)), vec2f(0.));
+      kernel = mix(w, tent.x * tent.y, smoothstep(32., 160., column.w));
+    }
+    sum += kernel * column.xyz;
+    count += w * column.w;
+  } }
   return vec4f(sum * major / (P.caustic.y * size * size), count);
 }
 // Caustic irradiance at `p`: the fine level where photons are dense enough
@@ -2260,60 +6135,285 @@ fn caustic_at(p: vec3f, n: vec3f) -> vec3f {
   // A sparse nonzero estimate still carries energy; dropping bins with
   // fewer than eight photons creates dark holes and temporal popping.
   if (coarse.w <= 0.0) { return vec3f(0.0); }
-  return mix(coarse.xyz, fine.xyz, smoothstep(0.,confidence,fine.w));
+  // Both gathers project onto the same tangent plane. A fourfold
+  // spacing covers sixteen times the surface area, even on a slope.
+  let expected = coarse.w / 16.;
+  let delta = fine.w - expected;
+  // Quadratic B-spline weights reduce count variance. The squared
+  // weights sum to about 0.55 on each axis. Subtracting the correlated
+  // coarse estimate leaves roughly a quarter of the Poisson variance.
+  let variance = max((fine.w + expected) * 0.125, 1.);
+  let detail = smoothstep(4., 16., delta * delta / variance);
+  return mix(coarse.xyz, fine.xyz, max(detail, smoothstep(0., confidence, fine.w)));
+}
+
+// The analytic catcher is a single horizontal plane. In a precomputed
+// map, give it its own 2D cells, separate from mesh deposits. There is no
+// depth or centroid test and no light leak from a nearby parallel surface.
+// Three 2D scales cost fewer atomics than two 3D scales with centroids.
+// Each coarser cell spans three times the width and nine times the area.
+fn floor_spacing(level: i32) -> f32 {
+  return P.caustic.x * select(select(0.5, 1.5, level == 1), 4.5, level == 2);
+}
+fn deposit_floor(p: vec3f, flux: vec3f) {
+  for (var level = 0; level < 3; level++) {
+    let cell = vec2i(floor(p.xz / floor_spacing(level)));
+    let slot = claim_cell(vec3i(cell.x, 0, cell.y), level + 2, 0u);
+    if (slot < 0) { continue; }
+    let i = u32(slot);
+    add_f32(i, flux.x);
+    add_f32(i + 1u, flux.y);
+    add_f32(i + 2u, flux.z);
+    atomicAdd(&grid[i + 4u], 1u);
+  }
+}
+fn floor_gather(p: vec3f, level: i32) -> vec4f {
+  let spacing = floor_spacing(level);
+  let at = p.xz / spacing;
+  let cell = vec2i(floor(at));
+  let f = fract(at);
+  // Quadratic B-spline weights sum to one on each axis. The footprint
+  // widens only for sparse deposits, leaving dense focal spots sharp.
+  let weights = spline_weights(f);
+  var sum = vec4f(0.);
+  for (var y = 0; y < 3; y++) {
+    for (var x = 0; x < 3; x++) {
+      let pos = cell + vec2i(x-1, y-1);
+      let slot = find_cell(vec3i(pos.x, 0, pos.y), level + 2, 0u);
+      if (slot < 0) { continue; }
+      let data = load_photon_cell(u32(slot));
+      let energy = bitcast<vec3f>(data.power_key.xyz);
+      sum += weights[x].x * weights[y].y * vec4f(energy, f32(data.count_moment.x));
+    }
+  }
+  return vec4f(sum.xyz / (P.caustic.y * spacing * spacing), sum.w);
+}
+// Prefer the smaller kernel when counts disagree beyond sampling noise.
+// Otherwise a bright focus is counted again in the surrounding dark area.
+// Scale to equal area, then blend over a two to four standard deviation
+// difference using the Poisson count variance as a noise estimate.
+fn floor_detail(count: f32, coarser_count: f32) -> f32 {
+  let expected = coarser_count / 9.;
+  let delta = count - expected;
+  return smoothstep(4., 16., delta * delta / max(expected, 1.));
+}
+fn floor_caustic(p: vec3f) -> vec3f {
+  if (P.caustic.y <= 0.) { return vec3f(0.); }
+  let fine = floor_gather(p, 0);
+  if (fine.w >= 400.) { return fine.xyz; }
+  let medium = floor_gather(p, 1);
+  var base = medium.xyz;
+  if (medium.w < 160.) {
+    let wide = floor_gather(p, 2);
+    let detail = floor_detail(medium.w, wide.w);
+    base = mix(wide.xyz, medium.xyz, max(detail, smoothstep(32., 160., medium.w)));
+  }
+  let detail = floor_detail(fine.w, medium.w);
+  return mix(base, fine.xyz, max(detail, smoothstep(0., 400., fine.w)));
 }
 
 // One photon per invocation. Only paths that pass through glass or bounce off
 // polished metal and then land on a matte surface (or the studio floor) are
 // kept: those are the caustics a camera path rarely finds.
+// Only the specialized, precomputed photon pass uses the extra grid tail.
+// The lens lanes then hold node count, action (1 capture, 2 replay, 3 moving
+// lights), list length and the number of moving lights. Action 3 reuses the
+// first lane for its weight. Each node holds two corners, a skip offset and
+// a leaf flag. The light table is a bitmask followed by compact indices.
+override photon_replay: bool = false;
+const REPLAY_BASE: u32 = GRID_CELLS * 8u;
+const REPLAY_LIGHTS: u32 = REPLAY_BASE + 4096u;
+const REPLAY_LIST: u32 = REPLAY_LIGHTS + 1088u;
+
+fn replay_corner(i: u32) -> vec3f {
+  return vec3f(bitcast<f32>(atomicLoad(&grid[i])),
+               bitcast<f32>(atomicLoad(&grid[i + 1u])),
+               bitcast<f32>(atomicLoad(&grid[i + 2u])));
+}
+
+fn swept_hit(ro: vec3f, rd: vec3f, stop: f32) -> bool {
+  // Ignoring the parallel slab can only enqueue extra paths. Never rely on
+  // the NaN result of multiplying a zero distance by an infinite reciprocal.
+  let parallel = abs(rd) < vec3f(1e-20);
+  let inv = 1. / select(rd, vec3f(1.), parallel);
+  var node = 0u;
+  while (node < u32(P.iris.x)) {
+    let i = REPLAY_BASE + 8u * node;
+    let a = (replay_corner(i) - ro) * inv;
+    let b = (replay_corner(i + 4u) - ro) * inv;
+    let lo = select(min(a, b), vec3f(-BIG), parallel);
+    let hi = select(max(a, b), vec3f(BIG), parallel);
+    // With a distant origin, subtracting ro and multiplying by the
+    // reciprocal can round two touching slabs apart by several ULPs.
+    // A near miss only queues an extra path. A false negative bakes
+    // light from a moving object into the stationary grid.
+    let enter = max(max(lo.x, lo.y), max(0., lo.z));
+    let leave = min(min(hi.x, hi.y), min(stop, hi.z));
+    if (enter <= leave + 1e-6 * max(enter, 1.)) {
+      if (atomicLoad(&grid[i + 7u]) != 0u) { return true; }
+      node++;
+    } else {
+      node = u32(bitcast<f32>(atomicLoad(&grid[i + 3u])));
+    }
+  }
+  return false;
+}
+
 @compute @workgroup_size(64)
 fn photons(@builtin(global_invocation_id) gid: vec3u) {
-  let photon_id=gid.x+gid.y*262144u;
+  var photon_id=gid.x+gid.y*262144u;
+  if (photon_replay && P.iris.y == 2.) {
+    if (photon_id >= u32(P.iris.z)) { return; }
+    photon_id = atomicLoad(&grid[REPLAY_LIST + 1u + photon_id]);
+  }
+  if (photon_replay && P.iris.y == 3.) {
+    if (photon_id >= u32(P.iris.z)) { return; }
+    let movers = u32(P.iris.w);
+    photon_id = (photon_id / movers) * P.counts.x
+              + atomicLoad(&grid[REPLAY_LIGHTS + 32u + photon_id % movers]);
+  }
   if (photon_id >= u32(P.caustic.w) || P.counts.x == 0u) { return; }
   seed = pcg(photon_id ^ pcg(u32(P.caustic.y) * 7919u + P.dims.z * 104729u + 17u));
   let count = P.counts.x;
-  let li = min(u32(rnd() * f32(count)), count - 1u);
+  // Give every light an equal, interleaved share. Each receives one complete
+  // lattice and a subset can be traced without visiting the other launches.
+  let unused_pick = rnd();
+  let li = photon_id % count;
+  let launch = photon_id / count;
+  if (photon_replay && P.iris.y == 1. && P.iris.w > 0.
+      && (atomicLoad(&grid[REPLAY_LIGHTS + (li >> 5u)]) & (1u << (li & 31u))) != 0u) { return; }
   let l = light_at(li);
   let kind = light_kind(l);
   var ro = vec3f(0.0);
   var rd = vec3f(0.0, -1.0, 0.0);
   var flux = vec3f(0.0);
-  let u = rnd2();
+  // Cover each distant emitter's projected disc and each bulb's
+  // outgoing sphere with a shifted 2D lattice. Keep the other random
+  // dimensions independent, including finite angular and bulb extent.
+  var u = rnd2();
+  if (kind != 0u) { u = qmc_point(P.dims.z, li, launch); }
   if (kind == 0u) {
-    ro = l.pos.xyz + l.u.xyz * (u.x * 2.0 - 1.0) + l.v.xyz * (u.y * 2.0 - 1.0);
-    rd = cosine_dir(rect_normal(l), rnd2());
-    flux = light_emit(l, ro, -rd) * abs(l.u.w) * PI;
+    let uv = box_sample(u);
+    ro = l.pos.xyz + l.u.xyz * uv.x + l.v.xyz * uv.y;
+    let normal = rect_normal(l);
+    let to_center = P.bounds.xyz - ro;
+    let d2 = dot(to_center, to_center);
+    let sin2 = P.bounds.w * P.bounds.w / max(d2, 1e-18);
+    let sample = rnd2();
+    var weight = PI;
+    if (P.caustic.z > 1.5 && sin2 > 1e-10 && sin2 < 0.25) {
+      // Only paths hitting the model before the ground can deposit focused
+      // light. Mix a cone around its bounding sphere with a cosine tail, so
+      // even loose or animated bounds never exclude a valid direction.
+      let axis = to_center * inverseSqrt(d2);
+      let omc = one_minus_cos(sin2);
+      let solid_angle = 2. * PI * omc;
+      let cone_fraction = 0.9375;
+      // Amortize the extra specular paths over a fixed photon budget.
+      // Share only the roulette decision across a workgroup, not directions.
+      let keep = clamp(4. * sin2, 0.0625, 1.);
+      let roulette = f32(pcg((launch / max(1u, 64u / count)) ^ 0xb8ff32a1u) >> 8u) / 16777216.;
+      if (roulette >= keep) { return; }
+      let cone = rnd() < cone_fraction;
+      if (cone) {
+        let delta = omc * sample.x;
+        let radius = sqrt(delta * (2. - delta));
+        let phi = 2. * PI * sample.y;
+        rd = basis(axis) * vec3f(radius * cos(phi), radius * sin(phi), 1. - delta);
+      } else {
+        rd = cosine_dir(normal, sample);
+      }
+      let cos_light = dot(normal, rd);
+      if (cos_light <= 0.) { return; }
+      let in_cone = cone || (dot(axis, rd) > 0. && dot(cross(axis, rd), cross(axis, rd)) <= sin2);
+      let pdf = (1. - cone_fraction) * cos_light / PI
+                + select(0., cone_fraction / solid_angle, in_cone);
+      weight = cos_light / (keep * pdf);
+    } else {
+      rd = cosine_dir(normal, sample);
+    }
+    flux = l.radiance.xyz * uv.w * abs(l.u.w) * (weight / uv.z);
   } else if (kind == 3u) {
-    let dir = safe_normalize(l.pos.xyz);
+    // Match the angular extent seen by the direct estimator. For each
+    // sampled sun direction the target disc is normal to that direction.
+    let omc = one_minus_cos(1.0 - l.u.x * l.u.x);
+    let dir = cone_dir(safe_normalize(l.pos.xyz), omc, rnd2());
     let tb = basis(dir);
     let r = sqrt(u.x) * P.bounds.w;
     let a = 2.0 * PI * u.y;
     ro = P.bounds.xyz + dir * P.bounds.w * 2.0 + tb * vec3f(r * cos(a), r * sin(a), 0.0);
     rd = -dir;
-    flux = l.radiance.xyz * 2.0 * PI * one_minus_cos(1.0 - l.u.x * l.u.x) * PI * P.bounds.w * P.bounds.w;
+    flux = l.radiance.xyz * (2.0 * PI * omc) * (PI * P.bounds.w * P.bounds.w);
   } else {
     let z = 1.0 - 2.0 * u.x;
     let rr = sqrt(max(0.0, 1.0 - z * z));
     rd = vec3f(rr * cos(2.0 * PI * u.y), rr * sin(2.0 * PI * u.y), z);
-    ro = l.pos.xyz + rd * (l.u.x * 1.01);
-    let intensity = l.radiance.xyz * PI * l.u.x * l.u.x;
-    flux = intensity * 4.0 * PI * light_emit(l, ro, -rd) / max(l.radiance.xyz, vec3f(1e-12));
+    // Uniform outgoing direction and uniform projected disc. Sampling
+    // the surface normal with a cosine density around rd supplies the
+    // projection Jacobian and preserves the finite penumbra of a bulb.
+    ro = l.pos.xyz + cosine_dir(rd, rnd2()) * l.u.x;
+    flux = light_emit(l, ro, -rd) * (4.0 * PI * PI * l.u.x * l.u.x);
   }
   flux *= f32(count);
+  if (photon_replay && P.iris.y == 3.) { flux *= P.iris.x; }
+  var absorption = vec3f(0.);
   var specular = 0;
   var band = -1;
-  for (var b = 0u; b < min(8u,P.counts.y); b++) {
+  for (var b = 0u; b < min(16u, P.counts.y); b++) {
     let h = intersect(ro, rd, BIG, false);
     let tf = floor_t(ro, rd);
-    if (tf < h.t) {
-      if (specular > 0) { deposit(ro + rd * tf, flux); }
+    let segment = min(h.t, tf);
+    // Check misses too. A moving occluder or mirror can enter a path
+    // which currently escapes. The host re-traces the whole list by ID.
+    if (photon_replay && P.iris.y == 1. && swept_hit(ro, rd, segment)) {
+      let at = atomicAdd(&grid[REPLAY_LIST], 1u);
+      if (at < arrayLength(&grid) - REPLAY_LIST - 1u) {
+        atomicStore(&grid[REPLAY_LIST + 1u + at], photon_id);
+      }
       return;
     }
-    if (h.tri < 0) { return; }
+    if (segment >= BIG || (specular == 0 && tf < h.t)) { return; }
+    // At an opaque double-sided diffuse blocker, the first hit terminates
+    // a photon without depositing light. Maps can only lower metallic and
+    // transmission. Keep the full path for coverage, procedural, and wet hits.
+    if (trace_mode == 2u && specular == 0 && !cap_on(32u) && !cap_on(4096u)) {
+      let raw = tri_material(h.tri);
+      if (raw.base.w <= 0.5 && raw.spec.w <= 0.5 && (u32(raw.policy.y) & 4u) != 0u
+          && raw.policy.z <= 1. && opaque_coverage(h)) { return; }
+    }
+    if (any(absorption > vec3f(0.))) { flux *= exp(-absorption * segment); }
+    if (cap_on(8u) && world_on()) {
+      // The sun's launch disc is a sampling aid. Its first segment
+      // includes all atmosphere toward infinity, just like a shadow ray.
+      if (b == 0u && kind == 3u) {
+        flux *= exp(-live_optical_depth(ro + rd * segment, -rd, BIG));
+      } else {
+        flux *= exp(-live_optical_depth(ro, rd, segment));
+      }
+    }
+    if (tf < h.t) {
+      if (specular > 0 || light_links_surface(li, 0u)) {
+        let p = ro + rd * tf;
+        deposit_floor(p, flux * bulb_falloff(l, p));
+      }
+      return;
+    }
     let sf = surface(ro, rd, h);
     let m = sf.m;
     let front = dot(rd, sf.ng) < 0.0;
-    if (!front && (u32(m.policy.y) & 4u) == 0u) { ro = sf.p + rd * ray_epsilon(); continue; }
+    // Missing coverage and non-casters already pass direct illumination.
+    // A new specular event here would count that illumination twice.
+    if ((u32(m.policy.y) & 1u) == 0u || (!front && (u32(m.policy.y) & 4u) == 0u)
+        || (m.extra.z < 1. && rnd() >= m.extra.z)) {
+      ro = sf.p + rd * ray_epsilon();
+      continue;
+    }
+    // Light linking applies at the surface directly illuminated by light `li`
+    // (the first specular/diffuse vertex leaving the lamp), matching Cycles and
+    // camera-path `lamp_radiance` / `sample_one_light_pmf` semantics.
+    if (specular == 0 && !light_links_surface(li, shading.sampled_light_group)) {
+      return;
+    }
     var n = sf.n;
     var ng = sf.ng;
     if (!front) { n = -n; ng = -ng; }
@@ -2322,34 +6422,72 @@ fn photons(@builtin(global_invocation_id) gid: vec3u) {
     shading.coat_normal=select(-shading.sampled_coat_normal,shading.sampled_coat_normal,front);
     let tr = m.spec.w * (1.0 - m.base.w);
     if (tr > 0.5) {
+      // Photons follow the glass lobe deterministically. Apply its
+      // throughput at each interface, without a lobe selection PDF.
+      flux *= tr * (1. - m.spec.y * coat_layer_albedo(m.spec.z, max(dot(shading.coat_normal, v), 0.)));
       // Glass: refract or reflect through a sampled microfacet, as camera paths do.
       let a = max(m.spec.x * m.spec.x, 0.0005);
-      let tb = basis(n);
-      let hm = tb * sample_vndf(transpose(tb) * v, a, rnd2());
+      shading.tangent = shading.sampled_tangent;
+      let hm = interface_normal(m, n, v, a, rnd2());
+      let entering = front || thin_glass(m);
       var ior = m.extra.x;
-      if (m.layers.z > 0.0) {
-        if (band < 0) { band = min(i32(rnd() * 3.0), 2); var pw = vec3f(0.0); pw[band] = 3.0; flux *= pw; }
-        ior += m.layers.z * 0.04 * (f32(band) - 1.0);
+      let cos_h = abs(dot(v, hm));
+      let full_color = band < 0 && m.layers.z > 0.;
+      var reflectance = vec3f(0.);
+      if (m.layers.z > 0.) {
+        if (full_color) {
+          band = min(i32(rnd() * 3.), 2);
+          reflectance = glass_spectrum(ior, m.layers.z, cos_h, entering);
+        }
+        ior += m.layers.z * 0.04 * (f32(band) - 1.);
       }
-      let eta = select(1.0 / ior, ior, front);
-      let F = fresnel_dielectric(abs(dot(v, hm)), eta);
+      let eta = select(1. / ior, ior, entering);
+      var F = fresnel_dielectric(cos_h, eta);
+      if (full_color) { F = dot(reflectance, vec3f(1. / 3.)); }
       if (rnd() < F) {
+        if (full_color) { flux *= reflectance / F; band = -1; }
         rd = reflect(-v, hm); ro = sf.p + ng * ray_epsilon();
       } else {
-        let r = refract(-v, hm, 1.0 / eta);
+        if (full_color) {
+          if (reflectance[band] >= 1.) { return; }
+          flux *= transmitted_band(reflectance, F, band);
+        }
+        let r = select(refract(-v, hm, 1.0 / eta), -v, thin_glass(m));
         if (dot(r, r) < 0.5) { rd = reflect(-v, hm); ro = sf.p + ng * ray_epsilon(); }
-        else { rd = r; ro = sf.p - ng * ray_epsilon(); flux *= m.base.xyz; }
+        else {
+          rd = r; ro = sf.p - ng * ray_epsilon(); flux *= m.base.xyz;
+          if (!entering) { absorption = vec3f(0.); }
+          else if (shading.volume.w > 0.) { absorption = glass_absorption(shading.volume); }
+        }
       }
       specular++;
     } else if (m.base.w > 0.5 && m.spec.x < 0.25) {
-      // Polished metal: a near-mirror bounce tinted by the metal.
-      let tb = basis(n);
-      rd = reflect(-v, tb * sample_vndf(transpose(tb) * v, max(m.spec.x * m.spec.x, 0.0005), rnd2()));
+      // Match the conductor seen by camera rays. Sampling visible normals
+      // cancels D and leaves the correlated Smith ratio G2(v,l) / G1(v).
+      let alpha = m.spec.x * m.spec.x;
+      var widths = vec2f(alpha);
+      var frame = basis(n);
+      if (m.extra.w != 0.) {
+        shading.tangent = shading.sampled_tangent;
+        frame = aniso_frame(n);
+        widths = aniso_alpha(alpha, m.extra.w);
+      }
+      let view = transpose(frame) * v;
+      let micro = sample_vndf2(view, widths, rnd2());
+      let outgoing = reflect(-view, micro);
+      rd = frame * outgoing;
+      if (outgoing.z <= 0. || dot(rd, ng) <= 0.) { return; }
+      let masking = 1. + aniso_lambda(view, widths);
+      let visible = masking / (masking + aniso_lambda(outgoing, widths));
+      let coat_out = 1. - m.spec.y * coat_layer_albedo(m.spec.z, max(dot(shading.coat_normal, rd), 0.));
+      let layers = coat_out * sheen_layer_weight(m, view.z, outgoing.z);
+      flux *= thin_film(m, dot(view, micro)) * ((1. - tr) * visible * layers);
       ro = sf.p + ng * ray_epsilon();
-      flux *= m.base.xyz;
       specular++;
     } else {
-      if (specular > 0) { deposit(sf.p, flux); }
+      if (specular > 0 && m.emit.w <= 0.0 && !thin_leaf(m)) {
+        deposit(sf.p, flux * bulb_falloff(l, sf.p), sf.n, shading.sampled_light_group);
+      }
       return;
     }
   }

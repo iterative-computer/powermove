@@ -340,7 +340,13 @@ fn check(v: &Value, k: Kind) -> Result<()> {
     Ok(())
 }
 pub fn channel(v: Value) -> Value {
-    json!({"v":v,"kf":[],"expr":null})
+    // Move the evaluated value directly into its channel. The JSON macro
+    // would serialize it again, once for every field of every visible model.
+    let mut fields = serde_json::Map::with_capacity(3);
+    fields.insert("v".into(), v);
+    fields.insert("kf".into(), Value::Array(Vec::new()));
+    fields.insert("expr".into(), Value::Null);
+    Value::Object(fields)
 }
 fn normalize_channel(v: Value, k: Kind) -> Result<Value> {
     if !v.is_object() {
@@ -370,7 +376,7 @@ pub fn properties(group: &str, raw: Option<&Value>) -> Result<Value> {
     let raw = raw.unwrap_or(&empty);
     let fs = fields(group);
     strict(raw, &fs.iter().map(|f| f.name).collect::<Vec<_>>())?;
-    let mut out = json!({});
+    let mut out = serde_json::Map::with_capacity(fs.len());
     for f in fs {
         // Preserve the old document's normalized shape when new optional
         // camera controls are absent; rendering supplies their defaults.
@@ -382,9 +388,9 @@ pub fn properties(group: &str, raw: Option<&Value>) -> Result<Value> {
         }
         let mut value=raw.get(f.name).cloned().unwrap_or(f.default);
         if matches!(group,"extrusion"|"surface") && value.is_object() && value.get("kf").is_none(){value["kf"]=json!([]);}
-        out[f.name] = normalize_channel(value, f.kind)?;
+        out.insert(f.name.into(), normalize_channel(value, f.kind)?);
     }
-    Ok(out)
+    Ok(Value::Object(out))
 }
 fn default(v: &mut Value, k: &str, fallback: Value) {
     if v.get(k).is_none() {
@@ -594,6 +600,7 @@ pub fn object(mut v: Value) -> Result<Value> {
             "name",
             "parent",
             "source",
+            "modeling",
             "p",
             "material",
             "useSourceMaterials",
@@ -619,8 +626,31 @@ pub fn object(mut v: Value) -> Result<Value> {
     }
     crate::contract::normalize_object(&mut v)?;
     source(&v["source"])?;
+    // Optional authoring metadata. Rendering only consumes the baked mesh.
+    // Never evaluate project data as a script, including when opening a file.
+    if let Some(recipe) = v.get("modeling") {
+        strict(recipe, &["version", "solid", "at", "on", "floor"])?;
+        if recipe["version"] != 1 || !recipe["solid"].is_object()
+            || !v["source"]["mesh"].is_object()
+            || recipe.to_string().len() > 32768
+        {
+            return fail("Expected a version 1 model recipe and baked mesh");
+        }
+        if let Some(base) = recipe.get("on") { id(base)?; }
+        if let Some(at) = recipe.get("at") {
+            let xyz = at.as_array().filter(|a| a.len() == 3)
+                .ok_or_else(|| Error("Expected a 3D offset".into()))?;
+            for value in xyz { number(value, -100000., 100000., false)?; }
+        }
+        if recipe.get("floor").is_some_and(|v| !v.is_boolean())
+            || recipe["floor"] == true && recipe.get("on").is_some()
+        {
+            return fail("Choose floor or a support model");
+        }
+    }
     v["p"] = properties("object", v.get("p"))?;
-    v["material"] = material(v.get("material").cloned().unwrap_or(json!({})))?;
+    let raw = v.get_mut("material").map(Value::take).unwrap_or_else(|| json!({}));
+    v["material"] = material(raw)?;
     for (k, b) in [
         ("useSourceMaterials", false),
         ("castShadow", true),
@@ -631,7 +661,7 @@ pub fn object(mut v: Value) -> Result<Value> {
     Ok(v)
 }
 pub fn light(mut v: Value) -> Result<Value> {
-    strict(&v, &["id", "name", "type", "p", "castShadow", "world"])?;
+    strict(&v, &["id", "name", "type", "p", "castShadow", "world", "studioSlot"])?;
     id(&v["id"])?;
     default(&mut v, "name", json!("Light"));
     text(&v["name"], 1, 160)?;
@@ -650,6 +680,9 @@ pub fn light(mut v: Value) -> Result<Value> {
     )?;
     if let Some(world) = v.get("world").cloned() {
         v["world"] = crate::contract::node("world", world)?;
+    }
+    if let Some(slot) = v.get("studioSlot") {
+        choice(slot, &["key", "fill", "rim"])?;
     }
     v["p"] = properties("light", v.get("p"))?;
     flag(&mut v, "castShadow", true)?;
@@ -697,16 +730,14 @@ pub fn parse_scene(mut v: Value) -> Result<Value> {
     }
     for (k, max) in [("objects", 512), ("lights", 4096)] {
         default(&mut v, k, json!([]));
-        let a = v[k]
-            .as_array()
+        let entries = v[k]
+            .as_array_mut()
             .filter(|a| a.len() <= max)
-            .ok_or_else(|| Error(format!("Too many or invalid {k}")))?
-            .clone();
-        v[k] = Value::Array(
-            a.into_iter()
-                .map(|n| if k == "objects" { object(n) } else { light(n) })
-                .collect::<Result<_>>()?,
-        );
+            .ok_or_else(|| Error(format!("Too many or invalid {k}")))?;
+        let normalize = if k == "objects" { object } else { light };
+        for entry in entries {
+            *entry = normalize(entry.take())?;
+        }
     }
     v["camera"] = camera(v.get("camera").cloned().unwrap_or(json!({})))?;
     v["environment"] = environment(v.get("environment").cloned().unwrap_or(json!({})))?;
@@ -814,6 +845,7 @@ pub fn layer_data(r: Role, raw: Value) -> Result<Value> {
                 &raw["object"],
                 &[
                     "source",
+                    "modeling",
                     "material",
                     "useSourceMaterials",
                     "castShadow",
@@ -839,7 +871,7 @@ pub fn layer_data(r: Role, raw: Value) -> Result<Value> {
         }
         Role::Light => {
             strict(&raw, &["light"])?;
-            strict(&raw["light"], &["type", "p", "castShadow", "world"])?;
+            strict(&raw["light"], &["type", "p", "castShadow", "world", "studioSlot"])?;
             for k in ["x", "y", "z", "visible"] {
                 if raw["light"]["p"].get(k).is_some() {
                     return fail("Use the light layer transform for position and visibility");

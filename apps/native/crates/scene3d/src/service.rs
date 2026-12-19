@@ -146,19 +146,26 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
         {
             continue;
         }
+        let normalized;
         let data = if l["d"]
             .get("_pm_normalized")
             .and_then(Value::as_bool)
             == Some(true)
         {
-            l["d"]["data"].clone()
+            &l["d"]["data"]
         } else {
-            schema::layer_data(role, l["d"]["data"].clone())?
+            normalized = schema::layer_data(role, l["d"]["data"].clone())?;
+            &normalized
         };
         let mut trans = json!({});
         for (alias, path) in schema::TRANSFORMS {
-            let fallback = schema::channel(json!(if alias.starts_with('s') { 100. } else { 0. }));
-            let c = l["p"].get(*path).unwrap_or(&fallback);
+            let fallback;
+            let c = if let Some(channel) = l["p"].get(*path) {
+                channel
+            } else {
+                fallback = schema::channel(json!(if alias.starts_with('s') { 100. } else { 0. }));
+                &fallback
+            };
             let mut value = ev
                 .value(l, path, c, time)?
                 .as_f64()
@@ -166,16 +173,16 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
             if alias.starts_with('s') {
                 value /= 100.;
             }
-            if ["rx", "ry", "rz"].contains(alias) {
-                let axis = match *alias {
-                    "rx" => "x",
-                    "ry" => "y",
-                    _ => "z",
-                };
-                let p = format!("orientation.{axis}");
-                if let Some(c) = l["p"].get(&p) {
+            let orientation = match *alias {
+                "rx" => Some("orientation.x"),
+                "ry" => Some("orientation.y"),
+                "rz" => Some("orientation.z"),
+                _ => None,
+            };
+            if let Some(p) = orientation {
+                if let Some(c) = l["p"].get(p) {
                     value += ev
-                        .value(l, &p, c, time)?
+                        .value(l, p, c, time)?
                         .as_f64()
                         .ok_or_else(|| Error("Non-numeric orientation".into()))?;
                 }
@@ -192,9 +199,12 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
             }
             Ok(out)
         };
+        // Evaluate the stored channels, not the copies that receive results.
+        // An evaluator can then recognize a channel it has already prepared.
         match role {
             Role::Object => {
-                let mut o = data["object"].clone();
+                let stored = &data["object"];
+                let mut o = stored.clone();
                 o["id"] = l["id"].clone();
                 o["name"] = l["name"].clone();
                 o["parent"] = l["parent"].clone();
@@ -202,10 +212,10 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
                 if !visible {
                     o["p"]["visible"] = json!(false);
                 }
-                o["material"]["p"] = eval_p(&o["material"]["p"], "m")?;
+                o["material"]["p"] = eval_p(&stored["material"]["p"], "m")?;
                 for kind in crate::contract::GROUPS {
                     if o.get(*kind).is_some() {
-                        o[*kind]["p"] = eval_p(&o[*kind]["p"], kind)?;
+                        o[*kind]["p"] = eval_p(&stored[*kind]["p"], kind)?;
                     }
                 }
                 if let Some(regions) = o["terrain"]["regions"].as_array().cloned() {
@@ -241,9 +251,9 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
                 let mut light = data["light"].clone();
                 light["id"] = l["id"].clone();
                 light["name"] = l["name"].clone();
-                light["p"] = eval_p(&light["p"], "light")?;
+                light["p"] = eval_p(&data["light"]["p"], "light")?;
                 if light.get("world").is_some() {
-                    light["world"]["p"] = eval_p(&light["world"]["p"], "world")?;
+                    light["world"]["p"] = eval_p(&data["light"]["world"]["p"], "world")?;
                 }
                 for k in ["x", "y", "z"] {
                     light["p"][k] = trans[k].clone();
@@ -252,12 +262,12 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
             }
             Role::Camera if !camera_set => {
                 scene["camera"] = data["camera"].clone();
-                scene["camera"]["p"] = eval_p(&scene["camera"]["p"], "camera")?;
+                scene["camera"]["p"] = eval_p(&data["camera"]["p"], "camera")?;
                 for k in ["x", "y", "z"] {
                     scene["camera"]["p"][k] = trans[k].clone();
                 }
                 scene["environment"] = data["environment"].clone();
-                scene["environment"]["p"] = eval_p(&scene["environment"]["p"], "environment")?;
+                scene["environment"]["p"] = eval_p(&data["environment"]["p"], "environment")?;
                 camera_set = true;
             }
             _ => {}
@@ -286,8 +296,8 @@ pub fn composition(comp: &Value, time: f64, ev: &mut impl Evaluator) -> Result<V
         }
         lights.push(json!({"id":id,"type":"sun"}));
     }
-    scene["objects"] = json!(objects);
-    scene["lights"] = json!(lights);
+    scene["objects"] = Value::Array(objects);
+    scene["lights"] = Value::Array(lights);
     let mut resolved = schema::parse_scene(scene)?;
     let mut extrusions=vec![];
     for layer in layers {
@@ -310,6 +320,12 @@ pub fn presets() -> Value {
 }
 fn pos(l: &Value) -> Vec3 {
     ["position.x", "position.y", "position.z"].map(|p| l["p"][p]["v"].as_f64().unwrap_or(0.))
+}
+// A thin lens focuses on a plane perpendicular to the optical axis.
+/// Signed axial distance to a point in front of the camera.
+pub fn focus_depth(eye: Vec3, aim: Vec3, point: Vec3) -> Option<f64> {
+    let depth = dot(sub(point, eye), normalize(sub(aim, eye)));
+    (depth.is_finite() && depth > 0.).then_some(depth)
 }
 fn target(l: &Value) -> Vec3 {
     let role = schema::role(l).unwrap();
@@ -400,6 +416,8 @@ fn union(boxes: impl Iterator<Item = Result<Bounds>>) -> Result<Bounds> {
     }
     out.ok_or_else(|| Error("Add a model first".into()))
 }
+pub const DEFAULT_SHOT_DURATION: f64 = 4.;
+
 pub(crate) fn studio_plan(
     comp: &Value,
     args: &Value,
@@ -569,13 +587,22 @@ pub(crate) fn studio_plan(
         }
         "shot" => {
             let start = scalar(args, "start", comp["_scene3dTime"].as_f64().unwrap_or(0.))?;
-            let duration = scalar(args, "duration", 4.)?.max(0.1);
+            let duration = scalar(args, "duration", DEFAULT_SHOT_DURATION)?.max(0.1);
             if start < 0. || start + duration > 100000. {
                 return fail("Shot outside supported time range");
             }
             let mut actions = vec![];
             let l = if args["shot"] == "turntable" {
                 layer.ok_or_else(|| Error("Choose a model or group".into()))?
+            } else if args["shot"] == "rack_focus" {
+                layers
+                    .iter()
+                    .find(|l| {
+                        schema::role(l) == Some(Role::Camera)
+                            && l["on"] != false
+                            && source_in_range(l, start)
+                    })
+                    .ok_or_else(|| Error("Choose a time with an active camera".into()))?
             } else {
                 camera.ok_or_else(|| Error("Add a camera first".into()))?
             };
@@ -615,18 +642,58 @@ pub(crate) fn studio_plan(
                 }
                 Some("rack_focus") => {
                     let eye = pos(l);
-                    let near = scalar(args, "from", length(sub(eye, target(l))) * 0.7)?;
-                    let far = scalar(
+                    let subject = layer
+                        .filter(|subject| schema::role(subject) == Some(Role::Object))
+                        .and_then(|subject| focus_depth(eye, target(l), pos(subject)));
+                    let distance = length(sub(eye, target(l)));
+                    let near = scalar(
                         args,
-                        "to",
-                        layer
-                            .map(|l| length(sub(eye, pos(l))))
-                            .unwrap_or(near * 1.6),
+                        "from",
+                        args["to"].as_f64().or(subject).unwrap_or(distance) * 0.7,
                     )?;
+                    let far = scalar(args, "to", subject.unwrap_or(near * 1.6))?;
                     keys(
                         "camera.focusDistance",
                         vec![(start, near), (start + duration, far)],
                     )?;
+
+                    // A focus track alone has no optical effect on a pinhole camera.
+                    // Only supply the inspector's default blur for an unanimated,
+                    // closed lens, and keep it off outside the shot.
+                    let camera = &l["d"]["data"]["camera"];
+                    let lens = &camera["p"];
+                    let inactive = |c: &Value| {
+                        c["v"].as_f64().unwrap_or(0.) == 0.
+                            && c["kf"].as_array().is_none_or(Vec::is_empty)
+                            && c["expr"].as_str().is_none_or(str::is_empty)
+                    };
+                    if camera["projection"] != "orthographic"
+                        && inactive(&lens["blur"])
+                        && inactive(&lens["fStop"])
+                    {
+                        if lens.get("blur").is_none() {
+                            let mut data = l["d"]["data"].clone();
+                            data["camera"]["p"]["blur"] = schema::channel(json!(0.));
+                            actions.push(Action::Data {
+                                id: id.clone(),
+                                data,
+                            });
+                        }
+                        let from = l["from"].as_f64().unwrap_or(0.);
+                        let begin = (start - from).max(0.);
+                        let end = start + duration - from;
+                        let mut frames = vec![];
+                        if begin > 0. {
+                            frames.push(json!({"t":0.,"v":0.,"hold":true}));
+                        }
+                        frames.push(json!({"t":begin,"v":35.,"hold":true}));
+                        frames.push(json!({"t":end,"v":0.,"hold":true}));
+                        actions.push(Action::Channel {
+                            id: id.clone(),
+                            path: "camera.blur".into(),
+                            value: json!({"v":0.,"kf":frames,"expr":null}),
+                        });
+                    }
                 }
                 Some(shot @ ("push_in" | "orbit" | "hero_tilt")) => {
                     let eye = pos(l);
@@ -695,10 +762,10 @@ pub(crate) fn studio_plan(
                     json!({"operation":"add_camera","camera":{"camera":cam,"environment":{"shadowCatcher":true}}}),
                 )?
             };
-            for (name, az, el, power, scale) in [
-                ("Key softbox", -40f64, 50f64, 6., 1.4),
-                ("Fill softbox", 60., 20., 2.2, 1.8),
-                ("Rim strip", 150., 25., 7., 0.9),
+            for (slot, name, az, el, power, scale) in [
+                ("key", "Key softbox", -40f64, 50f64, 6., 1.4),
+                ("fill", "Fill softbox", 60., 20., 2.2, 1.8),
+                ("rim", "Rim strip", 150., 25., 7., 0.9),
             ] {
                 let a = az.to_radians();
                 let e = el.to_radians();
@@ -709,9 +776,24 @@ pub(crate) fn studio_plan(
                         distance * 0.9,
                     ),
                 );
-                let p = edit(
-                    json!({"operation":"add_light","name":name,"light":{"type":"area","p":{"x":at[0],"y":at[1],"z":at[2],"targetX":c[0],"targetY":c[1],"targetZ":c[2],"width":r*2.2*scale,"height":r*if name=="Rim strip"{0.35}else{1.4}*scale,"intensity":power}}}),
-                )?;
+                let props = json!({
+                    "x":at[0],"y":at[1],"z":at[2],
+                    "targetX":c[0],"targetY":c[1],"targetZ":c[2],
+                    "width":r*2.2*scale,"height":r*if slot=="rim"{0.35}else{1.4}*scale,
+                    "intensity":power
+                });
+                // Never commandeer an artist's light by its display name.
+                let existing = layers.iter().find(|l| {
+                    schema::role(l) == Some(Role::Light)
+                        && l["d"]["data"]["light"]["studioSlot"] == slot
+                });
+                let p = if let Some(light) = existing {
+                    edit(json!({"operation":"update_light","target":light["id"],
+                        "patch":{"type":"area","p":props}}))?
+                } else {
+                    edit(json!({"operation":"add_light","name":name,
+                        "light":{"type":"area","studioSlot":slot,"p":props}}))?
+                };
                 result.actions.extend(p.actions);
             }
             if camera.is_some() {
@@ -803,6 +885,15 @@ pub struct ResolvedScene {
     pub camera_id: Option<String>,
     pub camera_position: Option<Vec3>,
     pub camera_up: Option<Vec3>,
+}
+impl ResolvedScene {
+    /// Depth of a model's origin in the evaluated shot camera, including parenting.
+    pub fn model_focus_depth(&self, model: &str) -> Option<f64> {
+        let eye = self.camera_position?;
+        let aim = *self.targets.get(self.camera_id.as_ref()?)?;
+        let point = pm_geom3d::gltf::math::apply(self.model_worlds.get(model)?, [0.; 3]);
+        focus_depth(eye, aim, point)
+    }
 }
 pub fn resolve(comp: &Value, time: f64, ev: &mut impl WorldEvaluator) -> Result<ResolvedScene> {
     use pm_geom3d::gltf::math;

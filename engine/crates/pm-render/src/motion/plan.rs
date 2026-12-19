@@ -53,6 +53,7 @@ pub(crate) fn blur_layer<'d>(
 ) -> JsResult<Option<Draw>> {
     let n = blur.samples.max(1);
     let outer_shutters = std::mem::replace(&mut b.studio_shutters, n);
+    let outer_sample = b.studio_sample;
     let fps = level_fps(scope.comp);
     let sample_alpha = alpha / f64::from(n);
     let outer_center = b.video_center;
@@ -60,6 +61,7 @@ pub(crate) fn blur_layer<'d>(
     let mut draws = Vec::with_capacity(n as usize);
     let mut result = Ok(());
     for s in 0..n {
+        b.studio_sample = outer_sample.wrapping_mul(n).wrapping_add(s);
         let t = time + sample_offset(s, n, blur.shutter_frames, fps);
         // A 3D object layer draws its scene at the sample time.
         let pushed = match push_sample_3d(scope, b, layer, t, width, height) {
@@ -84,6 +86,7 @@ pub(crate) fn blur_layer<'d>(
     }
     b.video_center = outer_center;
     b.studio_shutters = outer_shutters;
+    b.studio_sample = outer_sample;
     result?;
     if draws.is_empty() {
         return Ok(None);
@@ -123,12 +126,14 @@ pub(crate) fn blur_group<'d>(
 ) -> Draw {
     let n = blur.samples.max(1);
     let outer_shutters = std::mem::replace(&mut b.studio_shutters, n);
+    let outer_sample = b.studio_sample;
     let fps = level_fps(scope.comp);
     let outer_blur = b.blur.take();
     let outer_center = b.video_center;
     b.video_center = Some(outer_center.unwrap_or(time));
     let mut draws = Vec::with_capacity(n as usize);
     for s in 0..n {
+        b.studio_sample = outer_sample.wrapping_mul(n).wrapping_add(s);
         let t = time + sample_offset(s, n, blur.shutter_frames, fps);
         let pass = comp_pass(scope, b, t, width, height, scale, true, Some(group));
         draws.push(Draw {
@@ -143,6 +148,7 @@ pub(crate) fn blur_group<'d>(
     }
     b.video_center = outer_center;
     b.studio_shutters = outer_shutters;
+    b.studio_sample = outer_sample;
     b.blur = outer_blur;
     Draw {
         layer: js::layer_id(group),

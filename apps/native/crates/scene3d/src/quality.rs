@@ -7,10 +7,12 @@ pub fn preset(name: &str) -> Result<Value> {
         "preview" => (0.06, 16, 64, 2., 6, false, 2),
         "production" => (0.12, 8, 128, 3., 8, true, 2),
         "final" => (0.015, 512, 1024, 20., 8, true, 2),
+        "cinema" => (0.01, 256, 2048, 60., 12, true, 4),
         _ => return fail("Unknown Studio quality preset"),
     };
     let mut quality=json!({"preset":name,"noiseThreshold":noise,"minSamples":min,"maxSamples":max,"timeLimitSeconds":time,"maxBounces":bounces,"caustics":caustics,"denoise":true,"motionBlurSamples":blur});
     if name=="production" { quality["perceptualNoise"]=json!(true);quality["edgeSamplesMultiplier"]=json!(2);quality["diffuseBounces"]=json!(4);quality["glossyBounces"]=json!(8);quality["transmissionBounces"]=json!(8); }
+    if name=="cinema" { quality["perceptualNoise"]=json!(true);quality["edgeSamplesMultiplier"]=json!(4);quality["diffuseBounces"]=json!(8);quality["glossyBounces"]=json!(12);quality["transmissionBounces"]=json!(12); }
     Ok(quality)
 }
 pub fn get(comp: &Value) -> Result<Value> {
@@ -61,7 +63,7 @@ pub fn validate(v: Value) -> Result<Value> {
     )?;
     if !v["preset"]
         .as_str()
-        .is_some_and(|s| ["draft", "preview", "production", "final", "custom"].contains(&s))
+        .is_some_and(|s| ["draft", "preview", "production", "final", "cinema", "custom"].contains(&s))
     {
         return fail("Invalid Studio quality preset");
     }
