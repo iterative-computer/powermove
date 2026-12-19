@@ -3113,44 +3113,8 @@ impl Renderer {
             self.bounds = photon_bounds(prepared, top_nodes > 0);
             self.adaptive_floor = 0;
             self.set_camera(scene);
-            let mat_counts = (self.material_tri_counts.len() == prepared.materials.len())
-                .then_some(self.material_tri_counts.as_slice());
-            self.scene_caps = compute_scene_caps_cached(
-                prepared,
-                self.light_count,
-                self.instance_count,
-                Some(self.has_vertex_alpha),
-                mat_counts,
-                &mut self.coverage_layers,
-            );
-            self.scene_caps2 = compute_scene_caps2(scene, prepared);
-            self.aniso_tri_fraction =
-                compute_aniso_tri_fraction(&prepared.materials, mat_counts, self.total_tris);
-            self.base.opts[1] = (self.base.opts[1] & 1) | self.effective_scene_caps();
-            self.caustics = prepared.materials.iter().any(crate::scene::GpuMaterial::can_cast_caustics);
-        self.sharp_caustics = prepared.materials.iter().any(|m| {
-            m.max_transmission() > 0.5 || (m.base[3] > 0.5 && m.spec[0] < 0.12)
-        });
-            if !self.caustics && self.grid.size() > 64 {
-                let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-                self.grid = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("photon grid"),
-                    size: 64,
-                    usage: rw,
-                    mapped_at_creation: false,
-                });
-                self.trace_group = None;
-            }
-            self.has_gi_surfaces = if self.material_tri_counts.len() == prepared.materials.len() {
-                compute_gi_eligible_from_counts(
-                    scene,
-                    &prepared.materials,
-                    &self.material_tri_counts,
-                    self.total_tris,
-                )
-            } else {
-                compute_gi_eligible(scene, prepared)
-            };
+            self.classify_scene(scene, prepared);
+            self.release_photon_grid();
 
             let nodes_buf = self.create_buffer_from_slices_chunked(
                 "nodes",
@@ -3412,32 +3376,13 @@ impl Renderer {
             let transform = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.];
             self.glow.update(&prepared.materials, &[whole], &[RtPlacement { geometry: 0, transform, triangle_offset: 0 }], true);
         }
-        let counts = (self.material_tri_counts.len() == prepared.materials.len()).then_some(self.material_tri_counts.as_slice());
-        self.scene_caps = compute_scene_caps_cached(prepared, self.light_count, self.instance_count, Some(self.has_vertex_alpha), counts, &mut self.coverage_layers);
-        self.scene_caps2 = compute_scene_caps2(scene, prepared);
-        self.aniso_tri_fraction = compute_aniso_tri_fraction(&prepared.materials, counts, self.total_tris);
-        self.base.opts[1] = (self.base.opts[1] & 1) | self.effective_scene_caps();
+        self.classify_scene(scene, prepared);
+        self.release_photon_grid();
         if let Some(i) = &prepared.instancing {
             self.build_instanced_rt(&i.geometries, &i.placements, true);
         } else {
             self.build_rt(prepared.positions.len() as u32);
         }
-        // Caustics only where something can focus light: glass or polished metal.
-        self.caustics = prepared.materials.iter().any(crate::scene::GpuMaterial::can_cast_caustics);
-        self.sharp_caustics = prepared.materials.iter().any(|m| {
-            m.max_transmission() > 0.5 || (m.base[3] > 0.5 && m.spec[0] < 0.12)
-        });
-        if !self.caustics && self.grid.size() > 64 {
-            let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-            self.grid = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("photon grid"),
-                size: 64,
-                usage: rw,
-                mapped_at_creation: false,
-            });
-            self.trace_group = None;
-        }
-        self.has_gi_surfaces = compute_gi_eligible_from_counts(scene, &prepared.materials, &self.material_tri_counts, self.total_tris);
     }
 
     /// Native host upload. Geometry stays resident across camera/transform edits.
@@ -3522,6 +3467,47 @@ impl Renderer {
         self.apply_placements(scene, prepared, &instances.geometries, &instances.placements, false);
     }
 
+    /// Derive every renderer choice that depends on the uploaded materials,
+    /// lights and instances. The per-geometry summaries must be current.
+    fn classify_scene(&mut self, scene: &Scene, prepared: &Prepared) {
+        let counts = (self.material_tri_counts.len() == prepared.materials.len())
+            .then_some(self.material_tri_counts.as_slice());
+        self.scene_caps = compute_scene_caps_cached(
+            prepared,
+            self.light_count,
+            self.instance_count,
+            Some(self.has_vertex_alpha),
+            counts,
+            &mut self.coverage_layers,
+        );
+        self.scene_caps2 = compute_scene_caps2(scene, prepared);
+        self.aniso_tri_fraction = compute_aniso_tri_fraction(&prepared.materials, counts, self.total_tris);
+        // Caustics only where something can focus light: glass or polished metal.
+        self.caustics = prepared.materials.iter().any(crate::scene::GpuMaterial::can_cast_caustics);
+        self.sharp_caustics = prepared
+            .materials
+            .iter()
+            .any(|m| m.max_transmission() > 0.5 || (m.base[3] > 0.5 && m.spec[0] < 0.12));
+        self.has_gi_surfaces = match counts {
+            Some(counts) => compute_gi_eligible_from_counts(scene, &prepared.materials, counts, self.total_tris),
+            None => compute_gi_eligible(scene, prepared),
+        };
+        self.base.opts[1] = (self.base.opts[1] & 1) | self.effective_scene_caps();
+    }
+
+    /// Give back a photon map that the new scene cannot use.
+    fn release_photon_grid(&mut self) {
+        if !self.caustics && self.grid.size() > 64 {
+            self.grid = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("photon grid"),
+                size: 64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            self.trace_group = None;
+        }
+    }
+
     fn apply_placements(&mut self, scene: &Scene, prepared: &Prepared,
         geometries: &[RtGeometry], placements: &[RtPlacement], geometry_changed: bool) {
         self.emitters.update(prepared, Some((geometries, placements)));
@@ -3531,20 +3517,7 @@ impl Renderer {
             self.previous_instance_worlds.clear();
         }
         self.current_instance_worlds = placements.iter().map(|p| p.transform).collect();
-        let counts = (self.material_tri_counts.len() == prepared.materials.len()).then_some(self.material_tri_counts.as_slice());
-        self.scene_caps = compute_scene_caps_cached(prepared, self.light_count, self.instance_count, Some(self.has_vertex_alpha), counts, &mut self.coverage_layers);
-        self.scene_caps2 = compute_scene_caps2(scene, prepared);
-        self.aniso_tri_fraction = compute_aniso_tri_fraction(&prepared.materials, counts, self.total_tris);
-        self.base.opts[1] = (self.base.opts[1] & 1) | self.effective_scene_caps();
-        self.caustics = prepared.materials.iter().any(crate::scene::GpuMaterial::can_cast_caustics);
-        self.sharp_caustics = prepared.materials.iter().any(|m| {
-            m.max_transmission() > 0.5 || (m.base[3] > 0.5 && m.spec[0] < 0.12)
-        });
-        self.has_gi_surfaces = if self.material_tri_counts.len() == prepared.materials.len() {
-            compute_gi_eligible_from_counts(scene, &prepared.materials, &self.material_tri_counts, self.total_tris)
-        } else {
-            compute_gi_eligible(scene, prepared)
-        };
+        self.classify_scene(scene, prepared);
         self.build_instanced_rt(geometries, placements, geometry_changed);
     }
 
