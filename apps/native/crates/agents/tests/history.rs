@@ -29,6 +29,31 @@ fn receipt(sequence: u64, event: Event) -> Receipt {
         event,
     }
 }
+fn append_thread(
+    threads: &mut Threads,
+    store: &mut impl Store,
+    thread: &str,
+    receipts: &[Receipt],
+) -> io::Result<()> {
+    threads.update(store, |archive| {
+        let record = archive["threads"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|t| t["id"] == thread)
+            .ok_or_else(|| io::Error::other("Unknown thread"))?;
+        history::append(record, receipts)
+    })
+}
+fn read_events(threads: &Threads, thread: &str) -> Vec<Value> {
+    threads
+        .thread(thread)
+        .unwrap()
+        .get("nativeRunEvents")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
 #[test]
 fn compaction_question_decision_and_terminal_history_survive_reopen_exactly() {
     let mut store = Memory::default();
@@ -70,14 +95,14 @@ fn compaction_question_decision_and_terminal_history_survive_reopen_exactly() {
             },
         ),
     ];
-    history::publish(&mut threads, &mut store, "thread", &events).unwrap();
+    append_thread(&mut threads, &mut store, "thread", &events).unwrap();
     let expected = events
         .iter()
         .map(|v| serde_json::to_value(v).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(history::read(&threads, "thread").unwrap(), expected);
+    assert_eq!(read_events(&threads, "thread"), expected);
     let reopened = Threads::load(&mut store, "p", "ignored", 6).unwrap();
-    assert_eq!(history::read(&reopened, "thread").unwrap(), expected);
+    assert_eq!(read_events(&reopened, "thread"), expected);
     assert_eq!(threads.raw(), reopened.raw());
 }
 #[test]
@@ -93,19 +118,19 @@ fn failed_publication_acknowledges_nothing_and_retry_is_idempotent() {
         },
     )];
     store.fail = true;
-    assert!(history::publish(&mut threads, &mut store, "thread", &events).is_err());
+    assert!(append_thread(&mut threads, &mut store, "thread", &events).is_err());
     assert_eq!(threads.raw(), &original);
     assert!(store.data.is_empty());
     store.fail = false;
-    history::publish(&mut threads, &mut store, "thread", &events).unwrap();
-    history::publish(&mut threads, &mut store, "thread", &events).unwrap();
-    assert_eq!(history::read(&threads, "thread").unwrap().len(), 1);
+    append_thread(&mut threads, &mut store, "thread", &events).unwrap();
+    append_thread(&mut threads, &mut store, "thread", &events).unwrap();
+    assert_eq!(read_events(&threads, "thread").len(), 1);
 }
 #[test]
 fn conflicting_reordered_and_foreign_receipts_refuse_the_whole_batch() {
     let mut store = Memory::default();
     let mut threads = Threads::load(&mut store, "p", "thread", 0).unwrap();
-    history::publish(
+    append_thread(
         &mut threads,
         &mut store,
         "thread",
@@ -127,7 +152,7 @@ fn conflicting_reordered_and_foreign_receipts_refuse_the_whole_batch() {
             },
         )],
     ] {
-        assert!(history::publish(&mut threads, &mut store, "thread", &events).is_err());
+        assert!(append_thread(&mut threads, &mut store, "thread", &events).is_err());
         assert_eq!(threads.raw(), &original);
         assert_eq!(store.data["agentThreads.p"], original);
     }
@@ -136,7 +161,7 @@ fn conflicting_reordered_and_foreign_receipts_refuse_the_whole_batch() {
 fn unknown_history_is_preserved_and_archiving_keeps_complete_receipts() {
     let mut store = Memory::default();
     let mut threads = Threads::load(&mut store, "p", "thread", 0).unwrap();
-    history::publish(
+    append_thread(
         &mut threads,
         &mut store,
         "thread",
@@ -153,7 +178,7 @@ fn unknown_history_is_preserved_and_archiving_keeps_complete_receipts() {
     threads.thread_mut("replacement").unwrap()["nativeRunEvents"] = json!({"future":"preserve"});
     let before = threads.raw().clone();
     assert!(
-        history::publish(
+        append_thread(
             &mut threads,
             &mut store,
             "replacement",

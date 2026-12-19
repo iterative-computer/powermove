@@ -18,7 +18,6 @@ pub mod native_window;
 
 use crate::kit::Recipes;
 use crate::native_control::{BuildSnapshot, ControlSpec, Kind, NativeControl};
-use crate::wave::{WaveRect, WaveState};
 use crate::welcome_view::WelcomeView;
 use cue::smooth;
 pub use cue::{CueSheet, Phase};
@@ -123,7 +122,6 @@ pub struct Stage {
     presence: Animated,
     leaving: Option<Leaving>,
     last_frame: Option<f64>,
-    wave: Entity<WaveState>,
     /// The wave has its pictures (taken during the hold).
     prepared: bool,
     last_t: f64,
@@ -156,18 +154,6 @@ impl EventEmitter<StageEvent> for Stage {}
 impl Stage {
     /// `intro` false: the window at once (a launch with nothing to welcome).
     pub fn new(tokens: Tokens, sheet: CueSheet, intro: bool, cx: &mut Context<Self>) -> Self {
-        let wave = cx.new(|_| {
-            WaveState::new(
-                cue::wave_style(),
-                WaveRect {
-                    x: 0.,
-                    y: 0.,
-                    w: 1.,
-                    h: 1.,
-                },
-            )
-            .expect("the original wave's defaults are valid")
-        });
         let mut sheet = sheet;
         if tokens.accessibility.reduce_motion {
             // Reduce Motion: the wave is the original's plain cross-fade.
@@ -187,7 +173,6 @@ impl Stage {
             presence: Animated::unit(1.),
             leaving: None,
             last_frame: None,
-            wave,
             prepared: false,
             last_t: -1.,
             on_sound: None,
@@ -210,12 +195,6 @@ impl Stage {
     /// The intro's time: seconds since the stage opened, moved on by Skip.
     pub fn now(&self) -> f64 {
         self.raw() + self.offset
-    }
-    pub fn card(&self) -> Option<&Entity<WelcomeView>> {
-        self.card.as_ref()
-    }
-    pub fn focus_handle(&self) -> &FocusHandle {
-        &self.focus
     }
     /// The Welcome window's content; once the window is live, a new step
     /// cross-fades in over the one before (interruptible: a step arriving
@@ -288,10 +267,6 @@ impl Stage {
             cx.emit(StageEvent::Dark);
         }
     }
-    /// The real window holding the Welcome, if one does.
-    pub fn native_window(&self) -> Option<AnyWindowHandle> {
-        self.native
-    }
     /// The Welcome window's rectangle on a stage of `area`.
     pub fn welcome_rect(&self, area: Size<Pixels>) -> Bounds<Pixels> {
         self.window_rect(area)
@@ -326,7 +301,6 @@ impl Stage {
         }
         self.offset += window - t;
         self.skipped_at = Some(window);
-        self.wave.update(cx, |w, _| w.clear());
         cx.notify();
     }
     /// The last step: the window eases out while what is left of the veil
@@ -796,7 +770,6 @@ impl Render for Stage {
             }
             if self.prepared {
                 self.prepared = false;
-                self.wave.update(cx, |w, _| w.clear());
                 if self.leaving.is_none() {
                     self.set_snapshots(false, cx);
                 }

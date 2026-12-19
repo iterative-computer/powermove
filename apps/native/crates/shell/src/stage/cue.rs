@@ -258,37 +258,6 @@ impl CueSheet {
             Phase::Wave | Phase::Window => "Welcome to Powermove",
         }
     }
-    /// The same intro at another tempo: every time scales by the ratio.
-    pub fn retimed(&self, bpm: f64) -> Self {
-        let k = self.bpm / bpm.max(1.);
-        let mut s = self.clone();
-        for f in [
-            &mut s.lift,
-            &mut s.creep,
-            &mut s.credit.0,
-            &mut s.credit.1,
-            &mut s.credit.2,
-            &mut s.flare,
-            &mut s.fall,
-            &mut s.exposure,
-            &mut s.words,
-        ] {
-            f.at *= k;
-            f.seconds *= k;
-        }
-        for spring in [&mut s.dim, &mut s.rise, &mut s.shrink] {
-            spring.at *= k;
-            spring.omega /= k;
-        }
-        for v in [&mut s.hold, &mut s.window, &mut s.wave_seconds] {
-            *v *= k;
-        }
-        for sound in &mut s.sounds {
-            sound.at *= k;
-        }
-        s.bpm = bpm;
-        s
-    }
     /// The veil's opacity `opened` seconds after the stage opened, at the
     /// intro's time `t` (a Skip moves `t`, never the dim's own fade-in).
     pub fn veil(&self, opened: f64, t: f64) -> f64 {
@@ -408,14 +377,6 @@ mod tests {
             s.veil_left(0.25)
         );
         assert_eq!(s.veil_left(1.35), 0.);
-    }
-    #[test]
-    fn retiming_scales_every_beat_and_keeps_the_silent_default() {
-        let s = CueSheet::default();
-        assert!(s.music.is_none());
-        let fast = s.retimed(120.);
-        assert!((fast.length() - s.length() * 100. / 120.).abs() < 1e-9);
-        assert!((fast.rise.at(fast.rise.at + 0.5) - s.rise.at(s.rise.at + 0.6)).abs() < 1e-9);
     }
     #[test]
     fn sounds_fire_once_between_two_frames() {

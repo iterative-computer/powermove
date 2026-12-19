@@ -46,12 +46,13 @@ fn main() -> io::Result<()> {
                 path: dir.join(format!("{}-{name}.tgz", provider.name())),
             };
             let root = dir.join(format!("verified-runtimes-{}-{name}", provider.name()));
-            let binary = runtime::install(
+            let binary = runtime::install_with(
                 &root,
                 "layout-check",
                 &pin,
                 &mut source,
                 &mut HeaderProbe(pin.version.clone()),
+                &mut |_| true,
             )?;
             if provider == Runtime::Codex {
                 let tree = binary.parent().unwrap().parent().unwrap();

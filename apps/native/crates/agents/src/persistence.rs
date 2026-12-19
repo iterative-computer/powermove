@@ -327,17 +327,3 @@ fn visit_attachments(
 pub fn new_thread(id: &str, now: u64) -> Value {
     json!({"id":id,"title":"New thread","updatedAt":now,"conversation":[],"composerDraft":"","attachments":[],"scope":"workspace"})
 }
-/// Find all lightweight attachment references, including archived messages.
-pub fn attachment_ids(archive: &Value) -> Vec<String> {
-    let mut a = archive.clone();
-    let mut ids = std::collections::BTreeSet::new();
-    let _ = visit_attachments(&mut a, &mut |v| {
-        if v["payloadStored"] == true
-            && let Some(id) = v["id"].as_str()
-        {
-            ids.insert(id.into());
-        }
-        Ok(())
-    });
-    ids.into_iter().collect()
-}

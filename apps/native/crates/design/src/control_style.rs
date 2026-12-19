@@ -1426,12 +1426,6 @@ impl ControlStyleRegistry {
         Ok(self.components.remove(trimmed).is_some())
     }
 
-    /// Removes every mounted component from [`Self::components`].
-    #[cfg(test)]
-    fn clear_components(&mut self) {
-        self.components.clear();
-    }
-
     /// Resets a specific target (`Some`) or the entire registry (`None`).
     ///
     /// Supports `"global"`, `"class:<kind>"`, `"surface:<surface>"`, exact
@@ -2368,7 +2362,7 @@ mod tests {
             },
         )
         .unwrap();
-        reg.clear_components();
+        reg.reset(None).unwrap();
         assert!(reg.components.is_empty());
     }
 }

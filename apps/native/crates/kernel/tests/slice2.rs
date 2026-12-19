@@ -8117,6 +8117,23 @@ fn delete_forever_empty_trash_and_two_week_expiry_archive_rows_and_keep_slots() 
         panic!()
     };
     assert!(store.projects().unwrap().is_empty());
-    let summary = store.summary().unwrap();
-    assert_eq!(summary.orphan_slots, 0, "archived slots are accounted for");
+    let listed: std::collections::BTreeSet<String> = store
+        .archived()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    let orphans = store
+        .keys()
+        .unwrap()
+        .into_iter()
+        .filter(|k| {
+            matches!(
+                k,
+                pm_kernel::library::StoreKey::Dynamic { prefix, id }
+                    if prefix == "project" && !listed.contains(id)
+            )
+        })
+        .count();
+    assert_eq!(orphans, 0, "archived slots are accounted for");
 }

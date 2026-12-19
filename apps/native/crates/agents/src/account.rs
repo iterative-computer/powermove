@@ -2798,7 +2798,8 @@ exit 2
             )
             .unwrap();
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            crate::workspace::write_session(&path, "claude-session").unwrap();
+            crate::workspace::write_session_record(&path, "claude-session", b"claude-session")
+                .unwrap();
             path
         };
         let mark = || crate::workspace::sign_in_mark(&profile.path(), Provider::Claude);

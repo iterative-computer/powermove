@@ -1037,17 +1037,6 @@ fn axis_materialization_and_keyframe_are_one_undo() {
     );
 }
 #[test]
-fn parent_candidates_exclude_self_and_descendants_but_include_groups() {
-    let mut f = Fixture::new();
-    f.select(&["a"]);
-    let options = f.model.parent_candidates("a").unwrap();
-    assert!(!options.contains(&"a".into()));
-    assert!(options.contains(&"g".into()));
-    f.set(layer("b", "parent"), "a");
-    let options = f.model.parent_candidates("a").unwrap();
-    assert!(!options.contains(&"b".into()));
-}
-#[test]
 fn matte_source_changes_are_undoable() {
     let mut f = Fixture::new();
     f.set(layer("a", "matteSource"), "b");
@@ -1129,106 +1118,6 @@ fn add_video(f: &mut Fixture, speed: Value) {
         )
         .unwrap();
     f.run(r);
-}
-#[test]
-fn remap_preserves_trim_and_speed_endpoints_and_undo() {
-    use pm_panel_inspector::content::RemapMode;
-    let mut f = Fixture::new();
-    add_video(&mut f, 2.0.into());
-    let before = f.model.layer("video").unwrap();
-    let r = f
-        .model
-        .remap(Caller::native(), "video", RemapMode::Remap, 2.0)
-        .unwrap();
-    f.run(r);
-    let layer = f.model.layer("video").unwrap();
-    let keys = layer
-        .get("d")
-        .unwrap()
-        .get("sourceTime")
-        .unwrap()
-        .get("kf")
-        .unwrap()
-        .as_array()
-        .unwrap();
-    assert_eq!(keys.len(), 2);
-    assert_eq!(keys[0].get("v"), Some(&2.0.into()));
-    assert!(
-        (keys[1].get("v").unwrap().as_f64().unwrap() - (2.0 + (4.0 - 1.0 / 30.0) * 2.0)).abs()
-            < 1e-10
-    );
-    f.undo();
-    assert_eq!(f.model.layer("video").unwrap(), before);
-}
-#[test]
-fn freeze_uses_current_source_time_and_hold_key() {
-    use pm_panel_inspector::content::RemapMode;
-    let mut f = Fixture::new();
-    add_video(&mut f, 2.0.into());
-    let r = f
-        .model
-        .remap(Caller::native(), "video", RemapMode::Freeze, 2.0)
-        .unwrap();
-    f.run(r);
-    let layer = f.model.layer("video").unwrap();
-    let keys = layer
-        .get("d")
-        .unwrap()
-        .get("sourceTime")
-        .unwrap()
-        .get("kf")
-        .unwrap()
-        .as_array()
-        .unwrap();
-    assert_eq!(keys.len(), 1);
-    assert_eq!(keys[0].get("v"), Some(&4.0.into()));
-    assert_eq!(keys[0].get("hold"), Some(&true.into()));
-}
-#[test]
-fn reverse_uses_reversed_source_endpoints() {
-    use pm_panel_inspector::content::RemapMode;
-    let mut f = Fixture::new();
-    add_video(&mut f, 2.0.into());
-    let r = f
-        .model
-        .remap(Caller::native(), "video", RemapMode::Reverse, 2.0)
-        .unwrap();
-    f.run(r);
-    let layer = f.model.layer("video").unwrap();
-    let keys = layer
-        .get("d")
-        .unwrap()
-        .get("sourceTime")
-        .unwrap()
-        .get("kf")
-        .unwrap()
-        .as_array()
-        .unwrap();
-    assert_eq!(keys[1].get("v"), Some(&2.0.into()));
-    assert!(keys[0].get("v").unwrap().as_f64().unwrap() > 9.0);
-}
-#[test]
-fn remap_integrates_animated_speed_using_tag_midpoint_step() {
-    use pm_panel_inspector::content::RemapMode;
-    let mut f = Fixture::new();
-    add_video(&mut f,parse(r#"{"v":2,"kf":[{"i":"s0","t":0,"v":2,"eo":[0,0],"ei":[1,1]},{"i":"s1","t":4,"v":2,"eo":[0,0],"ei":[1,1]}],"expr":null}"#).unwrap());
-    let r = f
-        .model
-        .remap(Caller::native(), "video", RemapMode::Freeze, 2.0)
-        .unwrap();
-    f.run(r);
-    assert!((f.value("video", "c.sourceTime").as_f64().unwrap() - 4.0).abs() < 1e-12);
-}
-#[test]
-fn remap_refuses_wrong_layer_type_without_changes() {
-    use pm_panel_inspector::content::RemapMode;
-    let mut f = Fixture::new();
-    assert!(
-        f.model
-            .remap(Caller::native(), "a", RemapMode::Remap, 0.0)
-            .is_err()
-    );
-    assert!(!f.handle.published("P").unwrap().history.can_undo);
 }
 #[test]
 fn global_effect_paste_targets_all_raw_selected_layers_once() {

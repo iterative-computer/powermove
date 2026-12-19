@@ -2,7 +2,7 @@
 //! WebKit adapter and the kernel/V8 worker, never synchronously entered here.
 use crate::{Error, Result, identity::DataStoreIdentity};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewToken {
@@ -56,13 +56,6 @@ pub enum Action {
     Close {
         token: ViewToken,
     },
-}
-/// The WebKit implementation must retain one separate data-store object per
-/// key, including while no views exist. No global/default store is permitted.
-/// Opaque renderer origin; deny navigation/popups/uploads/downloads/browser
-/// permissions/dialogs; run only bundled nonce applier. Queue, don't wait on JS.
-pub trait ViewPlatform {
-    fn enqueue(&mut self, action: &Action) -> Result<()>;
 }
 #[derive(Debug, Clone, Copy)]
 pub struct RecoveryPolicy {
@@ -126,9 +119,6 @@ impl View {
     }
     pub fn token(&self) -> &ViewToken {
         &self.token
-    }
-    pub fn status(&self) -> ViewStatus {
-        self.status
     }
     fn clock(&mut self, now: u64) -> Result<()> {
         if now < self.last_ms {
@@ -252,68 +242,5 @@ impl View {
         Ok(Action::Create {
             token: self.token.clone(),
         })
-    }
-    pub fn tick(&mut self, now: u64) -> Result<Option<Action>> {
-        self.clock(now)?;
-        if self.status == ViewStatus::Starting && now >= self.deadline_ms {
-            return self
-                .fail(self.token.generation, Failure::ReadyTimeout, now)
-                .map(Some);
-        }
-        if self.status == ViewStatus::Stopping && now >= self.deadline_ms {
-            return self.stop_failed(self.token.generation).map(Some);
-        }
-        Ok(None)
-    }
-    /// Unsupported kill API or expired exit confirmation. Keep the view fenced
-    /// and refuse recreation until a later `stopped` confirms old-process exit.
-    pub fn stop_failed(&mut self, generation: u64) -> Result<Action> {
-        self.current(generation)?;
-        if self.status != ViewStatus::Stopping {
-            return Err(Error::Stale);
-        }
-        self.status = ViewStatus::StopFailed;
-        Ok(Action::Disabled {
-            token: self.token.clone(),
-            reason: Failure::PlatformFailure,
-        })
-    }
-    pub fn close(&mut self) -> Result<Action> {
-        if self.status == ViewStatus::Closed {
-            return Err(Error::Stale);
-        }
-        self.status = ViewStatus::Closed;
-        Ok(Action::Close {
-            token: self.token.clone(),
-        })
-    }
-}
-/// Linux double: stable store handles, explicit platform completion events,
-/// injectable enqueue failure. It does not simulate WebKit process behavior.
-#[derive(Debug, Default)]
-pub struct MemoryPlatform {
-    stores: BTreeMap<String, u64>,
-    pub actions: Vec<Action>,
-    pub fail_next: bool,
-}
-impl MemoryPlatform {
-    pub fn store_handle(&self, key: &str) -> Option<u64> {
-        self.stores.get(key).copied()
-    }
-}
-impl ViewPlatform for MemoryPlatform {
-    fn enqueue(&mut self, action: &Action) -> Result<()> {
-        if self.fail_next {
-            self.fail_next = false;
-            return Err(Error::Platform("injected enqueue failure".into()));
-        }
-        if let Action::Create { token } = action {
-            let next = self.stores.len() as u64 + 1;
-            self.stores
-                .entry(token.data_store.key.clone())
-                .or_insert(next);
-        }
-        self.actions.push(action.clone());
-        Ok(())
     }
 }

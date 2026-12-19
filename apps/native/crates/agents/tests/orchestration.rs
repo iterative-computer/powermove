@@ -1,5 +1,6 @@
 use pm_agents::{
     Access, Provider, RunResult,
+    monitor::Monitor,
     orchestration::{self, Barrier, Command, Delegate, Ids, Scope, Selection},
 };
 use serde_json::{Value, json};
@@ -150,20 +151,20 @@ fn concurrent_results_wait_for_all_children_and_delivery_is_recoverable_until_ac
         .delegate(&mut host, "root", input("two"), ids(2), 2)
         .unwrap();
     assert_eq!(
-        scope.after_turn(&mut host, "root").unwrap(),
+        scope.after_turn_with_watches(&mut host, "root", &Monitor::default(), &[]).unwrap(),
         Barrier::Waiting
     );
     scope
         .finish(&mut host, "run-2", &success("second"), 3)
         .unwrap();
     assert_eq!(
-        scope.after_turn(&mut host, "root").unwrap(),
+        scope.after_turn_with_watches(&mut host, "root", &Monitor::default(), &[]).unwrap(),
         Barrier::Waiting
     );
     scope
         .finish(&mut host, "run-1", &success("first"), 4)
         .unwrap();
-    let pending = scope.after_turn(&mut host, "root").unwrap();
+    let pending = scope.after_turn_with_watches(&mut host, "root", &Monitor::default(), &[]).unwrap();
     let Barrier::Continue(Command::Continue {
         delivery,
         run,
@@ -182,14 +183,14 @@ fn concurrent_results_wait_for_all_children_and_delivery_is_recoverable_until_ac
         vec!["first", "second"]
     );
     let mut reopened = Scope::load(&mut host, root(), 5).unwrap();
-    assert_eq!(reopened.after_turn(&mut host, "root").unwrap(), pending);
+    assert_eq!(reopened.after_turn_with_watches(&mut host, "root", &Monitor::default(), &[]).unwrap(), pending);
     host.fail_save = true;
     assert!(
         reopened
             .acknowledge_delivery(&mut host, "root", delivery)
             .is_err()
     );
-    assert_eq!(reopened.after_turn(&mut host, "root").unwrap(), pending);
+    assert_eq!(reopened.after_turn_with_watches(&mut host, "root", &Monitor::default(), &[]).unwrap(), pending);
     host.fail_save = false;
     reopened
         .acknowledge_delivery(&mut host, "root", delivery)
@@ -198,7 +199,7 @@ fn concurrent_results_wait_for_all_children_and_delivery_is_recoverable_until_ac
         .acknowledge_delivery(&mut host, "root", delivery)
         .unwrap();
     assert_eq!(
-        reopened.after_turn(&mut host, "root").unwrap(),
+        reopened.after_turn_with_watches(&mut host, "root", &Monitor::default(), &[]).unwrap(),
         Barrier::Complete
     );
 }
@@ -229,7 +230,7 @@ fn terminal_status_acknowledges_but_active_status_and_failed_finish_do_not() {
         "full result"
     );
     assert_eq!(
-        scope.after_turn(&mut host, "root").unwrap(),
+        scope.after_turn_with_watches(&mut host, "root", &Monitor::default(), &[]).unwrap(),
         Barrier::Complete
     );
     assert!(
@@ -283,7 +284,7 @@ fn cancellation_is_owned_drains_descendants_and_never_stops_ordinary_threads() {
     assert_eq!(task["status"], "cancelled");
     assert!(task["summary"].is_null());
     assert_eq!(
-        scope.after_turn(&mut host, "root").unwrap(),
+        scope.after_turn_with_watches(&mut host, "root", &Monitor::default(), &[]).unwrap(),
         Barrier::Complete
     );
 }
@@ -399,7 +400,7 @@ fn root_stop_is_durable_before_cancel_and_survives_restart() {
     host.fail_save = true;
     assert!(scope.stop(&mut host).is_err());
     assert_eq!(
-        scope.after_turn(&mut host, "root").unwrap(),
+        scope.after_turn_with_watches(&mut host, "root", &Monitor::default(), &[]).unwrap(),
         Barrier::Waiting
     );
     host.fail_save = false;
@@ -412,7 +413,7 @@ fn root_stop_is_durable_before_cancel_and_survives_restart() {
             }
         ]
     );
-    assert!(scope.after_turn(&mut host, "root").is_err());
+    assert!(scope.after_turn_with_watches(&mut host, "root", &Monitor::default(), &[]).is_err());
     assert!(scope.stop(&mut host).unwrap().is_empty());
     let mut reopened = Scope::load(&mut host, root(), 2).unwrap();
     assert!(
@@ -506,7 +507,7 @@ fn child_and_watch_results_share_a_durable_barrier_and_release_only_after_ack() 
     );
     let mut reopened = Scope::load(&mut host, root(), 4).unwrap();
     // Watches are transient, but an already scheduled delivery survives shutdown.
-    assert_eq!(reopened.after_turn(&mut host, "root").unwrap(), pending);
+    assert_eq!(reopened.after_turn_with_watches(&mut host, "root", &Monitor::default(), &[]).unwrap(), pending);
     host.fail_save = true;
     assert!(
         reopened
@@ -607,7 +608,7 @@ fn a_handoff_is_recorded_before_it_starts_and_never_starts_twice() {
         .finish(&mut host, "run-1", &success("done"), 2)
         .unwrap();
     let Barrier::Continue(Command::Continue { delivery, .. }) =
-        scope.after_turn(&mut host, "root").unwrap()
+        scope.after_turn_with_watches(&mut host, "root", &Monitor::default(), &[]).unwrap()
     else {
         panic!("missing continuation")
     };
@@ -628,7 +629,7 @@ fn a_handoff_is_recorded_before_it_starts_and_never_starts_twice() {
     let mut reopened = Scope::load(&mut host, root(), 3).unwrap();
     let Barrier::Continue(Command::Continue {
         delivery: again, ..
-    }) = reopened.after_turn(&mut host, "root").unwrap()
+    }) = reopened.after_turn_with_watches(&mut host, "root", &Monitor::default(), &[]).unwrap()
     else {
         panic!("lost delivery")
     };
@@ -642,7 +643,7 @@ fn a_handoff_is_recorded_before_it_starts_and_never_starts_twice() {
         .acknowledge_delivery(&mut host, "root", &delivery)
         .unwrap();
     assert_eq!(
-        reopened.after_turn(&mut host, "root").unwrap(),
+        reopened.after_turn_with_watches(&mut host, "root", &Monitor::default(), &[]).unwrap(),
         Barrier::Complete
     );
 }

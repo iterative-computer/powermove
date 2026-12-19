@@ -15,14 +15,6 @@ pub enum Level {
 pub trait LogRedactor {
     fn redact(&mut self, text: &str) -> String;
 }
-#[cfg(test)]
-pub(crate) struct OmitText;
-#[cfg(test)]
-impl LogRedactor for OmitText {
-    fn redact(&mut self, _: &str) -> String {
-        "[text omitted]".into()
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Log {

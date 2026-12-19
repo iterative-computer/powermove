@@ -621,41 +621,6 @@ pub const IMPLEMENTED: &[&str] = &[
     "thread_send",
     "thread_cancel",
 ];
-/// Adapter availability is distinct from a working standalone backend.
-pub const HOST_BACKED: &[&str] = &[
-    "transcribe_media",
-    "generate_captions",
-    "thread_list",
-    "thread_read",
-    "import_media",
-    "replace_media",
-    "import_media_to_timeline",
-    "update_svg_from_file",
-    "fork_builtin_extension",
-    "stage_fork_rebase",
-    "publish_extensions",
-    "render_frames",
-    "probe_media",
-    "sample_media_frames",
-    "media_contact_sheet",
-    "media_waveform",
-    "export_video",
-    "store_search",
-    "store_extension",
-    "store_source",
-    "open_panel",
-    "get_panel_state",
-    "interact_panel",
-    "capture_panel",
-    "computer_use_panel",
-    "panel_begin",
-    "panel_build",
-    "set_panel_layout",
-    "get_workspace_state",
-    "thread_launch",
-    "thread_send",
-    "thread_cancel",
-];
 pub fn backing(name: &str) -> &'static str {
     match name {
         "start_session" | "finish_session" | "rollback_changes" => {

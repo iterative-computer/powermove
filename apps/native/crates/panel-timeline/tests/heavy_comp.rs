@@ -299,7 +299,7 @@ fn heavy_comp_timeline_work() {
     });
 
     let mut scrub = Scrub::begin(model.index.clone(), 0.).unwrap();
-    let mut planning = model.clone();
+    let planning = model.clone();
     let source = vec!["l0".into()];
     let key_ids = vec!["k0".into()];
     measure("ruler scrub", 1., |n| {
@@ -311,7 +311,17 @@ fn heavy_comp_timeline_work() {
         let start = Instant::now();
         let time = planning.split_time(4.9, 2., 0.1);
         black_box(planning.split_at("l0", time, false).unwrap());
-        black_box(planning.reorder(&source, "l200", true, time).unwrap());
+        black_box(
+            planning
+                .drop_layers(
+                    &source,
+                    "l200",
+                    pm_panel_timeline::DropMode::After,
+                    time,
+                    pm_kernel::Origin::Interface,
+                )
+                .unwrap(),
+        );
         black_box(planning.parent(&source, Some("l200".into()), time));
         black_box(planning.switch("l0", LayerSwitch::ThreeD).unwrap());
         black_box(planning.switch("l0", LayerSwitch::Locked).unwrap());
@@ -323,7 +333,6 @@ fn heavy_comp_timeline_work() {
                 .paste_keys("l0", "opacity", time, &copied[0].keys)
                 .unwrap(),
         );
-        black_box(planning.marquee(source.clone(), key_ids.clone(), true));
         timed(start)
     });
 

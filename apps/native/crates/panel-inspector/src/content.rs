@@ -3,7 +3,7 @@
 use crate::view::{number, object, text};
 use crate::{Binding, Inspector, InspectorError, PropertyId};
 use pm_kernel::commands::properties::{KeyMode, SetProperty};
-use pm_kernel::{Caller, ContentCommand, PropertyCommand, Request, TimingCommand};
+use pm_kernel::{Caller, ContentCommand, PropertyCommand, Request};
 use pm_model::{Map, Value};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -313,31 +313,6 @@ impl Inspector {
             commands.push(PropertyCommand::Set(c).into());
         }
         self.transaction(caller, commands)
-    }
-    /// The Time buttons (`retiming.ts`): one kernel step, as the menu and
-    /// the agent run it.
-    pub fn remap(
-        &mut self,
-        caller: Caller,
-        layer: &str,
-        mode: RemapMode,
-        time: f64,
-    ) -> Result<Request, InspectorError> {
-        let source = self.layer(layer)?;
-        if !["video", "precomp"].contains(&text(&source, "type")) || !time.is_finite() {
-            return Err(InspectorError::InvalidInput);
-        }
-        self.transaction(
-            caller,
-            vec![
-                TimingCommand::Retime {
-                    layer_ids: vec![layer.into()],
-                    mode,
-                    time,
-                }
-                .into(),
-            ],
-        )
     }
 }
 

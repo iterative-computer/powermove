@@ -64,11 +64,7 @@ pub mod grants {
             table().lock().unwrap().remove(&self.0);
         }
     }
-    /// A new token for `run` at `access`.
-    pub fn issue(run: &str, access: Access, project: Option<&str>) -> std::io::Result<Grant> {
-        issue_for_workspace(run, access, project, None, None, None)
-    }
-    pub(super) fn issue_for_workspace(
+    pub fn issue_for_workspace(
         run: &str,
         access: Access,
         project: Option<&str>,
@@ -138,15 +134,19 @@ pub mod grants {
         use super::*;
         #[test]
         fn panel_build_owner_expires_with_its_process_grant() {
-            let grant = issue("panel-build-owner-test", Access::Project, None).unwrap();
+            let grant =
+                issue_for_workspace("panel-build-owner-test", Access::Project, None, None, None, None)
+                    .unwrap();
             assert!(run_live("panel-build-owner-test"));
             drop(grant);
             assert!(!run_live("panel-build-owner-test"));
         }
         #[test]
         fn a_token_names_its_run_only_while_held() {
-            let grant = issue("run-a", Access::Editor, None).unwrap();
-            let other = issue("run-a", Access::Editor, None).unwrap();
+            let grant =
+                issue_for_workspace("run-a", Access::Editor, None, None, None, None).unwrap();
+            let other =
+                issue_for_workspace("run-a", Access::Editor, None, None, None, None).unwrap();
             assert_eq!(grant.token().len(), 64);
             assert_ne!(grant.token(), other.token());
             assert_eq!(
@@ -274,19 +274,6 @@ impl Environment {
             .ok()
             .flatten()
             .filter(|path| executable(path))
-    }
-    /// Whether a run can start. Being signed in is the runtime's own answer,
-    /// which a run reports in its conversation.
-    pub fn available(&self, provider: Provider) -> bool {
-        match provider {
-            Provider::Aero => self.aero.is_some(),
-            Provider::Claude => self.binary(Runtime::Claude).is_some(),
-            Provider::Chatgpt => self.binary(Runtime::Codex).is_some(),
-            Provider::Compatible => self
-                .compatible
-                .as_ref()
-                .is_some_and(|c| c.saved().is_some()),
-        }
     }
     /// The run's tool server: the running app, given the run's grant token so
     /// its tools act as that run (main's per-run tool session).

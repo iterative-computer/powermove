@@ -44,18 +44,6 @@ pub enum SelectionMode {
     Toggle,
 }
 impl Selection {
-    /// Compatibility helper for command-click; native Shift uses Extend below.
-    pub fn choose(&mut self, layer: &Layer, cue_id: &str, extend: bool) -> Option<f64> {
-        let cue = layer.cues.iter().find(|c| c.id == cue_id)?;
-        if !extend || self.layer_id.as_ref() != Some(&layer.id) {
-            self.cues.clear();
-        }
-        if !self.cues.remove(cue_id) {
-            self.cues.insert(cue_id.into());
-        }
-        self.layer_id = Some(layer.id.clone());
-        Some(layer.from + cue.start)
-    }
     /// S087: Shift extends without removing an already selected cue; Command
     /// toggles. No unspecified range anchor/geometry is invented.
     pub fn select(&mut self, layer: &Layer, id: &str, mode: SelectionMode) -> Option<f64> {
@@ -344,10 +332,10 @@ mod tests {
     fn modified_selection_toggles_and_seeks_in_composition_time() {
         let l = layer();
         let mut s = Selection::default();
-        assert_eq!(s.choose(&l, "a", false), Some(10.));
-        s.choose(&l, "b", true);
+        assert_eq!(s.select(&l, "a", SelectionMode::Replace), Some(10.));
+        s.select(&l, "b", SelectionMode::Toggle);
         assert_eq!(s.cues.len(), 2);
-        s.choose(&l, "a", true);
+        s.select(&l, "a", SelectionMode::Toggle);
         assert_eq!(s.cues, BTreeSet::from(["b".into()]));
         s.prune(&[]);
         assert!(s.cues.is_empty());
@@ -384,7 +372,7 @@ mod tests {
     fn delete_requires_only_target_selected_and_split_uses_global_time() {
         let l = layer();
         let mut s = Selection::default();
-        s.choose(&l, "b", false);
+        s.select(&l, "b", SelectionMode::Replace);
         assert_eq!(
             delete_selected(stamp(), &l, &s, &["captions".into(), "other".into()]),
             Err(EditProblem::NotSelected)

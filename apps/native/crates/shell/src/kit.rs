@@ -122,12 +122,6 @@ pub enum Button {
     /// A neutral button whose label is `danger`.
     Destructive,
 }
-/// A segment or tab: a symbol (with its accessibility label) or a title.
-#[derive(Clone, Copy, Debug)]
-pub enum Item<'a> {
-    Symbol(&'a str, &'a str),
-    Title(&'a str),
-}
 /// Reports a control (by key) hovered or left.
 type Hover = Rc<dyn Fn(u64, bool, &mut App)>;
 

@@ -1228,34 +1228,6 @@ impl TimelineModel {
             .collect()
     }
 
-    /// Semantic marquee: caller supplies intersected IDs after hit testing. Never seeks.
-    pub fn marquee(&mut self, layers: Vec<String>, keys: Vec<String>, additive: bool) -> Vec<Call> {
-        self.key_selection_active = !keys.is_empty();
-        let mut selected_keys = if additive {
-            self.selection.keys().to_vec()
-        } else {
-            Vec::new()
-        };
-        for key in unique_ids(keys) {
-            if additive && selected_keys.contains(&key) {
-                selected_keys.retain(|id| id != &key);
-            } else if !selected_keys.contains(&key) {
-                selected_keys.push(key);
-            }
-        }
-        vec![
-            SelectionCall::Batch(vec![
-                SelectionCall::Layers {
-                    ids: layers,
-                    add: additive,
-                },
-                SelectionCall::Keys(selected_keys),
-            ])
-            .user()
-            .into(),
-        ]
-    }
-
     pub fn property_visible(&self, layer: &str, channel: &Channel) -> bool {
         if channel.vector_path() && channel.keys.is_empty() {
             return false;

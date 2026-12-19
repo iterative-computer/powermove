@@ -120,9 +120,6 @@ impl Look {
         look.with_scoped(surface("dark"), surface("light"))
             .map_err(|e| e.0)
     }
-    pub fn recipes(&self) -> &Arc<Recipes> {
-        &self.recipes
-    }
     /// Tokens for `scheme` with the patch applied, before scoped values and
     /// recipes.
     fn base(&self, scheme: Scheme, accessibility: Accessibility) -> Tokens {

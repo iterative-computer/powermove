@@ -14,68 +14,6 @@ use pm_kernel::{
 use pm_model::{Map, Value};
 use std::collections::HashSet;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TimeViewport {
-    pub start: f64,
-    pub end: f64,
-    pub first_row: usize,
-}
-impl TimeViewport {
-    pub fn new(start: f64, end: f64) -> Result<Self, ModelError> {
-        finite(start)?;
-        finite(end)?;
-        if end <= start {
-            return Err(ModelError::InvalidNumber);
-        }
-        Ok(Self {
-            start,
-            end,
-            first_row: 0,
-        })
-    }
-    pub fn pan(&mut self, delta: f64, minimum: f64) -> Result<(), ModelError> {
-        finite(delta)?;
-        finite(minimum)?;
-        let width = self.end - self.start;
-        self.start = (self.start + delta).max(minimum);
-        self.end = self.start + width;
-        Ok(())
-    }
-    /// No zoom limits or physical sizes: the Opus view supplies its legal range.
-    pub fn zoom(&mut self, anchor: f64, factor: f64, minimum: f64) -> Result<(), ModelError> {
-        finite(anchor)?;
-        finite(factor)?;
-        finite(minimum)?;
-        if factor <= 0. {
-            return Err(ModelError::InvalidNumber);
-        }
-        let start = anchor + (self.start - anchor) / factor;
-        let end = anchor + (self.end - anchor) / factor;
-        if !start.is_finite() || !end.is_finite() || end <= start {
-            return Err(ModelError::InvalidNumber);
-        }
-        let shift = (minimum - start).max(0.);
-        self.start = start + shift;
-        self.end = end + shift;
-        Ok(())
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompositionTab {
-    pub id: String,
-    pub active: bool,
-    pub closable: bool,
-}
-pub fn composition_tabs(ids: &[String], active: &str) -> Vec<CompositionTab> {
-    ids.iter()
-        .map(|id| CompositionTab {
-            id: id.clone(),
-            active: id == active,
-            closable: ids.len() > 1,
-        })
-        .collect()
-}
-
 impl TimelineModel {
     /// Expands key ids for Graph Editor edits: links `scale.*` axes whenever
     /// Scale is not explicitly unlinked, and links `position.*` axes whenever
@@ -1084,27 +1022,6 @@ impl TimelineModel {
             ..Default::default()
         })
     }
-    /// Reorder is addressed by destination ID; resolve index in this revision and
-    /// fence the transaction. Group pose/cycle and lock validation stays in kernel.
-    pub fn reorder(
-        &self,
-        ids: &[String],
-        target: &str,
-        after: bool,
-        time: f64,
-    ) -> Result<Plan, ModelError> {
-        self.drop_layers(
-            ids,
-            target,
-            if after {
-                DropMode::After
-            } else {
-                DropMode::Before
-            },
-            time,
-            pm_kernel::Origin::Interface,
-        )
-    }
     pub fn import_drop(
         &self,
         time: f64,
@@ -1203,99 +1120,6 @@ impl TimelineModel {
             }
         }
         Ok(Plan::edit(commands, self.index.revision))
-    }
-}
-
-/// Pure text-animator drag arithmetic, text-stagger.ts:103–113.
-#[derive(Clone, Copy, Debug)]
-pub struct TextStagger {
-    pub delay: f64,
-    pub duration: f64,
-    pub stagger: f64,
-    pub cascade: f64,
-}
-impl TextStagger {
-    pub fn commands(
-        self,
-        layer: &str,
-        animator: &str,
-        stretch: bool,
-        delta: f64,
-        fps: f64,
-        time: f64,
-    ) -> Result<Vec<Command>, ModelError> {
-        for v in [
-            self.delay,
-            self.duration,
-            self.stagger,
-            self.cascade,
-            delta,
-            fps,
-            time,
-        ] {
-            finite(v)?;
-        }
-        if fps <= 0. {
-            return Err(ModelError::InvalidNumber);
-        }
-        let values = if !stretch {
-            vec![("delay", frame(self.delay + delta, fps))]
-        } else {
-            let span = self.duration + self.cascade;
-            if span <= 0. {
-                vec![("duration", frame(delta, fps).max(0.))]
-            } else {
-                let scale = frame(span + delta, fps).max(1. / fps) / span;
-                vec![
-                    (
-                        "duration",
-                        (self.duration * scale * 1e3 + 0.5).floor() / 1e3,
-                    ),
-                    ("stagger", (self.stagger * scale * 1e3 + 0.5).floor() / 1e3),
-                ]
-            }
-        };
-        Ok(values
-            .into_iter()
-            .map(|(key, value)| {
-                let mut set = SetProperty::new(layer, format!("ta.{animator}.{key}"), value, time);
-                set.preserve_hand_edits = false;
-                PropertyCommand::Set(set).into()
-            })
-            .collect())
-    }
-}
-
-/// Independent cue selection, caption-track.ts:157–171. Modifier clicks toggle
-/// cue membership without starting a drag; choosing a layer clears cue selection.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CueSelection {
-    pub layer: Option<String>,
-    pub ids: Vec<String>,
-}
-impl CueSelection {
-    pub fn click(&mut self, layer: &str, id: &str, additive: bool) -> bool {
-        if self.layer.as_deref() != Some(layer) {
-            self.ids.clear();
-            self.layer = Some(layer.into());
-        }
-        let selected = self.ids.iter().any(|i| i == id);
-        if additive {
-            if selected {
-                self.ids.retain(|i| i != id);
-            } else {
-                self.ids.push(id.into());
-            }
-            false
-        } else {
-            if !selected {
-                self.ids = vec![id.into()];
-            }
-            true
-        }
-    }
-    pub fn clear(&mut self) {
-        *self = Self::default();
     }
 }
 

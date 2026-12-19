@@ -1,19 +1,7 @@
 //! Follow-up assertions for Opus specs merged at ce36cb6fc.
 use super::*;
-use crate::surface_backing::{authorization::*, copy, generated::*, projects::*};
+use crate::surface_backing::{authorization::*, copy, generated::*};
 
-#[test]
-fn notes_focused_external_change_follow_spec() {
-    let s = session(1);
-    let mut n = Notes::default();
-    n.attach(s.clone(), "a".into());
-    n.focus(&s, true).unwrap();
-    n.input(&s, "local".into(), 0).unwrap();
-    n.observe(&s, "remote".into()).unwrap();
-    let w = n.flush(&s, 0, true).unwrap().unwrap();
-    assert_eq!(w.expected, "remote");
-    assert_eq!(w.text, "local");
-}
 #[test]
 fn numeric_generated_edits_clamp_but_imported_control_is_unchanged() {
     let c = json!({"type":"number","label":"Amount","min":0,"max":1,"def":4,"unknown":5});
@@ -72,7 +60,6 @@ fn notification_permission_asks_on_first_sent_run_and_provisional_is_allowed() {
         Delivery::Sent
     );
     assert_eq!(notice.identifier(), "t");
-    assert_eq!(notice.sound(), "Little Victory (Deep)");
 }
 #[test]
 fn question_and_completion_in_same_run_are_distinct_thread_replacements() {

@@ -1330,13 +1330,6 @@ impl ExtensionHost {
             .inbox
             .send(Input::Menu(String::new(), Value::Array(pairs), key));
     }
-    /// Contributions for one open menu. A `key` keeps the reply tied to it.
-    #[cfg(test)]
-    fn gather_menu(&self, location: &str, context: Value, key: u64) {
-        let _ = self
-            .inbox
-            .send(Input::Menu(location.to_owned(), context, key));
-    }
     /// Admitted batches of generation `view` for `AdmittedDomBatch::present`,
     /// oldest first. Keep the front of a failed presentation and return the rest.
     pub fn take_batches(&self, view: u64) -> VecDeque<AdmittedDomBatch> {
@@ -3454,7 +3447,7 @@ mod tests {
         named("menu");
         fixture
             .host
-            .gather_menu("panel:context", json!({"panelId":"first"}), 7);
+            .gather_menus(vec![json!(["panel:context", {"panelId":"first"}])], 7);
         let gathered = request("gathered");
         assert_eq!(gathered["key"], 7);
         assert_eq!(gathered["items"][0]["label"], "For first");

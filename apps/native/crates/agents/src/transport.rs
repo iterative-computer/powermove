@@ -3,7 +3,7 @@
 //! cannot prevent cancellation, timeouts, or process-group termination.
 use crate::{
     Effects, Event, claude, codex, codex_exec,
-    delivery::{self, Delivery, Surface},
+    delivery::Surface,
     protocol::Lines,
 };
 use serde_json::Value;
@@ -241,11 +241,6 @@ impl Handle {
                 TrySendError::Full(queued) => TrySendError::Full(queued.action),
                 TrySendError::Disconnected(queued) => TrySendError::Disconnected(queued.action),
             })
-    }
-    /// Consume the same mailbox as `try_event`, preserving inspection events as
-    /// typed observations instead of provider callbacks. Choose one drain API.
-    pub fn try_delivery(&self) -> Result<Delivery, mpsc::TryRecvError> {
-        self.try_event().map(|e| delivery::event(self.surface, e))
     }
     pub fn try_event(&self) -> Result<Event, mpsc::TryRecvError> {
         if let Some(event) = self.pending_events.borrow_mut().pop_front() {
@@ -662,30 +657,26 @@ fn apply(
     events: &mut Outbox,
     closing: &mut Option<Instant>,
 ) -> io::Result<()> {
-    for delivery in delivery::ordered(surface, e) {
-        match delivery {
-            Delivery::Wire(v) => {
-                let mut bytes = serde_json::to_vec(&v)?;
-                if bytes.len() > 32 * 1024 * 1024 {
-                    return Err(crate::error("Agent request exceeds 32 MiB"));
-                }
-                bytes.push(b'\n');
-                tx.try_send(Some(bytes))
-                    .map_err(|_| crate::error("Agent runtime is not draining its input"))?;
-            }
-            Delivery::Callback(event) | Delivery::Inspection(event) => {
-                events.push(event)?;
-            }
-            Delivery::CloseStdin => {
-                // Exec already received EOF at startup. Closing its writer a
-                // second time would report an accepted Stop as rejected.
-                if surface != Surface::CodexExec {
-                    tx.try_send(None)
-                        .map_err(|_| crate::error("Agent runtime is not draining its input"))?;
-                }
-                *closing = Some(Instant::now() + EXIT_GRACE);
-            }
+    for v in e.outgoing {
+        let mut bytes = serde_json::to_vec(&v)?;
+        if bytes.len() > 32 * 1024 * 1024 {
+            return Err(crate::error("Agent request exceeds 32 MiB"));
         }
+        bytes.push(b'\n');
+        tx.try_send(Some(bytes))
+            .map_err(|_| crate::error("Agent runtime is not draining its input"))?;
+    }
+    for event in e.events {
+        events.push(event)?;
+    }
+    if e.close_stdin {
+        // Exec already received EOF at startup. Closing its writer a
+        // second time would report an accepted Stop as rejected.
+        if surface != Surface::CodexExec {
+            tx.try_send(None)
+                .map_err(|_| crate::error("Agent runtime is not draining its input"))?;
+        }
+        *closing = Some(Instant::now() + EXIT_GRACE);
     }
     Ok(())
 }

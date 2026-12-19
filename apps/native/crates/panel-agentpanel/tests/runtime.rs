@@ -192,7 +192,7 @@ fn real_pipe_question_answer_background_stream_and_reopen_preserve_receipts() {
     panel
         .choose_answer("t", "question", "question-0", "Soft")
         .unwrap();
-    let answer = panel.answer("t", "question", false).unwrap();
+    let answer = panel.answer_at("t", "question", false, 0).unwrap();
     runs.dispatch(&mut panel, &mut store, &answer, 100).unwrap();
     drain(&mut runs, &mut panel, &mut store, |p| {
         p.session("t").unwrap().run.is_none()
@@ -590,7 +590,7 @@ fn failed_action_ack_publication_holds_stream_until_exact_retry() {
     panel
         .choose_answer("t", "question", "question-0", "Soft")
         .unwrap();
-    let answer = panel.answer("t", "question", false).unwrap();
+    let answer = panel.answer_at("t", "question", false, 0).unwrap();
     runs.dispatch(&mut panel, &mut store, &answer, 100).unwrap();
     let before = panel.raw_archive().clone();
     store.fail = true;
@@ -612,72 +612,6 @@ fn failed_action_ack_publication_holds_stream_until_exact_retry() {
         panel.raw_archive()["threads"][0]["lastRunStatus"],
         "completed"
     );
-}
-
-#[test]
-fn real_provider_pipes_publish_through_single_kernel_writer_and_reopen() {
-    use pm_kernel::{KernelActor, KernelConfig, persistence::DiskFormat, session::ShellCall};
-    use pm_panel_agentpanel::store::KernelStore;
-    let temp = Temp::new();
-    let profile = temp.0.join("profile");
-    std::fs::create_dir(&profile).unwrap();
-    let open = || {
-        let actor = KernelActor::spawn(KernelConfig::default());
-        actor
-            .handle()
-            .shell(ShellCall::AttachLibrary {
-                profile: profile.clone(),
-                format: DiskFormat::V1_2,
-                electron_profile: None,
-            })
-            .wait()
-            .unwrap()
-            .unwrap();
-        actor
-    };
-    let actor = open();
-    let mut store = KernelStore::bind(actor.handle()).unwrap();
-    let mut panel = Panel::load(&mut store, "p", "t", 0).unwrap();
-    panel
-        .draft_mut("t")
-        .unwrap()
-        .insert_text("Original brief", 1, false);
-    let effect = panel.submit("t", "run", "request", 10).unwrap();
-    let mut runs = ProviderRuns::default();
-    runs.start(&mut panel, &mut store, &effect, 10, || {
-        Ok(peer(&temp, "claude"))
-    })
-    .unwrap();
-    drain(&mut runs, &mut panel, &mut store, |p| {
-        p.session("t").unwrap().question("question").is_some()
-    });
-    panel
-        .choose_answer("t", "question", "question-0", "Soft")
-        .unwrap();
-    let answer = panel.answer("t", "question", false).unwrap();
-    runs.dispatch(&mut panel, &mut store, &answer, 100).unwrap();
-    drain(&mut runs, &mut panel, &mut store, |p| {
-        p.session("t").unwrap().run.is_none()
-    });
-    let end = Instant::now() + Duration::from_secs(5);
-    while !runs.is_empty() {
-        assert!(Instant::now() < end);
-        runs.poll(&mut panel, &mut store, 120, 256).unwrap();
-        thread::sleep(Duration::from_millis(2));
-    }
-    let archive = panel.raw_archive().clone();
-    drop(runs);
-    drop(store);
-    actor.shutdown();
-    let actor = open();
-    let mut store = KernelStore::bind(actor.handle()).unwrap();
-    assert_eq!(
-        Panel::load(&mut store, "p", "blank", 200)
-            .unwrap()
-            .raw_archive(),
-        &archive
-    );
-    actor.shutdown();
 }
 
 #[test]
@@ -2422,7 +2356,7 @@ fn composer_direction_on_nonlive_codex_queues_until_a_new_turn_without_a_second_
         session.conversation.get(message).unwrap().value["delivery"],
         "queued"
     );
-    assert!(panel.queued_thread(|_| true).is_none());
+    assert!(panel.queued_thread_with(|_| true).is_none());
     panel
         .receive(
             "t",
@@ -2607,7 +2541,7 @@ fn queue_keeps_order_edits_in_place_removes_and_drains_in_order() {
             15,
         )
         .unwrap();
-    assert!(panel.queued_thread(|_| true).is_none());
+    assert!(panel.queued_thread_with(|_| true).is_none());
     // Return in the composer saves the edit in place, not a new message.
     panel
         .draft_mut("t")
@@ -2627,7 +2561,7 @@ fn queue_keeps_order_edits_in_place_removes_and_drains_in_order() {
             (c.clone(), "Third".into())
         ]
     );
-    assert_eq!(panel.queued_thread(|_| true).as_deref(), Some("t"));
+    assert_eq!(panel.queued_thread_with(|_| true).as_deref(), Some("t"));
     // Remove takes it back from the conversation too.
     act(&mut panel, json!({"type":"queueRemove","id":a}), 17).unwrap();
     assert!(panel.session("t").unwrap().conversation.get(&a).is_none());

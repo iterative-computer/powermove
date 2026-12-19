@@ -244,8 +244,7 @@ fn checked_delivery_distinguishes_mailbox_admission_from_held_question_acceptanc
 }
 
 #[test]
-fn typed_process_drain_preserves_lifecycle_separately_from_provider_callbacks() {
-    use pm_agents::delivery::Delivery;
+fn process_drain_delivers_lifecycle_and_provider_events() {
     let temp = Temp::new();
     let handle = transport::spawn(
         spec(&temp, "codex-happy"),
@@ -257,20 +256,20 @@ fn typed_process_drain_preserves_lifecycle_separately_from_provider_callbacks() 
     let (mut ready, mut session, mut stopped, mut completed, mut traces) =
         (false, false, false, 0, 0);
     while Instant::now() < deadline {
-        match handle.try_delivery() {
-            Ok(Delivery::Inspection(Event::Ready)) => ready = true,
-            Ok(Delivery::Inspection(Event::Session { .. })) => session = true,
-            Ok(Delivery::Inspection(Event::Stopped(_))) => {
+        match handle.try_event() {
+            Ok(Event::Ready) => ready = true,
+            Ok(Event::Session { .. }) => session = true,
+            Ok(Event::Stopped(_)) => {
                 stopped = true;
                 break;
             }
-            Ok(Delivery::Callback(Event::Completed {
+            Ok(Event::Completed {
                 result: RunResult::Success { .. },
                 ..
-            })) => completed += 1,
-            Ok(Delivery::Callback(Event::Trace { .. })) => traces += 1,
-            Ok(Delivery::Callback(Event::Progress { .. })) => {}
-            Ok(other) => panic!("unexpected delivery {other:?}"),
+            }) => completed += 1,
+            Ok(Event::Trace { .. }) => traces += 1,
+            Ok(Event::Progress { .. }) => {}
+            Ok(other) => panic!("unexpected event {other:?}"),
             Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(2)),
             Err(TryRecvError::Disconnected) => break,
         }

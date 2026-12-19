@@ -52,14 +52,6 @@ enum Unit {
     Char(char),
     File(Attachment),
 }
-impl Unit {
-    fn width(&self) -> usize {
-        match self {
-            Self::Char(c) => c.len_utf16(),
-            Self::File(_) => 1,
-        }
-    }
-}
 #[derive(Clone, Debug, PartialEq)]
 struct State {
     units: Vec<Unit>,
@@ -261,10 +253,6 @@ impl Draft {
     pub fn attachment(&self, id: &str) -> Option<&Attachment> {
         self.attachments().find(|f| f.id() == id)
     }
-    pub fn selection(&self) -> Range<usize> {
-        let pos = |n: usize| self.state.units[..n].iter().map(Unit::width).sum();
-        pos(self.state.selection.start)..pos(self.state.selection.end)
-    }
     /// The selection in `text()` coordinates, where attachments take no room
     /// (the native composer shows text only; attachments sit above it).
     pub fn text_selection(&self) -> Range<usize> {
@@ -305,31 +293,6 @@ impl Draft {
             }
         };
         self.state.selection = unit(range.start)?..unit(range.end)?;
-        self.disarm();
-        Ok(())
-    }
-    fn index(&self, offset: usize) -> Result<usize> {
-        let mut at = 0;
-        for (i, u) in self.state.units.iter().enumerate() {
-            if at == offset {
-                return Ok(i);
-            }
-            at += u.width();
-            if at > offset {
-                return Err(Error::Invalid("split surrogate"));
-            }
-        }
-        if at == offset {
-            Ok(self.state.units.len())
-        } else {
-            Err(Error::Invalid("caret offset"))
-        }
-    }
-    pub fn select(&mut self, range: Range<usize>) -> Result<()> {
-        if range.start > range.end {
-            return Err(Error::Invalid("selection order"));
-        }
-        self.state.selection = self.index(range.start)?..self.index(range.end)?;
         self.disarm();
         Ok(())
     }

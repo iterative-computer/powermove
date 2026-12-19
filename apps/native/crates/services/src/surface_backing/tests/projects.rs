@@ -53,18 +53,6 @@ fn notes_edit_while_inflight_cannot_be_acknowledged_as_saved() {
     assert_eq!(second.text, "c");
 }
 #[test]
-fn focused_notes_reject_external_replacement_and_clean_unfocused_notes_refresh() {
-    let mut notes = Notes::default();
-    let s = session(1);
-    notes.attach(s.clone(), "a".into());
-    notes.focus(&s, true).unwrap();
-    notes.observe(&s, "b".into()).unwrap();
-    assert_eq!(notes.draft(&s).unwrap().text, "a");
-    notes.focus(&s, false).unwrap();
-    notes.observe(&s, "b".into()).unwrap();
-    assert_eq!(notes.draft(&s).unwrap().text, "b");
-}
-#[test]
 fn reopened_project_is_distinct_from_pending_old_notes() {
     let mut notes = Notes::default();
     let old = session(1);

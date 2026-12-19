@@ -58,16 +58,6 @@ impl<T: Send + 'static> ServiceWorker<T> {
 }
 
 impl<T> Pending<T> {
-    pub fn try_take(&self) -> Result<Option<T>> {
-        match self.receiver.try_recv() {
-            Ok(value) => value.map(Some),
-            Err(mpsc::TryRecvError::Empty) => Ok(None),
-            Err(mpsc::TryRecvError::Disconnected) => Err(ServiceError::message(
-                ServiceErrorCode::Unavailable,
-                "service worker stopped before replying",
-            )),
-        }
-    }
     /// Waits on the caller's thread for the worker reply without polling.
     pub fn wait(self) -> Result<T> {
         match self.receiver.recv() {

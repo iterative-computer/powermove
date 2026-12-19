@@ -1,7 +1,7 @@
 use pm_kernel::commands::keyframes::{EaseSide, Interpolation};
 use pm_kernel::{
     Call, Caller, Command, DocumentStore, HistoryCall, KernelActor, KernelConfig, KeyframeCommand,
-    OpenSource, Origin, PropertyCommand, Reply, Request, SelectionCall, WriteBody,
+    OpenSource, Origin, Reply, Request, SelectionCall, WriteBody,
 };
 use pm_model::{Value, json::parse};
 use pm_panel_timeline::snap::{Anchor, DirectionalSnap, Edge, Lock, Target};
@@ -386,21 +386,6 @@ fn strip_click_preserves_graph_focus() {
         block_on(c.call(call)).unwrap();
     }
     assert_eq!(c.model.graph_focus, Some(("a".into(), "opacity".into())));
-}
-#[test]
-fn marquee_does_not_seek_and_preserves_additive_keys() {
-    let (_a, mut c) = client();
-    select(&mut c, &["a"]);
-    select_keys(&mut c, &["a0"]);
-    let calls = c.model.marquee(strings(&["b"]), strings(&["b0"]), true);
-    run(
-        &mut c,
-        Plan {
-            calls,
-            ..Default::default()
-        },
-    );
-    assert_eq!(c.model.selection.keys(), strings(&["a0", "b0"]));
 }
 #[test]
 fn group_disclosure_opens_group_properties() {
@@ -1648,33 +1633,6 @@ fn stopwatch_is_undoable() {
     );
 }
 #[test]
-fn viewport_pan_zoom_and_negative_time_have_no_visual_constants() {
-    let mut v = TimeViewport::new(0., 10.).unwrap();
-    v.pan(-5., -2.).unwrap();
-    assert_eq!((v.start, v.end), (-2., 8.));
-    v.zoom(3., 2., -2.).unwrap();
-    assert_eq!((v.start, v.end), (0.5, 5.5));
-    assert!(v.zoom(0., 0., 0.).is_err());
-}
-#[test]
-fn composition_tab_close_predicate_and_keyboard_open_are_host_semantics() {
-    let tabs = composition_tabs(&strings(&["C", "Other"]), "C");
-    assert!(tabs[0].active);
-    assert!(tabs.iter().all(|t| t.closable));
-    assert!(!composition_tabs(&strings(&["C"]), "C")[0].closable);
-}
-#[test]
-fn cue_modifiers_toggle_without_starting_drag() {
-    let mut s = CueSelection::default();
-    assert!(s.click("caption", "one", false));
-    assert!(!s.click("caption", "two", true));
-    assert_eq!(s.ids, strings(&["one", "two"]));
-    assert!(!s.click("caption", "one", true));
-    assert_eq!(s.ids, strings(&["two"]));
-    s.clear();
-    assert_eq!(s, CueSelection::default());
-}
-#[test]
 fn caption_moves_reach_the_kernel_and_undo_retains_cues() {
     let mut v = fixture();
     layer_mut(&mut v, 2).insert("type", Value::from("captions"));
@@ -1736,24 +1694,6 @@ fn import_drop_is_id_addressed_and_option_requests_folder() {
         }
     );
     assert!(m.import_drop(1., Some("gone".into()), false).is_err());
-}
-#[test]
-fn text_stagger_body_and_stretch_use_existing_timing_channels() {
-    let band = TextStagger {
-        delay: 0.,
-        duration: 1.,
-        stagger: 0.2,
-        cascade: 1.,
-    };
-    let body = band.commands("a", "TA", false, 1.01, 30., 0.).unwrap();
-    assert!(
-        matches!(&body[0],Command::Property(PropertyCommand::Set(s)) if s.channel=="ta.TA.delay" && s.value==Value::Number(1.))
-    );
-    let end = band.commands("a", "TA", true, 2., 30., 0.).unwrap();
-    assert_eq!(end.len(), 2);
-    assert!(
-        matches!(&end[0],Command::Property(PropertyCommand::Set(s)) if s.value==Value::Number(2.))
-    );
 }
 #[test]
 fn quick_offset_keys_preserves_subframe_total() {
@@ -2246,7 +2186,7 @@ fn reorder_moves_a_selected_block_before_and_after_by_target_id() {
     let (_a, mut c) = client();
     let p = c
         .model
-        .reorder(&strings(&["a", "b"]), "c", true, 0.)
+        .drop_layers(&strings(&["a", "b"]), "c", DropMode::After, 0., Origin::Interface)
         .unwrap();
     run(&mut c, p);
     assert_eq!(
@@ -2261,7 +2201,7 @@ fn reorder_moves_a_selected_block_before_and_after_by_target_id() {
     undo(&mut c);
     let p = c
         .model
-        .reorder(&strings(&["c", "b"]), "a", false, 0.)
+        .drop_layers(&strings(&["c", "b"]), "a", DropMode::Before, 0., Origin::Interface)
         .unwrap();
     run(&mut c, p);
     assert_eq!(
@@ -2310,8 +2250,8 @@ fn reorder_rejects_self_group_cycles_and_locked_destination() {
     layer_mut(&mut v, 1).insert("group", Value::from("a"));
     layer_mut(&mut v, 2).insert("lock", Value::Bool(true));
     let m = model(v);
-    assert!(m.reorder(&strings(&["a"]), "b", false, 0.).is_err());
-    assert!(m.reorder(&strings(&["a"]), "c", false, 0.).is_err());
+    assert!(m.drop_layers(&strings(&["a"]), "b", DropMode::Before, 0., Origin::Interface).is_err());
+    assert!(m.drop_layers(&strings(&["a"]), "c", DropMode::Before, 0., Origin::Interface).is_err());
 }
 #[test]
 fn track_move_commits_preferences_stack_and_timing_in_one_undo_step() {
@@ -2362,7 +2302,10 @@ fn preplanned_operation_batch_cannot_cross_caller_origin() {
 #[test]
 fn preplanned_operations_are_bound_to_document_identity() {
     let (_a, mut c) = client();
-    let p = c.model.reorder(&strings(&["c"]), "a", false, 0.).unwrap();
+    let p = c
+        .model
+        .drop_layers(&strings(&["c"]), "a", DropMode::Before, 0., Origin::Interface)
+        .unwrap();
     block_on(c.kernel.close("P")).unwrap();
     block_on(c.kernel.open("P", OpenSource::Untitled(fixture())))
         .unwrap()

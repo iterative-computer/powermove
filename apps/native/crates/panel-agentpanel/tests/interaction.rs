@@ -2,7 +2,7 @@
 use pm_agents::persistence::Store;
 use pm_panel_agentpanel::{
     Error,
-    input::{Catalog, Intent, Key, slash_choices},
+    input::{Catalog, Intent, Key, slash_choices_for},
     interaction::Submission,
     model::{EffectKind, Panel},
 };
@@ -228,9 +228,10 @@ fn frozen_slash_oracle_matches_78_source_executions() {
     assert_eq!(cases.len(), 78);
     for case in cases {
         let phase = case["legacyPhase"].as_str().unwrap();
-        let actual = slash_choices(
+        let actual = slash_choices_for(
             case["draft"].as_str().unwrap(),
             &catalog,
+            "",
             phase == "working",
             case["blocked"] == true || phase == "applying",
         )

@@ -1,6 +1,6 @@
 //! S070–S072/S083–S086. Sources: v1.2.0 main/cloud/auth.ts,
 //! shared/compatible-provider.ts, renderer/cloud/SignInSheet.svelte.
-use super::{Flight, Ticket};
+use super::Ticket;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -23,7 +23,6 @@ impl std::fmt::Debug for Secret {
 }
 
 pub const BROWSER_EXPIRY_MS: u64 = 600_000;
-pub const RESEND_AFTER_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
@@ -191,98 +190,11 @@ impl BrowserAuth {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SignInStep {
-    Start,
-    Browser,
-    Code,
-    Handle,
-    Complete,
-    Closed,
-}
-#[derive(Debug)]
-pub struct SignIn {
-    pub step: SignInStep,
-    pub error_code: Option<String>,
-    resend_at: u64,
-    flight: Flight,
-}
-impl SignIn {
-    pub fn new(account: Option<&Account>) -> Self {
-        Self {
-            step: match account {
-                Some(a) if a.handle.is_none() => SignInStep::Handle,
-                Some(_) => SignInStep::Complete,
-                None => SignInStep::Start,
-            },
-            error_code: None,
-            resend_at: 0,
-            flight: Flight::default(),
-        }
-    }
-    pub fn begin(&mut self, step: SignInStep) -> Option<Ticket> {
-        if matches!(self.step, SignInStep::Closed | SignInStep::Complete)
-            || self.flight.current().is_some()
-        {
-            return None;
-        }
-        if step == SignInStep::Browser {
-            self.step = step;
-        }
-        self.error_code = None;
-        Some(self.flight.start())
-    }
-    pub fn sent(&mut self, ticket: Ticket, now: u64, result: Result<(), String>) -> bool {
-        if !self.flight.finish(ticket) {
-            return false;
-        }
-        match result {
-            Ok(()) => {
-                self.step = SignInStep::Code;
-                self.resend_at = now.saturating_add(RESEND_AFTER_MS);
-            }
-            Err(code) => self.error_code = Some(code),
-        }
-        true
-    }
-    #[cfg(test)]
-    fn resend_ready(&self, now: u64) -> bool {
-        self.step == SignInStep::Code && now >= self.resend_at && self.flight.current().is_none()
-    }
-    pub fn arrived(&mut self, ticket: Ticket, account: Result<Account, String>) -> bool {
-        if !self.flight.finish(ticket) {
-            return false;
-        }
-        match account {
-            Ok(a) => {
-                self.step = if a.handle.is_some() {
-                    SignInStep::Complete
-                } else {
-                    SignInStep::Handle
-                }
-            }
-            Err(code) => self.error_code = Some(code),
-        }
-        true
-    }
-    pub fn back(&mut self) {
-        self.flight.cancel();
-        self.step = SignInStep::Start;
-        self.error_code = None;
-    }
-    pub fn close(&mut self) {
-        self.flight.cancel();
-        self.step = SignInStep::Closed;
-    }
-}
 pub fn valid_handle(s: &str) -> bool {
     (2..=39).contains(&s.len())
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-pub fn otp(raw: &str) -> String {
-    raw.chars().filter(char::is_ascii_digit).take(6).collect()
 }
 
 /// A runtime session payload, accessible only to the worker credential adapter.
@@ -418,6 +330,7 @@ impl CloudWork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ticket::Flight;
     fn auth() -> (BrowserAuth, Url) {
         let mut auth = BrowserAuth::default();
         let url = auth
@@ -498,37 +411,20 @@ mod tests {
         assert!(!a.has_pending());
     }
     #[test]
-    fn sheet_cooldown_resume_and_stale_results() {
-        let mut s = SignIn::new(None);
-        let t = s.begin(SignInStep::Code).unwrap();
-        assert!(s.begin(SignInStep::Code).is_none());
-        assert!(s.sent(t, 10, Ok(())));
-        assert!(!s.resend_ready(30_009));
-        assert!(s.resend_ready(30_010));
-        let t = s.begin(SignInStep::Handle).unwrap();
-        s.back();
-        assert!(!s.arrived(t, Err("offline".into())));
-        let a = Account {
-            email: "test@example.com".into(),
-            handle: None,
-            image: None,
-            remember_installs: false,
-        };
-        assert_eq!(SignIn::new(Some(&a)).step, SignInStep::Handle);
-        assert_eq!(a.identity(), "test");
-        let t = s.begin(SignInStep::Code).unwrap();
-        s.close();
-        assert!(!s.sent(t, 0, Ok(())));
-    }
-    #[test]
-    fn handle_and_code_follow_tag_grammar() {
+    fn handle_and_identity_follow_tag_grammar() {
         for s in ["ab", "a-", "12"] {
             assert!(valid_handle(s));
         }
         for s in ["a", "Ab", "-ab", "a_b", "éx"] {
             assert!(!valid_handle(s));
         }
-        assert_eq!(otp("x1 23-4567９"), "123456");
+        let a = Account {
+            email: "test@example.com".into(),
+            handle: None,
+            image: None,
+            remember_installs: false,
+        };
+        assert_eq!(a.identity(), "test");
     }
     #[derive(Default)]
     struct Host {

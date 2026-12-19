@@ -575,22 +575,11 @@ pub fn boundary(pcm: &[f32], rate: f64, at: f64, reach: f64) -> Option<Boundary>
 /// Spectral change this large (dB, the shape's RMS difference across the
 /// boundary) is a place the sound turns from one word to the next.
 pub const SPECTRAL_MIN_DB: f64 = 3.;
-/// Where the spectrum's shape changes most between `lo` and `hi` s (w247:
-/// "uh, most" and "Like I'm" over street noise had no dip and no hiss, so
-/// [`boundary`] found nothing and the held filler had no option): the mean
-/// shape of the 30 ms before each point against the 30 ms after it, the
-/// level left out (the room's noise moves it). None when no point changes
-/// by [`SPECTRAL_MIN_DB`]. `pcm` starts at second 0.
-#[cfg(test)]
-fn spectral_boundary(pcm: &[f32], rate: f64, lo: f64, hi: f64) -> Option<Boundary> {
-    spectral_turns(pcm, rate, lo, hi, 1).into_iter().next()
-}
-/// The places between `lo` and `hi` s where the spectrum's shape turns, as
-/// [`spectral_boundary`] reads them: up to `n` turns of at least
-/// [`SPECTRAL_MIN_DB`], at least [`TURN_APART`] s apart, strongest first
-/// (w247: in "Like I'm" the strongest turn was into the /k/ of "like", so a
-/// cut there left the /k/ playing; the turn out of it, into "I'm", was the
-/// next strongest).
+/// The places between `lo` and `hi` s where the spectrum's shape turns:
+/// up to `n` turns of at least [`SPECTRAL_MIN_DB`], at least [`TURN_APART`] s
+/// apart, strongest first (w247: in "Like I'm" the strongest turn was into the
+/// /k/ of "like", so a cut there left the /k/ playing; the turn out of it, into
+/// "I'm", was the next strongest).
 pub fn spectral_turns(pcm: &[f32], rate: f64, lo: f64, hi: f64, n: usize) -> Vec<Boundary> {
     let fr = frames(pcm, rate, lo - 0.035, hi + 0.035);
     if fr.len() < 6 {
@@ -730,13 +719,16 @@ mod tests {
         voice(&mut pcm, 0.2, 0.505, 120., AH, AH, 0.2);
         voice(&mut pcm, 0.495, 0.8, 120., EE, EE, 0.2);
         assert_eq!(boundary(&pcm, RATE, 0.5, 0.06).map(|b| b.by), None, "no dip, no hiss: the old boundary finds nothing");
-        let b = spectral_boundary(&pcm, RATE, 0.4, 0.6).expect("a boundary by spectrum");
+        let b = spectral_turns(&pcm, RATE, 0.4, 0.6, 1)
+            .into_iter()
+            .next()
+            .expect("a boundary by spectrum");
         assert_eq!(b.by, "spectrum");
         assert!((b.at - 0.5).abs() <= 0.02, "{b:?}");
         let mut flat = room(1.2);
         hiss(&mut flat, 0., 1.2, 0.03);
         voice(&mut flat, 0.2, 0.8, 120., UH, UH, 0.2);
-        assert_eq!(spectral_boundary(&flat, RATE, 0.4, 0.6), None);
+        assert_eq!(spectral_turns(&flat, RATE, 0.4, 0.6, 1).into_iter().next(), None);
         // A third vowel 0.1 s on: two turns, apart, the vowel change each.
         let mut three = room(1.2);
         hiss(&mut three, 0., 1.2, 0.03);

@@ -238,7 +238,6 @@ fn provider_inner(
     let mut actual = Observations::default();
     let mut expected = Observations::default();
     let mut inspection = Observations::default();
-    let mut queue = pm_agents::delivery::Queue::new(1024);
     let mut stimulus = 0;
     for f in frames {
         let v = f.value;
@@ -314,40 +313,43 @@ fn provider_inner(
         };
         let mut effects = Observations::default();
         if callbacks {
-            use pm_agents::delivery::{Delivery, Surface};
-            let surface = match case.surface.as_str() {
-                "codex" => Surface::Codex,
-                "claude" => Surface::Claude,
-                "exec" => Surface::CodexExec,
-                _ => panic!("invalid provider"),
-            };
-            queue.push(surface, e).unwrap();
-            while let Some(entry) = queue.pop() {
-                match entry.delivery {
-                    Delivery::Wire(v) => effects.wire.push(msg("out", v)),
-                    Delivery::Callback(event) => absorb(
+            for v in e.outgoing {
+                effects.wire.push(msg("out", v));
+            }
+            for event in e.events {
+                let is_callback = match &event {
+                    Event::Trace { .. }
+                    | Event::Progress { .. }
+                    | Event::Completed { .. }
+                    | Event::Warning(_) => true,
+                    Event::Session { .. } => case.surface == "claude",
+                    Event::Ready | Event::Notification(_) | Event::Stopped(_) => false,
+                };
+                if is_callback {
+                    absorb(
                         Effects {
                             events: vec![event],
                             ..Effects::default()
                         },
                         &mut effects,
-                    ),
-                    Delivery::Inspection(event) => {
-                        let mut observed = Observations::default();
-                        absorb(
-                            Effects {
-                                events: vec![event],
-                                ..Effects::default()
-                            },
-                            &mut observed,
-                        );
-                        for message in &mut observed.lifecycle {
-                            message.after = stimulus;
-                        }
-                        inspection.lifecycle.extend(observed.lifecycle);
+                    );
+                } else {
+                    let mut observed = Observations::default();
+                    absorb(
+                        Effects {
+                            events: vec![event],
+                            ..Effects::default()
+                        },
+                        &mut observed,
+                    );
+                    for message in &mut observed.lifecycle {
+                        message.after = stimulus;
                     }
-                    Delivery::CloseStdin => effects.lifecycle.push(msg("close-stdin", json!(true))),
+                    inspection.lifecycle.extend(observed.lifecycle);
                 }
+            }
+            if e.close_stdin {
+                effects.lifecycle.push(msg("close-stdin", json!(true)));
             }
         } else {
             absorb(e, &mut effects);

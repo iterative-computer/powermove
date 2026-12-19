@@ -685,18 +685,7 @@ pub fn grouped(n: u64) -> String {
 /// The model edge for catalogue model `model` at `effort`, paid by the
 /// Powermove account signed in now, or why it can't run.
 pub fn live(env: &Environment, model: &str, effort: &str) -> Result<Live, String> {
-    live_in(env, model, effort, None)
-}
-/// [`live`] for Aero session `thread`: every request names it
-/// (`X-Powermove-Thread`, the backend's stable prompt-cache key) and carries
-/// its own id (`X-Powermove-Request-Id`, so a repeat is never billed twice).
-pub fn live_in(
-    env: &Environment,
-    model: &str,
-    effort: &str,
-    thread: Option<&str>,
-) -> Result<Live, String> {
-    for_thread(env, model, effort, thread).map(|(live, _)| live)
+    for_thread(env, model, effort, None).map(|(live, _)| live)
 }
 
 pub(crate) fn for_thread(
@@ -1041,7 +1030,7 @@ mod tests {
             ..Environment::default()
         };
         let thread = "4f2a9c0d1e3b5a7c";
-        let live = live_in(&env, "pm/openai/gpt-6.2-sol", "", Some(thread)).unwrap();
+        let (live, _) = for_thread(&env, "pm/openai/gpt-6.2-sol", "", Some(thread)).unwrap();
         let header = |headers: &[(String, String)], name: &str| {
             headers
                 .iter()
@@ -1061,7 +1050,7 @@ mod tests {
         assert_ne!(a, b);
         assert!(request_header_value(&a), "{a}");
         // No thread, or one the contract would refuse: none is named.
-        let bare = live_in(&env, "pm/openai/gpt-6.2-sol", "", Some("bad id!")).unwrap();
+        let (bare, _) = for_thread(&env, "pm/openai/gpt-6.2-sol", "", Some("bad id!")).unwrap();
         let (_, headers) = (bare.credentials)(None).unwrap();
         assert_eq!(header(&headers, "x-powermove-thread"), None);
     }
@@ -1425,7 +1414,7 @@ mod tests {
             Standing::Unreachable("Powermove's network client is unavailable.".into())
         );
         assert_eq!(
-            live_in(&without_net, "pm/openai/gpt-6.2-sol", "medium", Some("thread-12345678"))
+            for_thread(&without_net, "pm/openai/gpt-6.2-sol", "medium", Some("thread-12345678"))
                 .err()
                 .as_deref(),
             Some("Powermove's network client is unavailable.")
@@ -1456,8 +1445,9 @@ mod tests {
                 ("GET".into(), "https://cloud.trypowermove.com/v2/aero/models".into()),
             ]
         );
-        let live =
-            live_in(&with_net, "pm/openai/gpt-6.2-sol", "medium", Some("thread-12345678")).unwrap();
+        let (live, _) =
+            for_thread(&with_net, "pm/openai/gpt-6.2-sol", "medium", Some("thread-12345678"))
+                .unwrap();
         assert_eq!(live.provider, "aero");
         assert_eq!(live.model, "openai/gpt-6.2-sol");
         let (origin, headers) = (live.credentials)(None).unwrap();

@@ -28,37 +28,6 @@ fn onboarding_choices_validate_tagged_domains_and_keep_future_keys() {
     }
 }
 #[test]
-fn onboarding_settle_transitions_completion_and_failure_stays_retryable() {
-    let mut o = welcome();
-    let r = o.begin(choice()).unwrap();
-    assert!(o.replay().is_err());
-    assert!(o.settle(&r, Err(failure())).is_err());
-    assert_eq!(o.step, Step::Workspace);
-    assert!(o.first_run_pending);
-    let next = o.begin(choice()).unwrap();
-    assert_ne!(next.ticket, r.ticket);
-    assert!(
-        o.settle(
-            &r,
-            Ok(Completion {
-                warnings: vec![],
-                marker_written: true
-            })
-        )
-        .is_err()
-    );
-    o.settle(
-        &next,
-        Ok(Completion {
-            warnings: vec![],
-            marker_written: true,
-        }),
-    )
-    .unwrap();
-    assert_eq!(o.step, Step::Complete);
-    assert!(!o.first_run_pending);
-}
-#[test]
 fn onboarding_back_and_advance_step_to_transcription_and_workspace() {
     let mut o = welcome();
     o.back().unwrap();
@@ -265,45 +234,6 @@ fn notice() -> CompletionNotice {
         title: "supplied title".into(),
         body: "supplied body".into(),
     }
-}
-#[test]
-fn authorization_denial_cancellation_restriction_and_unavailable_remain_distinct() {
-    for expected in [
-        Authorization::Denied,
-        Authorization::Cancelled,
-        Authorization::Restricted,
-        Authorization::Unavailable,
-        Authorization::NotDetermined,
-    ] {
-        let mut f = AuthorizationFlow::default();
-        let r = f
-            .begin(Some(session(1)), Capability::FileAccess, "sampler".into())
-            .unwrap();
-        assert_eq!(
-            f.settle(&r, Some(&session(1)), Ok(expected)).unwrap(),
-            expected
-        );
-        assert_eq!(f.outcome, Some(expected));
-    }
-}
-#[test]
-fn authorization_callbacks_cannot_cross_project_reopen_or_detach() {
-    let mut f = AuthorizationFlow::default();
-    let r = f
-        .begin(
-            Some(session(1)),
-            Capability::SelectedFile,
-            "chosen-bookmark".into(),
-        )
-        .unwrap();
-    assert!(
-        f.settle(&r, Some(&session(2)), Ok(Authorization::Authorized))
-            .is_err()
-    );
-    assert!(f.outcome.is_none());
-    let r = f.begin(None, Capability::Notifications, "".into()).unwrap();
-    f.detach();
-    assert!(f.settle(&r, None, Ok(Authorization::Authorized)).is_err());
 }
 #[test]
 fn notification_completion_never_prompts_and_failed_delivery_can_retry() {

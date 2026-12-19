@@ -18,7 +18,7 @@ fn utf16_offsets_preserve_unicode_token_order_and_unknown_metadata() {
         "😀[Attachment: a.bin][Attachment: b.bin]\nlast"
     );
     assert_eq!(draft.legacy(), ("😀\nlast".into(), vec![a, b]));
-    assert_eq!(draft.selection(), 9..9);
+    assert_eq!(draft.text_selection(), 7..7);
 }
 #[test]
 fn invalid_utf16_and_duplicate_ids_fail_without_normalizing() {
@@ -31,9 +31,9 @@ fn invalid_utf16_and_duplicate_ids_fail_without_normalizing() {
     let item = json!({"id":"a","name":"A"});
     assert!(Draft::from_legacy("", &[item.clone(), item]).is_err());
     let mut draft = Draft::from_legacy("😀", &[]).unwrap();
-    assert_eq!(draft.select(1..1), Err(Error::Invalid("split surrogate")));
+    assert_eq!(draft.select_text(1..1), Err(Error::Invalid("v4 text range")));
     assert_eq!(
-        draft.select(std::ops::Range { start: 2, end: 1 }),
+        draft.select_text(std::ops::Range { start: 2, end: 1 }),
         Err(Error::Invalid("selection order"))
     );
 }
@@ -59,18 +59,6 @@ fn two_step_delete_is_repeat_safe_and_undo_restores_bytes() {
     assert!(d.undo(false));
     assert_eq!(d.attachment("a").unwrap().record()["dataBase64"], "AP+A");
     assert!(d.undo(true));
-    assert!(!d.sendable());
-}
-#[test]
-fn forward_delete_and_pointer_disarm_require_another_arm() {
-    let mut d = Draft::default();
-    d.add_files(vec![file("a", "a")], 0).unwrap();
-    d.select(0..0).unwrap();
-    d.delete(false, false, 1);
-    d.disarm();
-    d.delete(false, false, 2);
-    assert_eq!(d.attachments().count(), 1);
-    d.delete(false, false, 3);
     assert!(!d.sendable());
 }
 #[test]

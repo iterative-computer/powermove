@@ -229,44 +229,6 @@ pub fn uninstall<K: StoreKernel>(kernel: &mut K, id: &ExtensionId, expected: u64
     Ok(state.revision)
 }
 
-/// Select an explicit archived version, including local overrides. Never removes
-/// the chosen archive or rewinds JSON/user data to the old code's snapshot.
-/// Supply a freshly `verify`-admitted copy of the archived proof and bytes using
-/// current publisher pins. Re-preservation checks disk integrity before CAS.
-/// The kernel adapter must revoke the old view/realm generation when publishing
-/// an install/uninstall/rollback, before issuing a replacement capability.
-pub fn rollback<K: StoreKernel, A: ArtifactStore>(
-    kernel: &mut K,
-    artifacts: &mut A,
-    verified: &VerifiedRelease,
-    id: &ExtensionId,
-    expected: u64,
-    archive: u64,
-) -> Result<u64> {
-    let mut state = kernel.load(id)?.ok_or(Error::NotInstalled)?;
-    if state.revision != expected {
-        return Err(Error::Conflict);
-    }
-    let mut target = state
-        .archives
-        .iter()
-        .find(|a| a.id == archive)
-        .ok_or(Error::Invalid("archive id"))?
-        .release
-        .clone();
-    if target.proof != verified.proof || target.manifest != verified.manifest {
-        return Err(Error::Integrity("rollback target"));
-    }
-    artifacts.preserve(verified)?;
-    target.publisher_identity = verified.publisher_identity.clone();
-    advance(&mut state)?;
-    archive_active(&mut state, ArchiveReason::RolledBack);
-    state.active = Some(target);
-    state.data_status = DataStoreStatus::Active;
-    kernel.compare_exchange(id, Some(expected), &state)?;
-    Ok(state.revision)
-}
-
 /// Linux/reference adapter, deliberately explicit about being in-memory. Real
 /// permission/install durability belongs to pm-kernel, not a second store writer.
 #[derive(Debug, Default)]

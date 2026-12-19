@@ -213,11 +213,18 @@ fn thread_tools_page_the_durable_archive() {
         "updatedAt":5,"provider":"claude","access":"project","lastRunStatus":"completed",
         "lastRunId":"r1","conversation":[{"role":"user","text":long},
         {"role":"assistant","text":"Done."}]}]});
-    use pm_agents::persistence::Store;
-    let mut store = pm_panel_agentpanel::store::KernelStore::bind(fixture.host.kernel.clone())
+    fixture
+        .host
+        .kernel
+        .profile(pm_kernel::profile::ProfileCall::AgentSet {
+            application: false,
+            key: "agentThreads.test".into(),
+            expected: Some(None),
+            value: archive,
+        })
+        .wait()
+        .unwrap()
         .unwrap();
-    assert!(store.get("agentThreads.test").unwrap().is_none());
-    store.set("agentThreads.test", &archive).unwrap();
     let mut c = fixture.connection();
     c.dispatch("start_session", &json!({"prompt":"read"}))
         .unwrap();
@@ -1150,8 +1157,15 @@ fn a_connection_acts_as_the_run_that_launched_it() {
         "{}",
         refused.message
     );
-    let grant =
-        pm_agents::launch::grants::issue("run-9", pm_agents::Access::Project, None).unwrap();
+    let grant = pm_agents::launch::grants::issue_for_workspace(
+        "run-9",
+        pm_agents::Access::Project,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     let mut c = f.connection();
     pm_mcp::transport::ToolConnection::bind_agent_run(&mut c, grant.token());
     start(&mut c);

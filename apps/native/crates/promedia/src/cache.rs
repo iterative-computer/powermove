@@ -40,12 +40,6 @@ pub enum BarState {
     Rendered,
     Kept,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RenderBar {
-    pub first_tick: i64,
-    pub end_tick: i64,
-    pub state: BarState,
-}
 pub struct RenderCache {
     root: PathBuf,
     quota: u64,
@@ -323,29 +317,4 @@ impl RenderCache {
         File::open(&self.root)?.sync_all()?;
         Ok(removed)
     }
-}
-/// Collapse adjacent equal states; ranges are exact half-open engine ticks.
-pub fn render_bar(segments: &[(i64, i64, BarState)]) -> io::Result<Vec<RenderBar>> {
-    let mut out: Vec<RenderBar> = Vec::new();
-    for &(first_tick, end_tick, state) in segments {
-        if first_tick < 0
-            || end_tick <= first_tick
-            || out.last().is_some_and(|s| s.end_tick > first_tick)
-        {
-            return Err(invalid("invalid or overlapping render range"));
-        }
-        if let Some(last) = out.last_mut()
-            && last.end_tick == first_tick
-            && last.state == state
-        {
-            last.end_tick = end_tick;
-            continue;
-        }
-        out.push(RenderBar {
-            first_tick,
-            end_tick,
-            state,
-        });
-    }
-    Ok(out)
 }

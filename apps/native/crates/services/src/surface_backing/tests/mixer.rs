@@ -91,17 +91,15 @@ fn locked_gain_is_refused_but_static_mute_overrides_lock() {
     assert_eq!(mute_command(&s, 2.).unwrap()["time"], 2.);
 }
 #[test]
-fn animated_gain_gesture_captures_original_time_and_target() {
+fn animated_gain_edits_use_set_property_at_time() {
     let mut s = strip();
     s.animated = true;
-    let g = LevelGesture::new(session(1), 3, 1.25, Some(s)).unwrap();
     for gain in [0., 0.5, 2., 4.] {
-        let c = g.command(&session(1), gain).unwrap();
+        let c = level_command(Some(&s), gain, 1.25).unwrap();
         assert_eq!(c["time"], 1.25);
         assert_eq!(c["target"], "a");
         assert_eq!(c["mode"], "auto");
     }
-    assert!(g.command(&session(2), 1.).is_err());
 }
 #[test]
 fn static_and_master_gain_edits_use_different_commands() {

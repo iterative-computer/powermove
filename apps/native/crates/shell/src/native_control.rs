@@ -1778,12 +1778,6 @@ fn snapshot_bitmap_on_ground(
         pixels,
     )])))
 }
-#[cfg(test)]
-fn snapshot_image(image: &NSImage) -> Option<std::sync::Arc<RenderImage>> {
-    let data = image.TIFFRepresentation()?;
-    let rep = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data)?;
-    snapshot_bitmap(&rep)
-}
 /// The normal panel ground is painted separately, so a WK body contributes
 /// its actual controls rather than turning an opaque background into hot dots.
 pub fn snapshot_image_on_ground(
@@ -3654,7 +3648,7 @@ fn colour_hex(colour: &NSColor) -> String {
 
 #[cfg(test)]
 mod snapshot_bridge_tests {
-    use super::{NSBitmapImageRep, NSImage, snapshot_bitmap, snapshot_image};
+    use super::{NSBitmapImageRep, NSImage, snapshot_bitmap};
     use objc2::AnyThread;
     #[::core::prelude::v1::test]
     fn cocoa_snapshots_upload_straight_bgra_with_alpha() {
@@ -3670,7 +3664,9 @@ mod snapshot_bridge_tests {
             let p = &texture.as_bytes(0).unwrap()[..4];
             assert_eq!(p, &[120, 80, 40, 160]);
             let image = NSImage::initWithData(NSImage::alloc(), &data).unwrap();
-            let texture = snapshot_image(&image).unwrap();
+            let tiff = image.TIFFRepresentation().unwrap();
+            let rep = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &tiff).unwrap();
+            let texture = snapshot_bitmap(&rep).unwrap();
             let p = &texture.as_bytes(0).unwrap()[..4];
             for (actual, expected) in p.iter().zip([120_u8, 80, 40, 160]) {
                 assert!(actual.abs_diff(expected) <= 2);

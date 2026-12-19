@@ -11,6 +11,14 @@ use std::sync::Arc;
 fn tokens() -> Tokens {
     Tokens::new(Scheme::Dark, Accessibility::default())
 }
+fn validate_panel(surface: &Surface, tokens: &Tokens, layout: &Layout) -> Vec<pm_surface::Diagnostic> {
+    validate_panel_with_table(
+        surface,
+        tokens,
+        &DesignTokenTable::from_design(tokens),
+        layout,
+    )
+}
 fn props(value: Value) -> Props {
     value.as_object().unwrap().clone()
 }
