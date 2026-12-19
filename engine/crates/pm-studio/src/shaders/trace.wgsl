@@ -1238,6 +1238,45 @@ fn fog_event(ro: vec3f, rd: vec3f, dist: f32, depth: f32) -> f32 {
   return 0.5 * (near + far);
 }
 
+// The lamp whose glow in the haze matters most along a ray, seen from where it
+// comes closest: distance along the ray, distance from it, and the angles at
+// which the ray enters and leaves the haze.
+struct Halo { middle: f32, reach: f32, start: f32, angle: f32 }
+fn fog_halo(ro: vec3f, rd: vec3f, dist: f32) -> Halo {
+  var none: Halo;
+  if (P.counts.x == 0u || P.counts.x > EXPORT_RIG_LIGHTS) { return none; }
+  let span = tracking_segment(ro, rd, dist);
+  if (!(span.y > span.x)) { return none; }
+  var total = 0.;
+  var pick = rnd();
+  var best = vec2f(0.);
+  for (var i = 0u; i < P.counts.x; i++) {
+    let lamp = light_at(i);
+    if (light_kind(lamp) == 3u) { continue; }
+    let middle = dot(lamp.pos.xyz - ro, rd);
+    let near = ro + rd * clamp(middle, span.x, span.y);
+    let s = sample_light_uv(lamp, near, vec2f(.5));
+    if (!(s.pdf > 0.)) { continue; }
+    let reach = max(distance(lamp.pos.xyz, ro + rd * middle), 10. * ray_epsilon());
+    let weight = dot(s.radiance, vec3f(.2126, .7152, .0722)) / s.pdf * reach;
+    if (!(weight > 0.) || weight > 1e20) { continue; }
+    total += weight;
+    let chance = weight / total;
+    if (pick < chance) { pick /= chance; best = vec2f(middle, reach); }
+    else { pick = (pick - chance) / (1. - chance); }
+  }
+  if (best.y <= 0.) { return none; }
+  let start = atan((span.x - best.x) / best.y);
+  let angle = atan((span.y - best.x) / best.y) - start;
+  if (!(angle > 1e-5)) { return none; }
+  return Halo(best.x, best.y, start, angle);
+}
+fn halo_distance(h: Halo, u: f32) -> f32 { return h.middle + h.reach * tan(h.start + u * h.angle); }
+fn halo_pdf(h: Halo, t: f32) -> f32 {
+  let x = t - h.middle;
+  return h.reach / (h.angle * (h.reach * h.reach + x * x));
+}
+
 // Delta-tracked real event. Negative means no event before the surface.
 fn medium_event(ro:vec3f,rd:vec3f,dist:f32,first:bool)->f32 {
   if (first && stratify_camera() && !has_heterogeneous_volumes()) { return camera_event(ro,rd,dist); }
@@ -1342,7 +1381,7 @@ fn fire_sample(p: vec3f) -> FireSample {
 fn fire_arriving(p: vec3f, d: vec3f) -> vec3f {
   var end = min(floor_t(p, d), 1e6);
   if (shadows_on()) { end = min(end, intersect(p, d, end, false).t); }
-  return fire_radiance(p, d, end, 8u);
+  return fire_radiance(p, d, end, 4u);
 }
 
 // Contact occlusion measures coverage, while the direct-light estimate above
@@ -3326,7 +3365,7 @@ fn sample_lights(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit:
 }
 // A quick guess at what a surface reflects of a distant light, for choosing
 // among many. Only the chosen one is worth the full material.
-struct GlowReceiver { p: vec3f, n: vec3f, v: vec3f, diff: f32, spec: f32, peak: f32, a2: f32 }
+struct GlowReceiver { p: vec3f, n: vec3f, v: vec3f, diff: f32, spec: f32, peak: f32, a2: f32, coat: f32, coat_a2: f32 }
 fn glow_receiver(p: vec3f, n: vec3f, v: vec3f, m: Material) -> GlowReceiver {
   let lum = vec3f(.2126, .7152, .0722);
   let nv = max(dot(n, v), 1e-4);
@@ -3336,7 +3375,13 @@ fn glow_receiver(p: vec3f, n: vec3f, v: vec3f, m: Material) -> GlowReceiver {
   let spec = f0 + max(top - f0, 0.) * facing;
   let diff = dot(m.base.xyz, lum) * (1. - m.base.w) * (1. - m.spec.w) / PI;
   let a = max(m.spec.x * m.spec.x, .002);
-  return GlowReceiver(p, n, v, diff + 1e-4, spec, spec / (4. * max(nv, .08)), a * a);
+  var r = GlowReceiver(p, n, v, diff + 1e-4, spec, spec / (4. * max(nv, .08)), a * a, 0., 1.);
+  if (spec_on(134217728u) && m.spec.y > 0.) {
+    let b = max(m.spec.z * m.spec.z, .002);
+    r.coat = m.spec.y * (.04 + .96 * facing);
+    r.coat_a2 = b * b;
+  }
+  return r;
 }
 
 // Reflectance toward a light of angular radius `size`, as a whole.
@@ -3347,7 +3392,13 @@ fn glow_response(r: GlowReceiver, dir: vec3f, cosine: f32, size: f32) -> f32 {
   let off = max(sqrt(1. - nh * nh) - size / half_length, 0.);
   let tail = r.a2 + off * off * (1. - r.a2);
   // A lobe narrower than the node only meets part of its light.
-  let lobe = min(r.peak * r.a2 / (PI * tail * tail), r.spec / (PI * size * size));
+  var lobe = min(r.peak * r.a2 / (PI * tail * tail), r.spec / (PI * size * size));
+  // Varnish or a film of water mirrors lamps that the surface below does not.
+  if (spec_on(134217728u) && r.coat > 0.) {
+    let film = r.coat_a2 + off * off * (1. - r.coat_a2);
+    let peak = r.coat / (4. * max(dot(r.n, r.v), .08));
+    lobe += min(peak * r.coat_a2 / (PI * film * film), r.coat / (PI * size * size));
+  }
   return r.diff * cosine + lobe;
 }
 
@@ -3407,6 +3458,56 @@ fn draw_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> RigDraw {
   let f = select(rp.total, rp.residual, photon_lighting);
   let mis = select(1., s.pdf * s.pdf / (s.pdf * s.pdf + rp.pdf * rp.pdf), !shadowless(l));
   return RigDraw(f * s.radiance * (mis / s.pdf) * (total / score), s.dir, s.dist, shadowless(l));
+}
+// Lamps mirrored in the varnish or water film of a surface whose reflection
+// is followed on its own. That one ray finds a small lamp by luck, so aim at
+// one as well. Returns light before the film's own reflectance.
+fn film_lobe(m: Material) -> Material {
+  var film = m;
+  film.spec.x = m.spec.z;
+  film.layers.y = 0.;
+  return film;
+}
+fn film_pdf(m: Material, n: vec3f, v: vec3f, l: vec3f) -> f32 {
+  return polished_response(film_lobe(m), n, v, l).w;
+}
+fn film_lamps_on(m: Material) -> bool {
+  return mode() == 3u && m.spec.z > 0.02 && P.counts.x > 0u && P.counts.x <= EXPORT_RIG_LIGHTS;
+}
+fn film_lamps(p: vec3f, n: vec3f, v: vec3f, m: Material) -> vec3f {
+  let film = film_lobe(m);
+  var total = 0.;
+  var pick = rnd();
+  var score = 0.;
+  var lamp = 0u;
+  for (var i = 0u; i < P.counts.x; i++) {
+    let light = light_at(i);
+    if (!light_links_surface(i, shading.light_group)) { continue; }
+    let s = sample_light_uv(light, p, vec2f(.5));
+    if (!(s.pdf > 0.)) { continue; }
+    // How much of the film's lobe this lamp covers, at most.
+    let size = min(inverseSqrt(PI * s.pdf), 1.);
+    let h = safe_normalize(v + s.dir);
+    let off = max(length(cross(n, h)) - size, 0.);
+    let a2 = film.spec.x * film.spec.x * film.spec.x * film.spec.x;
+    let tail = a2 + off * off;
+    let weight = dot(s.radiance, vec3f(.2126, .7152, .0722)) * min(a2 / (tail * tail * s.pdf), 4.);
+    if (!(weight > 0.) || weight > 1e20) { continue; }
+    total += weight;
+    let chance = weight / total;
+    if (pick < chance) { pick /= chance; score = weight; lamp = i; }
+    else { pick = (pick - chance) / (1. - chance); }
+  }
+  if (score <= 0.) { return vec3f(0.); }
+  let chosen = light_at(lamp);
+  let s = sample_light_uv(chosen, p, qmc_rnd2(5u + lamp));
+  if (s.pdf <= 0. || dot(n, s.dir) <= 0.) { return vec3f(0.); }
+  let bounce = film_pdf(m, n, v, s.dir);
+  // The reflected ray leaves lamps without shadows to this sample.
+  let mis = select(s.pdf * s.pdf / (s.pdf * s.pdf + bounce * bounce), 1., shadowless(chosen));
+  let light = s.radiance * (bounce * mis / s.pdf * total / score);
+  if (dot(light, vec3f(.2126, .7152, .0722)) * P.env_zenith.w < 1e-4) { return vec3f(0.); }
+  return light * lamp_visibility(chosen, p, s.dir, s.dist);
 }
 fn sample_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> vec3f {
   let s = draw_rig(p, n, v, m, w);
@@ -4588,6 +4689,8 @@ fn path_core(px: vec2f)->Sample {
   var prev_glow_sampled = false;
   // Whether the last surface already took its share of light from flames.
   var fire_shared = false;
+  // The same, when haze rather than a surface scattered the light.
+  var haze_pdf = 0.;
   var prev_glow_r: GlowReceiver; // the last surface will draw glowing triangles too
   var primary = true;   // still on the camera ray (passes through cut-outs keep it)
   var reflection_detail = 0.;
@@ -4608,6 +4711,8 @@ fn path_core(px: vec2f)->Sample {
   var used=vec3u(0u);
   var minimum = ray_epsilon();
   var split_tp = vec3f(0.0);
+  // How likely that reflection was, where film_lamps() aimed at lamps too.
+  var film_chance = 0.0;
   var split_ro = vec3f(0.0);
   var split_rd = vec3f(0.0);
   var split_lg = 0u;
@@ -4648,6 +4753,9 @@ fn path_core(px: vec2f)->Sample {
       prev_glow_sampled = false;
       shading.prev_light_group = split_lg;
       last_pdf = 0.0;
+      // Every lamp was a candidate at the film this leg left.
+      rig_lighting = leg == 1u && film_chance > 0.;
+      if (leg != 1u) { film_chance = 0.; }
       band = -1;
       chain = 0;
       lamp_share = vec3f(1.0);
@@ -4704,10 +4812,12 @@ fn path_core(px: vec2f)->Sample {
       let fire = fire_on();
       if (fire) {
         var share = 1.;
-        if (fire_shared && last_pdf > 0.) {
+        let chosen = select(last_pdf, haze_pdf, haze_pdf > 0.);
+        if (fire_shared && chosen > 0.) {
           let aimed = fire_pdf(ro, rd);
-          share = last_pdf * last_pdf / (last_pdf * last_pdf + aimed * aimed);
+          share = chosen * chosen / (chosen * chosen + aimed * aimed);
         }
+        haze_pdf = 0.;
         s.radiance += limit_indirect(tp * share * fire_radiance(ro, rd, segment, select(8u, 24u, primary)), indirect);
       }
       if (mode() == 3u && b == 0u && !split_leg && !has_heterogeneous_volumes()) {
@@ -4716,10 +4826,23 @@ fn path_core(px: vec2f)->Sample {
         let clear = exp(-live_optical_depth(ro, rd, segment));
         let hazy = 1. - clear;
         if (hazy > 1e-5) {
-          let distance = fog_event(ro, rd, segment, -log(1. - rnd() * hazy));
+          // Haze glows brightest right beside a lamp, where its density alone
+          // seldom puts a point. Half the time, pick by the angle the lamp
+          // sees the ray pass at instead (Kulla and Fajardo 2012).
+          let halo = fog_halo(ro, rd, segment);
+          var distance = 0.;
+          if (halo.reach > 0. && rnd() < 0.5) { distance = halo_distance(halo, rnd()); }
+          else { distance = fog_event(ro, rd, segment, -log(1. - rnd() * hazy)); }
           let point = ro + rd * distance;
           let med = sample_medium(point);
-          let seen = tp * hazy;
+          var share = hazy;
+          if (halo.reach > 0.) {
+            let here = med.sigma * exp(-live_optical_depth(ro, rd, distance));
+            share = here / max(0.5 * here / hazy + 0.5 * halo_pdf(halo, distance), 1e-20);
+          }
+          // The sky behind costs little; the haze before it needs the rays.
+          hard_pixel_spp = max(hard_pixel_spp, 8u * max(P.dims.w, 1u));
+          let seen = tp * share;
           let scattered = seen * med.albedo;
           s.radiance += scattered * medium_direct(point, rd, med.g, true);
           // Follow the haze further in proportion to how much of it there is.
@@ -4746,8 +4869,17 @@ fn path_core(px: vec2f)->Sample {
           glow_shared=false;
           prev_glow_sampled=false;
           lamp_share = vec3f(1.);
+          if (fire) {
+            let aim = fire_sample(point);
+            if (aim.pdf > 0.) {
+              let toward = phase_hg(dot(rd, aim.d), med.g);
+              let gain = toward * aim.pdf / (aim.pdf * aim.pdf + toward * toward);
+              s.radiance += limit_indirect(tp * gain * fire_arriving(point, aim.d), indirect);
+            }
+            haze_pdf = phase_hg(dot(rd, next_rd), med.g);
+          }
+          fire_shared = fire;
           ro=point;rd=next_rd;primary=false;indirect=true;chain=select(3,0,has_env);
-          fire_shared = false;
           if(b>=3u){let q=clamp(max(tp.x,max(tp.y,tp.z)),0.05,0.95);if(rnd()>q){break;}tp/=q;}
           continue;
         }
@@ -4759,7 +4891,7 @@ fn path_core(px: vec2f)->Sample {
     if(light_distance<h.t && light_distance<tf){
       if (!split_leg) { gi_record_direct_hit(); }
       if(chain==3 || all(lamp_share <= vec3f(0.))){break;}
-      let incoming = reflected_lights(lights, ro, rd, min(h.t, tf), last_pdf, volume_absorption, tp * lamp_share);
+      let incoming = reflected_lights(lights, ro, rd, min(h.t, tf), select(last_pdf, film_chance, split_leg && film_chance > 0.), volume_absorption, tp * lamp_share);
       let value = limit_indirect(incoming, indirect);
       let detail = value * select(0., reflection_detail, b == 1u);
       s.emit += detail;
@@ -4782,7 +4914,7 @@ fn path_core(px: vec2f)->Sample {
         if(chain!=3){s.radiance += limit_indirect(tp * environment(rd) * ambient_response * mis,indirect);}
         var sun_r = vec3f(0.);
         if (lights.sun && chain != 3) {
-          sun_r = lamp_share * other_lights(ro, rd, last_pdf, lights, volume_absorption);
+          sun_r = lamp_share * other_lights(ro, rd, select(last_pdf, film_chance, split_leg && film_chance > 0.), lights, volume_absorption);
         }
         s.radiance+=limit_indirect(tp*sun_r,indirect);
         if (!split_leg) { gi_record_miss(rd, pe <= 0.0 && chain != 3 && all(sun_r == vec3f(0.0))); }
@@ -5012,6 +5144,7 @@ fn path_core(px: vec2f)->Sample {
     glow_shared = false;
     prev_glow_sampled = false;
     fire_shared = false;
+    if (split_leg) { film_chance = 0.; }
     plain_sight = plain_sight && last_pdf == 0.;
     let p = sf.p + ng * ray_epsilon();
     // In opaque_native, follow pure-black display cover glass reflections
@@ -5053,6 +5186,10 @@ fn path_core(px: vec2f)->Sample {
           s.radiance += tp * fc * mirror_radiance(p, coat_d);
         } else {
           split_tp = tp * fc;
+          if (film_lamps_on(m)) {
+            s.radiance += split_tp * film_lamps(p, shading.coat_normal, v, m);
+            film_chance = film_pdf(m, shading.coat_normal, v, coat_d);
+          }
           split_ro = p;
           split_rd = coat_d;
           split_lg = shading.light_group;
@@ -5551,6 +5688,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
   var albedo_sum = vec3f(0.0);
   var normal_sum = vec3f(0.0);
   var pixel_dispersive = false;
+  var glow_seen = 0.;
   var blur_sum = 0.0;
   var blur_n = 0.0;
   var receiver = vec2f(0.);
@@ -5633,6 +5771,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       }
       if (i == 0u) {
         first_object = smp.object;
+        glow_seen = dot(smp.emit, vec3f(0.2126, 0.7152, 0.0722)) * P.env_zenith.w;
         if (native_guides()) {
           total_samples = max(1u, hard_pixel_spp);
         } else {
@@ -5660,6 +5799,12 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
         let mean_l = dot(rad, vec3f(0.2126, 0.7152, 0.0722)) * P.env_zenith.w / f32(i);
         let lum_edge = !native_guides() && dof_inline && i > 0u
           && abs(sample_l - mean_l) > max(0.75, 0.75 * max(mean_l, sample_l));
+        // The rim of something brighter than white shows every missing
+        // sample, and what the camera sees directly is never denoised.
+        let glow = dot(smp.emit, vec3f(0.2126, 0.7152, 0.0722)) * P.env_zenith.w;
+        if (!native_guides() && !heavy_bokeh && min(glow, glow_seen) < 0.5 && max(glow, glow_seen) > 1.) {
+          total_samples = max(total_samples, 16u);
+        }
         let geom_edge = !heavy_bokeh && (first_object != smp.object || (smp.object != 0u && dot(nd.xyz, smp.normal) < 0.92));
         if (geom_edge || albedo_edge || lum_edge) {
           if (native_guides()) {

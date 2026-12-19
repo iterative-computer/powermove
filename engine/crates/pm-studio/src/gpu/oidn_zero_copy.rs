@@ -359,6 +359,9 @@ pub(super) struct ZeroCopyOidn {
     frame_images: [Option<wgpu::Texture>; OIDN_FRAME_RING],
     frame_slot: usize,
     pub(super) temporal: ExportTemporal,
+    split: Option<wgpu::RenderPipeline>,
+    /// The last frame's shadow blur reused the albedo guide's storage.
+    guide_spent: bool,
 }
 
 // SAFETY: Exclusive access through &mut Renderer.
@@ -655,6 +658,8 @@ impl ZeroCopyOidn {
             frame_images: std::array::from_fn(|_| None),
             frame_slot: OIDN_FRAME_RING - 1,
             temporal,
+            split: None,
+            guide_spent: false,
         })
     }
 
@@ -1024,6 +1029,106 @@ impl Renderer {
     ) -> Result<(wgpu::Texture, f64), String> {
         let (_, tex, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, true, flip_y, Some(adaptive), cancelled)?;
         Ok((tex.unwrap(), ms))
+    }
+
+    /// Divide a frame from [`Self::render_instant_cycles_texture`] into the
+    /// pixels that show geometry and those that show only the background.
+    /// `owners`: which of the two shows the background; at most one. Stacking both
+    /// then restores the frame. Fixed-budget frames only: adaptive ones keep no
+    /// first-hit distance.
+    pub fn split_background(&mut self, frame: &wgpu::Texture, flip_y: bool, owners: [bool; 2]) -> [wgpu::Texture; 2] {
+        let (w, h) = (self.width, self.height);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let device = self.device.clone();
+        let zc = self.oidn_zc.as_mut().expect("a native frame was rendered");
+        // A defocused shadow floor keeps its first-hit coverage beside the film.
+        let guide = if zc.guide_spent { &self.ebuf } else { &self.bgsum };
+        let pipeline = zc.split.get_or_insert_with(|| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("split-background.wgsl"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/split-background.wgsl").into()),
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Studio split background"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(format.into()), Some(format.into())],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
+        let flags = u32::from(flip_y)
+            | u32::from(zc.guide_spent) << 1
+            | u32::from(owners[0]) << 2
+            | u32::from(owners[1]) << 3;
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Studio split background"),
+            contents: bytemuck::cast_slice(&[w, h, flags, 0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Studio split background"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&frame.create_view(&Default::default())),
+                },
+                wgpu::BindGroupEntry { binding: 2, resource: guide.as_entire_binding() },
+            ],
+        });
+        let parts = ["Studio geometry", "Studio background"].map(|label| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        });
+        let views = parts.each_ref().map(|t| t.create_view(&Default::default()));
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Studio split background"),
+                color_attachments: &views.each_ref().map(|view| {
+                    Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })
+                }),
+                ..Default::default()
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([enc.finish()]);
+        parts
     }
 
     /// Forget the stabilised history, e.g. at a cut or a new export.
@@ -1473,6 +1578,7 @@ impl Renderer {
             zc_mut.ensure_pack_slot(&self.device, s, tw, th, &self.ebuf, &self.packed, &self.bgsum);
             s
         };
+        self.oidn_zc.as_mut().unwrap().guide_spent = shadow_radius != 0;
         let zc = self.oidn_zc.as_ref().unwrap();
         let pack_group = zc.pack_groups[slot].as_ref().unwrap();
         self.queue.write_buffer(&zc.pack_params, 0, bytemuck::bytes_of(&pack_params));

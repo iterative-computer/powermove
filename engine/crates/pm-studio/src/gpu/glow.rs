@@ -318,6 +318,12 @@ impl Glow {
         self.bright.iter().any(|&b| b > limit)
     }
 
+    /// Enough separate lamps that the shader should compare a few before it
+    /// traces towards one.
+    pub(super) fn crowded(&self) -> bool {
+        self.places.iter().filter(|p| self.meshes.contains_key(&p.first)).take(4).count() == 4
+    }
+
     /// Small changes of brightness or exposure leave the list a good guide.
     /// The shader weighs with the live emission in any case.
     fn outdated(&self, exposure: f32) -> bool {

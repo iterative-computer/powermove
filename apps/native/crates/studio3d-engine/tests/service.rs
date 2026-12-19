@@ -2434,6 +2434,88 @@ fn grouped_models_preserve_separate_world_and_individual_mask_requests() {
     }
 }
 
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn native_video_hands_over_its_background_without_changing_the_frame() {
+    use pm_studio3d_engine::extract::{AuxiliaryLayer, FinalQuality};
+    use pm_studio::strategy::Path;
+    struct Film { inner: BackdropSource, owner: &'static str, shadow_lens: bool, single: bool }
+    impl SceneSource for Film {
+        fn is_video_sequence(&self) -> bool { true }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.inner.scene(req)?;
+            if self.single { input.instances.truncate(1); }
+            if self.shadow_lens {
+                input.scene.shadow_catcher = true;
+                input.scene.camera = Camera::lens(v3(0., 0.4, 5.), Vec3::ZERO, 32., 1.4);
+            }
+            Ok(input)
+        }
+        fn auxiliary_layers(&self, req: &SceneRequest) -> Result<Vec<AuxiliaryLayer>, String> {
+            let mut layers = self.inner.auxiliary_layers(req)?;
+            layers[0].include_void = self.owner == "sky";
+            if self.owner == "left" {
+                layers.push(AuxiliaryLayer { id: "left".into(), include_void: true });
+            }
+            Ok(layers)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: false, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+    let tier = Tier::Final { samples: 16, salt: 1, denoise: Denoise::Oidn };
+    let req = SceneRequest { width: 320, height: 180, ..request() };
+    for (owner, shadow_lens, single) in [
+        ("sky", false, false), ("sky", true, false), ("sky", false, true), ("left", false, false), ("", false, false),
+    ] {
+        let source = Film {
+            inner: BackdropSource { source: Source::new(), owners: vec!["sky".into()] },
+            owner, shadow_lens, single,
+        };
+        let models: &[&str] = if single { &["left"] } else { &["left", "right"] };
+        let mut whole = StudioService::for_image_comparison();
+        let all: Vec<_> = models.iter().copied().chain(["sky"]).collect();
+        let frame = whole.render_bottom_up_combined(&source, req.clone(), tier, &all).unwrap();
+        if !frame.hardware_rt { return; }
+        assert_eq!(frame.timings.export_path, Some(Path::Native));
+        let frame = pixels(&whole, &frame).remove(0);
+
+        let mut service = StudioService::for_image_comparison();
+        let parts = if single {
+            service.render_bottom_up(&source, req.clone(), tier).unwrap()
+        } else {
+            service.render_bottom_up_combined(&source, req.clone(), tier, models).unwrap()
+        };
+        assert_eq!(parts.timings.export_path, Some(Path::Native));
+        let names: Vec<_> = parts.layers.iter().map(|l| l.layer.as_str()).collect();
+        assert_eq!(names, [if single { "left" } else { "" }, "sky"]);
+        let images = pixels(&service, &parts);
+        let (mut model, mut background) = (0, 0);
+        for (i, pixel) in frame.chunks_exact(4).enumerate() {
+            let layer = |n: usize| &images[n][i * 4..i * 4 + 4];
+            if layer(0)[3] > 0 {
+                model += 1;
+                assert_eq!((layer(0), layer(1)), (pixel, &[0; 4][..]), "pixel {i}");
+            } else {
+                background += 1;
+                let kept = if owner == "sky" { pixel } else { &[0; 4] };
+                assert_eq!(layer(1), kept, "pixel {i}");
+            }
+        }
+        // The corners are background and the models cover the middle.
+        if owner == "left" {
+            assert_eq!(background, 0);
+        } else {
+            assert!(images[0][3] == 0 && model > 2000 && background > 20_000, "{model} {background}");
+        }
+    }
+}
+
 #[test]
 fn live_orbit_never_cancels_even_when_preview_cancelled_is_true() {
     struct OrbitingViewer {

@@ -187,6 +187,9 @@ fn guide_surface(hit: Hit, rd: vec3f, blur: f32) -> GuideSurface {
   return GuideSurface(base, n, emitted, blurred, obj);
 }
 
+const LUMA = vec3f(0.2126, 0.7152, 0.0722);
+const RIM_COUNT = 256u;
+
 var<workgroup> wg_obj_min: atomic<u32>;
 var<workgroup> wg_obj_max: atomic<u32>;
 var<workgroup> wg_obj_mixed: atomic<u32>;
@@ -293,7 +296,11 @@ fn guides_native(
       any(albedo_max - albedo_min >= vec3f(0.05)) ||
       any(emit_max - emit_min >= vec3f(0.05));
   let base_target = select(select(init_count, tex_count, pixel_detail), edge_count, tile_edge);
-  let target_count = select(base_target, max_count, dense_micro);
+  var target_count = select(base_target, max_count, dense_micro);
+  // Along the rim of a light far brighter than white, one stray ray still
+  // shows as a grey dot, and nothing smooths direct light later.
+  var glow_min = dot(emit_min, LUMA);
+  var glow_max = dot(emit_max, LUMA);
 
   for (var k = init_count; k < target_count; k++) {
     let ray = guide_ray(idx, k, vec2f(gid.xy), has_film);
@@ -319,6 +326,11 @@ fn guides_native(
     normal_sum += n;
     emit_sum += emitted;
     taken = k + 1u;
+    glow_min = min(glow_min, dot(emitted, LUMA));
+    glow_max = max(glow_max, dot(emitted, LUMA));
+    if (taken == target_count && glow_min * P.env_zenith.w < 0.5 && glow_max * P.env_zenith.w > 2.0) {
+      target_count = max(target_count, RIM_COUNT);
+    }
   }
 
   // Focused emission stays exact. A large lens footprint can cross many

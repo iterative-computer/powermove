@@ -333,6 +333,7 @@ const SPEC2_BEAD_BLAST: u32 = 1 << 1;
 const SPEC2_HETERO_VOL: u32 = 1 << 2;
 const SPEC2_LIGHT_LINKS: u32 = 1 << 3;
 const SPEC2_GLOW_INLINE: u32 = 1 << 4;
+const SPEC2_GLOW_CROWD: u32 = 1 << 5;
 
 fn compute_scene_caps2(scene: &Scene, prepared: &Prepared) -> u32 {
     let mut caps2 = 0u32;
@@ -4195,6 +4196,9 @@ impl Renderer {
         let mut caps2 = self.scene_caps2;
         if self.samples_glow_inline(mode_opt) {
             caps2 |= SPEC2_GLOW_INLINE;
+            if mode_opt != 2 && self.glow.crowded() {
+                caps2 |= SPEC2_GLOW_CROWD;
+            }
         }
         caps2
     }

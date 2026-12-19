@@ -586,6 +586,58 @@ fn native_restir_floor_and_disjoint_receivers_stay_unbiased() {
     assert!(nat_right[0] < nat_right[2] * 0.15, "right group 2 plate must not leak red group 1 light: {nat_right:?}");
 }
 
+/// Small street lamps in haze above a wet road, the classic night exterior.
+/// Their halos and their streaks in the water are tiny targets for chance.
+#[test]
+fn native_lamps_in_haze_and_on_wet_ground_match_the_reference() {
+    const N: usize = 64;
+    let mut r = Renderer::new(N as u32, N as u32).expect("GPU required");
+    let mut s = base_scene();
+    s.camera = Camera::lens(v3(0., 1.2, 6.), v3(0., 1., 0.), 35., 0.);
+    let mut road = Material::dielectric(Vec3::splat(0.05), 0.9);
+    road.coat = 1.;
+    road.coat_roughness = 0.12;
+    s.materials.push(road);
+    s.objects.push(Object { mesh: floor_quad(0., 20.), material: 0 });
+    for i in 0..6 {
+        let below = v3(-2.5 + i as f32, 1.2, -1.5);
+        s.lights.push(Softbox::aimed(below, 180., 60., 1.2, 0.08, 0.08, v3(9., 6., 3.)));
+    }
+    s.world.atmosphere.density = 0.05;
+    s.world.atmosphere.anisotropy = 0.3;
+    s.world.atmosphere.distance = 20.;
+    r.set_scene(&s, &s.prepare());
+    r.trace(1024, 4, true, 0);
+    if !r.uses_hardware_rt() { return; }
+    let reference = r.linear_beauty();
+    r.instant_cycles = true;
+    let mut frames = Vec::new();
+    for seed in 0..16 {
+        r.set_time_seed(seed);
+        r.set_scene(&s, &s.prepare());
+        r.trace(4, 4, true, 0);
+        frames.push(r.linear_beauty());
+    }
+    r.instant_cycles = false;
+    // Rows above the lamps and below the horizon, away from the lamps.
+    for (name, y0, y1) in [("haze", 2, 13), ("road", 40, 60)] {
+        let expected = patch_mean_rgb(&reference, N, 8, 56, y0, y1)[1];
+        let mean = frames.iter().map(|f| patch_mean_rgb(f, N, 8, 56, y0, y1)[1]).sum::<f32>() / frames.len() as f32;
+        let mut spread = 0.;
+        for y in y0..y1 {
+            for x in 8..56 {
+                let v = |f: &Vec<f32>| f[(y * N + x) * 4 + 1];
+                let m = frames.iter().map(v).sum::<f32>() / frames.len() as f32;
+                spread += frames.iter().map(|f| (v(f) - m).powi(2)).sum::<f32>() / (frames.len() - 1) as f32;
+            }
+        }
+        let noise = (spread / ((y1 - y0) * 48) as f32).sqrt() / mean;
+        eprintln!("{name}: native {mean} reference {expected} noise {noise}");
+        assert!((mean / expected - 1.).abs() < 0.06, "{name}: native {mean}, reference {expected}");
+        assert!(noise < 1.5, "{name}: noise {noise} of the mean");
+    }
+}
+
 #[test]
 fn rough_glass_exit_matches_hdri_and_lamp_with_photons() {
     // Regression for Astra Round 2 P1: exiting rough glass with photons enabled must

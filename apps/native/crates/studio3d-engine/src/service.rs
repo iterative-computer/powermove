@@ -780,11 +780,19 @@ impl StudioService {
             .is_none_or(|(r, k)| r != &request || *k != key)
             || !matches!(self.previous_tier, Some(Tier::QualityRefine { .. }))
             || !matches!(tier, Tier::QualityRefine { .. });
+        let features = Features::inspect(&input.scene, &extracted.prepared);
+        let heavy_scene = features.many_lights || extracted.triangle_count >= DENSE_TRIANGLES;
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         if instant_cycles && !combined_all && outputs.len() != 1 {
-            instant_cycles = false;
+            // A video frame can also hand over its background separately,
+            // e.g. when text or an adjustment layer sits between it and the
+            // models. Cities keep the several times faster temporal path.
+            instant_cycles = source.is_video_sequence()
+                && failures.is_empty()
+                && !heavy_scene
+                && owns_only_background(&outputs, extracted.layers.len())
+                && (separate_backdrop || outputs.len() == 2);
         }
-        let features = Features::inspect(&input.scene, &extracted.prepared);
         if let Some(q) = &mut quality {
             if q.denoise && q.half_resolution_guides && !q.fast_denoise {
                 q.min_samples = features.floor(q.min_samples, q.max_samples);
@@ -805,7 +813,6 @@ impl StudioService {
             instant_export &= path != Path::Adaptive;
         }
         let _ = path;
-        let heavy_scene = features.many_lights || extracted.triangle_count >= DENSE_TRIANGLES;
         let shallow_dof = {
             let c = input.scene.camera;
             let radius = c.aperture_radius(input.scene.meters_per_unit);
@@ -1560,7 +1567,8 @@ impl StudioService {
             if !(r.export_temporal && follows) {
                 r.reset_export_temporal();
             }
-            if combined_all {
+            let split = !combined_all && outputs.len() > 1;
+            if combined_all || split {
                 let include_void = outputs.iter().any(|(_, _, v)| *v);
                 r.set_output_all_objects(include_void);
             }
@@ -1574,10 +1582,21 @@ impl StudioService {
             };
             match ic_result {
                 Ok((texture, _)) => {
-                    let layer_name = if combined_all {
+                    let layer_name = if combined_all || separate_backdrop {
                         String::new()
                     } else {
                         outputs[0].0.clone()
+                    };
+                    let layers = if split {
+                        let (background, models) = outputs.split_last().unwrap();
+                        let owners = [models.iter().any(|l| l.2), background.2];
+                        let [geometry, behind] = r.split_background(&texture, flip_y, owners);
+                        vec![
+                            LayerTexture { layer: layer_name, texture: geometry },
+                            LayerTexture { layer: background.0.clone(), texture: behind },
+                        ]
+                    } else {
+                        vec![LayerTexture { layer: layer_name, texture }]
                     };
                     timings.pipeline = r.timings;
                     if let Some(zc_oidn) = r.last_zc_oidn_timings.take() {
@@ -1591,7 +1610,6 @@ impl StudioService {
                     self.previous = Some((request.clone(), key.clone()));
                     self.previous_tier = Some(tier);
                     timings.export_path = Some(Path::Native);
-                    let layers = vec![LayerTexture { layer: layer_name, texture }];
                     if failures.is_empty() {
                         if let Some(state) = &mut export {
                             state.held = Some((layers.clone(), samples_done));
@@ -2296,6 +2314,13 @@ fn has_separate_backdrop(layers: &[LayerTexture]) -> bool {
 fn can_group_geometry(layers: &[&str], outputs: &[(String, u32, bool)], objects: usize) -> bool {
     outputs.len() == objects + 1
         && covers_all_outputs(layers, &outputs[..objects])
+}
+
+/// The last output holds no geometry, only what lies behind it.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+fn owns_only_background(outputs: &[(String, u32, bool)], objects: usize) -> bool {
+    outputs.len() == objects + 1
+        && outputs.last().is_some_and(|(_, mask, _)| *mask as usize == objects)
 }
 
 fn covers_all_outputs(layers: &[&str], outputs: &[(String, u32, bool)]) -> bool {

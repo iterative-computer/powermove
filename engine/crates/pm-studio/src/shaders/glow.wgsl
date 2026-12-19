@@ -635,24 +635,88 @@ fn glow_at(pixel: vec2u, at: u32, seen: vec2u, exposures: f32) -> vec3f {
   return sum;
 }
 
-// Inline emissive-mesh NEE + exact MIS for Adaptive (mode 0) and Native (mode 3).
-// Reuses the 2-level emissive-triangle BVH (`glow` buffer) at every bounce,
-// including open-aperture depth of field, with zero tile-memory overhead.
-fn glow_inline_sample(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> vec3f {
-  if (!glow_inline_on()) { return vec3f(0.); }
-  let instances = bitcast<u32>(glow[0].x);
+// One place on a glowing mesh, and a guess of what it would add to the image
+// if nothing were in between.
+struct GlowPoint { light: vec3f, dir: vec3f, dist: f32, pdf: f32, guess: f32 }
+fn glow_point(r: GlowReceiver, u: vec2f) -> GlowPoint {
+  var none: GlowPoint;
+  let p = r.p;
   let top = bitcast<u32>(glow[0].y);
-  if (top == 0u) { return vec3f(0.); }
-  let r = glow_receiver(p, n, v, m);
-  let top_row = 1u + instances;
+  let top_row = 1u + bitcast<u32>(glow[0].x);
   let part = glow_descend(top_row, top, 1u, r);
-  if (part.pmf <= 0.) { return vec3f(0.); }
+  if (part.pmf <= 0.) { return none; }
   let inst = bitcast<u32>(glow[top_row + 2u * top + part.leaf].x);
   let link = bitcast<vec4u>(glow[1u + inst]);
-  if (link.z == 0u) { return vec3f(0.); }
+  if (link.z == 0u) { return none; }
   let leaf = glow_descend(link.x, link.y, 1u, glow_local(r, inst));
   let pmf = part.pmf * leaf.pmf;
-  if (pmf <= 0.) { return vec3f(0.); }
+  if (pmf <= 0.) { return none; }
+  let entry = glow[link.x + 2u * link.y + leaf.leaf];
+  let id = bitcast<u32>(entry.x);
+  let cut = bitcast<u32>(entry.y);
+  let g = glow_triangle(id, inst);
+  let s = sqrt(u.x);
+  var b = vec2f(s * (1. - u.y), s * u.y);
+  if (cut != 0u) {
+    let piece = glow_piece(id, cut & 255u, cut >> 8u, false, b);
+    b = piece.a + (piece.b - piece.a) * b.x + (piece.c - piece.a) * b.y;
+  }
+  let d = g.a - p + g.ab * b.x + g.ac * b.y;
+  let d2 = max(dot(d, d), 1e-20);
+  let dist = sqrt(d2);
+  let dir = d / dist;
+  let cast_area = abs(dot(g.area_normal, dir)) * exp2(-f32(cut & 255u));
+  if (dot(r.n, dir) <= 0. || cast_area <= 0.) { return none; }
+  let p_glow = pmf * d2 / cast_area;
+  // The far side of a closed lamp is hidden by its near side.
+  let side = select(1., .05, dot(g.area_normal, dir) > 0.);
+  let cosine = dot(r.n, dir);
+  var light = glow_emission(id, b);
+  if (cap_on(512u)) {
+    let mi = u32(tris[id].uv2m.z);
+    light *= hit_coverage(Hit(0., i32(id), b, 0u), mi, materials[mi].base);
+  }
+  let glow = dot(light, vec3f(.2126, .7152, .0722));
+  return GlowPoint(light, dir, dist, p_glow, side * glow * glow_response(r, dir, cosine, 0.) / p_glow);
+}
+
+// Compare a few places before spending one shadow ray on the most promising:
+// the tree cannot see which way a lamp faces. Worth its cost only with several
+// lamps about (see Glow::crowded), where much of what it draws is turned away.
+const GLOW_TRIES: u32 = 4u;
+struct GlowChoice { light: vec3f, dir: vec3f, dist: f32 }
+fn glow_choose(r: GlowReceiver, m: Material, w: Lobes, u: vec2f) -> GlowChoice {
+  var best: GlowPoint;
+  var total = 0.;
+  for (var k = 0u; k < GLOW_TRIES; k++) {
+    let at = glow_point(r, fract(u + f32(k) * vec2f(.7548777, .5698403)));
+    if (!(at.guess > 0.)) { continue; }
+    total += at.guess;
+    if (best.guess == 0. || rnd() * total < at.guess) { best = at; }
+  }
+  if (!(best.guess > 0.)) { return GlowChoice(); }
+  let rp = eval_reflect_pdf(m, w, r.n, r.v, best.dir);
+  // Photons never carry emissive-mesh light, so always use the full BSDF.
+  if (all(rp.total <= vec3f(0.))) { return GlowChoice(); }
+  var contrib = rp.total * best.light * (best.pdf / (best.pdf * best.pdf + rp.pdf * rp.pdf));
+  contrib *= total / (best.guess * f32(GLOW_TRIES));
+  if (all(contrib <= vec3f(0.))) { return GlowChoice(); }
+  return GlowChoice(contrib, best.dir, best.dist);
+}
+
+// One place on one glowing mesh, weighted against the bounce that might find
+// it too.
+fn glow_single(r: GlowReceiver, m: Material, w: Lobes) -> GlowChoice {
+  let top = bitcast<u32>(glow[0].y);
+  let top_row = 1u + bitcast<u32>(glow[0].x);
+  let part = glow_descend(top_row, top, 1u, r);
+  if (part.pmf <= 0.) { return GlowChoice(); }
+  let inst = bitcast<u32>(glow[top_row + 2u * top + part.leaf].x);
+  let link = bitcast<vec4u>(glow[1u + inst]);
+  if (link.z == 0u) { return GlowChoice(); }
+  let leaf = glow_descend(link.x, link.y, 1u, glow_local(r, inst));
+  let pmf = part.pmf * leaf.pmf;
+  if (pmf <= 0.) { return GlowChoice(); }
   let entry = glow[link.x + 2u * link.y + leaf.leaf];
   let id = bitcast<u32>(entry.x);
   let cut = bitcast<u32>(entry.y);
@@ -664,40 +728,53 @@ fn glow_inline_sample(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> ve
     let piece = glow_piece(id, cut & 255u, cut >> 8u, false, b);
     b = piece.a + (piece.b - piece.a) * b.x + (piece.c - piece.a) * b.y;
   }
-  let d = g.a + g.ab * b.x + g.ac * b.y - p;
+  let d = g.a + g.ab * b.x + g.ac * b.y - r.p;
   let d2 = max(dot(d, d), 1e-20);
   let dist = sqrt(d2);
   let dir = d / dist;
   let cast_area = abs(dot(g.area_normal, dir)) * exp2(-f32(cut & 255u));
-  if (dot(n, dir) <= 0. || cast_area <= 0.) { return vec3f(0.); }
+  if (dot(r.n, dir) <= 0. || cast_area <= 0.) { return GlowChoice(); }
   let p_glow = pmf * d2 / cast_area;
-  let rp = eval_reflect_pdf(m, w, n, v, dir);
+  let rp = eval_reflect_pdf(m, w, r.n, r.v, dir);
   // Photons never carry emissive-mesh light, so always use the full BSDF.
   let f = rp.total;
-  if (all(f <= vec3f(0.))) { return vec3f(0.); }
+  if (all(f <= vec3f(0.))) { return GlowChoice(); }
   let mis = p_glow * p_glow / (p_glow * p_glow + rp.pdf * rp.pdf);
   var emit = glow_emission(id, b);
   if (cap_on(512u)) {
     let mi = u32(tris[id].uv2m.z);
     emit *= hit_coverage(Hit(0., i32(id), b, 0u), mi, materials[mi].base);
   }
-  var contrib = f * emit * (mis / p_glow);
-  if (all(contrib <= vec3f(0.))) { return vec3f(0.); }
+  let contrib = f * emit * (mis / p_glow);
+  if (all(contrib <= vec3f(0.))) { return GlowChoice(); }
+  return GlowChoice(contrib, dir, dist);
+}
+
+// Inline emissive-mesh NEE + exact MIS for Adaptive (mode 0) and Native (mode 3).
+// Reuses the 2-level emissive-triangle BVH (`glow` buffer) at every bounce,
+// including open-aperture depth of field, with zero tile-memory overhead.
+fn glow_inline_sample(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> vec3f {
+  if (!glow_inline_on() || bitcast<u32>(glow[0].y) == 0u) { return vec3f(0.); }
+  let r = glow_receiver(p, n, v, m);
+  var at: GlowChoice;
+  if (spec2_on(32u) && primary_lighting) { at = glow_choose(r, m, w, qmc_rnd2(0x47109a3bu)); }
+  else { at = glow_single(r, m, w); }
+  if (all(at.light <= vec3f(0.))) { return vec3f(0.); }
   // Match BSDF ray visibility: an analytical lamp placed in front of an emissive
   // mesh stops BSDF rays in `path_core`, so it must also occlude inline NEE to
   // keep MIS invariant to sampling density.
   let saved_plg = shading.prev_light_group;
   shading.prev_light_group = shading.light_group;
-  let lh = light_hits(p, dir, dist);
+  let lh = light_hits(p, at.dir, at.dist);
   shading.prev_light_group = saved_plg;
-  if (min(lh.panel.t, lh.bulb.t) < dist) { return vec3f(0.); }
+  if (min(lh.panel.t, lh.bulb.t) < at.dist) { return vec3f(0.); }
   if (shadows_on() && (u32(m.policy.y) & 2u) != 0u) {
-    let end = dist + 2. * ray_epsilon() - 4. * coverage_minimum(p, dist);
+    let end = at.dist + 2. * ray_epsilon() - 4. * coverage_minimum(p, at.dist);
     if (end > ray_epsilon()) {
-      contrib *= transmittance(p, dir, end);
+      return at.light * transmittance(p, at.dir, end);
     }
   }
-  return contrib;
+  return at.light;
 }
 
 fn glow_inline_mis(h: Hit, prev_r: GlowReceiver, last_pdf: f32) -> f32 {
