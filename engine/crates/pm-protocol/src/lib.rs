@@ -6,7 +6,6 @@ pub mod common;
 pub mod definitions;
 pub mod error;
 pub mod frame;
-pub mod host;
 pub mod interop;
 pub mod lease;
 pub mod media;
