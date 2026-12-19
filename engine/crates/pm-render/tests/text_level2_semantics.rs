@@ -1212,10 +1212,10 @@ fn compare_exact(
             glyphs: &draw.run.glyphs,
             bitmap_size: None,
         };
-        let color = pm_text::render::color::parse_or(
+        let color = pm_text::render::color::classify(
             &draw.color.to_js_string().to_string_lossy(),
-            [0.0, 0.0, 0.0, 1.0],
-        );
+        )
+        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
         painter.fill_text(
             &mut scene.items,
             &[run],

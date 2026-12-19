@@ -319,7 +319,7 @@ fn every_definition_has_a_processor_and_sane_defaults() {
         let v = Values::defaults(&d);
         let mut p = Proc::new(kind, 2, RATE as f64);
         p.configure(&v, RATE as f64);
-        assert!(defs::is_audio(&d));
+        assert_eq!(d.metadata.get("audio").and_then(|v| v.as_bool()), Some(true));
     }
 }
 
