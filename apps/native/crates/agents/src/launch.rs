@@ -64,7 +64,7 @@ pub mod grants {
             table().lock().unwrap().remove(&self.0);
         }
     }
-    pub(super) fn issue_for_workspace(
+    pub fn issue_for_workspace(
         run: &str,
         access: Access,
         project: Option<&str>,

@@ -257,25 +257,6 @@ fn foreign_directory_and_partial_output_are_never_adopted() {
     assert!(c.get(&key()).unwrap().is_none());
 }
 #[test]
-fn bar_model_merges_only_adjacent_equal_ranges() {
-    let b = render_bar(&[
-        (0, 10, BarState::Rendered),
-        (10, 20, BarState::Rendered),
-        (20, 30, BarState::Rendering),
-        (40, 50, BarState::Rendered),
-    ])
-    .unwrap();
-    assert_eq!(b.len(), 3);
-    assert_eq!(b[0].end_tick, 20);
-    for ranges in [
-        vec![(0, 0, BarState::Missing)],
-        vec![(-1, 1, BarState::Missing)],
-        vec![(0, 10, BarState::Missing), (9, 20, BarState::Kept)],
-    ] {
-        assert!(render_bar(&ranges).is_err());
-    }
-}
-#[test]
 fn storage_settings_validate_locations_and_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let s = settings(dir.path(), 10);

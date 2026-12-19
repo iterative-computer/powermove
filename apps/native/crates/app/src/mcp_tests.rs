@@ -1150,8 +1150,15 @@ fn a_connection_acts_as_the_run_that_launched_it() {
         "{}",
         refused.message
     );
-    let grant =
-        pm_agents::launch::grants::issue("run-9", pm_agents::Access::Project, None).unwrap();
+    let grant = pm_agents::launch::grants::issue_for_workspace(
+        "run-9",
+        pm_agents::Access::Project,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     let mut c = f.connection();
     pm_mcp::transport::ToolConnection::bind_agent_run(&mut c, grant.token());
     start(&mut c);
