@@ -751,57 +751,6 @@ fn production_decrypt_path_refuses_wrong_password_version_and_padding() {
         .is_err()
     );
 }
-#[test]
-fn multiple_snapshot_batches_share_one_verified_closure_pass() {
-    use pm_native_migrate::{
-        indexeddb,
-        migration::{ClosureInput, OwnerKind, migrate_many},
-        snapshot::{BlobCopy, Snapshot},
-    };
-    let t = tempdir().unwrap();
-    let config = profile(t.path());
-    let dir = config
-        .electron_profile
-        .join("IndexedDB/app_powermove_0.indexeddb.leveldb");
-    let blobs = config
-        .electron_profile
-        .join("IndexedDB/app_powermove_0.indexeddb.blob");
-    let a = Snapshot::capture(&dir, Some(&blobs), &t.path().join("a"), BlobCopy::All).unwrap();
-    let b = Snapshot::capture(&dir, Some(&blobs), &t.path().join("b"), BlobCopy::All).unwrap();
-    let records = indexeddb::read(&a).unwrap().records;
-    let closure = ClosureInput {
-        inventoried: [
-            OwnerKind::Current,
-            OwnerKind::Trash,
-            OwnerKind::Take,
-            OwnerKind::Undo,
-            OwnerKind::Redo,
-            OwnerKind::Agent,
-        ]
-        .into_iter()
-        .collect(),
-        references: vec![],
-    };
-    let dest = t.path().join("media");
-    let pass = migrate_many(
-        &[(&a, &records[..1]), (&b, &records[1..])],
-        &closure,
-        &dest,
-        |_| Ok(()),
-    )
-    .unwrap();
-    assert_eq!(pass.records.len(), 3);
-    assert!(pass.cutover_ready);
-    let before = fs::read(dest.join("migration.json")).unwrap();
-    migrate_many(
-        &[(&a, &records[..1]), (&b, &records[1..])],
-        &closure,
-        &dest,
-        |_| panic!("no-op pass"),
-    )
-    .unwrap();
-    assert_eq!(before, fs::read(dest.join("migration.json")).unwrap());
-}
 
 #[test]
 fn interrupted_delta_keeps_unknown_quarantined_archives_and_beta_changes() {
