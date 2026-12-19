@@ -15,7 +15,8 @@ use crate::js;
 pub type CornerRadii = [f64; 4];
 
 /// The iOS app-icon smoothing preset (percent).
-pub const IOS_SMOOTHING: f64 = 60.0;
+#[cfg(test)]
+const IOS_SMOOTHING: f64 = 60.0;
 
 /// The corner-related fields of shape content, as numbers. Missing fields are
 /// NaN (what `Number(undefined)` gives); a missing per-corner radius is `None`
