@@ -301,7 +301,8 @@ impl StretchRun {
     }
 
     /// The output range of a starved render the next request may continue.
-    pub fn pending_retry(&self) -> Option<(i64, i64)> {
+    #[cfg(test)]
+    fn pending_retry(&self) -> Option<(i64, i64)> {
         self.pending
     }
 

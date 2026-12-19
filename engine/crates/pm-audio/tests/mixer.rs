@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use pm_audio::MixFormat;
 use pm_audio::layout::FOLD;
-use pm_audio::offline::sample_range;
+use common::sample_range;
 use pm_time::{Rate, TICKS_PER_SECOND};
 
 const SR: u32 = 48_000;

@@ -55,7 +55,8 @@ pub fn sample_of_ticks(ticks: i64, rate: u32) -> i64 {
 }
 
 /// Samples `[first, end)` of a tick range.
-pub fn sample_range(t0: i64, t1: i64, rate: u32) -> (i64, i64) {
+#[cfg(test)]
+fn sample_range(t0: i64, t1: i64, rate: u32) -> (i64, i64) {
     let a = sample_of_ticks(t0, rate);
     (a, sample_of_ticks(t1, rate).max(a))
 }
@@ -386,7 +387,8 @@ impl<W: Write + Seek> WavWriter<W> {
 
 /// Reads back a WAV written by [`WavWriter`] (tests and tools): format,
 /// channels, rate, and interleaved f32 samples.
-pub fn read_wav(bytes: &[u8]) -> Option<(PcmFormat, u16, u32, Vec<f32>)> {
+#[cfg(test)]
+fn read_wav(bytes: &[u8]) -> Option<(PcmFormat, u16, u32, Vec<f32>)> {
     if bytes.len() < 12 || &bytes[8..12] != b"WAVE" {
         return None;
     }
