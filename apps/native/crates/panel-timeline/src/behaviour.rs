@@ -1022,27 +1022,6 @@ impl TimelineModel {
             ..Default::default()
         })
     }
-    /// Reorder is addressed by destination ID; resolve index in this revision and
-    /// fence the transaction. Group pose/cycle and lock validation stays in kernel.
-    pub fn reorder(
-        &self,
-        ids: &[String],
-        target: &str,
-        after: bool,
-        time: f64,
-    ) -> Result<Plan, ModelError> {
-        self.drop_layers(
-            ids,
-            target,
-            if after {
-                DropMode::After
-            } else {
-                DropMode::Before
-            },
-            time,
-            pm_kernel::Origin::Interface,
-        )
-    }
     pub fn import_drop(
         &self,
         time: f64,

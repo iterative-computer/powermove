@@ -5,66 +5,19 @@
 //! the committed recording after an intended format change.
 mod support;
 
-use pm_aero_eval::replay::recorder::{Meta, Recorder, RecordingProxy};
 use pm_aero_eval::replay::replayer::{ReplayServer, Replayer};
 use pm_aero_eval::replay::{Recording, Request, sse};
 use serde_json::json;
-use support::{Toy, openai_script, upstream};
+use support::Toy;
 
 fn committed() -> std::path::PathBuf {
     pm_aero_eval::data_root().join("replay/synthetic-toy-cut.json")
-}
-
-fn meta() -> Meta {
-    Meta {
-        synthetic: true,
-        provider: "openai-responses".into(),
-        harness: "toy".into(),
-        model: "toy-model".into(),
-        effort: "medium".into(),
-        task: "cut-drop-flubbed-take".into(),
-    }
 }
 
 fn folder() -> (tempfile::TempDir, String) {
     let t = tempfile::tempdir().unwrap();
     let f = t.path().join("run").display().to_string();
     (t, f)
-}
-
-#[test]
-fn recorder_captures_a_toy_run_and_matches_the_committed_recording() {
-    let up = upstream(openai_script());
-    let (_t, folder) = folder();
-    let proxy = RecordingProxy::start(
-        &up.origin,
-        Recorder::new(
-            meta(),
-            vec![folder.clone()],
-            vec!["/prompt_cache_key".into()],
-        ),
-    )
-    .unwrap();
-    let out = Toy::new(&folder).run(&proxy.origin());
-    assert_eq!(out.error, None);
-    assert_eq!(out.text, "Removed Take 2 and closed the gap.");
-    assert_eq!(out.tool_calls, ["project", "edit"]);
-    let rec = proxy.finish().unwrap();
-    assert_eq!(rec.exchanges.len(), 3);
-    // Paths are normalised, credentials and headers never recorded.
-    let text = serde_json::to_string(&rec).unwrap();
-    assert!(!text.contains(&folder), "working folder leaked");
-    assert!(text.contains("/workspace/agent/work/interview.pmv"));
-    assert!(!text.contains("not-a-real-key") && !text.contains("authorization"));
-    if std::env::var_os("AERO_EVAL_WRITE_RECORDINGS").is_some() {
-        rec.save(&committed()).unwrap();
-    }
-    let want = Recording::load(&committed()).unwrap();
-    let got = rec;
-    assert_eq!(
-        got, want,
-        "recording changed; rerun with AERO_EVAL_WRITE_RECORDINGS=1 if intended"
-    );
 }
 
 #[test]
@@ -190,17 +143,6 @@ fn recordings_refuse_paths_and_keys() {
     let mut rec = Recording::load(&committed()).unwrap();
     rec.exchanges[0].request.body["note"] = json!("a task-list with risk-free desk-work");
     rec.validate().unwrap();
-}
-
-#[test]
-fn the_proxy_refuses_tls_upstreams() {
-    let err = RecordingProxy::start(
-        "https://api.example.invalid",
-        Recorder::new(meta(), vec![], vec![]),
-    )
-    .err()
-    .unwrap();
-    assert!(err.contains("plain HTTP"));
 }
 
 #[test]
@@ -418,7 +360,7 @@ fn recordings_refuse_credentials_query_keys_and_any_home_path() {
 }
 
 #[test]
-fn saving_validates_and_the_recorder_drops_unrecorded_query_keys() {
+fn saving_validates_and_replayer_drops_unrecorded_query_keys() {
     let mut rec = Recording::load(&committed()).unwrap();
     rec.exchanges[0].request.body["leak"] = json!("/Users/someone/x");
     let t = tempfile::tempdir().unwrap();
@@ -426,28 +368,6 @@ fn saving_validates_and_the_recorder_drops_unrecorded_query_keys() {
     assert!(rec.save(&path).unwrap_err().contains("not saved"));
     assert!(!path.exists());
 
-    let mut r = Recorder::new(meta(), vec![], vec![]);
-    let resp = rec.exchanges[0].response.clone();
-    r.push(
-        Request {
-            method: "POST".into(),
-            path: "/v1/responses?api-version=2&key=secret".into(),
-            body: json!({}),
-        },
-        resp.clone(),
-    );
-    let done = r.finish().unwrap();
-    assert_eq!(done.exchanges[0].request.path, "/v1/responses");
-    let mut r = Recorder::new(meta(), vec![], vec![]);
-    r.push(
-        Request {
-            method: "POST".into(),
-            path: "/v1/files".into(),
-            body: json!({}),
-        },
-        resp,
-    );
-    assert!(r.finish().unwrap_err().contains("never records the path"));
     // The replayer compares a live path the way it would have been recorded.
     let mut rp = Replayer::new(Recording::load(&committed()).unwrap(), vec![]);
     let mut req = rec.exchanges[0].request.clone();

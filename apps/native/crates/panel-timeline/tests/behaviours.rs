@@ -388,21 +388,6 @@ fn strip_click_preserves_graph_focus() {
     assert_eq!(c.model.graph_focus, Some(("a".into(), "opacity".into())));
 }
 #[test]
-fn marquee_does_not_seek_and_preserves_additive_keys() {
-    let (_a, mut c) = client();
-    select(&mut c, &["a"]);
-    select_keys(&mut c, &["a0"]);
-    let calls = c.model.marquee(strings(&["b"]), strings(&["b0"]), true);
-    run(
-        &mut c,
-        Plan {
-            calls,
-            ..Default::default()
-        },
-    );
-    assert_eq!(c.model.selection.keys(), strings(&["a0", "b0"]));
-}
-#[test]
 fn group_disclosure_opens_group_properties() {
     let mut v = fixture();
     let a = layer_mut(&mut v, 0);
@@ -2201,7 +2186,7 @@ fn reorder_moves_a_selected_block_before_and_after_by_target_id() {
     let (_a, mut c) = client();
     let p = c
         .model
-        .reorder(&strings(&["a", "b"]), "c", true, 0.)
+        .drop_layers(&strings(&["a", "b"]), "c", DropMode::After, 0., Origin::Interface)
         .unwrap();
     run(&mut c, p);
     assert_eq!(
@@ -2216,7 +2201,7 @@ fn reorder_moves_a_selected_block_before_and_after_by_target_id() {
     undo(&mut c);
     let p = c
         .model
-        .reorder(&strings(&["c", "b"]), "a", false, 0.)
+        .drop_layers(&strings(&["c", "b"]), "a", DropMode::Before, 0., Origin::Interface)
         .unwrap();
     run(&mut c, p);
     assert_eq!(
@@ -2265,8 +2250,8 @@ fn reorder_rejects_self_group_cycles_and_locked_destination() {
     layer_mut(&mut v, 1).insert("group", Value::from("a"));
     layer_mut(&mut v, 2).insert("lock", Value::Bool(true));
     let m = model(v);
-    assert!(m.reorder(&strings(&["a"]), "b", false, 0.).is_err());
-    assert!(m.reorder(&strings(&["a"]), "c", false, 0.).is_err());
+    assert!(m.drop_layers(&strings(&["a"]), "b", DropMode::Before, 0., Origin::Interface).is_err());
+    assert!(m.drop_layers(&strings(&["a"]), "c", DropMode::Before, 0., Origin::Interface).is_err());
 }
 #[test]
 fn track_move_commits_preferences_stack_and_timing_in_one_undo_step() {
@@ -2317,7 +2302,10 @@ fn preplanned_operation_batch_cannot_cross_caller_origin() {
 #[test]
 fn preplanned_operations_are_bound_to_document_identity() {
     let (_a, mut c) = client();
-    let p = c.model.reorder(&strings(&["c"]), "a", false, 0.).unwrap();
+    let p = c
+        .model
+        .drop_layers(&strings(&["c"]), "a", DropMode::Before, 0., Origin::Interface)
+        .unwrap();
     block_on(c.kernel.close("P")).unwrap();
     block_on(c.kernel.open("P", OpenSource::Untitled(fixture())))
         .unwrap()

@@ -51,49 +51,6 @@ pub enum Lens {
         height: f64,
     },
 }
-impl Lens {
-    pub fn validate(self) -> Result<()> {
-        match self {
-            Self::Perspective {
-                fov,
-                aspect,
-                near,
-                far,
-            } => {
-                if ![fov, aspect, near, far].iter().all(|v| v.is_finite())
-                    || (fov <= 0. || fov >= 180.)
-                    || aspect <= 0.
-                    || near <= 0.
-                    || far <= near
-                {
-                    return fail("Invalid perspective lens");
-                }
-            }
-            Self::Orthographic { width, height } => {
-                if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
-                    return fail("Invalid orthographic lens");
-                }
-            }
-        }
-        Ok(())
-    }
-}
-impl Pose {
-    pub fn validate(self) -> Result<()> {
-        if !self
-            .position
-            .iter()
-            .chain(self.target.iter())
-            .all(|x| x.is_finite())
-            || !self.roll.is_finite()
-            || !self.zoom.is_finite()
-            || self.zoom <= 0.
-        {
-            return fail("Invalid editor pose");
-        }
-        Ok(())
-    }
-}
 pub fn orbit(start: Pose, dx: f64, dy: f64) -> Pose {
     let o = sub(start.position, start.target);
     let r = length(o).max(0.05);
