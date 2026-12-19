@@ -383,7 +383,8 @@ impl CompatRunner {
         self.host.canvas_frames()
     }
     /// The embedder delivers applier feedback on this owner, outside AppKit/main.
-    pub fn receive_dom(&self, message: &Value) -> Result<Value> {
+    #[cfg(test)]
+    fn receive_dom(&self, message: &Value) -> Result<Value> {
         self.json(&format!(
             "(()=>{{__compat.dom.receive({message});__compat.dom.flush();return true}})()"
         ))
