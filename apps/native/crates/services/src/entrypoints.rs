@@ -149,7 +149,8 @@ impl EntryQueue {
     /// Last failed open, retained alongside the still-queued path for Show in Finder.
     /// Independent of auth failure: drain() may return an auth error while this
     /// carries a separate file error. Cleared when file delivery is retried/succeeds.
-    pub fn failed_file(&self) -> Option<&FileOpenFailure> {
+    #[cfg(test)]
+    pub(crate) fn failed_file(&self) -> Option<&FileOpenFailure> {
         self.failed_file.as_ref()
     }
     pub fn pending(&self) -> (usize, usize) {

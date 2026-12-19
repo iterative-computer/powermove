@@ -1,6 +1,8 @@
 //! N007/S114. Native OS outcomes, not Chromium permission-prompt imitation.
 //! Actual picker/Keychain/TCC/notification presentation is system-owned.
-use super::{Session, Ticket, invalid, stale, ticket, unavailable};
+#[cfg(test)]
+use super::{stale, unavailable};
+use super::{Session, Ticket, invalid, ticket};
 use crate::{Result, ServiceErrorCode};
 use std::collections::BTreeSet;
 
@@ -35,11 +37,13 @@ pub trait AuthorizationHost {
     /// screen-recording grant is inferred from trusted local UI or old Chromium policy.
     fn request(&mut self, request: &AuthorizationRequest) -> Result<Authorization>;
 }
+#[cfg(test)]
 #[derive(Default)]
-pub struct AuthorizationFlow {
+pub(crate) struct AuthorizationFlow {
     active: Option<AuthorizationRequest>,
     pub outcome: Option<Authorization>,
 }
+#[cfg(test)]
 impl AuthorizationFlow {
     pub fn begin(
         &mut self,

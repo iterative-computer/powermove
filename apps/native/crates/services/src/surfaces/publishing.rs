@@ -426,16 +426,15 @@ impl Publish {
 
 /// Immutable upload capability stays on the worker. It is never an editable
 /// folder path that could be re-read after confirmation.
-pub struct PreparedUpload<F> {
+#[cfg(test)]
+pub(crate) struct PreparedUpload<F> {
     snapshot: Snapshot,
     frozen: F,
 }
+#[cfg(test)]
 impl<F> PreparedUpload<F> {
     pub fn new(snapshot: Snapshot, frozen: F) -> Self {
         Self { snapshot, frozen }
-    }
-    pub fn snapshot(&self) -> &Snapshot {
-        &self.snapshot
     }
     /// Performs no public mutation without the exact confirmed authorization.
     /// The backend still performs signature/commit verification and preserves
@@ -472,16 +471,19 @@ pub struct Receipt {
     pub tree_sha: String,
     pub release_id: String,
 }
-pub trait PublishHost {
+#[cfg(test)]
+pub(crate) trait PublishHost {
     type Frozen;
     fn identity(&self) -> (String, String);
     /// Upload exactly these immutable bytes. No source re-read is permitted.
     fn upload_frozen(&mut self, frozen: Self::Frozen) -> crate::Result<Receipt>;
 }
-pub struct UploadOutcome {
+#[cfg(test)]
+pub(crate) struct UploadOutcome {
     authorization: Authorization,
     pub result: crate::Result<Receipt>,
 }
+#[cfg(test)]
 impl UploadOutcome {
     /// Returns the real receipt for durable provenance/reconciliation even when
     /// its originating surface has closed. Host must retain this evidence.
