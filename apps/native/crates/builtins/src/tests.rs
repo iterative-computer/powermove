@@ -2044,11 +2044,10 @@ fn viewer_studio_badge_requires_active_work_even_without_a_progress_report() {
     };
     let idle = publish(json!({"playing":false}));
     assert_eq!(idle["hasScene"], true);
-    assert!(idle["pending"].is_null());
+    assert!(idle["render"].is_null());
     let job = json!({"id":1,"width":1920,"height":1080});
     let active = publish(json!({"studioRender":job}));
     assert_eq!(active["render"], job);
-    assert_eq!(active["pending"], true);
     assert_eq!(publish(json!({"studioRender":job,"playing":true})), idle);
     assert_eq!(publish(json!({"studioRefineProgress":{"stage":"sampling"}})), idle);
     assert_eq!(publish(json!({})), idle);

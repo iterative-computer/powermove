@@ -41,10 +41,6 @@ export interface ViewerModel {
     };
     /** One paused frame being rendered, through GPU completion. */
     render?: { id: number; width: number; height: number };
-    /** Quality, paused, before the first progress report. */
-    pending?: boolean;
-    /** "guided" when this build has no Open Image Denoise (the engine's own filter). */
-    denoiser?: "oidn" | "guided";
   } | null;
 }
 /** Observed host facts, never inferred from an enqueued intent. No pixel data. */

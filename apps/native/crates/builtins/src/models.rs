@@ -698,7 +698,6 @@ impl Backend {
                     .and_then(pm_model::Value::as_str)
                     == Some("on")
             );
-            model["studio"]["denoiser"] = self.native.facts["studioDenoiser"].clone();
             // The accelerated renderer reports no sample counts. Absence
             // of progress alone says nothing about whether a job is active.
             let render = &self.native.facts["studioRender"];
@@ -709,8 +708,6 @@ impl Backend {
                 let refine = &self.native.facts["studioRefineProgress"];
                 if refine.is_object() {
                     model["studio"]["refine"] = refine.clone();
-                } else {
-                    model["studio"]["pending"] = json!(true);
                 }
             }
         }
