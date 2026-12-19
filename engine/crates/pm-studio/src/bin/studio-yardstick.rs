@@ -227,7 +227,7 @@ fn main() {
                 if !fiber_layers.is_empty() {
                     policy.fiber = true;
                 }
-                let mut path = policy.choose(false, native, temporal);
+                let mut path = policy.choose(false, native, temporal, false);
                 if moving && temporal && policy.temporal_motion(w, h) {
                     path = Strategy::Temporal;
                 }
