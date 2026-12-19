@@ -62,6 +62,9 @@ struct Params {
 const GRID_CELLS: u64 = 1 << 19;
 /// Photons traced per sample batch when caustics are on.
 const PHOTONS_PER_PASS: u32 = 1 << 18;
+/// Photons per submission, so that slower Macs stay well under the GPU
+/// watchdog and a large map can be cancelled part-way.
+const PHOTON_CHUNK: u32 = PHOTONS_PER_PASS * 8;
 /// How much of the photon map to trace for a frame that plays once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PhotonBudget {
@@ -5019,6 +5022,62 @@ impl Renderer {
         pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
     }
 
+    /// Photons to launch for the whole map under the current budget.
+    fn budgeted_photons(&mut self, complete: u32) -> u32 {
+        self.coarse_photons = self.precompute_caustics && self.photon_budget != PhotonBudget::Complete;
+        if self.coarse_photons { complete / self.photon_budget.divisor() } else { complete }
+    }
+
+    /// Trace `count` photons from every light into the grid, `chunk` at a time.
+    /// `p` describes the frame. Seed, launch count and progress are filled in.
+    /// `restart` clears the map first, as does an empty one. Returns false if
+    /// cancelled between chunks, which leaves no partial map marked complete.
+    fn emit_photons(&mut self, mut p: Params, count: u32, chunk: u32, mask: Option<u32>, restart: bool, cancelled: &dyn Fn() -> bool) -> bool {
+        if let Some(replay) = &mut self.photon_replay {
+            // Clearing the grid also clears the stored paths behind it.
+            replay.fall_back();
+            p.iris = [0.; 4];
+        }
+        let use_rt = self.uses_hardware_rt();
+        let mut emitted = 0;
+        let mut index = 0u32;
+        while emitted < count {
+            if index > 0 && cancelled() {
+                self.photons_emitted = 0.;
+                return false;
+            }
+            let batch = (count - emitted).min(chunk);
+            p.dims[2] = if self.precompute_caustics { index + 1 } else { self.frame.wrapping_add(index + 1) };
+            p.caustic[1] = self.photons_emitted + emitted as f32;
+            p.caustic[3] = batch as f32;
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            if index == 0 && (restart || self.photons_emitted == 0.) {
+                enc.clear_buffer(&self.grid, 0, None);
+            }
+            self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
+            let group = self.trace_group().clone();
+            {
+                let mut pass = enc.begin_compute_pass(&named_pass("studio photons"));
+                if use_rt {
+                    let rt = self.rt.as_ref().unwrap();
+                    pass.set_pipeline(&rt.photons[&mask]);
+                    pass.set_bind_group(1, rt.group.as_ref(), &[]);
+                } else {
+                    pass.set_pipeline(&self.sw.as_ref().unwrap().photons);
+                }
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(batch.div_ceil(64).min(4096), batch.div_ceil(64 * 4096), 1);
+            }
+            self.queue.submit([enc.finish()]);
+            emitted += batch;
+            index += 1;
+            if emitted < count {
+                self.wait();
+            }
+        }
+        true
+    }
+
     fn trace_impl(&mut self, spp:u32, bounces:u32, reset:bool, clamp:u32, min_samples:u32, budget_ms:u64, cancelled:&dyn Fn()->bool, wait:bool, progress:Option<&dyn Fn(u32,u32)->bool>)->f64 {
         // Before the configured floor every pixel is active. Skip building
         // a full-screen index list and probing the GPU for convergence.
@@ -5095,71 +5154,18 @@ impl Renderer {
                 let glance = self.caustic_watch.glancing();
                 let replayed = !glance && self.photon_replay.is_some() && use_rt && self.precompute_caustics
                     && photon_mask.is_some_and(|mask| self.try_replay(p, mask));
-                let mut photon_cancelled = false;
                 if !replayed {
-                    if let Some(replay) = &mut self.photon_replay {
-                        replay.fall_back();
-                        p.iris = [0.; 4];
-                    }
-                    self.coarse_photons = self.precompute_caustics && self.photon_budget != PhotonBudget::Complete;
-                    if self.coarse_photons {
-                        photon_count /= self.photon_budget.divisor();
-                    }
+                    photon_count = self.budgeted_photons(photon_count);
                     if glance {
                         self.coarse_photons = true;
                         photon_count = photon_count.min(PHOTONS_PER_PASS * 64 / caustic_watch::GLANCE);
                     }
-                    let chunk_limit = if self.photon_replay.is_some() {
-                        photon_count.max(1)
-                    } else {
-                        PHOTONS_PER_PASS * 8
-                    };
-                    let mut remaining = photon_count;
-                    let mut chunk_idx = 0u32;
-                    let mut emitted_this_pass = 0u32;
-                    while remaining > 0 {
-                        if chunk_idx > 0 && cancelled() {
-                            self.photons_emitted = 0.0;
-                            photon_cancelled = true;
-                            break;
-                        }
-                        let batch_photons = remaining.min(chunk_limit);
-                        p.dims[2] = if self.precompute_caustics {
-                            chunk_idx.wrapping_add(1)
-                        } else {
-                            self.frame.wrapping_add(chunk_idx).wrapping_add(1)
-                        };
-                        p.caustic[1] = self.photons_emitted + emitted_this_pass as f32;
-                        p.caustic[3] = batch_photons as f32;
-                        let mut enc = self.device.create_command_encoder(&Default::default());
-                        if chunk_idx == 0 && (reset && first || self.photons_emitted == 0.) {
-                            enc.clear_buffer(&self.grid, 0, None);
-                        }
-                        self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
-                        let group = self.trace_group().clone();
-                        {
-                            let mut pass = enc.begin_compute_pass(&named_pass("studio photons"));
-                            if use_rt {
-                                let rt = self.rt.as_ref().unwrap();
-                                pass.set_pipeline(&rt.photons[&photon_mask]);
-                                pass.set_bind_group(1, rt.group.as_ref(), &[]);
-                            } else {
-                                pass.set_pipeline(&self.sw.as_ref().unwrap().photons);
-                            }
-                            pass.set_bind_group(0, &group, &[]);
-                            pass.dispatch_workgroups(batch_photons.div_ceil(64).min(4096), batch_photons.div_ceil(64 * 4096), 1);
-                        }
-                        self.queue.submit([enc.finish()]);
-                        if remaining > batch_photons {
-                            self.wait();
-                        }
-                        emitted_this_pass += batch_photons;
-                        remaining -= batch_photons;
-                        chunk_idx += 1;
+                    // A replay repeats the launches of one dispatch, so a full
+                    // map that stands in for it must not be split either.
+                    let chunk = if self.photon_replay.is_some() { photon_count.max(1) } else { PHOTON_CHUNK };
+                    if !self.emit_photons(p, photon_count, chunk, photon_mask, reset && first, cancelled) {
+                        break;
                     }
-                }
-                if photon_cancelled {
-                    break;
                 }
                 if self.precompute_caustics {
                     // Replayed deposits and the trace use the same queue. Waiting here
@@ -5410,67 +5416,25 @@ impl Renderer {
         }
 
         // 1. Optional precomputed caustic photon pass (exact same physics as Path::Adaptive).
-        //    Chunk large photon passes (<= ~2.1M photons per submit) so slower Macs
-        //    stay well under the macOS GPU watchdog and stay cancellable mid-pass.
         if mapped && (!self.precompute_caustics || self.photons_emitted == 0.0) {
             let photon_start = Instant::now();
-            let mut photon_count = if self.precompute_caustics {
+            let photon_count = self.budgeted_photons(if self.precompute_caustics {
                 PHOTONS_PER_PASS * 64
             } else {
                 PHOTONS_PER_PASS * 4
-            };
-            self.coarse_photons = self.precompute_caustics && self.photon_budget != PhotonBudget::Complete;
-            if self.coarse_photons {
-                photon_count /= self.photon_budget.divisor();
+            });
+            let mut p = self.base;
+            p.dims = [w, h, 0, 4];
+            p.ambient[3] = self.sampling_policy.packed() as f32;
+            p.counts = [self.light_count, bounces, 1, clamp];
+            p.opts = [0, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
+            p.caustic = [self.bounds[3] / 160.0, 0., if self.precompute_caustics { 2.0 } else { 1.0 }, 0.];
+            if !self.emit_photons(p, photon_count, PHOTON_CHUNK, None, true, cancelled) {
+                restore(self);
+                return Err("Studio refinement superseded".into());
             }
-            let chunk_limit = PHOTONS_PER_PASS * 8;
-            let mut remaining = photon_count;
-            let mut chunk_idx = 0u32;
-            let mut emitted_in_pass = 0u32;
-            while remaining > 0 {
-                if cancelled() {
-                    // Never leave a partially emitted photon map marked complete.
-                    self.photons_emitted = 0.0;
-                    restore(self);
-                    return Err("Studio refinement superseded".into());
-                }
-                let batch_photons = remaining.min(chunk_limit);
-                let mut p = self.base;
-                let seed_frame = if self.precompute_caustics {
-                    chunk_idx.wrapping_add(1)
-                } else {
-                    self.frame.wrapping_add(chunk_idx).wrapping_add(1)
-                };
-                p.dims = [w, h, seed_frame, 4];
-                p.ambient[3] = self.sampling_policy.packed() as f32;
-                p.counts = [self.light_count, bounces, 1, clamp];
-                p.opts = [0, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
-                p.caustic = [self.bounds[3] / 160.0, self.photons_emitted + emitted_in_pass as f32, if self.precompute_caustics { 2.0 } else { 1.0 }, batch_photons as f32];
-                let mut enc = self.device.create_command_encoder(&Default::default());
-                if chunk_idx == 0 {
-                    enc.clear_buffer(&self.grid, 0, None);
-                }
-                self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
-                let group = self.trace_group().clone();
-                {
-                    let mut pass = enc.begin_compute_pass(&named_pass("studio photons"));
-                    if use_rt {
-                        let rt = self.rt.as_ref().unwrap();
-                        pass.set_pipeline(&rt.photons[&None]);
-                        pass.set_bind_group(1, rt.group.as_ref(), &[]);
-                    } else {
-                        pass.set_pipeline(&self.sw.as_ref().unwrap().photons);
-                    }
-                    pass.set_bind_group(0, &group, &[]);
-                    pass.dispatch_workgroups(batch_photons.div_ceil(64).min(4096), batch_photons.div_ceil(64 * 4096), 1);
-                }
-                self.queue.submit([enc.finish()]);
-                self.wait();
-                emitted_in_pass += batch_photons;
-                remaining -= batch_photons;
-                chunk_idx += 1;
-            }
-            self.photons_emitted += emitted_in_pass as f32;
+            self.wait();
+            self.photons_emitted += photon_count as f32;
             self.timings.photon_setup_ms += photon_start.elapsed().as_secs_f64() * 1000.0;
         }
 

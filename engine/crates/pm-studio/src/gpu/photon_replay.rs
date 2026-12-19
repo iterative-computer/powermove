@@ -1048,6 +1048,81 @@ fn test_guard() {
         assert!(r.photon_replay.as_ref().unwrap().saved.is_none());
     }
 
+    /// An adaptive still clears the whole grid, which holds the stored paths
+    /// as well. The next moving frame must not replay what is left of them.
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    #[test]
+    fn an_adaptive_still_between_moving_frames_drops_the_stored_paths() {
+        use crate::math::{Vec3, v3};
+        use crate::mesh::sphere;
+        use crate::scatter::Instance;
+        use crate::scene::{GpuLight, Material, Object};
+        let Ok(mut r) = Renderer::new(24, 16) else {
+            return;
+        };
+        if !r.hardware_rt {
+            return;
+        }
+        r.photon_replay = Some(Box::default());
+        r.set_precomputed_caustics(true);
+        let mut scene = crate::scene::preset("caustics", "blue", 0.).unwrap();
+        scene.shadow_catcher = true;
+        scene.lights.clear();
+        scene.extra_lights = vec![GpuLight::sphere(v3(0., 60., 0.), 0.4, Vec3::splat(300.))];
+        scene.objects = vec![
+            Object { mesh: sphere(v3(0., 7., 0.), 6., 20, 40), material: 0 },
+            Object { mesh: sphere(v3(0., 30., 0.), 3., 12, 24), material: 1 },
+        ];
+        scene.materials = vec![
+            Material::glass(Vec3::splat(1.), 0.),
+            Material::dielectric(Vec3::splat(0.3), 1.),
+        ];
+        scene.instances = vec![
+            Instance::default(),
+            Instance { object: 1, layer: Some(1), ..Default::default() },
+        ];
+        let mut flux = |replay: bool| {
+            r.discard_replay();
+            scene.instances[1].position.x = 0.;
+            r.set_scene(&scene, &scene.prepare());
+            for x in [0.15, 8.] {
+                scene.instances[1].position.x = x;
+                let prepared = scene.prepare();
+                let boxes = prepared
+                    .instancing
+                    .as_ref()
+                    .unwrap()
+                    .placements
+                    .iter()
+                    .map(|p| match p.geometry {
+                        0 => [[-6., 1., -6.], [6., 13., 6.]],
+                        _ => [[x - 3., 27., -3.], [x + 3., 33., 3.]],
+                    })
+                    .collect::<Vec<_>>();
+                if replay {
+                    r.update_bounded_placements(&scene, &prepared, &boxes);
+                } else {
+                    r.update_instance_placements(&scene, &prepared);
+                }
+                r.set_scene_bounds([0., 15., 0., 55.]);
+                r.trace_instant_neural(1, 6, 64, true);
+                if x < 1. {
+                    assert_eq!(r.photon_replay.as_ref().unwrap().saved.is_some(), replay);
+                    r.trace_adaptive_variable(4, 4, 8, 64, 0., 0., 0, false, &|| false).unwrap();
+                }
+            }
+            r.read_f32(&r.grid, GRID_BYTES)
+                .chunks_exact(8)
+                .filter(|c| c[4].to_bits() > 0)
+                .flat_map(|c| c[..3].to_vec())
+                .map(f64::from)
+                .sum::<f64>()
+        };
+        let full = flux(false);
+        let reused = flux(true);
+        assert!(full > 0. && (full - reused).abs() < 1e-3 * full, "{full} {reused}");
+    }
+
     /// Two lamps around a glass ball, one of them moving. The moving share
     /// must match a full trace, and a stop must not disturb the rest.
     #[test]
