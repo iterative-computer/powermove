@@ -190,6 +190,60 @@ impl AtomicOutput {
         &self.temp
     }
 
+    /// Only adjust our own staging item. Keep its descriptor across publication
+    /// so the second check cannot affect another file at the destination.
+    #[cfg(target_os = "macos")]
+    fn visibility_handle(&self) -> Option<fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        if self.overwrite == Overwrite::InPlace
+            || self
+                .destination
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+        {
+            return None;
+        }
+        visibility_result(
+            fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&self.temp),
+        )
+    }
+
+    fn publish(&self, move_item: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
+        // Open before applying a potentially write-only mode.
+        #[cfg(target_os = "macos")]
+        let item = self.visibility_handle();
+
+        if let Some(mut mode) = self.mode {
+            if self.folder {
+                // Folders keep the owner's search bit with an owner-only mode.
+                mode |= (mode & 0o444) >> 2;
+            }
+            set_mode(&self.temp, mode)?;
+        }
+        // InPlace replaces a host-owned scratch file. User outputs must
+        // survive Replace, including outputs from earlier versions (N4).
+        if !self.folder && self.overwrite == Overwrite::Replace {
+            archive_existing(&self.destination)?;
+        }
+
+        // iCloud can mark a dot-prefixed temporary UF_HIDDEN during a long
+        // archive copy, or while a hard link still shares the temporary name.
+        #[cfg(target_os = "macos")]
+        if let Some(file) = &item {
+            visibility_result(clear_hidden(file));
+        }
+        move_item()?;
+        #[cfg(target_os = "macos")]
+        if let Some(file) = &item {
+            visibility_result(clear_hidden(file));
+        }
+        Ok(())
+    }
+
     /// Moves the finished temporary file into place and returns the destination.
     pub fn commit(mut self) -> Result<PathBuf, Error> {
         if self.folder {
@@ -200,16 +254,16 @@ impl AtomicOutput {
         if meta.len() == 0 {
             return Err(Error::Io("the encoder wrote an empty file".into()));
         }
-        if let Some(mode) = self.mode {
-            set_mode(&self.temp, mode)?;
-        }
+        self.publish(|| self.move_file())?;
+        self.committed = true;
+        remove_sidecars(&self.temp);
+        forget(self.ledger.take().as_deref());
+        Ok(self.destination.clone())
+    }
+
+    fn move_file(&self) -> Result<(), Error> {
         match self.overwrite {
             Overwrite::Replace | Overwrite::InPlace => {
-                // InPlace replaces a host-owned scratch file. User outputs must
-                // survive Replace, including outputs from earlier versions (N4).
-                if self.overwrite == Overwrite::Replace {
-                    archive_existing(&self.destination)?;
-                }
                 fs::rename(&self.temp, &self.destination).map_err(|e| {
                     Error::Io(format!("moving into {}: {e}", self.destination.display()))
                 })?;
@@ -228,14 +282,9 @@ impl AtomicOutput {
                 }
             }
         }
-        self.committed = true;
-        remove_sidecars(&self.temp);
-        forget(self.ledger.take().as_deref());
-        Ok(self.destination.clone())
+        Ok(())
     }
-}
 
-impl AtomicOutput {
     fn commit_folder(mut self) -> Result<PathBuf, Error> {
         let io = |e: io::Error, p: &Path| Error::Io(format!("{}: {e}", p.display()));
         let mut files: Vec<PathBuf> = fs::read_dir(&self.temp)
@@ -271,11 +320,7 @@ impl AtomicOutput {
                 // sequence from an earlier, longer export.
                 remove_stale_frames(&self.destination, &names)?;
             }
-            _ => {
-                if let Some(mode) = self.mode {
-                    // Folders keep the owner's search bit with an owner-only mode.
-                    set_mode(&self.temp, mode | ((mode & 0o444) >> 2))?;
-                }
+            _ => self.publish(|| {
                 // rename(2) replaces a destination folder only when it is empty:
                 // the host's own folder (in place), or nothing at all.
                 fs::rename(&self.temp, &self.destination).map_err(|e| {
@@ -287,13 +332,39 @@ impl AtomicOutput {
                     } else {
                         io(e, &self.destination)
                     }
-                })?;
-            }
+                })
+            })?,
         }
         self.committed = true;
         forget(self.ledger.take().as_deref());
         Ok(self.destination.clone())
     }
+}
+
+// A volume may deny flag changes. Never discard a verified export over this.
+#[cfg(target_os = "macos")]
+fn visibility_result<T>(result: io::Result<T>) -> Option<T> {
+    use io::Write;
+    result
+        .inspect_err(|e| {
+            let _ = writeln!(
+                io::stderr(),
+                "pm-export: cannot ensure Finder visibility: {e}"
+            );
+        })
+        .ok()
+}
+
+#[cfg(target_os = "macos")]
+fn clear_hidden(file: &fs::File) -> io::Result<()> {
+    use std::os::{fd::AsRawFd, macos::fs::MetadataExt};
+    let flags = file.metadata()?.st_flags();
+    if flags & libc::UF_HIDDEN != 0
+        && unsafe { libc::fchflags(file.as_raw_fd(), flags & !libc::UF_HIDDEN) } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// `<name>_<digits>.<ext>` split into (name, digit count, ext).
@@ -605,6 +676,113 @@ mod tests {
                 0o600
             );
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn visible_exports_drop_only_the_temporary_hidden_flag() {
+        use std::os::{fd::AsRawFd, macos::fs::MetadataExt};
+
+        let dir = scratch("visibility");
+        for (name, policy, folder) in [
+            ("New.mp4", Overwrite::Fail, false),
+            ("Existing.mov", Overwrite::Replace, false),
+            ("Frames", Overwrite::Fail, true),
+            (".Private.mov", Overwrite::Fail, false),
+            ("Host.part", Overwrite::InPlace, false),
+        ] {
+            let dest = dir.join(name);
+            let out = if folder {
+                let out = AtomicOutput::folder(&dest, policy, None).unwrap();
+                fs::write(out.temp_path().join("Frames_00000.png"), b"frame").unwrap();
+                out
+            } else {
+                if policy != Overwrite::Fail {
+                    fs::write(&dest, b"old").unwrap();
+                }
+                let out = match policy {
+                    Overwrite::InPlace => AtomicOutput::in_place(&dest, "mov", None),
+                    // The requested output mode need not grant read access.
+                    Overwrite::Fail => AtomicOutput::new(&dest, policy, Some(0o200)),
+                    Overwrite::Replace => AtomicOutput::new(&dest, policy, Some(0o600)),
+                }
+                .unwrap();
+                fs::write(out.temp_path(), b"movie").unwrap();
+                out
+            };
+            // Simulate iCloud marking a dot-prefixed staging item as hidden.
+            let temp = fs::File::open(out.temp_path()).unwrap();
+            let flags = temp.metadata().unwrap().st_flags() | libc::UF_NODUMP | libc::UF_HIDDEN;
+            assert_eq!(unsafe { libc::fchflags(temp.as_raw_fd(), flags) }, 0);
+            drop(temp);
+            out.commit().unwrap();
+            let flags = fs::metadata(&dest).unwrap().st_flags();
+            assert_eq!(
+                flags & libc::UF_HIDDEN != 0,
+                name.starts_with('.') || policy == Overwrite::InPlace,
+                "{name}"
+            );
+            assert_ne!(flags & libc::UF_NODUMP, 0, "{name}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn visibility_open_failure_does_not_discard_the_export() {
+        let dir = scratch("visibility-open");
+        let dest = dir.join("Movie.mp4");
+        let out = AtomicOutput::new(&dest, Overwrite::Fail, Some(0o600)).unwrap();
+        fs::write(out.temp_path(), b"movie").unwrap();
+        // Simulate a volume that permits publication but denies the extra read.
+        set_mode(out.temp_path(), 0o200).unwrap();
+        out.commit().unwrap();
+        assert_eq!(fs::read(dest).unwrap(), b"movie");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn visibility_is_rechecked_after_unlinking_the_temporary_name() {
+        use std::os::{fd::AsRawFd, macos::fs::MetadataExt};
+
+        let dir = scratch("visibility-recheck");
+        let dest = dir.join("Movie.mp4");
+        let out = AtomicOutput::new(&dest, Overwrite::Fail, None).unwrap();
+        fs::write(out.temp_path(), b"movie").unwrap();
+        out.publish(|| {
+            fs::hard_link(out.temp_path(), &dest).unwrap();
+            let file = fs::File::open(out.temp_path()).unwrap();
+            assert_eq!(
+                unsafe { libc::fchflags(file.as_raw_fd(), libc::UF_HIDDEN) },
+                0
+            );
+            fs::remove_file(out.temp_path()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::metadata(dest).unwrap().st_flags() & libc::UF_HIDDEN, 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn merging_frames_preserves_an_existing_folders_visibility() {
+        use std::os::{fd::AsRawFd, macos::fs::MetadataExt};
+
+        let dir = scratch("visibility-merge");
+        let dest = dir.join("Frames");
+        fs::create_dir(&dest).unwrap();
+        let folder = fs::File::open(&dest).unwrap();
+        assert_eq!(
+            unsafe { libc::fchflags(folder.as_raw_fd(), libc::UF_HIDDEN) },
+            0
+        );
+        let out = AtomicOutput::folder(&dest, Overwrite::Replace, None).unwrap();
+        fs::write(out.temp_path().join("Frames_00000.png"), b"frame").unwrap();
+        out.commit().unwrap();
+        assert_ne!(fs::metadata(dest).unwrap().st_flags() & libc::UF_HIDDEN, 0);
         fs::remove_dir_all(dir).unwrap();
     }
 
