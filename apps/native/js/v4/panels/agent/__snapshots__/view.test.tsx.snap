@@ -11124,16 +11124,16 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
           },
           "overflow": "hidden",
           "paddingBottom": {
-            "token": "space.md",
+            "token": "space.lg",
           },
           "paddingLeft": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingRight": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingTop": {
-            "token": "space.md",
+            "token": "space.lg",
           },
         },
       },
@@ -20464,16 +20464,16 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
           },
           "overflow": "hidden",
           "paddingBottom": {
-            "token": "space.md",
+            "token": "space.lg",
           },
           "paddingLeft": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingRight": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingTop": {
-            "token": "space.md",
+            "token": "space.lg",
           },
         },
       },
@@ -22418,16 +22418,16 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
           },
           "overflow": "hidden",
           "paddingBottom": {
-            "token": "space.md",
+            "token": "space.lg",
           },
           "paddingLeft": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingRight": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingTop": {
-            "token": "space.md",
+            "token": "space.lg",
           },
         },
       },
@@ -30895,16 +30895,16 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
           },
           "overflow": "hidden",
           "paddingBottom": {
-            "token": "space.md",
+            "token": "space.lg",
           },
           "paddingLeft": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingRight": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingTop": {
-            "token": "space.md",
+            "token": "space.lg",
           },
         },
       },
@@ -32849,16 +32849,16 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
           },
           "overflow": "hidden",
           "paddingBottom": {
-            "token": "space.md",
+            "token": "space.lg",
           },
           "paddingLeft": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingRight": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingTop": {
-            "token": "space.md",
+            "token": "space.lg",
           },
         },
       },
@@ -34778,16 +34778,16 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
           },
           "overflow": "hidden",
           "paddingBottom": {
-            "token": "space.md",
+            "token": "space.lg",
           },
           "paddingLeft": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingRight": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingTop": {
-            "token": "space.md",
+            "token": "space.lg",
           },
         },
       },
@@ -36503,16 +36503,16 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
           },
           "overflow": "hidden",
           "paddingBottom": {
-            "token": "space.md",
+            "token": "space.lg",
           },
           "paddingLeft": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingRight": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingTop": {
-            "token": "space.md",
+            "token": "space.lg",
           },
         },
       },
@@ -44846,16 +44846,16 @@ exports[`spec §4 stalled: op-tree snapshot and Rust wire/accessibility validato
           },
           "overflow": "hidden",
           "paddingBottom": {
-            "token": "space.md",
+            "token": "space.lg",
           },
           "paddingLeft": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingRight": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingTop": {
-            "token": "space.md",
+            "token": "space.lg",
           },
         },
       },
@@ -47000,16 +47000,16 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           },
           "overflow": "hidden",
           "paddingBottom": {
-            "token": "space.md",
+            "token": "space.lg",
           },
           "paddingLeft": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingRight": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingTop": {
-            "token": "space.md",
+            "token": "space.lg",
           },
         },
       },
@@ -47852,16 +47852,16 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           },
           "overflow": "hidden",
           "paddingBottom": {
-            "token": "space.md",
+            "token": "space.lg",
           },
           "paddingLeft": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingRight": {
-            "token": "space.lg",
+            "token": "space.xl",
           },
           "paddingTop": {
-            "token": "space.md",
+            "token": "space.lg",
           },
         },
       },

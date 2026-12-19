@@ -145,10 +145,6 @@ declare namespace pm {
     function state(): Promise<ProjectState>;
     /** Lint: blank spans, layers that never show, offline media, clips past their media, clipping audio. Run before finishing. */
     function check(): Promise<ProjectCheck>;
-    /** The project's memory, shared by every agent (Aero, Claude Code, Codex) and the person (Settings ▸ Project ▸ Notes): goal, rules, facts, decisions (read). Each run already gets it as PROJECT MEMORY; read this for older notes. */
-    function memory(): Promise<ProjectMemory>;
-    /** Keep, update or remove a memory note, one plain sentence, for later turns of any agent: the goal, a lasting rule or preference (constraint), what footage shows or says and where its beats are, names and brand values (fact), a decision and why, a rejected idea, feedback, or open work. `{ operation: "update" | "remove", id }` fixes or drops a stale note. */
-    function remember(entry: Omit<ToolArgs["project_memory"], "operation" | "limit"> & { operation?: "add" | "update" | "remove" }): Promise<JsonObject>;
     /** Settings ▸ Project in one place. get: the project's id and name and the open composition's settings. set: rename the project (name) and change the composition (size, rate, duration, background, work area, colour depth, audio gain/limit, shutter) — document edits, each set one Undo step; an unknown field is an error listing the valid ones. To show the person the Project Settings page, add { builtin: "projectSettings" } to pm.chrome.projectMenu or run the "projectSettings" command. */
     namespace settings {
       function get(): Promise<{ projectId: string; name: string | null; composition: ProjectState["composition"] }>;
@@ -196,7 +192,7 @@ declare namespace pm {
     function get(ids: readonly LayerId[]): Promise<LayerDetail[]>;
     /** Add a layer (solid, text, shape, adjustment, null, group, captions…). For media use pm.media.add. Placement: a solid (like an adjustment layer or pre-comp) is placed by its top-left corner, so position (0, 0) with c.w/c.h fills from the frame's top-left, and a bar along the bottom is position.y = height − c.h; shapes and nulls sit centred on their position (default: the frame's centre), and text by its alignment. A solid's or shape's c.w, c.h and c.radius animate like any property (pm.keyframes.set), so a bar can grow without stretching its corners. */
     function add<T extends AddableLayerType>(type: T, options?: AddLayerOptions): Promise<LayerId>;
-    /** Name, timing, visibility, lock, blend mode, parent, 3D, fit in the frame… of one or more layers. Pass `preserveHandEdits: false` only after an explicit human steer. */
+    /** Name, timing, visibility, lock, blend mode, parent, 3D, fit in the frame… of one or more layers. */
     function set(ids: LayerId | readonly LayerId[], patch: LayerPatch, options?: { preserveHandEdits?: boolean }): Promise<void>;
     /** Delete layers (no ripple; use pm.timeline.closeGap or cut for that). */
     function remove(ids: LayerId | readonly LayerId[]): Promise<void>;
@@ -1001,7 +997,6 @@ interface ProjectCheck {
   ok: boolean;
   issues: { kind: string; message: string; layerId?: LayerId; ranges?: [Seconds, Seconds][] }[];
 }
-interface ProjectMemory { [section: string]: Json }
 interface Composition { id: CompositionId; name: string; width: number; height: number; fps: number; duration: Seconds; open: boolean }
 interface CompositionOptions { id?: string; name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color }
 interface CompositionPatch { name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color; workArea?: [Seconds, Seconds]; audioGain?: number; /** The master limiter's true-peak ceiling in dBTP (−24 to 0), the mix's last stage; null turns it off. */ audioLimit?: number | null; colorDepth?: 8 | 16 | 32; shutter?: number }
@@ -1882,7 +1877,7 @@ interface KeyBinding { command: string; args: Json[]; keys: string[]; preset: st
 interface Presented { presented: PresentLog; result: JsonObject }
 
 // #topic commands-raw
-/** Co-edit protection option accepted by edit commands: defaults to true for static hand edits and live co-edit conflicts. Prior hand edits do not block keyframes. Set `preserveHandEdits: false` only after an explicit human steer asking to overwrite those specific values. */
+/** Legacy option accepted for compatibility. Prior manual edits do not block agent commands. */
 interface HandEditOption { preserveHandEdits?: boolean }
 /** The typed edit commands pm.edit applies (each pm function above is one of these). Times are composition seconds. */
 type Command = HandEditOption & (

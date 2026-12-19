@@ -69,6 +69,22 @@ pub fn expected_catalog() -> Value {
             .expect("existing main tool");
         *base = overlay.clone();
     }
+    // The historical reference includes the retired agent notes tool.
+    let tools = catalog["tools"].as_array_mut().unwrap();
+    tools.retain(|tool| tool["name"] != "project_memory");
+    for tool in tools {
+        let text = tool["description"].as_str().unwrap();
+        match tool["name"].as_str() {
+            Some("get_project_state") => tool["description"] = json!(text.trim_start_matches(
+                "Honor the project memory index (goal, rules, open items and latest decisions); use project_memory for details. ",
+            )),
+            Some("edit_layer_strips") => tool["description"] = json!(text.replace(
+                "Locks and protected hand edits are respected; locked layers must be unlocked in the editor.",
+                "To unlock a layer, first send a state patch containing only locked: false.",
+            )),
+            _ => {}
+        }
+    }
     // Live viewer guidance extends the frozen source by an exact pinned delta.
     let viewer = include_bytes!("../../mcp/fixtures/viewer-handles-native-catalog.json");
     assert_eq!(
@@ -297,30 +313,24 @@ pub fn run(
             "Exact pinned main plus owner-selected Studio name, description and input schema",
             || exact(tool, pm_mcp::catalog::spec(name).unwrap_or(&Value::Null))
         );
-        let (backing, mac) = if name == "project_memory" {
-            ("delta-data:project-memory-index-and-tool".into(), false)
-        } else {
-            (
-                format!("main:mcp:{name}"),
-                matches!(
-                    name,
-                    "render_frames"
-                        | "probe_media"
-                        | "sample_media_frames"
-                        | "media_contact_sheet"
-                        | "media_waveform"
-                        | "export_video"
-                        | "get_workspace_state"
-                        | "open_panel"
-                        | "get_panel_state"
-                        | "interact_panel"
-                        | "capture_panel"
-                        | "computer_use_panel"
-                        | "inspect_creative_workspace"
-                        | "inspect_creative_extension"
-                ),
-            )
-        };
+        let backing = format!("main:mcp:{name}");
+        let mac = matches!(
+            name,
+            "render_frames"
+                | "probe_media"
+                | "sample_media_frames"
+                | "media_contact_sheet"
+                | "media_waveform"
+                | "export_video"
+                | "get_workspace_state"
+                | "open_panel"
+                | "get_panel_state"
+                | "interact_panel"
+                | "capture_panel"
+                | "computer_use_panel"
+                | "inspect_creative_workspace"
+                | "inspect_creative_extension"
+        );
         cases.push(blocked(format!("MAIN.MCP.{name}.behavior"),"W033","main-tool-behavior",&backing,format!("Execute the complete pinned main tool body, including lifecycle/results/error precedence: {}. {}",tool["description"].as_str().unwrap(),pm_mcp::catalog::backing(name)),mac));
     }
     for field in [
@@ -340,47 +350,23 @@ pub fn run(
         );
     }
     check!(
-        "MAIN.A07.project-memory-call",
+        "MAIN.A07.retired-project-notes",
         "W030",
         "main-mcp-execution",
-        "Actual main project_memory list call through the native MCP session",
-        || {
-            let mut f = crate::fixture::Fixture::new()?;
-            let result = f
-                .session
-                .call("project_memory", json!({"operation":"list"}));
-            if result["isError"] == true {
-                Err(format!(
-                    "main project_memory list refused: {}",
-                    result["content"][0]["text"]
-                ))
-            } else {
-                let value: Value = serde_json::from_str(
-                    result["content"][0]["text"]
-                        .as_str()
-                        .ok_or("missing memory content")?,
-                )
-                .map_err(|e| e.to_string())?;
-                exact(&json!({"memory":[],"total":0}), &value)
-            }
-        }
-    );
-    check!(
-        "MAIN.A07.memory-index",
-        "W030",
-        "main-mcp-execution",
-        "Current main empty project exposes the memory index without edits",
+        "Agent project notes have no callable tool or project state index",
         || {
             let mut f = crate::fixture::Fixture::new()?;
             let before = f.document()?;
             let revision = f.revision();
-            let state = f.call("get_project_state", json!({}))?;
-            exact(
-                &json!({"total":0,"goal":null,"constraints":[],"open":[],"recent":[]}),
-                &state["memory"],
-            )?;
+            let result = f.session.call("project_memory", json!({"operation":"list"}));
+            if result["isError"] != true || pm_mcp::catalog::spec("project_memory").is_some() {
+                return Err("retired project notes tool is still available".into());
+            }
+            if f.call("get_project_state", json!({}))?.get("memory").is_some() {
+                return Err("project state still includes agent notes".into());
+            }
             if f.document()? != before || f.revision() != revision {
-                return Err("memory inspection changed authored state".into());
+                return Err("inspection changed authored state".into());
             }
             Ok(())
         }

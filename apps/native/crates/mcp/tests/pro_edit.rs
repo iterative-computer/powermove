@@ -272,7 +272,7 @@ fn stdio_framing_reports_parse_errors_and_caps_input_size() {
 }
 
 #[test]
-fn mcp_origin_always_respects_protected_hand_edits() {
+fn mcp_can_move_a_clip_after_manual_timing_edits() {
     let mut protected = clip("protected", 0., 4., 0);
     protected["locked_intent"] = json!({"timing":true});
     let replies = process(
@@ -285,6 +285,6 @@ fn mcp_origin_always_respects_protected_hand_edits() {
         ],
         vec![protected],
     );
-    assert_eq!(replies[0]["result"]["isError"], true);
-    assert_eq!(decoded(&replies[1])["layers"][0]["from"], 0.);
+    assert_eq!(replies[0]["result"]["isError"], false);
+    assert_eq!(decoded(&replies[1])["layers"][0]["from"], 1.);
 }

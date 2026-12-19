@@ -784,12 +784,6 @@ impl Backend {
             "binding":fields["project.masteringPeak"],"disabled":!hdr}),
         );
         rows.extend(self.export_default_rows(root, comp)?);
-        let memory = self.fields(&json!(["memory.enabled"]))?;
-        rows.push(json!({"id":"memory.enabled","section":"project","group":"Project Memory",
-            "label":"Use Project Memory","control":"switch", "disabled":false,
-            "value":root.get("memoryEnabled").map(pm_model::Node::to_value) != Some(pm_model::Value::Bool(false)),
-            "detail":"Agents read these notes before they edit, and add to them as they work. Turning it off keeps the notes but hides them from agents.",
-            "binding":memory["memory.enabled"]}));
         rows.extend(media);
         Ok(rows)
     }
@@ -1006,26 +1000,6 @@ impl Backend {
         }
         let shortcuts = |op: &str, value: &Value| json!({"name": "shortcuts", "args": [{"op": op, "value": value}]});
         match action["type"].as_str() {
-            Some("row") if action["id"] == "memory.forget" => {
-                let id = action["action"]
-                    .as_str()
-                    .filter(|id| !id.is_empty() && id.len() <= 120)
-                    .ok_or("Missing project note to forget")?;
-                let p = self.published().ok_or("No open project")?;
-                let root = p.snapshot.root().ok_or("Project closed")?;
-                Ok(NativeCommand::Kernel(
-                    Request::new(
-                        self.caller,
-                        pm_kernel::MemoryCall::Mutate {
-                            expected: root.get("memory").map(pm_model::Node::to_value),
-                            operation: pm_model::memory::Operation::Remove { id: id.into() },
-                            now: crate::agent_host::now_ms() as f64,
-                            id: Default::default(),
-                        },
-                    )
-                    .with_document(p.snapshot.doc_id),
-                ))
-            }
             Some("write") if action["id"] == "shortcuts.preset" => {
                 let options = &self.native.facts["shortcuts"]["presets"];
                 if !options
@@ -1274,23 +1248,6 @@ impl Backend {
             }
             Some("write") => {
                 let value = &action["value"];
-                if action["id"] == "memory.enabled" {
-                    let enabled = value
-                        .as_bool()
-                        .ok_or("Project memory access must be on or off")?;
-                    let p = self.published().ok_or("No open project")?;
-                    let root = p.snapshot.root().ok_or("Project closed")?;
-                    return Ok(NativeCommand::Kernel(
-                        Request::new(
-                            self.caller,
-                            pm_kernel::MemoryCall::SetEnabled {
-                                expected: root.get("memoryEnabled").map(pm_model::Node::to_value),
-                                enabled,
-                            },
-                        )
-                        .with_document(p.snapshot.doc_id),
-                    ));
-                }
                 let mut patch = CompPatch::default();
                 match action["id"].as_str() {
                     Some("project.name") => {

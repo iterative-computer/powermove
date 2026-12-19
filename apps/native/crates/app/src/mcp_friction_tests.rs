@@ -69,7 +69,7 @@ fn place_footage(f: &Fixture, c: &mut Connection) -> String {
 }
 
 /// Splitting a hand-edited clip and separating its sound keep the person's
-/// values on every piece; only a hand-set timing refuses a retime.
+/// values on every piece. Agents can also retime a hand-edited clip.
 #[test]
 fn hand_edits_ride_along_through_split_and_separate_audio() {
     let f = Fixture::new();
@@ -109,7 +109,7 @@ return {{ sound, pieces: pieces.map((d) => ["position.x", "scale.x"].map((p) => 
         assert!(v["locked_intent"]["position.x"].is_object(), "{v}");
         assert!(v["locked_intent"]["scale.x"].is_object(), "{v}");
     }
-    // A speed the person set by hand still refuses an agent's retime.
+    // A manually chosen speed can be changed by the agent.
     c.invoke("finish_session", json!({"commit":true})).unwrap();
     let mut speed = pm_kernel::commands::properties::SetProperty::new(&clip, "c.speed", 1.0, 0.0);
     speed.mark_intent = true;
@@ -124,18 +124,11 @@ return {{ sound, pieces: pieces.map((d) => ["position.x", "scale.x"].map((p) => 
         json!({"prompt":"Cinematic","access":"project","context":"project"}),
     )
     .unwrap();
-    let refused = script(
+    let retimed = script(
         &mut c,
         &format!("await pm.timeline.speed({clip:?} as LayerId, 2, {{ ripple: false }});"),
     );
-    assert_eq!(refused["ok"], false, "{refused}");
-    assert!(
-        refused["error"]
-            .as_str()
-            .unwrap()
-            .contains("protected hand edits"),
-        "{refused}"
-    );
+    assert_eq!(retimed["ok"], true, "{retimed}");
 }
 
 /// One clip gets a smooth speed curve (Time › Remap's model), eight frames

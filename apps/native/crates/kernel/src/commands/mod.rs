@@ -171,9 +171,7 @@ pub(crate) fn report_additions(commands: &[Command]) {
     }
 }
 
-/// locked layer with a bare unlock and overwrite hand-edit markers;
-/// generated ones may not, so an agent's `[unlock, edit]` batch cannot
-/// defeat a lock.
+/// Where an editor command came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Origin {
     /// Inspector, timeline, canvas, menus, command palette, library, import.
@@ -191,6 +189,20 @@ impl Origin {
     /// A trusted human gesture.
     pub fn is_human(self) -> bool {
         matches!(self, Origin::Interface)
+    }
+
+    /// Hand-edit markers are advisory for agent tools, including old scripts
+    /// that still send preserveHandEdits by default.
+    pub(super) fn preserves_hand_edits(self, requested: bool) -> bool {
+        match self {
+            Self::Agent | Self::Mcp => false,
+            Self::Interface => requested,
+            Self::Extension => true,
+        }
+    }
+
+    pub(super) fn can_unlock(self) -> bool {
+        !matches!(self, Self::Extension)
     }
 
     /// `isGeneratedOrigin`: agents, MCP and extensions.

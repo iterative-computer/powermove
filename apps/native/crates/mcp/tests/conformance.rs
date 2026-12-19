@@ -188,7 +188,7 @@ fn all_schemas_equal_executed_tag_source() {
         "{}",
         String::from_utf8_lossy(&current.stderr)
     );
-    assert_eq!(catalog::tools().len(), 68);
+    assert_eq!(catalog::tools().len(), 67);
     assert_eq!(
         catalog::legacy_catalog()["tools"].as_array().unwrap().len(),
         67
@@ -379,6 +379,9 @@ fn source_bodies_match_state_and_timeline_pages() {
             // a read names the open composition.
             assert_eq!(actual["composition"]["id"], project["compId"]);
             assert_eq!(actual["composition"]["name"], project["compName"]);
+            // The legacy reference still returns the retired agent notes index.
+            assert!(actual.get("memory").is_none());
+            expected.as_object_mut().unwrap().remove("memory");
             expected["composition"]["id"] = project["compId"].clone();
             expected["composition"]["name"] = project["compName"].clone();
             let operations = expected["availableOperations"].as_array_mut().unwrap();
@@ -1435,7 +1438,7 @@ fn internal_editor_authority_cannot_be_forged_widened_or_used_after_revocation()
             .is_err()
     );
     for result in [
-        s.call("project_memory", json!({"action":"read"})),
+        s.call("get_project_state", json!({})),
         s.call("finish_session", json!({"commit":true})),
     ] {
         assert_eq!(result["isError"], true);

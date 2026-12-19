@@ -16,7 +16,7 @@ use pm_agents::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -88,12 +88,8 @@ pub(crate) struct Tasks {
     dirty: bool,
     /// What children and continuations launch with (the panel's).
     environment: Option<launch::Environment>,
-    /// Where a launch reads the project's memory (the panel's).
+    /// The kernel that owns the project for an Aero relaunch.
     kernel: Option<pm_kernel::KernelHandle>,
-    /// Marks of the notes each panel run's later processes (continuations
-    /// after its tasks) were sent, until the run's checks take them
-    /// (`take_exposure`) for the session it keeps.
-    exposed: BTreeMap<String, BTreeSet<String>>,
     /// The media reader each launch is given (`agent_reader`): the runs'
     /// attachments and the project's originals (the panel's).
     media: Option<(
@@ -551,7 +547,7 @@ impl Tasks {
         request: Request,
         live: Vec<(String, Vec<String>)>,
     ) -> Result<Handle, String> {
-        let (mut request, context) = self.remembering(root, request, live)?;
+        let (mut request, context) = self.launch_context(root, request, live)?;
         let environment = self.launch_environment(&mut request, root)?;
         launch::launch_prepared(&environment, request, None, context)
     }
@@ -577,52 +573,26 @@ impl Tasks {
         }
         Ok(environment)
     }
-    /// Every process starts from what the project remembers now; the request
-    /// kept for later turns never holds it. What a panel run's process is
-    /// sent counts as its session's (`exposed`).
-    fn remembering(
-        &mut self,
+    fn launch_context(
+        &self,
         root: &str,
-        mut request: Request,
+        request: Request,
         live: Vec<(String, Vec<String>)>,
     ) -> Result<(Request, launch::LaunchContext), String> {
         let mut context = launch::LaunchContext::default();
-        if let Some(kernel) = &self.kernel
+        if request.provider == Provider::Aero
+            && let Some(kernel) = &self.kernel
             && let Some(state) = self.roots.get(root)
+            && let Some(environment) = &self.environment
         {
-            if request.provider == Provider::Aero
-                && let Some(environment) = &self.environment
-            {
-                context.before_aero_open = Some(crate::agent_host::prepare_aero_relaunch(
-                    environment,
-                    kernel,
-                    &state.project,
-                    live,
-                ));
-                return Ok((request, context));
-            }
-            let ((memory, marks), epoch) =
-                crate::agent_context::memory_snapshot(kernel, &state.project);
-            request.prompt = pm_agents::context::with_memory(&request.prompt, &memory);
-            if request.run == root {
-                self.exposed
-                    .entry(request.run.clone())
-                    .or_default()
-                    .extend(marks);
-            }
-            context.fallback_memory = Some(crate::agent_context::fallback_memory(
+            context.before_aero_open = Some(crate::agent_host::prepare_aero_relaunch(
+                environment,
                 kernel,
                 &state.project,
-                memory,
-                epoch,
+                live,
             ));
         }
         Ok((request, context))
-    }
-    /// The notes a panel run's later processes were sent since this was last
-    /// asked.
-    pub fn take_exposure(&mut self, run: &str) -> BTreeSet<String> {
-        self.exposed.remove(run).unwrap_or_default()
     }
     fn launch_child(
         &mut self,
@@ -993,20 +963,14 @@ impl Tasks {
         };
         let mut changed = false;
         for (run, result) in runs.take_settled() {
-            // An Aero turn may have read or kept any note the project holds
-            // as it ends: its journal holds them from now on. Unsaved, the
-            // record stays open and the thread's next turn starts anew.
+            // Only settle the journal for the original document.
             if let Some(request) = tasks
                 .launched
                 .get(&run)
                 .filter(|request| request.provider == pm_agents::Provider::Aero)
             {
-                let ((_, marks), epoch) =
-                    crate::agent_context::memory_snapshot(kernel, panel.project());
-                tasks.exposed.remove(&run);
-                if crate::agent_host::aero_memory_known(&profile, request, epoch) {
-                    let _ = crate::agent_host::aero_memory_ended(&profile, request, &marks);
-                }
+                let epoch = crate::agent_context::journal_epoch(kernel, panel.project());
+                let _ = crate::agent_host::settle_journal(&profile, request, epoch);
             }
             let result = match &result {
                 RunResult::Success { access, .. } => {

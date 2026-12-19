@@ -329,14 +329,17 @@ fn ordinary_property_commands_find_3d_channels() {
     assert_eq!(project(&s), before);
 }
 #[test]
-fn locks_and_hand_edits_are_enforced() {
+fn agents_can_change_materials_before_a_layer_is_locked() {
     let mut s = store();
     apply(&mut s, json!({"operation":"add_object","id":"model"}));
     let mut property = SetProperty::new("model", "m.roughness", 0.6, 0.);
     property.mark_intent = true;
     s.execute(PropertyCommand::Set(property).into(), Origin::Interface)
         .unwrap();
-    assert!(s.execute(command(json!({"operation":"update_object","target":"model","patch":{"material":{"p":{"roughness":0.4}}}})),Origin::Mcp).is_err());
+    s.execute(
+        command(json!({"operation":"update_object","target":"model","patch":{"material":{"p":{"roughness":0.4}}}})),
+        Origin::Mcp,
+    ).unwrap();
     s.execute(
         LayerCommand::Set {
             layer_id: "model".into(),
@@ -1069,7 +1072,7 @@ fn studio_environment_quality_channels_undo_and_pmv_are_exact() {
 }
 
 #[test]
-fn environment_cycles_ranges_and_locks_fail_atomically() {
+fn environment_cycles_and_invalid_ranges_fail_atomically() {
     let mut s = store();
     apply(&mut s, json!({"operation":"set_world","id":"world"}));
     apply(
@@ -1090,19 +1093,15 @@ fn environment_cycles_ranges_and_locks_fail_atomically() {
     property.mark_intent = true;
     s.execute(PropertyCommand::Set(property).into(), Origin::Interface)
         .unwrap();
-    let before = project(&s);
-    assert!(
-        s.execute(
-            command(json!({"operation":"set_world","patch":{"p":{"intensity":3}}})),
-            Origin::Mcp
-        )
-        .is_err()
-    );
-    assert_eq!(project(&s), before);
+    s.execute(
+        command(json!({"operation":"set_world","patch":{"p":{"intensity":3}}})),
+        Origin::Mcp,
+    ).unwrap();
+    assert_eq!(layer(&s, "world")["d"]["data"]["object"]["world"]["p"]["intensity"]["v"], 3.);
 }
 
 #[test]
-fn structural_region_replacement_preserves_hand_edited_channels() {
+fn agents_replace_hand_edited_terrain_regions() {
     let mut s = store();
     apply(
         &mut s,
@@ -1112,9 +1111,11 @@ fn structural_region_replacement_preserves_hand_edited_channels() {
     p.mark_intent = true;
     s.execute(PropertyCommand::Set(p).into(), Origin::Interface)
         .unwrap();
-    let before = project(&s);
-    assert!(s.execute(command(json!({"operation":"update_terrain","target":"ground","patch":{"regions":[{"p":{"roughness":0.4}}]}})),Origin::Mcp).is_err());
-    assert_eq!(project(&s), before);
+    s.execute(
+        command(json!({"operation":"update_terrain","target":"ground","patch":{"regions":[{"p":{"roughness":0.4}}]}})),
+        Origin::Mcp,
+    ).unwrap();
+    assert_eq!(layer(&s, "ground")["d"]["data"]["object"]["terrain"]["regions"][0]["p"]["roughness"]["v"], 0.4);
 }
 
 #[test]

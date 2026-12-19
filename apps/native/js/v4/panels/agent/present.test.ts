@@ -13,7 +13,6 @@ import {
   presentError,
   keptBefore,
   modelDisplayName,
-  rememberedNoteIds,
   scriptFailure,
   slashCopy,
   workDuration,
@@ -458,199 +457,6 @@ test("the answer a run settled on is its reply; a status after it, or a note bef
     ["Titled it “Harbour”.", "The render is next."],
   ]);
 });
-test("a turn's kept note ids are its net notes: one dropped again is not marked (S6)", () => {
-  type Step = Parameters<typeof rememberedNoteIds>[0][number];
-  const tool = (effects: Step) => ({ kind: "tool", toolName: "run_script", effects }) as Step;
-  expect(
-    rememberedNoteIds([
-      tool({ memory: [{ operation: "add", id: "m1", text: "Acme" }, { operation: "add", id: "m2", text: "Gone" }] }),
-      tool({ memory: [{ operation: "remove", id: "m2" }, { operation: "update", id: "m3", text: "Changed" }] }),
-      tool({ memory: [{ operation: "update", id: "m1", text: "Acme Corp" }] }),
-    ]),
-  ).toEqual(["m1", "m3"]);
-  expect(rememberedNoteIds([tool({ changed: true })])).toEqual([]);
-});
-test("what a turn kept in project memory sits under its reply, from scripts and memory calls", () => {
-  const trace = { id: "t", durationMs: 30_000, steering: false };
-  const script = JSON.stringify({
-    ok: true,
-    trace: [
-      { op: "project_memory.add", label: "Remember: Keep the acoustic guitar bed", ok: true },
-      { op: "project_memory.list", label: "Read project memory", ok: true },
-      { op: "project_memory.add", label: "Remember: A note that failed", ok: false },
-      { op: "set_property", label: "Set Grade intensity", ok: true },
-    ],
-  });
-  const direct = JSON.stringify({
-    ok: true,
-    entry: { id: "m2", kind: "fact", text: "IMG_6476 0:02–0:05: the power bank changes hands" },
-    total: 2,
-  });
-  const rows = [
-    step("history:u", { role: "user", text: "Make it warmer" }),
-    step("history:t/step-0:a", { id: "a", kind: "tool", toolName: "run_script", label: "Run script", status: "done", output: script }, trace),
-    step("history:t/step-1:b", { id: "b", kind: "tool", toolName: "mcp__powermove__project_memory", label: "Memory", status: "done", output: direct }, trace),
-    step("history:t/step-2:c", { id: "c", kind: "text", text: "Warmer now." }, trace),
-  ];
-  const list = entries(withRows(rows).snapshot);
-  expect(list.map((e) => e.kind)).toEqual(["message", "work", "message", "kept"]);
-  expect(list[3]).toMatchObject({
-    kind: "kept",
-    notes: ["Keep the acoustic guitar bed", "IMG_6476 0:02–0:05: the power bank changes hands"],
-    // Only a note with an id can be marked in Settings: a script trace's
-    // "Remember: …" has none.
-    ids: ["m2"],
-  });
-  const quiet = [rows[0]!, { ...rows[1]!, value: { ...rows[1]!.value, output: "{}" } }, rows[3]!];
-  expect(entries(withRows(quiet).snapshot).some((e) => e.kind === "kept")).toBe(false);
-  // Subagent 3: another server's tool that answers like Powermove's keeps
-  // nothing in Powermove's memory.
-  const foreign = [
-    rows[0]!,
-    { ...rows[1]!, value: { ...rows[1]!.value, toolName: "mcp__other__run_script" } },
-    { ...rows[2]!, value: { ...rows[2]!.value, toolName: "mcp__other__project_memory" } },
-    rows[3]!,
-  ];
-  expect(entries(withRows(foreign).snapshot).some((e) => e.kind === "kept")).toBe(false);
-  // Round four: nor one whose server's name differs from Powermove's only
-  // in case.
-  const cased = [
-    rows[0]!,
-    { ...rows[1]!, value: { ...rows[1]!.value, toolName: "mcp__PowerMove__run_script" } },
-    { ...rows[2]!, value: { ...rows[2]!.value, toolName: "mcp__PowerMove__project_memory" } },
-    rows[3]!,
-  ];
-  expect(entries(withRows(cased).snapshot).some((e) => e.kind === "kept")).toBe(false);
-  // Round five: nor a server whose name starts with Powermove's, which names
-  // its tools inside Powermove's namespace.
-  const nested = [
-    rows[0]!,
-    { ...rows[1]!, value: { ...rows[1]!.value, toolName: "mcp__powermove__aux__run_script" } },
-    { ...rows[2]!, value: { ...rows[2]!.value, toolName: "mcp__powermove__aux__project_memory" } },
-    rows[3]!,
-  ];
-  expect(entries(withRows(nested).snapshot).some((e) => e.kind === "kept")).toBe(false);
-});
-test("a turn's notes fold by id from what each call committed, past a cut output", () => {
-  const trace = { id: "t", durationMs: 30_000, steering: false };
-  // The excerpt a long script return leaves: no longer JSON.
-  const cut = `{"ok":true,"value":"${"x".repeat(580)}…`;
-  const tool = (id: string, toolName: string, effects: Record<string, unknown>, output = cut) =>
-    step(`history:t/step-${id}:${id}`, { id, kind: "tool", toolName, label: "Run", status: "done", output, effects }, trace);
-  const rows = [
-    step("history:u", { role: "user", text: "Remember the client" }),
-    tool("a", "run_script", {
-      changed: false,
-      memory: [
-        { operation: "add", id: "m1", text: "The client is Acme" },
-        { operation: "add", id: "m2", text: "Cut under 45 seconds" },
-        { operation: "add", id: "m3", text: "Keep the guitar bed" },
-      ],
-    }),
-    tool("b", "mcp__powermove__project_memory", { memory: [{ operation: "update", id: "m1", text: "The client is Acme Inc" }] }, "{}"),
-    tool("c", "project_memory", { memory: [{ operation: "remove", id: "m2" }] }, "{}"),
-    step("history:t/step-3:d", { id: "d", kind: "text", text: "Noted." }, trace),
-  ];
-  const list = entries(withRows(rows).snapshot);
-  expect(list.map((e) => e.kind)).toEqual(["message", "work", "message", "kept"]);
-  expect(list[3]).toMatchObject({ notes: ["The client is Acme Inc", "Keep the guitar bed"] });
-  // A script that only kept notes never says it edited. Under a Remembered
-  // row the summary leaves the notes to it (PMV-7 design review N1).
-  expect(list[1]).toMatchObject({ summary: "" });
-  // Counted alone, each note by its net change: m2 kept and dropped again is
-  // nothing, m1 kept then changed is one kept (N2).
-  const steps = rows.map((r) => r.value as Record<string, never>);
-  expect(workSummary(steps)).toBe("Kept 2 notes");
-  // Kept, then dropped again: nothing to show.
-  const undone = [rows[0]!, rows[1]!, tool("e", "project_memory", { memory: [{ operation: "remove", id: "m1" }] }, "{}"),
-    tool("f", "project_memory", { memory: [{ operation: "remove", id: "m2" }] }, "{}"),
-    tool("g", "project_memory", { memory: [{ operation: "remove", id: "m3" }] }, "{}"), rows[4]!];
-  expect(entries(withRows(undone).snapshot).some((e) => e.kind === "kept")).toBe(false);
-  expect(entries(withRows(undone).snapshot)[1]).toMatchObject({ summary: "" });
-  // A note changed or dropped that this turn didn't keep says so.
-  const tidied = [rows[0]!, tool("h", "project_memory", { memory: [{ operation: "update", id: "m9", text: "Cut under 30 seconds" }] }, "{}"),
-    tool("i", "project_memory", { memory: [{ operation: "remove", id: "m8" }] }, "{}"), rows[4]!];
-  expect(workSummary(tidied.map((r) => r.value as Record<string, never>))).toBe("Updated a note · dropped a note");
-  expect(entries(withRows(tidied).snapshot)[1]).toMatchObject({ summary: "Dropped a note" });
-  // A script that only looked inspected the project; one that changed it
-  // edited it, whatever notes it kept.
-  const looked = [rows[0]!, tool("h", "run_script", { changed: false, memory: [] }), rows[4]!];
-  expect(entries(withRows(looked).snapshot)[1]).toMatchObject({ summary: "Inspected the project" });
-  const edited = [rows[0]!, tool("i", "run_script", { changed: true, memory: [{ operation: "add", id: "m4", text: "Warm grade" }] }), rows[4]!];
-  const list2 = entries(withRows(edited).snapshot);
-  expect(list2[1]).toMatchObject({ summary: "Edited the composition" });
-  expect(list2[3]).toMatchObject({ notes: ["Warm grade"] });
-});
-test("a turn that only remembered never says it edited, though memory changed the project", () => {
-  // Project memory lives in the project, so a script that only kept a note
-  // replies changed:true with an Undo line (Codex, PMV-7 live session).
-  const trace = { id: "t", durationMs: 15_000, steering: false };
-  const note = "The ad's hero colour is electric blue (#1F4BFF)";
-  const remember = { op: "project_memory.add", tool: "project_memory", label: `Remember: ${note}`, ok: true };
-  const memory = { operation: "add", id: "m1", text: note };
-  const reply = (calls: Record<string, unknown>[]) =>
-    JSON.stringify({ ok: true, changed: true, undo: "One Undo step: Agent · Remember the hero colour.", trace: calls });
-  const turn = (output: string, effects?: Record<string, unknown>) => [
-    step("history:u", { role: "user", text: "Remember the hero colour" }),
-    step("history:t/step-0:a", { id: "a", kind: "tool", toolName: "run_script", label: "Run script", status: "done", output, ...(effects ? { effects } : {}) }, trace),
-    step("history:t/step-1:b", { id: "b", kind: "text", text: "Noted. No edits made." }, trace),
-  ];
-  const only = turn(reply([{ ...remember, memory }]), {
-    ok: true,
-    changed: true,
-    memory: [memory],
-    trace: [remember],
-    count: 1,
-    undo: "One Undo step: Agent · Remember the hero colour.",
-  });
-  const list = entries(withRows(only).snapshot);
-  expect(list.map((e) => e.kind)).toEqual(["message", "work", "message", "kept"]);
-  // The Remembered row says what it kept; the header claims no edit.
-  expect(list[1]).toMatchObject({ label: "Worked for 15s", summary: "" });
-  expect(list[3]).toMatchObject({ notes: [note], ids: ["m1"] });
-  const steps = only.map((r) => r.value as Record<string, never>);
-  expect(workSummary(steps)).toBe("Kept a note");
-  const group = activity(only.slice(1, 2))[0]!;
-  if (group.kind !== "tools") throw new Error("tools");
-  expect(group.summary).toBe("Kept a note");
-  // A row saved before calls said what they did reads its own reply.
-  const before = turn(reply([{ ...remember, memory }]));
-  expect(entries(withRows(before).snapshot)[1]).toMatchObject({ summary: "" });
-  expect(workSummary(before.map((r) => r.value as Record<string, never>))).toBe("Kept a note");
-  // Reading the project as well is still only a note.
-  const read = { op: "get_timeline", tool: "get_timeline", label: "Read timeline", ok: true };
-  const looked = turn(reply([read, { ...remember, memory }]), { ok: true, changed: true, memory: [memory], trace: [read, remember], count: 2 });
-  expect(entries(withRows(looked).snapshot)[1]).toMatchObject({ summary: "" });
-});
-test("a turn that remembered and edited says it edited, and its Remembered row keeps the note", () => {
-  const trace = { id: "t", durationMs: 15_000, steering: false };
-  const note = "Keep the grade warm";
-  const memory = { operation: "add", id: "m1", text: note };
-  const calls = [
-    { op: "apply_commands(set_property)", tool: "apply_commands", label: "Set Grade intensity", ok: true },
-    { op: "project_memory.add", tool: "project_memory", label: `Remember: ${note}`, ok: true },
-  ];
-  const rows = [
-    step("history:u", { role: "user", text: "Warm it and remember that" }),
-    step("history:t/step-0:a", {
-      id: "a",
-      kind: "tool",
-      toolName: "run_script",
-      label: "Run script",
-      status: "done",
-      output: "{}",
-      effects: { ok: true, changed: true, memory: [memory], trace: calls, count: 2 },
-    }, trace),
-    step("history:t/step-1:b", { id: "b", kind: "text", text: "Warmer, and noted." }, trace),
-  ];
-  const list = entries(withRows(rows).snapshot);
-  expect(list[1]).toMatchObject({ label: "Worked for 15s", summary: "Edited the composition" });
-  expect(list[3]).toMatchObject({ kind: "kept", notes: [note], ids: ["m1"] });
-  expect(workSummary(rows.map((r) => r.value as Record<string, never>))).toBe("Edited the composition");
-  // A script whose trace was cut short might have edited past it.
-  const cut = { ...rows[1]!, value: { ...rows[1]!.value, effects: { ok: true, changed: true, memory: [memory], trace: [calls[1]], count: 2 } } };
-  expect(entries(withRows([rows[0]!, cut, rows[2]!]).snapshot)[1]).toMatchObject({ summary: "Edited the composition" });
-});
 test("a read-only watch turn with a types lookup never says it edited (PMV-7's Astra turn)", () => {
   const trace = { id: "t", durationMs: 60_000, steering: false };
   const run = (id: string, effects: Record<string, unknown>) =>
@@ -712,12 +518,6 @@ test("a script whose output was cut reads as what it did: a watch, its steps, it
       { label: "Read timeline", op: "get_timeline", ok: true },
     ],
   });
-  // Watching and keeping a note says both.
-  const both = activity([
-    run({ ok: true, changed: false, memory: [{ operation: "add", id: "m1", text: "Oh my god at 7 s" }], trace: [{ label: watch, op: "script.watch", ok: true }] }),
-  ])[0]!;
-  if (both.kind !== "tools") throw new Error("tools");
-  expect(both.summary).toBe("Kept a note · watched footage");
   // A failed one reads as its error and the call that failed.
   const failed = activity([
     run(
@@ -1060,16 +860,13 @@ describe("markdown images", () => {
     ]);
   });
 });
-test("a script still running reads as what it does: a watch watches, a note is kept (PMV-7 Astra)", () => {
+test("a script still running reads as what it does: a watch watches (PMV-7 Astra)", () => {
   const running = (scriptIntent?: string) =>
     activity([step("s", { kind: "tool", toolName: "mcp__powermove__run_script", label: "Run script", status: "running", ...(scriptIntent ? { scriptIntent } : {}) })])[0]!;
   const watching = running("watch");
   if (watching.kind !== "tools") throw new Error("tools");
   expect(watching.title).toBe("Watching footage");
   expect(watching.details[0]!.verb).toBe("Watching footage");
-  const keeping = running("note");
-  if (keeping.kind !== "tools") throw new Error("tools");
-  expect(keeping.title).toBe("Keeping a note");
   const editing = running();
   if (editing.kind !== "tools") throw new Error("tools");
   // A script with no label and nothing to read says only that it works.

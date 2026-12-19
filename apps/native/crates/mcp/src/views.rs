@@ -534,15 +534,6 @@ fn project_state_from_document(
         .as_deref()
         .map(|s| json!(s))
         .unwrap_or_else(|| proj_id.clone());
-    let mem_enabled = root
-        .get("memoryEnabled")
-        .map(|n| node_json(Some(n)) != false)
-        .unwrap_or(true);
-    let mem_json = if mem_enabled {
-        crate::memory::index(&node_json(root.get("memory")))
-    } else {
-        json!({"enabled": false})
-    };
     let mut state = json!({
         "projectId": proj_id,
         "projectName": proj_name,
@@ -564,7 +555,6 @@ fn project_state_from_document(
         "threeDEditingTool": "edit_3d",
         "modelAssets": models,
         "selection": selection,
-        "memory": mem_json,
         "layers": page,
         "parameters": if index_only { json!({}) } else { comp_node.get("params").map_or_else(|| json!({}), |n| node_json(Some(n))) },
         "markers": if index_only { json!([]) } else { comp_node.get("markers").map_or_else(|| json!([]), |n| node_json(Some(n))) },
@@ -651,7 +641,7 @@ pub(crate) fn timeline_from_snapshot(
         } else {
             l["on"].clone()
         };
-        let mut v = json!({"id":l["id"],"index":i,"name":l["name"],"type":l["type"],"from":from,"end":from+dur,"duration":dur,"startFrame":(from*fps).round(),"endFrame":((from+dur)*fps).round(),"group":l["group"].as_str(),"parent":l["parent"].as_str(),"locked":l["lock"]==true,"protected":l["locked_intent"].as_object().map(|o|o.iter().filter(|(_,v)|!v.is_null()&&v!=&&json!(false)).map(|(k,_)|k.clone()).collect::<Vec<_>>()).unwrap_or_default(),"visible":visible,"solo":l["solo"]==true,"shy":l["shy"]==true,"color":l["color"]});
+        let mut v = json!({"id":l["id"],"index":i,"name":l["name"],"type":l["type"],"from":from,"end":from+dur,"duration":dur,"startFrame":(from*fps).round(),"endFrame":((from+dur)*fps).round(),"group":l["group"].as_str(),"parent":l["parent"].as_str(),"locked":l["lock"]==true,"protected":[],"visible":visible,"solo":l["solo"]==true,"shy":l["shy"]==true,"color":l["color"]});
         if let Some(label) = l.get("labelColor") { v["labelColor"] = label.clone(); }
         if l["type"] == "video" || l["type"] == "audio" {
             let eval = |key: &str, default: f64, queries: &mut Option<pm_kernel::queries::QueryContext>| -> Result<f64> {
@@ -738,7 +728,7 @@ pub fn timeline_data(
         } else {
             l["on"].clone()
         };
-        let mut v = json!({"id":l["id"],"index":i,"name":l["name"],"type":l["type"],"from":from,"end":from+dur,"duration":dur,"startFrame":(from*fps).round(),"endFrame":((from+dur)*fps).round(),"group":l["group"].as_str(),"parent":l["parent"].as_str(),"locked":l["lock"]==true,"protected":l["locked_intent"].as_object().map(|o|o.iter().filter(|(_,v)|!v.is_null()&&v!=&&json!(false)).map(|(k,_)|k.clone()).collect::<Vec<_>>()).unwrap_or_default(),"visible":visible,"solo":l["solo"]==true,"shy":l["shy"]==true,"color":l["color"]});
+        let mut v = json!({"id":l["id"],"index":i,"name":l["name"],"type":l["type"],"from":from,"end":from+dur,"duration":dur,"startFrame":(from*fps).round(),"endFrame":((from+dur)*fps).round(),"group":l["group"].as_str(),"parent":l["parent"].as_str(),"locked":l["lock"]==true,"protected":[],"visible":visible,"solo":l["solo"]==true,"shy":l["shy"]==true,"color":l["color"]});
         if let Some(label) = l.get("labelColor") { v["labelColor"] = label.clone(); }
         if l["type"] == "video" || l["type"] == "audio" {
             let eval = |key: &str, default: f64, mirror: &mut DocumentStore| -> Result<f64> {

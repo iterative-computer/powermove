@@ -43,19 +43,22 @@ pub fn catalog() -> &'static Value {
                 .expect("existing media tool");
             *tool = replacement.clone();
         }
-        // Project memory is shared by every harness and keeps facts too
-        // (what footage shows, names, brand values).
-        let memory: Value =
-            serde_json::from_str(include_str!("../fixtures/memory-native-catalog.json"))
-                .expect("native memory catalog");
-        for replacement in memory["tools"].as_array().unwrap() {
-            let tool = value["tools"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|t| t["name"] == replacement["name"])
-                .expect("existing memory tool");
-            *tool = replacement.clone();
+        // The frozen catalog predates the retirement of agent project notes.
+        let tools = value["tools"].as_array_mut().unwrap();
+        tools.retain(|tool| tool["name"] != "project_memory");
+        for tool in tools {
+            let description = tool["description"].as_str().unwrap_or_default();
+            let guidance = match tool["name"].as_str() {
+                Some("get_project_state") => description.trim_start_matches(
+                    "Honor the project memory index (goal, rules, open items and latest decisions); use project_memory for details. ",
+                ).to_owned(),
+                Some("edit_layer_strips") => description.replace(
+                    "Locks and protected hand edits are respected; locked layers must be unlocked in the editor.",
+                    "To unlock a layer, first send a state patch containing only locked: false.",
+                ),
+                _ => continue,
+            };
+            tool["description"] = json!(guidance);
         }
         // Native authoring guidance extends the frozen compatibility catalog.
         let viewer_handles: Value =
@@ -377,7 +380,6 @@ pub fn composition_names() -> Vec<String> {
         "start_session",
         "finish_session",
         "rollback_changes",
-        "project_memory",
         "select_layers",
         "apply_commands",
         "edit_layer_strips",
@@ -567,7 +569,6 @@ fn expected(s: &Value) -> String {
 /// Tools with concrete bodies/adapters. HOST_BACKED tools need an injected
 /// native worker capabilities; without them they still fail explicitly.
 pub const IMPLEMENTED: &[&str] = &[
-    "project_memory",
     "list_projects",
     "create_project",
     "open_project",
@@ -682,9 +683,6 @@ pub fn backing(name: &str) -> &'static str {
         | "media_waveform"
         | "transcribe_media" => "engine-service/media jobs",
         "validate_effect" => "native effect registration checks and pm-glsl compilation",
-        "project_memory" => {
-            "kernel non-revision durable memory metadata admission and application actor binding"
-        }
         "get_panel_layout" => "pm-kernel saved workspace and winning panel registrations",
         "set_panel_layout" => {
             "workspace editing state and external workspace Undo/Redo continuation host"

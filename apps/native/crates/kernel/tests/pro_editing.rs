@@ -482,24 +482,20 @@ fn cancel_and_multi_update_drag_is_one_undo() {
     assert_eq!(n(&layer(&s, "a"), &["dur"]), 5.);
 }
 #[test]
-fn generated_origin_respects_hand_edits() {
+fn agents_can_move_clips_with_hand_edited_timing() {
     let mut b = clip("b", 4., 4., 0);
     b["locked_intent"] = json!({"timing":true});
     let mut s = store(vec![b]);
     let before = root(&s);
-    assert!(
-        s.execute(
-            Edit::Move {
-                layer_ids: ids(&["b"]),
-                delta: 1.,
-                linked: true
-            }
-            .into(),
-            Origin::Agent
-        )
-        .is_err()
-    );
+    let command: pm_kernel::Command = Edit::Move {
+        layer_ids: ids(&["b"]),
+        delta: 1.,
+        linked: true,
+    }.into();
+    assert!(s.execute(command.clone(), Origin::Extension).is_err());
     assert_eq!(root(&s), before);
+    s.execute(command, Origin::Agent).unwrap();
+    assert_eq!(n(&layer(&s, "b"), &["from"]), 5.);
 }
 #[test]
 fn nested_composition_and_track_group_ids_are_resolved_per_command() {
