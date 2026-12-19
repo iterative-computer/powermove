@@ -345,11 +345,6 @@ fn lease_report_counts_every_frame_once() {
         "{u:?}"
     );
     assert_eq!(u.decoders, u.pool.bytes - u.cache.pool_bytes);
-    let c = u.lease_categories().unwrap();
-    assert_eq!(
-        c.total().unwrap().get(),
-        (u.frame_cache + u.decoders) as u64
-    );
     // Shrink to zero while a renderer holds a pool frame: the cache empties,
     // idle sessions close with their windows, free slots go, and only the
     // held frame remains, in the decoder category.

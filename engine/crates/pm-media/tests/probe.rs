@@ -523,7 +523,12 @@ fn durations_are_the_streams_own() {
             .status()
             .unwrap();
         assert!(status.success());
-        pm_media::facts::media_facts(&path, None).unwrap()
+        pm_media::facts::media_facts_as(
+            &path,
+            None,
+            pm_media::clip::ClipTiming::Presentation,
+        )
+        .unwrap()
     };
     // A two-second picture with half a second of sound.
     let short = make("short-sound.mov", "2", "0.5", &["-c:a", "pcm_s16le"]);
@@ -572,7 +577,12 @@ fn every_audio_stream_is_listed_for_the_asset() {
         .status()
         .unwrap();
     assert!(status.success());
-    let facts = pm_media::facts::media_facts(&path, None).unwrap();
+    let facts = pm_media::facts::media_facts_as(
+        &path,
+        None,
+        pm_media::clip::ClipTiming::Presentation,
+    )
+    .unwrap();
     assert_eq!(
         pm_media::facts::asset_audio_streams(&facts.audio_streams),
         Some(serde_json::json!([
@@ -580,7 +590,12 @@ fn every_audio_stream_is_listed_for_the_asset() {
             {"index": 2, "channels": 1, "sampleRate": 44100, "on": true},
         ]))
     );
-    let one = pm_media::facts::media_facts(&fixtures_dir().join("h264-aac.mp4"), None).unwrap();
+    let one = pm_media::facts::media_facts_as(
+        &fixtures_dir().join("h264-aac.mp4"),
+        None,
+        pm_media::clip::ClipTiming::Presentation,
+    )
+    .unwrap();
     assert_eq!(one.audio_streams.len(), 1);
     assert_eq!(
         pm_media::facts::asset_audio_streams(&one.audio_streams),
