@@ -1,5 +1,5 @@
 // Development-only access to the shipped Electron app's code at current main.
-// Fixture generation and the reverse (main reads a V2 save) oracle import the
+// The reverse check (main reads a V2 save, reopen.mjs) imports the
 // app's own model, editing, hydrate, figma and file-format modules; nothing
 // here is part of the native app. Run with Bun 1.4 (TypeScript imports).
 import {execFileSync} from 'node:child_process';
@@ -125,21 +125,3 @@ export async function hydrator() {
   install(PM);
   return {PM, hydrate: raw => PM.hydrateProject(structuredClone(raw))};
 }
-
-/** Main's native Save writer (`main/project-save.ts`): PMV4 with the
- * document first, then each owned media range, a checked index and footer. */
-export async function writePmv4(destination, documentJSON, media) {
-  const {ProjectSave} = await load('main/project-save.ts');
-  const bytes = new TextEncoder().encode(documentJSON);
-  rmSync(destination, {force: true});
-  const save = await ProjectSave.create(destination, undefined,
-    media.map(m => ({id: m.id, revision: m.revision, type: m.type, length: m.data.length})), bytes.length,
-    async temporary => { renameSync(temporary, destination); return destination; }, noop);
-  const chunks = (id, data) => { const out = []; for (let i = 0; i < data.length; i += 1 << 20) out.push([id, data.subarray(i, i + (1 << 20))]); return out; };
-  for (const [id, data] of [...chunks(null, bytes), ...media.flatMap(m => chunks(m.id, m.data))]) await save.write(id, data);
-  return save.finish();
-}
-
-/** The document string main's Save writes (`legacy/app.ts` saveProject). */
-export const fileDocument = (version, project, history, ws) =>
-  `{"v":${JSON.stringify(version ?? null)},"proj":${JSON.stringify(project)},"history":${JSON.stringify(history ?? null)},"ws":${JSON.stringify(ws ?? null)}}`;

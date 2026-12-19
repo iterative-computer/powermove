@@ -1,6 +1,5 @@
 //! N4 safety net: projects saved by the shipped app at current main
-//! (`tests/fixtures/main-current`, written by main's own code, see
-//! `tests/main_current/generate.mjs`) open in V2, save untouched without a
+//! (`tests/fixtures/main-current`, written by main's own code) open in V2, save untouched without a
 //! changed byte of document, and survive a person's edit, Undo/Redo, save and
 //! reopen with every other field preserved: effect revisions and inputs,
 //! Figma fields, timing/3D/blend versions, memory, workspace, unknown fields,

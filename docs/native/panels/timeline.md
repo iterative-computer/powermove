@@ -125,9 +125,8 @@ packing uses a coordinate range index with suffix-max skylines instead of the
 tag's sibling-pair scan. This is functional/performance-structure evidence, not
 a macOS latency claim.
 
-`tests/tag-oracle.mjs` reads and executes the exact tagged TypeScript helpers
-using test-only Node type stripping; expected output never calls Rust. The
-committed synthetic fixture includes:
+`tests/fixtures/tag-oracle.json` was recorded by running the tagged TypeScript
+helpers; expected output never calls Rust. The synthetic fixture includes:
 
 - 40 track layouts **and 40 move previews**, including overlapping clips,
   preferred tracks, nested/collapsed groups, audio and captions.
@@ -156,5 +155,3 @@ layer** window/track-packing case. Fixture data is generated and synthetic.
 ## Tests
 
 `cargo test -p pm-panel-timeline` in `apps/native` covers the model.
-`crates/panel-timeline/tests/tag-oracle.mjs` regenerates the reference vectors
-from the v1 source; it needs Node and the v1 tag, the tests need neither.
