@@ -1,5 +1,5 @@
-//! The replay of `tests/vectors/caption-vectors.json.gz` (written by
-//! `tests/vectors/generate-caption-vectors.ts`), shared by
+//! The replay of `tests/vectors/caption-vectors.json.gz` (recorded
+//! from the TypeScript captions), shared by
 //! `tests/caption_parity.rs` and the identity examples. Include it next to
 //! `layer_replay.rs` (it uses that module's value encoding).
 #![allow(dead_code)]

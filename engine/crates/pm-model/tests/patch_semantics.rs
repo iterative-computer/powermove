@@ -13,16 +13,6 @@ fn vectors() -> Value {
     parse(text).expect("vector file parses")
 }
 
-/// The committed vectors, plus a larger local file when PM_PATCH_VECTORS names one.
-fn all_vectors() -> Vec<Value> {
-    let mut out = vec![vectors()];
-    if let Ok(path) = std::env::var("PM_PATCH_VECTORS") {
-        let text = std::fs::read_to_string(&path).expect("PM_PATCH_VECTORS is readable");
-        out.push(parse(&text).expect("PM_PATCH_VECTORS parses"));
-    }
-    out
-}
-
 fn kind_name(kind: PatchErrorKind) -> &'static str {
     match kind {
         PatchErrorKind::TypeError => "TypeError",
@@ -51,9 +41,8 @@ fn same_json(actual: Option<&Value>, expected: &Value) -> Result<(), String> {
 
 #[test]
 fn every_vector_matches_patch_ts() {
-    for vectors in all_vectors() {
-        check_cases(vectors.get("cases").unwrap().as_array().unwrap());
-    }
+    let vectors = vectors();
+    check_cases(vectors.get("cases").unwrap().as_array().unwrap());
 }
 
 fn check_cases(cases: &[Value]) {

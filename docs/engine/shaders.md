@@ -52,8 +52,7 @@ reads the definitions from the code (`uniformDefsFor`), not from
 `UIState.shaderMeta.udefs`, which holds the same list for the Inspector; the
 engine does the same. Held to the app's own function on 43 sources (the
 presets, every generated shader layer, 14 edge cases):
-`tests/shader_layers.rs` `parse_uniforms_matches_the_app`, fixture from
-`tools/shaders/parse-uniforms-fixture.ts`.
+`tests/shader_layers.rs` `parse_uniforms_matches_the_app`.
 
 The five presets (`PM.SHADER_PRESETS`, with Aurora Field equal to
 `PM.SHADER_TEMPLATE`) are user GLSL copied into `d.code`; the engine never
