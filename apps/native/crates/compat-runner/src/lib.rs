@@ -377,13 +377,6 @@ impl CompatRunner {
         self.eval("__compat.flushCanvases?.()")?;
         self.host.canvas_frames()
     }
-    /// The embedder delivers applier feedback on this owner, outside AppKit/main.
-    #[cfg(test)]
-    fn receive_dom(&self, message: &Value) -> Result<Value> {
-        self.json(&format!(
-            "(()=>{{__compat.dom.receive({message});__compat.dom.flush();return true}})()"
-        ))
-    }
 }
 impl Drop for CompatRunner {
     fn drop(&mut self) {
@@ -564,11 +557,13 @@ mod tests {
         assert!(!batches.is_empty());
         let seq = batches.last().unwrap()["seq"].as_u64().unwrap();
         let session = json!({"panel":"compat","generation":1});
-        runner
-            .receive_dom(&json!({"kind":"applied","session":session,"seq":seq}))
-            .unwrap();
-        runner.receive_dom(&json!({"kind":"event","session":session,"seq":1,"applied":seq,"target":id,"event":"input",
-            "bubbles":true,"cancelable":false,"default_prevented":false,"data":{"state":{"value":"Synthetic typed"}}})).unwrap();
+        for message in [
+            json!({"kind":"applied","session":session,"seq":seq}),
+            json!({"kind":"event","session":session,"seq":1,"applied":seq,"target":id,"event":"input",
+                "bubbles":true,"cancelable":false,"default_prevented":false,"data":{"state":{"value":"Synthetic typed"}}}),
+        ] {
+            runner.json(&format!("(()=>{{__compat.dom.receive({message});__compat.dom.flush();return true}})()")).unwrap();
+        }
         assert_eq!(
             runner.json("syntheticOutput.textContent").unwrap(),
             "Synthetic typed"
@@ -598,13 +593,13 @@ mod tests {
             .unwrap();
         let first = runner.take_dom_batches();
         let seq = first.last().unwrap()["seq"].as_u64().unwrap();
-        runner
-            .receive_dom(&json!({"kind":"applied","session":session,"seq":seq}))
-            .unwrap();
-        // The page faults: nothing more goes to it, and the document stays.
-        runner
-            .receive_dom(&json!({"kind":"fault","session":session,"seq":seq,"message":"page fault"}))
-            .unwrap();
+        for message in [
+            json!({"kind":"applied","session":session,"seq":seq}),
+            // The page faults: nothing more goes to it, and the document stays.
+            json!({"kind":"fault","session":session,"seq":seq,"message":"page fault"}),
+        ] {
+            runner.json(&format!("(()=>{{__compat.dom.receive({message});__compat.dom.flush();return true}})()")).unwrap();
+        }
         runner
             .eval("panelTitle.textContent='changed meanwhile';__compat.dom.flush()")
             .unwrap();
@@ -621,12 +616,14 @@ mod tests {
             assert!(text.contains(needed), "{needed} missing from the replay");
         }
         let last = replay.last().unwrap()["seq"].as_u64().unwrap();
-        runner
-            .receive_dom(&json!({"kind":"applied","session":session,"seq":last}))
-            .unwrap();
-        // The fresh page's first event reaches the realm's listener.
-        runner.receive_dom(&json!({"kind":"event","session":session,"seq":1,"applied":last,"target":id,"event":"click",
-            "bubbles":true,"cancelable":true,"default_prevented":false,"data":{}})).unwrap();
+        for message in [
+            json!({"kind":"applied","session":session,"seq":last}),
+            // The fresh page's first event reaches the realm's listener.
+            json!({"kind":"event","session":session,"seq":1,"applied":last,"target":id,"event":"click",
+                "bubbles":true,"cancelable":true,"default_prevented":false,"data":{}}),
+        ] {
+            runner.json(&format!("(()=>{{__compat.dom.receive({message});__compat.dom.flush();return true}})()")).unwrap();
+        }
         assert_eq!(runner.json("globalThis.clicked").unwrap(), 1);
         // And changes keep going to it.
         runner

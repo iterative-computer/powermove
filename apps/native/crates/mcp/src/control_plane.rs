@@ -270,8 +270,6 @@ pub struct SessionControlPlane {
     pub timeline_chrome: TimelineChromeState,
     pub panel_replacements: BTreeMap<String, String>,
     pub(crate) sub_transactions: Vec<SubTransaction>,
-    interface_undo: Vec<(UiControlSnapshot, UiControlSnapshot)>,
-    interface_redo: Vec<(UiControlSnapshot, UiControlSnapshot)>,
 }
 
 impl Default for SessionControlPlane {
@@ -287,8 +285,6 @@ impl Default for SessionControlPlane {
             timeline_chrome: TimelineChromeState::default(),
             panel_replacements: BTreeMap::new(),
             sub_transactions: Vec::new(),
-            interface_undo: Vec::new(),
-            interface_redo: Vec::new(),
         }
     }
 }
@@ -364,7 +360,7 @@ impl McpSession {
     }
 
     /// One history entry per completed script/tool, not per operation.
-    /// The live host owns the window's history; headless sessions keep their own.
+    /// The live host owns the window's history.
     pub(crate) fn record_interface_change(&mut self, before: UiControlSnapshot) -> Result<bool> {
         let after = self.capture_ui_snapshot();
         if before == after { return Ok(false); }
@@ -377,27 +373,6 @@ impl McpSession {
                 result?;
                 return Ok(true);
             }
-        }
-        let cp = &mut self.control_plane;
-        cp.interface_redo.clear();
-        if cp.interface_undo.len() == 32 { cp.interface_undo.remove(0); }
-        cp.interface_undo.push((before, after));
-        Ok(true)
-    }
-
-    /// Headless history is separate from document history.
-    #[cfg(test)]
-    pub(crate) fn restore_interface_history(&mut self, redo: bool) -> Result<bool> {
-        let from = if redo { &self.control_plane.interface_redo } else { &self.control_plane.interface_undo };
-        let Some((before, after)) = from.last().cloned() else { return Ok(false); };
-        self.restore_ui_snapshot(if redo { &after } else { &before })?;
-        let cp = &mut self.control_plane;
-        if redo {
-            cp.interface_redo.pop();
-            cp.interface_undo.push((before, after));
-        } else {
-            cp.interface_undo.pop();
-            cp.interface_redo.push((before, after));
         }
         Ok(true)
     }
