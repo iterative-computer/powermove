@@ -1427,7 +1427,8 @@ impl ControlStyleRegistry {
     }
 
     /// Removes every mounted component from [`Self::components`].
-    pub fn clear_components(&mut self) {
+    #[cfg(test)]
+    fn clear_components(&mut self) {
         self.components.clear();
     }
 
