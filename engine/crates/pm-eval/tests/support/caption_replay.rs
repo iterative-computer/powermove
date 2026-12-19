@@ -98,20 +98,58 @@ pub fn style_value(st: &CaptionStyle) -> V {
         ("boxOpacity", V::N(st.box_opacity)),
         ("boxPadding", V::N(st.box_padding)),
         ("boxRadius", V::N(st.box_radius)),
-        ("placement", V::S(st.placement.name().into())),
-        ("align", V::S(st.align.name().into())),
+        (
+            "placement",
+            V::S(
+                match st.placement {
+                    captions::Placement::Bottom => "bottom",
+                    captions::Placement::Middle => "middle",
+                    captions::Placement::Top => "top",
+                }
+                .into(),
+            ),
+        ),
+        (
+            "align",
+            V::S(
+                match st.align {
+                    captions::Align::Left => "left",
+                    captions::Align::Center => "center",
+                    captions::Align::Right => "right",
+                }
+                .into(),
+            ),
+        ),
         ("offsetX", V::N(st.offset_x)),
         ("offsetY", V::N(st.offset_y)),
         ("safeMargin", V::N(st.safe_margin)),
         ("maxWidth", V::N(st.max_width)),
         ("maxLines", V::N(st.max_lines)),
-        ("textCase", V::S(st.text_case.name().into())),
+        (
+            "textCase",
+            V::S(
+                match st.text_case {
+                    captions::TextCase::Original => "original",
+                    captions::TextCase::Upper => "upper",
+                    captions::TextCase::Lower => "lower",
+                }
+                .into(),
+            ),
+        ),
         ("highlight", V::B(st.highlight)),
         ("highlightColor", s(&st.highlight_color)),
         ("highlightScale", V::N(st.highlight_scale)),
         (
             "wordAnimation",
-            V::S(st.word_animation.name().unwrap_or("?").into()),
+            V::S(
+                match st.word_animation {
+                    captions::WordAnimation::None => "none",
+                    captions::WordAnimation::Pop => "pop",
+                    captions::WordAnimation::Fade => "fade",
+                    captions::WordAnimation::Other => "?",
+                }
+                .into(),
+            ),
         ),
     ])
 }

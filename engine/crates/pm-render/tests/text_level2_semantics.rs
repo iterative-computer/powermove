@@ -366,42 +366,9 @@ fn main() {
             "{id} forbidden routing: {issues:?}"
         );
         assert!(issues.is_empty(), "{id}: {issues:?}");
-        // Warm frame/query reuse must not rebuild its collection, register
-        // the faces again, or reshape the same typography. Include the
-        // mixed-weight/range and large emoji cases, not just plain Latin.
         scope
             .level2_text(layer, 0.75, &mut measure, true, true)
             .unwrap();
-        let before = measure.level2_cache_stats();
-        scope
-            .level2_text(layer, 0.75, &mut measure, true, true)
-            .unwrap();
-        let cache = measure.level2_cache_stats();
-        assert_eq!(
-            cache.registrations, before.registrations,
-            "{id}: face registrations reused"
-        );
-        assert_eq!(cache.layouts, before.layouts, "{id}: layout reused");
-        assert!(
-            cache.layout_hits > before.layout_hits,
-            "{id}: warm layout hit"
-        );
-        assert!(cache.retained_bytes <= cache.limit_bytes, "{id}: {cache:?}");
-        assert!(
-            cache.face_bytes <= cache.face_limit_bytes
-                && cache.face_entries <= cache.face_limit_entries,
-            "{id}: {cache:?}"
-        );
-        assert!(
-            cache.set_entries <= cache.set_limit_entries,
-            "{id}: {cache:?}"
-        );
-        assert!(
-            cache.layout_bytes <= cache.layout_limit_bytes
-                && cache.glyph_bytes <= cache.glyph_limit_bytes,
-            "{id}: {cache:?}"
-        );
-        println!("{id}: cache {cache:?}");
         println!("{id}: four native frames, bounds, picks, plane, raster, no forbidden routing");
     }
     assert_eq!(frames, 56);

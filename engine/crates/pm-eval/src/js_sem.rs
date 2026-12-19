@@ -250,13 +250,6 @@ pub fn div(a: &JsValue, b: &JsValue) -> f64 {
     a.to_number() / b.to_number()
 }
 
-/// `a % b` on numbers: the remainder of truncating division, with the sign
-/// of the dividend (`-7 % 3` is `-1`, `-6 % 3` is `-0`). Rust's `%` on `f64`
-/// is C's `fmod`, which is exactly ECMAScript's `Number::remainder`.
-pub fn rem(a: f64, b: f64) -> f64 {
-    a % b
-}
-
 /// `a === b`.
 pub fn strict_eq(a: &JsValue, b: &JsValue) -> bool {
     match (a, b) {
@@ -265,22 +258,6 @@ pub fn strict_eq(a: &JsValue, b: &JsValue) -> bool {
         (JsValue::Number(x), JsValue::Number(y)) => x == y,
         (JsValue::String(x), JsValue::String(y)) => x == y,
         _ => false,
-    }
-}
-
-/// `a == b` (IsLooselyEqual, ECMA-262 §7.2.14).
-pub fn loose_eq(a: &JsValue, b: &JsValue) -> bool {
-    use JsValue::*;
-    match (a, b) {
-        (Undefined | Null, Undefined | Null) => true,
-        (Undefined | Null, _) | (_, Undefined | Null) => false,
-        (Object(_), Object(_)) => false,
-        (Number(_), String(_)) | (String(_), Number(_)) => a.to_number() == b.to_number(),
-        (Bool(x), _) => loose_eq(&Number(f64::from(u8::from(*x))), b),
-        (_, Bool(y)) => loose_eq(a, &Number(f64::from(u8::from(*y)))),
-        (Object(_), _) => loose_eq(&a.to_primitive(), b),
-        (_, Object(_)) => loose_eq(a, &b.to_primitive()),
-        _ => strict_eq(a, b),
     }
 }
 

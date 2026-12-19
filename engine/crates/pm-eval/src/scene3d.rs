@@ -722,15 +722,6 @@ impl<'d> Scope<'_, 'd> {
         };
         Ok(Some(([world[12], world[13], world[14]], target)))
     }
-
-    /// `layer.from`-relative time of a glTF clip: `max(0, t − layer.from)`
-    /// (section 5 rule 10: speed, trim, and time remap do not apply).
-    pub fn clip_time(&self, layer: &Node, time: f64) -> f64 {
-        js_max(
-            0.0,
-            time - node::to_number(node::member(Some(layer), "from")),
-        )
-    }
 }
 
 /// Native scene normalization adds Studio's defaults. They are inert in

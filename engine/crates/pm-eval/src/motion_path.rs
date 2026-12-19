@@ -165,11 +165,6 @@ impl PathTiming {
         Ok(())
     }
 
-    /// The path's length.
-    pub fn length(&self) -> f64 {
-        self.total
-    }
-
     /// `sourceTime(progress)`.
     pub fn source_time(&self, progress: f64) -> Result<f64, String> {
         if !progress.is_finite() {
@@ -234,7 +229,7 @@ mod tests {
     fn a_straight_evenly_timed_path_is_linear_in_distance() {
         let mut sample = |t: f64| Ok(vec![t * 100.0, 0.0]);
         let timing = PathTiming::new(&mut sample, &[], 0.0, 2.0).unwrap();
-        assert!((timing.length() - 200.0).abs() < 1e-9);
+        assert!((timing.total - 200.0).abs() < 1e-9);
         assert_eq!(timing.source_time(0.5).unwrap(), 1.0);
         assert_eq!(timing.position(&mut sample, 1.0).unwrap(), vec![200.0, 0.0]);
     }

@@ -325,10 +325,6 @@ impl SpringTables {
     pub fn len(&self) -> usize {
         self.tables.len()
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.tables.is_empty()
-    }
 }
 
 /// `Ease.springDuration(cfg)`: the first step at which the spring is within
