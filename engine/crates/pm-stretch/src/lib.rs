@@ -35,19 +35,11 @@ unsafe extern "C" {
     fn pm_stretch_output_latency(handle: *const c_void) -> c_int;
     fn pm_stretch_block_samples(handle: *const c_void) -> c_int;
     fn pm_stretch_interval_samples(handle: *const c_void) -> c_int;
-    fn pm_stretch_seek_length(handle: *const c_void) -> c_int;
     fn pm_stretch_output_seek_length(handle: *const c_void, rate: f32) -> c_int;
     fn pm_stretch_reset(handle: *mut c_void) -> c_int;
     fn pm_stretch_reset_with_checkpoint(
         handle: *mut c_void,
         checkpoint: Option<extern "C" fn()>,
-    ) -> c_int;
-    fn pm_stretch_set_transpose(handle: *mut c_void, factor: f32) -> c_int;
-    fn pm_stretch_seek(
-        handle: *mut c_void,
-        inputs: *const *const f32,
-        samples: c_int,
-        rate: f64,
     ) -> c_int;
     fn pm_stretch_output_seek(
         handle: *mut c_void,
@@ -69,13 +61,6 @@ unsafe extern "C" {
         input_samples: c_int,
         outputs: *const *mut f32,
         output_samples: c_int,
-    ) -> c_int;
-    fn pm_stretch_flush(
-        handle: *mut c_void,
-        outputs: *const *mut f32,
-        output_samples: c_int,
-        rate: f32,
-        checkpoint: Option<extern "C" fn()>,
     ) -> c_int;
 }
 
@@ -290,12 +275,6 @@ impl Stretcher {
         unsafe { pm_stretch_interval_samples(self.handle.as_ptr()) as usize }
     }
 
-    /// The input [`Self::seek`] ideally receives.
-    pub fn seek_length(&self) -> usize {
-        // SAFETY: a live handle.
-        unsafe { pm_stretch_seek_length(self.handle.as_ptr()) as usize }
-    }
-
     /// The input [`Self::output_seek`] needs at `rate`.
     pub fn output_seek_length(&self, rate: f64) -> usize {
         // SAFETY: a live handle.
@@ -313,12 +292,6 @@ impl Stretcher {
     pub fn reset_with_checkpoint(&mut self, checkpoint: extern "C" fn()) -> Result<()> {
         // SAFETY: a live handle; the callback must not unwind across FFI.
         status(unsafe { pm_stretch_reset_with_checkpoint(self.handle.as_ptr(), Some(checkpoint)) })
-    }
-
-    /// Shifts every frequency by `factor` (1: none).
-    pub fn set_transpose(&mut self, factor: f64) -> Result<()> {
-        // SAFETY: a live handle.
-        status(unsafe { pm_stretch_set_transpose(self.handle.as_ptr(), factor as f32) })
     }
 
     fn input_pointers(&mut self, input: &[&[f32]]) -> Result<usize> {
@@ -359,18 +332,6 @@ impl Stretcher {
             *p = c.as_mut_ptr();
         }
         Ok(n)
-    }
-
-    /// Supplies input history before the processing time without output
-    /// (a smooth change of input position); ideally [`Self::seek_length`]
-    /// samples, ending `input_latency` samples past the new processing
-    /// time.
-    pub fn seek(&mut self, input: &[&[f32]], rate: f64) -> Result<()> {
-        let n = self.input_pointers(input)?;
-        // SAFETY: `inputs` holds `channels` pointers to `n` readable floats.
-        status(unsafe {
-            pm_stretch_seek(self.handle.as_ptr(), self.inputs.as_ptr(), n as c_int, rate)
-        })
     }
 
     /// Resets and starts at the first sample of `input` (which holds
@@ -454,43 +415,6 @@ impl Stretcher {
         })
     }
 
-    /// Reads the remaining output with no further input.
-    pub fn flush(&mut self, output: &mut [&mut [f32]], rate: f64) -> Result<()> {
-        self.flush_inner(output, rate, None)
-    }
-
-    /// The same flush, with checkpoints inside any tail processing.
-    /// The callback must not panic or unwind over C++.
-    pub fn flush_with_checkpoint(
-        &mut self,
-        output: &mut [&mut [f32]],
-        rate: f64,
-        checkpoint: extern "C" fn(),
-    ) -> Result<()> {
-        self.flush_inner(output, rate, Some(checkpoint))
-    }
-
-    fn flush_inner(
-        &mut self,
-        output: &mut [&mut [f32]],
-        rate: f64,
-        checkpoint: Option<extern "C" fn()>,
-    ) -> Result<()> {
-        let n = self.output_pointers(output)?;
-        // SAFETY: as in `process`.
-        status(unsafe {
-            pm_stretch_flush(
-                self.handle.as_ptr(),
-                self.outputs.as_ptr(),
-                n as c_int,
-                rate as f32,
-                checkpoint,
-            )
-        })
-    }
-}
-
-impl Stretcher {
     /// The library's one-shot stretch of a whole buffer into `output`
     /// (input and output lengths set the rate): the reference a streaming
     /// use is measured against. Returns false when the input is too short.
