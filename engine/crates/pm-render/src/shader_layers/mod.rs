@@ -37,8 +37,8 @@ use std::sync::OnceLock;
 use pm_protocol::definitions::DefinitionSnapshot;
 
 pub use fallback::{
-    FallbackBand, FallbackFailure, FallbackHost, FallbackJob, FallbackPixels, FallbackRequest,
-    FallbackStore, FallbackUnit,
+    FallbackFailure, FallbackHost, FallbackJob, FallbackPixels, FallbackRequest, FallbackStore,
+    FallbackUnit,
 };
 pub use plan::{ProgramRef, ShaderSource};
 pub use uniforms::{Control, UniformDef, UniformType, parse_float, parse_uniforms};

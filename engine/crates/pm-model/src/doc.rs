@@ -563,22 +563,6 @@ impl Node {
         crate::json::parse_bytes_parallel(bytes, &mut NodeBuilder::new(rev))
     }
 
-    /// [`Node::parse_bytes`] with units parsed as the text arrived
-    /// (see [`crate::json::parse_bytes_parallel_prebuilt`]).
-    pub fn parse_bytes_prebuilt(
-        bytes: &[u8],
-        rev: u64,
-        prebuilt: Vec<crate::json::Prebuilt<Node>>,
-        complete: bool,
-    ) -> Result<Node, crate::json::ParseError> {
-        crate::json::parse_bytes_parallel_prebuilt(
-            bytes,
-            &mut NodeBuilder::new(rev),
-            prebuilt,
-            complete,
-        )
-    }
-
     /// The revision at which this subtree last changed.
     pub fn rev(&self) -> u64 {
         self.rev

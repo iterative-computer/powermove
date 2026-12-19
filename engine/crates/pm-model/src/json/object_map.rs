@@ -283,19 +283,6 @@ impl<V> ObjectMap<V> {
         self.values.is_empty()
     }
 
-    /// Schema identity, its allocation estimate (count once per identity),
-    /// and the values' capacity. Excludes this map and its enclosing Arc.
-    pub fn storage_estimate(&self) -> (usize, usize, usize) {
-        let schema = &self.schema;
-        let bytes = 2 * core::mem::size_of::<usize>()
-            + core::mem::size_of::<KeySchema>()
-            + schema.keys.capacity() * core::mem::size_of::<JsString>()
-            + schema.hashes.len() * core::mem::size_of::<u32>()
-            + schema.slots.len()
-            + schema.keys.iter().map(JsString::heap_bytes).sum::<usize>();
-        (Arc::as_ptr(schema) as usize, bytes, self.values.capacity())
-    }
-
     fn find<Q>(&self, key: &Q) -> Result<usize, usize>
     where
         JsString: Borrow<Q>,

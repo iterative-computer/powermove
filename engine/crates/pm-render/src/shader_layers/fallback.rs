@@ -31,8 +31,7 @@ use std::sync::Arc;
 use crate::effects::program::Call;
 
 pub use pm_protocol::shader_fallback::{
-    ShaderFallbackCall as FallbackCall, ShaderFallbackInput as FallbackInputBand,
-    ShaderFallbackPixels as FallbackBand, ShaderFallbackRequest as FallbackRequest,
+    ShaderFallbackCall as FallbackCall, ShaderFallbackRequest as FallbackRequest,
     ShaderFallbackUnit as FallbackUnit,
 };
 

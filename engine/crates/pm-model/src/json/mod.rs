@@ -25,9 +25,8 @@ pub use jsnum::{js_trim, number_to_js_string, string_to_number};
 pub use object_map::ObjectMap;
 pub(crate) use parse::{ParsedProjectStr, parse_project_str};
 pub use parse::{
-    JsonSlice, ParseError, Prebuilt, RawHistory, TreeBuilder, Unit, UnitScanner, member_order,
-    parse, parse_bytes, parse_bytes_parallel, parse_bytes_parallel_prebuilt, parse_file_text,
-    parse_parallel, parse_unit_with, parse_with,
+    JsonSlice, ParseError, RawHistory, TreeBuilder, Unit, UnitScanner, member_order, parse,
+    parse_bytes, parse_bytes_parallel, parse_file_text, parse_parallel, parse_with,
 };
 pub use string::JsString;
 pub use write::{to_canonical_string, write_canonical};

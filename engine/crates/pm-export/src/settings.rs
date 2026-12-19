@@ -481,10 +481,6 @@ pub enum AudioCodec {
 }
 
 impl AudioCodec {
-    pub fn is_pcm(self) -> bool {
-        self.pcm_layout().is_some()
-    }
-
     /// Bits per channel and floating-point flag for uncompressed output.
     pub(crate) fn pcm_layout(self) -> Option<(u32, bool)> {
         match self {

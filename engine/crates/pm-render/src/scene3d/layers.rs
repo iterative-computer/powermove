@@ -23,7 +23,7 @@ use crate::three::math::{self, Mat4};
 use pm_geom3d::gltf::math as matrix;
 
 use super::model::{
-    Camera3d, Evaluated, LayerFacts, Look, NoTextures, Placement, Projection, Scene3d,
+    Camera3d, Evaluated, LayerFacts, Look, Placement, Projection, Scene3d,
     SceneBuilder, TextureSource,
 };
 use super::{Object3dPlan, Render3d};
@@ -820,33 +820,4 @@ pub(crate) fn legacy_scene<'d>(
         return Err(e);
     }
     Ok(built)
-}
-
-/// A scene with no textures and channels as stored (tests and tools).
-pub fn scene_from_json(
-    scene: &pm_model::json::Map,
-    width: u32,
-    height: u32,
-    objects: &HashMap<String, Mat4>,
-) -> Result<Scene3d, String> {
-    let lights = HashMap::new();
-    let placement = if objects.is_empty() {
-        Placement::Channels
-    } else {
-        Placement::Composition {
-            objects,
-            lights: &lights,
-            camera: None,
-        }
-    };
-    SceneBuilder::default().build(
-        scene,
-        width,
-        height,
-        &placement,
-        &HashMap::new(),
-        &mut Evaluated,
-        &NoTextures,
-        &super::model::NoModels,
-    )
 }

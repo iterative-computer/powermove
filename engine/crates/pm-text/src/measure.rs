@@ -36,7 +36,6 @@ impl Rect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayoutLevel {
     Compat1,
-    Native2,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,10 +78,6 @@ pub struct TextMeasurement {
 pub enum MeasureError {
     #[error("non-finite or unrepresentable text value: {0}")]
     InvalidValue(&'static str),
-    #[error("no fonts have been registered")]
-    NoFonts,
-    #[error("registered fonts do not cover {0} visible clusters")]
-    MissingGlyphs(usize),
 }
 
 fn validate(d: &TextContent) -> Result<(), MeasureError> {
@@ -184,58 +179,6 @@ pub fn measure_compat<R: FontResolver>(
         LayoutLevel::Compat1,
         lines,
         engine.glyph_layout(d),
-    ))
-}
-
-#[cfg(feature = "level2")]
-pub fn measure_level2(
-    engine: &mut crate::level2::Level2,
-    d: &TextContent,
-    spans: &[crate::level2::StyleSpan],
-) -> Result<TextMeasurement, MeasureError> {
-    validate(d)?;
-    for span in spans {
-        validate(&span.content)?;
-    }
-    if engine.families().next().is_none() {
-        return Err(MeasureError::NoFonts);
-    }
-    let layout = engine.layout_styled(d, spans);
-    measurement_from_level2(d, &layout)
-}
-#[cfg(feature = "level2")]
-fn measurement_from_level2(
-    d: &TextContent,
-    layout: &crate::level2::Level2Layout,
-) -> Result<TextMeasurement, MeasureError> {
-    if layout.missing_glyphs > 0 {
-        return Err(MeasureError::MissingGlyphs(layout.missing_glyphs));
-    }
-    let lines = layout
-        .lines
-        .iter()
-        .zip(&layout.caret)
-        .map(|(l, caret)| MeasuredLine {
-            text: l.text.clone(),
-            start: l.start,
-            end: l.end,
-            bounds: Rect {
-                x0: l.x,
-                y0: l.y,
-                x1: l.x + l.width,
-                y1: l.y + l.height,
-            },
-            baseline: l.baseline,
-            font_ascent: Some(l.ascent),
-            font_descent: Some(l.descent),
-            caret: caret.clone(),
-        })
-        .collect();
-    Ok(assemble(
-        d,
-        LayoutLevel::Native2,
-        lines,
-        layout.units.clone(),
     ))
 }
 
