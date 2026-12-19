@@ -885,15 +885,6 @@ pub fn probe_video_issue(path: &Path) -> Result<(), ProbeIssue> {
     .unwrap_or_else(|| Err(ProbeIssue::Unreadable(offline(path))))
 }
 
-/// [`probe_video`] for an asset with Interpret Footage overrides.
-pub fn probe_interpreted_video(path: &Path, interp: &Interpretation) -> Result<(), String> {
-    probe_interpreted_video_issue(path, interp).map_err(|issue| match issue {
-        ProbeIssue::Unreadable(message) => message,
-        ProbeIssue::Unsupported(Feature::Media(message)) => message,
-        ProbeIssue::Unsupported(feature) => feature.to_string(),
-    })
-}
-
 /// Typed interpreted probe. Facts are kept per file stamp (path, size,
 /// modification and change time, inode), independently
 /// of changing interpretation overrides.
