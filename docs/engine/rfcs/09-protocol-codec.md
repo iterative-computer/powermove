@@ -1,5 +1,7 @@
 # RFC 09: Protocol codec and code generation
 
+> Historical design. The native engine runs in process. The message protocol described here was retired.
+
 Status: draft, version 0. Modules: `pm_protocol::envelope`, `codec`,
 `version`, `common`, `validate`, `ts`, and the `pm-protocol-gen` binary.
 Gates Phase 1; freezes when Phase 1 starts. Owner: Engine and platform

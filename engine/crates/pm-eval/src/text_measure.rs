@@ -24,8 +24,9 @@ use std::collections::HashMap;
 
 use pm_text::compat::{Compat, GlyphLayout, TextContent};
 use pm_text::font::{FaceId, FontResolver};
+use pm_text::measure::ink::ControlBox;
 use skrifa::instance::{Location, Size};
-use skrifa::outline::{DrawSettings, OutlinePen, pen::PathStyle};
+use skrifa::outline::{DrawSettings, pen::PathStyle};
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 
@@ -65,10 +66,7 @@ pub(crate) fn level2_ink(
         .iter()
         .map(|v| skrifa::instance::NormalizedCoord::from_bits(*v))
         .collect();
-    let mut pen = ControlBox {
-        b: [0.0; 4],
-        any: false,
-    };
+    let mut pen = ControlBox::default();
     if let Some(outline) = font.outline_glyphs().get(GlyphId::new(glyph)) {
         outline
             .draw(
@@ -77,15 +75,12 @@ pub(crate) fn level2_ink(
             )
             .ok()?;
     }
-    if !pen.any {
-        // Nothing is drawn for a glyph with neither outline nor color source.
-        return None;
-    }
+    let bounds = pen.bounds()?;
     let mut ink = [
-        f64::from(pen.b[0]),
-        -f64::from(pen.b[3]),
-        f64::from(pen.b[2]),
-        -f64::from(pen.b[1]),
+        f64::from(bounds[0]),
+        -f64::from(bounds[3]),
+        f64::from(bounds[2]),
+        -f64::from(bounds[1]),
     ];
     if run.synthetic_bold {
         // The CoreText profile's synthetic face is an outline dilation.
@@ -127,59 +122,6 @@ fn level2_glyph_entry_bytes(key: &Level2GlyphKey) -> usize {
         + std::mem::size_of::<u64>()
 }
 
-/// Level 2 cache use and its bounds.
-///
-/// Every bound holds whenever a level 2 call returns.
-///
-/// - Split faces: at most `face_limit_entries` faces and `face_limit_bytes`
-///   bytes, least recently used first. Byte counts include faces that share
-///   the resolver's bytes (`face_copied_bytes` is the part split out of
-///   collection files). While a request runs, its own faces may exceed the
-///   ceiling; it is enforced, on those faces too, before the request returns.
-/// - Parley collections (`set_entries`, at most `set_limit_entries`, the
-///   active one included) reference only faces in the split-face cache:
-///   evicting a face drops every collection and layout that used it. Their
-///   own metadata (`set_registrations` faces) is not counted in bytes.
-/// - Layouts: at most `layout_limit_entries` and `layout_limit_bytes`, each
-///   charged its key (whole span contents included) and layout capacities.
-/// - Glyph boxes: at most `glyph_limit_entries` and `glyph_limit_bytes`.
-///
-/// `retained_bytes` sums the three byte counts; it never exceeds
-/// `limit_bytes`. Frames own clones of the fonts they draw, outside the
-/// cache, until they are dropped.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Level2CacheStats {
-    pub face_entries: usize,
-    pub face_bytes: usize,
-    pub face_copied_bytes: usize,
-    pub face_limit_entries: usize,
-    pub face_limit_bytes: usize,
-    pub set_entries: usize,
-    pub set_registrations: usize,
-    pub set_limit_entries: usize,
-    pub layout_entries: usize,
-    pub layout_bytes: usize,
-    pub layout_limit_entries: usize,
-    pub layout_limit_bytes: usize,
-    pub glyph_entries: usize,
-    pub glyph_bytes: usize,
-    pub glyph_limit_entries: usize,
-    pub glyph_limit_bytes: usize,
-    pub retained_bytes: usize,
-    pub limit_bytes: usize,
-    pub face_hits: u64,
-    pub face_splits: u64,
-    pub face_evictions: u64,
-    pub set_hits: u64,
-    pub set_builds: u64,
-    pub set_evictions: u64,
-    pub registrations: u64,
-    pub layouts: u64,
-    pub layout_hits: u64,
-    pub glyph_hits: u64,
-    pub glyph_misses: u64,
-}
-
 /// Level 1 text measurement with ink boxes from outlines.
 pub struct CompatMeasure<R: FontResolver> {
     compat: Compat<R>,
@@ -206,44 +148,6 @@ impl<R: FontResolver> CompatMeasure<R> {
 
     pub fn compat(&mut self) -> &mut Compat<R> {
         &mut self.compat
-    }
-
-    pub fn level2_cache_stats(&self) -> Level2CacheStats {
-        let l2 = &self.level2;
-        let c = l2.counters;
-        Level2CacheStats {
-            face_entries: l2.face_entries(),
-            face_bytes: l2.face_bytes(),
-            face_copied_bytes: l2.copied_bytes(),
-            face_limit_entries: l2.face_limit_entries,
-            face_limit_bytes: l2.face_limit_bytes,
-            set_entries: l2.set_entries(),
-            set_registrations: l2.set_registrations(),
-            set_limit_entries: level2::SET_LIMIT_ENTRIES,
-            layout_entries: l2.layout_entries(),
-            layout_bytes: l2.layout_bytes(),
-            layout_limit_entries: level2::LAYOUT_LIMIT_ENTRIES,
-            layout_limit_bytes: level2::LAYOUT_LIMIT_BYTES,
-            glyph_entries: self.level2_boxes.len(),
-            glyph_bytes: self.level2_boxes.bytes(),
-            glyph_limit_entries: LEVEL2_GLYPH_LIMIT_ENTRIES,
-            glyph_limit_bytes: LEVEL2_GLYPH_LIMIT_BYTES,
-            retained_bytes: l2.face_bytes() + l2.layout_bytes() + self.level2_boxes.bytes(),
-            limit_bytes: l2.face_limit_bytes
-                + level2::LAYOUT_LIMIT_BYTES
-                + LEVEL2_GLYPH_LIMIT_BYTES,
-            face_hits: c.face_hits,
-            face_splits: c.face_splits,
-            face_evictions: c.face_evictions,
-            set_hits: c.set_hits,
-            set_builds: c.set_builds,
-            set_evictions: c.set_evictions,
-            registrations: c.registrations,
-            layouts: c.layouts,
-            layout_hits: c.layout_hits,
-            glyph_hits: self.level2_glyph_hits,
-            glyph_misses: self.level2_glyph_misses,
-        }
     }
 
     fn glyph_box(&mut self, face: FaceId, glyph: u32, coords: &[(u32, f32)]) -> GlyphBox {
@@ -409,44 +313,6 @@ impl<R: FontResolver> CompatMeasure<R> {
     }
 }
 
-struct ControlBox {
-    b: [f32; 4],
-    any: bool,
-}
-
-impl ControlBox {
-    fn point(&mut self, x: f32, y: f32) {
-        if !self.any {
-            self.b = [x, y, x, y];
-            self.any = true;
-            return;
-        }
-        self.b[0] = self.b[0].min(x);
-        self.b[1] = self.b[1].min(y);
-        self.b[2] = self.b[2].max(x);
-        self.b[3] = self.b[3].max(y);
-    }
-}
-
-impl OutlinePen for ControlBox {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.point(x, y);
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.point(x, y);
-    }
-    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
-        self.point(cx0, cy0);
-        self.point(x, y);
-    }
-    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        self.point(cx0, cy0);
-        self.point(cx1, cy1);
-        self.point(x, y);
-    }
-    fn close(&mut self) {}
-}
-
 /// The control box of a glyph's outline at a variation location, in font
 /// units (y up), with the face's units per em.
 fn outline_box(data: &[u8], index: u32, glyph: u32, coords: &[(u32, f32)]) -> GlyphBox {
@@ -458,10 +324,7 @@ fn outline_box(data: &[u8], index: u32, glyph: u32, coords: &[(u32, f32)]) -> Gl
             .map(|(t, v)| (Tag::from_be_bytes(t.to_be_bytes()), *v)),
     );
     let outline = font.outline_glyphs().get(GlyphId::new(glyph))?;
-    let mut pen = ControlBox {
-        b: [0.0; 4],
-        any: false,
-    };
+    let mut pen = ControlBox::default();
     outline
         .draw(
             DrawSettings::unhinted(Size::unscaled(), &location)
@@ -469,7 +332,7 @@ fn outline_box(data: &[u8], index: u32, glyph: u32, coords: &[(u32, f32)]) -> Gl
             &mut pen,
         )
         .ok()?;
-    pen.any.then_some((pen.b, upem))
+    Some((pen.bounds()?, upem))
 }
 
 #[cfg(test)]

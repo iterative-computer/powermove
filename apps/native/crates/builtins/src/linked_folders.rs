@@ -482,17 +482,6 @@ pub fn asset_record(path: &Path, folder: &str, s: Stat) -> Result<Value, String>
     Ok(asset)
 }
 
-/// The sync state of a linked root, as the panel shows it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SyncState {
-    /// Watched; the panel matches the folder.
-    Synced,
-    /// A change is being read.
-    Syncing,
-    /// The folder isn't where it was (moved, deleted, or its disk is gone).
-    NotFound,
-}
-
 /// What a sync did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Synced {
@@ -533,110 +522,6 @@ impl Builtins {
             .ok_or("The project could not be read")?;
         let wire = crate::data::wire(&root);
         Ok((published, wire))
-    }
-
-    /// Links folders on disk into the project: Import Folder… and folders
-    /// dropped on the panel. One Undo step. Blocks for probing; run it on a
-    /// worker. Answers the names of the folders linked and files refused.
-    pub fn link_folders(
-        &self,
-        document: u64,
-        paths: &[PathBuf],
-        into: Option<String>,
-        cancel: &AtomicBool,
-    ) -> Result<(Vec<String>, Vec<(String, String)>), String> {
-        let mut folders: Vec<Value> = vec![];
-        let mut assets: Vec<(String, Value)> = vec![];
-        let mut failed = vec![];
-        let mut names = vec![];
-        for root in paths {
-            let root = root.canonicalize().map_err(|e| e.to_string())?;
-            let tree = Tree::scan(&root).ok_or("The folder can't be read")?;
-            let mut dir_id: HashMap<PathBuf, String> = HashMap::new();
-            for (dir, s) in &tree.dirs {
-                if cancel.load(Ordering::Acquire) {
-                    return Err("Cancelled".into());
-                }
-                let id = pm_kernel::new_id("f");
-                let parent = if *dir == root {
-                    into.clone()
-                } else {
-                    dir.parent().and_then(|p| dir_id.get(p)).cloned()
-                };
-                dir_id.insert(dir.clone(), id.clone());
-                folders.push(json!({"id": id, "name": base(dir), "parent": parent,
-                    "link": {"path": dir.to_string_lossy(), "ino": s.ino, "dev": s.dev}}));
-            }
-            names.push(base(&root));
-            for (file, s) in &tree.files {
-                if cancel.load(Ordering::Acquire) {
-                    return Err("Cancelled".into());
-                }
-                let folder = file
-                    .parent()
-                    .and_then(|p| dir_id.get(p))
-                    .cloned()
-                    .unwrap_or_default();
-                match asset_record(file, &folder, *s) {
-                    Ok(record) => assets.push((pm_kernel::new_id("a"), record)),
-                    Err(error) => failed.push((base(file), error)),
-                }
-            }
-        }
-        let label = if names.len() == 1 {
-            format!("Link Folder “{}”", names[0])
-        } else {
-            "Link Folders".into()
-        };
-        for attempt in 0..ATTEMPTS {
-            let (published, mut project) = self.project_json(document)?;
-            if published.entry.is_some() {
-                std::thread::sleep(WAIT);
-                continue;
-            }
-            if let Some(into) = &into
-                && project["assetFolders"].get(into).is_none()
-            {
-                return Err("The folder to import into is gone".into());
-            }
-            let object = project
-                .as_object_mut()
-                .ok_or("The project could not be read")?;
-            let all = object.entry("assetFolders").or_insert_with(|| json!({}));
-            for f in &folders {
-                all[f["id"].as_str().unwrap()] = f.clone();
-            }
-            let all = object.entry("assets").or_insert_with(|| json!({}));
-            for (id, a) in &assets {
-                let mut a = a.clone();
-                a["id"] = json!(id);
-                all[id.as_str()] = a;
-            }
-            let reply = self
-                .broker
-                .kernel
-                .call(
-                    &self.broker.project,
-                    Request::new(
-                        Caller::native(),
-                        Call::Restore {
-                            project: crate::data::model(&project)?,
-                            label: label.clone(),
-                            expected_revision: published.revision(),
-                            expected_document: document,
-                        },
-                    ),
-                )
-                .wait()
-                .ok_or("The project closed")?;
-            match reply.map(|ack| ack.reply) {
-                Ok(Reply::Throw(_)) | Err(_) if attempt + 1 < ATTEMPTS => std::thread::sleep(WAIT),
-                Ok(Reply::Throw(error)) => return Err(error.to_string()),
-                Err(error) => return Err(error.to_string()),
-                Ok(_) => return Ok((names, failed)),
-            }
-        }
-        Err("The project is busy; link the folder again".into())
     }
 
     /// Syncs the linked root `root` with `tree`, outside Undo history.

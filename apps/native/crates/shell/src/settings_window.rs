@@ -9,6 +9,7 @@
 //! appearance and size from SVG: Pierre's glyphs (ours in its grammar where
 //! it has none) on a monochrome lit squircle.
 
+use crate::appkit::{native_color_alpha, track_pointer};
 use objc2::{
     AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
     msg_send, rc::Retained, runtime::AnyObject, sel,
@@ -18,7 +19,6 @@ use objc2_foundation::{
     NSArray, NSIndexSet, NSInteger, NSNotification, NSObject, NSObjectProtocol, NSPoint,
     NSRect, NSSize, NSString, ns_string,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::{Cell, RefCell};
 
 // Every size and colour here is a token (`pm_design::Settings`, `TextSize`):
@@ -106,11 +106,6 @@ fn band(row: NSRect, width: f64) -> NSRect {
         NSPoint::new(sidebar_inset(), row.origin.y + gap / 2.),
         NSSize::new(width - 2. * sidebar_inset(), row.size.height - gap),
     )
-}
-/// A token colour (0xRRGGBB) at `alpha`.
-fn ns_colour(rgb: u32, alpha: f64) -> Retained<NSColor> {
-    let channel = |shift: u32| ((rgb >> shift) & 255) as f64 / 255.;
-    NSColor::colorWithSRGBRed_green_blue_alpha(channel(16), channel(8), channel(0), alpha)
 }
 fn dark_veil() -> f64 {
     st().dark_veil as f64
@@ -753,19 +748,7 @@ impl SettingsChrome {
         table.addSubview_positioned_relativeTo(&wash, NSWindowOrderingMode::Below, None);
         *sidebar_list.ivars().wash.borrow_mut() = Some(wash);
         sidebar_list.ivars().row.set(-1);
-        let tracking = unsafe {
-            NSTrackingArea::initWithRect_options_owner_userInfo(
-                NSTrackingArea::alloc(),
-                NSRect::ZERO,
-                NSTrackingAreaOptions::MouseMoved
-                    | NSTrackingAreaOptions::MouseEnteredAndExited
-                    | NSTrackingAreaOptions::ActiveAlways
-                    | NSTrackingAreaOptions::InVisibleRect,
-                Some(&table),
-                None,
-            )
-        };
-        table.addTrackingArea(&tracking);
+        track_pointer(&table, NSTrackingAreaOptions::MouseMoved | NSTrackingAreaOptions::ActiveAlways);
         let scroll = NSScrollView::new(mtm);
         scroll.setDocumentView(Some(&table));
         scroll.setDrawsBackground(false);
@@ -921,7 +904,7 @@ impl SettingsChrome {
         // so the window is clear and only the page's ground is painted.
         window.setOpaque(false);
         // Not clearColor: that drops the window's shadow.
-        window.setBackgroundColor(Some(&ns_colour(crate::scale().colors.black, 0.0001)));
+        window.setBackgroundColor(Some(&native_color_alpha(crate::scale().colors.black, 0.0001)));
 
         // The split view: the content view leaves the window for the detail
         // item (the window holds a stand-in meanwhile).
@@ -938,11 +921,9 @@ impl SettingsChrome {
         detail.setView(&content);
         let detail = NSSplitViewItem::splitViewItemWithViewController(&detail);
         // The system's sidebar sits over the detail, which runs under it
-        // (macOS 26 and later) unpainted: its glass shows what is behind the
+        // unpainted: its glass shows what is behind the
         // window, as System Settings' does.
-        if detail.respondsToSelector(sel!(setAutomaticallyAdjustsSafeAreaInsets:)) {
-            detail.setAutomaticallyAdjustsSafeAreaInsets(true);
-        }
+        detail.setAutomaticallyAdjustsSafeAreaInsets(true);
         split.addSplitViewItem(&side);
         split.addSplitViewItem(&detail);
         window.setContentViewController(Some(&split));
@@ -1064,12 +1045,10 @@ impl SettingsChrome {
         let mut glass = false;
         let mut detail_painted = false;
         let table = self.chrome.ivars().table.borrow().clone();
-        if let Some(table) = table.as_ref()
-            && let Some(class) = objc2::runtime::AnyClass::get(c"NSGlassEffectView")
-        {
+        if let Some(table) = table.as_ref() {
             let mut up = unsafe { table.superview() };
             while let Some(v) = up {
-                glass |= v.isKindOfClass(class);
+                glass |= v.downcast_ref::<NSGlassEffectView>().is_some();
                 up = unsafe { v.superview() };
             }
         }
@@ -1104,7 +1083,6 @@ impl SettingsChrome {
             "opaque": self.window.isOpaque(),
             "backgroundAlpha": alpha(&self.window.backgroundColor()),
             "sidebarInGlass": glass,
-            "glassAvailable": objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some(),
             "detailPainted": detail_painted,
             "groundX": ground.origin.x,
             "sidebarWidth": sidebar_width(),
@@ -1126,7 +1104,7 @@ impl SettingsChrome {
             veil.setHidden(!dark);
             if let Some(layer) = veil.layer() {
                 layer.setBackgroundColor(Some(
-                    &ns_colour(crate::scale().colors.black, dark_veil()).CGColor(),
+                    &native_color_alpha(crate::scale().colors.black, dark_veil()).CGColor(),
                 ));
             }
         }
@@ -1169,14 +1147,6 @@ impl SettingsChrome {
 /// The page's side inset: the header's tile and the cards start here.
 pub fn page_inset() -> f64 {
     st().page_inset as f64
-}
-
-/// GPUI's view of window `w`.
-pub fn gpui_view(w: &gpui::Window) -> Option<Retained<NSView>> {
-    let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(w).ok()?.as_raw() else {
-        return None;
-    };
-    unsafe { Retained::retain(handle.ns_view.as_ptr().cast()) }
 }
 
 fn activate(constraints: &[Retained<NSLayoutConstraint>]) {

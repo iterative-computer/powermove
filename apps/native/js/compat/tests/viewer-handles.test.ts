@@ -130,15 +130,6 @@ test("unrelated registries can retain object-shaped params", () => {
   ).not.toThrow();
 });
 
-import { frozen } from "../scripts/freeze-host";
-test("native shader snapshots regenerate with the viewer additions intact", async () => {
-  for (const name of ["glsl", "extension-layers"])
-    expect(await frozen(name)).toBe(
-      await Bun.file(
-        new URL(`../src/frozen/host/${name}.js`, import.meta.url),
-      ).text(),
-    );
-});
 test("generated viewer coordinates contain real GLSL line breaks", () => {
   const def = {
     id: "mapped",

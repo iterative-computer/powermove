@@ -28,7 +28,6 @@ fn sequential(src: &Arc<MediaSource>) -> Vec<String> {
         ..Default::default()
     });
     let mut s = svc.session(src, 99, DecodePurpose::Display).unwrap();
-    s.set_skip_disposable(false);
     (0..src.pts.len())
         .map(|n| s.frame(n).unwrap().md5_hex().unwrap())
         .collect()

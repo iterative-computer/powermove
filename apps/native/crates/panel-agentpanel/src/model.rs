@@ -612,9 +612,6 @@ pub enum ShellAction {
     CommitDrag {
         dock: Option<String>,
     },
-    OpenGlobal,
-    ImportWorkspace,
-    RepairExtension(String),
 }
 #[derive(Clone, Debug)]
 pub(crate) struct ComposerSubmission {
@@ -1772,9 +1769,6 @@ impl Panel {
         Ok(effect)
     }
 
-    pub fn queued_thread(&self, available: impl Fn(Provider) -> bool) -> Option<String> {
-        self.queued_thread_with(|settings| available(settings.provider))
-    }
     /// The next thread whose queued messages may go out, as `ready` judges
     /// its settings (its harness, and the model it would run on).
     pub fn queued_thread_with(&self, ready: impl Fn(&Settings) -> bool) -> Option<String> {
@@ -2239,14 +2233,6 @@ impl Panel {
             .entry(step.into())
             .or_default()
             .type_answer(&value, question, text)
-    }
-    pub fn answer(&mut self, thread: &str, step: &str, skip: bool) -> Result<Effect> {
-        let now = self
-            .archive
-            .thread(thread)
-            .and_then(|v| v["updatedAt"].as_u64())
-            .unwrap_or_default();
-        self.answer_at(thread, step, skip, now)
     }
     pub fn answer_at(&mut self, thread: &str, step: &str, skip: bool, now: u64) -> Result<Effect> {
         let s = self.session(thread)?;
@@ -2847,51 +2833,6 @@ impl Panel {
             );
         }
         Ok(effect)
-    }
-    /// Retry refers to a stable message id, never a mutable rendered index.
-    pub fn retry(
-        &mut self,
-        thread: &str,
-        message: Option<&str>,
-        continue_with_project: bool,
-    ) -> Result<Effect> {
-        let target = self.target(thread)?;
-        let s = self.session(thread)?;
-        if s.run.is_some() {
-            return Err(Error::Busy);
-        }
-        let end = if let Some(id) = message {
-            let row = s
-                .conversation
-                .get(id)
-                .ok_or_else(|| Error::UnknownId(id.into()))?;
-            if continue_with_project && row.value["requiresProject"] != true {
-                return Err(Error::Invalid("project continuation"));
-            }
-            s.conversation
-                .page(0..s.conversation.len())
-                .iter()
-                .position(|r| r.id == id)
-                .expect("found")
-        } else {
-            s.conversation.len()
-        };
-        let user = s
-            .conversation
-            .page(0..end)
-            .iter()
-            .rev()
-            .find(|r| r.value["role"] == "user")
-            .ok_or(Error::Invalid("retry has no user turn"))?
-            .id
-            .clone();
-        Ok(self.effect(
-            target,
-            EffectKind::Retry {
-                message: user,
-                continue_with_project,
-            },
-        ))
     }
     pub fn host_settings(&mut self, thread: &str, page: SettingsPage) -> Result<Effect> {
         let target = self.target(thread)?;

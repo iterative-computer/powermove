@@ -86,7 +86,6 @@ pub struct ServedFonts {
     parked: Vec<CompatMeasure<ServedResolver>>,
     /// The server generation `measure` was built for.
     generation: u64,
-    rebuilds: u64,
     /// Grows past every [`TextFonts::measurer`] answered so far whenever
     /// `measure` is replaced (see [`ServedFonts::replaced`]).
     epoch: u64,
@@ -104,7 +103,6 @@ impl ServedFonts {
             measure,
             parked: Vec::new(),
             generation,
-            rebuilds: 0,
             epoch: 0,
         }
     }
@@ -118,39 +116,12 @@ impl ServedFonts {
         measure
     }
 
-    /// The seeds the current measurer uses.
-    pub fn seeds(&mut self) -> Vec<FontCacheSeed> {
-        self.measure.compat().font_cache_seeds().to_vec()
-    }
-
-    /// The scope layouts are measured for now.
-    pub fn scope(&self) -> SeedScope {
-        self.scope
-    }
-
     /// `measure` is about to be replaced: every later [`TextFonts::measurer`]
     /// is past every earlier one (each is `epoch` plus the current
     /// measurer's round trips, which only grow while it is current).
     fn replaced(&mut self) {
         let asked = self.measure.compat().resolver().round_trips();
         self.epoch = self.epoch.wrapping_add(asked).wrapping_add(1);
-    }
-
-    /// Times the measurer was replaced after a generation change.
-    pub fn rebuilds(&self) -> u64 {
-        self.rebuilds
-    }
-
-    /// Round trips to the registry made by the current measurer.
-    pub fn round_trips(&mut self) -> u64 {
-        self.measure.compat().resolver().round_trips()
-    }
-
-    /// Asks the registry for these queries in one round trip (the families
-    /// a document names, before its first frame).
-    pub fn prefetch(&mut self, queries: &[pm_text::answers::Query]) {
-        self.sync();
-        self.measure.compat().resolver_mut().prefetch(queries);
     }
 
     /// Makes the measurer the one of `seeds`: the current one when its seeds
@@ -200,10 +171,6 @@ impl TextFonts for ServedFonts {
         self.generation
     }
 
-    fn prefetch(&mut self, queries: &[pm_text::answers::Query]) {
-        ServedFonts::prefetch(self, queries);
-    }
-
     fn sync(&mut self) {
         let now = self.server.generation();
         if now != self.generation || !self.measure.compat().resolver().is_current() {
@@ -212,7 +179,6 @@ impl TextFonts for ServedFonts {
             self.replaced();
             self.measure = Self::measure_for(&self.server, self.seeds.seeds(self.scope));
             self.generation = self.server.generation();
-            self.rebuilds += 1;
         } else {
             self.select(self.seeds.seeds(self.scope));
         }

@@ -553,18 +553,6 @@ pub fn move_cues(cues: &[CaptionCue], ids: &[String], by: f64) -> Vec<CaptionCue
         })
         .collect()
 }
-#[derive(Clone, Copy, Debug)]
-pub enum CueEdge {
-    Start,
-    End,
-}
-pub fn trim_cue(cues: &[CaptionCue], id: &str, edge: CueEdge, time: f64) -> Vec<CaptionCue> {
-    let key = match edge {
-        CueEdge::Start => "start",
-        CueEdge::End => "end",
-    };
-    update_cues(cues, &serde_json::json!([{"id":id,key:time}]))
-}
 fn shift(c: &mut CaptionCue, by: f64) {
     c.start = round(c.start + by);
     c.end = round(c.end + by);
@@ -574,37 +562,4 @@ fn shift(c: &mut CaptionCue, by: f64) {
             w.end = round(w.end + by);
         }
     }
-}
-pub fn shift_all_cues(cues: &[CaptionCue], by: f64) -> Vec<CaptionCue> {
-    if !by.is_finite() {
-        return cues.to_vec();
-    }
-    let mut out = cues.to_vec();
-    for c in &mut out {
-        shift(c, by);
-    }
-    normalized(&out)
-}
-pub fn rebase_cues_for_start(cues: &[CaptionCue], delta: f64) -> Vec<CaptionCue> {
-    if !delta.is_finite() || delta == 0.0 {
-        cues.to_vec()
-    } else {
-        shift_all_cues(cues, -delta)
-    }
-}
-pub fn clip_cues_to_end(cues: &[CaptionCue], end: f64) -> Vec<CaptionCue> {
-    if !end.is_finite() {
-        return cues.to_vec();
-    }
-    normalized(
-        &cues
-            .iter()
-            .filter(|c| c.start < end - EPS)
-            .map(|c| {
-                let mut c = c.clone();
-                c.end = c.end.min(end);
-                c
-            })
-            .collect::<Vec<_>>(),
-    )
 }

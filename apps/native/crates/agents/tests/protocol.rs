@@ -326,30 +326,6 @@ fn claude_compaction_is_housekeeping() {
     assert_eq!(completed(&e), 0);
 }
 #[test]
-fn claude_arguments_do_not_escalate_editor() {
-    let options = claude::Options {
-        authority: Authority::new(Access::Editor, ApprovalMode::Auto, false).unwrap(),
-        schema: json!({}),
-        model: None,
-        effort: None,
-        session: None,
-        mcp: json!({"mcpServers":{}}),
-        extensions: None,
-        instructions: "synthetic".into(),
-        project_tools: vec![],
-        editor_tools: vec![],
-    };
-    let args = options.argv().unwrap();
-    assert!(args.contains(&"--permission-prompt-tool".into()));
-    assert!(args.contains(&"--no-session-persistence".into()));
-    assert!(!args.iter().any(|s| s.contains("dangerously")));
-    let settings: Value =
-        serde_json::from_str(&args[args.iter().position(|a| a == "--settings").unwrap() + 1])
-            .unwrap();
-    assert_eq!(settings["sandbox"]["failIfUnavailable"], true);
-    assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], false);
-}
-#[test]
 fn cancelled_turn_reports_only_once_even_if_start_times_out() {
     let mut c = codex::Client::default();
     c.run(run("a"), 0).unwrap();

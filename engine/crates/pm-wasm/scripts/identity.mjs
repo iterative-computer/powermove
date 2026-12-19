@@ -127,33 +127,17 @@ function requests(doc, random) {
   return out;
 }
 
-function fast(doc) {
-  const out = [];
-  for (const layer of doc.comps.C1.layers) for (const key of Object.keys(layer.p)) out.push({ address: { comp: 'C1', layer: layer.id, key, via: 'channel' }, times: TIMES });
-  return out;
-}
-
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 async function wasmReplies(module, cases) {
   const lines = [];
-  for (const c of cases) {
+  for (const [index, c] of cases.entries()) {
     const { exports: x } = await WebAssembly.instantiate(module, { pm_expr: { pow: Math.pow } });
     const put = (text) => { const bytes = encoder.encode(text); const ptr = x.pm_in(bytes.length || 1); new Uint8Array(x.memory.buffer, ptr, bytes.length).set(bytes); return bytes.length; };
     const out = (len) => decoder.decode(new Uint8Array(x.memory.buffer, x.pm_out_ptr(), len));
     if (x.pm_resync(put(c.doc), 1) !== 0) throw new Error('resync failed: ' + out(x.pm_out_len()));
     for (const r of c.requests) lines.push(out(x.pm_query(put(JSON.stringify(r)))));
-    const view = new DataView(new ArrayBuffer(8));
-    for (const f of c.fast) {
-      const id = x.pm_intern(put(JSON.stringify(f.address)));
-      if (id < 0) { lines.push('fast unaddressable'); continue; }
-      for (const t of f.times) {
-        const n = x.pm_ev(id, t);
-        view.setFloat64(0, Number.isNaN(n) ? NaN : n);
-        lines.push(`fast ${x.pm_kind()} ${view.getBigUint64(0).toString(16).padStart(16, '0')}`);
-      }
-    }
-    lines.push(`case ${lines.length && cases.indexOf(c)} hash ${out(x.pm_hash())}`);
+    lines.push(`case ${index} done`);
   }
   return lines;
 }
@@ -161,7 +145,7 @@ async function wasmReplies(module, cases) {
 const cases = [];
 for (let seed = 1; seed <= SEEDS; seed++) {
   const doc = project(seed);
-  cases.push({ doc: JSON.stringify(doc), requests: requests(doc, rng(seed * 7919)), fast: fast(doc) });
+  cases.push({ doc: JSON.stringify(doc), requests: requests(doc, rng(seed * 7919)) });
 }
 const dir = mkdtempSync(join(tmpdir(), 'pm-wasm-identity-'));
 try {

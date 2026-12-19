@@ -5,7 +5,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, fmt, sync::OnceLock};
 
-pub const MAIN_COMMIT: &str = "c7f46a05641b23944d3692c9d80f9677c7e1ef1d";
 pub const MAX_SAFE_VERSION: u64 = 9_007_199_254_740_991;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

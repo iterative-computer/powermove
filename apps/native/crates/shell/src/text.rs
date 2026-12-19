@@ -1,10 +1,8 @@
 //! Native primary/multiline editors and a dense GPUI field with an AppKit edit slot.
+use crate::appkit::gpui_view;
 use gpui::{prelude::*, *};
 use gpui_macos::native_text::NativeTextSlot;
 pub use gpui_macos::native_text::{TextEvent, TextKind};
-use objc2::rc::Retained;
-use objc2_app_kit::NSView;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::rc::Rc;
 
 pub struct TextField {
@@ -57,10 +55,7 @@ pub fn with_unit(text: &str, unit: &str) -> String {
     if unit_gap(unit, 1.) == 0. { format!("{text}{unit}") } else { format!("{text} {unit}") }
 }
 pub fn available(window: &Window) -> bool {
-    matches!(
-        HasWindowHandle::window_handle(window).map(|h| h.as_raw()),
-        Ok(RawWindowHandle::AppKit(_))
-    )
+    gpui_view(window).is_some()
 }
 impl TextField {
     pub fn new(
@@ -71,13 +66,7 @@ impl TextField {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let RawWindowHandle::AppKit(handle) =
-            HasWindowHandle::window_handle(window).unwrap().as_raw()
-        else {
-            panic!("Mac-only text slot")
-        };
-        let view: Retained<NSView> =
-            unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
+        let view = gpui_view(window).expect("a macOS window");
         let slot = Rc::new(NativeTextSlot::new(&view, kind, label, value));
         slot.set_font_size(tokens.typography.body as f64);
         let (tx, rx) = async_channel::unbounded();
@@ -349,11 +338,8 @@ impl TextField {
     }
     /// Stages the slot again on a frame whose cached paint did not run, as
     /// last painted (in a scrolling region its container follows the scroll).
-    pub fn keep(&self, _window: &Window) {
+    pub fn keep(&self) {
         self.slot.keep();
-    }
-    pub fn accessibility_item(&self) -> Option<gpui_macos::composition::AccessibilityItem> {
-        self.slot.accessibility_item()
     }
     /// Dialog-owned navigation; normal text slots retain their existing policy.
     pub fn set_label(&self, label: &str) {self.slot.set_label(label);}

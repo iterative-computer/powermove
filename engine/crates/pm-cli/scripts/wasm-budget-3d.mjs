@@ -6,8 +6,8 @@
    layer query at every captured sample time plus a pick grid, and reports
    the module's own counters: the Rust heap live and peak (`pm_heap_live`,
    `pm_heap_peak`, a counting allocator) and linear memory (never shrinks),
-   against S5's proposed per-window budget (live ≤ 8 MB, linear high water
-   ≤ 32 MB; docs/engine/spikes/S5.md). pm-wasm holds no 3D meshes or BVHs
+   against the per-window budget (live ≤ 8 MB, linear high water
+   ≤ 32 MB). pm-wasm holds no 3D meshes or BVHs
    yet (3D picks and bounds stay on three.js until Phase 3c), so this is the
    mirror's share for 3D documents.
 

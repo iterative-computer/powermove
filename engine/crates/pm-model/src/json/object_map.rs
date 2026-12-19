@@ -270,19 +270,10 @@ pub type IterMut<'a, V> =
 pub type Keys<'a, V> = core::iter::Map<Iter<'a, V>, fn((&'a JsString, &'a V)) -> &'a JsString>;
 /// Values in key order.
 pub type Values<'a, V> = core::slice::Iter<'a, V>;
-/// Mutable values in key order.
-pub type ValuesMut<'a, V> = core::slice::IterMut<'a, V>;
 
 impl<V> ObjectMap<V> {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            schema: empty_schema(),
-            values: Vec::with_capacity(capacity),
-        }
     }
 
     pub fn len(&self) -> usize {
@@ -290,19 +281,6 @@ impl<V> ObjectMap<V> {
     }
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
-    }
-
-    /// Schema identity, its allocation estimate (count once per identity),
-    /// and the values' capacity. Excludes this map and its enclosing Arc.
-    pub fn storage_estimate(&self) -> (usize, usize, usize) {
-        let schema = &self.schema;
-        let bytes = 2 * core::mem::size_of::<usize>()
-            + core::mem::size_of::<KeySchema>()
-            + schema.keys.capacity() * core::mem::size_of::<JsString>()
-            + schema.hashes.len() * core::mem::size_of::<u32>()
-            + schema.slots.len()
-            + schema.keys.iter().map(JsString::heap_bytes).sum::<usize>();
-        (Arc::as_ptr(schema) as usize, bytes, self.values.capacity())
     }
 
     fn find<Q>(&self, key: &Q) -> Result<usize, usize>
@@ -369,16 +347,6 @@ impl<V> ObjectMap<V> {
         Q: Ord + ?Sized,
     {
         self.find(key).ok().map(|i| &mut self.values[i])
-    }
-
-    pub fn get_key_value<Q>(&self, key: &Q) -> Option<(&JsString, &V)>
-    where
-        JsString: Borrow<Q>,
-        Q: Ord + ?Sized,
-    {
-        self.find(key)
-            .ok()
-            .map(|i| (&self.schema.keys[i], &self.values[i]))
     }
 
     pub fn contains_key<Q>(&self, key: &Q) -> bool
@@ -459,11 +427,6 @@ impl<V> ObjectMap<V> {
         self.schema = schema;
     }
 
-    pub fn clear(&mut self) {
-        self.values.clear();
-        self.schema = empty_schema();
-    }
-
     pub fn iter(&self) -> Iter<'_, V> {
         self.schema.keys.iter().zip(self.values.iter())
     }
@@ -475,15 +438,6 @@ impl<V> ObjectMap<V> {
     }
     pub fn values(&self) -> Values<'_, V> {
         self.values.iter()
-    }
-    pub fn values_mut(&mut self) -> ValuesMut<'_, V> {
-        self.values.iter_mut()
-    }
-    pub fn first_key_value(&self) -> Option<(&JsString, &V)> {
-        self.iter().next()
-    }
-    pub fn last_key_value(&self) -> Option<(&JsString, &V)> {
-        self.iter().next_back()
     }
 }
 
@@ -718,9 +672,6 @@ mod tests {
         assert_eq!(copy[&lone], 5);
         assert_eq!(map[&lone], 4);
         assert!(map.into_iter().eq(expected));
-        copy.clear();
-        assert!(copy.is_empty());
-        assert_eq!(copy.keys().len(), 0);
     }
 
     #[test]

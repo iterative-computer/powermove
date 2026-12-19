@@ -230,7 +230,7 @@ fn view_overrides_change_only_viewer_renders() {
     // An editor camera looking from the side.
     let mut m = [0.0; 16];
     let world = pm_render::three::math::camera_world([6.0, 0.0, 0.0], [0.0; 3], [0.0, 1.0, 0.0]);
-    m.copy_from_slice(&pm_render::three::math::invert(&world));
+    m.copy_from_slice(&pm_geom3d::gltf::math::invert(&world));
     let side = view(
         Shading3d::Solid,
         false,
@@ -564,15 +564,37 @@ fn frame_time_3d_shadows_at_1080p() {
 
 #[test]
 fn frame_requests_carry_the_view_except_for_final_purposes() {
-    use pm_protocol::frame::FramePurpose;
-    let mut request = pm_protocol::samples::viewer_frame_request();
-    request.view = Some(ViewOverride {
-        camera: None,
-        shading: Shading3d::Wireframe,
-        xray: false,
-        local_view: Vec::new(),
-    });
-    request.region = None;
+    use pm_protocol::color::{OutputColor, ViewerColorSpace};
+    use pm_protocol::frame::{
+        FramePurpose, FrameRequest, MediaPreference, MotionBlurKind, PreviewResolution,
+    };
+    use pm_protocol::priority::PriorityClass;
+    let request = FrameRequest {
+        composition: "main".into(),
+        time: pm_protocol::common::Ticks::new(-29_429_400).unwrap(),
+        purpose: FramePurpose::Viewer,
+        priority: PriorityClass::Interactive,
+        output_size: Size::new(3840, 2160),
+        region: None,
+        scale: 1.0,
+        resolution: PreviewResolution::Automatic,
+        media: MediaPreference::Automatic,
+        color: OutputColor::Viewer {
+            space: ViewerColorSpace::DisplayP3,
+        },
+        precision: Precision::Float16,
+        motion_blur: MotionBlurKind::PreviewPaused,
+        view: Some(ViewOverride {
+            camera: None,
+            shading: Shading3d::Wireframe,
+            xray: false,
+            local_view: Vec::new(),
+        }),
+        draft_3d: true,
+        draft_render: false,
+        depth_id: true,
+        overlay: true,
+    };
     let r = RenderRequest::from_frame_request(&request).unwrap();
     assert_eq!(r.view.as_ref().unwrap().shading, Shading3d::Wireframe);
     assert_eq!(r.output_size, request.output_size);

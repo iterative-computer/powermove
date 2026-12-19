@@ -572,23 +572,6 @@ impl PathLayer {
         self.bitmap_transform(raster).affine()
     }
 
-    /// `rasterPathsToViewport`'s transform for a draw: the layer's `world`
-    /// matrix (layer pixels to viewport backing pixels), then the draw.
-    pub fn viewport_transform(draw: &PathDraw, world: [f64; 6]) -> Affine {
-        let mut base = CanvasTransform::IDENTITY;
-        base.transform(world);
-        draw.transform_from(base).affine()
-    }
-
-    /// Layer pixels to presented layer pixels as today's compositor draws the
-    /// bitmap: `width` × `height` pixels stretched over `w` × `h` units from
-    /// (x0, y0), so content shrinks slightly when the pixel size rounds up.
-    pub fn presented(&self, raster: &PathRaster) -> Affine {
-        let (sx, sy) = (self.bounds.w / raster.width, self.bounds.h / raster.height);
-        Affine::new([sx, 0.0, 0.0, sy, self.bounds.x0, self.bounds.y0])
-            * self.layer_to_pixels(raster)
-    }
-
     pub fn draw_path<'a>(&'a self, draw: &'a PathDraw) -> &'a BezPath {
         draw.outline.as_ref().unwrap_or(&self.traced[draw.path])
     }
@@ -623,16 +606,6 @@ impl PathLayer {
                 h: r.height().max(1.0),
             };
         }
-    }
-
-    /// Geometric bounds of every draw (fill and stroke outline excluded), for
-    /// level 2 rendering at output resolution.
-    pub fn geometric_bounds(&self) -> Option<kurbo::Rect> {
-        self.draws
-            .iter()
-            .filter(|d| !self.draw_path(d).elements().is_empty())
-            .map(|d| (d.transform * self.draw_path(d)).bounding_box())
-            .reduce(|a, b| a.union(b))
     }
 }
 

@@ -4,7 +4,6 @@
  * same (activity-rows.ts, work-groups.ts, errors/presentation.ts,
  * slash-commands.ts and the conversation's copy).
  */
-import { clockDate } from "../../src/clock";
 import type { Json } from "../../src/protocol";
 import type { CutKind, ReviewCut, Row, Snapshot, ThreadSummary } from "./contract";
 
@@ -35,21 +34,6 @@ export function workDuration(ms: number): string {
     : seconds < 3600
       ? `${Math.floor(seconds / 60)}m ${seconds % 60}s`
       : `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m ${seconds % 60}s`;
-}
-/** A thread's last activity, as the thread picker says it. */
-export function relativeOpened(at: number, now: number): string {
-  if (!at) return "";
-  const minutes = Math.max(0, Math.round((now - at) / 60000));
-  if (minutes < 1) return "Just now";
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.round(hours / 24);
-  if (days < 7) return `${days}d ago`;
-  return clockDate(at, {
-    month: "short",
-    day: "numeric",
-  });
 }
 
 // ── Tools ────────────────────────────────────────────────────────────────

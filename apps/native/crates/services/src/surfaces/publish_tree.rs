@@ -37,7 +37,7 @@ fn object_bytes(kind: Kind, body: &[u8]) -> Vec<u8> {
 }
 /// The git object id: SHA-1 of `<type> <size>\0<body>`.
 pub fn hash_object(kind: Kind, body: &[u8]) -> String {
-    hex(&Sha1::digest(object_bytes(kind, body)))
+    format!("{:x}", Sha1::digest(object_bytes(kind, body)))
 }
 /// A zlib-deflated loose object, as the registry's upload route takes it.
 pub fn encode_loose(kind: Kind, body: &[u8]) -> Vec<u8> {
@@ -45,9 +45,6 @@ pub fn encode_loose(kind: Kind, body: &[u8]) -> Vec<u8> {
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     let _ = encoder.write_all(&object_bytes(kind, body));
     encoder.finish().unwrap_or_default()
-}
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,5 +1,5 @@
-//! Replays `tests/vectors/caption-vectors.json.gz`, written by
-//! `tests/vectors/generate-caption-vectors.ts` from the captions model,
+//! Replays `tests/vectors/caption-vectors.json.gz`, recorded
+//! from the TypeScript captions model,
 //! layout, and rasterizer frame under bun: style normalization, tokens, word
 //! timings, layout, placement, word states, cue lookup, and whole frames
 //! (stored, normalized, and missing styles; idle bounds; throws).
@@ -7,8 +7,7 @@
 //! Text is measured by the same synthetic canvas on both sides ([`Synth`]),
 //! which depends on every part of the font string and the letter spacing.
 //! Numbers compare within plan section 25's evaluation tolerance; the test
-//! reports how many are bit identical. `PM_CAPTION_VECTORS=<file>` replays
-//! another set.
+//! reports how many are bit identical.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -23,16 +22,8 @@ mod layer_replay;
 use layer_replay::V;
 
 fn load() -> Value {
-    let path = std::env::var("PM_CAPTION_VECTORS").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/vectors/caption-vectors.json.gz"
-        )
-        .to_owned()
-    });
-    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let mut text = String::new();
-    flate2::read::GzDecoder::new(&bytes[..])
+    flate2::read::GzDecoder::new(&include_bytes!("vectors/caption-vectors.json.gz")[..])
         .read_to_string(&mut text)
         .unwrap();
     parse(&text).unwrap()

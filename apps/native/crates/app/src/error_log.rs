@@ -302,7 +302,7 @@ impl ErrorLogWindow {
     }
     /// A diagnostics bundle: levels, codes and crash kinds, never row text.
     fn save_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ns) = crate::platform::ns_window(window) else {
+        let Some(ns) = pm_shell::appkit::ns_window(window) else {
             return;
         };
         let chosen = crate::platform::paths_named(&ns, true, "Powermove Diagnostics.json");
@@ -389,7 +389,7 @@ impl Render for ErrorLogWindow {
                     ),
             );
         }
-        kit.utility_window(LOG_TITLE, None, vec![], body.into_any_element(), footer)
+        kit.utility_window(LOG_TITLE, body.into_any_element(), footer)
     }
 }
 

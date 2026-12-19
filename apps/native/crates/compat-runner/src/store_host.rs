@@ -277,24 +277,7 @@ impl StoreExtension {
     }
     /// Page feedback into this helper's closures, through the same router checks.
     pub fn page(&mut self, message: Value) {
-        struct Delivered(Vec<Value>);
-        impl TrySink<pm_remote_dom::protocol::PageMessage> for Delivered {
-            fn try_send(
-                &mut self,
-                message: pm_remote_dom::protocol::PageMessage,
-            ) -> std::result::Result<(), pm_remote_dom::Error> {
-                self.0.push(
-                    serde_json::to_value(message)
-                        .map_err(|_| pm_remote_dom::Error::Invalid("page message"))?,
-                );
-                Ok(())
-            }
-        }
-        let mut delivered = Delivered(vec![]);
-        if self.router.receive(message, &mut delivered).is_err() {
-            return;
-        }
-        for message in delivered.0 {
+        for message in self.router.received(message).unwrap_or_default() {
             let _ = self.runner.eval(&format!(
                 "__storeCheck.dom.receive({message});__storeCheck.dom.flush()"
             ));

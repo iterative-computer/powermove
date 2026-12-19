@@ -26,7 +26,6 @@
 
 use super::color::Rgba;
 
-// ---------------------------------------------------------------------
 // skcms and Chromium's skcms_ext
 
 type Mat = [[f32; 3]; 3];
@@ -424,7 +423,6 @@ fn skcms_invert(src: &Tf) -> Option<Tf> {
     Some(inv)
 }
 
-// ---------------------------------------------------------------------
 // gfx color conversions
 
 const D50: Vec3 = [0.9642, 1.0, 0.8251];
@@ -677,7 +675,6 @@ fn srgb_to_hwb(r: f32, g: f32, b: f32) -> Vec3 {
     [hue, min, 1.0 - max]
 }
 
-// ---------------------------------------------------------------------
 // Blink's Color
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1169,7 +1166,6 @@ fn mix(
     out
 }
 
-// ---------------------------------------------------------------------
 // Parsing
 
 #[derive(Clone, Debug, PartialEq)]

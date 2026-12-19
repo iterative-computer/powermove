@@ -1937,15 +1937,6 @@ impl Viewer {
         })
     }
 
-    pub fn tick_and_status(&self, tick: Option<(f64, f64)>) -> (ViewerStatus, Option<Stamp>) {
-        let mut state = self.shared.state.lock().unwrap();
-        let Some(v) = state.views.get_mut(&self.id) else {
-            return (ViewerStatus::default(), None);
-        };
-        self.apply_tick(v, tick);
-        (v.current_status(), Some(v.stamp))
-    }
-
     fn apply_tick(&self, v: &mut View, tick: Option<(f64, f64)>) {
         if let Some((target, interval)) = tick
             && target.is_finite()
@@ -2037,10 +2028,6 @@ impl EngineService {
     /// A document's raster override answers (`compat::CompatStore`).
     pub fn compat(&self, doc_id: u64) -> Arc<compat::CompatStore> {
         self.compat.document(doc_id)
-    }
-    /// A document closed: its answers go.
-    pub fn forget_compat(&self, doc_id: u64) {
-        self.compat.forget(doc_id);
     }
     /// The renderer's latest cache counters (not OS or allocator footprint).
     pub fn memory_usage(&self) -> memory::CacheUsage {
@@ -5239,17 +5226,6 @@ impl Headless {
     /// Submit a preview frame without allocating a CPU pixel readback.
     pub fn preview(&mut self, scene: &Scene, spec: FrameSpec) -> Result<()> {
         self.preview_inner(scene, spec)
-    }
-
-    /// Pump the main-thread font broker while the render thread waits for
-    /// replies, including during a frame's first text layout.
-    pub fn preview_with_pump(
-        &mut self,
-        scene: &Scene,
-        spec: FrameSpec,
-        pump: impl FnMut(),
-    ) -> Result<()> {
-        with_pump(|| self.preview_inner(scene, spec), pump)
     }
 
     /// Keep one render thread for a sequence while the caller pumps its

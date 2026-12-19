@@ -7,7 +7,6 @@
 //! 32-bit precision is unavailable and [`Gpu::supports_precision`] says so.
 
 use pm_protocol::color::Precision;
-use pm_protocol::interop::AdapterIdentity;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DeviceError {
@@ -24,8 +23,6 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub info: wgpu::AdapterInfo,
-    /// The Metal `registryID`, used to match Chromium's GPU process.
-    pub registry_id: Option<u64>,
     pub limits: wgpu::Limits,
 }
 
@@ -98,12 +95,10 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| DeviceError::Device(e.to_string()))?;
-        let registry_id = metal_registry_id(&device);
         Ok(Gpu {
             device,
             queue,
             info: adapter.get_info(),
-            registry_id,
             limits,
         })
     }
@@ -120,37 +115,10 @@ impl Gpu {
         }
     }
 
-    /// The adapter identity of contract 3.
-    pub fn adapter_identity(&self) -> AdapterIdentity {
-        match self.registry_id {
-            Some(id) => AdapterIdentity::Metal {
-                registry_id: id.to_string(),
-                name: self.info.name.clone(),
-            },
-            None => AdapterIdentity::Software,
-        }
-    }
-
     /// Waits until every submitted command buffer has completed.
     pub fn wait_idle(&self) {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
-}
-
-#[cfg(target_os = "macos")]
-fn metal_registry_id(device: &wgpu::Device) -> Option<u64> {
-    use objc2_metal::MTLDevice;
-    // SAFETY: the raw device is only read for its registry id.
-    unsafe {
-        device
-            .as_hal::<wgpu_hal::api::Metal>()
-            .map(|hal| hal.raw_device().registryID())
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn metal_registry_id(_device: &wgpu::Device) -> Option<u64> {
-    None
 }
 
 /// The bytes the Metal device has allocated for this process's buffers,

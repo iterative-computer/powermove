@@ -1,11 +1,10 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::sync::Arc;
 
 use pm_kernel::model;
 use pm_kernel::{
-    Ack, Caller, KernelFailure, KernelHandle, Pending, Published, QueryError, QueryMirror, Request,
+    Ack, KernelFailure, KernelHandle, Pending, Published, QueryError, QueryMirror, Request,
 };
 use pm_model::{JsString, Map, Node, NodeKind, Value};
 
@@ -76,17 +75,6 @@ pub struct FieldState {
     pub key_at_playhead: bool,
     pub expression: Option<String>,
 }
-#[derive(Clone, Debug, PartialEq)]
-pub struct PropertyRow {
-    pub id: PropertyId,
-    pub state: FieldState,
-}
-#[derive(Clone, Debug, PartialEq)]
-pub struct RowWindow {
-    pub total: usize,
-    pub range: Range<usize>,
-    pub rows: Vec<PropertyRow>,
-}
 
 /// The structural mirror is independent of playback's readout clock.
 pub struct Inspector {
@@ -98,16 +86,13 @@ pub struct Inspector {
     layer_locations: RefCell<HashMap<String, model::LayerLoc>>,
     layer_locks: RefCell<HashMap<String, bool>>,
     pub(crate) definitions: HashMap<String, crate::EffectDefinition>,
-    pub(crate) effect_catalog: Option<pm_fx_defs::catalog::EffectCatalog>,
+    pub(crate) effect_catalog: Option<crate::effect_definitions::EffectMetadataCatalog>,
     pub(crate) definition_generation: u64,
     /// Contributed layer types' parameters by definition id.
     pub(crate) layer_types: HashMap<String, Vec<crate::LayerParam>>,
     pub(crate) disclosure: HashMap<(String, String), bool>,
-    pub(crate) property_ids: HashMap<String, Vec<PropertyId>>,
     pub effects: EffectSelection,
     pub clipboard: EffectClipboard,
-    pub scroll: ScrollMemory,
-    pub clock: ReadoutClock,
     reads_time: bool,
 }
 impl Inspector {
@@ -125,11 +110,8 @@ impl Inspector {
             definition_generation: 0,
             layer_types: HashMap::new(),
             disclosure: HashMap::new(),
-            property_ids: HashMap::new(),
             effects: EffectSelection::default(),
             clipboard,
-            scroll: ScrollMemory::default(),
-            clock: ReadoutClock::default(),
             reads_time: false,
         };
         this.refresh_selection();
@@ -148,9 +130,6 @@ impl Inspector {
             changed && !published.only_transform_values_since(self.document_id(), self.revision());
         self.mirror.sync(&published);
         self.published = published;
-        if changed {
-            self.property_ids.clear();
-        }
         if structure_changed {
             self.layer_locations.get_mut().clear();
             self.layer_locks.get_mut().clear();
@@ -161,7 +140,6 @@ impl Inspector {
         if replaced {
             self.disclosure.clear();
             self.effects = EffectSelection::default();
-            self.scroll = ScrollMemory::default();
         }
         if structure_changed || selection_changed {
             self.refresh_selection();
@@ -275,45 +253,6 @@ impl Inspector {
             animated,
             key_at_playhead: at,
             expression,
-        })
-    }
-    /// Structural enumeration once per revision. Values are evaluated only for
-    /// the requested ordinal window, even for 60,000+ structured properties.
-    pub fn property_window(
-        &mut self,
-        layer: &str,
-        range: Range<usize>,
-        time: f64,
-    ) -> Result<RowWindow, InspectorError> {
-        if !self.property_ids.contains_key(layer) {
-            self.layer_node(layer)?;
-            let records = pm_eval::address::all_props(
-                self.layer_node(layer)?,
-                &pm_eval::address::NoDefinitions,
-            )
-            .map_err(eval_error)?;
-            let ids = records
-                .into_iter()
-                .map(|r| PropertyId::new(layer, r.key.to_string_lossy()))
-                .collect();
-            self.property_ids.insert(layer.to_owned(), ids);
-        }
-        let ids = &self.property_ids[layer];
-        let total = ids.len();
-        let start = range.start.min(total);
-        let end = range.end.max(start).min(total);
-        let visible = ids[start..end].to_vec();
-        let rows = visible
-            .into_iter()
-            .map(|id| {
-                let state = self.binding_state(&Binding::Property(id.clone()), time)?;
-                Ok(PropertyRow { id, state })
-            })
-            .collect::<Result<_, InspectorError>>()?;
-        Ok(RowWindow {
-            total,
-            range: start..end,
-            rows,
         })
     }
     fn layer_location(&self, root: &Node, id: &str) -> Option<model::LayerLoc> {
@@ -548,9 +487,6 @@ impl Inspector {
             .map(Node::to_value)
             .unwrap_or(Value::Null)
     }
-    pub fn select_channel(&self, caller: Caller, path: Option<String>) -> Request {
-        Request::new(caller, pm_kernel::SelectionCall::Channel(path))
-    }
 }
 pub(crate) fn node_array(node: Option<&Node>) -> &[Node] {
     match node.map(Node::kind) {
@@ -581,54 +517,6 @@ pub(crate) fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
         m.insert(k, v);
     }
     Value::Object(m)
-}
-
-/// Semantic scroll anchors leave pixels, row heights and layout to the host.
-#[derive(Clone, Debug, Default)]
-pub struct ScrollMemory {
-    positions: HashMap<Vec<String>, (String, f64)>,
-}
-impl ScrollMemory {
-    pub fn remember(
-        &mut self,
-        selection: Vec<String>,
-        row: String,
-        fraction: f64,
-    ) -> Result<(), InspectorError> {
-        if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
-            return Err(InspectorError::InvalidInput);
-        }
-        self.positions.insert(selection, (row, fraction));
-        Ok(())
-    }
-    pub fn restore(&self, selection: &[String]) -> Option<&(String, f64)> {
-        self.positions.get(selection)
-    }
-}
-/// Shipped 15 Hz cadence, exact pause and input refresh (context.ts:101–118).
-#[derive(Clone, Debug, Default)]
-pub struct ReadoutClock {
-    last: Option<f64>,
-    pub time: f64,
-}
-impl ReadoutClock {
-    pub fn update(&mut self, now_ms: f64, time: f64, playing: bool, force: bool) -> bool {
-        if !now_ms.is_finite() || !time.is_finite() {
-            return false;
-        }
-        if force
-            || !playing
-            || self
-                .last
-                .is_none_or(|last| now_ms < last || now_ms - last >= 1000.0 / 15.0)
-        {
-            self.last = Some(now_ms);
-            self.time = time;
-            true
-        } else {
-            false
-        }
-    }
 }
 
 fn eval_error(error: pm_eval::js_sem::JsThrow) -> InspectorError {

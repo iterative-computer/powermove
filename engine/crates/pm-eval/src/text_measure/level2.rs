@@ -82,9 +82,6 @@ impl Signature {
 struct Face {
     key: String,
     font: FontBytes,
-    /// Whether `font` is a copy (a face split out of a collection file);
-    /// otherwise it shares the resolver's bytes.
-    copied: bool,
     /// One blob per family the face is registered under, as a fresh
     /// collection registers it, kept so shaping data is reused.
     blobs: Vec<(String, FaceBlob)>,
@@ -209,41 +206,6 @@ fn layout_entry_bytes(entry: &LayoutEntry) -> usize {
 }
 
 impl Level2Cache {
-    pub(super) fn face_entries(&self) -> usize {
-        self.faces.len()
-    }
-    pub(super) fn face_bytes(&self) -> usize {
-        self.faces.bytes()
-    }
-    /// Bytes split out of collection files (the rest share resolver bytes).
-    pub(super) fn copied_bytes(&self) -> usize {
-        self.faces
-            .values()
-            .filter(|f| f.copied)
-            .map(|f| f.font.as_slice().len())
-            .sum()
-    }
-    pub(super) fn set_entries(&self) -> usize {
-        self.sets.len()
-    }
-    /// Registrations held by every cached collection.
-    pub(super) fn set_registrations(&self) -> usize {
-        // The active collection's registrations are its signature's.
-        self.active.as_ref().map_or(0, |s| s.registrations.len())
-            + self
-                .sets
-                .values()
-                .flatten()
-                .map(FontSet::registrations)
-                .sum::<usize>()
-    }
-    pub(super) fn layout_entries(&self) -> usize {
-        self.layouts.len()
-    }
-    pub(super) fn layout_bytes(&self) -> usize {
-        self.layout_bytes
-    }
-
     /// The single-face font for `index` of `source`, split once and kept
     /// while it is used.
     fn face(
@@ -267,13 +229,12 @@ impl Level2Cache {
             self.counters.face_hits += 1;
             return Ok(face.font.clone());
         }
-        let (font, copied) = single_face(source, index)?;
+        let (font, _copied) = single_face(source, index)?;
         self.counters.face_splits += 1;
         let bytes = font.as_slice().len();
         let face = Face {
             key: key.to_owned(),
             font: font.clone(),
-            copied,
             blobs: Vec::new(),
         };
         self.faces.insert(identity, face, bytes);

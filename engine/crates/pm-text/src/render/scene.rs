@@ -727,27 +727,6 @@ impl CoveragePathCache {
         }
     }
 
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.len = 0;
-        self.prepared.clear();
-        self.resolver = NonzeroResolver::default();
-        self.bytes = 0;
-        self.tick = 0;
-    }
-
     fn next_tick(&mut self) -> u64 {
         self.tick = self.tick.wrapping_add(1);
         self.tick
@@ -2081,7 +2060,7 @@ mod tests {
 
         let mut probe = CoveragePathCache::new(usize::MAX);
         probe.get(&first);
-        let one_entry_bytes = probe.bytes();
+        let one_entry_bytes = probe.bytes;
         let mut limited = CoveragePathCache::new(one_entry_bytes);
         let old = limited.get(&first).lines;
         assert!(Arc::ptr_eq(&old, &limited.get(&first).lines));
@@ -2090,7 +2069,7 @@ mod tests {
             ..first.clone()
         };
         limited.get(&same_shape_new_source);
-        assert!(limited.bytes() <= one_entry_bytes);
+        assert!(limited.bytes <= one_entry_bytes);
         assert!(!Arc::ptr_eq(&old, &limited.get(&first).lines));
     }
 
@@ -2169,14 +2148,14 @@ mod tests {
         }
         assert!(prepared.prepared.values().all(Vec::is_empty));
         // The cache holds what it holds without preparing, in the same order.
-        assert_eq!(prepared.len(), alone.len());
-        assert_eq!(prepared.bytes(), alone.bytes());
+        assert_eq!(prepared.len, alone.len);
+        assert_eq!(prepared.bytes, alone.bytes);
         // A cache too small for the frame evicts as it does without
         // preparing, and never makes a prepared path again.
         let one = {
             let mut probe = CoveragePathCache::new(usize::MAX);
             probe.get(&paths[0]);
-            probe.bytes()
+            probe.bytes
         };
         let (mut small_alone, mut small) = (
             CoveragePathCache::new(one * 3),
@@ -2190,8 +2169,8 @@ mod tests {
             assert_eq!(small.get(placed).device().elements(), want.elements());
         }
         assert_eq!(
-            (small.len(), small.bytes()),
-            (small_alone.len(), small_alone.bytes())
+            (small.len, small.bytes),
+            (small_alone.len, small_alone.bytes)
         );
     }
 

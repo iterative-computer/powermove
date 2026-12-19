@@ -1801,8 +1801,7 @@ Gates, per consumer:
 
 ### Phase 0 results and plan amendments
 
-Phase 0 ran on 2026-10-11 and 2026-10-12 (reports in `docs/engine/spikes/`,
-contract drafts in `docs/engine/rfcs/`, ledger in `docs/engine/e2e-ledger.md`,
+Phase 0 ran on 2026-10-11 and 2026-10-12 (contract drafts in `docs/engine/rfcs/`, ledger in `docs/engine/e2e-ledger.md`,
 corpus tooling in `engine/corpus/`). Where this subsection and an earlier section
 disagree, this subsection wins; the earlier text is kept for history.
 

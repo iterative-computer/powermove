@@ -64,10 +64,6 @@ impl AlphaPairDecoder {
         format!("{} + {} alpha", self.color.name(), self.alpha.name())
     }
 
-    pub fn copies(&self) -> usize {
-        self.color.copies + self.alpha.copies
-    }
-
     pub fn send(&mut self, p: Option<&Packet>, out: &mut Vec<DecodedFrame>) -> Result<()> {
         let mut got = Vec::new();
         match p {

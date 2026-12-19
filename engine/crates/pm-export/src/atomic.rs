@@ -42,8 +42,8 @@ fn unique_suffix() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let mixed = crate::dither::hash_u32(std::process::id() ^ nanos as u32) as u64
-        | (crate::dither::hash_u32((nanos >> 32) as u32 ^ 0x9e37_79b9) as u64) << 32;
+    let mixed = pm_color::dither::hash_u32(std::process::id() ^ nanos as u32) as u64
+        | (pm_color::dither::hash_u32((nanos >> 32) as u32 ^ 0x9e37_79b9) as u64) << 32;
     format!("{mixed:016x}")
 }
 
@@ -188,15 +188,6 @@ impl AtomicOutput {
     /// Where the encoder writes.
     pub fn temp_path(&self) -> &Path {
         &self.temp
-    }
-
-    pub fn destination(&self) -> &Path {
-        &self.destination
-    }
-
-    /// Whether this output is a folder.
-    pub fn is_folder(&self) -> bool {
-        self.folder
     }
 
     /// Only adjust our own staging item. Keep its descriptor across publication
@@ -912,7 +903,7 @@ mod tests {
         let dir = scratch("folder");
         let dest = dir.join("Frames");
         let out = AtomicOutput::folder(&dest, Overwrite::Fail, Some(0o600)).unwrap();
-        assert!(out.is_folder() && out.temp_path().is_dir());
+        assert!(out.temp_path().is_dir());
         fs::write(out.temp_path().join("Frames_00000.png"), b"png").unwrap();
         fs::write(out.temp_path().join("Frames_00001.png"), b"png").unwrap();
         assert!(

@@ -1,5 +1,6 @@
 import { test, expect, setSystemTime } from "bun:test";
 import { createRoot, type Commit } from "../../src";
+import { replay } from "../../eval/native-wire";
 import { AgentView } from "./view";
 import { fixture, states, withRows } from "./fixtures";
 import { pillState, SHOW_AFTER_MS, turnPhase } from "./pill";
@@ -14,16 +15,11 @@ function mount() {
   return { root, commits };
 }
 function assertWire(commits: Commit[]) {
-  const result = Bun.spawnSync([process.env.PM_UI_KIT_WIRE!], {
-    stdin: new TextEncoder().encode(commits.map((c) => JSON.stringify(c)).join("\n") + "\n"),
-  });
-  expect(result.exitCode).toBe(0);
-  for (const line of result.stdout.toString().trim().split("\n")) {
-    const row = JSON.parse(line);
+  for (const row of replay(commits)) {
     expect(row.accepted).toBe(true);
     expect(row.diagnostics).toEqual([]);
     expect(row.wireDiagnostics).toEqual([]);
-    expect(row.accessibilityNodes).toBe(Object.keys(row.nodes).length);
+    expect(row.accessibility).toHaveLength(Object.keys(row.nodes).length);
   }
 }
 type Root = ReturnType<typeof mount>["root"];

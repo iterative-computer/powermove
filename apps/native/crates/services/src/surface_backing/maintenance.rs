@@ -102,15 +102,6 @@ impl WhatsNew {
         self.claim = None;
         Ok(())
     }
-    pub fn window_lost(&mut self, window_id: &str) {
-        if self
-            .claim
-            .as_ref()
-            .is_some_and(|c| c.window_id == window_id)
-        {
-            self.claim = None;
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

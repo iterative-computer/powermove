@@ -7,9 +7,7 @@
 //! `render`, `decode`, `shader`, `export`, `kernel`, `v8`.
 //! `PM_STALL_FILE=/path` reads the same text from a file, again at most four
 //! times a second, so one running app can be stalled stage by stage (an
-//! empty file clears every stall). Tests set a stall in process with [`set`].
-
-use std::time::Duration;
+//! empty file clears every stall).
 
 /// An engine stage a stall can hold up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,11 +106,6 @@ mod imp {
         }
     }
 
-    pub fn set(stage: Stage, stall: Duration) {
-        read_env();
-        MICROS[stage as usize].store(stall.as_micros() as u64, Ordering::Relaxed);
-    }
-
     pub fn get(stage: Stage) -> Duration {
         read_env();
         Duration::from_micros(MICROS[stage as usize].load(Ordering::Relaxed))
@@ -132,43 +125,4 @@ pub fn stall(stage: Stage) {
     }
     #[cfg(not(debug_assertions))]
     let _ = stage;
-}
-
-/// Sets (or with `Duration::ZERO` clears) the stall for `stage`, over
-/// `PM_STALL`. Does nothing in release builds.
-pub fn set(stage: Stage, stall: Duration) {
-    #[cfg(debug_assertions)]
-    imp::set(stage, stall);
-    #[cfg(not(debug_assertions))]
-    let _ = (stage, stall);
-}
-
-/// The stall set for `stage` (zero in release builds).
-pub fn get(stage: Stage) -> Duration {
-    #[cfg(debug_assertions)]
-    return imp::get(stage);
-    #[cfg(not(debug_assertions))]
-    {
-        let _ = stage;
-        Duration::ZERO
-    }
-}
-
-#[cfg(all(test, debug_assertions))]
-mod tests {
-    use super::*;
-    use std::time::Instant;
-
-    #[test]
-    fn set_stalls_only_its_stage() {
-        set(Stage::Shader, Duration::from_millis(30));
-        let at = Instant::now();
-        stall(Stage::Shader);
-        assert!(at.elapsed() >= Duration::from_millis(30));
-        let at = Instant::now();
-        stall(Stage::Decode);
-        assert!(at.elapsed() < Duration::from_millis(30));
-        set(Stage::Shader, Duration::ZERO);
-        assert!(get(Stage::Shader).is_zero());
-    }
 }

@@ -82,7 +82,6 @@ pub mod model;
 pub use media_versions::{MediaAdmission, MediaBinding};
 pub mod navigation;
 pub mod pro_editing;
-pub mod pro_jobs;
 pub mod project_io;
 pub mod queries;
 pub mod selection;
@@ -122,7 +121,8 @@ pub use tx::{
 };
 
 /// Compile-time checks of the threading contract.
-#[allow(dead_code)]
+#[cfg(test)]
+#[test]
 fn assert_thread_bounds() {
     fn send<T: Send>() {}
     fn send_sync<T: Send + Sync>() {}

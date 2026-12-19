@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use pm_expr::{
-    Context, Dialect, Expression, JsStr, JsonHost, JsonRef, Value, evaluate_channel,
+    Context, Dialect, Expression, JsStr, JsonHost, JsonRef, Value,
     expression_diagnostic_utf16, jsmath, to_js_string,
 };
 use pm_model::json::{Map, Value as Json};
@@ -205,18 +205,24 @@ pub fn evaluate_case(source: &[u16], spec: &Json, dialect: Dialect) -> Json {
             },
         ));
     }
-    let channel = evaluate_channel(compiled.as_ref(), &JsonHost::new(), &ctx);
-    let value = match &channel.value {
-        None => Json::Null,
-        Some(pm_expr::ChannelValue::Number(n)) => encode(&Value::Number(*n)),
-        Some(pm_expr::ChannelValue::String(s)) => encode(&Value::String(s.clone())),
-        Some(pm_expr::ChannelValue::Bool(b)) => encode(&Value::Bool(*b)),
+    let (value, error): (Json, Option<String>) = match compiled.as_ref() {
+        None => (Json::Null, Some("Expression syntax is invalid.".into())),
+        Some(expr) => match expr.evaluate(&JsonHost::new(), &ctx).result {
+            Ok(Value::Number(n)) if n.is_finite() => (encode(&Value::Number(n)), None),
+            Ok(Value::String(s)) => (encode(&Value::String(s)), None),
+            Ok(Value::Bool(b)) => (encode(&Value::Bool(b)), None),
+            Ok(_) => (
+                Json::Null,
+                Some("Expression did not return a finite value.".into()),
+            ),
+            Err(e) => (Json::Null, Some(e.message())),
+        },
     };
     fields.push((
         "channel",
         obj(vec![
             ("value", value),
-            ("error", channel.error.as_deref().map_or(Json::Null, js)),
+            ("error", error.as_deref().map_or(Json::Null, js)),
         ]),
     ));
     obj(fields)
@@ -231,7 +237,6 @@ pub fn mentions_frame(source: &[u16]) -> bool {
         .any(|(i, _)| (i == 0 || !word(b[i - 1])) && b.get(i + 5).is_none_or(|&c| !word(c)))
 }
 
-// ── Math sweep inputs ───────────────────────────────────────────────────────
 
 pub struct Mulberry32(pub u32);
 

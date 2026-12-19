@@ -1,5 +1,5 @@
 use super::*;
-use crate::surface_backing::{projects::*, workspaces::*};
+use crate::surface_backing::projects::*;
 
 #[test]
 fn notes_debounce_and_switch_keep_original_session() {
@@ -51,18 +51,6 @@ fn notes_edit_while_inflight_cannot_be_acknowledged_as_saved() {
     let second = notes.flush(&s, 550, false).unwrap().unwrap();
     assert_eq!(second.expected, "b");
     assert_eq!(second.text, "c");
-}
-#[test]
-fn focused_notes_reject_external_replacement_and_clean_unfocused_notes_refresh() {
-    let mut notes = Notes::default();
-    let s = session(1);
-    notes.attach(s.clone(), "a".into());
-    notes.focus(&s, true).unwrap();
-    notes.observe(&s, "b".into()).unwrap();
-    assert_eq!(notes.draft(&s).unwrap().text, "a");
-    notes.focus(&s, false).unwrap();
-    notes.observe(&s, "b".into()).unwrap();
-    assert_eq!(notes.draft(&s).unwrap().text, "b");
 }
 #[test]
 fn reopened_project_is_distinct_from_pending_old_notes() {
@@ -174,116 +162,4 @@ fn builtin_mod_archive_is_refused_and_host_failure_propagates() {
         ServiceErrorCode::DiskFull
     );
     assert_eq!(r.entries[0]["enabled"], true);
-}
-#[derive(Default)]
-struct Ws {
-    records: MemoryRecords,
-    activated: Vec<String>,
-    invalid: bool,
-}
-impl RecordHost for Ws {
-    fn replace_retaining(&mut self, s: &str, b: &Records, a: &[Value]) -> Result<u64> {
-        self.records.replace_retaining(s, b, a)
-    }
-}
-impl WorkspaceHost for Ws {
-    fn validate_definition(&mut self, _: &Value) -> Result<()> {
-        if self.invalid {
-            Err(invalid("bad layout"))
-        } else {
-            Ok(())
-        }
-    }
-    fn activate(&mut self, id: &str, _: u64) -> Result<()> {
-        self.activated.push(id.into());
-        Ok(())
-    }
-}
-fn workspace() -> Value {
-    json!({"id":"w","name":"Authored","custom":[{"id":"custom","controls":[{"type":"future"}]}],"theme":{"future":5},"unknown":{"exact":[1,2]}})
-}
-#[test]
-fn workspace_json_editor_pins_identity_and_preserves_extension_payload() {
-    let before = records(vec![workspace()]);
-    let mut host = Ws {
-        records: MemoryRecords {
-            current: Some(before.clone()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut draft = DefinitionDraft::open(&before, "w").unwrap();
-    let mut v = workspace();
-    v["id"] = "hijacked".into();
-    draft.json = v.to_string();
-    draft.apply(&mut host, &before).unwrap();
-    assert_eq!(host.records.current.unwrap().entries[0], workspace());
-    assert_eq!(host.activated, vec!["w"]);
-}
-#[test]
-fn invalid_and_stale_workspace_json_never_reaches_persistence() {
-    let before = records(vec![workspace()]);
-    let mut host = Ws::default();
-    let mut draft = DefinitionDraft::open(&before, "w").unwrap();
-    draft.json = "{bad".into();
-    assert!(draft.apply(&mut host, &before).is_err());
-    draft.json = workspace().to_string();
-    host.invalid = true;
-    assert!(draft.apply(&mut host, &before).is_err());
-    let mut stale_records = before.clone();
-    stale_records.revision += 1;
-    assert!(draft.apply(&mut host, &stale_records).is_err());
-    assert!(host.records.history.is_empty());
-}
-#[test]
-fn save_workspace_as_new_keeps_custom_sections_and_authored_metadata() {
-    let before = records(vec![workspace()]);
-    let mut host = Ws {
-        records: MemoryRecords {
-            current: Some(before.clone()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    save_as(&mut host, &before, &workspace(), "new", " New ").unwrap();
-    let new = &host.records.current.as_ref().unwrap().entries[1];
-    assert_eq!(new["name"], "New");
-    assert_eq!(new["unknown"], workspace()["unknown"]);
-    assert_eq!(new["custom"], workspace()["custom"]);
-}
-#[test]
-fn current_workspace_archive_requires_valid_fallback_and_retains_old_definition() {
-    let mut builtin = workspace();
-    builtin["id"] = "design".into();
-    builtin["builtin"] = true.into();
-    let before = records(vec![workspace(), builtin]);
-    let mut host = Ws {
-        records: MemoryRecords {
-            current: Some(before.clone()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    assert!(archive_workspace(&mut host, &before, "w", "w", "missing").is_err());
-    assert!(archive_workspace(&mut host, &before, "design", "w", "w").is_err());
-    archive_workspace(&mut host, &before, "w", "w", "design").unwrap();
-    assert_eq!(host.activated, vec!["design"]);
-    assert_eq!(host.records.history, vec![before]);
-}
-#[test]
-fn shelves_and_panel_previews_keep_source_identity() {
-    let before = records(vec![
-        workspace(),
-        json!({"id":"ae","sourceApp":"after-effects","unknown":1}),
-        json!({"id":"p","kind":"panel","code":"not evaluated"}),
-    ]);
-    assert_eq!(
-        shelf_entries(&before, Shelf::AfterEffects).unwrap().len(),
-        1
-    );
-    assert_eq!(shelf_entries(&before, Shelf::Panels).unwrap().len(), 1);
-    let first = PanelPreview::new(before.entries[2].clone()).unwrap();
-    let second = PanelPreview::new(first.definition.clone()).unwrap();
-    assert_ne!(first.generation, second.generation);
-    assert_eq!(first.panel_id, "p");
 }

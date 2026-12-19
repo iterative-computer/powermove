@@ -156,8 +156,6 @@ export interface ActivateContext {
   messages: Messages;
 }
 
-// ---- Layer 1: Shell & Window Chrome Hooks ------------------------------------
-
 export type ToolbarTarget =
   | "title"
   | "tools"
@@ -365,8 +363,6 @@ export interface MenuBar {
    */
   contribute(menuName: string, items: MenuBarItem[]): () => void;
 }
-
-// ---- Layer 2: Interactive Viewer Tools & Custom Gizmos -----------------------
 
 export interface ToolModifiers {
   shift: boolean;
@@ -682,8 +678,6 @@ export interface Tools {
   ): Promise<ToolState>;
 }
 
-// ---- Layer 3: Composable Slots Inside Built-in Panels ------------------------
-
 export type InspectorSectionSlotId =
   | "inspector.section:top"
   | "inspector.section:tool-defaults"
@@ -759,8 +753,6 @@ export interface Slots {
   assetsToolbar(component: () => unknown): () => void;
 }
 
-// ---- Layer 4: Custom Transitions & Layer Types -------------------------------
-
 export interface TransitionDefinition {
   id: string;
   label: string;
@@ -797,8 +789,6 @@ export interface Layers {
   list(): LayerDefinition[];
   get(id: string): LayerDefinition | undefined;
 }
-
-// ---- Layer 5: Lifecycle Events, Workspace Control, & Dialogs -----------------
 
 export type EditorEventName =
   | "playback"
@@ -874,8 +864,6 @@ export interface Dialogs {
   confirm(opts: ConfirmDialogOptions): Promise<boolean>;
   alert(opts: AlertDialogOptions): Promise<void>;
 }
-
-// ---- Layer 6: Native Capabilities --------------------------------------------
 
 export interface DirEntry {
   name: string;
@@ -981,8 +969,6 @@ export interface Shell {
     opts?: ExecOptions,
   ): Promise<ExecResult>;
 }
-
-// ---- Existing v4 Interfaces --------------------------------------------------
 
 export interface Timeline {
   chrome(patch: {

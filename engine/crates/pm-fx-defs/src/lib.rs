@@ -65,16 +65,6 @@ impl Definition {
             .collect()
     }
 
-    /// Fresh property channels. Each call owns its arrays; mutation cannot alter
-    /// the schema or another layer. `expr:null` is the shipped PM.P contract.
-    pub fn channels(&self) -> BTreeMap<String, PropertyChannel> {
-        self.params
-            .iter()
-            .filter(|p| !p.is_reference())
-            .map(|p| (p.k.clone(), PropertyChannel::new(p.def.clone())))
-            .collect()
-    }
-
     /// Typed reference creation defaults belong in Effect.inputs, outside
     /// animation data. Every invocation owns its sentinels.
     pub fn input_defaults(&self) -> inputs::Inputs {
@@ -84,27 +74,6 @@ impl Definition {
                 inputs::empty_reference(p.kind.as_deref()?).map(|input| (p.k.clone(), input))
             })
             .collect()
-    }
-
-    pub fn default_for(&self, key: &str) -> Option<&Value> {
-        self.params.iter().find(|p| p.k == key).map(|p| &p.def)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PropertyChannel {
-    pub v: Value,
-    pub kf: Vec<Value>,
-    pub expr: Value,
-}
-
-impl PropertyChannel {
-    pub fn new(v: Value) -> Self {
-        Self {
-            v,
-            kf: Vec::new(),
-            expr: Value::Null,
-        }
     }
 }
 
@@ -187,18 +156,6 @@ impl Builtins {
         context: DefaultContext,
     ) -> Option<Value> {
         self.reset_defaults
-            .get(layer_type)?
-            .get(key)?
-            .resolve(context)
-    }
-
-    pub fn channel_default(
-        &self,
-        layer_type: &str,
-        key: &str,
-        context: DefaultContext,
-    ) -> Option<Value> {
-        self.layer_defaults
             .get(layer_type)?
             .get(key)?
             .resolve(context)

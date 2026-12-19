@@ -6,7 +6,7 @@ import {
   type HostQuery,
   type Json,
 } from "powermove-v4";
-import { nativeWire } from "./native-wire";
+import { nativeExample, replay } from "./native-wire";
 
 /** Test-only native worker/KernelData double, never a JS document backend. Every
  * request crosses the public client -> Rust router -> concrete data service. */
@@ -32,22 +32,9 @@ export class OwnerHost {
   }
   private send(input: Json): Record<string, Json> {
     this.history.push(input);
-    const result = Bun.spawnSync([nativeWire().host], {
-      stdin: new TextEncoder().encode(
-        this.history.map((row) => JSON.stringify(row)).join("\n") + "\n",
-      ),
+    const rows = replay(this.history, {
+      program: nativeExample("pm-surface", "host_wire"),
     });
-    deepStrictEqual(
-      result.exitCode,
-      0,
-      new TextDecoder().decode(result.stderr),
-    );
-    const rows = new TextDecoder()
-      .decode(result.stdout)
-      .trim()
-      .split("\n")
-      .map((row) => JSON.parse(row));
-    deepStrictEqual(rows.length, this.history.length);
     const row = rows.at(-1)!;
     if (row.error) throw new Error(String(row.error));
     return row;

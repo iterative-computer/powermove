@@ -32,6 +32,17 @@ impl LayerLoc {
     }
 }
 
+/// Maps a public layer field name to its canonical document storage key.
+pub fn layer_storage_key(field: &str) -> &str {
+    match field {
+        "duration" => "dur",
+        "visible" => "on",
+        "locked" => "lock",
+        "motionBlur" => "mblur",
+        other => other,
+    }
+}
+
 /// The patch path of a composition (`[]` for the anonymous root one).
 pub fn comp_path(comp_id: Option<&str>) -> Vec<PathPart> {
     match comp_id {
@@ -749,7 +760,6 @@ pub(crate) fn to_canonical_without_key_ids(mut project: pm_model::Value) -> pm_m
     }
 }
 
-// ── keys stored without ids ────────────────────────────────────────────────
 //
 // v1.2.0 stores a shape path's vertex keys without the `i` every other key
 // has. When a project is read, such a key is given an id derived from its

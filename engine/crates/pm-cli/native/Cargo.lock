@@ -2631,7 +2631,6 @@ dependencies = [
  "pm-first-launch",
  "pm-kernel",
  "pm-mcp",
- "pm-media",
  "pm-model",
  "pm-protocol",
  "pm-render",

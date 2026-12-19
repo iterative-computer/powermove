@@ -95,10 +95,6 @@ safe_uint!(
     ByteSize
 );
 safe_uint!(
-    /// A count that can exceed 32 bits (audio samples of a long export).
-    Count
-);
-safe_uint!(
     /// A monotonic host clock instant in microseconds (`mach_absolute_time`
     /// converted to µs on macOS, `QueryPerformanceCounter` on Windows,
     /// `CLOCK_MONOTONIC` on Linux). All processes on one machine share it.
@@ -187,14 +183,6 @@ impl FrameRate {
     pub fn is_valid(&self) -> bool {
         self.num > 0 && self.den > 0
     }
-
-    /// True when one frame is a whole number of ticks. New rates must divide
-    /// the flick (section 5, rule 1); unusual rates already in projects keep
-    /// working through pm-time's ceil and Euclidean math.
-    pub fn divides_flick(&self) -> bool {
-        self.is_valid()
-            && (TICKS_PER_SECOND as u128 * self.den as u128).is_multiple_of(self.num as u128)
-    }
 }
 
 /// A signed playback rate, `num / den` times real time (J/K/L shuttle, reverse).
@@ -249,10 +237,6 @@ macro_rules! string_id {
 pub const MAX_ID_BYTES: usize = 256;
 
 string_id!(
-    /// A document: the open project as one mirror stream.
-    DocumentId
-);
-string_id!(
     /// A composition id from the document.
     CompositionId
 );
@@ -275,18 +259,6 @@ string_id!(
 string_id!(
     /// A render, export, generation, or Blender job.
     JobId
-);
-string_id!(
-    /// An agent run (harness run id). Cancelling the run cancels its jobs.
-    AgentRunId
-);
-string_id!(
-    /// A project in the profile store.
-    ProjectId
-);
-string_id!(
-    /// An extension id from its manifest.
-    ExtensionId
 );
 
 /// A size in whole pixels.
@@ -328,49 +300,15 @@ impl PixelRect {
     }
 }
 
-/// A rectangle in composition or view units (floating point).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Rect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
-/// A 2D affine or projective transform, column-major 3×3.
-pub type Mat3 = [f64; 9];
 /// A 3D transform, column-major 4×4.
 pub type Mat4 = [f64; 16];
 
-pub const MAT3_IDENTITY: Mat3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-pub const MAT4_IDENTITY: Mat4 = [
-    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-];
-
-/// A 32-byte content hash (BLAKE3 for media and surfaces, section 13). The
-/// protocol carries the digest; hashing is the producer's job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ContentHash(#[serde(with = "serde_bytes")] pub [u8; 32]);
-
 /// Bytes carried inline. Bulk data never travels inline: frames and surfaces
 /// use shared surfaces, large payloads use cache files behind capability
-/// handles. [`crate::codec::MAX_MESSAGE_BYTES`] bounds every message.
+/// handles.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Bytes(#[serde(with = "serde_bytes")] pub Vec<u8>);
-
-/// An RGBA color with straight alpha, components in the working encoding
-/// (E-encoded in Standard color), not clamped.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Rgba {
-    pub r: f64,
-    pub g: f64,
-    pub b: f64,
-    pub a: f64,
-}
 
 #[cfg(test)]
 mod tests {
@@ -397,43 +335,6 @@ mod tests {
         assert!(rmp_serde::from_slice::<Ticks>(&bytes).is_err());
         let bytes = rmp_serde::to_vec(&-5_i64).unwrap();
         assert_eq!(rmp_serde::from_slice::<Ticks>(&bytes).unwrap().get(), -5);
-    }
-
-    #[test]
-    fn every_supported_rate_divides_the_flick() {
-        // Section 5: the supported frame rates all divide 705,600,000.
-        let rates = [
-            (24000, 1001),
-            (24, 1),
-            (25, 1),
-            (30000, 1001),
-            (30, 1),
-            (48000, 1001),
-            (48, 1),
-            (50, 1),
-            (60000, 1001),
-            (60, 1),
-            (90, 1),
-            (100, 1),
-            (120000, 1001),
-            (120, 1),
-            (240000, 1001),
-            (240, 1),
-        ];
-        for (num, den) in rates {
-            assert!(FrameRate::new(num, den).divides_flick(), "{num}/{den}");
-        }
-        // Sample rates 8 kHz to 192 kHz as "frame rates" of one sample.
-        for sr in [
-            8000, 11025, 16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000,
-        ] {
-            assert!(FrameRate::new(sr, 1).divides_flick(), "{sr}");
-        }
-        assert!(FrameRate::new(7, 1).divides_flick());
-        assert!(!FrameRate::new(11, 1).divides_flick());
-        assert!(!FrameRate::new(13, 1).divides_flick());
-        assert!(!FrameRate::new(1_000_003, 1).divides_flick());
-        assert!(!FrameRate::new(0, 1).divides_flick());
     }
 
     #[test]

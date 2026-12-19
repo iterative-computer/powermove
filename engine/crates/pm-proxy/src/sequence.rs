@@ -1,11 +1,11 @@
 //! Whole-clip proxies made directly from original image-sequence frames.
 //! The manifest is a machine-local capability, not generated project media.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::os::unix::fs::symlink;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
@@ -19,7 +19,7 @@ use serde_json::Value;
 use tempfile::{NamedTempFile, TempDir};
 
 use crate::generate::{GeneratedProxy, GenerationControl, GenerationRequest, PauseReason};
-use crate::{ProxyError, ProxyRecipe, Result, disk_guard_for_job, estimated_output_bytes};
+use crate::{ProxyError, ProxyRecipe, Result, estimated_output_bytes};
 
 const MAX_MANIFEST_BYTES: u64 = 32 << 20;
 
@@ -170,25 +170,12 @@ fn verify_frame(frame: &SequenceFrame, control: &GenerationControl<'_>) -> Resul
 /// The BLAKE3 of the file at `path` (lowercase hex), read while no
 /// interactive work asks the encoder to wait.
 fn hash_frame(path: &Path, control: &GenerationControl<'_>) -> Result<String> {
-    let mut file = File::open(path)?;
-    let before = file.metadata()?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0_u8; 1 << 20];
-    loop {
-        wait_for_idle(control)?;
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let after = fs::metadata(path)?;
-    if before.len() != after.len() || before.modified()? != after.modified()? {
-        return Err(ProxyError::InvalidMedia(
-            "sequence frame changed while hashing".into(),
-        ));
-    }
-    Ok(hasher.finalize().to_hex().to_string())
+    crate::store::hash_file(
+        path,
+        &mut [0; 1 << 20],
+        "sequence frame changed while hashing",
+        || wait_for_idle(control),
+    )
 }
 
 fn verify_frames(manifest: &SequenceManifest, control: &GenerationControl<'_>) -> Result<()> {
@@ -520,13 +507,7 @@ fn source_to_bt2020(still: &pm_media::image::StillImage) -> Result<Mat3> {
 /// original frames remain the source for export.
 fn pq_code(linear: f64) -> f64 {
     let y = (linear.max(0.0) * pm_color::tonemap::SDR_WHITE / 10_000.0).min(1.0);
-    const M1: f64 = 2610.0 / 16384.0;
-    const M2: f64 = 2523.0 / 32.0;
-    const C1: f64 = 3424.0 / 4096.0;
-    const C2: f64 = 2413.0 / 128.0;
-    const C3: f64 = 2392.0 / 128.0;
-    let p = y.powf(M1);
-    ((C1 + C2 * p) / (1.0 + C3 * p)).powf(M2)
+    pm_color::tonemap::pq_normalized(y)
 }
 
 fn source_linear(transfer: Transfer, encoded: f64) -> f64 {
@@ -671,22 +652,13 @@ fn write_normalized_frame(
     Ok(())
 }
 
-fn disk_ok(
-    root: &Path,
-    disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
-    output_bytes: u64,
-) -> Result<bool> {
-    let (available, capacity) = disk_space(root)?;
-    Ok(disk_guard_for_job(available, capacity, output_bytes))
-}
-
 fn wait_for_disk(
     request: &GenerationRequest<'_>,
     disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
     output_bytes: u64,
 ) -> Result<()> {
     let mut reported = false;
-    while !disk_ok(request.store.root(), disk_space, output_bytes)? {
+    while !crate::generate::disk_guard_pair(request.store.root(), disk_space, output_bytes)? {
         if request.control.cancel.load(Ordering::Relaxed) {
             return Err(ProxyError::Cancelled);
         }
@@ -700,22 +672,6 @@ fn wait_for_disk(
         (request.control.on_pause)(None);
     }
     Ok(())
-}
-
-struct ChildGuard {
-    child: Child,
-    finished: bool,
-}
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
-        // SIGCONT lets a stopped VideoToolbox process exit on macOS.
-        unsafe { libc::kill(self.child.id() as i32, libc::SIGCONT) };
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -871,65 +827,14 @@ fn transcode(
         .arg(format!("{SEQUENCE_FRAMES_TAG}={}", frames.tag()));
     command.args(["-movflags", "+use_metadata_tags+write_colr", "-f", "mov"]);
     command.arg(destination);
-    let log = NamedTempFile::new_in(request.store.root())?;
-    command
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(log.reopen()?));
-    let mut child = ChildGuard {
-        child: command.spawn()?,
-        finished: false,
-    };
-    let mut stopped = false;
-    let mut last_reason = None;
-    loop {
-        if request.control.cancel.load(Ordering::Relaxed) {
-            return Err(ProxyError::Cancelled);
-        }
-        if let Some(status) = child.child.try_wait()? {
-            child.finished = true;
-            if status.success() {
-                return Ok(());
-            }
-            let tail = fs::read_to_string(log.path()).unwrap_or_default();
-            let tail = tail
-                .chars()
-                .rev()
-                .take(2048)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect::<String>();
-            return Err(ProxyError::Codec(format!("{status}: {tail}")));
-        }
-        let reason = if !disk_ok(
-            request.store.root(),
-            disk_space,
-            estimated_output_bytes(recipe, manifest.frames.len() as u64)
-                .saturating_sub(fs::metadata(destination).map_or(0, |m| m.len())),
-        )? {
-            Some(PauseReason::LowDisk)
-        } else if (request.control.pause)() {
-            Some(PauseReason::InteractiveWork)
-        } else {
-            None
-        };
-        if reason != last_reason {
-            (request.control.on_pause)(reason);
-            last_reason = reason;
-        }
-        if stopped != reason.is_some() {
-            let signal = if reason.is_some() {
-                libc::SIGSTOP
-            } else {
-                libc::SIGCONT
-            };
-            if unsafe { libc::kill(child.child.id() as i32, signal) } != 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            stopped = reason.is_some();
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
+    crate::generate::run_encoder(
+        request,
+        command,
+        destination,
+        estimated_output_bytes(recipe, manifest.frames.len() as u64),
+        disk_space,
+        None,
+    )
 }
 
 fn probe(ffprobe: &Path, path: &Path) -> Result<Value> {

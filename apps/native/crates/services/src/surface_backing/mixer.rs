@@ -1,5 +1,5 @@
 //! S097. Tag: mixer/{strips,edits,levels,level-control}.ts, MixerPanel.svelte.
-use super::{Session, Ticket, invalid, stale, ticket};
+use super::invalid;
 use crate::Result;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -216,48 +216,10 @@ pub fn mute_command(strip: &Strip, time: f64) -> Result<Value> {
         json!({"type":"set_content","target":strip.id,"patch":{"audioMuted":!strip.muted},"overrideLock":true})
     })
 }
-#[derive(Clone, Debug, PartialEq)]
-pub struct LevelGesture {
-    pub ticket: Ticket,
-    pub session: Session,
-    pub revision: u64,
-    pub at: f64,
-    pub strip: Option<Strip>,
-}
-impl LevelGesture {
-    pub fn new(session: Session, revision: u64, at: f64, strip: Option<Strip>) -> Result<Self> {
-        level_command(strip.as_ref(), 1., at)?;
-        Ok(Self {
-            ticket: ticket(),
-            session,
-            revision,
-            at,
-            strip,
-        })
-    }
-    /// `at` and target are captured once; playback/selection cannot smear a drag.
-    pub fn command(&self, session: &Session, gain: f64) -> Result<Value> {
-        if session != &self.session {
-            return Err(stale());
-        }
-        level_command(self.strip.as_ref(), gain, self.at)
-    }
-}
-pub trait MixerHost {
-    /// Real kernel gesture lease; dispatch retunes live voices; commit is one
-    /// Undo entry, cancel rolls back selectively. Validate the session inside actor.
-    fn begin(&mut self, gesture: &LevelGesture) -> Result<()>;
-    fn dispatch(&mut self, gesture: &LevelGesture, command: Value) -> Result<()>;
-    fn finish(&mut self, gesture: &LevelGesture, commit: bool) -> Result<()>;
-    fn monitor_solo(&mut self, ids: &BTreeSet<String>) -> Result<()>;
-}
 #[derive(Default)]
 pub struct Listening {
     pub solo: BTreeSet<String>,
     pub panel_shown: bool,
-    pub window_visible: bool,
-    pub playing: bool,
-    pub audio_running: bool,
 }
 impl Listening {
     pub fn toggle(&mut self, id: &str, exclusive: bool) {
@@ -277,11 +239,6 @@ impl Listening {
         } else {
             self.solo.retain(|id| ids.contains(id));
         }
-    }
-    /// Minimized/covered windows stop meter sampling but keep listening solo;
-    /// closing/hiding the actual panel clears solo via reconcile (tag intent).
-    pub fn sample_meters(&self) -> bool {
-        self.panel_shown && self.window_visible && self.playing && self.audio_running
     }
 }
 
@@ -336,46 +293,5 @@ impl Meter {
     }
     pub fn clear_clip(&mut self) {
         self.clipped = false;
-    }
-    pub fn playback_started(&mut self) {
-        self.clear_clip();
-    }
-}
-
-/// E18: a backing resource is invalidated only when its actual size/scale
-/// changes. No canvas reset or allocation is requested on repeated observations.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MeterBacking {
-    pub logical: [f64; 2],
-    pub scale: f64,
-    pub pixels: [u32; 2],
-}
-impl MeterBacking {
-    pub fn new(width: f64, height: f64, scale: f64) -> Result<Self> {
-        if !width.is_finite() || !height.is_finite() || !scale.is_finite() {
-            return Err(invalid("invalid meter backing dimensions"));
-        }
-        let logical = [width.max(0.), height.max(0.)];
-        let scale = scale.max(1.);
-        let pixels = logical.map(|n| (n * scale).round());
-        if pixels
-            .iter()
-            .any(|n| !n.is_finite() || *n > u32::MAX as f64)
-        {
-            return Err(invalid("meter backing dimensions overflow"));
-        }
-        Ok(Self {
-            logical,
-            scale,
-            pixels: pixels.map(|n| n as u32),
-        })
-    }
-    pub fn replace_if_changed(&mut self, next: Self) -> bool {
-        if *self == next {
-            false
-        } else {
-            *self = next;
-            true
-        }
     }
 }

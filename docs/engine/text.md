@@ -11,7 +11,7 @@ Design notes for `engine/crates/pm-text`, the font registry export in
 (`engine/crates/pm-node/src/fonts`), and their wiring in Electron main
 (`apps/desktop/src/main/engine-fonts.ts`). Plan: section 12, with section 26
 amendments 10 and 19 and the Phase 2 item "Font registry and subsetting move
-into the engine". Spike: `docs/engine/spikes/S4.md`.
+into the engine".
 
 ## Crate layout
 

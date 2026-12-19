@@ -237,37 +237,22 @@ fn promises_timers_and_microtasks() {
 }
 
 #[test]
-fn cluster_routing_preserves_sync_closure_and_compat_identity() {
+fn one_kind_is_one_realm_and_compat_shares_nothing_with_extensions() {
     let f = fixture();
-    let a = f.pool.builtin("timeline", false).unwrap();
-    let b = f.pool.builtin("inspector", false).unwrap();
+    let panel = || f.pool.realm(RealmKind::V4Extension("timeline".into()));
+    let (a, b) = (panel().unwrap(), panel().unwrap());
     assert_eq!(
         eval(&a, "globalThis.liveProvider={value:19}; liveProvider.value"),
         "19"
     );
     assert_eq!(eval(&b, "liveProvider.value"), "19");
-    for id in [
-        "viewer",
-        "toolbar",
-        "captions",
-        "layers-3d",
-        "assets",
-        "settings",
-        "mods",
-        "unknown-callback",
-    ] {
-        assert_eq!(builtin_cluster(id), RealmKind::BuiltinEditor);
-    }
-    let c = f.pool.builtin("timeline", true).unwrap();
-    let d = f.pool.builtin("viewer", true).unwrap();
+    let c = f.pool.realm(RealmKind::Compat).unwrap();
+    let d = f.pool.realm(RealmKind::Compat).unwrap();
     eval(&c, "globalThis.compatOnly=23");
     assert_eq!(eval(&d, "compatOnly"), "23");
     assert_eq!(eval(&a, "typeof compatOnly"), "undefined");
-    let rest = f.pool.builtin("effects", false).unwrap();
-    assert_eq!(eval(&rest, "__kind"), "rest");
     close(&a);
     close(&c);
-    close(&rest);
 }
 #[test]
 fn one_isolate_per_extension_and_all_snapshot_kinds() {
@@ -277,7 +262,7 @@ fn one_isolate_per_extension_and_all_snapshot_kinds() {
     eval(&a, "globalThis.privateValue=13");
     assert_eq!(eval(&b, "typeof privateValue"), "undefined");
     for (kind, name) in [
-        (RealmKind::BuiltinAgent, "agent"),
+        (RealmKind::V4Extension("three".into()), "extension"),
         (RealmKind::Compiler, "compiler"),
     ] {
         let r = f.pool.realm(kind).unwrap();
@@ -695,7 +680,7 @@ fn failed_reload_retains_old_state_ops_and_generation() {
     close(&r);
 }
 #[test]
-fn async_reload_stages_until_success_and_retains_callable_history() {
+fn async_reload_stages_until_success() {
     let f = fixture();
     let r = f
         .pool
@@ -706,7 +691,6 @@ fn async_reload_stages_until_success_and_retains_callable_history() {
             .unwrap(),
     )
     .unwrap();
-    let pin = wait(r.pin().unwrap()).unwrap();
     let ticket=r.reload("(async()=>{storage.n++;hot.data.n++;runtime.stage({id:'new'});await new Promise(r=>setTimeout(r,25));globalThis.undo=()=>23;return storage.n+hot.data.n})()").unwrap();
     thread::sleep(Duration::from_millis(8));
     assert!(
@@ -721,21 +705,8 @@ fn async_reload_stages_until_success_and_retains_callable_history() {
     assert_eq!(next.value, "20");
     assert_ne!(first.generation, next.generation);
     assert_eq!(eval(&r, "undo()"), "23");
-    assert_eq!(
-        wait(r.invoke_retained(&pin, "undo()").unwrap())
-            .unwrap()
-            .value,
-        "19"
-    );
     assert_eq!(eval(&r, "storage.n"), "8");
     assert!(f.kernel.revoked.lock().unwrap().contains(&first.generation));
-    assert!(f.admission.used() >= 2 * slice());
-    drop(pin);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while f.admission.used() > slice() {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(3));
-    }
     close(&r);
 }
 #[test]
@@ -1141,7 +1112,7 @@ fn builtin_panels_get_a_higher_heap_ceiling() {
     let f = fixture_with(|config| config.watchdog.prompt = Duration::from_secs(2));
     let timeline = f
         .pool
-        .builtin_panel_realm("timeline", Arc::new(|| {}))
+        .shared_builtin_panel_realm("timeline", Arc::new(|| {}))
         .unwrap();
     eval(&timeline, "1");
     assert_eq!(f.admission.used(), 16 * 1024 * 1024);
@@ -1807,63 +1778,6 @@ fn clear_interval_and_timer_arguments() {
     close(&r);
 }
 #[test]
-fn throwing_retained_history_stays_callable_and_cannot_clobber_active_storage() {
-    let f = fixture();
-    let r = f
-        .pool
-        .realm(RealmKind::V4Extension("history".into()))
-        .unwrap();
-    eval(&r, "storage.n=7;globalThis.undo=()=>19");
-    let pin = wait(r.pin().unwrap()).unwrap();
-    wait(r.reload("storage.n=23").unwrap()).unwrap();
-    assert!(
-        wait(
-            r.invoke_retained(
-                &pin,
-                "storage.n=99;runtime.stage({id:'failed'});throw new Error('undo failure')"
-            )
-            .unwrap()
-        )
-        .is_err()
-    );
-    assert_eq!(
-        wait(r.invoke_retained(&pin, "undo()").unwrap())
-            .unwrap()
-            .value,
-        "19"
-    );
-    wait(
-        r.invoke_retained(&pin, "storage.n=999;runtime.stage({id:'undo'})")
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(eval(&r, "storage.n"), "23");
-    assert!(
-        f.kernel
-            .commits
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, ops)| ops.iter().any(|op| op["id"] == "undo"))
-    );
-    close(&r);
-}
-#[test]
-fn active_history_pin_failure_recovers_and_seals() {
-    let f = fixture();
-    f.watch.stop.store(true, Ordering::Relaxed);
-    let r = f.pool.realm(RealmKind::Compat).unwrap();
-    eval(&r, "storage.n=19");
-    let pin = wait(r.pin().unwrap()).unwrap();
-    assert!(matches!(
-        wait(r.invoke_retained(&pin, "for(;;){}").unwrap()),
-        Err(Error::Terminated)
-    ));
-    assert_eq!(eval(&r, "storage.n"), "19");
-    assert!(f.kernel.sealed.lock().unwrap().contains(&pin.generation));
-    close(&r);
-}
-#[test]
 fn storage_restore_preserves_proto_keys_and_does_not_use_source_budget() {
     let f = fixture_with(|c| c.limits.max_source_bytes = 1000);
     let r = f.pool.realm(RealmKind::Compat).unwrap();
@@ -2138,134 +2052,6 @@ fn svelte_cache_is_version_source_options_sensitive_and_bounded() {
     close(compiler.realm());
 }
 #[test]
-fn reload_releases_all_effect_kinds_but_preserves_history_and_export_pins() {
-    let f = fixture();
-    let r = f
-        .pool
-        .realm(RealmKind::V4Extension("effects".into()))
-        .unwrap();
-    eval(
-        &r,
-        "globalThis.events=new EventTarget();globalThis.fired=0;events.addEventListener('test',()=>fired++);globalThis.ticks=0;setInterval(()=>ticks++,2);runtime.stage({kind:'registration',id:'old'});runtime.stage({kind:'gesture',id:'open'});globalThis.undo=()=>{events.dispatchEvent(new Event('test'));runtime.stage({kind:'undo'});return fired};globalThis.payload=new Uint8Array(1024*1024);payload[0]=37;globalThis.exportFrame=()=>payload[0]",
-    );
-    let history = wait(r.pin().unwrap()).unwrap();
-    let export = wait(r.pin().unwrap()).unwrap();
-    let old = history.generation.clone();
-    wait(
-        r.reload("runtime.stage({kind:'registration',id:'new'});globalThis.fresh=true")
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(f.kernel.revoked.lock().unwrap().contains(&old));
-    assert!(f.kernel.sealed.lock().unwrap().contains(&old));
-    assert_eq!(
-        wait(r.invoke_retained(&history, "undo()").unwrap())
-            .unwrap()
-            .value,
-        "0"
-    );
-    let ticks = wait(r.invoke_retained(&history, "ticks").unwrap())
-        .unwrap()
-        .value;
-    thread::sleep(Duration::from_millis(20));
-    assert_eq!(
-        wait(r.invoke_retained(&history, "ticks").unwrap())
-            .unwrap()
-            .value,
-        ticks
-    );
-    assert!(wait(r.invoke_retained(&history, "setTimeout(()=>{},0)").unwrap()).is_err());
-    assert_eq!(
-        wait(r.invoke_retained(&export, "exportFrame()").unwrap())
-            .unwrap()
-            .value,
-        "37"
-    );
-    let stats = wait(r.measure().unwrap()).unwrap();
-    assert_eq!(stats.len(), 2);
-    assert!(
-        stats
-            .iter()
-            .any(|s| s.retired && s.memory.external_bytes >= 1024 * 1024)
-    );
-    drop(history);
-    eval(&r, "1");
-    assert_eq!(wait(r.measure().unwrap()).unwrap().len(), 2);
-    drop(export);
-    eval(&r, "1");
-    assert_eq!(wait(r.measure().unwrap()).unwrap().len(), 1);
-    close(&r);
-    assert_eq!(f.admission.used(), 0);
-}
-#[test]
-fn repeated_reload_accounts_for_history_retirement_and_failed_candidate_effects() {
-    let f = fixture_with(|c| c.admission = Admission::new(3 * 1024 * 1024 * 1024));
-    let r = f
-        .pool
-        .realm(RealmKind::V4Extension("waves".into()))
-        .unwrap();
-    let heap = slice();
-    let mut history = Vec::new();
-    for i in 0..20 {
-        eval(
-            &r,
-            &format!(
-                "globalThis.buf=new Uint8Array(1024*1024);buf[0]={i};globalThis.undo=()=>buf[0]"
-            ),
-        );
-        history.push(wait(r.pin().unwrap()).unwrap());
-        wait(r.reload("42").unwrap()).unwrap();
-    }
-    eprintln!(
-        "RELOAD_MEASUREMENT reserved_peak_bytes={} generations=21",
-        f.admission.used()
-    );
-    assert_eq!(f.admission.used(), 21 * heap);
-    let stats = wait(r.measure().unwrap()).unwrap();
-    assert_eq!(stats.len(), 21);
-    eprintln!(
-        "RELOAD_HEAPS used={} physical={} external={}",
-        stats
-            .iter()
-            .map(|s| s.memory.used_heap_bytes)
-            .sum::<usize>(),
-        stats
-            .iter()
-            .map(|s| s.memory.physical_heap_bytes)
-            .sum::<usize>(),
-        stats.iter().map(|s| s.memory.external_bytes).sum::<usize>()
-    );
-    assert!(
-        stats
-            .iter()
-            .filter(|s| s.retired)
-            .map(|s| s.memory.external_bytes)
-            .sum::<usize>()
-            >= 20 * 1024 * 1024
-    );
-    for (i, pin) in history.iter().enumerate() {
-        assert_eq!(
-            wait(r.invoke_retained(pin, "undo()").unwrap())
-                .unwrap()
-                .value,
-            i.to_string()
-        );
-    }
-    let export = history[0].clone();
-    history.clear();
-    eval(&r, "1");
-    assert_eq!(f.admission.used(), 2 * heap);
-    drop(export);
-    eval(&r, "1");
-    assert_eq!(f.admission.used(), heap);
-    assert!(wait(r.reload("setInterval(()=>console.log('leak'),1);const t=new EventTarget();t.addEventListener('x',()=>{});runtime.stage({kind:'registration',id:'failed'});throw Error('reject')").unwrap()).is_err());
-    assert_eq!(f.admission.used(), heap);
-    assert_eq!(wait(r.measure().unwrap()).unwrap().len(), 1);
-    close(&r);
-    assert_eq!(f.admission.used(), 0);
-}
-
-#[test]
 fn native_typescript_module_path_preserves_runes_and_never_executes_source() {
     let f = fixture();
     let compiler = SvelteCompiler::new(&f.pool, 1024 * 1024, 4096).unwrap();
@@ -2318,52 +2104,6 @@ fn native_typescript_module_path_preserves_runes_and_never_executes_source() {
     eprintln!("COMPILER_MEASUREMENT {:?}", stats[0].memory);
     close(compiler.realm());
 }
-#[test]
-fn last_history_pin_retires_idle_generation_without_another_submission() {
-    let f = fixture();
-    let r = f
-        .pool
-        .realm(RealmKind::V4Extension("idle-history".into()))
-        .unwrap();
-    eval(&r, "globalThis.undo=()=>42");
-    let pin = wait(r.pin().unwrap()).unwrap();
-    wait(r.reload("1").unwrap()).unwrap();
-    assert_eq!(f.admission.used(), 2 * slice());
-    drop(pin);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while f.admission.used() != slice() {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(1));
-    }
-    close(&r);
-}
-#[test]
-fn reload_cleanup_does_not_depend_on_mutable_control_globals() {
-    let f = fixture();
-    let r = f
-        .pool
-        .realm(RealmKind::V4Extension("private-cleanup".into()))
-        .unwrap();
-    eval(
-        &r,
-        "globalThis.events=new EventTarget();globalThis.fired=0;events.addEventListener('test',()=>fired++);globalThis.undo=()=>{events.dispatchEvent(new Event('test'));return fired}",
-    );
-    let pin = wait(r.pin().unwrap()).unwrap();
-    eval(
-        &r,
-        "globalThis.__pm={take:()=>JSON.stringify({ops:[],storage:{},hot:{}}),nextDelay:()=>null,retire(){throw Error('replaced global')}}",
-    );
-    wait(r.reload("2").unwrap()).unwrap();
-    assert_eq!(
-        wait(r.invoke_retained(&pin, "undo()").unwrap())
-            .unwrap()
-            .value,
-        "0"
-    );
-    drop(pin);
-    close(&r);
-}
-
 #[test]
 fn module_graphs_keep_esm_semantics_cycles_and_dynamic_import() {
     let f = fixture();

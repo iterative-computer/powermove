@@ -1,6 +1,5 @@
-//! pm-vector against today's TypeScript geometry, through
-//! tests/vectors/geometry-vectors.json written by
-//! tests/vectors/generate-geometry-vectors.ts (bun, recording Canvas2D).
+//! pm-vector against today's TypeScript geometry, recorded in
+//! tests/vectors/geometry-vectors.json (bun, recording Canvas2D).
 //!
 //! Comparisons are bit for bit, with two measured exceptions:
 //!

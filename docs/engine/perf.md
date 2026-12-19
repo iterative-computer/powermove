@@ -305,7 +305,7 @@ Electron runs, against about 7 before, so the gains are if anything understated)
   none from this lane's changes: `requiresEngine` (4, and the one consistency
   mismatch, before a save) is written by `shared/engine-stamp.ts` without an
   announcement (the store lane's engine stamp), `assets.*.format` is
-  `import-svg.spec.ts` deleting a member directly (as `write-path.md` lists),
+  `import-svg.spec.ts` deleting a member directly (a write the tracker cannot see),
   and `comps.*.work` one write of a composition's work area. Tracking-Proxy
   violations by app writers: 0.
 
@@ -646,8 +646,7 @@ Root-caused, not changed in this round, and not a difference from today. Within
 8 px of α = 0 Apple's re-encode keeps the source's straight color under
 transparent pixels, and a premultiplied pipeline holds zero there, so ProRes's
 8 × 8 DCT carries that difference into the visible neighbours (max 1.603 CV at
-10 bits; 0.000 beyond 8 px; alpha exact; PSNR Δ −0.184 dB; `spikes/S2.md` result
-2, `export.md`). Today's exporter writes the same zero: it reads back the
+10 bits; 0.000 beyond 8 px; alpha exact; PSNR Δ −0.184 dB; `export.md`). Today's exporter writes the same zero: it reads back the
 composited, premultiplied WebGL frame and sets color to 0 wherever α = 0
 (`legacy/core/exporter.ts:926`, `alphaFrame`), then hands 8-bit RGBA to
 VideoToolbox as `ayuv64le` (`main/render-encoder.ts:31`–`35`). So the line is the
@@ -1631,8 +1630,8 @@ comparisons and the helpers (and every source with a string or a dynamic
 index) ran the bytecode evaluator per frame, measured up to 45% slower than
 today; and the frame batch evaluated every resident id at each new time, so a
 project of sequential layers paid for inactive and deleted layers (2.5x slower
-reading 10 of 100 layers). Round 4 changes (details in `expressions.md`,
-`write-path.md`, `pm-eval.md`):
+reading 10 of 100 layers). Round 4 changes (details in `expressions.md`
+and `pm-eval.md`):
 
 - pm-expr's typed plan covers comparisons, `!`, `&&`/`||`, conditionals,
   `Math` constants and every numeric helper; other sources get a general

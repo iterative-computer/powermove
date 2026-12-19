@@ -82,7 +82,7 @@ pub(crate) struct TimelineOutline {
 
 impl TimelineOutline {
     fn from_surface(publication: &Publication, prepared: &Prepared) -> Option<Self> {
-        if publication.panel != "timeline" {
+        if !prepared.panel.timeline_outline {
             return None;
         }
         let node = |name| publication.surface.node(*prepared.semantics.get(name)?);
@@ -796,7 +796,7 @@ impl SurfaceView {
             &publication.panel,
             &table,
         ));
-        if publication.panel == "timeline" {
+        if prepared.panel.timeline_outline {
             *natives.outline.layout.borrow_mut() =
                 TimelineOutline::from_surface(&publication, &prepared);
         }
@@ -1167,6 +1167,7 @@ impl SurfaceView {
                 .filter(|compiled| compiled.ticket == self.latest).map(|compiled| &compiled.table))
             .unwrap_or(&self.table)
     }
+    #[cfg(test)]
     pub fn retheme(&mut self, tokens: pm_design::Tokens, cx: &mut Context<Self>) {
         let controls = self.desired_table().controls.clone();
         self.retheme_with_controls(tokens, controls, cx);
@@ -1808,7 +1809,7 @@ impl SurfaceView {
             if self.focus_events.contains(&id) {
                 continue;
             }
-            let user_message = self.publication.panel == "agent"
+            let user_message = self.prepared.panel.agent_surface
                 && surface.node(id)
                     .and_then(|node| node.props.get("metadata"))
                     .is_some_and(|metadata| {
@@ -1968,16 +1969,7 @@ impl SurfaceView {
         if messages.is_empty() || !self.appkit {
             return;
         }
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let Ok(handle) = HasWindowHandle::window_handle(window) else {
-            return;
-        };
-        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-            return;
-        };
-        let view: objc2::rc::Retained<objc2_app_kit::NSView> =
-            unsafe { objc2::rc::Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
-        if let Some(ns_window) = view.window() {
+        if let Some(ns_window) = pm_shell::appkit::ns_window(window) {
             for message in messages {
                 crate::v4_native::announce(&ns_window, &message);
             }
@@ -3193,10 +3185,10 @@ impl SurfaceView {
             if self.left_out(*id) {
                 continue;
             }
-            control.read(cx).keep(window);
+            control.read(cx).keep();
         }
         for field in self.fields.values() {
-            field.read(cx).keep(window);
+            field.read(cx).keep();
         }
         self.keep_glass_pills(cx);
         // The timeline surface's own slot (its change bar), when its cached
@@ -3208,7 +3200,7 @@ impl SurfaceView {
             if let Some(bounds) = self.colour_bounds.get() {
                 pm_shell::native_control::occlude_native_overlay(bounds, window);
             }
-            picker.read(cx).keep_native_slots(window, cx);
+            picker.read(cx).keep_native_slots(cx);
         }
     }
     fn run(
@@ -3256,7 +3248,7 @@ impl SurfaceView {
         cx: &mut Context<Self>,
     ) {
         if detail.value.as_ref().is_some_and(Value::is_string)
-            && self.publication.panel == "agent"
+            && self.prepared.panel.agent_surface
             && let Some(epoch) = self
                 .publication
                 .surface
@@ -3687,7 +3679,7 @@ impl SurfaceView {
         if node.props.get("disabled") == Some(&Value::Bool(true)) {
             return;
         }
-        if self.publication.panel == "timeline"
+        if self.prepared.panel.timeline_outline
             && let Some(row) = self
                 .prepared
                 .node(id)
@@ -3697,7 +3689,7 @@ impl SurfaceView {
         {
             return;
         }
-        if self.publication.panel == "timeline"
+        if self.prepared.panel.timeline_outline
             && self.natives.outline.has_surface()
             && self
                 .prepared
@@ -3706,7 +3698,7 @@ impl SurfaceView {
         {
             return;
         }
-        if self.publication.panel == "agent"
+        if self.prepared.panel.agent_surface
             && self.prepared.semantics.get("agent-send") == Some(&id)
             && let Some(editor) = self.prepared.semantics.get("agent-composer-text")
             && let Some(field) = self.fields.get(editor)
@@ -4786,7 +4778,7 @@ impl SurfaceView {
             return false;
         };
         if !crate::v4_quote::cite_context(
-            self.publication.panel == "agent",
+            self.prepared.panel.agent_surface,
             self.focus.get(&owner).is_some_and(|f| f.is_focused(window)),
             selected.range(),
         ) {
@@ -4805,7 +4797,7 @@ impl SurfaceView {
             return false;
         };
         if !crate::v4_quote::cite_context(
-            self.publication.panel == "agent",
+            self.prepared.panel.agent_surface,
             self.focus.get(&owner).is_some_and(|f| f.is_focused(window)),
             selected.range(),
         ) {
@@ -5484,7 +5476,7 @@ impl SurfaceView {
             .prepared
             .timeline_time
             .is_some_and(|(_, transport)| transport == id)
-            && self.publication.panel == "timeline"
+            && self.prepared.panel.timeline_outline
             && self.natives.views.borrow().contains_key("timeline")
         {
             let m = &self.table.tokens.metrics;
@@ -5627,7 +5619,7 @@ impl SurfaceView {
             };
             // A scroll region with a max height (a sheet body) keeps its
             // content height up to that cap; panel scrollers fill their dock.
-            element = if self.publication.panel == "agent"
+            element = if self.prepared.panel.agent_surface
                 && self.publication.surface.node(id).is_some_and(|n| {
                     n.props.get("metadata").is_some_and(|m| m["agentFileList"] == true)
                 })
@@ -5810,7 +5802,7 @@ impl SurfaceView {
                 element = element.overflow_x_scroll();
             }
         }
-        if self.publication.panel == "agent" && node.semantic.as_deref() == Some("agent-composer") {
+        if self.prepared.panel.agent_surface && node.semantic.as_deref() == Some("agent-composer") {
             let measured = self.agent_composer_height.clone();
             element = element.child(canvas(
                 move |bounds, window, cx| {
@@ -5903,7 +5895,7 @@ impl SurfaceView {
         }
         // Animate real layout height so the existing conversation anchor follows
         // expansion at the bottom and preserves the position of a reader above it.
-        if self.publication.panel == "agent"
+        if self.prepared.panel.agent_surface
             && let Some((open, rows)) = node.agent_folder
         {
             use pm_design::motion::{Animated, Spring};
@@ -6408,7 +6400,7 @@ impl SurfaceView {
     /// A sheet shown in its own window (Export) is the whole window.
     fn own_sheet(&self, node: &NodeView, window: &Window) -> bool {
         node.component == Some(Component::SheetAnchor)
-            && self.publication.panel == "export"
+            && self.prepared.panel.export_surface
             && window.viewport_size().width <= px(self.table.tokens.metrics.sheet_width_wide + 1.)
     }
     /// An own-window sheet that names its body: the window follows the body's
@@ -6677,7 +6669,7 @@ impl SurfaceView {
             );
         let opens_field = node.opens_field;
         if !disabled
-            && self.publication.panel == "agent"
+            && self.prepared.panel.agent_surface
             && node.semantic.as_deref() == Some("agent-send")
         {
             element = element.on_mouse_down(
@@ -7629,7 +7621,7 @@ impl SurfaceView {
                     pm_shell::pill::turn_degrees(amount)
                 }
             });
-            let weight = if self.publication.panel == "status-bar" {
+            let weight = if self.prepared.panel.status_bar {
                 pm_shell::symbol::Weight::Medium
             } else {
                 pm_shell::symbol::Weight::Regular
@@ -8131,6 +8123,7 @@ pub(crate) struct Tooltip {
 }
 impl Tooltip {
     /// A tooltip for node `id` of `view`, showing `title` until it changes.
+    #[cfg(test)]
     pub(crate) fn following(
         view: WeakEntity<SurfaceView>,
         id: Id,
@@ -8199,40 +8192,8 @@ impl Render for Tooltip {
             .when_some(help, |d, help| {
                 d.child(div().text_color(rgb(help_color)).child(help))
             });
-        if let Some(cs) = self.resolved.as_ref().filter(|cs| cs.has_override) {
-            bubble = bubble.rounded(px(cs.radius));
-            if let Some(fill) = cs.fill {
-                if cs.material.is_glass()
-                    && let Some(alpha) = cs.glass_opacity
-                {
-                    bubble = bubble.bg(pm_shell::kit::ink(fill, alpha));
-                } else {
-                    bubble = bubble.bg(rgb(fill));
-                }
-            } else if cs.material.is_glass()
-                && let Some(tint) = cs.glass_tint
-            {
-                bubble = bubble.bg(pm_shell::kit::ink(tint, cs.glass_opacity.unwrap_or(0.68)));
-            }
-            if let Some(bc) = cs.border_color {
-                let bw = if cs.border_width > 0.0 {
-                    cs.border_width
-                } else {
-                    t.metrics.border.max(1.0)
-                };
-                bubble = bubble.border(px(bw)).border_color(rgb(bc));
-            } else if cs.border_width > 0.0 {
-                bubble = bubble.border(px(cs.border_width));
-            }
-            if let Some(tc) = cs.text_color {
-                bubble = bubble.text_color(rgb(tc));
-            }
-            if (cs.opacity - 1.0).abs() > f32::EPSILON {
-                bubble = bubble.opacity(cs.opacity);
-            }
-            if cs.shadow == Some(false) {
-                bubble = bubble.shadow_none();
-            }
+        if let Some(style) = &self.resolved {
+            bubble = pm_shell::kit::apply_resolved_surface(bubble, style);
         }
         bubble
     }
@@ -8406,16 +8367,6 @@ fn control_options(kind: crate::v4_control::Kind, node: &pm_surface::Node) -> Ve
         json!({"min":n("min").unwrap_or(0.),"max":n("max").unwrap_or(1.),"step":n("step").unwrap_or(0.),"log":log}),
     ]
 }
-fn v4_control_surface(panel_name: &str) -> &'static str {
-    match panel_name {
-        "inspector" | "layer-effects" => "inspector",
-        "timeline" => "timeline",
-        "viewer" => "viewer",
-        "settings" => "settings",
-        _ => "panel",
-    }
-}
-
 fn has_control_override_entry(controls: &pm_design::ControlStyleRegistry, id: &str) -> bool {
     controls.controls.get(id).is_some_and(|s| !s.is_empty())
         || controls.controls.iter().any(|(pattern, style)| {
@@ -8453,10 +8404,8 @@ fn resolve_native_control_style(
     node_id: Option<&str>,
 ) -> pm_design::ResolvedControlStyle {
     use crate::v4_control::Kind;
-    if controls.is_empty()
-        || panel.eq_ignore_ascii_case("settings")
-        || pm_design::is_protected_ui_target(panel).is_some()
-    {
+    let spec = crate::v4_compile::PanelSpec::of(panel);
+    if controls.is_empty() || spec.blocks_control_overrides(panel) {
         return pm_design::ResolvedControlStyle::unmodified(tokens);
     }
     let (class, native_id, v4_id) = match kind {
@@ -8485,7 +8434,7 @@ fn resolve_native_control_style(
         }
         _ => class,
     };
-    let surface = v4_control_surface(panel);
+    let surface = spec.control_surface;
     let normalized_node_id = node_id.map(|nid| nid.replace(':', "."));
     let target_id = if let Some(nid) = node_id
         && has_control_override_entry(controls, nid)
@@ -8535,7 +8484,7 @@ fn control_kind(panel: &str, node: &pm_surface::Node) -> Option<crate::v4_contro
             Some(Kind::Well)
         }
         Some(Component::ToolbarItem)
-            if panel == "export"
+            if crate::v4_compile::PanelSpec::of(panel).export_surface
                 && node
                     .props
                     .get("metadata")
@@ -8691,11 +8640,10 @@ impl SurfaceView {
         title: Option<Id>,
         tabbed: bool,
     ) -> Option<&'static str> {
-        let panel = &self.publication.panel;
-        if tabbed || title.is_some() || matches!(panel.as_str(), "viewer" | "timeline") {
+        if tabbed || title.is_some() || self.prepared.panel.pinned_header {
             return None;
         }
-        pm_builtins::builtin_panel(panel).map(|panel| panel.title.as_str())
+        pm_builtins::builtin_panel(&self.publication.panel).map(|panel| panel.title.as_str())
     }
 }
 impl Render for HeaderView {
@@ -8711,7 +8659,7 @@ impl Render for HeaderView {
                         .flex()
                         .items_center()
                         .gap(px(t.metrics.gap))
-                        .pl(px(if v.publication.panel == "agent" {
+                        .pl(px(if v.prepared.panel.agent_surface {
                             t.metrics.pill_inset
                         } else {
                             t.metrics.inset
@@ -9082,6 +9030,7 @@ impl SurfaceView {
     }
 
     /// The panel fills its body and grows with longer content.
+    #[cfg(test)]
     pub(crate) fn in_body(&self, body: f32) -> gpui::StyleRefinement {
         gpui::StyleRefinement::default()
             .w_full()

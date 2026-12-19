@@ -14,7 +14,7 @@ fn close_items() -> Vec<menu::Item> {
 
 #[test]
 fn separate_windows_command_w_is_close_tab_with_its_own_key() {
-    let default = menu::equivalent_accelerator("closeTab").unwrap();
+    let default = menu::own_key("closeTab").unwrap();
     for tabs in [true, false] {
         pm_shell::set_tabs_mode(tabs);
         let items = close_items();

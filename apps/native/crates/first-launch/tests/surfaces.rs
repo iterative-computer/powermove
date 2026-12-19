@@ -125,9 +125,6 @@ fn n003_summary_omits_zero_rows_and_report_promises_no_way_back() {
     assert!(m::about_native_files().line.contains("doesn’t move back"));
     assert_eq!(m::about_native_files().buttons.len(), 1);
     assert_eq!(m::about_native_files().buttons[0].label, "OK");
-    assert!(!m::project_open_allowed(true));
-    assert!(m::project_open_allowed(false));
-    assert_eq!(m::blocked_project_view("Synthetic").default, Some("relink"));
 }
 #[test]
 fn skipped_signins_add_report_action_without_a_secret_count_on_summary() {

@@ -238,14 +238,6 @@ fn null_object_is_in_the_layer_menu_the_add_menu_and_the_palette_with_its_shortc
             .iter()
             .any(|(command, _)| *command == "newNull")
     );
-    // Every row of the toolbar's Add menu is a command something runs.
-    let session = include_str!("session.rs");
-    for (command, _) in pm_shell::ADD.iter().filter(|(c, _)| !c.is_empty()) {
-        assert!(
-            route(command, &[]).is_some() || session.contains(&format!("\"{command}\" =>")),
-            "{command}"
-        );
-    }
 }
 
 /// Properties ▸ Add Expression…: the sheet opens on the shipped starting
@@ -1562,12 +1554,33 @@ fn linked_folder_save_reopen_resolves_in_place_without_retained_copy() {
         crate::mcp_services::png(&[12, 34, 56, 255], 1, 1).unwrap(),
     )
     .unwrap();
+    let root_canon = root.canonicalize().unwrap();
+    let tree = pm_builtins::linked_folders::Tree::scan(&root_canon).unwrap();
+    let s = tree.dirs[&root_canon];
+    let published = desk.published();
+    let project = json!({"id":"linked","compId":"c","w":64,"h":64,"fps":30,"dur":1,"layers":[],"assets":{},"assetFolders":{"f_root":{"id":"f_root","name":"Finder","parent":null,"link":{"path":root_canon.to_string_lossy(),"ino":s.ino,"dev":s.dev}}}});
+    desk.kernel()
+        .call(
+            &desk.session.project,
+            pm_kernel::Request::new(
+                pm_kernel::Caller::native(),
+                pm_kernel::Call::Restore {
+                    project: pm_model::json::parse(&project.to_string()).unwrap(),
+                    label: "Link Folder".into(),
+                    expected_revision: published.revision(),
+                    expected_document: published.snapshot.doc_id,
+                },
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
     let panels = pm_builtins::Builtins::new(desk.kernel(), &desk.session.project, || {}).unwrap();
     panels
-        .link_folders(
+        .sync_linked(
             desk.published().snapshot.doc_id,
-            &[root.clone()],
-            None,
+            "f_root",
+            &tree,
             &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();

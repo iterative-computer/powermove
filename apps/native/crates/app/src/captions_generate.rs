@@ -13,8 +13,7 @@ use pm_captions::{
     CaptionWord,
     generate::{
         ClipTiming, SegmentOptions, capitalize_sentence_starts, map_words_to_composition,
-        replace_words, segment_words,
-        segment_words_at_joins, within,
+        replace_words, segment_words_at_joins, within,
     },
 };
 use pm_kernel::Published;
@@ -701,7 +700,7 @@ impl Controller {
         let settings = self.builtins.windows.get("settings").copied();
         let window = settings
             .and_then(|h| {
-                h.update(cx, |_, w, _| crate::platform::ns_window(w))
+                h.update(cx, |_, w, _| pm_shell::appkit::ns_window(w))
                     .ok()
                     .flatten()
             })
@@ -729,6 +728,7 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pm_captions::generate::segment_words;
     #[test]
     fn only_selected_clips_with_media_are_captionable() {
         let comp = json!({"layers":[

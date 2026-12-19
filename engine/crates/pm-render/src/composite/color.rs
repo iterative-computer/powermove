@@ -31,8 +31,6 @@ pub struct ColorSettings {
 }
 
 impl ColorSettings {
-    pub const STANDARD: ColorSettings = ColorSettings::of(&ProjectColor::DEFAULT);
-
     pub const fn of(project: &ProjectColor) -> ColorSettings {
         ColorSettings {
             working: project.working(),
@@ -40,11 +38,6 @@ impl ColorSettings {
             precision: project.precision,
             hdr: matches!(project.mode, ColorMode::Hdr),
         }
-    }
-
-    /// Whether intermediates are linear light.
-    pub fn linear(&self) -> bool {
-        self.working == WorkingEncoding::LinearLight
     }
 }
 

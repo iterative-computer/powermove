@@ -145,8 +145,8 @@ level 2 uses its CoreText smoothing fit. Unsupported Canvas mask cases retain
 outline dilation and the fitted paint-luminance coverage curve. Strokes,
 bitmap and COLR glyphs retain their painters. `TextWeight::Exact` keeps plain
 coverage; raster gates judge that mode against an independent reference,
-and `text_weight` judges the default against the measured Canvas stems in
-`tools/visual-parity/text-weight-probe.mjs`.
+and `text_weight` judges the default against the Canvas stems measured in
+v1.2.0 (`CANVAS2D_STEMS`).
 
 ## Paint and blend domain
 
@@ -287,8 +287,7 @@ cargo run -p pm-protocol --bin pm-protocol-gen -- --check
 
 Engine wall-clock numbers under shared machine load are diagnostic. Paired app
 latency is qualified only in the orchestrator's quiet window, without
-loosening the existing threshold; the native app's harness is
-[tools/perf-gate](../../tools/perf-gate/README.md).
+loosening the existing threshold.
 
 The Electron app gates below are historical: `apps/desktop`, its addons and
 `pm-perfbench` (with the `text_cold` and `typing_60` ratchets) were removed.

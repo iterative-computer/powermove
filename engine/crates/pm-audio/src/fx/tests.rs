@@ -319,7 +319,7 @@ fn every_definition_has_a_processor_and_sane_defaults() {
         let v = Values::defaults(&d);
         let mut p = Proc::new(kind, 2, RATE as f64);
         p.configure(&v, RATE as f64);
-        assert!(defs::is_audio(&d));
+        assert_eq!(d.metadata.get("audio").and_then(|v| v.as_bool()), Some(true));
     }
 }
 
@@ -400,7 +400,7 @@ fn voice_enhance_is_the_same_whatever_the_render_size() {
 fn voice_enhance_keeps_the_signal_on_its_samples_and_de_reverb_trims_a_tail() {
     let n = RATE as usize;
     let mut v = voice::Voice::without_model(1, RATE as f64);
-    let lat = v.latency();
+    let lat = voice::Voice::latency_for();
     v.configure(&values(defs::VOICE, &[("dereverb", 0.0)]));
     let x: Vec<f32> = vowels(n).iter().zip(noise(0.01, n, 9)).map(|(a, b)| a + b).collect();
     let mut buf = vec![x.clone()];

@@ -135,7 +135,6 @@ fn external_run_matches_v8() {
     check_suite(&suite, "run");
 }
 
-// ── Math sweep ──────────────────────────────────────────────────────────────
 
 #[test]
 #[ignore = "external evidence: parity/run.ts runs it with PM_EXPR_PARITY_DIR"]
@@ -185,7 +184,6 @@ fn external_math_sweep_matches_v8() {
     assert_eq!(total_bad, 0, "math sweep mismatches");
 }
 
-// ── dependency soundness ────────────────────────────────────────────────────
 
 /// Every node path of a JSON tree, with the steps evaluation would record.
 fn paths(value: &Json, prefix: &mut Vec<Step>, out: &mut Vec<Vec<Step>>) {
@@ -232,6 +230,21 @@ fn perturb(value: &mut Json) {
         Json::Null => Json::Number(3.0),
         Json::Array(_) | Json::Object(_) => Json::String("[replaced]".into()),
     };
+}
+
+fn affected_by(deps: &pm_expr::Dependencies, root: Root, path: &[Step]) -> bool {
+    if root == Root::Value
+        && deps.context.contains(pm_expr::ContextReads::VALUE)
+        && path.is_empty()
+    {
+        return true;
+    }
+    if deps.document && root != Root::Value {
+        return true;
+    }
+    deps.fields
+        .iter()
+        .any(|f| f.root == root && f.path.starts_with(path))
 }
 
 fn outcome(expr: &Expression, spec: &Json) -> (Json, pm_expr::Dependencies) {
@@ -316,7 +329,7 @@ fn unrecorded_inputs_do_not_change_results() {
             let candidates: Vec<&Vec<Step>> = all
                 .iter()
                 .filter(|p| !p.is_empty())
-                .filter(|p| !deps.affected_by(root_kind, p))
+                .filter(|p| !affected_by(&deps, root_kind, p))
                 .filter(|p| {
                     // comp.layers[i].… is layer.… when the layer is that element.
                     match (root_kind, layer_index, p.as_slice()) {
@@ -325,7 +338,7 @@ fn unrecorded_inputs_do_not_change_results() {
                         (Root::Comp, Some(i), [Step::Key(k), Step::Index(j), rest @ ..])
                             if k.eq_str("layers") && *j == i =>
                         {
-                            !deps.affected_by(Root::Layer, rest)
+                            !affected_by(&deps, Root::Layer, rest)
                         }
                         _ => true,
                     }

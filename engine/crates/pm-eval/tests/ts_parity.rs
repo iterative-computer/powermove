@@ -1,5 +1,5 @@
-//! Replays `tests/vectors/eval-vectors.json`, written by
-//! `tests/vectors/generate-eval-vectors.ts` from the TypeScript evaluator.
+//! Replays `tests/vectors/eval-vectors.json`, recorded
+//! from the TypeScript evaluator.
 //!
 //! Numbers must agree within the section 25 evaluation tolerance
 //! (`|a − b| ≤ 1e-9 + 1e-9·|b|`); the test also counts how many are bit
@@ -7,8 +7,6 @@
 //! TypeScript operation order, and channel evaluation has no transcendental
 //! functions). Strings, booleans, `null`, `undefined`, JSON values, and thrown
 //! error kinds must be equal.
-//!
-//! `PM_EVAL_VECTORS=/path/to/vectors.json` replays a larger local set.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -20,16 +18,13 @@ use pm_eval::node::{self, Got};
 use pm_eval::temporal::{self, EaseKeyframe, Interp, Side, TemporalEase};
 use pm_eval::{
     Comp, CompiledExpression, Evaluator, ExprContext, ExprError, ExpressionEngine, JsResult,
-    JsValue, PropAddress, Via, js_sem,
+    JsValue, js_sem,
 };
 use pm_model::json::{parse, to_canonical_string};
 use pm_model::{Document, JsString, Node, Value};
 
 fn load() -> Value {
-    match std::env::var("PM_EVAL_VECTORS") {
-        Ok(path) => parse(&std::fs::read_to_string(path).expect("read vectors")).expect("parse"),
-        Err(_) => parse(include_str!("vectors/eval-vectors.json")).expect("parse"),
-    }
+    parse(include_str!("vectors/eval-vectors.json")).expect("parse")
 }
 
 fn f(hex: &Value) -> f64 {
@@ -271,21 +266,6 @@ fn temporal_ease_matches_typescript() {
                 true,
             );
         }
-        match (
-            temporal::segment_unit_curve(&a, &b),
-            case.get("unit").unwrap(),
-        ) {
-            (None, Value::Null) => stats.others += 1,
-            (Some(got), want @ Value::Array(_)) => {
-                for (g, w) in got.iter().zip(fs(want)) {
-                    stats.number("segmentUnitCurve", *g, w, true);
-                }
-            }
-            (got, want) => stats.fail(format!(
-                "segmentUnitCurve {got:?} vs {}",
-                to_canonical_string(want)
-            )),
-        }
         let p = temporal::segment_control_points(&a, &b);
         let got = [
             p.p0.t, p.p0.v, p.p1.t, p.p1.v, p.p2.t, p.p2.v, p.p3.t, p.p3.v,
@@ -368,17 +348,6 @@ fn keyframe_tracks_match_typescript() {
                 &prepared.value(Some(&kf), *t, color, &mut springs),
                 want,
             );
-            if let (Some(track), Some(n)) = (prepared.temporal(), want.get("n"))
-                && track.is_numeric()
-                && t.is_finite()
-            {
-                stats.number(
-                    &format!("value_number {what}"),
-                    track.value_number(*t),
-                    f(n),
-                    true,
-                );
-            }
         }
         *by_kind.entry(kind).or_default() += 1;
     }
@@ -424,8 +393,22 @@ impl CompiledExpression for Mock {
     }
 
     fn evaluate(&self, cx: &ExprContext<'_>) -> Result<JsValue, ExprError> {
-        let thrown = |e: pm_eval::JsThrow| ExprError {
-            message: Some(e.message),
+        let param = |name: &[u8]| {
+            let params = cx.comp.get(b"params");
+            if !params.truthy() {
+                return JsValue::Number(0.0);
+            }
+            let p = match params {
+                Got::Node(n) => node::get(n, name),
+                _ => Got::Undefined,
+            };
+            if !p.truthy() {
+                return JsValue::Number(0.0);
+            }
+            match p {
+                Got::Node(n) => node::get(n, b"value").to_js(),
+                _ => JsValue::Undefined,
+            }
         };
         Ok(match self.0 {
             "value * 2" => JsValue::Number(cx.value.to_number() * 2.0),
@@ -433,8 +416,8 @@ impl CompiledExpression for Mock {
             "time" => JsValue::Number(cx.time),
             "fps" => cx.fps.clone(),
             "idx" => JsValue::Number(cx.idx),
-            "param('speed')" => cx.param(&JsString::from("speed")).map_err(thrown)?,
-            "param('missing')" => cx.param(&JsString::from("missing")).map_err(thrown)?,
+            "param('speed')" => param(b"speed"),
+            "param('missing')" => param(b"missing"),
             "'label'" => JsValue::from("label"),
             "1/0" => JsValue::Number(1.0 / 0.0),
             "value > 0" => JsValue::Bool(cx.value.to_number() > 0.0),
@@ -459,14 +442,6 @@ fn run_comp(doc: &Document, case_list: &[Value], stats: &mut Stats, form: &str) 
     let cx = Comp::resolve(doc, "C").expect("composition C");
     let mut ev = Evaluator::new().with_expressions(Arc::new(MockEngine));
     let layers = cx.layers();
-    let first_of_id = |index: usize| {
-        let id = pm_eval::node::string(pm_eval::node::member(Some(&layers[index]), "id"));
-        id.and_then(|id| {
-            layers.iter().position(|l| {
-                pm_eval::node::string(pm_eval::node::member(Some(l), "id")) == Some(id)
-            })
-        }) == Some(index)
-    };
     for case in case_list {
         let op = s(case.get("op").unwrap());
         let index = case.get("layer").unwrap().as_f64().unwrap() as usize;
@@ -586,24 +561,6 @@ fn run_comp(doc: &Document, case_list: &[Value], stats: &mut Stats, form: &str) 
                         "{} at {t}: error {err:?}, want {want_err:?}",
                         key.to_string_lossy()
                     )));
-                }
-                // The cached path must agree, evaluated twice (memo).
-                if first_of_id(index) && !layer_id.is_empty() {
-                    let address = PropAddress {
-                        comp: JsString::from("C"),
-                        layer: JsString::from(layer_id.as_str()),
-                        key: key.clone(),
-                        via: if op == "ev" { Via::Channel } else { Via::Find },
-                    };
-                    let id = ev.intern(address);
-                    for round in 0..2 {
-                        let got = ev.ev_id(doc, id, t);
-                        stats.js(
-                            &what(&format!("ev_id#{round} {} at {t}", key.to_string_lossy())),
-                            &got,
-                            want,
-                        );
-                    }
                 }
             }
             "active" => {

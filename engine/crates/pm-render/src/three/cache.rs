@@ -18,7 +18,7 @@
 //! needs the naga module, which is not serialized.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use pm_gpu::glsl::{ScalarKind, UniformSlot};
 use serde_json::{Value, json};
@@ -158,10 +158,6 @@ impl ProgramCache {
     /// A cache in `dir` (created on the first store).
     pub fn new(dir: impl Into<PathBuf>) -> ProgramCache {
         ProgramCache { dir: dir.into() }
-    }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
     }
 
     fn path(&self, key: &str) -> PathBuf {

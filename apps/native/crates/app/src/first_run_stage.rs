@@ -55,7 +55,7 @@ impl StageWindow {
             let rect = s.welcome_rect(screen.size);
             (
                 Bounds::new(screen.origin + rect.origin, rect.size),
-                native_window::ns_window(window),
+                pm_shell::appkit::ns_window(window),
             )
         }) else {
             return;

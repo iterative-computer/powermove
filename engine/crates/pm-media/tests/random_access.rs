@@ -96,18 +96,16 @@ fn videotoolbox_reset_without_a_following_picture() {
 /// The corpus files whose names start with `PM_MEDIA_ONLY` (comma
 /// separated prefixes), for looking into one file.
 #[test]
-#[ignore]
+#[ignore = "manual corpus slice probe; set PM_MEDIA_ONLY"]
 fn only() {
-    let Ok(only) = std::env::var("PM_MEDIA_ONLY") else {
-        return;
-    };
-    let prefixes: Vec<&str> = only.split(',').collect();
-    run_all(
-        &videos(&corpus_dir(), &|n| {
-            prefixes.iter().any(|p| n.starts_with(p))
-        }),
-        DecodePurpose::Display,
-    );
+    let only = std::env::var("PM_MEDIA_ONLY")
+        .expect("set PM_MEDIA_ONLY=prefix1,prefix2 to select corpus files");
+    let prefixes: Vec<&str> = only.split(',').filter(|p| !p.is_empty()).collect();
+    let files = videos(&corpus_dir(), &|n| {
+        prefixes.iter().any(|p| n.starts_with(p))
+    });
+    assert!(!files.is_empty(), "PM_MEDIA_ONLY={only:?} matched no corpus videos");
+    run_all(&files, DecodePurpose::Display);
 }
 
 /// The S6 corpus: long GOP (B-pyramid, open-GOP H.264 and HEVC), 4:2:2

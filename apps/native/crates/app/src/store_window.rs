@@ -577,7 +577,7 @@ impl StoreWindow {
         })
         .detach();
         self.search = Some(field);
-        self.owner = crate::platform::ns_window(window);
+        self.owner = pm_shell::appkit::ns_window(window);
     }
     /// Runs `work` on a worker with a fresh Store client.
     fn run(&self, work: impl FnOnce(pm_services::Result<Client>) -> Reply + Send + 'static) {
@@ -1045,7 +1045,7 @@ impl StoreWindow {
         cx: &mut Context<Self>,
     ) {
         use crate::alert::{Alert, Button};
-        let Some(ns_window) = crate::platform::ns_window(window) else {
+        let Some(ns_window) = pm_shell::appkit::ns_window(window) else {
             return;
         };
         let rx = Alert::new(
@@ -1333,7 +1333,7 @@ impl StoreWindow {
         self.catalog_items().into_iter().map(|l| l.slug).collect()
     }
     pub fn publish(&mut self, id: String, window: &Window, cx: &mut Context<Self>) {
-        self.owner = crate::platform::ns_window(window);
+        self.owner = pm_shell::appkit::ns_window(window);
         if self.busy.is_some() || self.publishing.is_some() {
             return;
         }
@@ -1550,7 +1550,7 @@ impl StoreWindow {
         {
             return;
         }
-        let Some(owner) = crate::platform::ns_window(window) else {
+        let Some(owner) = pm_shell::appkit::ns_window(window) else {
             return;
         };
         let rx = crate::platform::choose_paths(
@@ -1595,7 +1595,7 @@ impl StoreWindow {
         if self.busy.is_some() || self.publishing.is_some() {
             return;
         }
-        let Some(owner) = crate::platform::ns_window(window) else {
+        let Some(owner) = pm_shell::appkit::ns_window(window) else {
             return;
         };
         let rx = crate::platform::choose_paths(
@@ -1776,19 +1776,6 @@ fn load_error(error: pm_services::ServiceError) -> String {
         _ => GENERIC,
     }
     .into()
-}
-/// The card summarizes the first issue. Details shows the full diagnostics.
-pub(crate) fn broken_status(why: &str) -> &'static str {
-    let first = why.lines().next().unwrap_or_default();
-    if first.starts_with(r#"invalid "name""#) || first.starts_with(r#"invalid "displayName""#) {
-        "Name is missing or invalid. Open Details."
-    } else if first.starts_with(r#"invalid "version""#) {
-        "Version is missing or invalid. Open Details."
-    } else if first.starts_with(r#"invalid "author""#) {
-        "Author is invalid. Open Details."
-    } else {
-        "This extension needs a fix. Open Details."
-    }
 }
 fn uuid_like(s: &str) -> bool {
     s.len() == 36 && s.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
@@ -3126,7 +3113,7 @@ impl StoreWindow {
         if self.busy.is_some() || declarations.is_empty() {
             return;
         }
-        let Some(owner) = crate::platform::ns_window(window) else {
+        let Some(owner) = pm_shell::appkit::ns_window(window) else {
             return;
         };
         let fields = declarations
@@ -3214,7 +3201,7 @@ impl StoreWindow {
         if self.busy.is_some() {
             return;
         }
-        let Some(owner) = crate::platform::ns_window(window) else {
+        let Some(owner) = pm_shell::appkit::ns_window(window) else {
             return;
         };
         let rx = Alert::new(
@@ -3681,7 +3668,7 @@ impl StoreWindow {
         if self.busy.is_some() {
             return;
         }
-        let Some(owner) = crate::platform::ns_window(window) else {
+        let Some(owner) = pm_shell::appkit::ns_window(window) else {
             return;
         };
         let rx = crate::platform::choose_paths(&owner, true, false, &[], "Choose Extension Folder");
@@ -3724,7 +3711,7 @@ impl StoreWindow {
         self.button(format!("store-issues-{}", item.id), "Details…", true, false)
             .aria_label(format!("Manifest issues for {}", item.name))
             .on_click(cx.listener(move |_, _, window, _| {
-                if let Some(owner) = crate::platform::ns_window(window) {
+                if let Some(owner) = pm_shell::appkit::ns_window(window) {
                     let _ = crate::alert::Alert::new(
                         "Manifest issues",
                         &issues,

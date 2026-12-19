@@ -267,7 +267,12 @@ fn copy_mode_offline_audit(config: &Config, outcome: &Outcome) {
         });
         let from_disk = disk_record
             .filter(|d| r.revision.as_ref().is_none_or(|rev| rev == &d.revision))
-            .is_some_and(|d| d.open_verified().is_ok());
+            .is_some_and(|d| {
+                d.owned_path
+                    .as_ref()
+                    .or(d.source_path.as_ref())
+                    .is_some_and(|p| pm_native_migrate::library_media::is_present(p))
+            });
         let mut seen = BTreeSet::new();
         let mut candidates = Vec::new();
         for (snapshot, records) in &batches {
@@ -301,7 +306,10 @@ fn copy_mode_offline_audit(config: &Config, outcome: &Outcome) {
         let from_original = !indexed
             && !r.unreached
             && r.source_path.as_ref().is_some_and(|path| {
-                if !pm_native_migrate::library_media::is_resident(path).unwrap_or(false) {
+                let Ok(meta) = std::fs::symlink_metadata(path) else {
+                    return false;
+                };
+                if !meta.is_file() {
                     return false;
                 }
                 if let Some(expected) = &r.original_blake3 {
@@ -321,7 +329,7 @@ fn copy_mode_offline_audit(config: &Config, outcome: &Outcome) {
                     }
                     hash.finalize().to_hex().as_str() == expected.as_str()
                 } else if let Some(expected) = &r.fingerprint {
-                    pm_native_migrate::migration::sampled_fingerprint(path)
+                    pm_kernel::media_archive::sampled_fingerprint(path, meta.len())
                         .is_ok_and(|fp| fp == *expected)
                 } else {
                     false

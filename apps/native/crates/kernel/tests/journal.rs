@@ -266,7 +266,6 @@ fn without_a_checkpoint_only_the_true_base_replays() {
     assert!(session.exists(), "an unrecoverable journal is kept");
 }
 
-// ── the kill test ───────────────────────────────────────────────────────────
 
 const CHILD_ENV: &str = "PM_KERNEL_KILL_CHILD";
 

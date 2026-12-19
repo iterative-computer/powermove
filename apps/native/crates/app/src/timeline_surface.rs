@@ -8,7 +8,7 @@ mod audio;
 mod easing;
 use crate::v4_view::{Outline, TimelineOutline};
 use gpui::{prelude::*, *};
-use pm_design::{ControlStyleRegistry, ResolvedControlStyle, Tokens};
+use pm_design::{ControlStyleRegistry, Tokens};
 use pm_engine_service::audio::GainPreview;
 use pm_kernel::{Call, Caller, KernelHandle, Published, QueryMirror, SelectionCall};
 use pm_panel_timeline::{
@@ -841,6 +841,7 @@ impl TimelineSurface {
             f32::from(self.bounds.size.width) as f64, self.view.layer_column, self.model.index.duration)
     }
 
+    #[cfg(test)]
     pub fn new(
         kernel: KernelHandle,
         project: String,
@@ -1373,6 +1374,7 @@ impl TimelineSurface {
         )
     }
     /// The edit tool a clip drag uses (View menu checkmarks).
+    #[cfg(test)]
     pub fn edit_tool(&self) -> pm_panel_timeline::EditTool {
         self.tool.get()
     }
@@ -6461,6 +6463,7 @@ impl TimelineSurface {
         ))
     }
     /// The layer bar hovered now (tests).
+    #[cfg(test)]
     pub fn hovered_clip(&self) -> Option<String> {
         self.hover_clip.as_ref().map(|(id, _)| id.clone())
     }
@@ -9313,7 +9316,7 @@ impl TimelineSurface {
                 )
             });
         Some(
-            apply_timeline_card_surface(
+            pm_shell::kit::apply_resolved_surface(
                 div()
                     .id("ghost-card")
                     .absolute()
@@ -9445,7 +9448,7 @@ impl TimelineSurface {
                 .when(quiet, |d| d.text_size(px(t.typography.minimum)).text_color(rgb(t.colors.secondary)))
         };
         Some(
-            apply_timeline_card_surface(
+            pm_shell::kit::apply_resolved_surface(
                 div()
                     .id("change-card")
                     .absolute()
@@ -9594,7 +9597,7 @@ impl TimelineSurface {
                 .flex()
                 .justify_center()
                 .child(
-                    apply_timeline_card_surface(
+                    pm_shell::kit::apply_resolved_surface(
                         kit.action_toast(SharedString::from(self.review.summary()), answers)
                             .occlude()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
@@ -9604,47 +9607,6 @@ impl TimelineSurface {
                 .into_any_element(),
         )
     }
-}
-fn apply_timeline_card_surface<E: Styled>(mut d: E, style: &ResolvedControlStyle) -> E {
-    if !style.has_override {
-        return d;
-    }
-    d = d.rounded(px(style.radius));
-    if let Some(fill) = style.fill {
-        if style.material.is_glass()
-            && !style.reduce_transparency
-            && let Some(alpha) = style.glass_opacity
-        {
-            d = d.bg(pm_shell::kit::ink(fill, alpha));
-        } else {
-            d = d.bg(rgb(fill));
-        }
-    } else if style.material.is_glass()
-        && !style.reduce_transparency
-        && let Some(tint) = style.glass_tint
-    {
-        d = d.bg(pm_shell::kit::ink(tint, style.glass_opacity.unwrap_or(0.68)));
-    }
-    if let Some(tc) = style.text_color {
-        d = d.text_color(rgb(tc));
-    }
-    if let Some(bc) = style.border_color {
-        let bw = if style.border_width > 0.0 {
-            style.border_width
-        } else {
-            1.0
-        };
-        d = d.border(px(bw)).border_color(rgb(bc));
-    } else if style.border_width > 0.0 {
-        d = d.border(px(style.border_width));
-    }
-    if style.opacity < 1.0 {
-        d = d.opacity(style.opacity);
-    }
-    if style.shadow == Some(false) {
-        d = d.shadow_none();
-    }
-    d
 }
 impl TimelineSurface {
     /// Deferred foreground overlay for the parent pickwhip so its target row

@@ -180,9 +180,6 @@ pub fn wait_ready(runtime: &Runtime, timeout_ms: i32) {
     while unsafe { libc::read(fd, sink.as_mut_ptr().cast(), sink.len()) } > 0 {}
 }
 
-// ---------------------------------------------------------------------------
-// The Rust fake model
-// ---------------------------------------------------------------------------
 
 /// One model request, as the fake model sees it.
 #[derive(Clone, Debug)]

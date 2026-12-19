@@ -7,7 +7,7 @@
 
 mod support;
 
-use pm_render::three::program::{sources, standard_material};
+use pm_render::three::program::{Parameters, ToneMapping, chunk, sources};
 use sha2::{Digest, Sha256};
 
 fn sha(s: &str) -> String {
@@ -44,13 +44,20 @@ fn standard_programs_equal_three_js() {
     let mut failures = Vec::new();
     for p in programs {
         let case = p["case"].as_str().unwrap();
-        let params = standard_material(
-            "Surface",
-            p["doubleSided"].as_bool().unwrap(),
-            p["hemisphereLights"].as_u64().unwrap() as u32,
-            p["directionalLights"].as_u64().unwrap() as u32,
-        )
-        .unwrap();
+        let params = Parameters {
+            shader_type: "MeshStandardMaterial".into(),
+            shader_name: "Surface".into(),
+            defines: vec![("STANDARD".into(), String::new())],
+            vertex_shader: chunk("meshphysical_vert").unwrap().into(),
+            fragment_shader: chunk("meshphysical_frag").unwrap().into(),
+            tone_mapping: ToneMapping::AcesFilmic,
+            opaque: true,
+            output_srgb: true,
+            double_sided: p["doubleSided"].as_bool().unwrap(),
+            num_hemi_lights: p["hemisphereLights"].as_u64().unwrap() as u32,
+            num_dir_lights: p["directionalLights"].as_u64().unwrap() as u32,
+            ..Parameters::default()
+        };
         let (vertex, fragment) = sources(&params).unwrap();
         for (stage, ours, expected) in [
             ("vertex", &vertex, &p["vertex"]),

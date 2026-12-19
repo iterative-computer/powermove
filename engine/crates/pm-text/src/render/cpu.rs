@@ -80,17 +80,6 @@ impl Rasterizer {
         (w, h)
     }
 
-    /// RGBA8 white-on-transparent coverage, borrowed until the next draw.
-    pub fn render_page_rgba(
-        &mut self,
-        scene: &TextScene,
-        atlas: &Atlas,
-        page: usize,
-    ) -> (u32, u32, &[u8]) {
-        let (w, h) = self.draw(scene, atlas, page);
-        (w, h, self.pixmap.data_as_u8_slice())
-    }
-
     /// Tightly packed R8 alpha coverage, borrowed until the next draw.
     pub fn render_page_r8(
         &mut self,
@@ -105,13 +94,6 @@ impl Rasterizer {
             .extend(self.pixmap.data().iter().map(|pixel| pixel.a));
         (w, h, &self.alpha)
     }
-}
-
-/// Standalone page rasterization for callers that need owned RGBA8 rows.
-pub fn render_page(scene: &TextScene, atlas: &Atlas, page: usize) -> (u32, u32, Vec<u8>) {
-    let mut rasterizer = Rasterizer::new();
-    let (w, h, bytes) = rasterizer.render_page_rgba(scene, atlas, page);
-    (w, h, bytes.to_vec())
 }
 
 #[cfg(test)]
@@ -140,15 +122,14 @@ mod tests {
         let second = scene(7.0, 24, 10.0);
         let mut rasterizer = Rasterizer::new();
         for scene in [&first, &second, &first] {
-            let atlas = atlas::pack(scene, 128);
+            let region = kurbo::Rect::new(0., 0., scene.width as f64, scene.height as f64);
+            let atlas = atlas::pack_region(scene, 128, region);
             let (w, h, alpha) = rasterizer.render_page_r8(scene, &atlas, 0);
-            let (ow, oh, rgba) = render_page(scene, &atlas, 0);
-            assert_eq!((w, h), (ow, oh));
+            let mut fresh = Rasterizer::new();
+            let (fw, fh, fresh_alpha) = fresh.render_page_r8(scene, &atlas, 0);
+            assert_eq!((w, h), (fw, fh));
             assert_eq!(alpha.len(), (w * h) as usize);
-            assert_eq!(
-                alpha,
-                rgba.iter().skip(3).step_by(4).copied().collect::<Vec<_>>()
-            );
+            assert_eq!(alpha, fresh_alpha);
         }
     }
 
@@ -160,7 +141,8 @@ mod tests {
                 height: 4,
                 items: vec![fill_path(path, Affine::IDENTITY, [1.0; 4], 1.0).unwrap()],
             };
-            let atlas = atlas::pack(&scene, 128);
+            let region = kurbo::Rect::new(0., 0., scene.width as f64, scene.height as f64);
+        let atlas = atlas::pack_region(&scene, 128, region);
             let cell = atlas.cells[0];
             let mut rasterizer = Rasterizer::new();
             let (w, _, bytes) = rasterizer.render_page_r8(&scene, &atlas, 0);

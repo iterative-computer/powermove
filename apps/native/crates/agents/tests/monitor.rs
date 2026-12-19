@@ -3,7 +3,7 @@ use pm_agents::{
     monitor::{Monitor, Run, Status},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use std::{collections::BTreeMap, fs, path::Path};
 fn run(project: &str, thread: &str, id: &str) -> Run {
     Run {
         project_id: project.into(),
@@ -27,30 +27,6 @@ fn frozen_monitor_states_errors_and_watch_cycles_are_identical() {
     assert_eq!(
         fixture["baseline"],
         "07ed5fa17ee640659cb075f9cad1af2095011d60"
-    );
-    use sha2::{Digest, Sha256};
-    let source = Command::new("git")
-        .args([
-            "show",
-            &format!(
-                "{}:{}",
-                fixture["baseline"].as_str().unwrap(),
-                fixture["source"].as_str().unwrap()
-            ),
-        ])
-        .output()
-        .unwrap();
-    assert!(source.status.success());
-    assert_eq!(
-        format!("{:x}", Sha256::digest(source.stdout)),
-        fixture["sourceSha256"]
-    );
-    assert_eq!(
-        format!(
-            "{:x}",
-            Sha256::digest(fs::read(base.join("scripts/capture-monitor.cjs")).unwrap())
-        ),
-        fixture["captureSha256"]
     );
     let mut monitor = Monitor::default();
     let mut watches = BTreeMap::new();

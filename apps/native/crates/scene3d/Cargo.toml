@@ -12,7 +12,7 @@ sha2 = "0.10"
 roxmltree = "0.21"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 pm-model = { path = "../../../../engine/crates/pm-model" }
-pm-geom3d = { path = "../../../../engine/crates/pm-geom3d" }
+pm-geom3d = { path = "../../../../engine/crates/pm-geom3d", features = ["import"] }
 pm-import-fbx = { path = "../../../../engine/crates/pm-import-fbx" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 serde = { version = "1", features = ["derive"] }

@@ -152,44 +152,6 @@ pub(crate) fn premultiplied_f32(raster: &CompatRaster) -> Vec<f32> {
     out
 }
 
-/// IEEE 754 binary16 bits of `v`, rounded to nearest even (overflow to
-/// infinity, subnormals kept).
-fn f16_bits(v: f32) -> u16 {
-    let x = v.to_bits();
-    let sign = ((x >> 16) & 0x8000) as u16;
-    let exp = ((x >> 23) & 0xff) as i32;
-    let man = x & 0x7f_ffff;
-    if exp == 0xff {
-        // Inf or NaN (keep NaN quiet).
-        return sign | 0x7c00 | if man != 0 { 0x200 } else { 0 };
-    }
-    let e = exp - 127 + 15;
-    if e >= 0x1f {
-        return sign | 0x7c00;
-    }
-    if e <= 0 {
-        if e < -10 {
-            return sign;
-        }
-        // Subnormal: shift the implicit one in, round to nearest even.
-        let m = man | 0x80_0000;
-        let shift = (14 - e) as u32;
-        let half = 1u32 << (shift - 1);
-        let rest = m & ((1u32 << shift) - 1);
-        let mut out = m >> shift;
-        if rest > half || (rest == half && out & 1 == 1) {
-            out += 1;
-        }
-        return sign | out as u16;
-    }
-    let mut out = ((e as u32) << 10) | (man >> 13);
-    let rest = man & 0x1fff;
-    if rest > 0x1000 || (rest == 0x1000 && out & 1 == 1) {
-        out += 1;
-    }
-    sign | out as u16
-}
-
 fn f16_to_f32(bits: u16) -> f32 {
     let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = i32::from((bits >> 10) & 0x1f);
@@ -232,8 +194,9 @@ fn upload_bytes(
             return (wgpu::TextureFormat::Rgba32Float, bytes, 16);
         }
         static VALUES: OnceLock<[[u8; 2]; 256]> = OnceLock::new();
-        let values = VALUES
-            .get_or_init(|| std::array::from_fn(|v| f16_bits(v as f32 / 255.0).to_le_bytes()));
+        let values = VALUES.get_or_init(|| {
+            std::array::from_fn(|v| pm_gpu::readback::f32_to_half(v as f32 / 255.0).to_le_bytes())
+        });
         let mut bytes = Vec::with_capacity(channels * 2);
         for &value in raster.data.iter().take(channels) {
             bytes.extend_from_slice(&values[value as usize]);
@@ -252,7 +215,7 @@ fn upload_bytes(
             wgpu::TextureFormat::Rgba16Float,
             values
                 .iter()
-                .flat_map(|v| f16_bits(*v).to_le_bytes())
+                .flat_map(|v| pm_gpu::readback::f32_to_half(*v).to_le_bytes())
                 .collect(),
             8,
         ),
@@ -403,9 +366,15 @@ mod tests {
         let expected: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(bytes, expected);
         let (_, bytes, _) = upload_bytes(&r, Precision::Float16);
+        use sha2::Digest;
+        // Independently packed binary16 values for all 256 normalized channels.
+        assert_eq!(
+            format!("{:x}", sha2::Sha256::digest(&bytes)),
+            "8ef1c5d2ddf346f513fc644834b1a933438f0fe7faf3a6a6a96d0e51aa58da5c"
+        );
         let expected: Vec<u8> = values
             .iter()
-            .flat_map(|v| f16_bits(*v).to_le_bytes())
+            .flat_map(|v| pm_gpu::readback::f32_to_half(*v).to_le_bytes())
             .collect();
         assert_eq!(bytes, expected);
     }

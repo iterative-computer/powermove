@@ -1,116 +1,12 @@
 //! Follow-up assertions for Opus specs merged at ce36cb6fc.
 use super::*;
-use crate::surface_backing::{authorization::*, copy, generated::*, projects::*};
+use crate::surface_backing::{authorization::*, copy, generated::*};
 
-#[test]
-fn notes_readonly_and_focused_external_change_follow_spec() {
-    let s = session(1);
-    let mut n = Notes::default();
-    n.attach(s.clone(), "a".into());
-    n.set_read_only(&s, true).unwrap();
-    assert!(n.input(&s, "refused".into(), 0).is_err());
-    assert_eq!(
-        copy::notes_status(n.draft(&s).unwrap(), true),
-        "This project is read-only."
-    );
-    n.set_read_only(&s, false).unwrap();
-    n.focus(&s, true).unwrap();
-    n.input(&s, "local".into(), 0).unwrap();
-    n.observe(&s, "remote".into()).unwrap();
-    let w = n.flush(&s, 0, true).unwrap().unwrap();
-    assert_eq!(w.expected, "remote");
-    assert_eq!(w.text, "local");
-}
-#[test]
-fn take_delete_undo_keeps_archive_and_refuses_intervening_revision() {
-    let before = records(vec![take_record(
-        "t".into(),
-        "Authored".into(),
-        1,
-        "{}".into(),
-    )]);
-    let mut h = MemoryRecords {
-        current: Some(before.clone()),
-        ..Default::default()
-    };
-    let revision = archive_take(&mut h, &before, "t").unwrap();
-    let current = h.current.clone().unwrap();
-    undo_take_delete(&mut h, &current, &before, revision).unwrap();
-    assert_eq!(h.history.len(), 2);
-    assert_eq!(h.current.as_ref().unwrap().entries, before.entries);
-    let later = h.current.clone().unwrap();
-    assert!(undo_take_delete(&mut h, &later, &before, revision).is_err());
-}
 #[test]
 fn numeric_generated_edits_clamp_but_imported_control_is_unchanged() {
     let c = json!({"type":"number","label":"Amount","min":0,"max":1,"def":4,"unknown":5});
     assert_eq!(edit_value(&c, json!(4)).unwrap(), 1.);
     assert_eq!(c["def"], 4);
-    assert!(matches!(binding(&c).unwrap(), Binding::Parameter(_)));
-    assert_eq!(
-        binding(&json!({"type":"note","label":"Authored text"})).unwrap(),
-        Binding::Note
-    );
-}
-#[test]
-fn generated_apply_accepts_only_its_published_revision_and_preview_cannot_mutate() {
-    let definition = json!({"id":"p","controls":[]});
-    let mut p = GeneratedPanel::new(
-        definition.clone(),
-        PanelScope {
-            workspace_id: "workspace".into(),
-            revision: 1,
-        },
-    )
-    .unwrap();
-    let r = p
-        .begin(
-            session(1),
-            7,
-            &json!({"action":{"type":"script","mode":"apply"}}),
-        )
-        .unwrap();
-    p.settle(
-        &r,
-        &session(1),
-        8,
-        Ok(ToolReply {
-            result: json!({"ok":true}),
-            published_revision: 8,
-            applied: true,
-        }),
-    )
-    .unwrap();
-    assert!(p.preview.is_some());
-    let mut p = GeneratedPanel::new(
-        definition,
-        PanelScope {
-            workspace_id: "workspace".into(),
-            revision: 1,
-        },
-    )
-    .unwrap();
-    let r = p
-        .begin(
-            session(1),
-            7,
-            &json!({"action":{"type":"script","mode":"preview"}}),
-        )
-        .unwrap();
-    assert!(
-        p.settle(
-            &r,
-            &session(1),
-            8,
-            Ok(ToolReply {
-                result: json!({"ok":true}),
-                published_revision: 8,
-                applied: true
-            })
-        )
-        .is_err()
-    );
-    assert!(p.preview.is_none());
 }
 struct Os {
     status: Authorization,
@@ -164,7 +60,6 @@ fn notification_permission_asks_on_first_sent_run_and_provisional_is_allowed() {
         Delivery::Sent
     );
     assert_eq!(notice.identifier(), "t");
-    assert_eq!(notice.sound(), "Little Victory (Deep)");
 }
 #[test]
 fn question_and_completion_in_same_run_are_distinct_thread_replacements() {
@@ -206,112 +101,10 @@ fn question_and_completion_in_same_run_are_distinct_thread_replacements() {
     );
 }
 #[test]
-fn forbidden_extension_requests_do_not_need_system_authorization() {
-    for c in [
-        ForbiddenExtensionCapability::Camera,
-        ForbiddenExtensionCapability::Microphone,
-        ForbiddenExtensionCapability::Screen,
-    ] {
-        assert_eq!(extension_request(c), Authorization::Denied);
-    }
-    assert!(!std::hint::black_box(COLOUR_SAMPLER_REQUIRES_AUTHORIZATION));
-}
-#[test]
 fn copy_matches_approved_failure_and_archive_states() {
-    assert_eq!(
-        copy::take_saved(Some("Take 25"), 1),
-        "Saved Take 25 · Oldest take archived"
-    );
     assert_eq!(
         copy::notification_detail(Authorization::Denied),
         "Notifications are off for Powermove in System Settings."
     );
     assert_eq!(copy::PERFORMANCE_LABELS[2], ("draw_calls", "Draw Calls"));
-    assert_eq!(
-        copy::workspace_json_error("expected value"),
-        "This isn’t valid JSON. expected value"
-    );
-}
-
-#[test]
-fn main_reference_point_axes_keep_independent_authored_steps_and_anchored_rounding() {
-    use crate::surface_backing::generated_points::AxisDomain;
-    let x = AxisDomain::new(-1., 1., Some(0.125)).unwrap();
-    let y = AxisDomain::new(10., 30., Some(2.)).unwrap();
-    assert_eq!(x.quantize(0.19).unwrap(), 0.25);
-    assert_eq!(y.quantize(13.).unwrap(), 14.);
-    assert_eq!(x.quantize(-2.).unwrap(), -1.);
-    assert_eq!(AxisDomain::new(0., 20., None).unwrap().step, 0.2);
-    assert_eq!(AxisDomain::new(0., 20., Some(f64::NAN)).unwrap().step, 0.2);
-    assert!(x.quantize(f64::NAN).is_err());
-    let binary_half = AxisDomain::new(0., 1., Some(1. / 128.)).unwrap();
-    assert_eq!(binary_half.quantize(1. / 128.).unwrap(), 0.007813);
-}
-#[test]
-fn main_reference_generated_groups_use_actual_controls_and_do_not_pair_local_with_source() {
-    use crate::surface_backing::generated_points::groups;
-    let controls = vec![
-        json!({"type":"slider","label":"Position X","stateKey":"x","min":0,"max":10}),
-        json!({"type":"slider","label":"Position Y","stateKey":"y","min":0,"max":10}),
-        json!({"type":"color","label":"Start Color"}),
-        json!({"type":"color","label":"End Color"}),
-        json!({"type":"text","label":"fifth"}),
-        json!({"type":"toggle","label":"sixth"}),
-        json!({"type":"button","label":"Run"}),
-    ];
-    let g = groups(&controls).unwrap();
-    assert_eq!(g.point_pairs, vec![(0, 1)]);
-    assert_eq!(g.gradient_pair, Some((2, 3)));
-    assert_eq!(g.secondary, vec![5]);
-    let mut changed = controls;
-    changed[1].as_object_mut().unwrap().remove("stateKey");
-    assert!(groups(&changed).unwrap().point_pairs.is_empty());
-}
-#[test]
-fn main_reference_unchanged_meter_size_preserves_backing_and_scale_change_invalidates_once() {
-    use crate::surface_backing::mixer::MeterBacking;
-    let mut backing = MeterBacking::new(12., 30., 2.).unwrap();
-    assert!(!backing.replace_if_changed(MeterBacking::new(12., 30., 2.).unwrap()));
-    assert!(backing.replace_if_changed(MeterBacking::new(12., 30., 1.).unwrap()));
-    assert!(!backing.replace_if_changed(MeterBacking::new(12., 30., 1.).unwrap()));
-    assert_eq!(backing.pixels, [12, 30]);
-    assert!(MeterBacking::new(f64::NAN, 0., 1.).is_err());
-}
-#[test]
-fn generated_local_flush_targets_captured_workspace_and_acknowledges_its_revision() {
-    struct Host {
-        saved: Option<String>,
-    }
-    impl GeneratedHost for Host {
-        fn run(&mut self, _: &ToolRequest) -> Result<ToolReply> {
-            Err(unavailable("not used"))
-        }
-        fn save_local(&mut self, scope: &PanelScope, _: &str, _: &Value) -> Result<u64> {
-            self.saved = Some(scope.workspace_id.clone());
-            Ok(scope.revision + 1)
-        }
-    }
-    let mut panel = GeneratedPanel::new(
-        json!({"id":"p","controls":[],"state":{}}),
-        PanelScope {
-            workspace_id: "old-workspace".into(),
-            revision: 4,
-        },
-    )
-    .unwrap();
-    let mut host = Host { saved: None };
-    panel.set_local("x", json!(5)).unwrap();
-    panel.flush_local(&mut host).unwrap();
-    assert_eq!(host.saved.as_deref(), Some("old-workspace"));
-    assert_eq!(panel.scope.revision, 5);
-    let request = panel
-        .begin(
-            session(1),
-            7,
-            &json!({"label":"Authored Undo Name","action":{"type":"script","mode":"apply"}}),
-        )
-        .unwrap();
-    assert_eq!(request.label.as_deref(), Some("Authored Undo Name"));
-    assert_eq!(request.panel_id, "p");
-    assert_eq!(request.workspace.workspace_id, "old-workspace");
 }

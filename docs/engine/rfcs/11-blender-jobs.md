@@ -1,5 +1,7 @@
 # RFC 11: The Blender job protocol, snapshot, and surface format
 
+> Historical design. The native engine runs in process. The message protocol described here was retired.
+
 Status: draft, version 0. Module: `pm_protocol::blender` (plus
 `EngineFact::BlenderResult` in `patch`). Gates Phase 2; freezes when
 Phase 3a starts (Blender surface compositing is a Phase 3a item; S7 informs

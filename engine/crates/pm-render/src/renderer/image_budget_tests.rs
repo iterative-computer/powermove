@@ -26,7 +26,7 @@ fn source_snapshots_keep_only_the_still_being_drawn() {
             .write_image_data(&rgba)
             .unwrap();
         renderer
-            .source_rgba8(
+            .source_rgba8_export(
                 &path,
                 Ticks::new(0).unwrap(),
                 Size::new(64, 64),

@@ -7,7 +7,6 @@
 #[cfg(feature = "generation")]
 mod generate;
 mod manifest;
-mod policy;
 #[cfg(feature = "generation")]
 mod scale;
 mod sequence;
@@ -22,17 +21,11 @@ pub use generate::{
     generate_with_disk_probe,
 };
 pub use manifest::{SequenceFrame, SequenceManifest, SequenceRate};
-pub use policy::{
-    AutomaticInput, DecodeMeasurement, MachineProfile, MediaAvailability, MediaUse, PlaybackMoment,
-    PowerProbe, Representation, RepresentationChoice, RepresentationIntent, ResolutionIntent,
-    SystemPowerProbe, choose_representation, probe_machine_profile, probe_machine_profile_with,
-    source_for,
-};
 #[cfg(feature = "test-hooks")]
 pub use store::set_test_disk_reserve;
 pub use store::{
     ProxyKey, ProxyRecipe, ProxyStore, SEQUENCE_PIPELINE, StoredProxy, TEST_DISK_RESERVE_ENV,
-    disk_guard, disk_guard_for_job, estimated_output_bytes, free_bytes, required_free_bytes,
+    disk_guard_for_job, estimated_output_bytes, free_bytes, required_free_bytes,
 };
 
 #[derive(Debug, thiserror::Error)]

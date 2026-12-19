@@ -308,9 +308,6 @@ pub fn pin_in(profile: Option<&Path>, prompt: &str) -> Option<String> {
         skill.text.trim()
     ))
 }
-pub fn pin(prompt: &str) -> Option<String> {
-    pin_in(profile().as_deref(), prompt)
-}
 
 #[cfg(test)]
 mod tests {

@@ -1,6 +1,4 @@
-import { expect } from "bun:test";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { nativeExample, replay as validate } from "../../../eval/native-wire";
 import {
   createRoot,
   type Commit,
@@ -49,51 +47,12 @@ export function recorder() {
   });
   return { root, commits };
 }
-let built = false;
-export function binaries() {
-  const workspace = fileURLToPath(
-    new URL("../../../../../Cargo.toml", import.meta.url),
-  );
-  const target = resolve(
-    process.env.CARGO_TARGET_DIR ??
-      fileURLToPath(new URL("../../../../../target", import.meta.url)),
-  );
-  if (!built) {
-    for (const args of [
-      [
-        "cargo",
-        "build",
-        "--locked",
-        "--manifest-path",
-        workspace,
-        "--target-dir",
-        target,
-        "-p",
-        "pm-panel-viewerchrome",
-        "--examples",
-      ],
-    ]) {
-      const result = Bun.spawnSync(args, { stdout: "pipe", stderr: "pipe" });
-      if (result.exitCode) throw new Error(result.stderr.toString());
-    }
-    built = true;
-  }
-  return {
-    ui: join(target, "debug/examples/v4_panel_wire"),
-    model: join(target, "debug/examples/v4_wire"),
-  };
-}
-export function replay(commits: Commit[]) {
-  const result = Bun.spawnSync([binaries().ui], {
-    stdin: Buffer.from(commits.map((c) => JSON.stringify(c)).join("\n") + "\n"),
-  });
-  expect(result.exitCode, result.stderr.toString()).toBe(0);
-  return result.stdout
-    .toString()
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-}
+export const binaries = () => ({
+  ui: nativeExample("pm-panel-viewerchrome", "v4_panel_wire"),
+  model: nativeExample("pm-panel-viewerchrome", "v4_wire"),
+});
+export const replay = (commits: Commit[]) =>
+  validate(commits, { program: binaries().ui });
 export function ack(r: HostRequest, value?: HostAck["value"]): HostAck {
   return { ...r, revision: r.expectedRevision, accepted: true, value };
 }

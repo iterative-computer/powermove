@@ -112,7 +112,6 @@ pub fn run_worker_op(
     input: &Value,
 ) -> Result<Value, String> {
     match operation {
-        // ---- Filesystem ----
         "ext.fs.homeDir" => Ok(json!(home_dir()?.to_string_lossy())),
         "ext.fs.listDir" => {
             let raw = input["path"]
@@ -238,7 +237,6 @@ pub fn run_worker_op(
             Ok(Value::Null)
         }
 
-        // ---- Persistent Per-Extension KV Storage ----
         "ext.storage.get" => {
             let key = input["key"].as_str().ok_or("storage.get needs a key")?;
             let file = storage_file(profile, panel)?;
@@ -283,10 +281,8 @@ pub fn run_worker_op(
             Ok(Value::Null)
         }
 
-        // ---- Native HTTP Fetch (via macOS /usr/bin/curl) ----
         "ext.net.fetch" => run_fetch(input),
 
-        // ---- Native Process Exec ----
         "ext.shell.exec" => run_exec(input),
 
         _ => Err(format!("Unknown extension worker op: {operation}")),

@@ -1,6 +1,5 @@
-//! Replays `tests/vectors/layer-vectors.json.gz`, written by
-//! `tests/vectors/generate-layer-vectors.ts` from the real TypeScript layer
-//! queries under bun (JavaScriptCore): 2D and 3D matrices, parenting and
+//! Replays `tests/vectors/layer-vectors.json.gz`, recorded
+//! from the TypeScript layer queries under bun (JavaScriptCore): 2D and 3D matrices, parenting and
 //! group spaces, perspective, homographies, plane hits, depth ordering, pose
 //! decomposition, aims, cycles, mattes, size anchors, source times, group
 //! spans, transform roots, text animator state and posed glyphs, and the
@@ -9,8 +8,7 @@
 //! Numbers compare within plan section 25's evaluation tolerance
 //! (`1e-9 + 1e-9·|b|`; transcendental functions are `libm` here and the
 //! platform's in JavaScriptCore); the test also reports how many are bit
-//! identical. `PM_LAYER_VECTORS=<file>` replays another set (for example a
-//! `PM_LAYER_SCALE=10` run).
+//! identical.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -106,16 +104,8 @@ impl Stats {
 }
 
 fn load() -> Value {
-    let path = std::env::var("PM_LAYER_VECTORS").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/vectors/layer-vectors.json.gz"
-        )
-        .to_owned()
-    });
-    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let mut text = String::new();
-    flate2::read::GzDecoder::new(&bytes[..])
+    flate2::read::GzDecoder::new(&include_bytes!("vectors/layer-vectors.json.gz")[..])
         .read_to_string(&mut text)
         .unwrap();
     parse(&text).unwrap()
@@ -161,9 +151,7 @@ fn layer_queries_match(memoize: bool) {
     let vectors = load();
     let mut stats = Stats::default();
     let (mut fragile, mut fragile_differ) = (0, 0);
-    let native_bounds = std::env::var_os("PM_LAYER_VECTORS").is_none().then(|| {
-        parse(include_str!("vectors/native-group-bounds.json")).unwrap()
-    });
+    let native_bounds = parse(include_str!("vectors/native-group-bounds.json")).unwrap();
     let mut native_cases = 0;
     replay_with(&vectors, memoize, &mut |op, what, ours, want| {
         *stats.ops.entry(op.to_owned()).or_default() += 1;
@@ -176,15 +164,14 @@ fn layer_queries_match(memoize: bool) {
                 fragile_differ += 1;
             }
         } else {
-            let native = native_bounds
-                .as_ref()
-                .filter(|_| op == "bounds")
-                .and_then(|reference| native_group_bounds(reference, &what()));
+            let native = (op == "bounds")
+                .then(|| native_group_bounds(&native_bounds, &what()))
+                .flatten();
             native_cases += usize::from(native.is_some());
             stats.check(what, ours, native.as_ref().unwrap_or(want));
         }
     });
-    if let Some(Value::Object(reference)) = native_bounds {
+    if let Value::Object(reference) = native_bounds {
         assert_eq!(native_cases, reference.len(), "native group bounds coverage");
     }
 

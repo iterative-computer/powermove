@@ -1,5 +1,7 @@
 # RFC 12: Priority classes and agent frame requests
 
+> The engine still uses job priorities and export settings. The bridge agent frame messages and export reply mapping have been retired.
+
 Status: draft, version 0. Module: `pm_protocol::priority`. Gates Phase 2;
 freezes when Phase 2 starts. Owner: Engine and platform (priority and
 slicing, section 27), with Export and agents for the agent-facing rules.

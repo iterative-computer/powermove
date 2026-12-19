@@ -1,4 +1,4 @@
-import { binaries } from "./build-model";
+import { nativeExample } from "../../../eval/native-wire";
 import { expect } from "bun:test";
 import {
   createRoot,
@@ -17,6 +17,8 @@ import type {
   Stamp,
 } from "../contract";
 import type { NativeServices } from "../index";
+// Built while this file loads: a cold build is not interaction time.
+const modelHost = nativeExample("pm-panel-media", "project_host");
 export const native: NativeServices = {
   searchBinding: "test:search",
   renameBinding: "test:rename",
@@ -30,27 +32,6 @@ export function recorder() {
     return { accepted: true, revision: commit.baseRevision + 1 };
   });
   return { root, commits };
-}
-export function replay(
-  commits: Commit[],
-  projection: Projection | null = null,
-) {
-  const binary = process.env.PM_PROJECT_INSPECT_WIRE ?? binaries().inspect;
-  if (!binary)
-    throw new Error("Build project-inspect-wire; see project README");
-  const result = Bun.spawnSync([binary], {
-    stdin: new TextEncoder().encode(
-      commits
-        .map((commit) => JSON.stringify({ commit, projection }))
-        .join("\n") + "\n",
-    ),
-  });
-  expect(result.exitCode).toBe(0);
-  return result.stdout
-    .toString()
-    .trim()
-    .split("\n")
-    .map((l) => JSON.parse(l));
 }
 export async function event(
   root: SurfaceRoot,
@@ -90,34 +71,11 @@ export function card(root: SurfaceRoot, id: string) {
       (n) => (n.props.attr as { item?: { Asset: string } })?.item?.Asset === id,
     )!;
 }
-export function treeSnapshot(
-  nodes: Record<
-    string,
-    {
-      id: number;
-      type: string;
-      props: object;
-      children: number[];
-      text: string;
-    }
-  >,
-) {
-  const build = (id: number): unknown => {
-    const n = nodes[id];
-    return [n.type, n.props, n.text, n.children.map(build)];
-  };
-  // Preact's useId counter is process-global. Normalize only generated IDs.
-  return JSON.parse(
-    JSON.stringify(build(0)).replace(/:P[0-9a-z]+:/gi, ":AUTO:"),
-  );
-}
 export async function model(
   project: unknown,
   runtime: Record<string, Availability> = {},
 ) {
-  const binary = process.env.PM_PROJECT_MODEL_HOST ?? binaries().model;
-  if (!binary) throw new Error("Build project-model-host; see project README");
-  const child = Bun.spawn([binary], {
+  const child = Bun.spawn([modelHost], {
     stdin: "pipe",
     stdout: "pipe",
     stderr: "inherit",

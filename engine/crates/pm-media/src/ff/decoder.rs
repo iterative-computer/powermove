@@ -286,9 +286,6 @@ pub struct FfDecoder {
     dr1: bool,
     internal_copy: bool,
     draining: bool,
-    /// Frames copied into the pool (decoders without direct rendering, or
-    /// formats converted for the importer).
-    pub copies: usize,
     /// Frames FFmpeg flagged corrupt (dropped, never returned).
     pub corrupt: usize,
     /// Interlacing of the last decoded frame.
@@ -387,7 +384,6 @@ impl FfDecoder {
                 dr1,
                 internal_copy,
                 draining: false,
-                copies: 0,
                 corrupt: 0,
                 last_fields: FieldFlags::default(),
             })
@@ -510,9 +506,6 @@ impl FfDecoder {
                 if let Some(slots) = slots {
                     // Rendered into our slots by the decoder (or copied there by
                     // a wrapper that advertises DR1 but copies internally).
-                    if self.internal_copy {
-                        self.copies += 1;
-                    }
                     let planes = slots
                         .into_iter()
                         .enumerate()
@@ -548,7 +541,6 @@ impl FfDecoder {
                         );
                     }
                 }
-                self.copies += 1;
                 let planes = l
                     .planes
                     .iter()
@@ -571,7 +563,6 @@ impl FfDecoder {
                 });
             }
             let converted = convert_to_planar(&self.pool, f, range, label)?;
-            self.copies += 1;
             Ok(DecodedFrame { pts, ..converted })
         }
     }

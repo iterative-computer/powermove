@@ -15,8 +15,6 @@ use std::sync::{Arc, Mutex};
 use pm_protocol::clock::TransportState;
 use pm_protocol::common::{PlaybackRate, TickRange};
 
-use crate::clock::host_now_us;
-
 /// Frames per chunk.
 pub const CHUNK: usize = 256;
 /// The widest device the ring carries.
@@ -56,8 +54,6 @@ struct Slot {
     next: AtomicPtr<Slot>,
     tag: UnsafeCell<Tag>,
     data: UnsafeCell<[f32; CHUNK * MAX_CHANNELS]>,
-    /// An upper bound on publication, stored after `head` publishes it.
-    published_after_us: AtomicU64,
 }
 
 /// Shared state. `head` counts chunks written, `tail` chunks consumed.
@@ -114,7 +110,6 @@ impl Ring {
                     next: AtomicPtr::new(std::ptr::null_mut()),
                     tag: UnsafeCell::new(Tag::default()),
                     data: UnsafeCell::new([0.0; CHUNK * MAX_CHANNELS]),
-                    published_after_us: AtomicU64::new(0),
                 })
             })
             .collect();
@@ -145,10 +140,6 @@ impl Ring {
         })
     }
 
-    pub fn channels(&self) -> usize {
-        self.channels
-    }
-
     pub fn capacity(&self) -> usize {
         self.capacity.load(Ordering::Acquire)
     }
@@ -171,7 +162,6 @@ impl Ring {
                 next: AtomicPtr::new(after),
                 tag: UnsafeCell::new(Tag::default()),
                 data: UnsafeCell::new([0.0; CHUNK * MAX_CHANNELS]),
-                published_after_us: AtomicU64::new(0),
             }));
         }
         for i in base..slots.len() - 1 {
@@ -222,11 +212,6 @@ impl Ring {
         if self.start_held.swap(false, Ordering::AcqRel) {
             self.start_at.store(at, Ordering::Release);
         }
-    }
-
-    /// The largest device buffer seen so far (frames).
-    pub fn callback_frames(&self) -> usize {
-        self.callback_frames.load(Ordering::Relaxed)
     }
 
     /// Whether the producer is running a playback: a callback that finds
@@ -281,16 +266,10 @@ impl Ring {
                 ..tag
             };
         }
-        slot.published_after_us.store(0, Ordering::Relaxed);
         self.written.fetch_add(frames as u64, Ordering::Relaxed);
         self.producer
             .store(slot.next.load(Ordering::Acquire), Ordering::Relaxed);
-        // The zeroed timestamp and PCM become visible together here. If the
-        // producer is descheduled before the following stamp, an observer can
-        // still use its own clock as an upper bound on publication.
         self.head.store(head + 1, Ordering::Release);
-        slot.published_after_us
-            .store(host_now_us().saturating_add(1), Ordering::Release);
         true
     }
 }
@@ -335,17 +314,6 @@ pub struct Heard {
     pub at_frame: usize,
 }
 
-/// Two upper bounds on a chunk's publication on the monotonic host clock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Publication {
-    /// Producer clock sampled after the release, if it stamped the slot yet.
-    pub published_us: Option<u64>,
-    /// Observer clock sampled after acquiring the published slot.
-    pub observed_us: u64,
-    /// Earlier of those upper bounds: the deadline must hold for this value.
-    pub visible_by_us: u64,
-}
-
 impl Consumer {
     pub fn new(ring: Arc<Ring>) -> Consumer {
         Consumer {
@@ -361,38 +329,21 @@ impl Consumer {
         &self.ring
     }
 
-    /// Frames of the current epoch the next [`Self::fill`] can play (the
+    /// Frames of the current epoch the next callback can play (the
     /// rest of the chunk being played counts its unplayed frames only).
-    /// Called from the callback's side, like `fill`.
+    /// Called from the callback's side, like `fill_after`.
     pub fn queued_frames(&self) -> usize {
-        self.queued_snapshot(usize::MAX).0
-    }
-
-    /// Upper bounds on when at least `frames` of the current epoch were
-    /// queued. Clocks round up by one microsecond so truncation cannot turn
-    /// a sub-microsecond deadline miss into a pass. The crossing chunk is read under the same acquired `head`
-    /// snapshot as its tag and PCM. Either side may be descheduled after the
-    /// release; the earlier clock still bounds publication from above.
-    pub fn publication_for_queued_frames(&self, frames: usize) -> Option<Publication> {
-        if frames == 0 {
-            return None;
-        }
-        self.queued_snapshot(frames).1
-    }
-
-    fn queued_snapshot(&self, threshold: usize) -> (usize, Option<Publication>) {
         let ring = &*self.ring;
         let current = ring.epoch.load(Ordering::Acquire);
         let tail = ring.tail.load(Ordering::Relaxed);
         let head = ring.head.load(Ordering::Acquire);
         let mut frames = 0;
-        let mut publication = None;
         let mut ptr = ring.consumer.load(Ordering::Relaxed);
         for i in 0..head - tail {
             // SAFETY: all nodes before the acquired head are published.
             let slot = unsafe { &*ptr };
             ptr = slot.next.load(Ordering::Acquire);
-            // SAFETY: as in `fill`: `head` (acquired) is past this slot, and
+            // SAFETY: `head` (acquired) is past this slot, and
             // only this side moves `tail`.
             let tag = unsafe { *slot.tag.get() };
             if tag.epoch < current {
@@ -400,28 +351,11 @@ impl Consumer {
             }
             let played = if i == 0 { self.offset } else { 0 };
             frames += (tag.frames as usize).saturating_sub(played);
-            if publication.is_none() && frames >= threshold {
-                let stamped = slot.published_after_us.load(Ordering::Acquire);
-                let observed_us = host_now_us().saturating_add(1);
-                let published_us = (stamped != 0).then_some(stamped);
-                publication = Some(Publication {
-                    published_us,
-                    observed_us,
-                    visible_by_us: published_us.map_or(observed_us, |at| at.min(observed_us)),
-                });
-            }
         }
-        (frames, publication)
+        frames
     }
 
-    /// Fills `out` (interleaved, `device_channels` wide) from the ring.
-    /// Device channels beyond the ring's are silent. Returns what the first
-    /// frame plays, when it plays media.
-    pub fn fill(&mut self, out: &mut [f32], device_channels: usize) -> Option<Heard> {
-        self.fill_after(out, device_channels, 0)
-    }
-
-    /// [`Self::fill`] for a buffer whose first frame is presented at host
+    /// Fills `out` for a buffer whose first frame is presented at host
     /// µs `presented_us` on a device at `rate` Hz. An epoch scheduled to
     /// start at a host time ([`Ring::set_epoch_at`]) is silent until then,
     /// and when its audio was not queued in time it passes over what should
@@ -573,15 +507,15 @@ mod tests {
         assert!(ring.push(tag(0, 0, CHUNK as u32), &a));
         assert!(ring.push(tag(1000, 0, 10), &a));
         let mut out = vec![0f32; 100 * 2];
-        let h = c.fill(&mut out, 2).unwrap();
+        let h = c.fill_after(&mut out, 2, 0).unwrap();
         assert_eq!(h.tag.media_ticks, 0);
         assert_eq!(out[2], 2.0);
-        let h = c.fill(&mut out, 2).unwrap();
+        let h = c.fill_after(&mut out, 2, 0).unwrap();
         assert_eq!(h.offset, 100);
         // An epoch change drops what is queued.
         ring.set_epoch(1);
         assert!(ring.push(tag(5000, 1, CHUNK as u32), &a));
-        let h = c.fill(&mut out, 2).unwrap();
+        let h = c.fill_after(&mut out, 2, 0).unwrap();
         assert_eq!(h.tag.epoch, 1);
         assert_eq!(h.tag.media_ticks, 5000);
         assert_eq!(out[0], 0.0);
@@ -682,7 +616,7 @@ mod tests {
         assert_eq!(c.queued_frames(), CHUNK + 10);
         assert_eq!(ring.buffered_frames(), (CHUNK + 10) as u64);
         let mut out = vec![0f32; 100];
-        c.fill(&mut out, 1);
+        c.fill_after(&mut out, 1, 0);
         assert_eq!(c.queued_frames(), CHUNK - 100 + 10);
         assert_eq!(ring.buffered_frames(), (CHUNK - 100 + 10) as u64);
         // A new epoch's chunks only: the old ones will be skipped.
@@ -693,55 +627,9 @@ mod tests {
         assert_eq!(c.queued_frames(), CHUNK);
         assert_eq!(ring.queued(), 3);
         assert_eq!(ring.buffered_frames(), CHUNK as u64);
-        c.fill(&mut out, 1);
+        c.fill_after(&mut out, 1, 0);
         assert_eq!(ring.buffered_frames(), (CHUNK - 100) as u64);
         assert_eq!(c.queued_frames(), CHUNK - 100);
-    }
-
-    #[test]
-    fn publication_clock_follows_the_threshold_chunk_and_epoch() {
-        let ring = Ring::new(4, 1);
-        let mut consumer = Consumer::new(ring.clone());
-        let first = vec![1.0; CHUNK];
-        let second = vec![2.0; CHUNK];
-        let third = vec![3.0; CHUNK];
-        assert!(ring.push(tag(0, 0, CHUNK as u32), &first));
-        assert!(ring.push(tag(CHUNK as i64, 0, CHUNK as u32), &second));
-        let first_slot = ring.consumer.load(Ordering::Relaxed);
-        let second_slot = unsafe { (*first_slot).next.load(Ordering::Relaxed) };
-        let second_stamp = unsafe { (*second_slot).published_after_us.load(Ordering::Acquire) };
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        let publication = consumer.publication_for_queued_frames(2 * CHUNK).unwrap();
-        assert_eq!(publication.published_us, Some(second_stamp));
-        assert_eq!(publication.visible_by_us, second_stamp);
-        assert!(publication.observed_us >= second_stamp);
-        assert!(
-            consumer
-                .publication_for_queued_frames(2 * CHUNK + 1)
-                .is_none()
-        );
-
-        ring.set_epoch(1);
-        assert!(ring.push(tag(10_000, 1, CHUNK as u32), &third));
-        let third_slot = unsafe { (*second_slot).next.load(Ordering::Relaxed) };
-        assert_eq!(consumer.queued_frames(), CHUNK);
-        let third_stamp = unsafe { (*third_slot).published_after_us.load(Ordering::Acquire) };
-        let publication = consumer.publication_for_queued_frames(CHUNK).unwrap();
-        assert_eq!(publication.published_us, Some(third_stamp));
-        assert_eq!(
-            publication.visible_by_us,
-            third_stamp.min(publication.observed_us)
-        );
-
-        // Model an observer arriving after the release but before the
-        // producer's post-release stamp. Its own clock still bounds the PCM.
-        unsafe { (*third_slot).published_after_us.store(0, Ordering::Release) };
-        let publication = consumer.publication_for_queued_frames(CHUNK).unwrap();
-        assert_eq!(publication.published_us, None);
-        assert_eq!(publication.visible_by_us, publication.observed_us);
-        let mut out = vec![0.0; CHUNK];
-        assert_eq!(consumer.fill(&mut out, 1).unwrap().tag.epoch, 1);
-        assert_eq!(out, third);
     }
 
     #[test]
@@ -753,7 +641,7 @@ mod tests {
         assert!(!ring.push(tag(0, 0, CHUNK as u32), &a));
         let mut c = Consumer::new(ring.clone());
         let mut out = vec![0f32; CHUNK * 3];
-        c.fill(&mut out, 1);
+        c.fill_after(&mut out, 1, 0);
         assert_eq!(ring.underruns(), 1);
         assert_eq!(out[CHUNK * 2 + 5], 0.0);
         assert_eq!(out[CHUNK + 5], 0.5);
@@ -768,17 +656,17 @@ mod tests {
         let mut out = vec![0f32; CHUNK];
         ring.set_epoch(1);
         ring.set_expecting(true);
-        c.fill(&mut out, 1);
-        c.fill(&mut out, 1);
+        c.fill_after(&mut out, 1, 0);
+        c.fill_after(&mut out, 1, 0);
         assert_eq!(ring.underruns(), 0, "waiting for the first chunk");
         assert!(ring.push(tag(0, 1, CHUNK as u32), &vec![0.5; CHUNK]));
-        c.fill(&mut out, 1);
+        c.fill_after(&mut out, 1, 0);
         assert_eq!(ring.underruns(), 0);
-        c.fill(&mut out, 1);
+        c.fill_after(&mut out, 1, 0);
         assert_eq!(ring.underruns(), 1, "heard, then empty");
         // A new run (epoch) waits for its own first chunk again.
         ring.set_epoch(2);
-        c.fill(&mut out, 1);
+        c.fill_after(&mut out, 1, 0);
         assert_eq!(ring.underruns(), 1);
     }
 
@@ -790,7 +678,7 @@ mod tests {
         assert!(ring.push(tag(0, 0, CHUNK as u32), &a));
         assert!(ring.push(tag(256, 0, CHUNK as u32), &a));
         let mut out = vec![0.0; 17];
-        consumer.fill(&mut out, 1);
+        consumer.fill_after(&mut out, 1, 0);
         ring.grow(80);
         assert_eq!(ring.capacity(), 80);
         assert_eq!(consumer.queued_frames(), 2 * CHUNK - 17);
@@ -799,7 +687,7 @@ mod tests {
             assert!(ring.push(tag(i * 256, 0, CHUNK as u32), &a));
         }
         let mut out = vec![0.0; 80 * CHUNK - 17];
-        consumer.fill(&mut out, 1);
+        consumer.fill_after(&mut out, 1, 0);
         for (i, sample) in out.iter().enumerate() {
             assert_eq!(*sample, a[(i + 17) % CHUNK]);
         }
@@ -809,7 +697,10 @@ mod tests {
         ring.grow(160);
         assert!(ring.push(tag(1234, 1, CHUNK as u32), &a));
         let mut out = vec![0.0; CHUNK];
-        assert_eq!(consumer.fill(&mut out, 1).unwrap().tag.media_ticks, 1234);
+        assert_eq!(
+            consumer.fill_after(&mut out, 1, 0).unwrap().tag.media_ticks,
+            1234
+        );
         assert_eq!(out, a);
         assert_eq!(ring.underruns(), 0);
     }
@@ -846,7 +737,7 @@ mod tests {
                 std::thread::yield_now();
                 continue;
             }
-            c.fill(&mut out[..n], 1);
+            c.fill_after(&mut out[..n], 1, 0);
             for &v in &out[..n] {
                 assert_eq!(v, expected);
                 expected += 1.0;

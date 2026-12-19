@@ -50,10 +50,6 @@ fn value(node: Option<&pm_model::Node>) -> Value {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null)
 }
-fn num(v: &Value) -> f64 {
-    let v = if v.get("v").is_some() { &v["v"] } else { v };
-    v.as_f64().unwrap_or(0.)
-}
 
 /// The open composition's layers as JSON (`pm-mcp`'s shape), in stack order.
 pub(crate) fn layers(p: &Published) -> Vec<Value> {
@@ -435,11 +431,6 @@ pub fn differences(old: &Value, new: &Value) -> Vec<String> {
         lines.push(format!("{more} more"));
     }
     lines
-}
-
-/// Seconds a step's change starts at: a layer's In.
-pub fn start_of(layers: &[Value], id: &str) -> Option<f64> {
-    layers.iter().find(|l| l["id"] == id).and_then(|l| l["from"].as_f64())
 }
 
 impl State {

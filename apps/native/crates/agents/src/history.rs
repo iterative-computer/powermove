@@ -1,9 +1,6 @@
 //! Lossless native event receipts in the existing thread archive. Call only on
 //! the kernel actor. A callback may be acknowledged after publish returns Ok.
-use crate::{
-    Event, error,
-    persistence::{Store, Threads},
-};
+use crate::{Event, error};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io;
@@ -33,25 +30,6 @@ impl Receipt {
         }
         Ok(())
     }
-}
-pub fn publish(
-    threads: &mut Threads,
-    store: &mut impl Store,
-    thread: &str,
-    receipts: &[Receipt],
-) -> io::Result<()> {
-    for receipt in receipts {
-        receipt.validate()?;
-    }
-    threads.update(store, |archive| {
-        let record = archive["threads"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|t| t["id"] == thread)
-            .ok_or_else(|| error("Unknown thread"))?;
-        append(record, receipts)
-    })
 }
 /// Append to a private candidate, so a host can publish its conversation
 /// projection and exact event receipt in the same durable archive write.
@@ -109,17 +87,4 @@ pub fn append(destination: &mut Value, receipts: &[Receipt]) -> io::Result<()> {
     }
     *destination = candidate;
     Ok(())
-}
-
-/// Read the exact archived JSON, retaining future fields and complete compaction
-/// traces. Provider context excerpts are a separate, bounded conversation view.
-pub fn read(threads: &Threads, thread: &str) -> io::Result<Vec<Value>> {
-    let record = threads
-        .thread(thread)
-        .ok_or_else(|| error("Unknown thread"))?;
-    match record.get("nativeRunEvents") {
-        None => Ok(vec![]),
-        Some(Value::Array(events)) => Ok(events.clone()),
-        Some(_) => Err(error("Unknown native event history shape")),
-    }
 }

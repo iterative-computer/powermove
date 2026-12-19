@@ -507,15 +507,6 @@ impl Surface {
     pub fn computed_style(&self, id: Id) -> Option<Props> {
         self.node(id).map(|node| self.styles.resolve(node))
     }
-    pub fn observe_input(
-        &mut self,
-        id: Id,
-        value: String,
-        selection: (usize, usize),
-        composing: bool,
-    ) -> Result<(), String> {
-        self.observe_input_composition(id, value, selection, composing, None)
-    }
     pub fn observe_input_composition(
         &mut self,
         id: Id,

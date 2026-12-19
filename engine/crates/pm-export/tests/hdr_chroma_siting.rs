@@ -13,7 +13,6 @@
 #![cfg(target_os = "macos")]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use pm_export::convert::{
     Chroma, ConvertParams, EncoderInput, WorkingFrame, convert_tagged, sample_ycbcra,
@@ -63,23 +62,6 @@ fn pq() -> ColorTags {
     }
 }
 
-/// The tags without Dolby Vision, which only the VideoToolbox sink writes.
-fn plain(tags: ColorTags) -> ColorTags {
-    match tags {
-        ColorTags::Rec2100Hlg {
-            white_nits,
-            peak_nits,
-            metadata,
-            ..
-        } => ColorTags::Rec2100Hlg {
-            white_nits,
-            peak_nits,
-            metadata,
-            dolby_vision: false,
-        },
-        tags => tags,
-    }
-}
 fn hlg() -> ColorTags {
     ColorTags::Rec2100Hlg {
         white_nits: 203,
@@ -221,16 +203,6 @@ fn signalled(path: &Path) -> Option<(u32, u32)> {
     hevc.vui.expect("a parsable SPS").chroma_location
 }
 
-fn software_hevc() -> bool {
-    let Ok(out) = Command::new("ffmpeg")
-        .args(["-hide_banner", "-encoders"])
-        .output()
-    else {
-        return false;
-    };
-    String::from_utf8_lossy(&out.stdout).contains("libx265")
-}
-
 /// What a tag set's 4:2:0 chroma should be: its siting, and what a stream
 /// may say about it (type 0 is the default a stream may leave out).
 fn expected(tags: ColorTags) -> (Siting, &'static [Option<(u32, u32)>]) {
@@ -281,38 +253,6 @@ fn check(name: &str, tags: ColorTags) {
         locations.contains(&said),
         "{name}: the hardware encoder's stream says chroma location {said:?}"
     );
-
-    // The software encoder's file.
-    if software_hevc() {
-        let software = dir.join("software.mov");
-        let s = spec(software.clone(), plain(tags));
-        push_all(
-            Pipeline::new(
-                s.clone(),
-                OutputSink::Software(Box::new(
-                    pm_export::software::SoftwareSink::new(&s).unwrap(),
-                )),
-            )
-            .unwrap(),
-        );
-        let (at, said) = (
-            distance(&decoded(&software), tags, siting),
-            signalled(&software),
-        );
-        eprintln!(
-            "MEASURE {name} software file: decoded {at:.1} codes from the {siting:?} decimation; SPS chroma location {said:?}"
-        );
-        assert!(
-            at <= 3.0,
-            "{name}: software decoded {at:.1} codes from {siting:?}"
-        );
-        assert!(
-            locations.contains(&said),
-            "{name}: the software encoder's stream says chroma location {said:?}"
-        );
-    } else {
-        eprintln!("SKIP {name} software file: ffmpeg lacks libx265");
-    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

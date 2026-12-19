@@ -3,11 +3,12 @@
 //! panes) in the appearance it shows. The selected option is ringed by the
 //! shared selection ring (`ring::Ring`), the plan cards' too. Every size and
 //! colour is a token (`pm_design::Settings`, its `PickerPalette`, `Colors`).
-use super::ring::{Ring, srgb};
+use super::ring::Ring;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSImage};
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize};
 use pm_design::{Colors, Scheme, Settings, css};
+use pm_shell::appkit::native_color_alpha;
 
 fn tokens(scheme: Scheme) -> Settings {
     Settings::of(scheme)
@@ -236,7 +237,7 @@ pub(super) fn image(kind: &str, option: &str, selected: bool) -> Option<Retained
             } else {
                 Scheme::Light
             };
-            let accent = srgb(Colors::of(scheme).accent, 1.);
+            let accent = native_color_alpha(Colors::of(scheme).accent, 1.);
             ring.stroke(&pm_shell::scale().radius, tile, radius, &accent);
         }
         objc2::runtime::Bool::YES

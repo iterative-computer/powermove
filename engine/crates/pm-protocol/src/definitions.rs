@@ -9,9 +9,7 @@
 //! failures per definition.
 
 use crate::common::{DefinitionId, Seq};
-use crate::error::EngineError;
-use crate::validate::{Validate, Violation, ensure, ensure_unique};
-use crate::version::ContractId;
+use crate::validate::{ContractId, Validate, Violation, ensure, ensure_unique};
 use serde::{Deserialize, Serialize};
 
 /// What a definition registers.
@@ -411,15 +409,6 @@ impl Validate for DefinitionsUpdate {
             "a full update has no removals".into()
         })
     }
-}
-
-/// The engine's answer to an update.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DefinitionsApplied {
-    pub generation: Seq,
-    /// Compile or translation failures; each stays per definition.
-    pub failures: Vec<EngineError>,
 }
 
 /// The snapshots an export job or Collect Project embeds.

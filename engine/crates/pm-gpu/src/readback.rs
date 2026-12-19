@@ -283,17 +283,6 @@ impl ReadbackRing {
         self.slots.iter().map(|s| s.capacity).sum()
     }
 
-    /// Frees the staging buffers of free slots (a viewer at rest); the
-    /// next copy allocates again. Slots with a copy in flight keep theirs.
-    pub fn release_idle(&mut self) {
-        for slot in &mut self.slots {
-            if matches!(slot.state, SlotState::Free) {
-                slot.buffer = None;
-                slot.capacity = 0;
-            }
-        }
-    }
-
     pub fn in_flight(&self) -> bool {
         self.slots
             .iter()
@@ -469,19 +458,6 @@ impl ReadbackRing {
 }
 
 impl Readback {
-    /// Bytes held by the reusable GPU staging buffer.
-    pub fn capacity_bytes(&self) -> u64 {
-        self.capacity
-    }
-
-    /// Release an oversized staging allocation after its mapping is closed.
-    pub fn trim(&mut self, max_bytes: u64) {
-        if self.capacity > max_bytes {
-            self.buffer = None;
-            self.capacity = 0;
-        }
-    }
-
     /// [`read_f32`] through this staging buffer: the channels are decoded
     /// straight from the mapped rows (no packed byte copy), and the buffer is
     /// kept for the next read (an export's frames read one after another).
@@ -735,18 +711,6 @@ mod tests {
             .unwrap();
         assert_eq!(got.as_slice(), taller_bytes.as_slice());
         assert_eq!(readback.allocations, 2, "taller copy grows once");
-        readback.trim(512);
-        assert_eq!(readback.capacity_bytes(), 512);
-        readback.trim(256);
-        assert_eq!(readback.capacity_bytes(), 0);
-        assert!(readback.buffer.is_none());
-        let got = readback
-            .with_mapped_rows(&gpu.device, &gpu.queue, &half, |data, row, _, _| {
-                data[..row].to_vec()
-            })
-            .unwrap();
-        assert_eq!(got.as_slice(), half_bytes.as_slice());
-        assert_eq!(readback.allocations, 3, "trimmed staging is recreated");
     }
 
     #[test]
@@ -889,6 +853,13 @@ mod tests {
             }
             assert_eq!(f32_to_half(f), h, "{h:#06x} {f}");
         }
+        assert_eq!(f32_to_half(-0.0), 0x8000);
+        assert_eq!(f32_to_half(2f32.powi(-25)), 0);
+        assert_eq!(f32_to_half(3.0 * 2f32.powi(-25)), 2);
+        assert_eq!(f32_to_half(f32::INFINITY), 0x7c00);
+        assert_eq!(f32_to_half(f32::NEG_INFINITY), 0xfc00);
+        assert_eq!(f32_to_half(f32::from_bits(0x7f80_0001)), 0x7e00);
+        assert_eq!(f32_to_half(f32::from_bits(0xffc0_0001)), 0xfe00);
         assert_eq!(f32_to_half(1.0), 0x3c00);
         assert_eq!(f32_to_half(65520.0), 0x7c00);
         // 1 + 2^-11 is halfway between 1 and the next half: ties to even (1).

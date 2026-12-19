@@ -31,26 +31,13 @@
 //! every layer type, a 3D [`Source`] every source kind. This keeps decoding
 //! independent of sibling members and makes unknown layer types lossless.
 
-mod blender;
-mod captions;
 mod layer;
-mod project;
-mod scene3d;
 mod vector;
 
-pub use blender::*;
-pub use captions::*;
 pub use layer::*;
-pub use project::*;
-pub use scene3d::*;
 pub use vector::*;
 
-use std::collections::BTreeMap;
-
 use crate::json::{JsString, Map, Value};
-
-/// An object whose keys are data (ids, channel names), each value of type `T`.
-pub type JsMap<T> = BTreeMap<JsString, T>;
 
 /// Conversion between a typed view and its JSON value.
 pub trait Codec: Sized {
@@ -81,19 +68,6 @@ pub fn mismatches<T: Codec>(value: &T) -> Vec<String> {
 pub enum Nullable<T> {
     Null,
     Value(T),
-}
-
-impl<T> Nullable<T> {
-    pub fn as_ref(&self) -> Option<&T> {
-        match self {
-            Nullable::Null => None,
-            Nullable::Value(v) => Some(v),
-        }
-    }
-
-    pub fn is_null(&self) -> bool {
-        matches!(self, Nullable::Null)
-    }
 }
 
 impl<T: Codec> Codec for Nullable<T> {
@@ -213,48 +187,6 @@ impl<T: Codec> Codec for Vec<T> {
         for (index, item) in self.iter().enumerate() {
             let len = path.len();
             path.push_str(&format!("[{index}]"));
-            item.mismatches(path, out);
-            path.truncate(len);
-        }
-    }
-}
-
-/// An object whose every value decodes as `T` (same all-or-nothing rule as
-/// arrays).
-impl<T: Codec> Codec for JsMap<T> {
-    fn decode(value: Value) -> Result<Self, Value> {
-        let Value::Object(map) = value else {
-            return Err(value);
-        };
-        let mut out: JsMap<T> = BTreeMap::new();
-        let mut rest = map.into_iter();
-        while let Some((key, item)) = rest.next() {
-            match T::decode(item) {
-                Ok(decoded) => {
-                    out.insert(key, decoded);
-                }
-                Err(raw) => {
-                    let mut restored: Map =
-                        out.iter().map(|(k, v)| (k.clone(), v.encode())).collect();
-                    restored.insert(key, raw);
-                    for (k, v) in rest {
-                        restored.insert(k, v);
-                    }
-                    return Err(Value::Object(restored));
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn encode(&self) -> Value {
-        Value::Object(self.iter().map(|(k, v)| (k.clone(), v.encode())).collect())
-    }
-
-    fn mismatches(&self, path: &mut String, out: &mut Vec<String>) {
-        for (key, item) in self {
-            let len = path.len();
-            push_key(path, key);
             item.mismatches(path, out);
             path.truncate(len);
         }

@@ -4,7 +4,7 @@ use crate::fixture::{Fixture, without_revision};
 use pm_kernel::DocumentStore;
 use serde_json::{Value, json};
 type Check = Result<(), String>;
-fn evaluate(doc: Value, id: &str, path: &str, time: f64) -> f64 {
+pub(crate) fn evaluate(doc: Value, id: &str, path: &str, time: f64) -> f64 {
     let mut store = DocumentStore::new_untitled(pm_model::json::parse(&doc.to_string()).unwrap());
     store
         .queries()

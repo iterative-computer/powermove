@@ -192,96 +192,6 @@ fn unindexed_payloads_are_left_in_source_and_unknown_index_metadata_is_refused()
     );
 }
 
-#[test]
-fn checkpoint_restore_is_isolated_retains_interruption_and_refuses_corruption() {
-    let t = private_tempdir();
-    let root = t.path().canonicalize().unwrap();
-    let config = main_profile(&root);
-    run(&config, |_| Ok(())).unwrap();
-    let source = config.native_profile.join("first-launch-checkpoint");
-    let before = files(&source);
-    let original = files(&config.electron_profile);
-    let dest = root.join("recovered-checkpoint");
-    assert!(
-        pm_first_launch::recovery::restore_checkpoint(&source, &dest, || anyhow::bail!(
-            "synthetic crash"
-        ))
-        .is_err()
-    );
-    let partial = root.join(".recovered-checkpoint.checkpoint-restoring");
-    assert!(partial.is_dir());
-    let retained = files(&partial);
-    pm_first_launch::recovery::restore_checkpoint(&source, &dest, || Ok(())).unwrap();
-    assert_eq!(files(&source), before);
-    assert_eq!(files(&dest), before);
-    assert_eq!(files(&config.electron_profile), original);
-    assert!(
-        fs::read_dir(&root)
-            .unwrap()
-            .filter_map(Result::ok)
-            .any(|e| e
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".recovered-checkpoint.checkpoint-restoring")
-                && e.path() != partial
-                && files(&e.path()) == retained)
-    );
-    assert!(pm_first_launch::recovery::restore_checkpoint(&source, &dest, || Ok(())).is_err());
-    assert!(
-        pm_first_launch::recovery::restore_checkpoint(
-            &source,
-            &config.electron_profile.join("unsafe"),
-            || Ok(())
-        )
-        .is_err()
-    );
-    let path = dest.join("profile/store/project.p.json");
-    fs::write(&path, b"changed").unwrap();
-    assert!(
-        pm_first_launch::recovery::restore_checkpoint(&dest, &root.join("refused"), || Ok(()))
-            .is_err()
-    );
-    assert_eq!(files(&config.electron_profile), original);
-}
-
-#[test]
-fn checkpoint_recovery_refuses_foreign_stage_linked_parent_and_destination_collision() {
-    let t = private_tempdir();
-    let root = t.path().canonicalize().unwrap();
-    let config = main_profile(&root);
-    run(&config, |_| Ok(())).unwrap();
-    let source = config.native_profile.join("first-launch-checkpoint");
-    let before = files(&source);
-    let dest = root.join("foreign");
-    let stage = root.join(".foreign.checkpoint-restoring");
-    fs::create_dir(&stage).unwrap();
-    fs::write(stage.join("unrelated"), b"keep").unwrap();
-    assert!(pm_first_launch::recovery::restore_checkpoint(&source, &dest, || Ok(())).is_err());
-    assert_eq!(fs::read(stage.join("unrelated")).unwrap(), b"keep");
-    let alias = root.join("alias");
-    std::os::unix::fs::symlink(&root, &alias).unwrap();
-    assert!(
-        pm_first_launch::recovery::restore_checkpoint(&source, &alias.join("linked"), || Ok(()))
-            .is_err()
-    );
-    assert!(!root.join("linked").exists());
-    let collision = root.join("collision");
-    let mut once = false;
-    assert!(
-        pm_first_launch::recovery::restore_checkpoint(&source, &collision, || {
-            if !once {
-                fs::create_dir(&collision)?;
-                fs::write(collision.join("foreign"), b"keep")?;
-                once = true;
-            }
-            Ok(())
-        })
-        .is_err()
-    );
-    assert_eq!(fs::read(collision.join("foreign")).unwrap(), b"keep");
-    assert_eq!(files(&source), before);
-}
-
 fn private_tempdir() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
@@ -436,7 +346,7 @@ fn guarded_main_source_links_are_published_without_opening_the_original() {
 /// A profile written by the shipped app at current main (FileStore through
 /// main's Projects/takes, gzip disk envelopes, separate and combined session
 /// history, journal, and a storage-upgrade checkpoint paused at its browser
-/// stage; `pm-kernel/tests/main_current/generate.mjs`) migrates without a
+/// stage) migrates without a
 /// changed source byte, keeps the checkpoint exactly, and its project loads
 /// with every field of main's document.
 #[test]

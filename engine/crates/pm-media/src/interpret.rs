@@ -351,62 +351,6 @@ impl Interpretation {
         (out, issues)
     }
 
-    /// The stored form (only overridden members).
-    pub fn to_json(&self) -> Value {
-        let mut m = Map::new();
-        let mut put = |k: &str, v: Value| {
-            m.insert(k.into(), v);
-        };
-        if let Some(p) = self.primaries {
-            put("primaries", serde_json::to_value(p).unwrap());
-        }
-        if let Some(t) = self.transfer {
-            put("transfer", serde_json::to_value(t).unwrap());
-        }
-        if let Some(x) = self.matrix {
-            put("matrix", serde_json::to_value(x).unwrap());
-        }
-        if let Some(r) = self.range {
-            put("range", serde_json::to_value(r).unwrap());
-        }
-        if let Some(s) = self.siting {
-            put("siting", serde_json::to_value(s).unwrap());
-        }
-        if let Some(a) = self.alpha {
-            put("alpha", serde_json::to_value(a).unwrap());
-            if a == AlphaChoice::PremultipliedWithColor {
-                let c = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-                let [r, g, b] = self.alpha_matte;
-                put(
-                    "alphaMatte",
-                    Value::String(format!("#{:02X}{:02X}{:02X}", c(r), c(g), c(b))),
-                );
-            }
-        }
-        if let Some(r) = self.frame_rate {
-            put("frameRate", serde_json::json!(r.to_f64()));
-            put("frameRateRational", serde_json::json!([r.num(), r.den()]));
-        }
-        match self.field_order {
-            FieldOverride::Auto => {}
-            FieldOverride::TopFirst => put("fieldOrder", "topFirst".into()),
-            FieldOverride::BottomFirst => put("fieldOrder", "bottomFirst".into()),
-            FieldOverride::Progressive => put("fieldOrder", "progressive".into()),
-        }
-        if let Some((n, d)) = self.pixel_aspect {
-            put("pixelAspect", serde_json::json!([n, d]));
-        }
-        if let Some(c) = self.clean_aperture {
-            put("cleanAperture", Value::Bool(c));
-        }
-        match self.gain_map {
-            Some(crate::image::Rendition::Hdr) => put("gainMap", "hdr".into()),
-            Some(crate::image::Rendition::SdrBase) => put("gainMap", "sdrBase".into()),
-            None => {}
-        }
-        Value::Object(m)
-    }
-
     pub fn is_empty(&self) -> bool {
         *self == Interpretation::default()
     }
@@ -1071,9 +1015,6 @@ mod tests {
         assert_eq!(i.pixel_aspect, Some((10, 11)));
         assert_eq!(i.clean_aperture, Some(true));
         assert_eq!(i.gain_map, Some(crate::image::Rendition::SdrBase));
-        let (back, issues) = Interpretation::from_json(&i.to_json());
-        assert!(issues.is_empty());
-        assert_eq!(back, i);
     }
 
     #[test]
@@ -1083,7 +1024,6 @@ mod tests {
         }));
         assert!(issues.is_empty());
         assert!(i.is_empty());
-        assert_eq!(i.to_json(), json!({}));
         let (i, issues) = Interpretation::from_json(&Value::Null);
         assert!(issues.is_empty() && i.is_empty());
     }

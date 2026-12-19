@@ -25,7 +25,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -150,13 +150,8 @@ const DECODE_WORKERS: usize = 2;
 
 // The audio control thread is ordinary-priority. Keep these clock reads and
 // the diagnostic write out of pm-audio's real-time producer and callback.
-fn control_profile_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("PM_AUDIO_PROFILE").is_some())
-}
-
 fn play_receive_stamp(ctl: &AudioCtl) -> Option<u64> {
-    (control_profile_enabled()
+    (pm_audio::profile::enabled()
         && matches!(
             ctl,
             AudioCtl::Play { .. } | AudioCtl::Transport(TransportCommand::Play { .. })
@@ -430,7 +425,7 @@ impl AudioLink {
                 .unwrap_or_else(|e| e.into_inner())
                 .ingress_request_us = Some(pm_audio::clock::host_now_us());
         }
-        let sent_us = (control_profile_enabled() && matches!(&ctl, AudioCtl::Play { .. }))
+        let sent_us = (pm_audio::profile::enabled() && matches!(&ctl, AudioCtl::Play { .. }))
             .then(pm_audio::clock::host_now_us);
         let _ = self.tx.send(ctl);
         if let Some(sent_us) = sent_us {
@@ -1224,7 +1219,7 @@ impl Control {
         let Some(playback) = &self.playback else {
             return None;
         };
-        let profiled = control_profile_enabled();
+        let profiled = pm_audio::profile::enabled();
         let mut timing = ProjectTiming {
             start_us: profiled.then(pm_audio::clock::host_now_us).unwrap_or(0),
             ..ProjectTiming::default()

@@ -294,11 +294,6 @@ pub struct CompatRunner {
 
 impl CompatRunner {
     pub fn new(initial: &Value) -> Result<Self> {
-        Self::with_prelude(initial, "")
-    }
-    /// Disposable comparison fixtures run before the bundle or any extension.
-    /// Production embedders keep using `new`, without altered time or entropy.
-    pub fn with_prelude(initial: &Value, prelude: &str) -> Result<Self> {
         let actor = KernelActor::spawn(KernelConfig::default());
         let kernel = actor.handle();
         let document = pm_model::json::parse(&initial["document"].to_string())
@@ -329,7 +324,7 @@ impl CompatRunner {
             host,
             actor: Some(actor),
         };
-        boot_realm(&runner.realm, &runner.host, prelude)?;
+        boot_realm(&runner.realm, &runner.host, "")?;
         Ok(runner)
     }
     pub fn eval(&self, source: &str) -> Result<Evaluation> {
@@ -381,12 +376,6 @@ impl CompatRunner {
     pub fn canvas_frames(&self) -> Result<Vec<pm_compat_host::CanvasFrame>> {
         self.eval("__compat.flushCanvases?.()")?;
         self.host.canvas_frames()
-    }
-    /// The embedder delivers applier feedback on this owner, outside AppKit/main.
-    pub fn receive_dom(&self, message: &Value) -> Result<Value> {
-        self.json(&format!(
-            "(()=>{{__compat.dom.receive({message});__compat.dom.flush();return true}})()"
-        ))
     }
 }
 impl Drop for CompatRunner {
@@ -561,10 +550,6 @@ mod tests {
         assert_eq!(pixels, json!([0, 255]));
     }
     #[test]
-    fn a_failing_prelude_refuses_the_realm() {
-        assert!(CompatRunner::with_prelude(&initial(), "throw Error('synthetic')").is_err());
-    }
-    #[test]
     fn remote_dom_batches_and_event_closures_execute_inside_real_v8() {
         let runner = runner();
         let id=runner.json("(()=>{const d=__compat.dom.document;const input=d.createElement('input');const out=d.createElement('output');d.body.append(input,out);input.addEventListener('input',()=>out.textContent=input.value);__compat.dom.flush();globalThis.syntheticOutput=out;return __compat.dom.id(input)})()").unwrap();
@@ -572,11 +557,13 @@ mod tests {
         assert!(!batches.is_empty());
         let seq = batches.last().unwrap()["seq"].as_u64().unwrap();
         let session = json!({"panel":"compat","generation":1});
-        runner
-            .receive_dom(&json!({"kind":"applied","session":session,"seq":seq}))
-            .unwrap();
-        runner.receive_dom(&json!({"kind":"event","session":session,"seq":1,"applied":seq,"target":id,"event":"input",
-            "bubbles":true,"cancelable":false,"default_prevented":false,"data":{"state":{"value":"Synthetic typed"}}})).unwrap();
+        for message in [
+            json!({"kind":"applied","session":session,"seq":seq}),
+            json!({"kind":"event","session":session,"seq":1,"applied":seq,"target":id,"event":"input",
+                "bubbles":true,"cancelable":false,"default_prevented":false,"data":{"state":{"value":"Synthetic typed"}}}),
+        ] {
+            runner.json(&format!("(()=>{{__compat.dom.receive({message});__compat.dom.flush();return true}})()")).unwrap();
+        }
         assert_eq!(
             runner.json("syntheticOutput.textContent").unwrap(),
             "Synthetic typed"
@@ -606,13 +593,13 @@ mod tests {
             .unwrap();
         let first = runner.take_dom_batches();
         let seq = first.last().unwrap()["seq"].as_u64().unwrap();
-        runner
-            .receive_dom(&json!({"kind":"applied","session":session,"seq":seq}))
-            .unwrap();
-        // The page faults: nothing more goes to it, and the document stays.
-        runner
-            .receive_dom(&json!({"kind":"fault","session":session,"seq":seq,"message":"page fault"}))
-            .unwrap();
+        for message in [
+            json!({"kind":"applied","session":session,"seq":seq}),
+            // The page faults: nothing more goes to it, and the document stays.
+            json!({"kind":"fault","session":session,"seq":seq,"message":"page fault"}),
+        ] {
+            runner.json(&format!("(()=>{{__compat.dom.receive({message});__compat.dom.flush();return true}})()")).unwrap();
+        }
         runner
             .eval("panelTitle.textContent='changed meanwhile';__compat.dom.flush()")
             .unwrap();
@@ -629,12 +616,14 @@ mod tests {
             assert!(text.contains(needed), "{needed} missing from the replay");
         }
         let last = replay.last().unwrap()["seq"].as_u64().unwrap();
-        runner
-            .receive_dom(&json!({"kind":"applied","session":session,"seq":last}))
-            .unwrap();
-        // The fresh page's first event reaches the realm's listener.
-        runner.receive_dom(&json!({"kind":"event","session":session,"seq":1,"applied":last,"target":id,"event":"click",
-            "bubbles":true,"cancelable":true,"default_prevented":false,"data":{}})).unwrap();
+        for message in [
+            json!({"kind":"applied","session":session,"seq":last}),
+            // The fresh page's first event reaches the realm's listener.
+            json!({"kind":"event","session":session,"seq":1,"applied":last,"target":id,"event":"click",
+                "bubbles":true,"cancelable":true,"default_prevented":false,"data":{}}),
+        ] {
+            runner.json(&format!("(()=>{{__compat.dom.receive({message});__compat.dom.flush();return true}})()")).unwrap();
+        }
         assert_eq!(runner.json("globalThis.clicked").unwrap(), 1);
         // And changes keep going to it.
         runner

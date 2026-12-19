@@ -1,4 +1,4 @@
-/** serde contract of pm-panel-media at 9ea399ed9. No writable project mirror. */
+/** The serde contract of pm-panel-media. No writable project mirror. */
 import type { Json } from "../../src/protocol";
 export type ItemId =
   | { Asset: string }

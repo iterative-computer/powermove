@@ -17,7 +17,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pm_audio::offline::{self, read_wav};
+use common::read_wav;
+use pm_audio::offline;
 use pm_audio::{MixFormat, MixGraph, Mixer, SourceCache};
 use pm_eval::Evaluator;
 use pm_model::Document;

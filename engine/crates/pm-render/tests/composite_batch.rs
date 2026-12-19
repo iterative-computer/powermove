@@ -14,7 +14,7 @@
 
 mod support;
 
-use pm_perf::{Counter, Scope};
+use pm_perf::Counter;
 use pm_protocol::color::Precision;
 use pm_protocol::common::{PixelRect, Size};
 use pm_protocol::definitions::DefinitionSnapshot;
@@ -250,11 +250,11 @@ fn render(
     t: f64,
     req: &RenderRequest,
 ) -> (Vec<u32>, u64) {
-    let scope = Scope::begin();
+    let before = pm_perf::snapshot();
     let frame = r
         .render(doc, "Ptest-root", ticks(t), req, &MapResolver::default())
         .unwrap();
-    let passes = scope.finish().get(Counter::RenderPasses);
+    let passes = pm_perf::snapshot().since(&before).get(Counter::RenderPasses);
     assert!(frame.failures.is_empty(), "{:?}", frame.failures);
     let bits = r
         .read_rgba(&frame)

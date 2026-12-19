@@ -11,7 +11,7 @@ use gpui::{prelude::*, *};
 use pm_kernel::{Call, Caller, GestureCall, Reply, Request, WriteBody};
 use pm_services::surfaces::{
     DocumentStamp,
-    shader::{CompileInput, Compiled, Compiler, Diagnostic, Editor, Layer, selected_shader},
+    shader::{CompileInput, Compiled, Diagnostic, Editor, Layer, selected_shader},
 };
 use pm_shell::MenuEntry;
 use pm_shell::text::{TextEvent, TextField, TextKind};
@@ -24,8 +24,8 @@ const TICK: Duration = Duration::from_millis(100);
 /// draws (`PM.SHADER_HEADER` + code), its diagnostics in the author's lines,
 /// and the `@param` uniforms the inspector binds.
 pub struct EngineCompiler;
-impl Compiler for EngineCompiler {
-    fn compile(&mut self, input: &CompileInput) -> pm_services::Result<Compiled> {
+impl EngineCompiler {
+    pub fn compile(&mut self, input: &CompileInput) -> pm_services::Result<Compiled> {
         use pm_render::shader_layers::{
             parse_uniforms, shader_layer_program,
             translate::{Verdict, verdict},
@@ -615,7 +615,7 @@ fn render(
 
 #[cfg(test)]
 mod tests {
-    use super::{CompileInput, Compiler, DocumentStamp, EngineCompiler, status_line};
+    use super::{CompileInput, DocumentStamp, EngineCompiler, status_line};
     #[test]
     fn the_engine_checks_shader_source_and_counts_its_uniforms() {
         let good = pm_render::shader_layers::builtins().presets[0].code.clone();

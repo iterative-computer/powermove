@@ -2,12 +2,13 @@
 //! can play the system's symbol effects (bounce, pulse…) that GPUI's drawn
 //! icons cannot. Staged like `NativeControl`: it scrolls and clips with the
 //! element it is painted in.
+use crate::appkit::{gpui_view, native_color};
 use gpui::{prelude::*, *};
 use gpui_macos::native_control::NativeControlSlot;
 use objc2::{
-    MainThreadMarker, msg_send,
+    MainThreadMarker, class, msg_send,
     rc::Retained,
-    runtime::{AnyClass, AnyObject},
+    runtime::AnyObject,
 };
 use objc2_app_kit::*;
 use objc2_foundation::NSString;
@@ -39,26 +40,13 @@ impl NativeSymbol {
         label: &str,
         window: &Window,
     ) -> Self {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let RawWindowHandle::AppKit(handle) =
-            HasWindowHandle::window_handle(window).unwrap().as_raw()
-        else {
-            unreachable!()
-        };
-        let gpui: Retained<NSView> =
-            unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
+        let gpui = gpui_view(window).expect("a macOS window");
         let mtm = MainThreadMarker::new().expect("a symbol is made on the main thread");
         let view = NSImageView::new(mtm);
         view.setImageScaling(NSImageScaling::ScaleNone);
         view.setImageAlignment(NSImageAlignment::AlignCenter);
         view.setAccessibilityLabel(Some(&NSString::from_str(label)));
-        let channel = |shift: u32| ((color >> shift) & 0xff) as f64 / 255.;
-        let tint = NSColor::colorWithSRGBRed_green_blue_alpha(
-            channel(16),
-            channel(8),
-            channel(0),
-            1.,
-        );
+        let tint = native_color(color);
         let sized = NSImageSymbolConfiguration::configurationWithPointSize_weight(
             point_size as f64,
             unsafe { NSFontWeightRegular },
@@ -92,35 +80,17 @@ impl NativeSymbol {
     }
 }
 
-/// A by-layer bounce that repeats with a rest between (macOS 15), or
-/// repeats back to back on macOS 14. Nothing on older systems.
+/// A by-layer bounce that repeats with a rest between.
 unsafe fn bounce(view: &NSImageView) {
-    let (Some(effect_class), Some(options_class)) = (
-        AnyClass::get(c"NSSymbolBounceEffect"),
-        AnyClass::get(c"NSSymbolEffectOptions"),
-    ) else {
-        return;
-    };
     unsafe {
-        let effect: Option<Retained<AnyObject>> = msg_send![effect_class, bounceUpEffect];
-        let Some(effect) = effect else { return };
-        let effect: Option<Retained<AnyObject>> = msg_send![&*effect, effectWithByLayer];
-        let Some(effect) = effect else { return };
-        let options: Option<Retained<AnyObject>> =
-            match AnyClass::get(c"NSSymbolEffectOptionsRepeatBehavior") {
-                Some(repeat) => {
-                    let behavior: Option<Retained<AnyObject>> =
-                        msg_send![repeat, behaviorPeriodicWithDelay: 1.1f64];
-                    match behavior {
-                        Some(behavior) => {
-                            msg_send![options_class, optionsWithRepeatBehavior: &*behavior]
-                        }
-                        None => msg_send![options_class, optionsWithRepeating],
-                    }
-                }
-                None => msg_send![options_class, optionsWithRepeating],
-            };
-        let Some(options) = options else { return };
+        let effect: Retained<AnyObject> = msg_send![class!(NSSymbolBounceEffect), bounceUpEffect];
+        let effect: Retained<AnyObject> = msg_send![&*effect, effectWithByLayer];
+        let repeat: Retained<AnyObject> = msg_send![
+            class!(NSSymbolEffectOptionsRepeatBehavior),
+            behaviorPeriodicWithDelay: 1.1f64
+        ];
+        let options: Retained<AnyObject> =
+            msg_send![class!(NSSymbolEffectOptions), optionsWithRepeatBehavior: &*repeat];
         let _: () = msg_send![view, addSymbolEffect: &*effect, options: &*options, animated: true];
     }
 }

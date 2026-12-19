@@ -201,14 +201,6 @@ impl Drop for RefreshGuard {
     }
 }
 
-#[cfg(all(feature = "engine", target_os = "macos"))]
-pub(crate) fn refresh_current_qos() {
-    let refresh = QOS_REFRESH.with(|slot| slot.borrow().clone());
-    if let Some(refresh) = refresh {
-        refresh();
-    }
-}
-
 fn refresh_rows(refresh: Option<&Refresh>, row: usize) {
     if row.is_multiple_of(8)
         && let Some(refresh) = refresh
