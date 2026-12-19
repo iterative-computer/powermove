@@ -80,15 +80,6 @@ fn floor_of(fr: &[Frame]) -> f64 {
     percentile(fr.iter().map(|f| f.db).filter(|d| *d > -100.).collect(), 0.1)
 }
 
-/// Each 32 ms step's level (dB) and flatness, with the noise floor: what
-/// `runs` reads (for probes).
-pub fn steps(pcm: &[f32], rate: f64) -> (f64, Vec<(f64, f64)>) {
-    let hop = ((rate * 0.032).round() as usize).max(1);
-    let fr = frames(pcm, rate, hop);
-    let floor = floor_of(&fr);
-    (floor, fr.iter().map(|f| (f.db, f.flatness)).collect())
-}
-
 /// Music runs in `pcm` (mono at `rate`) outside the `words` (start, end).
 pub fn runs(pcm: &[f32], rate: f64, words: &[(f64, f64)]) -> Vec<Run> {
     let hop = ((rate * 0.032).round() as usize).max(1);

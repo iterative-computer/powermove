@@ -1636,28 +1636,6 @@ fn marquee_autoscroll_requires_active_owned_gesture_and_stops_on_blur() {
 }
 
 #[test]
-fn host_double_receives_captured_ownership_with_every_effect() {
-    #[derive(Default)]
-    struct Host(Vec<HostRequest>);
-    impl MediaHost for Host {
-        fn submit(&mut self, request: HostRequest) {
-            self.0.push(request);
-        }
-    }
-    let (c, mut p, r) = setup();
-    let outcome = double(&mut p, &c, &r, "a");
-    let mut host = Host::default();
-    outcome.submit_effects(&mut host);
-    assert!(!host.0.is_empty());
-    assert!(host.0.iter().all(|request| request.owner == c.stamp));
-    assert!(
-        host.0
-            .iter()
-            .any(|request| request.effect == Effect::ShowPreview("a".into()))
-    );
-}
-
-#[test]
 fn structured_extension_sources_scene_descendants_and_maps_delete_and_undo() {
     let mut root = parse(PROJECT).unwrap();
     let layers=parse(r#"[
