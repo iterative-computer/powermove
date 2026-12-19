@@ -287,6 +287,7 @@ enum Command {
     Pin {
         reply: SharedCompletion<GenerationPin>,
     },
+    #[cfg(test)]
     Retained {
         id: u64,
         pin: GenerationPin,
@@ -779,7 +780,8 @@ impl Realm {
         self.send(Command::Pin { reply })?;
         Ok(ticket)
     }
-    pub fn invoke_retained(
+    #[cfg(test)]
+    pub(crate) fn invoke_retained(
         &self,
         pin: &GenerationPin,
         source: impl Into<String>,
@@ -1104,7 +1106,8 @@ impl RuntimePool {
     }
     /// Shipped panel code gets a larger ceiling on the same shared account,
     /// while the host remounts the panel after a terminal memory failure.
-    pub fn builtin_panel_realm(
+    #[cfg(test)]
+    pub(crate) fn builtin_panel_realm(
         &self,
         panel: &str,
         wake: Arc<dyn Fn() + Send + Sync>,
@@ -1733,9 +1736,11 @@ impl Drop for CloseMailbox<'_> {
                 Command::Wake => continue,
                 Command::Measure { reply } => complete(reply, Err(Error::Closed)),
                 Command::Pin { reply } => complete(reply, Err(Error::Closed)),
-                Command::Eval { reply, .. }
-                | Command::Reload { reply, .. }
-                | Command::Retained { reply, .. } => complete(reply, Err(Error::Closed)),
+                Command::Eval { reply, .. } | Command::Reload { reply, .. } => {
+                    complete(reply, Err(Error::Closed))
+                }
+                #[cfg(test)]
+                Command::Retained { reply, .. } => complete(reply, Err(Error::Closed)),
             }
         }
     }
@@ -2078,6 +2083,7 @@ fn worker(
                     Err(error) => complete(reply, Err(error)),
                 }
             }
+            #[cfg(test)]
             Command::Retained {
                 id,
                 pin,
