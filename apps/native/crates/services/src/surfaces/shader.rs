@@ -24,7 +24,6 @@ pub enum Problem {
     Busy,
     NotFocused,
     Dirty,
-    InvalidSelection,
     Rejected(String),
     Locked,
 }
@@ -50,7 +49,6 @@ pub struct Editor {
     pub problem: Option<Problem>,
     written: String,
     due: Option<u64>,
-    tab_exit_armed: bool,
     flight: Flight,
     pending: Option<Write>,
     gesture: Option<Ticket>,
@@ -66,7 +64,6 @@ impl Editor {
             locked,
             problem: None,
             due: None,
-            tab_exit_armed: false,
             flight: Flight::default(),
             pending: None,
             gesture: None,
@@ -84,7 +81,6 @@ impl Editor {
         }
         self.draft = code;
         self.due = Some(now.saturating_add(WRITE_DEBOUNCE_MS));
-        self.tab_exit_armed = false;
         Ok(())
     }
     pub fn dirty(&self) -> bool {
@@ -165,38 +161,10 @@ impl Editor {
     /// Host must retain this controller until its final flush is acknowledged.
     pub fn blur(&mut self, now: u64) -> Option<Write> {
         self.focused = false;
-        self.tab_exit_armed = false;
         self.flush(now, true)
     }
     pub fn can_retire(&self) -> bool {
         !self.dirty() && self.pending.is_none() && self.gesture.is_none()
-    }
-    pub fn escape(&mut self) {
-        self.tab_exit_armed = true;
-    }
-    /// Every key except the Escape that arms exit and its following Tab must
-    /// disarm it, including arrows/modifiers/compile (not merely text input).
-    pub fn other_key(&mut self) {
-        self.tab_exit_armed = false;
-    }
-    /// UTF-16 offsets match NSTextView/legacy textarea, including astral text.
-    /// Invalid/split-surrogate ranges are refused without changing authored text.
-    pub fn tab(&mut self, start: usize, end: usize, now: u64) -> Result<Option<usize>, Problem> {
-        if self.tab_exit_armed {
-            self.tab_exit_armed = false;
-            return Ok(None);
-        }
-        if !self.focused {
-            return Err(Problem::NotFocused);
-        }
-        let units: Vec<_> = self.draft.encode_utf16().collect();
-        if start > end || end > units.len() {
-            return Err(Problem::InvalidSelection);
-        }
-        let left = String::from_utf16(&units[..start]).map_err(|_| Problem::InvalidSelection)?;
-        let right = String::from_utf16(&units[end..]).map_err(|_| Problem::InvalidSelection)?;
-        self.input(format!("{left}  {right}"), now)?;
-        Ok(Some(start + 2))
     }
     pub fn compile(&self) -> Result<CompileInput, Problem> {
         if self.pending.is_some() {
@@ -229,70 +197,6 @@ pub struct Diagnostic {
 pub struct Compiled {
     pub diagnostics: Vec<Diagnostic>,
     pub uniform_definitions: Value,
-}
-pub trait Compiler: Send + 'static {
-    /// Worker must invalidate the exact program, compile this source and return
-    /// actual diagnostics/uniforms. No renderer success is inferred from parsing.
-    fn compile(&mut self, input: &CompileInput) -> crate::Result<Compiled>;
-}
-#[derive(Debug)]
-pub struct CompileWork {
-    pub ticket: Ticket,
-    pub input: CompileInput,
-}
-pub struct CompileReply {
-    pub ticket: Ticket,
-    pub input: CompileInput,
-    pub result: crate::Result<Compiled>,
-}
-impl CompileWork {
-    pub fn run(self, compiler: &mut impl Compiler) -> CompileReply {
-        let result = compiler.compile(&self.input);
-        CompileReply {
-            ticket: self.ticket,
-            input: self.input,
-            result,
-        }
-    }
-}
-#[derive(Debug, Default)]
-pub struct Compilation {
-    flight: Flight,
-    expected: Option<CompileInput>,
-    pub result: Option<Compiled>,
-    pub error: Option<crate::ServiceErrorCode>,
-}
-impl Compilation {
-    pub fn start(&mut self, input: CompileInput) -> CompileWork {
-        // S096 holds previous status while compiling, including invalid source.
-        self.expected = Some(input.clone());
-        CompileWork {
-            ticket: self.flight.start(),
-            input,
-        }
-    }
-    pub fn receive(&mut self, reply: CompileReply, current: &CompileInput) -> bool {
-        if !self.flight.accepts(reply.ticket) {
-            return false;
-        }
-        self.flight.finish(reply.ticket);
-        if self.expected.as_ref() != Some(&reply.input) || current != &reply.input {
-            self.expected = None;
-            return false;
-        }
-        match reply.result {
-            Ok(result) => {
-                self.result = Some(result);
-                self.error = None;
-            }
-            Err(error) => self.error = Some(error.code),
-        }
-        true
-    }
-    pub fn cancel(&mut self) -> Option<Ticket> {
-        self.expected = None;
-        self.flight.cancel()
-    }
 }
 
 #[cfg(test)]
@@ -399,18 +303,6 @@ mod tests {
         assert!(e.can_retire());
     }
     #[test]
-    fn utf16_tab_and_escape_tab_keep_native_offsets() {
-        let mut e = editor();
-        e.focus();
-        e.input("😀ab".into(), 0).unwrap();
-        assert_eq!(e.tab(2, 3, 1), Ok(Some(4)));
-        assert_eq!(e.draft, "😀  b");
-        assert_eq!(e.tab(1, 1, 2), Err(Problem::InvalidSelection));
-        e.escape();
-        assert_eq!(e.tab(0, 0, 3), Ok(None));
-        assert_eq!(e.draft, "😀  b");
-    }
-    #[test]
     fn compile_waits_for_flushed_source() {
         let mut e = editor();
         e.focus();
@@ -420,50 +312,6 @@ mod tests {
         assert_eq!(e.compile(), Err(Problem::Busy));
         e.acknowledged(write.ticket, Ok(stamp()));
         assert_eq!(e.compile().unwrap().code, "new");
-    }
-    #[test]
-    fn compiler_adapter_retains_full_diagnostics_and_uniforms() {
-        struct TestCompiler;
-        impl Compiler for TestCompiler {
-            fn compile(&mut self, input: &CompileInput) -> crate::Result<Compiled> {
-                assert_eq!(input.code, "ab");
-                Ok(Compiled {
-                    diagnostics: vec![Diagnostic {
-                        message: "error ".repeat(100),
-                        line: Some(7),
-                        column: Some(2),
-                    }],
-                    uniform_definitions: json!([{"name":"uSpeed","future":1}]),
-                })
-            }
-        }
-        let mut c = Compilation::default();
-        let input = editor().compile().unwrap();
-        let reply = c.start(input.clone()).run(&mut TestCompiler);
-        assert!(c.receive(reply, &input));
-        assert!(c.result.as_ref().unwrap().diagnostics[0].message.len() > 90);
-        assert_eq!(c.result.unwrap().uniform_definitions[0]["future"], 1);
-    }
-    #[test]
-    fn compile_completion_cannot_cross_source_or_session() {
-        struct TestCompiler;
-        impl Compiler for TestCompiler {
-            fn compile(&mut self, _: &CompileInput) -> crate::Result<Compiled> {
-                Ok(Compiled {
-                    diagnostics: vec![],
-                    uniform_definitions: json!([]),
-                })
-            }
-        }
-        let mut c = Compilation::default();
-        let input = editor().compile().unwrap();
-        let old = c.start(input.clone());
-        let current = c.start(input.clone());
-        assert!(!c.receive(old.run(&mut TestCompiler), &input));
-        let mut changed = input;
-        changed.stamp.session += 1;
-        assert!(!c.receive(current.run(&mut TestCompiler), &changed));
-        assert!(c.result.is_none());
     }
     #[test]
     fn one_focus_keeps_one_gesture_across_debounce_flushes_until_blur() {
@@ -486,31 +334,11 @@ mod tests {
         assert!(e.can_retire());
     }
     #[test]
-    fn locked_input_is_read_only_and_any_other_key_disarms_escape() {
+    fn locked_input_is_read_only() {
         let mut e = editor();
         e.focus();
         e.locked = true;
         assert_eq!(e.input("lost".into(), 0), Err(Problem::Locked));
         assert_eq!(e.draft, "ab");
-        e.locked = false;
-        e.escape();
-        e.other_key();
-        assert_eq!(e.tab(0, 0, 1), Ok(Some(2)));
-        assert_eq!(e.draft, "  ab");
-    }
-    #[test]
-    fn compile_holds_previous_status_while_compiling_and_after_cancel() {
-        let mut c = Compilation {
-            result: Some(Compiled {
-                diagnostics: vec![],
-                uniform_definitions: json!([1, 2]),
-            }),
-            ..Compilation::default()
-        };
-        let input = editor().compile().unwrap();
-        c.start(input);
-        assert!(c.result.is_some());
-        assert!(c.cancel().is_some());
-        assert!(c.result.is_some());
     }
 }

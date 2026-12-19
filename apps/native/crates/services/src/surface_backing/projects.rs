@@ -51,17 +51,6 @@ impl Notes {
     pub fn draft(&self, session: &Session) -> Option<&NoteDraft> {
         self.drafts.get(session)
     }
-    pub fn detach(&mut self) {
-        self.current = None;
-    }
-    pub fn focus(&mut self, session: &Session, focused: bool) -> Result<()> {
-        let d = self.drafts.get_mut(session).ok_or_else(stale)?;
-        d.focused = focused;
-        if !focused && d.due.is_none() && d.inflight.is_none() && d.failure.is_none() {
-            d.text = d.published.clone();
-        }
-        Ok(())
-    }
     pub fn observe(&mut self, session: &Session, text: String) -> Result<()> {
         let d = self.drafts.get_mut(session).ok_or_else(stale)?;
         // Focused local text wins, rebased against the latest published value.

@@ -20,8 +20,6 @@ pub enum Problem {
     LastGroup,
     Name,
     IdCollision,
-    NonConsecutive,
-    FlatSpan,
 }
 #[derive(Debug, Clone)]
 pub struct Library {
@@ -203,15 +201,6 @@ impl Library {
             return Err(Problem::MissingTarget);
         }
         self.change(raw)
-    }
-    pub fn active(&self) -> &str {
-        let groups = self.raw["groups"].as_array().unwrap();
-        groups
-            .iter()
-            .find(|g| g["id"] == self.raw["active"])
-            .unwrap_or(&groups[0])["id"]
-            .as_str()
-            .unwrap()
     }
     pub fn move_preset(
         &self,
@@ -446,15 +435,14 @@ mod tests {
     fn removing_active_group_falls_back_and_last_group_cannot_be_removed() {
         let l = Library::read(raw()).unwrap();
         let next = Library::read(l.remove("g").unwrap().preview().clone()).unwrap();
-        assert_eq!(next.active(), "other");
+        assert_eq!(next.source()["active"], "other");
         assert!(matches!(next.remove("other"), Err(Problem::LastGroup)));
     }
     #[test]
-    fn fallback_active_is_projection_only_and_rename_preserves_extras() {
+    fn rename_preserves_extras() {
         let mut input = raw();
         input["active"] = json!("missing");
         let l = Library::read(input).unwrap();
-        assert_eq!(l.active(), "g");
         assert_eq!(l.source()["active"], "missing");
         let change = l.rename("p", "New").unwrap();
         assert_eq!(

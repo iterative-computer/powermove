@@ -1,6 +1,4 @@
 //! S097. Tag: mixer/{strips,edits,levels,level-control}.ts, MixerPanel.svelte.
-#[cfg(test)]
-use super::{Session, Ticket, stale, ticket};
 use super::invalid;
 use crate::Result;
 use serde_json::{Value, json};
@@ -217,35 +215,6 @@ pub fn mute_command(strip: &Strip, time: f64) -> Result<Value> {
     } else {
         json!({"type":"set_content","target":strip.id,"patch":{"audioMuted":!strip.muted},"overrideLock":true})
     })
-}
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct LevelGesture {
-    pub ticket: Ticket,
-    pub session: Session,
-    pub revision: u64,
-    pub at: f64,
-    pub strip: Option<Strip>,
-}
-#[cfg(test)]
-impl LevelGesture {
-    pub fn new(session: Session, revision: u64, at: f64, strip: Option<Strip>) -> Result<Self> {
-        level_command(strip.as_ref(), 1., at)?;
-        Ok(Self {
-            ticket: ticket(),
-            session,
-            revision,
-            at,
-            strip,
-        })
-    }
-    /// `at` and target are captured once; playback/selection cannot smear a drag.
-    pub fn command(&self, session: &Session, gain: f64) -> Result<Value> {
-        if session != &self.session {
-            return Err(stale());
-        }
-        level_command(self.strip.as_ref(), gain, self.at)
-    }
 }
 #[derive(Default)]
 pub struct Listening {

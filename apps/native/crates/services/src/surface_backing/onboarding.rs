@@ -1,6 +1,6 @@
 //! S107–S110. Source: main/onboarding, onboarding/welcome, workspace-import.
-use super::{Ticket, invalid, stale, ticket, unavailable};
-use crate::{Result, ServiceErrorCode};
+use super::{Ticket, invalid, ticket, unavailable};
+use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -95,11 +95,6 @@ pub struct Begin {
     pub ticket: Ticket,
     pub choice: Choice,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Completion {
-    pub warnings: Vec<ServiceErrorCode>,
-    pub marker_written: bool,
-}
 pub struct Onboarding {
     pub step: Step,
     pub first_run_pending: bool,
@@ -160,30 +155,5 @@ impl Onboarding {
         self.active = Some(request.clone());
         self.step = Step::Starting;
         Ok(request)
-    }
-    pub fn settle(&mut self, request: &Begin, result: Result<Completion>) -> Result<Completion> {
-        if self.active.as_ref() != Some(request) {
-            return Err(stale());
-        }
-        self.active = None;
-        match result {
-            Ok(done) => {
-                self.first_run_pending = false;
-                self.step = Step::Complete;
-                Ok(done)
-            }
-            Err(e) => {
-                self.step = Step::Workspace;
-                Err(e)
-            }
-        }
-    }
-    /// Replay never discards or cancels a started import/download behind the worker.
-    pub fn replay(&mut self) -> Result<()> {
-        if self.active.is_some() {
-            return Err(unavailable("onboarding work still running"));
-        }
-        self.step = Step::Animation;
-        Ok(())
     }
 }

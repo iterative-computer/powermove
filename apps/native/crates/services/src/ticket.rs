@@ -36,9 +36,6 @@ impl Flight {
         self.0 = None;
         true
     }
-    pub fn cancel(&mut self) -> Option<Ticket> {
-        self.0.take()
-    }
 }
 
 #[cfg(test)]
@@ -61,7 +58,5 @@ mod tests {
         let mut next = Flight::default();
         assert_ne!(next.start(), second);
         assert!(!next.accepts(second));
-        let cancelled = next.cancel().unwrap();
-        assert!(!next.finish(cancelled));
     }
 }
