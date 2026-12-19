@@ -404,6 +404,7 @@ fn video_facts(
                     4 => "BT.2446 Method A",
                     5 => "BT.2446 Method C",
                     7 => "Apple Log to Rec.709",
+                    8 => "Reference",
                     _ => "Perceptual",
                 },
                 t.peak_nits

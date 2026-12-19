@@ -274,11 +274,7 @@ pub fn surface(
         "Tone Mapping",
         &choices,
         chosen.tone_mapping.and_then(|i| names.get(i as usize)),
-        tone_read.map(|t| {
-            let method = pm_media::interpret::default_tone_mapping(t.transfer)
-                .unwrap_or(pm_media::interpret::DEFAULT_TONE_MAPPING);
-            (&names[method as usize], &automatic)
-        }),
+        tone_read.map(|t| (&names[t.automatic as usize], &automatic)),
     );
     tone.enabled = video && reading.is_some_and(|r| r.tone_map.is_some());
     // Time and shape: the file's reading, and what is chosen here.

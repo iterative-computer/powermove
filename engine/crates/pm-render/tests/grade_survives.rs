@@ -119,23 +119,20 @@ fn a_neutral_colour_effect_keeps_light_above_white_and_colours_outside_rec709() 
 #[test]
 fn an_effect_saved_before_the_fix_clips_as_it_did() {
     let mut renderer = Renderer::headless().unwrap();
-    for (id, neutral, clipped) in [
-        ("color", json!({}), [2.5, 0.5, 0.0]),
-        ("channelMixer", json!({}), [1.0, 0.5, 0.0]),
-        ("sharpen", json!({"amount":0}), [2.5, 0.5, 0.0]),
-        ("grain", json!({"amount":0}), [2.5, 0.5, 0.0]),
+    for (id, revision, neutral, clipped) in [
+        ("color", 1, json!({}), [2.5, 0.5, 0.0]),
+        ("channelMixer", 1, json!({}), [1.0, 0.5, 0.0]),
+        ("sharpen", 1, json!({"amount":0}), [2.5, 0.5, 0.0]),
+        ("grain", 1, json!({"amount":0}), [2.5, 0.5, 0.0]),
         // Main's Levels started with both clip switches on.
-        ("levels", json!({}), [1.0, 0.5, 0.0]),
-        ("levelsIndividual", json!({}), [1.0, 0.5, 0.0]),
+        ("levels", 2, json!({}), [1.0, 0.5, 0.0]),
+        ("levelsIndividual", 1, json!({}), [1.0, 0.5, 0.0]),
     ] {
-        let version = pm_fx_defs::catalog::main_catalog().current(id).unwrap();
-        let before =
-            pm_fx_defs::catalog::effect_version(version.metadata.get("version")).unwrap() - 1;
-        let out = pixel(&mut renderer, &graded(id, Some(before), neutral, WIDE));
+        let out = pixel(&mut renderer, &graded(id, Some(revision), neutral, WIDE));
         for c in 0..3 {
             assert!(
                 (out[c] - clipped[c]).abs() < 1e-5,
-                "{id} revision {before}: {out:?}"
+                "{id} revision {revision}: {out:?}"
             );
         }
     }

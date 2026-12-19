@@ -12,6 +12,8 @@ use std::time::Duration;
 
 use pm_media::frame::PlaneFormat;
 use pm_media::image::icc::IccClass;
+use pm_media::interpret::{Interpretation, interpret_still};
+use pm_media::probe::color::{SEQUENCE_FRAMES_TAG, SequenceFrames};
 use pm_protocol::color::{AlphaMode, Primaries, Transfer, may_unpremultiply};
 use serde_json::Value;
 use tempfile::{NamedTempFile, TempDir};
@@ -299,15 +301,14 @@ fn direct_color(
 }
 
 /// What a sequence's frames are: size, depth, alpha, the movie's colour,
-/// and the HDR signal every frame holds (PQ or HLG; `None` when any frame
-/// is not one), which the movie names so it draws as its frames do.
+/// and what the movie says it holds of them, so it draws as they do.
 struct FrameFacts {
     width: u32,
     height: u32,
     depth: u8,
     alpha: bool,
     color: SequenceColor,
-    hdr: Option<Transfer>,
+    frames: SequenceFrames,
 }
 
 fn frame_facts(manifest: &SequenceManifest, control: &GenerationControl<'_>) -> Result<FrameFacts> {
@@ -318,8 +319,8 @@ fn frame_facts(manifest: &SequenceManifest, control: &GenerationControl<'_>) -> 
     let mut color = None;
     let mut normalize = false;
     let mut extension = None;
-    let mut hdr = None;
-    for (index, frame) in manifest.frames.iter().enumerate() {
+    let mut light = None;
+    for frame in &manifest.frames {
         wait_for_idle(control)?;
         let still = pm_media::image::read(&frame.path, &pool)
             .map_err(|e| ProxyError::InvalidMedia(format!("sequence image: {e}")))?;
@@ -335,17 +336,17 @@ fn frame_facts(manifest: &SequenceManifest, control: &GenerationControl<'_>) -> 
         facts = Some(size);
         depth = depth.max(still.bit_depth);
         alpha |= still.color.alpha != AlphaMode::Opaque;
-        let signal = cicp_color(&still.color)?.map_or(still.color.transfer, |(_, t)| t);
-        let signal = (still.color.gamma.is_none()
-            && matches!(signal, Transfer::Pq | Transfer::Hlg))
-        .then_some(signal);
-        // Every frame an HDR signal (PQ wins a mix of PQ and HLG: the
-        // carrier is PQ, and both tone map from their 1,000 cd/m² peak).
-        hdr = match (index, hdr, signal) {
-            (0, _, s) => s,
-            (_, Some(Transfer::Hlg), Some(s)) => Some(s),
-            (_, h, Some(_)) => h,
-            (_, _, None) => None,
+        // What the renderer tone maps the frame from.
+        let tone = interpret_still(&still.color, still.float, &Interpretation::default())
+            .reading
+            .tone_map;
+        let frame_light = tone.map_or(SequenceFrames::Light, |t| SequenceFrames::Hdr {
+            signal: t.transfer,
+            peak_nits: t.peak_nits,
+        });
+        light = match light {
+            Some(previous) if previous != frame_light => Some(SequenceFrames::Varied),
+            _ => Some(frame_light),
         };
         let frame_color = direct_color(&still, &frame.path)?;
         if let Some(frame_color) = frame_color {
@@ -374,7 +375,10 @@ fn frame_facts(manifest: &SequenceManifest, control: &GenerationControl<'_>) -> 
         depth,
         alpha,
         color,
-        hdr: hdr.filter(|_| color == SequenceColor::Bt2020Pq),
+        frames: match color {
+            SequenceColor::Bt2020Pq => light.expect("manifest contains frames"),
+            _ => SequenceFrames::Codes,
+        },
     })
 }
 
@@ -676,7 +680,7 @@ fn transcode(
     manifest: &SequenceManifest,
     recipe: &ProxyRecipe,
     color: SequenceColor,
-    hdr: Option<Transfer>,
+    frames: SequenceFrames,
     destination: &Path,
     staged: &TempDir,
     disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
@@ -720,8 +724,8 @@ fn transcode(
     let rate = format!("{}/{}", manifest.rate.num, manifest.rate.den);
     let (primaries, transfer, matrix) = color.tags();
     let scale = format!(
-        "scale={}:{}:flags=lanczos:in_range=full:out_range=tv:out_color_matrix={matrix},setparams=field_mode=prog:range=tv:color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}",
-        recipe.width, recipe.height,
+        "{},setparams=field_mode=prog:range=tv:color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}",
+        crate::scale::filter(recipe, &crate::scale::Codes::Rgb { matrix }),
     );
     let mut command = Command::new(request.ffmpeg);
     command.args([
@@ -745,11 +749,11 @@ fn transcode(
         "-enc_time_base",
         "demux",
         "-pix_fmt",
+        crate::scale::encoder_format(recipe),
     ]);
     match recipe.codec() {
         "prores_4444" => {
             command.args([
-                "ayuv64le",
                 "-c:v",
                 "prores_videotoolbox",
                 "-allow_sw",
@@ -760,7 +764,6 @@ fn transcode(
         }
         "prores_proxy" => {
             command.args([
-                "p216le",
                 "-c:v",
                 "prores_videotoolbox",
                 "-allow_sw",
@@ -771,7 +774,6 @@ fn transcode(
         }
         "prores_lt" => {
             command.args([
-                "p216le",
                 "-c:v",
                 "prores_videotoolbox",
                 "-allow_sw",
@@ -782,7 +784,6 @@ fn transcode(
         }
         "prores_hq" => {
             command.args([
-                "p216le",
                 "-c:v",
                 "prores_videotoolbox",
                 "-allow_sw",
@@ -793,7 +794,6 @@ fn transcode(
         }
         "hevc_10" => {
             command.args([
-                "p010le",
                 "-c:v",
                 "hevc_videotoolbox",
                 "-allow_sw",
@@ -822,12 +822,9 @@ fn transcode(
         "-video_track_timescale",
     ]);
     command.arg(manifest.rate.num.to_string());
-    if let Some(signal) = hdr {
-        let name = if signal == Transfer::Hlg { "hlg" } else { "pq" };
-        command
-            .arg("-metadata")
-            .arg(format!("{}={name}", pm_media::probe::color::HDR_FRAMES_TAG));
-    }
+    command
+        .arg("-metadata")
+        .arg(format!("{SEQUENCE_FRAMES_TAG}={}", frames.tag()));
     command.args(["-movflags", "+use_metadata_tags+write_colr", "-f", "mov"]);
     command.arg(destination);
     crate::generate::run_encoder(
@@ -951,7 +948,7 @@ pub(crate) fn generate_sequence(
         depth,
         alpha,
         color,
-        hdr,
+        frames,
     } = frame_facts(&manifest, &request.control)?;
     let recipe = ProxyRecipe {
         sequence: Some(crate::store::SEQUENCE_PIPELINE),
@@ -982,7 +979,7 @@ pub(crate) fn generate_sequence(
         &manifest,
         &recipe,
         color,
-        hdr,
+        frames,
         destination.path(),
         &staged,
         disk_space,

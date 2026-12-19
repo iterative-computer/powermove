@@ -481,7 +481,7 @@ impl Curve {
 /// layer first drawn at a frame reads a few keys of tracks thousands of
 /// keys long, and every answer stays exact: the search compares the same
 /// times, and each curve is the one adopting the whole track made.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TemporalTrack {
     keys: Arc<Vec<Node>>,
     /// The first and last keys' times and values (the answers outside the keys).
@@ -490,22 +490,6 @@ pub struct TemporalTrack {
     /// read their times without a member search.
     time_at: (usize, Option<usize>),
     curves: Box<[OnceLock<Curve>]>,
-    /// Last matched segment index for O(1) monotonic sequential playback.
-    last_seg: std::sync::atomic::AtomicUsize,
-}
-
-impl Clone for TemporalTrack {
-    fn clone(&self) -> Self {
-        Self {
-            keys: self.keys.clone(),
-            ends: self.ends,
-            time_at: self.time_at,
-            curves: self.curves.clone(),
-            last_seg: std::sync::atomic::AtomicUsize::new(
-                self.last_seg.load(std::sync::atomic::Ordering::Relaxed),
-            ),
-        }
-    }
 }
 
 impl TemporalTrack {
@@ -528,7 +512,6 @@ impl TemporalTrack {
             ends,
             time_at,
             curves,
-            last_seg: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -552,24 +535,6 @@ impl TemporalTrack {
         if time >= last_time {
             return Err(last);
         }
-        // O(1) hint for monotonic playback & linear scrubbing (current or next segment).
-        if n > 2 {
-            let hint = self.last_seg.load(std::sync::atomic::Ordering::Relaxed);
-            if hint + 1 < n {
-                let t0 = key_time(&self.keys[hint], self.time_at);
-                if t0 <= time {
-                    let t1 = key_time(&self.keys[hint + 1], self.time_at);
-                    if time < t1 {
-                        return Ok(hint);
-                    }
-                    if hint + 2 < n && time < key_time(&self.keys[hint + 2], self.time_at) {
-                        self.last_seg
-                            .store(hint + 1, std::sync::atomic::Ordering::Relaxed);
-                        return Ok(hint + 1);
-                    }
-                }
-            }
-        }
         let mut lo = 0usize;
         let mut hi = n - 1;
         while hi - lo > 1 {
@@ -580,8 +545,6 @@ impl TemporalTrack {
                 hi = m;
             }
         }
-        self.last_seg
-            .store(lo, std::sync::atomic::Ordering::Relaxed);
         Ok(lo)
     }
 

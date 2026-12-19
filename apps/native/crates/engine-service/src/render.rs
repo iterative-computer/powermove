@@ -554,6 +554,21 @@ enum Presenter {
     Headless(u64),
 }
 
+/// How one viewer looks at its scene: what of a picture, beside its frame,
+/// is its viewer's. The viewers share one engine, so every picture it is
+/// asked for comes with its own viewer's, the settled ones too.
+#[derive(Clone)]
+pub(crate) struct Look {
+    pub doc_id: u64,
+    pub studio_preview: crate::studio::Preview,
+    pub studio_view: crate::studio::ViewCamera,
+    pub camera_motion: bool,
+    pub focus_group: Option<String>,
+    pub point_edit_layer: Option<String>,
+    pub mastering: crate::color::Mastering,
+    pub resources: Arc<crate::resources::ResourceSnapshot>,
+}
+
 struct CachedFrame {
     key: crate::policy::CacheKey,
     composition: String,
@@ -1895,13 +1910,21 @@ impl Engine {
         }
         self.resources = resources;
     }
+    /// The next pictures are this viewer's.
+    pub(crate) fn look(&mut self, look: &Look) {
+        self.studio_preview = look.studio_preview;
+        self.studio_view = look.studio_view.clone();
+        self.camera_motion = look.camera_motion;
+        self.focus_group = look.focus_group.clone();
+        self.point_edit_layer = look.point_edit_layer.clone();
+        self.mastering = look.mastering;
+        self.set_resources(look.resources.clone());
+        self.use_compat_document(look.doc_id);
+    }
     /// Each viewer supplies its tier before rendering on this shared worker.
     /// Frame cache identities include the tier, independently for each view.
     pub fn studio_preview(&mut self, preview: crate::studio::Preview) {
         self.studio_preview = preview;
-    }
-    pub(crate) fn camera_motion(&mut self, moving: bool) {
-        self.camera_motion = moving;
     }
     fn frame_sampling(&self, _scene: &Scene, spec: &FrameSpec) -> pm_render::sampling::Sampling {
         if !spec.exact && (self.camera_motion || spec.moment == Moment::Scrub) {
@@ -1912,12 +1935,6 @@ impl Engine {
     }
     pub fn studio_camera(&mut self, camera: crate::studio::ViewCamera) {
         self.studio_view = camera;
-    }
-    pub fn focus_group(&mut self, group: Option<String>) {
-        self.focus_group = group;
-    }
-    pub fn point_edit_layer(&mut self, layer: Option<String>) {
-        self.point_edit_layer = layer;
     }
     #[cfg(feature = "kernel")]
     pub(crate) fn start_export_calibration(
@@ -6708,7 +6725,7 @@ mod layer_drag_profile {
                     .into(),
                 );
             };
-            engine.camera_motion(true);
+            engine.camera_motion = true;
             move_camera(&mut engine, 0);
             draw(&mut engine, spec, false);
             let samples: Vec<_> = (1..=20)
@@ -6723,7 +6740,7 @@ mod layer_drag_profile {
                 &samples,
             );
 
-            engine.camera_motion(false);
+            engine.camera_motion = false;
             let settled = FrameSpec {
                 settled: true,
                 ..spec
@@ -6938,12 +6955,12 @@ mod layer_drag_profile {
             )
         };
         assert!(spec.final_picture(&scene));
-        engine.camera_motion(true);
+        engine.camera_motion = true;
         assert_eq!(
             engine.frame_sampling(&scene, &spec),
             pm_render::sampling::Sampling::Playback
         );
-        engine.camera_motion(false);
+        engine.camera_motion = false;
         assert_eq!(
             engine.frame_sampling(&scene, &spec),
             pm_render::sampling::Sampling::Final

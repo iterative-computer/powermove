@@ -440,9 +440,8 @@ fn probe_with_input_fingerprint(
                 == 1;
             let (mut p, idx) =
                 video_probe(path, &input, v, &container, single_video, &fmt_meta)?;
-            // Only a PQ movie can be a sequence's HDR carrier.
-            p.color.hdr_frames = color::hdr_frames(&fmt_meta)
-                .filter(|_| p.color.interpreted.transfer == pm_protocol::color::Transfer::Pq);
+            p.color.sequence_frames =
+                color::SequenceFrames::of(&fmt_meta, p.color.interpreted.transfer);
             (Some(p), Some(idx))
         }
         None => (None, None),

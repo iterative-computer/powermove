@@ -8,6 +8,7 @@
 mod generate;
 mod manifest;
 #[cfg(feature = "generation")]
+mod scale;
 mod sequence;
 mod store;
 

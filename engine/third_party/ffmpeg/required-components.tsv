@@ -172,7 +172,7 @@ filter	split	present	gen.sh animated.gif
 filter	palettegen	present	gen.sh animated.gif
 filter	paletteuse	present	gen.sh animated.gif
 filter	pan	present	gen.sh audio fixtures
-filter	zscale	present	SDR color reference, FFmpeg plus zimg (plan sections 2 and 25)
+filter	zscale	present	pm-proxy scale.rs (every proxy); SDR color reference, FFmpeg plus zimg (plan sections 2 and 25)
 filter	bwdif	present	software deinterlace reference (plan section 13)
 
 # ── Hardware acceleration ────────────────────────────────────────────────────

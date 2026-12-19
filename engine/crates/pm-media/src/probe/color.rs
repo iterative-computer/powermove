@@ -201,26 +201,72 @@ pub struct ColorInfo {
     /// Size of an embedded ICC profile and its BLAKE3 hash.
     pub icc: Option<IccProfile>,
     pub hdr: Option<HdrFormat>,
-    /// An image sequence's proxy or optimized movie (pm-proxy's BT.2020 PQ
-    /// carrier) whose every frame holds this HDR signal ([`HDR_FRAMES_TAG`]):
-    /// it is tone mapped as its frames are.
-    pub hdr_frames: Option<Transfer>,
+    /// What an image sequence's proxy or optimized movie holds of its frames
+    /// ([`SEQUENCE_FRAMES_TAG`]); `None` for any other movie.
+    pub sequence_frames: Option<SequenceFrames>,
 }
 
-/// The container tag pm-proxy writes on a sequence's PQ carrier when every
-/// frame is an HDR signal: `pq` or `hlg`.
-pub const HDR_FRAMES_TAG: &str = "com.powermove.hdr-frames";
+/// What the movie pm-proxy makes of an image sequence holds of its frames,
+/// so it is drawn as they are drawn. A movie has one colour reading; frames
+/// that need more than [`SequenceFrames::Codes`] are converted to BT.2020
+/// light in PQ (a "carrier").
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SequenceFrames {
+    /// The frames' own code values: every interpretation of the frames
+    /// applies to the movie.
+    Codes,
+    /// A carrier of SDR or scene-linear frames: drawn as light, never tone
+    /// mapped.
+    Light,
+    /// A carrier of frames that all hold this HDR signal (PQ or HLG), tone
+    /// mapped from this peak in cd/m².
+    Hdr { signal: Transfer, peak_nits: f64 },
+    /// A carrier of frames that are not all tone mapped alike (HDR among
+    /// SDR, two signals, or two peaks): no one reading draws them.
+    Varied,
+}
 
-/// The HDR signal a container's [`HDR_FRAMES_TAG`] names.
-pub fn hdr_frames(metadata: &[(String, String)]) -> Option<Transfer> {
-    metadata
-        .iter()
-        .find(|(k, _)| k == HDR_FRAMES_TAG)
-        .and_then(|(_, v)| match v.as_str() {
-            "pq" => Some(Transfer::Pq),
-            "hlg" => Some(Transfer::Hlg),
-            _ => None,
-        })
+/// The container tag that carries [`SequenceFrames`].
+pub const SEQUENCE_FRAMES_TAG: &str = "com.powermove.sequence-frames";
+
+impl SequenceFrames {
+    /// The tag's value: `codes`, `light`, `varied`, or the signal and its
+    /// peak (`pq 1624`).
+    pub fn tag(self) -> String {
+        match self {
+            Self::Codes => "codes".into(),
+            Self::Light => "light".into(),
+            Self::Hdr { signal, peak_nits } => {
+                let name = if signal == Transfer::Hlg { "hlg" } else { "pq" };
+                format!("{name} {peak_nits}")
+            }
+            Self::Varied => "varied".into(),
+        }
+    }
+
+    /// The tag's meaning in a container's metadata, for a movie read with
+    /// `transfer`: only a PQ movie is a carrier.
+    pub fn of(metadata: &[(String, String)], transfer: Transfer) -> Option<Self> {
+        let (_, value) = metadata.iter().find(|(k, _)| k == SEQUENCE_FRAMES_TAG)?;
+        let frames = match value.split_once(' ') {
+            None => match value.as_str() {
+                "codes" => return Some(Self::Codes),
+                "light" => Self::Light,
+                "varied" => Self::Varied,
+                _ => return None,
+            },
+            Some((signal, peak)) => Self::Hdr {
+                signal: match signal {
+                    "pq" => Transfer::Pq,
+                    "hlg" => Transfer::Hlg,
+                    _ => return None,
+                },
+                peak_nits: peak.parse().ok().filter(|p: &f64| p.is_finite() && *p > 0.0)?,
+            },
+        };
+        (transfer == Transfer::Pq).then_some(frames)
+    }
 }
 
 /// The origin of each value of [`ColorInfo::interpreted`].
@@ -569,7 +615,7 @@ pub(crate) fn interpret_with_camera_log(
             data: d.clone(),
         }),
         hdr,
-        hdr_frames: None,
+        sequence_frames: None,
     }
 }
 

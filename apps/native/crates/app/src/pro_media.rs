@@ -821,21 +821,23 @@ fn load(profile: &Path, objects: &Path) -> Index {
 /// load) are never touched. Checked once per content per run; runs on the
 /// file worker. Version 5 also retires VP8/VP9 alpha renditions whose
 /// generator discarded the Matroska alpha stream, and portrait renditions
-/// fitted into the former landscape HD box.
+/// fitted into the former landscape HD box. Version 6 retires what FFmpeg's
+/// default scaler got wrong: R′G′B′ and full-range codes, alpha, and
+/// interlaced frames.
 fn earlier_recipe(inner: &Inner, content: &str, original: &Path) -> Vec<Rendition> {
-    let stale = |state: &State| -> Vec<Rendition> {
+    let stale = |state: &State| -> Vec<(Rendition, u32)> {
         let Some(record) = state.index.contents.get(content) else {
             return vec![];
         };
         [Rendition::Proxy, Rendition::Optimized]
             .into_iter()
-            .filter(|kind| {
-                record.get(*kind).is_some_and(|f| {
-                    !f.attached
-                        && f.sequence == 0
-                        && !content.starts_with("seq:")
-                        && f.recipe < pm_proxy::ProxyRecipe::VERSION
-                })
+            .filter_map(|kind| {
+                let f = record.get(kind)?;
+                (!f.attached
+                    && f.sequence == 0
+                    && !content.starts_with("seq:")
+                    && f.recipe < pm_proxy::ProxyRecipe::VERSION)
+                    .then_some((kind, f.recipe))
             })
             .collect()
     };
@@ -845,19 +847,27 @@ fn earlier_recipe(inner: &Inner, content: &str, original: &Path) -> Vec<Renditio
             return vec![];
         }
     }
-    let affected = pm_media::probe::probe(original)
+    let Some(v) = pm_media::probe::probe(original)
         .ok()
         .and_then(|p| p.probe.video)
-        .is_some_and(|v| {
-            v.codec.is_rgb()
-                || (v.alpha.is_some() && matches!(v.codec.codec.as_str(), "vp8" | "vp9"))
-                || (v.height > v.width && v.height > 1080)
-        });
-    if !affected {
+    else {
         return vec![];
-    }
+    };
+    use pm_media::probe::FieldOrder;
+    let scaled_wrong = v.codec.is_rgb()
+        || v.alpha.is_some()
+        || v.color.interpreted.range == pm_protocol::color::Range::Full
+        || matches!(
+            v.fields.order,
+            FieldOrder::TopFirst | FieldOrder::BottomFirst
+        );
+    let portrait = v.height > v.width && v.height > 1080;
     let mut state = inner.state.lock().unwrap();
-    let kinds = stale(&state);
+    let kinds: Vec<Rendition> = stale(&state)
+        .into_iter()
+        .filter(|(_, recipe)| scaled_wrong || (portrait && *recipe < 5))
+        .map(|(kind, _)| kind)
+        .collect();
     for kind in &kinds {
         state.index.take(content, *kind);
     }
