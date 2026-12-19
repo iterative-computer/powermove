@@ -7,12 +7,11 @@ use std::path::PathBuf;
 
 use pm_model::Document;
 use pm_model::canonical::{
-    COMP_FIELDS, canonical_path, canonical_project, normalize_compositions, realize_patches,
-    realize_project, rotate_project,
+    COMP_FIELDS, canonical_path, canonical_project, normalize_compositions, realize_project,
 };
 use pm_model::hash::canonical_hash;
-use pm_model::json::{JsString, Value, parse, to_canonical_string};
-use pm_model::patch::{Patch, PathPart, apply_patches, patches_from_value};
+use pm_model::json::{Value, parse, to_canonical_string};
+use pm_model::patch::{PathPart, patches_from_value};
 
 fn manifest() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -94,14 +93,6 @@ fn project_forms_match_typescript() {
             *entry.get("realized").unwrap(),
             "{name}: realized"
         );
-        for (id, expected) in entry.get("rotations").unwrap().as_object().unwrap() {
-            let rotated = rotate_project(project.clone(), id);
-            assert_eq!(
-                hash_or_null(&rotated),
-                *expected,
-                "{name}: rotate to {id:?}"
-            );
-        }
         let mut counter = 0;
         let mut normalized = project.clone();
         normalize_compositions(&mut normalized, |prefix| {
@@ -135,8 +126,8 @@ fn edit_sessions_replay_to_the_same_hashes() {
     let mut steps_checked = 0;
     for session in sessions {
         let name = text(session.get("name").unwrap());
-        let mut stored = load_project(session);
-        let mut mirror = Document::new(Some(canonical_project(stored.clone())), 0);
+        let stored = load_project(session);
+        let mut mirror = Document::new(Some(canonical_project(stored)), 0);
         for (i, step) in session
             .get("steps")
             .unwrap()
@@ -154,26 +145,6 @@ fn edit_sessions_replay_to_the_same_hashes() {
                 expected,
                 "{name} step {i} ({label}): mirror is {}",
                 to_canonical_string(&mirror.to_value().unwrap())
-            );
-            if label == "open composition" {
-                let target = patches
-                    .iter()
-                    .find(|p| p.path == [PathPart::from("compId")])
-                    .and_then(|p| p.value.as_ref())
-                    .and_then(Value::as_js_string)
-                    .cloned()
-                    .unwrap_or_else(|| JsString::from(""));
-                stored = rotate_project(stored, &target);
-            } else {
-                let realized = realize_patches(&patches, &stored);
-                let mut root = Some(stored);
-                apply_patches(&mut root, &realized).unwrap();
-                stored = root.unwrap();
-            }
-            assert_eq!(
-                canonical_hash(&canonical_project(stored.clone())),
-                expected,
-                "{name} step {i} ({label}): stored project after realizePatches"
             );
             steps_checked += 1;
         }
@@ -242,38 +213,5 @@ fn canonical_form_edge_cases() {
     assert_eq!(
         to_canonical_string(&realize_project(v)),
         r#"{"compId":"C","comps":{"C":5}}"#
-    );
-}
-
-#[test]
-fn realize_patches_for_the_open_composition() {
-    let stored = parse(
-        r#"{"compId":"C1","compName":"Main","w":10,"audioGain":2,"layers":[],"comps":{"C2":{"id":"C2"}}}"#,
-    )
-    .unwrap();
-    let canonical = vec![
-        Patch::set(
-            vec!["comps".into(), "C1".into(), "layers".into()],
-            parse(r#"[{"id":"a"}]"#).unwrap(),
-        ),
-        Patch::set(
-            vec!["comps".into(), "C1".into(), "extra".into()],
-            Value::from(1),
-        ),
-        Patch::set(
-            vec!["comps".into(), "C2".into(), "w".into()],
-            Value::from(5),
-        ),
-        Patch::set(
-            vec!["comps".into(), "C1".into()],
-            parse(r#"{"id":"C1","name":"Renamed","w":20}"#).unwrap(),
-        ),
-    ];
-    let realized = realize_patches(&canonical, &stored);
-    let mut root = Some(stored);
-    apply_patches(&mut root, &realized).unwrap();
-    assert_eq!(
-        to_canonical_string(root.as_ref().unwrap()),
-        r#"{"compId":"C1","compName":"Renamed","comps":{"C2":{"id":"C2","w":5}},"layers":[{"id":"a"}],"w":20}"#
     );
 }

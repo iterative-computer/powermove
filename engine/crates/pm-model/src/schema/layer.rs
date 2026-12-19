@@ -121,24 +121,6 @@ pub enum Prop<T> {
     Animated(Channel),
 }
 
-impl<T> Prop<T> {
-    /// The constant, when the property is not a channel.
-    pub fn as_static(&self) -> Option<&T> {
-        match self {
-            Prop::Static(v) => Some(v),
-            Prop::Animated(_) => None,
-        }
-    }
-
-    /// The channel, when the property is animated.
-    pub fn as_channel(&self) -> Option<&Channel> {
-        match self {
-            Prop::Static(_) => None,
-            Prop::Animated(c) => Some(c),
-        }
-    }
-}
-
 impl<T: Codec> Codec for Prop<T> {
     fn decode(value: Value) -> Result<Self, Value> {
         match value {

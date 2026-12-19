@@ -3,10 +3,17 @@
 //! running apps/desktop/src/shared/patch-ids.ts and patch-binary.ts under bun).
 
 use pm_model::Document;
-use pm_model::binary::{decode, encode, is_canonical};
+use pm_model::binary::{decode, encode};
 use pm_model::json::{self, Value, parse};
 use pm_model::ops::{Op, apply_ops, diff_ops, ops_from_value};
 use pm_model::patch::{PatchErrorKind, apply_patches, diff_patches};
+
+fn is_canonical(bytes: &[u8]) -> bool {
+    decode(bytes)
+        .ok()
+        .and_then(|ops| encode(&ops).ok())
+        .is_some_and(|again| again == bytes)
+}
 
 fn vectors() -> Value {
     parse(include_str!("vectors/patch-binary-vectors.json")).expect("vector file parses")
