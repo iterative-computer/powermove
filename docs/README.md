@@ -53,7 +53,7 @@ these docs are relative to the repository root unless they are links.
 - Powermove 1 compatibility: [compatibility realm](native/compat-realm.md),
   [WebKit host](native/compat-host.md), [remote DOM](native/remote-dom.md),
   [V8 runtime](native/runtime-v8.md), [recorder canvas](native/recorder.md),
-  [themes](native/themes.md) and the [theme inventory](native/t1-themes.md);
+  [themes](native/themes.md);
   [extension compatibility in the engine](engine/extensions-compat.md).
 - Panels models: [agent](native/panels/agentpanel.md),
   [inspector](native/panels/inspector.md), [media](native/panels/media.md),

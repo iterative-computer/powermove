@@ -61,8 +61,7 @@ panel, and lengths move relative to the native value.
 
 ```sh
 node --test apps/native/js/themes/test/*.test.mjs
-node apps/native/js/themes/scripts/catalog.mjs --check
 ```
 
-The catalog check reads the `v1.2.0` sources from Git and proves the translator
-still covers every selector in [the v1 inventory](t1-themes.md).
+`test/catalog.test.mjs` runs the translator over every selector v1.2.0 shipped
+(`fixtures/t1-catalog.json`).

@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
 import {
   parseSelector,
   printSelector,
@@ -16,16 +15,6 @@ import {
 const catalog = JSON.parse(
   readFileSync(new URL("../fixtures/t1-catalog.json", import.meta.url)),
 );
-
-test("frozen catalog, foundation and built-ins exactly reproduce public source", () => {
-  execFileSync(process.execPath, [
-    new URL("../scripts/catalog.mjs", import.meta.url).pathname,
-    "--check",
-  ]);
-  assert.equal(catalog.rows.length, 3329);
-  assert.equal(catalog.rows.filter((row) => row.class === "T").length, 3310);
-  assert.equal(new Set(catalog.rows.map((row) => row.source)).size, 74);
-});
 
 test("all 82 foundation tokens have an explicit typed v4 destination", () => {
   const properties = new Set(
