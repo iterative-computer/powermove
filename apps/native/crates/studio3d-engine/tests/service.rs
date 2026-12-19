@@ -188,17 +188,6 @@ fn provider_ids_layers_progress_and_resource_invalidation() {
     }
     assert_eq!(service.blas_builds(), builds, "Fast must not build a tracing BVH");
 }
-trait ErrorText {
-    fn unwrap_err_text(self) -> String;
-}
-impl<T> ErrorText for Result<T, String> {
-    fn unwrap_err_text(self) -> String {
-        match self {
-            Err(e) => e,
-            Ok(_) => panic!("expected an explicit failure"),
-        }
-    }
-}
 
 #[test]
 fn unsupported_or_zero_sample_final_never_claims_success() {
@@ -1435,6 +1424,45 @@ fn quality_playback_reuses_static_intervals_and_invalidates_on_motion_or_edits()
     let edited = service.render(&source, req(6), Tier::QualityPlayback).unwrap();
     assert!(edited.timings.pipeline.trace_ms > 0.0, "edit during hold must re-trace");
     assert_ne!(pixels(&service, &edited), p4, "edit during hold must reflect new material");
+}
+
+/// Glass raises the authored minimum sample count for the trace. That must not
+/// make the finished still look like a picture of some other quality.
+#[test]
+fn playback_holds_a_finished_still_of_a_glass_scene() {
+    use pm_studio3d_engine::extract::FinalQuality;
+
+    struct Glass(Source);
+    impl SceneSource for Glass {
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4,
+                max_samples: 16,
+                noise_threshold: 0.12,
+                max_bounces: 6,
+                caustics: false,
+                denoise: true,
+                fast_denoise: false,
+                half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+        fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.0.scene(request)?;
+            input.scene.materials[0] = Material::glass(Vec3::splat(1.), 0.);
+            Ok(input)
+        }
+    }
+
+    let source = Glass(Source::new());
+    let mut service = StudioService::default();
+    let still = Tier::Final { samples: 16, salt: 0, denoise: Denoise::Guided };
+    let paused = service.render(&source, request(), still).unwrap();
+    let next = SceneRequest { ticks: FRAME_30, ..request() };
+    let playing = service.render(&source, next, Tier::QualityPlayback).unwrap();
+    assert!(playing.timings.reused_history, "an unchanged scene must keep the finished still");
+    assert_eq!(pixels(&service, &playing), pixels(&service, &paused));
 }
 
 #[cfg(all(feature = "metalfx", target_os = "macos"))]
