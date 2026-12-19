@@ -191,7 +191,8 @@ fn set_text_never_silently_erases_children() {
 #[test]
 fn controlled_input_echo_preserves_ime_caret_and_native_write_count() {
     let mut s = surface();
-    s.observe_input(2, "a😀b".into(), (3, 3), true).unwrap();
+    s.observe_input_composition(2, "a😀b".into(), (3, 3), true, None)
+        .unwrap();
     apply(
         &mut s,
         json!([{"op":"setProps","id":2,"patch":{"value":"a😀b"}}]),
@@ -210,7 +211,10 @@ fn controlled_input_echo_preserves_ime_caret_and_native_write_count() {
     assert_eq!(i.displayed, "z");
     assert_eq!(i.selection, (1, 1));
     assert_eq!(i.writes, 1);
-    assert!(s.observe_input(2, "x".into(), (2, 2), false).is_err());
+    assert!(
+        s.observe_input_composition(2, "x".into(), (2, 2), false, None)
+            .is_err()
+    );
 }
 #[test]
 fn numeric_native_inputs_accept_typed_document_numbers() {

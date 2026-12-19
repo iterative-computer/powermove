@@ -6,7 +6,8 @@ use pm_design::Tokens;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub const WHEEL_REST_TOKEN: &str = "motion.wheel_rest";
+#[cfg(test)]
+pub(crate) const WHEEL_REST_TOKEN: &str = "motion.wheel_rest";
 pub const TREE_INDENT_TOKEN: &str = "metrics.tree_indent";
 
 /// An immutable pm-design serialization. The host can pass the newer token table
