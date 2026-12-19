@@ -1166,6 +1166,20 @@ fn camera_event(ro:vec3f, rd:vec3f, dist:f32) -> f32 {
   return select(-1., end, end < dist);
 }
 
+// The distance at which a ray has crossed 'depth' of optical depth through
+// homogeneous media. The depth only ever grows along the ray, so halving the
+// occupied interval always closes in on it.
+fn fog_event(ro: vec3f, rd: vec3f, dist: f32, depth: f32) -> f32 {
+  let span = tracking_segment(ro, rd, dist);
+  var near = span.x;
+  var far = span.y;
+  for (var i = 0; i < 18; i++) {
+    let middle = 0.5 * (near + far);
+    if (live_optical_depth(ro, rd, middle) < depth) { near = middle; } else { far = middle; }
+  }
+  return 0.5 * (near + far);
+}
+
 // Delta-tracked real event. Negative means no event before the surface.
 fn medium_event(ro:vec3f,rd:vec3f,dist:f32,first:bool)->f32 {
   if (first && stratify_camera() && !has_heterogeneous_volumes()) { return camera_event(ro,rd,dist); }
@@ -3180,9 +3194,11 @@ fn glow_response(r: GlowReceiver, dir: vec3f, cosine: f32, size: f32) -> f32 {
 // in proportion and trace a single shadow ray.
 // Each lamp has its own sampling domain, so its MIS partner sees a PMF of 1.
 const RIG_LIGHTS: u32 = 32u;
+// An export frame can afford to weigh a larger rig at what the camera sees.
+const EXPORT_RIG_LIGHTS: u32 = 128u;
 fn medium_rig() -> bool {
-  return ((mode() == 2u && P.counts.x > 8u) || (mode() == 3u && !opaque_native && P.counts.x >= 4u))
-      && P.counts.x <= RIG_LIGHTS;
+  return (mode() == 2u && P.counts.x > 8u && P.counts.x <= RIG_LIGHTS)
+      || (mode() == 3u && !opaque_native && P.counts.x >= 4u && P.counts.x <= EXPORT_RIG_LIGHTS);
 }
 struct RigDraw { light: vec3f, dir: vec3f, dist: f32, shadowless: bool }
 fn draw_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> RigDraw {
@@ -4235,7 +4251,7 @@ fn camera_ray(px: vec2f) -> array<vec3f, 2> {
 // sources or direct primary-bounce reflections (matching Cycles sample_clamp_indirect).
 fn limit_indirect(value:vec3f,indirect:bool)->vec3f {
   if(mode()==1u || !indirect || P.counts.w==0u){return value;}
-  let display_cap = 12.0 / max(P.env_zenith.w, 1e-4);
+  let display_cap = 48.0 / max(P.env_zenith.w, 1e-4);
   let cap = select(f32(P.counts.w), min(f32(P.counts.w), display_cap), mode() == 2u || mode() == 3u);
   let l=dot(value,vec3f(.2126,.7152,.0722));
   return value*min(1.,cap/max(l,1e-6));
@@ -4429,6 +4445,11 @@ fn path_core(px: vec2f)->Sample {
   var split_ro = vec3f(0.0);
   var split_rd = vec3f(0.0);
   var split_lg = 0u;
+  // The haze between the camera and the surface, followed as its own path.
+  var fog_tp = vec3f(0.0);
+  var fog_ro = vec3f(0.0);
+  var fog_rd = vec3f(0.0);
+  var fog_pdf = 0.0;
   var guide_train_slot: u32 = 0xffffffffu;
   var guide_train_rad: vec3f = vec3f(0.0);
   var guide_train_tp: f32 = 1.0;
@@ -4437,10 +4458,18 @@ fn path_core(px: vec2f)->Sample {
   shading.light_group = 0u;
   shading.prev_light_group = 0xffffffffu;
   var split_leg = false;
-  let leg_count = select(1u, 2u, (mode() == 2u || mode() == 3u) && (spec_on(134217728u) || spec_on(131072u)));
+  let leg_count = select(select(1u, 2u, (mode() == 2u || mode() == 3u) && (spec_on(134217728u) || spec_on(131072u))),
+      3u, mode() == 3u && cap_on(8u));
   for (var leg = 0u; leg < leg_count; leg++) {
-    if (leg == 1u) {
-      if ((defer_aniso && hit_aniso) || all(split_tp <= vec3f(0.0))) { break; }
+    if (leg >= 1u) {
+      if (leg == 2u) {
+        split_tp = fog_tp;
+        split_ro = fog_ro;
+        split_rd = fog_rd;
+        split_lg = 0xffffffffu;
+      }
+      if (defer_aniso && hit_aniso) { break; }
+      if (all(split_tp <= vec3f(0.0))) { continue; }
       ro = split_ro;
       rd = split_rd;
       tp = split_tp;
@@ -4459,6 +4488,12 @@ fn path_core(px: vec2f)->Sample {
       reflection_detail = 0.0;
       glass_guide_pending = false;
       split_leg = true;
+      if (leg == 2u) {
+        // Leaving the fog, not a mirror: the light there is already counted.
+        last_pdf = fog_pdf;
+        indirect = true;
+        chain = select(3, 0, map_count() > 0u);
+      }
     }
     let leg_max = select(max_b, select(min(max_b, 2u), max_b, mode() == 3u), split_leg);
     var hair_exits = 0u;
@@ -4494,6 +4529,29 @@ fn path_core(px: vec2f)->Sample {
             s.radiance+=limit_indirect(tp*med.albedo*(1.-tr)*medium_direct_live(point,rd,med.g,med.albedo),indirect);tp*=tr;
           }
         }else{tp*=exp(-live_optical_depth(ro,rd,end));}
+      }else if (mode() == 3u && b == 0u && !split_leg && !has_heterogeneous_volumes()) {
+        // A few samples cannot average a coin toss between the haze and the
+        // surface behind it. Take both, each with its exact share.
+        let clear = exp(-live_optical_depth(ro, rd, segment));
+        let hazy = 1. - clear;
+        if (hazy > 1e-5) {
+          let distance = fog_event(ro, rd, segment, -log(1. - rnd() * hazy));
+          let point = ro + rd * distance;
+          let med = sample_medium(point);
+          let seen = tp * hazy;
+          if (any(med.emission > vec3f(0.))) { s.radiance += seen * med.emission; }
+          let scattered = seen * med.albedo;
+          s.radiance += scattered * medium_direct(point, rd, med.g, true);
+          // Follow the haze further in proportion to how much of it there is.
+          let follow = clamp(2. * hazy, 0.2, 1.);
+          if (rnd() < follow) {
+            fog_tp = scattered / follow;
+            fog_ro = point;
+            fog_rd = sample_hg(rd, med.g);
+            fog_pdf = select(0., phase_hg(dot(rd, fog_rd), med.g), map_count() > 0u);
+          }
+          tp *= clear;
+        }
       }else{
         let event=medium_event(ro,rd,segment,b == 0u && !split_leg);
         if(event>=0.){
@@ -4806,6 +4864,8 @@ fn path_core(px: vec2f)->Sample {
       m.spec.y = 0.0;
     }
     primary = false;
+    // Still on the camera's own path: everything so far was a sharp bounce.
+    let was_indirect = indirect;
     if (!was_primary && !(m.spec.w * (1.0 - m.base.w) > 0.5 && m.spec.x < 0.05)) { indirect = true; }
     if (spec_on(262144u) || spec2_on(1u)) { shading.tangent = tangent; }
     if (spec_on(134217728u)) { shading.coat_normal = select(-coat_normal, coat_normal, front); }
@@ -4834,7 +4894,7 @@ fn path_core(px: vec2f)->Sample {
     // The same flag controls the selection PDF on the subsequent BSDF hit.
     let stratified_rig = mode() == 2u && P.counts.x <= 8u;
     let single_primary = false;
-    let split_glint = split_leg && b == 0u && (mode() == 2u || mode() == 3u) &&
+    let split_glint = split_leg && leg == 1u && b == 0u && (mode() == 2u || mode() == 3u) &&
         m.base.w == 1. && m.spec.x < 0.25 && m.extra.w == 0. && m.spec.y == 0. && m.layers.x == 0.;
     if (split_glint && !thin_leaf(m) && P.counts.x > 0u) {
       glint = PanelGlint(n, reflect(-v, n), 2. * nv * m.spec.x * m.spec.x);
@@ -4855,7 +4915,7 @@ fn path_core(px: vec2f)->Sample {
       let in_glow_pass = was_primary && !thin_leaf(m) && m.emit.w <= 0. && glow_meets(h);
       if (rig_lighting && !glass_exit_nee) { if (!in_glow_pass) { lamps = sample_rig(p, n, v, m, w); } }
       else { lamps = sample_lights(p, n, v, m, w, false); }
-      if (glow_inline_on() && (mode() != 2u || was_primary) && (mode() != 3u || was_primary) && w.trans < 0.999 && !thin_leaf(m) && !is_hair(m) && m.emit.w <= 0. && !glass_exit_nee) {
+      if (glow_inline_on() && (mode() != 2u || was_primary) && (mode() != 3u || !was_indirect) && w.trans < 0.999 && !thin_leaf(m) && !is_hair(m) && m.emit.w <= 0. && !glass_exit_nee) {
         lamps += glow_inline_sample(p, n, v, m, w);
         prev_glow_r = glow_receiver(p, n, v, m);
         prev_glow_sampled = true;
@@ -5355,7 +5415,11 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
           }
         }
       } else {
-        let mean_blur = select(0.0, blur_sum / blur_n, blur_n > 0.0);
+        // The nearest surface decides how blurred this pixel is: a sharp
+        // edge in front of a defocused background is still a sharp edge,
+        // and keeps its edge samples and unsmoothed guides.
+        let mean_blur = select(select(0.0, blur_sum / blur_n, blur_n > 0.0),
+            blur_radius_pixels(nd.w) * max(1., P.iris.w), object != 0u && nd.w > 0.);
         let heavy_bokeh = dof_inline && mean_blur > 3.5;
         let albedo_edge = !native_guides() && !heavy_bokeh && i > 0u
           && dot(abs(sample_albedo - albedo_sum / f32(i)), vec3f(1.0)) > 0.35;
@@ -5424,7 +5488,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     var do_clamp = mode() == 1u;
     if ((mode() == 2u || mode() == 3u) && P.counts.w > 0u) {
       let dof_on = spec_on(32768u) && P.cam_pos.w > 0.;
-      let display_limit = select(32.0, 16.0, dof_on) / max(P.env_zenith.w, 1e-4);
+      let display_limit = select(128.0, 64.0, dof_on) / max(P.env_zenith.w, 1e-4);
       sample_cap = min(f32(P.counts.w), display_limit);
       do_clamp = true;
     }
@@ -5513,7 +5577,9 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     } else {
       cur_accum = vec4f(min(max(scene_lin, vec3f(0.0)), vec3f(60000.0)), coverage);
     }
-    let mean_blur_px = select(0.0, blur_sum / blur_n, blur_n > 0.0);
+    // As above, the nearest surface's blur (see heavy_bokeh).
+    let mean_blur_px = select(select(0.0, blur_sum / blur_n, blur_n > 0.0),
+        blur_radius_pixels(nd.w) * max(1., P.iris.w), blur_n > 0.0 && object != 0u && nd.w > 0.);
     // The albedo guide's spare channel carries the nearest first-hit
     // distance for export history (oidn-temporal.wgsl). OIDN reads RGB only.
     let cur_alb = vec4f(clamp(albedo_sum * inv_n, vec3f(0.0), vec3f(1.0)), select(-1.0, nd.w, object != 0u));

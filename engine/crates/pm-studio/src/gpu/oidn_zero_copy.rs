@@ -117,12 +117,22 @@ struct TemporalParams {
     dims: [u32; 4],
     cameras: [[f32; 4]; 8],
     k: [f32; 4],
+    energy: [f32; 4],
+    spike: [f32; 4],
 }
 
 /// Reprojected history for consecutive native export frames. See
 /// shaders/oidn-temporal.wgsl.
 pub(super) struct ExportTemporal {
-    main: wgpu::ComputePipeline,
+    /// Give back the light OIDN loses in noisy areas, in this order.
+    energy: [wgpu::ComputePipeline; 3],
+    tiles: Option<wgpu::Buffer>,
+    /// Soften lone blazing pixels before the filter, in this order.
+    spike: [wgpu::ComputePipeline; 2],
+    /// Reproject, judge change over areas, blend, write back, in this order.
+    reproject: wgpu::ComputePipeline,
+    change: [wgpu::ComputePipeline; 2],
+    blend: wgpu::ComputePipeline,
     apply: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
@@ -530,6 +540,7 @@ impl ZeroCopyOidn {
                 storage(4, true),
                 storage(5, true),
                 storage(6, false),
+                storage(7, false),
             ],
         });
         let temporal_module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -552,7 +563,12 @@ impl ZeroCopyOidn {
             })
         };
         let temporal = ExportTemporal {
-            main: temporal_pipeline("main"),
+            energy: ["energy_sum", "energy_gain", "energy_apply"].map(temporal_pipeline),
+            tiles: None,
+            spike: ["spike_find", "spike_apply"].map(temporal_pipeline),
+            reproject: temporal_pipeline("reproject"),
+            change: ["change_sum", "change_trust"].map(temporal_pipeline),
+            blend: temporal_pipeline("blend"),
             apply: temporal_pipeline("apply"),
             layout: temporal_layout,
             params: r.device.create_buffer(&wgpu::BufferDescriptor {
@@ -975,7 +991,8 @@ impl Renderer {
         }
     }
 
-    fn encode_export_temporal(&mut self, w: u32, h: u32) {
+    /// `before`: prepare the filter's input. Otherwise finish its output.
+    fn encode_export_temporal(&mut self, w: u32, h: u32, before: bool) {
         let camera = [self.base.cam_pos, self.base.cam_fwd, self.base.cam_right, self.base.cam_up];
         let ortho = self.base.opts[3] & 1;
         let tuning = |name: &str, default: f32| {
@@ -1000,6 +1017,15 @@ impl Renderer {
                     mapped_at_creation: false,
                 }))
             });
+            // Two planes per 16-pixel tile and three per 8-pixel tile.
+            let entries = 2 * u64::from(w.div_ceil(16)) * u64::from(h.div_ceil(16))
+                + 3 * u64::from(w.div_ceil(8)) * u64::from(h.div_ceil(8));
+            t.tiles = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("oidn energy tiles"),
+                size: (entries * 8).max(16),
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }));
             t.size = (w, h);
             t.previous_camera = None;
         }
@@ -1011,30 +1037,52 @@ impl Renderer {
                 previous[0], previous[1], previous[2], previous[3],
             ],
             k,
+            energy: [tuning("STUDIO_OIDN_ENERGY", 1.0), tuning("STUDIO_OIDN_GAIN", 2.0), tuning("STUDIO_TEMPORAL_Z", 2.0), tuning("STUDIO_TEMPORAL_MAX", 0.15)],
+            spike: [tuning("STUDIO_OIDN_SPIKE", 10.0), f32::from(u8::from(before)), 0.0, 0.0],
         };
         self.queue.write_buffer(&t.params, 0, bytemuck::bytes_of(&params));
         let output = zc.output.as_ref().unwrap();
+        let (subject, other) = if before { (&self.accum, output) } else { (output, &self.accum) };
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("oidn temporal group"),
             layout: &t.layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: t.params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: self.accum.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: subject.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: other.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: self.bgsum.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: self.gbuf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: t.history[t.index].as_ref().unwrap().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: t.history[1 - t.index].as_ref().unwrap().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: t.tiles.as_ref().unwrap().as_entire_binding() },
             ],
         });
         let mut enc = device.create_command_encoder(&Default::default());
-        for pipeline in [&t.main, &t.apply] {
+        let pixels = (w.div_ceil(8), h.div_ceil(8));
+        let wide = (w.div_ceil(128), h.div_ceil(128));
+        let tiles = (w.div_ceil(64), h.div_ceil(64));
+        let [sum, gain, restore] = &t.energy;
+        let [change, trust] = &t.change;
+        let [find, soften] = &t.spike;
+        let input = [(sum, wide), (find, pixels), (soften, pixels)];
+        let finish = [
+            (sum, wide),
+            (gain, wide),
+            (restore, pixels),
+            (&t.reproject, pixels),
+            (change, tiles),
+            (trust, tiles),
+            (&t.blend, pixels),
+            (&t.apply, pixels),
+        ];
+        for (pipeline, groups) in if before { &input[..] } else { &finish[..] } {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            pass.dispatch_workgroups(groups.0, groups.1, 1);
         }
         self.queue.submit([enc.finish()]);
+        if before { return; }
         t.index = 1 - t.index;
         t.previous_camera = Some(camera);
     }
@@ -1255,6 +1303,9 @@ impl Renderer {
         if cancelled.is_some_and(|c| c()) {
             return Err("Studio refinement superseded".into());
         }
+        if !use_adaptive && self.export_temporal {
+            self.encode_export_temporal(w, h, true);
+        }
         let guides_gpu_ms = t_guides.elapsed().as_secs_f64() * 1000.0;
         let t_oidn = Instant::now();
 
@@ -1313,7 +1364,7 @@ impl Renderer {
             (0, 0)
         };
         if !use_adaptive && self.export_temporal {
-            self.encode_export_temporal(w, h);
+            self.encode_export_temporal(w, h, false);
         } else if let Some(zc) = self.oidn_zc.as_mut() {
             zc.temporal.previous_camera = None;
         }

@@ -1208,11 +1208,13 @@ fn production_transitions_and_same_revision_edits_reset_motion() {
         let mut service = StudioService::default();
         for (frame, edit, path, reuse) in [
             (0, 0, Path::Native, false),
-            (1, 0, Path::Temporal, false),
-            (2, 0, Path::Temporal, true),
+            // Frames that can denoise natively stay native in motion
+            // and lean on reprojected history instead (oidn-temporal.wgsl).
+            (1, 0, Path::Native, false),
+            (2, 0, Path::Native, false),
             (3, 1, Path::Native, false),
             (4, 2, Path::Native, false),
-            (5, 2, Path::Temporal, false),
+            (5, 2, Path::Native, false),
             (8, 2, Path::Native, false),
             (9, 3, Path::Adaptive, false),
             // Same geometry, diffuse surface and a camera pan.

@@ -628,7 +628,9 @@ impl StudioService {
         // zero-copy Metal OIDN (`instant_cycles`), but must never silently
         // downgrade offline stills to fixed-budget MetalFX (`instant_export`)
         // — even for uncombined multi-layer outputs or when zero-copy OIDN init fails.
-        let high_sample_custom = quality.is_some_and(|q| q.strict_custom());
+        // A video export may treat ordinary custom bounds as a budget.
+        let high_sample_custom =
+            quality.is_some_and(|q| q.strict_custom() || (q.custom && !source.is_video_sequence()));
         // Paused interactive viewport previews stay on the fast, interruptible
         // MetalFX path so releasing orbit/scroll never tears down MetalFX,
         // compiles a `mode=3` RT pipeline, or stalls behind full-res OIDN.
@@ -792,6 +794,7 @@ impl StudioService {
             quality.is_some_and(|q| q.fast_denoise),
             instant_cycles,
             instant_export,
+            source.is_video_sequence() && quality.is_some_and(|q| !q.strict_custom()),
         );
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         {
