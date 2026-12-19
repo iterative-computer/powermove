@@ -225,6 +225,7 @@ fn frame(
         }
         let source = contained_source(cx, node);
         let mut measure = cx.measure(kind == Some("text"))?;
+        let mut host = cx.bounds_host(node);
         let index = loc.index;
         let placed = cx.kernel(loc.comp_id.as_deref(), |edit| {
             edit.read(|s| {
@@ -232,8 +233,7 @@ fn frame(
                 if s.is_3d_layer(l)? {
                     return Ok(None);
                 }
-                let Some(b) = s.bounds(l, time, &mut *measure, &mut pm_eval::bounds::NoHost)?
-                else {
+                let Some(b) = s.bounds(l, time, &mut *measure, &mut *host)? else {
                     return Ok(None);
                 };
                 let parent = s.transform_parent_matrix(l, time, None)?;
@@ -421,12 +421,12 @@ fn center_anchor_axes(
             .and_then(crate::model::str_of)
             == Some("text");
         let mut measure = cx.measure(is_text)?;
+        let mut host = cx.bounds_host(cx.layer_node(&loc)?);
         let index = loc.index;
         let centered = cx.kernel(loc.comp_id.as_deref(), |edit| {
             edit.read(|s| {
                 let l = &s.layers()[index];
-                let Some(b) = s.bounds(l, time, &mut *measure, &mut pm_eval::bounds::NoHost)?
-                else {
+                let Some(b) = s.bounds(l, time, &mut *measure, &mut *host)? else {
                     return Ok(None);
                 };
                 let cur_ax = s.channel(l, "anchor.x", time)?.to_number();

@@ -123,6 +123,53 @@ pub trait Geometry3d {
     }
 }
 
+/// A [`Geometry3d`] host for edits, which have no model assets: each imported
+/// model stands in as the box its import recorded.
+#[derive(Default)]
+pub struct ModelBoxes {
+    /// The least and greatest corner per asset id.
+    pub boxes: HashMap<String, (Vec3, Vec3)>,
+    scenes: SceneCache,
+}
+
+impl LayerHost for ModelBoxes {
+    fn geometry(&mut self) -> Option<&mut dyn Geometry3d> {
+        Some(self)
+    }
+}
+
+impl Geometry3d for ModelBoxes {
+    fn model(&mut self, id: &str) -> ModelAsset {
+        let Some((min, max)) = self.boxes.get(id) else {
+            return ModelAsset::Missing;
+        };
+        let geometry = pm_geom3d::primitives::Geometry {
+            positions: [min, max, min]
+                .into_iter()
+                .flat_map(|p| p.map(|v| v as f32))
+                .collect(),
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            indices: Vec::new(),
+            indexed: false,
+            groups: Vec::new(),
+        };
+        ModelAsset::Mesh(
+            Arc::new(TriangleMesh::new(&geometry)),
+            3,
+            Arc::new(geometry),
+        )
+    }
+
+    fn view_camera(&self) -> Option<Camera> {
+        None
+    }
+
+    fn scenes(&mut self) -> &mut SceneCache {
+        &mut self.scenes
+    }
+}
+
 /// What `runtime.objects.get(id)` is for Edit Mode.
 pub enum ObjectMesh3d {
     /// No object (the layer is not active, or not a 3D object).
@@ -240,6 +287,26 @@ fn source_of(source: &Map) -> Option<Source> {
         }));
     }
     None
+}
+
+/// Readies an evaluated scene's sources for measuring: Studio's rounded box
+/// fills the same box as a plain one, and a source that builds no mesh here (a
+/// generated plant, a malformed mesh) is left without geometry.
+fn measurable_sources(scene: &mut Map) {
+    let objects = scene.get_mut("objects").and_then(Value::as_array_mut);
+    for object in objects.into_iter().flatten() {
+        let Some(source) = object.as_object_mut().and_then(|o| o.get_mut("source")) else {
+            continue;
+        };
+        if let Value::Object(source) = source
+            && text(source, "primitive").as_deref() == Some("roundedBox")
+        {
+            source.insert("primitive", Value::String("box".into()));
+        }
+        if pm_geom3d::scene_validation::validate_source(source).is_err() {
+            *source = Value::Object(Map::new());
+        }
+    }
 }
 
 fn source_key(source: &Source) -> u64 {
@@ -710,10 +777,12 @@ impl<'d> Scope<'_, 'd> {
         if let Some(s) = g.scenes().compositions.get(&key) {
             return Ok(s.clone());
         }
-        let evaluated = self.composition_scene(time)?;
-        let Value::Object(scene) = &evaluated.scene else {
+        let mut evaluated = self.evaluated_scene(time)?;
+        let Value::Object(scene) = &mut evaluated.scene else {
             return Err(JsThrow::type_error("the evaluated 3D scene"));
         };
+        measurable_sources(scene);
+        let scene = &*scene;
         let layers: Vec<&'d Node> = self.layers().iter().collect();
         let mut worlds: HashMap<String, Mat4> = HashMap::new();
         let mut starts: HashMap<String, f64> = HashMap::new();

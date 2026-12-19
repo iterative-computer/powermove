@@ -187,12 +187,14 @@ fn editor_window_number() -> Option<isize> {
     let app = NSApplication::sharedApplication(mtm);
     ROUTES.with(|r| {
         let r = r.borrow();
-        [app.keyWindow(), app.mainWindow()]
-            .into_iter()
-            .flatten()
-            .chain(app.orderedWindows().to_vec())
-            .map(|w| w.windowNumber())
-            .find(|n| r.contains_key(n))
+        let editor = |w: Retained<NSWindow>| Some(w.windowNumber()).filter(|n| r.contains_key(n));
+        // The order is asked for only when neither is an editor: it is a
+        // round trip to the window server, and this runs for every menu row
+        // validated (a menu shortcut) and every publication.
+        app.keyWindow()
+            .and_then(editor)
+            .or_else(|| app.mainWindow().and_then(editor))
+            .or_else(|| app.orderedWindows().into_iter().find_map(editor))
     })
 }
 /// The key window when it is a window of its own rather than an editor's

@@ -840,6 +840,51 @@ fn relation_at(
         .and_then(|v| v.as_bool())
         == Some(true)
 }
+/// A parent menu: None, then every layer `children` can follow. The one that
+/// `linked` (the layers the choice is for) all follow now is checked.
+fn parent_rows(
+    published: &Published,
+    facts: &Facts,
+    children: &[&LayerInfo],
+    linked: &[&LayerInfo],
+    editable: bool,
+) -> Vec<serde_json::Value> {
+    let row = |label: &str, parent: Option<&str>| {
+        serde_json::json!({"id":"parentLayers","label":label,"args":[parent],"disabled":!editable,
+            "checked":linked.iter().all(|l| l.parent.as_deref() == parent)})
+    };
+    let mut rows = vec![row("None", None)];
+    rows.extend(
+        parent_candidates(published, facts, children)
+            .iter()
+            .map(|c| row(&c.name, Some(&c.id))),
+    );
+    rows
+}
+/// The menu a click on a layer's link opens (`timeline.parentMenu`). `ids`
+/// are the layers the choice links. It offers what the clicked `layer` can
+/// follow, the selected layers too: with a null and its layers all selected,
+/// the null is still there to choose (`TimelineModel::linkable` leaves it
+/// out of what is linked).
+pub fn link_menu(published: &Published, layer: &str, ids: &[String]) -> Vec<serde_json::Value> {
+    let Some(facts) = Facts::read(published, Some(layer)) else {
+        return vec![];
+    };
+    let linked: Vec<&LayerInfo> = facts
+        .layers
+        .iter()
+        .filter(|l| ids.contains(&l.id))
+        .collect();
+    let Some(clicked) = linked
+        .iter()
+        .copied()
+        .find(|l| l.id == layer)
+        .or_else(|| linked.first().copied())
+    else {
+        return vec![];
+    };
+    parent_rows(published, &facts, &[clicked], &linked, true)
+}
 /// The layers a parent menu offers every one of `children` (no cycles, no
 /// audio, none of the children themselves).
 fn parent_candidates<'a>(
@@ -1080,21 +1125,10 @@ pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bo
     }
     if every(&|l| l.kind != "audio") {
         let children: Vec<&LayerInfo> = facts.selected.iter().collect();
-        let mut items = vec![json!({"id":"parentLayers","label":"None","args":[null],
-            "disabled":!editable,"checked":every(&|l| l.parent.is_none())})];
-        let common_parent = target
-            .parent
-            .as_deref()
-            .filter(|parent| every(&|l| l.parent.as_deref() == Some(*parent)));
-        items.extend(
-            parent_candidates(published, &facts, &children)
-                .iter()
-                .map(|c| {
-                    json!({"id":"parentLayers","label":c.name,"args":[c.id],"disabled":!editable,
-                "checked":common_parent == Some(c.id.as_str())})
-                }),
-        );
-        rows.push(submenu("Link Layers", items));
+        rows.push(submenu(
+            "Link Layers",
+            parent_rows(published, &facts, &children, &children, editable),
+        ));
     }
     // Placing the picture in the frame (Layer ▸ Transform in the pro tools).
     if every(&|l| !matches!(l.kind.as_str(), "audio" | "camera" | "light" | "adjustment")) {

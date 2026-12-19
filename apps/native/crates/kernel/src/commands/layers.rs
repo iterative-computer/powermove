@@ -1176,17 +1176,13 @@ fn set_layer(cx: &mut Cx<'_>, layer_id: &str, p: &LayerPatch) -> Result<(), Comm
                 {
                     let index = loc_now.index;
                     let mut measure = cx.measure(false)?;
+                    let mut host = cx.model_boxes();
                     let z_center = cx.kernel(comp.as_deref(), |edit| {
                         edit.read(|s| {
                             let Some(g) = s.layers().get(index) else {
                                 return Ok(None);
                             };
-                            let b = s.group_bounds(
-                                g,
-                                0.0,
-                                &mut *measure,
-                                &mut pm_eval::bounds::NoHost,
-                            )?;
+                            let b = s.group_bounds(g, 0.0, &mut *measure, &mut host)?;
                             Ok(b.and_then(|b| b.z).map(|(z0, z1)| (z0 + z1) / 2.0))
                         })
                     })?;
@@ -1294,9 +1290,14 @@ fn set_parent(cx: &mut Cx<'_>, layer_id: &str, change: &ParentChange) -> Result<
                 changed_p = true;
             }
         }
+        // A null nobody has placed yet becomes a 3D null at the scene's
+        // origin. One that has been moved or already carries layers stays in
+        // pixels, where its gizmo and other children are, and the link
+        // converts (`pose::link`).
         let (w, h) = comp_dimensions(cx, comp.as_deref());
-        if !values::flag(parent_layer, "threeD") && is_untouched_2d_null(parent_layer, &layers, w, h)
-        {
+        let in_scene = pm_eval::parenting::in_scene_units(cx.layer_node(&ploc)?);
+        let unplaced = !in_scene && is_unplaced_null(parent_layer, &layers, w, h);
+        if unplaced {
             set_channel_number(&mut transform, "position.x", 0.0);
             set_channel_number(&mut transform, "position.y", 0.0);
             set_channel_number(&mut transform, "position.z", 0.0);
@@ -1315,22 +1316,22 @@ fn set_parent(cx: &mut Cx<'_>, layer_id: &str, change: &ParentChange) -> Result<
             td_path.push("threeD".into());
             cx.set(td_path, Value::Bool(true))?;
         }
-        if parent_layer
+        let marked = parent_layer
             .get("d")
             .and_then(|d| d.get("studio3d"))
             .and_then(Value::as_bool)
-            != Some(true)
-        {
+            == Some(true);
+        if marked != (in_scene || unplaced) {
             let mut d_path = ploc.path();
             d_path.push("d".into());
             d_path.push("studio3d".into());
-            cx.set(d_path, Value::Bool(true))?;
+            cx.set(d_path, Value::Bool(!marked))?;
         }
     }
     let time = values::finite(change.time, "time")?;
     let index = loc.index;
     cx.kernel(comp.as_deref(), |edit| {
-        pm_edit::pose::reparent(edit, index, parent_index, time)
+        pm_edit::pose::link(edit, index, parent_index, time)
     })?;
     let mut path = loc.path();
     path.push("parent".into());
@@ -1375,10 +1376,11 @@ fn set_channel_number(transform: &mut Map, key: &str, value: f64) {
     }
 }
 
-/// True when a 2D null still sits at its untouched pixel-space default pose
-/// (`(w/2, h/2, 0)` with anchor `(50, 50, 0)`), has no keyframes or expressions
-/// on position/anchor, and has no parent or children yet.
-fn is_untouched_2d_null(layer: &Value, layers: &[Value], w: f64, h: f64) -> bool {
+/// True when a null still sits where it was made, at the middle of the frame
+/// (`(w/2, h/2, 0)` with anchor `(50, 50, 0)`) or at the scene's origin (all
+/// zero), has no keyframes or expressions on position/anchor, and has no
+/// parent or children yet.
+fn is_unplaced_null(layer: &Value, layers: &[Value], w: f64, h: f64) -> bool {
     let id = values::text(layer, "id").unwrap_or_default();
     if values::text(layer, "parent").is_some_and(|p| !p.is_empty()) {
         return false;
@@ -1407,12 +1409,15 @@ fn is_untouched_2d_null(layer: &Value, layers: &[Value], w: f64, h: f64) -> bool
             .is_some_and(|s| !s.is_empty());
         !has_kf && !has_expr && (val - expected).abs() < 1e-6
     };
-    check("position.x", w / 2.0)
-        && check("position.y", h / 2.0)
-        && check("position.z", 0.0)
-        && check("anchor.x", 50.0)
-        && check("anchor.y", 50.0)
-        && check("anchor.z", 0.0)
+    let at = |x: f64, y: f64, anchor: f64| {
+        check("position.x", x)
+            && check("position.y", y)
+            && check("position.z", 0.0)
+            && check("anchor.x", anchor)
+            && check("anchor.y", anchor)
+            && check("anchor.z", 0.0)
+    };
+    at(w / 2.0, h / 2.0, 50.0) || at(0.0, 0.0, 0.0)
 }
 
 /// `addLayer(command)`.
@@ -1430,7 +1435,20 @@ fn add_layer(cx: &mut Cx<'_>, c: &AddLayer) -> Result<(), CommandError> {
         if !ok || pid == &c.id {
             return Err(CommandError::Invalid("Invalid parent layer".into()));
         }
-        values::obj(&mut layer).insert("parent", values::s(pid));
+        let parent = cx.find(pid)?;
+        let space = pm_eval::parenting::ParentSpace::between(
+            cx.comp_node(c.comp.as_deref())?
+                .get("layers")
+                .and_then(|l| pm_eval::node::array(Some(l)))
+                .unwrap_or_default(),
+            &pm_model::Node::from_value(layer.clone(), 0),
+            cx.layer_node(&parent)?,
+        );
+        let m = values::obj(&mut layer);
+        m.insert("parent", values::s(pid));
+        if let Some(space) = space {
+            m.insert(pm_eval::parenting::ParentSpace::KEY, values::s(space.name()));
+        }
     }
     if let Some(track) = c.track {
         values::obj(&mut layer).insert("track", Value::Number(f64::from(track)));
@@ -1754,7 +1772,7 @@ fn delete_layers(cx: &mut Cx<'_>, layer_ids: &[String], time: f64) -> Result<(),
                         });
                 if has_pose {
                     cx.kernel(comp.as_deref(), |edit| {
-                        pm_edit::pose::reparent(edit, index, None, time)
+                        pm_edit::pose::link(edit, index, None, time)
                     })?;
                 }
                 let mut at = path.clone();

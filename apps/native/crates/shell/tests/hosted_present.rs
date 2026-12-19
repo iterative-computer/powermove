@@ -19,6 +19,7 @@ fn main() {
     macos::host_rows();
     macos::viewer_slot(mtm);
     macos::hidden_moves(mtm);
+    macos::hidden_in_region_no_transaction(mtm);
     macos::regions(mtm);
     macos::unprepared_frames(mtm);
     macos::present_modes();
@@ -864,6 +865,101 @@ mod macos {
         probe::painted(&gpui);
         assert!(probe::place(&gpui), "back in");
         assert!(!slot.wrapper().isHidden());
+        window.close();
+    }
+
+    /// P-HIDDEN-MOVES + P-SLOT-REGION: a scrolling region that only holds
+    /// hidden slots (dense number fields at rest, or controls scrolled wholly
+    /// outside the viewport) must not wake its region container or trigger a
+    /// synchronous CATransaction present on scroll steps; as soon as a dense
+    /// field begins editing or a control scrolls into view, it activates and
+    /// stays locked to its row.
+    pub fn hidden_in_region_no_transaction(mtm: MainThreadMarker) {
+        use gpui::{Bounds, SlotRegionGeometry, point, px, size};
+        use gpui_macos::native_text::{NativeTextSlot, TextKind};
+        use gpui_macos::slot_region::probe as regions;
+        let rect =
+            |x: f64, y: f64, w: f64, h: f64| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                rect(-20000., -20000., 400., 400.),
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                true,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        let content = window.contentView().expect("a content view");
+        let gpui = NSView::initWithFrame(NSView::alloc(mtm), content.bounds());
+        content.addSubview(&gpui);
+        let open = rect(-1.0e6, -1.0e6, 2.0e6, 2.0e6);
+        let set_region = |offset: f32| {
+            regions::set(
+                &gpui,
+                &[SlotRegionGeometry {
+                    id: 1,
+                    parent: None,
+                    frame: Bounds::new(point(px(0.), px(50.)), size(px(200.), px(200.))),
+                    origin: point(px(0.), px(offset)),
+                    fade: [px(0.), px(0.)],
+                }],
+            );
+        };
+        let field = NativeTextSlot::new(&gpui, TextKind::DenseNumber, "Scale", "100");
+        let button: Retained<NSView> = unsafe {
+            let raw: *mut AnyObject = msg_send![objc2::class!(NSButton), alloc];
+            let raw: *mut NSView = msg_send![raw, initWithFrame: rect(0., 0., 80., 20.)];
+            Retained::from_raw(raw).expect("a button")
+        };
+        let offscreen = NativeControlSlot::new(&gpui, button);
+        // Dense field is in-viewport at rest (hidden), button is below viewport (y=500).
+        for offset in [0f32, -16., -40., -80., -120.] {
+            set_region(offset);
+            field.stage_in_region(1, rect(10., 20., 80., 20.), open);
+            offscreen.stage_in_region(1, rect(10., 500., 80., 20.), open);
+            probe::painted(&gpui);
+            assert!(
+                !probe::pending(&gpui),
+                "hidden region slots must not request transaction at offset {offset}"
+            );
+            assert!(
+                !probe::place(&gpui),
+                "hidden region slots must not move container at offset {offset}"
+            );
+            assert!(
+                regions::clip(&gpui, 1).is_none_or(|c| c.isHidden()),
+                "region container stays absent/hidden when no slot is visible"
+            );
+        }
+        // Editing the dense field immediately activates the container and shows it.
+        field.begin_editing();
+        set_region(-10.);
+        field.stage_in_region(1, rect(10., 20., 80., 20.), open);
+        offscreen.stage_in_region(1, rect(10., 500., 80., 20.), open);
+        probe::painted(&gpui);
+        assert!(probe::pending(&gpui), "editing field must trigger transaction");
+        assert!(probe::place(&gpui), "editing field activates region container");
+        let clip = regions::clip(&gpui, 1).expect("container made for editing field");
+        assert!(!clip.isHidden());
+        // Scrolling while editing moves the container so the field stays locked to its row.
+        set_region(-25.);
+        field.keep();
+        offscreen.keep();
+        probe::painted(&gpui);
+        assert!(probe::pending(&gpui), "scroll while editing must stay transactional");
+        assert!(probe::place(&gpui));
+        // Scroll the offscreen button into view (offset -400 -> button at y=100 in 200pt view).
+        field.blur();
+        set_region(-400.);
+        field.keep();
+        offscreen.keep();
+        probe::painted(&gpui);
+        assert!(probe::pending(&gpui), "revealed control must trigger transaction");
+        assert!(probe::place(&gpui));
+        assert!(!offscreen.wrapper().isHidden());
+        drop(field);
+        drop(offscreen);
         window.close();
     }
 

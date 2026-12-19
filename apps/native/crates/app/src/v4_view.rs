@@ -1465,9 +1465,9 @@ impl SurfaceView {
             gpui_macos::feel::note_now("panel.install");
         }
         self.parked = None;
-        self.settle = 3;
+        let generation_changed = self.publication.generation != compiled.publication.generation;
         self.shown = compiled.ticket;
-        if self.publication.generation != compiled.publication.generation {
+        if generation_changed {
             // Another realm's tree: its node ids are not the last frame's.
             self.painted_groups.borrow_mut().clear();
             // Its canvases are told their size afresh (`onResize`): the new
@@ -1519,13 +1519,29 @@ impl SurfaceView {
         // heights stay good guesses. Rows left out by old tops never showed.
         self.cull.forget_tops();
         self.settle_disclosures();
-        {
+        let controls_changed = {
             let _span = crate::diag::span("panel.reconcile");
-            self.reconcile(window, cx);
-        }
+            self.reconcile(window, cx)
+        };
         self.try_focus_text(cx);
         self.follow_focus_request(cx);
         self.take_ready(cx);
+        let needs_focus_settle = self.focus_text.is_some()
+            || self.ready_text.is_some()
+            || (self.focus_requested.is_some() && pm_shell::typing::expecting());
+        let has_unmeasured_resize = self
+            .prepared
+            .nodes
+            .values()
+            .any(|n| n.events.resize && !self.sizes.borrow().contains_key(&n.id));
+        let needed_settle = if generation_changed || needs_focus_settle {
+            2
+        } else if controls_changed || has_unmeasured_resize {
+            1
+        } else {
+            0
+        };
+        self.settle = self.settle.max(needed_settle);
         if self.publication.panel == "timeline" {
             self.sync_outline_window(cx);
         }
@@ -1626,7 +1642,10 @@ impl SurfaceView {
             cx.notify();
         });
     }
-    fn reconcile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn reconcile(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let controls_before = self.controls.len();
+        let fields_before = self.fields.len();
+        let mut native_changed = false;
         self.announce_statuses(window);
         self.refresh_hidden();
         let prepared = self.prepared.clone();
@@ -1690,6 +1709,9 @@ impl SurfaceView {
         self.focus_events.retain(|id| live(id));
         self.leases.retain(|id, _| live(id));
         self.option_sets.retain(|id, _| live(id));
+        if self.controls.len() != controls_before || self.fields.len() != fields_before {
+            native_changed = true;
+        }
         // A header that auto-scrolled off screen still owns its native drag.
         if self
             .capture
@@ -1732,8 +1754,9 @@ impl SurfaceView {
                 self.option_sets.insert(id, options);
             } else if !leased || self.option_sets.get(&id) != Some(&options) {
                 self.subscriptions.remove(&id);
-                self.fields.remove(&id);
-                self.controls.remove(&id);
+                let removed_field = self.fields.remove(&id).is_some();
+                let removed_control = self.controls.remove(&id).is_some();
+                native_changed |= removed_field || removed_control;
                 self.control_kinds.remove(&id);
                 self.leases.insert(id, lease.clone());
                 self.option_sets.insert(id, options);
@@ -1754,12 +1777,15 @@ impl SurfaceView {
             if let Some(kind) = kind {
                 if !self.controls.contains_key(&id) && self.cull_large() && self.in_scroller(id) {
                     // Made when its row is first built (`v4_cull`).
-                    self.cull.deferred.insert(id, kind);
+                    if self.cull.deferred.insert(id, kind).is_none() {
+                        native_changed = true;
+                    }
                 } else {
                     let started = std::time::Instant::now();
                     let existed = self.controls.contains_key(&id);
                     self.mount_control(kind, view, node, lease, window, cx);
                     self.host_rows(id, node, cx);
+                    native_changed |= !existed;
                     mounts.0 += 1;
                     mounts.1 += started.elapsed();
                     if crate::diag::enabled() && started.elapsed().as_secs_f64() > 0.0005 {
@@ -1798,7 +1824,7 @@ impl SurfaceView {
                 continue;
             }
             let started = std::time::Instant::now();
-            self.mount_field(view, node, lease, window, cx);
+            native_changed |= self.mount_field(view, node, lease, window, cx);
             mounts.2 += 1;
             mounts.3 += started.elapsed();
         }
@@ -1867,6 +1893,7 @@ impl SurfaceView {
                 "fields": mounts.2, "fields_ms": mounts.3.as_secs_f64() * 1000.}),
             );
         }
+        native_changed
     }
     /// A drag's undo step, named for its control: its label without the
     /// accessibility suffix ("Lift colour" undoes as "Lift").
@@ -2249,6 +2276,7 @@ impl SurfaceView {
             (byte(c.red) << 16) | (byte(c.green) << 8) | byte(c.blue)
         })
     }
+    /// Returns `true` if a new visible (non-dense) AppKit text view was mounted.
     fn mount_field(
         &mut self,
         view: &NodeView,
@@ -2256,7 +2284,7 @@ impl SurfaceView {
         lease: Option<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let id = view.id;
         // Number fields read at their display precision, as when scrubbed.
         // Text fields read `node.input.displayed` so controlled inputs that
@@ -2334,7 +2362,7 @@ impl SurfaceView {
                     (None, None) => f.set_value(&value, cx),
                 }
             });
-            return;
+            return false;
         }
         let number = view.component == Some(Component::NumberField);
         let label = node
@@ -2624,6 +2652,9 @@ impl SurfaceView {
             });
         }
         self.fields.insert(id, field);
+        !matches!(kind, TextKind::DenseNumber | TextKind::DenseText)
+            || view.cancel_change
+            || focus_on_mount
     }
     #[cfg(test)]
     pub fn outline_scroll_for_test(&self) -> f32 { self.natives.outline.scroll_for_test() }
