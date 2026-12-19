@@ -787,10 +787,25 @@ fn render_into_a_callers_target_equals_render() {
     assert!(out.failures.is_empty());
     let got = pm_gpu::readback::read_raw(r.device(), r.queue(), &target.texture).unwrap();
     assert!(got == expected);
-    // The bridge presenter's working texture (render target, sampled,
-    // copied out; no storage or copy-in usage).
-    let presenter = pm_gpu::bridge_out::display::WorkingTexture::new(r.device(), Size::new(W, H));
-    let wrapped = pm_gpu::Target::wrap(presenter.texture.clone());
+    // A render target without storage or copy-in usage (like a viewer
+    // presenter texture).
+    let presenter = r.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("headless presenter working texture"),
+        size: wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let wrapped = pm_gpu::Target::wrap(presenter.clone());
     r.render_into(
         &doc,
         "Ptest-root",
@@ -801,7 +816,7 @@ fn render_into_a_callers_target_equals_render() {
         None,
     )
     .unwrap();
-    let got = pm_gpu::readback::read_raw(r.device(), r.queue(), &presenter.texture).unwrap();
+    let got = pm_gpu::readback::read_raw(r.device(), r.queue(), &presenter).unwrap();
     assert!(
         got == expected,
         "the presenter's texture holds the same frame"
