@@ -165,9 +165,6 @@ pub(crate) fn builtin_heap_bytes(panel: &str) -> usize {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RealmKind {
-    BuiltinEditor,
-    BuiltinRest,
-    BuiltinAgent,
     V4Extension(String),
     Compat,
     Compiler,
@@ -176,9 +173,6 @@ pub enum RealmKind {
 impl RealmKind {
     pub fn snapshot_kind(&self) -> SnapshotKind {
         match self {
-            Self::BuiltinEditor => SnapshotKind::Editor,
-            Self::BuiltinRest => SnapshotKind::Rest,
-            Self::BuiltinAgent => SnapshotKind::Agent,
             Self::V4Extension(_) => SnapshotKind::Extension,
             Self::Compat => SnapshotKind::Compat,
             Self::Compiler => SnapshotKind::Compiler,
@@ -186,15 +180,6 @@ impl RealmKind {
         }
     }
 }
-/// C-MATRIX's entire connected editor closure. Unproven remaining callbacks are
-/// conservatively co-located. Agent is explicitly a native proposal, opt-in only.
-pub fn builtin_cluster(id: &str) -> RealmKind {
-    match id {
-        "theme" | "effects" | "transitions" => RealmKind::BuiltinRest,
-        _ => RealmKind::BuiltinEditor,
-    }
-}
-
 /// A synchronous engine operation runs only on a V8 owner, never the UI thread.
 /// Implementations must check cancellation/deadline while waiting, enforce the
 /// output budget before allocating, and never synchronously enter JS or main.

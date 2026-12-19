@@ -5,7 +5,7 @@
 //! decoder's memory, and the GPU normalization equals the f64 CPU reference
 //! rounded to f32 within 1 ULP (Metal division is not correctly rounded; S6).
 
-use pm_gpu::decode_in::{DecodeImporter, Normalized, required_features};
+use pm_gpu::decode_in::{DecodeImporter, Normalized};
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::decode::{Backend, backends};
 use pm_media::frame::DecodedFrame;
@@ -29,7 +29,7 @@ fn gpu() -> Gpu {
     .expect("a Metal adapter");
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("pm-gpu decode import test"),
-        required_features: required_features(),
+        required_features: wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
         ..Default::default()
     }))
     .expect("a device");
@@ -156,19 +156,10 @@ fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
 }
 
-fn corpus() -> PathBuf {
-    let d = std::env::var_os("PM_MEDIA_CORPUS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/media-corpus")
-        });
-    assert!(
-        d.is_dir(),
-        "run engine/crates/pm-media/tests/corpus/gen.sh first"
-    );
-    d
-}
+#[path = "../../../test_support/media.rs"]
+mod media;
+mod support;
+use support::corpus;
 
 /// Every backend of a file: three frames each (first, middle, last).
 fn run(g: &Gpu, path: &Path, purpose: DecodePurpose) -> Vec<String> {
@@ -262,13 +253,7 @@ fn planar_rgb_dpx() {
     let dir = std::env::temp_dir().join(format!("pm-gpu-dpx-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let dpx = dir.join("frame.dpx");
-    let ffmpeg = std::env::var_os("PM_FFMPEG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap())
-                .join("Library/Caches/powermove-engine/ffmpeg/out")
-        })
-        .join("bin/ffmpeg");
+    let ffmpeg = media::ffmpeg();
     let ok = std::process::Command::new(ffmpeg)
         .args([
             "-v",
@@ -419,7 +404,5 @@ fn luma_only_normalization_loads_the_same_bits() {
         }
     }
     assert!(compact > 0, "no fixture frame took the R32Float luma");
-    assert!(g.importer.free_bytes() > 0, "recycled textures are kept for reuse");
     g.importer.release_free();
-    assert_eq!(g.importer.free_bytes(), 0, "idle release empties the free list");
 }

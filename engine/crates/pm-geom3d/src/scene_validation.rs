@@ -1104,7 +1104,10 @@ pub fn validate_scene(scene: &Map) -> Check {
     }
     if let Some(v) = scene.get("camera") {
         let c = object(v, "scene.camera")?;
-        keys(c, "scene.camera", &["projection", "p"])?;
+        keys(c, "scene.camera", &["projection", "autoOrient", "p"])?;
+        if let Some(v) = c.get("autoOrient") {
+            enumeration(v, "scene.camera.autoOrient", &["target", "off"])?;
+        }
         if let Some(v) = c.get("projection") {
             enumeration(
                 v,

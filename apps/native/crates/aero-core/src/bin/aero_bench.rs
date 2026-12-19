@@ -32,9 +32,7 @@ use pm_aero_core::{
     ToolLease,
 };
 
-// ---------------------------------------------------------------------------
 // Counting allocator: Rust heap allocations on the thread that counts
-// ---------------------------------------------------------------------------
 
 struct Counting;
 
@@ -67,9 +65,6 @@ fn allocations() -> u64 {
     COUNTED.with(Cell::get)
 }
 
-// ---------------------------------------------------------------------------
-// Measures
-// ---------------------------------------------------------------------------
 
 /// Instructions the process has retired.
 fn instructions() -> u64 {
@@ -181,9 +176,6 @@ impl Row {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The in-process model and host
-// ---------------------------------------------------------------------------
 
 const ENDPOINT: &str = "http://127.0.0.1:9/fx";
 const SCHEMA: &str = r#"{"type":"object","properties":{"q":{"type":"string"}}}"#;
@@ -398,9 +390,6 @@ impl Session {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The rows
-// ---------------------------------------------------------------------------
 
 fn run(samples: usize, resume_journal: Option<std::path::PathBuf>) -> String {
     let warm = (samples / 10).max(5);

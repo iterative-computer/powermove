@@ -80,13 +80,6 @@ impl OutputMode {
             },
         }
     }
-    /// `PM_NATIVE_VIEWER_OUTPUT=sdr|pq|hlg` selects the launch mode (verification).
-    pub fn from_env() -> Self {
-        std::env::var("PM_NATIVE_VIEWER_OUTPUT")
-            .ok()
-            .and_then(|s| Self::parse(&s))
-            .unwrap_or_default()
-    }
 }
 
 /// SMPTE ST 2046-1 safe areas: action safe 93 %, title safe 90 % of each axis.
@@ -901,7 +894,7 @@ impl Popout {
         let backdrop = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
         backdrop.setWantsLayer(true);
         if let Some(l) = backdrop.layer() {
-            let ground = pm_shell::native_color(
+            let ground = pm_shell::appkit::native_color(
                 pm_design::Tokens::new(Default::default(), Default::default())
                     .colors
                     .viewer,

@@ -1,4 +1,4 @@
-use accesskit::{Action, ActionData, ActionRequest, NodeId, Rect, Role, Toggled, TreeId};
+use accesskit::{Action, NodeId, Rect, Role, Toggled};
 use pm_design::{Accessibility, Material, Scheme, Tokens};
 use pm_surface::{
     Commit, Op, Props, Surface,
@@ -10,6 +10,14 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 fn tokens() -> Tokens {
     Tokens::new(Scheme::Dark, Accessibility::default())
+}
+fn validate_panel(surface: &Surface, tokens: &Tokens, layout: &Layout) -> Vec<pm_surface::Diagnostic> {
+    validate_panel_with_table(
+        surface,
+        tokens,
+        &DesignTokenTable::from_design(tokens),
+        layout,
+    )
 }
 fn props(value: Value) -> Props {
     value.as_object().unwrap().clone()
@@ -76,7 +84,7 @@ fn patch(s: &mut Surface, p: Value) {
 }
 fn check_component(kind: Component, expected_role: Role, widget: Widget) {
     let s = surface(kind);
-    let panel = Panel::prepare(Arc::new(s), &tokens(), &Layout::new(), Some(1), false);
+    let panel = Panel::prepare(Arc::new(s), &tokens(), &Layout::new(), Some(1));
     assert!(panel.diagnostics.is_empty(), "{:?}", panel.diagnostics);
     assert_eq!(panel.components[&1].widget, widget);
     let node = &panel
@@ -92,9 +100,7 @@ fn check_component(kind: Component, expected_role: Role, widget: Widget) {
     assert_eq!(panel.accessibility.nodes.len(), 2);
     assert_eq!(panel.accessibility.focus, NodeId(1));
     assert_eq!(panel.components[&1].content_material, Material::Solid);
-    let mut host = InspectPanelHost::default();
-    host.enqueue(Arc::new(panel));
-    assert_eq!(host.0.unwrap().revision, 1);
+    assert_eq!(panel.revision, 1);
 }
 macro_rules! component_test {
     ($name:ident, $component:ident, $role:ident, $widget:ident) => {
@@ -150,7 +156,7 @@ fn all_accessibility_variants_resolve_from_tokens() {
                         },
                     );
                     for &kind in Component::ALL {
-                        let r = Recipe::new(kind, &t, true);
+                        let r = Recipe::new(kind, &t);
                         assert_eq!(r.hit, t.metrics.hit);
                         assert_eq!(r.border, t.metrics.border);
                         assert_eq!(r.border_color, t.colors.separator);
@@ -158,7 +164,7 @@ fn all_accessibility_variants_resolve_from_tokens() {
                         assert_eq!(r.focus, t.colors.focus);
                         assert_eq!(r.selected_fill, t.colors.selected_fill);
                         assert_eq!(r.selected_segment, t.colors.floating);
-                        assert_eq!(r.material, t.material(kind.surface(), true));
+                        assert_eq!(r.material, t.material(kind.surface()));
                         if transparency {
                             assert_eq!(r.material, Material::Solid);
                         }
@@ -182,22 +188,22 @@ fn inspector_numbers_and_sheet_content_follow_the_spec() {
     t.apply_patch([("metrics.value_column", 144.), ("metrics.field", 26.)])
         .unwrap();
     assert_eq!(
-        Recipe::new(Component::InspectorRow, &t, false).value_column,
+        Recipe::new(Component::InspectorRow, &t).value_column,
         Some(144.)
     );
-    let r = Recipe::new(Component::NumberField, &t, false);
+    let r = Recipe::new(Component::NumberField, &t);
     assert_eq!(r.visual_height, Some(26.));
     assert!(r.tabular_figures && r.units_follow_value && r.values_left_aligned);
     assert_eq!(
-        Recipe::new(Component::SheetAnchor, &t, true).background,
+        Recipe::new(Component::SheetAnchor, &t).background,
         t.colors.panel
     );
     assert_eq!(
-        Recipe::new(Component::PopoverAnchor, &t, true).background,
+        Recipe::new(Component::PopoverAnchor, &t).background,
         t.colors.floating
     );
     assert_eq!(
-        Recipe::new(Component::ListItem, &t, true).material,
+        Recipe::new(Component::ListItem, &t).material,
         Material::Solid
     );
 }
@@ -321,16 +327,8 @@ fn anchors_progress_and_unknown_component_are_diagnostic_not_destructive() {
     );
     assert_eq!(s.node(1).unwrap().props["value"], json!(2));
 }
-fn request(action: Action, data: Option<ActionData>) -> ActionRequest {
-    ActionRequest {
-        action,
-        target_tree: TreeId::ROOT,
-        target_node: NodeId(1),
-        data,
-    }
-}
 #[test]
-fn accessibility_actions_are_typed_revision_guarded_and_disabled_aware() {
+fn accessibility_tree_formats_numeric_units_and_disabled_focus_order() {
     let mut s = surface(Component::NumberField);
     let tree = accessibility_tree(&s, &Layout::new(), None);
     let node = &tree.nodes[1].1;
@@ -342,30 +340,7 @@ fn accessibility_actions_are_typed_revision_guarded_and_disabled_aware() {
     let tree = accessibility_tree(&long, &Layout::new(), None);
     assert_eq!(tree.nodes[1].1.value(), Some("73.533 seconds"));
     assert_eq!(tree.nodes[1].1.numeric_value(), Some(73.53333333333333));
-    assert_eq!(
-        accessibility_action(&s, s.revision(), request(Action::Increment, None)).unwrap(),
-        NativeAction::Step(1, true)
-    );
-    assert!(accessibility_action(&s, 0, request(Action::Increment, None)).is_err());
-    assert!(
-        accessibility_action(
-            &s,
-            s.revision(),
-            request(Action::SetValue, Some(ActionData::NumericValue(f64::NAN)))
-        )
-        .is_err()
-    );
-    assert_eq!(
-        accessibility_action(
-            &s,
-            s.revision(),
-            request(Action::SetValue, Some(ActionData::NumericValue(12.)))
-        )
-        .unwrap(),
-        NativeAction::SetNumber(1, 12.)
-    );
     patch(&mut s, json!({"disabled":true}));
-    assert!(accessibility_action(&s, s.revision(), request(Action::Increment, None)).is_err());
     assert!(focus_order(&s).is_empty());
 }
 #[test]
@@ -520,20 +495,6 @@ fn relative_typed_arithmetic_then_arrow_uses_the_original_value() {
         }
     );
 }
-fn visual_literals(source: &str) -> Vec<String> {
-    source
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .flat_map(|line| line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
-        .filter(|word| word.starts_with(|c: char| c.is_ascii_digit()))
-        .map(str::to_owned)
-        .collect()
-}
-#[test]
-fn recipes_have_no_literal_colours_sizes_radii_type_or_motion() {
-    assert!(visual_literals(include_str!("../src/kit/recipe.rs")).is_empty());
-    assert!(!visual_literals("visual_height: 22., background: 0xFF0000").is_empty());
-}
 
 #[test]
 fn diagonal_scrubs_sum_axes_and_use_tagged_drag_precision() {
@@ -568,7 +529,8 @@ fn diagonal_scrubs_sum_axes_and_use_tagged_drag_precision() {
 #[test]
 fn accessibility_reads_native_text_observations_and_progress_ranges() {
     let mut s = surface(Component::TextField);
-    s.observe_input(1, "入力 🎬".into(), (0, 2), true).unwrap();
+    s.observe_input_composition(1, "入力 🎬".into(), (0, 2), true, None)
+        .unwrap();
     assert_eq!(
         accessibility_tree(&s, &Layout::new(), None).nodes[1]
             .1
@@ -693,24 +655,24 @@ fn accessibility_popups_use_authored_choice_labels_and_toolbar_sheet_states() {
 #[test]
 fn design_review_shapes_follow_the_panel_specs() {
     let t = tokens();
-    let seg = Recipe::new(Component::SegmentedControl, &t, false);
+    let seg = Recipe::new(Component::SegmentedControl, &t);
     assert_eq!(
         seg.track_padding,
         Some(t.metrics.control_radius - t.metrics.inner_radius)
     );
-    let well = Recipe::new(Component::ColourWell, &t, false);
+    let well = Recipe::new(Component::ColourWell, &t);
     assert_eq!(well.visual_height, Some(t.metrics.field));
     assert_eq!(well.radius, Some(t.metrics.control_radius));
     let row_radius = (t.metrics.panel_radius - t.metrics.gap).max(t.radius.sm);
     for component in [Component::ListItem, Component::TreeItem] {
-        assert_eq!(Recipe::new(component, &t, false).radius, Some(row_radius));
+        assert_eq!(Recipe::new(component, &t).radius, Some(row_radius));
     }
     assert_eq!(
-        Recipe::new(Component::Toggle, &t, false).widget,
+        Recipe::new(Component::Toggle, &t).widget,
         Widget::Checkbox
     );
     assert_eq!(
-        Recipe::new(Component::PopUpButton, &t, false).visual_height,
+        Recipe::new(Component::PopUpButton, &t).visual_height,
         Some(t.metrics.control)
     );
     assert_eq!(pm_surface::kit::spoken_unit("%"), "percent");

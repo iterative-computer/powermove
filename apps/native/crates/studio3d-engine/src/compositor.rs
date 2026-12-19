@@ -137,6 +137,73 @@ impl Pass {
         self.prepared_materials = Some((request.clone(),tier));
         Ok(())
     }
+    /// The request the 3D scene is traced at, with its materials and splats ready.
+    fn prepare(&mut self, request: &SceneRequest, tier: Tier) -> Result<SceneRequest, String> {
+        let request = if matches!(tier, Tier::Final { .. }) {
+            scaled_export_request(request, self.source.final_render_scale(request)?)?
+        } else {
+            request.clone()
+        };
+        self.prepare_materials(&request, tier)?;
+        if self
+            .splat_cache
+            .as_ref()
+            .is_none_or(|(key, _)| *key != request)
+        {
+            self.splat_cache = Some((request.clone(), self.source.splat_layers(&request)?));
+        }
+        Ok(request)
+    }
+    fn is_cached(&self, request: &SceneRequest, tier: Tier) -> bool {
+        self.cached.as_ref().is_some_and(|(t, interactive, scene)| {
+            *t == tier
+                && *interactive == self.source.is_interactive_preview()
+                && scene.request == *request
+        })
+    }
+    /// Trace the scene once for every layer, or with `group` joined in one picture.
+    fn trace(&mut self, request: &SceneRequest, tier: Tier, group: &[&str]) -> Result<(), String> {
+        let service = self.service.as_mut().unwrap();
+        let rendered = if group.is_empty() {
+            service.render_bottom_up(self.source.as_ref(), request.clone(), tier)?
+        } else {
+            service.render_bottom_up_combined(self.source.as_ref(), request.clone(), tier, group)?
+        };
+        if std::env::var_os("STUDIO_TIMINGS").is_some() {
+            let gpu_mb = service
+                .allocated_gpu_bytes()
+                .map_or(-1.0, |b| b as f64 / (1024.0 * 1024.0));
+            eprintln!(
+                "STUDIO_FRAME_TIMING ticks={} size={}x{} tier={tier:?} hardware_rt={} prepare_ms={:.3} total_ms={:.3} gpu_alloc_mb={gpu_mb:.1} geometry_uploads={} texture_uploads={} scene_updates={} blas_builds={} pipeline={:?}",
+                request.ticks,
+                request.width,
+                request.height,
+                rendered.hardware_rt,
+                rendered.timings.prepare_ms,
+                rendered.timings.total_ms,
+                service.geometry_uploads(),
+                service.texture_uploads(),
+                service.scene_updates(),
+                service.blas_builds(),
+                rendered.timings.pipeline,
+            );
+            #[cfg(feature = "oidn")]
+            eprintln!(
+                "STUDIO_OIDN_TIMING ticks={} filter={:?} init_ms={:.3} reused={}",
+                request.ticks,
+                rendered.timings.oidn,
+                rendered.timings.oidn_init_ms,
+                rendered.timings.oidn_reused
+            );
+        }
+        self.cached_group.clear();
+        if rendered.layers.first().is_some_and(|l| l.layer.is_empty()) {
+            self.cached_group.extend(group.iter().map(|id| (*id).to_owned()));
+        }
+        self.cached = Some((tier, self.source.is_interactive_preview(), rendered));
+        self.traces += 1;
+        Ok(())
+    }
     fn render_texture(
         &mut self,
         layer: &str,
@@ -144,38 +211,13 @@ impl Pass {
         tier: Tier,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<wgpu::Texture, String> {
-        let scaled=if matches!(tier,Tier::Final{..}) {
-            Some(scaled_export_request(request,self.source.final_render_scale(request)?)?)
-        } else {None};
-        let request=scaled.as_ref().unwrap_or(request);
-        self.prepare_materials(request, tier)?;
+        let request = &self.prepare(request, tier)?;
         let service = self.service.as_ref().unwrap();
         let device = service.device().unwrap();
         let queue = service.queue().unwrap();
-        if self
-            .splat_cache
-            .as_ref()
-            .is_none_or(|(key, _)| key != request)
-        {
-            self.splat_cache = Some((request.clone(), self.source.splat_layers(request)?));
-        }
-        if let Some(splat) = self
-            .splat_cache
-            .as_ref()
-            .unwrap()
-            .1
-            .iter()
-            .find(|s| s.id == layer)
-        {
-            for failure in self.source.layer_failures(request)? {
-                if !self
-                    .failures
-                    .iter()
-                    .any(|f| f.composition == failure.composition && f.layer == failure.layer)
-                {
-                    self.failures.push(failure);
-                }
-            }
+        let (_, splats) = self.splat_cache.as_ref().unwrap();
+        if let Some(splat) = splats.iter().find(|s| s.id == layer) {
+            note_failures(&mut self.failures, &self.source.layer_failures(request)?);
             let color = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Studio splat compositor layer"),
                 size: wgpu::Extent3d {
@@ -197,58 +239,16 @@ impl Pass {
                 .record(device, queue, encoder, splat, &color)?;
             return Ok(color);
         }
-        let interactive_preview = self.source.is_interactive_preview();
-        if self
-            .cached
-            .as_ref()
-            .is_none_or(|(t, ip, s)| {
-                *t != tier
-                    || *ip != interactive_preview
-                    || s.request != *request
-                    || (s.layers.first().is_some_and(|l| l.layer.is_empty())
-                        && !s.layers.iter().any(|l| l.layer == layer))
-            })
-        {
-            let rendered = self.service.as_mut().unwrap().render_bottom_up(
-                self.source.as_ref(),
-                request.clone(),
-                tier,
-            )?;
-            if std::env::var_os("STUDIO_TIMINGS").is_some() {
-                let service = self.service.as_ref().unwrap();
-                let gpu_mb = service
-                    .allocated_gpu_bytes()
-                    .map_or(-1.0, |b| b as f64 / (1024.0 * 1024.0));
-                eprintln!(
-                    "STUDIO_FRAME_TIMING ticks={} size={}x{} tier={tier:?} hardware_rt={} prepare_ms={:.3} total_ms={:.3} gpu_alloc_mb={gpu_mb:.1} geometry_uploads={} texture_uploads={} scene_updates={} blas_builds={} pipeline={:?}",
-                    request.ticks,
-                    request.width,
-                    request.height,
-                    rendered.hardware_rt,
-                    rendered.timings.prepare_ms,
-                    rendered.timings.total_ms,
-                    service.geometry_uploads(),
-                    service.texture_uploads(),
-                    service.scene_updates(),
-                    service.blas_builds(),
-                    rendered.timings.pipeline,
-                );
-                #[cfg(feature="oidn")]
-                eprintln!("STUDIO_OIDN_TIMING ticks={} filter={:?} init_ms={:.3} reused={}",request.ticks,rendered.timings.oidn,rendered.timings.oidn_init_ms,rendered.timings.oidn_reused);
-            }
-            self.cached = Some((tier, interactive_preview, rendered));
-            self.traces += 1;
+        // A picture of a whole group has no layers of its own to hand out.
+        let only_grouped = self.cached.as_ref().is_some_and(|(_, _, scene)| {
+            scene.layers.first().is_some_and(|l| l.layer.is_empty())
+                && !scene.layers.iter().any(|l| l.layer == layer)
+        });
+        if only_grouped || !self.is_cached(request, tier) {
+            self.trace(request, tier, &[])?;
         }
         let scene = &self.cached.as_ref().unwrap().2;
-        for failure in &scene.failures {
-            if !self
-                .failures
-                .iter()
-                .any(|f| f.composition == failure.composition && f.layer == failure.layer)
-            {
-                self.failures.push(failure.clone());
-            }
-        }
+        note_failures(&mut self.failures, &scene.failures);
         if let Some(failure) = scene.failures.iter().find(|f| f.layer == layer) {
             return Err(failure.message.clone());
         }
@@ -269,87 +269,16 @@ impl Pass {
         if tier == Tier::Fast || layers.len() < 2 {
             return Ok(None);
         }
-        let scaled = if matches!(tier, Tier::Final { .. }) {
-            Some(scaled_export_request(request, self.source.final_render_scale(request)?)?)
-        } else {
-            None
-        };
-        let request = scaled.as_ref().unwrap_or(request);
-        self.prepare_materials(request, tier)?;
-        if self
-            .splat_cache
-            .as_ref()
-            .is_none_or(|(key, _)| key != request)
-        {
-            self.splat_cache = Some((request.clone(), self.source.splat_layers(request)?));
-        }
-        if self
-            .splat_cache
-            .as_ref()
-            .unwrap()
-            .1
-            .iter()
-            .any(|s| layers.contains(&s.id.as_str()))
-        {
+        let request = &self.prepare(request, tier)?;
+        let (_, splats) = self.splat_cache.as_ref().unwrap();
+        if splats.iter().any(|s| layers.contains(&s.id.as_str())) {
             return Ok(None);
         }
-        let interactive_preview = self.source.is_interactive_preview();
-        if self
-            .cached
-            .as_ref()
-            .is_none_or(|(t, ip, s)| *t != tier || *ip != interactive_preview || s.request != *request)
-        {
-            let rendered = self.service.as_mut().unwrap().render_bottom_up_combined(
-                self.source.as_ref(),
-                request.clone(),
-                tier,
-                layers,
-            )?;
-            if std::env::var_os("STUDIO_TIMINGS").is_some() {
-                let service = self.service.as_ref().unwrap();
-                let gpu_mb = service
-                    .allocated_gpu_bytes()
-                    .map_or(-1.0, |b| b as f64 / (1024.0 * 1024.0));
-                eprintln!(
-                    "STUDIO_FRAME_TIMING ticks={} size={}x{} tier={tier:?} hardware_rt={} prepare_ms={:.3} total_ms={:.3} gpu_alloc_mb={gpu_mb:.1} geometry_uploads={} texture_uploads={} scene_updates={} blas_builds={} pipeline={:?}",
-                    request.ticks,
-                    request.width,
-                    request.height,
-                    rendered.hardware_rt,
-                    rendered.timings.prepare_ms,
-                    rendered.timings.total_ms,
-                    service.geometry_uploads(),
-                    service.texture_uploads(),
-                    service.scene_updates(),
-                    service.blas_builds(),
-                    rendered.timings.pipeline,
-                );
-                #[cfg(feature = "oidn")]
-                eprintln!(
-                    "STUDIO_OIDN_TIMING ticks={} filter={:?} init_ms={:.3} reused={}",
-                    request.ticks,
-                    rendered.timings.oidn,
-                    rendered.timings.oidn_init_ms,
-                    rendered.timings.oidn_reused
-                );
-            }
-            self.cached_group.clear();
-            if rendered.layers.first().is_some_and(|l| l.layer.is_empty()) {
-                self.cached_group.extend(layers.iter().map(|id| (*id).to_owned()));
-            }
-            self.cached = Some((tier, interactive_preview, rendered));
-            self.traces += 1;
+        if !self.is_cached(request, tier) {
+            self.trace(request, tier, layers)?;
         }
         let scene = &self.cached.as_ref().unwrap().2;
-        for failure in &scene.failures {
-            if !self
-                .failures
-                .iter()
-                .any(|f| f.composition == failure.composition && f.layer == failure.layer)
-            {
-                self.failures.push(failure.clone());
-            }
-        }
+        note_failures(&mut self.failures, &scene.failures);
         if !scene.failures.is_empty() {
             return Ok(None);
         }
@@ -359,6 +288,17 @@ impl Pass {
             return Ok(Some(scene.layers[0].texture.clone()));
         }
         Ok(None)
+    }
+}
+/// Keep the first failure of each layer.
+fn note_failures(known: &mut Vec<pm_render::LayerFailure>, failures: &[pm_render::LayerFailure]) {
+    for failure in failures {
+        if !known
+            .iter()
+            .any(|f| f.composition == failure.composition && f.layer == failure.layer)
+        {
+            known.push(failure.clone());
+        }
     }
 }
 impl Backend for Pass {

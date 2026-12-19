@@ -35,6 +35,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use pm_media::audio::{chromium_clip, s16};
 use pm_media::sys::ffmpeg as ff;
 
 use crate::error::{AudioError, Result};
@@ -87,7 +88,6 @@ type Free = unsafe extern "C" fn(*mut c_void);
 type Version = unsafe extern "C" fn() -> u32;
 
 struct Lib {
-    path: PathBuf,
     alloc_format: AllocFormat,
     malloc: Malloc,
     alloc_io: AllocIo,
@@ -171,7 +171,6 @@ fn load() -> Option<Lib> {
             return None;
         }
         Some(Lib {
-            path,
             alloc_format: sym!("avformat_alloc_context"),
             malloc: sym!("av_malloc"),
             alloc_io: sym!("avio_alloc_context"),
@@ -202,11 +201,6 @@ fn lib() -> Option<&'static Lib> {
     LIB.get_or_init(load).as_ref()
 }
 
-/// Whether today's decoder is loaded in this process, and from where.
-pub fn library() -> Option<&'static Path> {
-    lib().map(|l| l.path.as_path())
-}
-
 type FileKey = (PathBuf, u64, Option<std::time::SystemTime>);
 
 fn file_key(path: &Path) -> Option<FileKey> {
@@ -231,23 +225,6 @@ pub fn known_length(path: &Path) -> Option<u64> {
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
         .copied()
-}
-
-/// Today's decoded length (`decodeAudioData` decodes the whole file): the
-/// file's shared decode gives it when it ends. `blocking` waits for it (an
-/// export's plan); otherwise `None` until it is known, so no mix build or
-/// playback control waits on it.
-pub fn count_length(path: &Path, channels: usize, blocking: bool) -> Option<u64> {
-    if let Some(n) = known_length(path) {
-        return Some(n);
-    }
-    if !blocking {
-        return None;
-    }
-    ChromiumDecoder::open(path, channels)
-        .ok()
-        .flatten()
-        .and_then(|mut d| d.count_frames().ok())
 }
 
 /// A notice for a mix whose voices use these codecs when today's decoder is
@@ -469,17 +446,16 @@ impl Session {
                     let f = &*self.frame;
                     let n = f.nb_samples.max(0) as usize;
                     let ch = f.ch_layout.nb_channels.max(1) as usize;
-                    let clip = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(-1.0, 1.0) };
                     for (c, dst) in out.iter_mut().enumerate() {
                         let k = c.min(ch - 1);
                         match f.format {
                             x if x == ff::AV_SAMPLE_FMT_FLT => {
                                 let p = *f.extended_data.cast::<*const f32>();
-                                dst.extend((0..n).map(|i| clip(*p.add(i * ch + k))));
+                                dst.extend((0..n).map(|i| chromium_clip(*p.add(i * ch + k))));
                             }
                             x if x == ff::AV_SAMPLE_FMT_FLTP => {
                                 let p = *f.extended_data.cast::<*const f32>().add(k);
-                                dst.extend((0..n).map(|i| clip(*p.add(i))));
+                                dst.extend((0..n).map(|i| chromium_clip(*p.add(i))));
                             }
                             x if x == ff::AV_SAMPLE_FMT_S16 => {
                                 let p = *f.extended_data.cast::<*const i16>();
@@ -525,12 +501,6 @@ impl Session {
             }
         }
     }
-}
-
-/// 16-bit to float with one scale on both sides of zero (X-R5), as
-/// `pm_media::audio` converts.
-fn s16(v: i16) -> f32 {
-    f32::from(v) * (1.0 / 32768.0)
 }
 
 impl Drop for Session {
@@ -590,30 +560,6 @@ fn wholes() -> &'static Wholes {
     WHOLES.get_or_init(Default::default)
 }
 
-/// Resident sample bytes outside SourceCache (zero: shared PCM is on disk).
-pub fn resident_bytes() -> usize {
-    let live: Vec<std::sync::Arc<Whole>> = wholes()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .filter_map(std::sync::Weak::upgrade)
-        .collect();
-    live.iter().map(|w| w.bytes()).sum()
-}
-
-/// Resident sample bytes of an open spool (zero); None after its last reader.
-pub fn resident_bytes_of(path: &Path) -> Option<usize> {
-    let key = file_key(path)?;
-    let live: Vec<std::sync::Arc<Whole>> = wholes()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter(|((k, _), _)| *k == key)
-        .filter_map(|(_, w)| w.upgrade())
-        .collect();
-    (!live.is_empty()).then(|| live.iter().map(|w| w.bytes()).sum())
-}
-
 impl Whole {
     /// The open decode of `path`, or a new one (its session opened here, so a
     /// file today's library cannot open fails now; the decode runs on its
@@ -657,11 +603,6 @@ impl Whole {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Decoded> {
         self.decoded.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn bytes(&self) -> usize {
-        // PCM lives in the temporary file. Only SourceCache's blocks are resident.
-        0
     }
 
     /// The decode: waits for a slot unless a reader wants it, then appends

@@ -36,7 +36,7 @@ impl Binding {
             Self::Content { layer, field } => Some(PropertyId::new(layer, format!("c.{field}"))),
             Self::Layer { layer, field } => Some(PropertyId::new(
                 layer,
-                format!("l.{}", storage_field(field)),
+                format!("l.{}", pm_kernel::model::layer_storage_key(field)),
             )),
             _ => None,
         }
@@ -64,13 +64,6 @@ impl Binding {
             },
             _ => self.clone(),
         }
-    }
-}
-fn storage_field(field: &str) -> &str {
-    match field {
-        "visible" => "on",
-        "motionBlur" => "mblur",
-        _ => field,
     }
 }
 
@@ -254,7 +247,7 @@ impl Inspector {
             Binding::Layer { layer, field } => {
                 let value = self
                     .layer_node(layer)?
-                    .get(storage_field(field))
+                    .get(pm_kernel::model::layer_storage_key(field))
                     .map(pm_model::Node::to_value)
                     .unwrap_or(if field == "continuousRaster" {
                         Value::Bool(false)
@@ -264,7 +257,7 @@ impl Inspector {
                 );
                 if value.get("kf").is_some() {
                     self.evaluate(
-                        &PropertyId::new(layer, format!("l.{}", storage_field(field))),
+                        &PropertyId::new(layer, format!("l.{}", pm_kernel::model::layer_storage_key(field))),
                         time,
                     )
                 } else {

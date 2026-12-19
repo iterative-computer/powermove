@@ -3,6 +3,7 @@ import type { ModelPartItem, PartsSectionData, Row } from "../contracts";
 import { InspectorPanel } from "../view";
 import { binding, fixture, snapshot } from "./fixture";
 import { Probe } from "./probe";
+import { read } from "../../../test/reader";
 
 function part(v: string, props: Partial<ModelPartItem> = {}): ModelPartItem {
   return {
@@ -76,15 +77,23 @@ test("Parts tree renders grouped controls, selects and edits through the inspect
   await f.session.start();
   try {
     await p.render(<InspectorPanel session={f.session} />);
-    expect(p.result.diagnostics).toEqual([]);
-    expect(p.result.wireDiagnostics).toEqual([]);
-    expect(p.node("parts:scroll").props.role).toBe("tree");
-    expect(p.node("parts:whole").props["aria-selected"]).toBe(true);
-    expect(
-      Object.values(p.result.nodes).some(({ text }) =>
-        text.includes("Double-click the model"),
-      ),
-    ).toBe(true);
+    const partsOf = () => {
+      const { lines } = read(p.commits);
+      return lines.slice(lines.indexOf('DisclosureTriangle "Parts" open'));
+    };
+    expect(partsOf()).toEqual([
+      'DisclosureTriangle "Parts" open',
+      'GenericContainer "Model parts"',
+      'TreeItem "Whole Model" selected',
+      '"Whole Model"',
+      'TreeItem "Wrapper" open',
+      'Button "Collapse Wrapper"',
+      '"Wrapper"',
+      'Button "Hide Wrapper" off',
+      'TreeItem "Body" = "Changed"',
+      'Button "Show Body" on',
+      '"Double-click the model in the viewer to pick a part, then drag it with the handles."',
+    ]);
 
     await p.drive("parts:expand:0", "click");
     expect(() => p.node("parts:item:0_0")).toThrow();
@@ -111,8 +120,25 @@ test("Parts tree renders grouped controls, selects and edits through the inspect
     await f.publish();
     await f.session.settled();
     await p.flush();
-    expect(p.node("parts:item:0_0").props["aria-selected"]).toBe(true);
-    expect(p.node("parts:visible:0_0").props["aria-pressed"]).toBe(false);
+    const axes = (name: string, unit = "") => [
+      `Button "Keyframe, ${name}" = "not animated"`,
+      `"${name}"`,
+      ...["X", "Y", "Z"].map((a) => `NumberInput "${name} ${a}" = "0${unit}"`),
+    ];
+    expect(partsOf().slice(6)).toEqual([
+      '"Wrapper"',
+      'Button "Hide Wrapper" off',
+      'TreeItem "Body" = "Changed" selected',
+      'Button "Hide Body" off',
+      '"Body"',
+      'Button "Reset Body" (Put Body back where the model file has it)',
+      '"Reset"',
+      ...axes("Position"),
+      ...axes("Rotation", " degrees"),
+      'Button "Keyframe, Scale" = "not animated"',
+      '"Scale"',
+      'NumberInput "Scale" = "100 percent"',
+    ]);
     for (const row of transforms) {
       if (row.control.kind !== "number")
         throw new Error("Expected number axes");

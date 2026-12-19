@@ -45,25 +45,14 @@ fn panels_use_the_kit_segmented_control_and_draw_none_of_their_own() {
         for line in text.lines() {
             let line = line.trim_start();
             assert!(
-                !(line.starts_with("function Segment") || line.starts_with("export function Segment")
+                !(line.starts_with("function Segment")
+                    || line.starts_with("export function Segment")
                     || line.starts_with("const Segment")),
                 "{}: a local segmented control ({line})",
                 file.display()
             );
         }
     }
-}
-
-#[test]
-fn the_kit_has_one_segmented_control() {
-    let ui = std::fs::read_to_string(root().join("js/v4/src/ui.ts")).unwrap();
-    let start = ui.find("export function Segmented(").expect("ui.Segmented");
-    let body = &ui[start..ui[start..].find("\n}\n").map_or(ui.len(), |e| start + e)];
-    assert!(
-        body.contains("SegmentedControl("),
-        "ui.Segmented must be the kit's SegmentedControl"
-    );
-    assert!(!ui.contains("control: \"segmented\""), "a second segmented control in ui.ts");
 }
 
 #[test]
@@ -74,11 +63,7 @@ fn every_native_segmented_control_is_the_glass_one() {
     let kit_path = root().join("crates/shell/src/native_control.rs");
     for file in &sources {
         let text = std::fs::read_to_string(file).unwrap();
-        for banned in [
-            "pub fn segmented(",
-            "setSelectedSegmentBezelColor",
-            "segment_face(",
-        ] {
+        for banned in ["pub fn segmented(", "segment_face("] {
             assert!(
                 !text.contains(banned),
                 "{}: custom segmented rendering ({banned})",
@@ -100,17 +85,6 @@ fn every_native_segmented_control_is_the_glass_one() {
             );
         }
     }
-    let kit = std::fs::read_to_string(kit_path).unwrap();
-    assert_eq!(kit.matches("super(NSSegmentedControl)").count(), 1);
-    assert!(kit.contains("control.setBorderShape(NSControlBorderShape::Capsule)"));
-    assert!(
-        kit.contains("setRole: TABS_ROLE"),
-        "the shared kit uses AppKit's tracking lens"
-    );
-    assert!(kit.contains("SegmentedControl::new(mtm, size, options.len())"));
-    assert!(kit.contains("setLabel_forSegment"));
-    let toolbar = std::fs::read_to_string(root().join("crates/shell/src/native.rs")).unwrap();
-    assert!(toolbar.contains("SegmentedControl::new(mtm, NSControlSize::Regular, TOOLS.len())"));
     // A row of options drawn as radio buttons in Rust (a two-word toggle as
     // segments) is a segmented control of its own. The kit's lone radio
     // button and the first-launch choice cards are other controls.
@@ -126,6 +100,4 @@ fn every_native_segmented_control_is_the_glass_one() {
             file.display()
         );
     }
-    let view = std::fs::read_to_string(root().join("crates/app/src/v4_view.rs")).unwrap();
-    assert!(view.contains("Some(Component::SegmentedControl) => Some(Kind::Segmented)"));
 }

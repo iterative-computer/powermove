@@ -98,7 +98,7 @@ fn export(project_path: &Path, output: &Path, fonts: RenderFonts) {
     fonts.sync(&mut renderer, &mut None);
     let quality = var("PM_NOISE_QUALITY")
         .map(|q| serde_json::from_str(&q).unwrap_or(serde_json::Value::String(q)));
-    studio::attach_with_export_options_fonts_sequence(
+    studio::attach_with_export_options(
         &mut renderer, doc.clone(), &media, &comp, quality, 1., Some(&fonts), frames > 1,
     )
     .unwrap();

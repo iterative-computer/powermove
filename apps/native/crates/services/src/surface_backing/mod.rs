@@ -5,40 +5,22 @@
 pub mod authorization;
 pub mod copy;
 pub mod generated;
-pub mod generated_points;
 pub mod maintenance;
 pub mod mixer;
 pub mod onboarding;
 pub mod projects;
-pub mod workspaces;
 
+pub use crate::ticket::Ticket;
+pub(crate) use crate::ticket::next_ticket as ticket;
 use crate::{Result, ServiceError, ServiceErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Session identity must change on close/reopen, including reopening the same id.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Session {
     pub project: String,
     pub incarnation: u64,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ticket(u64);
-pub(crate) fn ticket() -> Ticket {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let mut n = NEXT.load(Ordering::Relaxed);
-    loop {
-        match NEXT.compare_exchange_weak(
-            n,
-            n.checked_add(1).expect("surface ticket space exhausted"),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return Ticket(n),
-            Err(actual) => n = actual,
-        }
-    }
 }
 pub(crate) fn invalid(why: &str) -> ServiceError {
     ServiceError::message(ServiceErrorCode::InvalidInput, why)

@@ -87,12 +87,6 @@ impl EffectSelection {
         self.focus = Some(id.into());
         Ok(())
     }
-    /// Background/outside clears; nested controls and parameter surfaces retain.
-    pub fn pointer_outside(&mut self, inside_effect_surface: bool) {
-        if !inside_effect_surface {
-            self.clear();
-        }
-    }
     pub fn navigate(
         &mut self,
         ordered: &[String],
@@ -121,48 +115,6 @@ impl EffectSelection {
         self.anchor.get_or_insert_with(|| focused.into());
         self.focus = Some(ordered[to].clone());
         Ok(())
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EffectUiAction {
-    Navigate(i32),
-    Reorder(i32),
-    Copy,
-    Paste,
-    Delete,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KeyDisposition {
-    Decline,
-    Consume(EffectUiAction),
-}
-impl EffectUiAction {
-    /// Only the row route calls this: focused nested fields retain their keys.
-    pub fn key(key: &str, mods: Modifiers, nested_control: bool) -> KeyDisposition {
-        if nested_control {
-            return KeyDisposition::Decline;
-        }
-        let action = match key.to_ascii_lowercase().as_str() {
-            "arrowup" => {
-                if mods.alt {
-                    Self::Reorder(-1)
-                } else {
-                    Self::Navigate(-1)
-                }
-            }
-            "arrowdown" => {
-                if mods.alt {
-                    Self::Reorder(1)
-                } else {
-                    Self::Navigate(1)
-                }
-            }
-            "backspace" | "delete" => Self::Delete,
-            "c" if mods.command() => Self::Copy,
-            "v" if mods.command() => Self::Paste,
-            _ => return KeyDisposition::Decline,
-        };
-        KeyDisposition::Consume(action)
     }
 }
 impl Inspector {

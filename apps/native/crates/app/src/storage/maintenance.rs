@@ -452,6 +452,7 @@ fn clean_mcp(
 
 /// Called from the storage worker. A test calling this from the main thread
 /// gets a clear error before any profile IO.
+#[cfg(test)]
 pub(super) fn clean(
     profile: &Path,
     buckets: &BTreeSet<Bucket>,

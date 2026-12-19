@@ -27,13 +27,6 @@ use crate::node;
 use crate::scope::{Scope, js_max, js_min};
 use crate::transform::Mat2d;
 
-/// `TEXT_ANIMATOR_PROPERTIES`: offsets are added at full weight; scale and
-/// opacity are target percentages.
-pub const PROPERTIES: [&str; 11] = [
-    "opacity", "x", "y", "scale", "scaleX", "scaleY", "rotation", "skew", "tracking", "blur",
-    "color",
-];
-
 /// Parse an animator effect-control channel key (`fx.<effectId>.<paramKey>`).
 pub fn parse_effect_channel(key: &str) -> Option<(&str, &str)> {
     let rest = key.strip_prefix("fx.")?;
@@ -496,14 +489,6 @@ pub fn ease_progress(
 pub fn stagger_length(values: &Content, count: usize, order: Order) -> f64 {
     js_max(0.0, num(get(values, "duration"), 0.5))
         + js_max(0.0, num(get(values, "stagger"), 0.0)) * rank_span(order, count)
-}
-
-/// `staggerWindow(values, count, order)`: start, duration, cascade, end.
-pub fn stagger_window(values: &Content, count: usize, order: Order) -> [f64; 4] {
-    let start = num(get(values, "delay"), 0.0);
-    let duration = js_max(0.0, num(get(values, "duration"), 0.5));
-    let cascade = js_max(0.0, num(get(values, "stagger"), 0.0)) * rank_span(order, count);
-    [start, duration, cascade, start + duration + cascade]
 }
 
 /// JavaScript's `\s` (WhiteSpace and LineTerminator).

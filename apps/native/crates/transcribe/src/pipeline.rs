@@ -540,22 +540,6 @@ pub enum Failure {
     Audio(String),
     Model(String),
 }
-/// The whole job: `audio` holds the span from `span.start`, `seconds` its
-/// expected length (for progress). Cancel is checked between windows; the
-/// recognizer's own abort flag stops a window in progress.
-#[allow(clippy::too_many_arguments)]
-pub fn transcribe(
-    recognizer: &mut dyn Recognizer,
-    audio: &mut dyn Audio,
-    span: Span,
-    seconds: Option<f64>,
-    timing: Timing,
-    lag: Option<[f64; 3]>,
-    cancel: &std::sync::atomic::AtomicBool,
-    progress: &mut dyn FnMut(f64),
-) -> Result<Heard, Failure> {
-    transcribe_aligned(recognizer, audio, span, seconds, timing, lag, None, cancel, progress)
-}
 /// Re-times a transcript's words on its sound: it hears the audio as it is
 /// decoded and fits the joined words at the end ([`crate::align::Aligner`]
 /// in the app, a stand-in in tests).
@@ -1030,12 +1014,13 @@ mod tests {
         let span = padded_span(Some(3.), Some(52.));
         assert_eq!(span.start, 2.);
         let mut seen = vec![];
-        let heard = transcribe(
+        let heard = transcribe_aligned(
             &mut Echo(0),
             &mut Blocks(blocks),
             span,
             Some(51.),
             Timing::Word,
+            None,
             None,
             &std::sync::atomic::AtomicBool::new(false),
             &mut |p| seen.push(p),
@@ -1051,12 +1036,13 @@ mod tests {
         assert_eq!(seen.last(), Some(&1.));
         assert!(seen.windows(2).all(|p| p[0] <= p[1]));
         assert_eq!(heard.language.as_deref(), Some("en"));
-        let cancelled = transcribe(
+        let cancelled = transcribe_aligned(
             &mut Echo(0),
             &mut Blocks(vec![vec![0.; 16_000]]),
             span,
             None,
             Timing::Word,
+            None,
             None,
             &std::sync::atomic::AtomicBool::new(true),
             &mut |_| {},

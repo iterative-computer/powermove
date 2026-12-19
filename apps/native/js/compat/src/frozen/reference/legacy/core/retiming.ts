@@ -1,4 +1,4 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
+// @ts-nocheck: v1 reference source, maintained here
 import { evaluatedValue, isProperty, resolveContent } from './content-properties';
 import { inspectorService, timelineService } from './services';
 

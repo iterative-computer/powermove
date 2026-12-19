@@ -91,17 +91,15 @@ fn locked_gain_is_refused_but_static_mute_overrides_lock() {
     assert_eq!(mute_command(&s, 2.).unwrap()["time"], 2.);
 }
 #[test]
-fn animated_gain_gesture_captures_original_time_and_target() {
+fn animated_gain_edits_use_set_property_at_time() {
     let mut s = strip();
     s.animated = true;
-    let g = LevelGesture::new(session(1), 3, 1.25, Some(s)).unwrap();
     for gain in [0., 0.5, 2., 4.] {
-        let c = g.command(&session(1), gain).unwrap();
+        let c = level_command(Some(&s), gain, 1.25).unwrap();
         assert_eq!(c["time"], 1.25);
         assert_eq!(c["target"], "a");
         assert_eq!(c["mode"], "auto");
     }
-    assert!(g.command(&session(2), 1.).is_err());
 }
 #[test]
 fn static_and_master_gain_edits_use_different_commands() {
@@ -130,9 +128,6 @@ fn gain_and_db_conversion_preserve_silence_and_ceiling() {
 fn monitor_solo_is_exclusive_toggle_and_never_document_data() {
     let mut l = Listening {
         panel_shown: true,
-        window_visible: true,
-        playing: true,
-        audio_running: true,
         ..Default::default()
     };
     l.toggle("a", false);
@@ -143,29 +138,21 @@ fn monitor_solo_is_exclusive_toggle_and_never_document_data() {
     l.toggle("b", true);
     assert!(l.solo.is_empty());
     l.toggle("a", false);
-    l.window_visible = false;
     l.reconcile(&BTreeSet::from(["a".into()]));
     assert_eq!(l.solo.len(), 1);
-    assert!(!l.sample_meters());
     l.panel_shown = false;
     l.reconcile(&BTreeSet::from(["a".into()]));
     assert!(l.solo.is_empty());
 }
 #[test]
-fn solo_reconciles_removed_layers_and_meter_sampling_requires_all_gates() {
+fn solo_reconciles_removed_layers() {
     let mut l = Listening {
         panel_shown: true,
-        window_visible: true,
-        playing: true,
-        audio_running: true,
         ..Default::default()
     };
     l.toggle("gone", false);
     l.reconcile(&BTreeSet::new());
     assert!(l.solo.is_empty());
-    assert!(l.sample_meters());
-    l.audio_running = false;
-    assert!(!l.sample_meters());
 }
 #[test]
 fn meters_attack_fall_integrate_and_latch_clips() {
@@ -180,9 +167,6 @@ fn meters_attack_fall_integrate_and_latch_clips() {
     assert_eq!(m.hold_db, hold);
     assert!(m.clipped);
     m.clear_clip();
-    assert!(!m.clipped);
-    m.step(1., 1., 0.1).unwrap();
-    m.playback_started();
     assert!(!m.clipped);
 }
 #[test]

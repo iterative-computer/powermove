@@ -1,4 +1,4 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
+// @ts-nocheck: v1 reference source, maintained here
 /* Pure math and time helpers of legacy/core/util.ts. */
 export function install(PM: any): void {
 /* ── math ──────────────────────────────────────────────── */

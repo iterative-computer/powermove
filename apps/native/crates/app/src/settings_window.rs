@@ -372,10 +372,7 @@ impl Controller {
         };
         cx.defer(move |cx| {
             let _ = window.update(cx, |_, window, cx| {
-                editor.update(cx, |v, cx| {
-                    v.builtins.settings_page = Some("project".into());
-                    v.show_builtin("settings", window, cx);
-                })
+                editor.update(cx, |v, cx| v.open_settings("project", window, cx))
             });
         });
     }
@@ -525,10 +522,7 @@ pub(crate) fn show_page(page: &'static str, cx: &mut App) {
     };
     cx.defer(move |cx| {
         let _ = window.update(cx, |_, window, cx| {
-            editor.update(cx, |v, cx| {
-                v.builtins.settings_page = Some(page.into());
-                v.show_builtin("settings", window, cx);
-            })
+            editor.update(cx, |v, cx| v.open_settings(page, window, cx))
         });
     });
 }

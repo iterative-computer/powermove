@@ -2,8 +2,7 @@
 //! exactly on request.
 //!
 //! Today's app (and every video exported from it) draws text through
-//! Canvas2D on macOS, heavier than the outlines. `tools/visual-parity/
-//! text-weight-probe.mjs` measured it: a Helvetica "l" stem's coverage width
+//! Canvas2D on macOS, heavier than the outlines. Measured there: a Helvetica "l" stem's coverage width
 //! in today's export path, Regular and Bold, white on black and black on
 //! white, 12 to 96 px. This gate draws the same cases with the default
 //! weight: within 0.01 px of today on average and 0.02 px at worst. This

@@ -316,6 +316,8 @@ class PackagingTests(unittest.TestCase):
         def ok_run(argv, **_):
             if argv[0] == "codesign":
                 return unittest.mock.Mock(returncode=0, stdout=entitlements)
+            if argv[0] == "otool":
+                return unittest.mock.Mock(returncode=0, stdout="")
             return unittest.mock.Mock(returncode=1, stdout=ready_frame)
 
         with patch.object(package, "macos"), patch.object(package.subprocess, "run", side_effect=ok_run):

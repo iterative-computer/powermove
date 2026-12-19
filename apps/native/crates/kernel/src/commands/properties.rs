@@ -27,6 +27,16 @@ pub enum KeyMode {
     Static,
 }
 
+impl KeyMode {
+    fn writes_key(self, prop: &Value) -> bool {
+        match self {
+            Self::Keyframe => true,
+            Self::Auto => !track::keys_of(prop).is_empty(),
+            Self::Static => false,
+        }
+    }
+}
+
 /// `set_property`.
 /// Interactive edits can carry the kernel key selection to update selected keys together.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,10 +57,10 @@ pub struct SetProperty {
     /// Hold flag of the written key.
     pub hold: Option<bool>,
     /// `preserveHandEdits` (default true): refuse a channel with a
-    /// hand-edit marker. Generated origins always preserve.
+    /// hand-edit marker. Agents can always key an unlocked channel.
     pub preserve_hand_edits: bool,
     /// `markIntent`: record a hand-edit marker (`locked_intent[channel]`)
-    /// so agents leave the value alone.
+    /// to protect static values from accidental changes.
     pub mark_intent: bool,
 }
 
@@ -159,7 +169,7 @@ fn reset(
     default: Option<&Value>,
     time: f64,
 ) -> Result<(), CommandError> {
-    let (loc, layer, key, _) = resolve(cx, layer_id, channel)?;
+    let (loc, layer, key, _) = resolve(cx, layer_id, channel, KeyMode::Static)?;
     let value = default.cloned().or_else(|| {
         if let Some((_, field)) = key.strip_prefix("ta.").and_then(|s| s.split_once('.'))
             && let Some(spec) = pm_eval::text_anim::stagger_control(field)
@@ -200,38 +210,26 @@ pub(crate) fn resolve(
     cx: &Cx<'_>,
     layer_id: &str,
     channel: &str,
+    mode: KeyMode,
 ) -> Result<(LayerLoc, Value, String, Vec<Step>), CommandError> {
     let (loc, mut layer) = cx.layer_mut_checked(layer_id)?;
     let key = values::channel_key(channel).to_owned();
-    // The 3D source preserves hand-authored channels for every generated
-    // origin, including expressions and full keyframe replacements.
-    if cx.origin().is_generated()
-        && (layer.get("d").and_then(|d| d.get("extrusion")).is_some()
-            || layer
-                .get("d")
-                .and_then(|d| d.get("definition"))
-                .and_then(Value::as_str)
-                .is_some_and(|d| {
-                    [
-                        pm_scene3d::schema::OBJECT,
-                        pm_scene3d::schema::LIGHT,
-                        pm_scene3d::schema::CAMERA,
-                    ]
-                    .contains(&d)
-                }))
-        && (locked_intent(&layer, &key) || locked_intent(&layer, "3d"))
-    {
-        return Err(CommandError::PreservedHandEdit {
-            layer_id: layer_id.into(),
-            channel: key,
-        });
-    }
     let path =
         channels::materialize(&mut layer, &key).ok_or_else(|| CommandError::PropertyNotFound {
             layer_id: layer_id.to_owned(),
             name: values::layer_name(&layer, layer_id),
             channel: key.clone(),
         })?;
+    if cx.origin().is_generated()
+        && (locked_intent(&layer, &key) || locked_intent(&layer, "3d"))
+        && super::scene3d::is_scene3d_layer(cx.layer_node(&loc)?)
+        && !agent_keyframe(
+            cx,
+            mode.writes_key(channels::get(&layer, &path).expect("resolved")),
+        )
+    {
+        return Err(hand_edit(layer_id, &key));
+    }
     Ok((loc, layer, key, path))
 }
 
@@ -260,10 +258,14 @@ fn has_locked_intent(intent: &Value, channel: &str) -> bool {
         || intent.get(root).is_some_and(Value::is_truthy)
 }
 
-/// `policyCommand`: extensions always preserve hand edits; the interface and
-/// agents may ask to overwrite them.
-pub(crate) fn preserves(cx: &Cx<'_>, requested: bool) -> bool {
-    requested || cx.origin() == super::Origin::Extension
+/// A prior manual adjustment is not a lock on animation. Explicit layer
+/// locks are checked separately, before any channel is resolved.
+pub(super) fn agent_keyframe(cx: &Cx<'_>, keyed: bool) -> bool {
+    keyed && matches!(cx.origin(), super::Origin::Agent | super::Origin::Mcp)
+}
+
+pub(super) fn preserves(cx: &Cx<'_>, requested: bool, keyed: bool) -> bool {
+    !agent_keyframe(cx, keyed) && (requested || cx.origin() == super::Origin::Extension)
 }
 
 fn hand_edit(layer_id: &str, channel: &str) -> CommandError {
@@ -451,24 +453,19 @@ fn set_property_inner(
     let direct_channel = direct.is_some();
     let (loc, mut layer, channel, path) = match direct {
         Some(property) => property,
-        None => resolve(cx, &c.layer_id, &c.channel)?,
+        None => resolve(cx, &c.layer_id, &c.channel, c.mode)?,
     };
-    if preserves(cx, c.preserve_hand_edits) && locked_intent(&layer, &channel) {
+    let prop = channels::get(&layer, &path).cloned().unwrap_or_default();
+    let keyed = c.mode.writes_key(&prop);
+    if preserves(cx, c.preserve_hand_edits, keyed) && locked_intent(&layer, &channel) {
         return Err(hand_edit(&c.layer_id, &channel));
     }
     let time = values::finite(c.time, "time")?;
     let fps = cx.fps(loc.comp_id.as_deref());
-    let prop = channels::get(&layer, &path).cloned().unwrap_or_default();
     let mut value = c.value.clone();
     if numeric_channel(&prop) {
         value = Value::Number(values::finite(track::js_number(&value), &channel)?);
     }
-    let animated = !track::keys_of(&prop).is_empty();
-    let keyed = match c.mode {
-        KeyMode::Keyframe => true,
-        KeyMode::Auto => animated,
-        KeyMode::Static => false,
-    };
     if !keyed && matches!(c.ease, Some(EaseSpec::Curve(_))) {
         return Err(CommandError::Invalid(
             "A custom curve needs keyframes. Set both keys with pm.keyframes.set.".into(),
@@ -718,11 +715,13 @@ fn direct_property(
             fields.insert(field, value.to_value());
         }
     }
+    let keyed = c.mode.writes_key(&track);
     let mut props = Map::new();
     props.insert(channel, track);
     fields.insert("p", Value::Object(props));
     let layer = Value::Object(fields);
     if cx.origin().is_generated()
+        && !agent_keyframe(cx, keyed)
         && super::scene3d::is_scene3d_layer(node)
         && (locked_intent(&layer, channel) || locked_intent(&layer, "3d"))
     {
@@ -821,7 +820,7 @@ fn set_expression(
     channel: &str,
     expression: Option<&str>,
 ) -> Result<(), CommandError> {
-    let (loc, mut layer, _, path) = resolve(cx, layer_id, channel)?;
+    let (loc, mut layer, _, path) = resolve(cx, layer_id, channel, KeyMode::Static)?;
     let expression = expression.filter(|e| !e.is_empty());
     if let Some(e) = expression {
         check_expression(e)?;
@@ -839,7 +838,7 @@ fn toggle_stopwatch(
     channel: &str,
     time: f64,
 ) -> Result<(), CommandError> {
-    let (loc, mut layer, _, path) = resolve(cx, layer_id, channel)?;
+    let (loc, mut layer, _, path) = resolve(cx, layer_id, channel, KeyMode::Keyframe)?;
     let fps = cx.fps(loc.comp_id.as_deref());
     let local = track::local_time(&layer, values::finite(time, "time")?);
     let prop = channels::get_mut(&mut layer, &path).expect("resolved");

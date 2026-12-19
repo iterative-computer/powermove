@@ -64,8 +64,13 @@ struct Params {
 
 /// Hashed photon grid slots (8 words each); must match trace.wgsl.
 const GRID_CELLS: u64 = 1 << 19;
+/// Scene uploads larger than this stream through staging buffers of this size.
+const UPLOAD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// Photons traced per sample batch when caustics are on.
 const PHOTONS_PER_PASS: u32 = 1 << 18;
+/// Photons per submission, so that slower Macs stay well under the GPU
+/// watchdog and a large map can be cancelled part-way.
+const PHOTON_CHUNK: u32 = PHOTONS_PER_PASS * 8;
 /// How much of the photon map to trace for a frame that plays once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PhotonBudget {
@@ -228,9 +233,7 @@ struct Present {
     pipelines: std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
 }
 
-/// Pipelines and acceleration structures for hardware ray tracing.
-/// Secondary pipelines (photons, aovs, resampled) and the full trace kernel
-/// compile lazily on first use so cold startup only compiles what is dispatched.
+/// The compacted pass brushed metal is traced in, and its queue.
 struct AnisoSplit {
     layout: wgpu::BindGroupLayout,
     pl: wgpu::PipelineLayout,
@@ -245,12 +248,15 @@ struct AnisoSplit {
     prepare_group: wgpu::BindGroup,
 }
 
+/// Pipelines and acceleration structures for hardware ray tracing.
+/// Secondary pipelines (photons, aovs, resampled) and the full trace kernel
+/// compile lazily on first use so cold startup only compiles what is dispatched.
 struct Rt {
     layout: wgpu::BindGroupLayout,
     module: wgpu::ShaderModule,
     pl: wgpu::PipelineLayout,
     trace: Option<wgpu::ComputePipeline>,
-    trace_specialized: std::collections::HashMap<(u32, u32, u32, bool), wgpu::ComputePipeline>,
+    trace_specialized: std::collections::HashMap<(u32, u32, u32), wgpu::ComputePipeline>,
     aniso_split: Option<AnisoSplit>,
     opaque_native: Option<wgpu::ComputePipeline>,
     #[cfg(all(feature = "oidn", target_os = "macos"))]
@@ -266,6 +272,33 @@ struct Rt {
     // The instance retains its transform, mask and custom index, but wgpu
     // keeps the referenced BLAS private. Retain just that missing index.
     instance_geometry: Vec<u32>,
+}
+
+/// How one request is traced: the pipeline and the constants that select it.
+struct TraceKernel {
+    mode_opt: u32,
+    use_rt: bool,
+    opaque_native: bool,
+    native_guides: bool,
+    mask: Option<u32>,
+    /// Brushed metal runs in a compacted pass of its own.
+    aniso_split: Option<u32>,
+    caps2: u32,
+    di: bool,
+    gi: bool,
+    glow_add: Option<wgpu::ComputePipeline>,
+}
+
+impl TraceKernel {
+    fn uses_reservoirs(&self) -> bool {
+        self.di || self.gi
+    }
+
+    /// Discard unused DI/GI code, including its private state, at compile time.
+    fn reservoir_key(&self) -> (bool, u32, u32, u32, u32) {
+        let flags = u32::from(self.di) | (u32::from(self.gi) << 1);
+        (self.opaque_native, self.mask.unwrap_or(u32::MAX), self.caps2, self.mode_opt, flags)
+    }
 }
 
 /// Lazily compiled post-processing pipelines (skipped when zero-copy OIDN/MetalFX runs).
@@ -901,6 +934,22 @@ mod native_shadow_tests {
             );
         }
         assert_eq!(r.read_f32(&dst, 16 * 12), [&[3.; 12][..], &[6.; 24], &[9.; 12]].concat());
+    }
+
+    #[test]
+    fn large_scene_uploads_arrive_whole_across_staging_buffers() {
+        let Ok(r) = Renderer::new(16, 16) else { return };
+        for len in [UPLOAD_CHUNK_BYTES, UPLOAD_CHUNK_BYTES + 4, UPLOAD_CHUNK_BYTES * 3 + 20] {
+            let data: Vec<u32> = (0..len as u32 / 4).map(|i| i.wrapping_mul(2654435761) >> 9).collect();
+            let dst = Renderer::create_scene_buffer(
+                &r.device, &r.queue, "test", bytemuck::cast_slice(&data), wgpu::BufferUsages::COPY_SRC,
+            );
+            let bits = |r: &Renderer| r.read_f32(&dst, len as u64).iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&r), data);
+            let edited: Vec<u32> = data.iter().map(|v| v ^ 1).collect();
+            r.write_buffer_chunked(&dst, bytemuck::cast_slice(&edited));
+            assert_eq!(bits(&r), edited);
+        }
     }
 
     #[test]
@@ -1626,6 +1675,61 @@ fn seed_floor(@builtin(global_invocation_id) g: vec3u) {
         assert_eq!(r.opaque_layers, [true, false]);
     }
 
+    /// Video on a sheet can turn clear between two frames of one scene, with
+    /// nothing but its pixels uploaded.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_texture_that_turns_clear_stops_casting_a_shadow_in_every_path() {
+        use crate::{math::{Vec3, v3}, scene::{Camera, GpuLight, Material, Object}};
+        let Ok(mut r) = Renderer::new(16, 16) else { return };
+        let sheet = |z: f32, material| {
+            let mut mesh = crate::mesh::Mesh::default();
+            mesh.positions = [(-9., -9.), (9., -9.), (9., 9.), (-9., 9.)].map(|(x, y)| v3(x, y, z)).into();
+            mesh.normals = vec![v3(0., 0., 1.); 4];
+            mesh.uvs = vec![[0.5; 2]; 4];
+            mesh.indices = vec![[0, 1, 2], [0, 2, 3]];
+            Object { mesh, material }
+        };
+        let mut scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        scene.camera = Camera::lens(v3(0., 0., 3.), Vec3::ZERO, 50., 0.);
+        scene.shadow_catcher = false;
+        scene.lights.clear();
+        scene.world = Default::default();
+        scene.environment = (Vec3::ZERO, Vec3::ZERO);
+        scene.extra_lights = vec![GpuLight::sun(v3(0., 0., 1.), 0.01, Vec3::splat(3000.))];
+        scene.materials = vec![Material::dielectric(Vec3::splat(0.7), 1.); 2];
+        // The sheet hangs behind the camera, between the wall and the sun.
+        scene.objects = vec![sheet(0., 0), sheet(5., 1)];
+        let mut prepared = scene.prepare();
+        prepared.materials[1].maps[0] = 0.;
+        type Path = fn(&mut Renderer);
+        let mut paths: Vec<(&str, Path)> = vec![("trace", |r| { r.trace(4, 1, true, 64); })];
+        #[cfg(feature = "metalfx")]
+        paths.push(("encoded", |r| {
+            r.instant_neural = true;
+            let mut enc = r.device.create_command_encoder(&Default::default());
+            assert!(r.encode_single_trace_pass(&mut enc, 4, 1, 64).is_some());
+            r.queue.submit([enc.finish()]);
+            r.instant_neural = false;
+        }));
+        #[cfg(feature = "oidn")]
+        paths.push(("adaptive", |r| {
+            r.trace_adaptive_variable(4, 4, 1, 64, 0., 0., 60_000, false, &|| false).unwrap();
+        }));
+        for (name, path) in paths {
+            r.set_maps_layers(&[&[255u8; 4]], 1, 1);
+            r.set_scene(&scene, &prepared);
+            if !r.uses_hardware_rt() { return; }
+            r.caustics = false;
+            let wall = |r: &Renderer| r.linear_beauty()[(8 * 16 + 8) * 4];
+            path(&mut r);
+            assert!(wall(&r) < 1e-3, "{name}: the solid sheet lets light through");
+            r.update_map(&[255, 255, 255, 0], 1, 1, 0);
+            path(&mut r);
+            assert!(wall(&r) > 0.05, "{name}: the clear sheet still casts a shadow");
+        }
+    }
+
     #[test]
     fn coverage_follows_base_color_bindings_and_animated_layer_updates() {
         let Ok(mut r) = Renderer::new(32, 32) else { return };
@@ -1874,9 +1978,6 @@ pub struct Renderer {
     /// Instant Cycles mode (opts.x == 3): native-res adaptive R2 QMC trace +
     /// inline multi-sample AA guides fed into zero-copy Metal GPU OIDN.
     pub instant_cycles: bool,
-    /// The last trace left finished means in the film, not sums: `bgsum.w`
-    /// then holds a distance for the export stabiliser, not void samples.
-    native_film: bool,
     readback: wgpu::Buffer,
     f32_readback: std::cell::RefCell<Option<(u64, wgpu::Buffer)>>,
     scene_caps: u32,
@@ -2118,7 +2219,7 @@ impl Renderer {
             label: Some("studio post"),
             entries: &[uniform(0), storage(1, true), storage(2, true), storage(3, true), storage(4, true), storage(5, false), storage(6, false), storage(7, true), storage(8, true), storage(9, false), storage(10, true)],
         });
-        let resampling = rt_ok.then(|| resampling::Resampling::new(&device, width, height));
+        let resampling = rt_ok.then(|| resampling::Resampling::new(&device));
         let aov_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("studio aov"), entries: &[storage(0, false)] });
         let rt = rt_ok.then(|| {
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2231,7 +2332,6 @@ impl Renderer {
             previous_instance_worlds: Vec::new(),
             instant_neural: false,
             instant_cycles: false,
-            native_film: false,
             readback: buf("readback", 64, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             f32_readback: std::cell::RefCell::new(None),
             scene_caps: 0,
@@ -2605,153 +2705,93 @@ impl Renderer {
         true
     }
 
-    fn create_buffer_from_slices_chunked(
-        &self,
-        label: &str,
-        slices: &[&[u8]],
-        extra: wgpu::BufferUsages,
-    ) -> wgpu::Buffer {
-        Self::create_buffer_from_slices_chunked_raw(&self.device, &self.queue, label, slices, extra)
-    }
-
-    fn create_buffer_from_slices_chunked_raw(
+    /// Copy `len` bytes into `dst` through at most two mapped 4 MB buffers, so
+    /// a large upload never needs a second copy of its full size. `fill` writes
+    /// the bytes from `at` on. Returns once the GPU has read them.
+    fn stream_upload(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        label: &str,
-        slices: &[&[u8]],
-        extra: wgpu::BufferUsages,
-    ) -> wgpu::Buffer {
-        const CHUNK_BYTES: usize = 4 * 1024 * 1024;
-        let fallback = [0u8; std::mem::size_of::<crate::scene::GpuMaterial>()];
-        let total: usize = slices.iter().map(|s| s.len()).sum();
-        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra;
-        if total == 0 {
-            return device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: &fallback,
-                usage,
-            });
-        }
-        if slices.len() == 1 && total <= CHUNK_BYTES {
-            return device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: slices[0],
-                usage,
-            });
-        }
-        let size = (total as u64 + 3) & !3;
-        let dst = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size,
-            usage,
-            mapped_at_creation: false,
-        });
-        let stage_size = (total.min(CHUNK_BYTES) as u64 + 3) & !3;
-        let slot_count = if total > CHUNK_BYTES { 2 } else { 1 };
-        let stages: Vec<(wgpu::Buffer, std::sync::Arc<std::sync::atomic::AtomicBool>)> = (0..slot_count)
+        dst: &wgpu::Buffer,
+        len: usize,
+        mut fill: impl FnMut(&mut wgpu::BufferViewMut, usize, usize),
+    ) {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let chunk = len.min(UPLOAD_CHUNK_BYTES);
+        let aligned = |bytes: usize| (bytes as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+        let stages: Vec<_> = (0..len.div_ceil(chunk.max(1)).min(2))
             .map(|_| {
-                (
-                    device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("studio upload chunk"),
-                        size: stage_size,
-                        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
-                        mapped_at_creation: true,
-                    }),
-                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                )
+                let stage = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("studio upload chunk"),
+                    size: aligned(chunk),
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
+                    mapped_at_creation: true,
+                });
+                (stage, Arc::new(AtomicBool::new(true)))
             })
             .collect();
-        let mut slice_idx = 0usize;
-        let mut slice_pos = 0usize;
-        let mut dst_off = 0u64;
-        let mut chunk_idx = 0usize;
-        while (dst_off as usize) < total {
-            let s = chunk_idx % slot_count;
-            let chunk_len = (total - dst_off as usize).min(CHUNK_BYTES);
-            let copy_len = (chunk_len as u64 + 3) & !3;
-            while !stages[s].1.load(std::sync::atomic::Ordering::Acquire) {
+        for (i, at) in (0..len).step_by(chunk.max(1)).enumerate() {
+            let (stage, ready) = &stages[i % stages.len()];
+            while !ready.load(Ordering::Acquire) {
                 let _ = device.poll(wgpu::PollType::wait_indefinitely());
             }
+            let count = chunk.min(len - at);
+            let copy = aligned(count);
             {
-                let mut view = stages[s].0.slice(..copy_len).get_mapped_range_mut().expect("upload stage map");
-                let mut filled = 0usize;
-                while filled < chunk_len {
-                    while slice_idx < slices.len() && slice_pos >= slices[slice_idx].len() {
-                        slice_idx += 1;
-                        slice_pos = 0;
-                    }
-                    let src = &slices[slice_idx][slice_pos..];
-                    let take = src.len().min(chunk_len - filled);
-                    view.slice(filled..filled + take).copy_from_slice(&src[..take]);
-                    filled += take;
-                    slice_pos += take;
-                }
-                if (copy_len as usize) > chunk_len {
-                    view.slice(chunk_len..copy_len as usize).fill(0);
-                }
+                let mut view = stage.slice(..copy).get_mapped_range_mut().expect("upload stage map");
+                fill(&mut view, at, count);
+                view.slice(count..copy as usize).fill(0);
             }
-            stages[s].0.unmap();
+            stage.unmap();
             let mut enc = device.create_command_encoder(&Default::default());
-            enc.copy_buffer_to_buffer(&stages[s].0, 0, &dst, dst_off, copy_len);
+            enc.copy_buffer_to_buffer(stage, 0, dst, at as u64, copy);
             queue.submit([enc.finish()]);
-            dst_off += chunk_len as u64;
-            chunk_idx += 1;
-            let remaining_after_next = total.saturating_sub(dst_off as usize + CHUNK_BYTES * (slot_count - 1));
-            if remaining_after_next > 0 {
-                stages[s].1.store(false, std::sync::atomic::Ordering::Release);
-                let flag = stages[s].1.clone();
-                stages[s].0.slice(..).map_async(wgpu::MapMode::Write, move |_| {
-                    flag.store(true, std::sync::atomic::Ordering::Release);
-                });
+            if at + stages.len() * chunk < len {
+                ready.store(false, Ordering::Release);
+                let flag = ready.clone();
+                stage.slice(..).map_async(wgpu::MapMode::Write, move |_| flag.store(true, Ordering::Release));
             }
         }
         drop(stages);
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
+    fn create_scene_buffer(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        data: &[u8],
+        extra: wgpu::BufferUsages,
+    ) -> wgpu::Buffer {
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra;
+        if data.len() <= UPLOAD_CHUNK_BYTES {
+            // A binding may not be empty.
+            let fallback = [0u8; std::mem::size_of::<crate::scene::GpuMaterial>()];
+            return device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: if data.is_empty() { &fallback } else { data },
+                usage,
+            });
+        }
+        let dst = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (data.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+            usage,
+            mapped_at_creation: false,
+        });
+        Self::stream_upload(device, queue, &dst, data.len(), |view, at, count| {
+            view.slice(..count).copy_from_slice(&data[at..at + count]);
+        });
         dst
     }
 
-    fn write_buffer_chunked(&self, dst: &wgpu::Buffer, dst_offset: u64, data: &[u8]) {
-        const CHUNK_BYTES: usize = 4 * 1024 * 1024;
-        if data.is_empty() {
+    fn write_buffer_chunked(&self, dst: &wgpu::Buffer, data: &[u8]) {
+        if data.len() <= UPLOAD_CHUNK_BYTES {
+            self.queue.write_buffer(dst, 0, data);
             return;
         }
-        if data.len() <= CHUNK_BYTES {
-            self.queue.write_buffer(dst, dst_offset, data);
-            return;
-        }
-        let stage = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("studio write chunk"),
-            size: CHUNK_BYTES as u64,
-            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
-            mapped_at_creation: true,
+        Self::stream_upload(&self.device, &self.queue, dst, data.len(), |view, at, count| {
+            view.slice(..count).copy_from_slice(&data[at..at + count]);
         });
-        let mut first = true;
-        for (i, chunk) in data.chunks(CHUNK_BYTES).enumerate() {
-            let copy_len = (chunk.len() as u64 + 3) & !3;
-            if !first {
-                let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let flag = done.clone();
-                stage.slice(..copy_len).map_async(wgpu::MapMode::Write, move |_| {
-                    flag.store(true, std::sync::atomic::Ordering::Release);
-                });
-                while !done.load(std::sync::atomic::Ordering::Acquire) {
-                    let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-                }
-            }
-            first = false;
-            {
-                let mut view = stage.slice(..copy_len).get_mapped_range_mut().expect("write stage map");
-                view.slice(..chunk.len()).copy_from_slice(chunk);
-                if (copy_len as usize) > chunk.len() {
-                    view.slice(chunk.len()..copy_len as usize).fill(0);
-                }
-            }
-            stage.unmap();
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            enc.copy_buffer_to_buffer(&stage, 0, dst, dst_offset + (i * CHUNK_BYTES) as u64, copy_len);
-            self.queue.submit([enc.finish()]);
-        }
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
     fn write_world_upload_into(
@@ -2761,14 +2801,13 @@ impl Renderer {
         dynamic_prefix: &[[f32; 4]],
         upload: WorldUpload<'_>,
     ) {
-        const CHUNK_ROWS: usize = (4 * 1024 * 1024) / 16;
         let total_rows = upload.stream_rows(dynamic_prefix.len());
         if total_rows == 0 {
             return;
         }
         // Small non-HDR updates (e.g. animated lights) can ride the next
         // submission. Staging and waiting here drains the entire preview queue.
-        if upload.pixels.is_empty() && total_rows <= CHUNK_ROWS {
+        if upload.pixels.is_empty() && total_rows * 16 <= UPLOAD_CHUNK_BYTES {
             let mut offset = 0;
             for rows in [dynamic_prefix, &upload.header[..], upload.tail] {
                 if !rows.is_empty() {
@@ -2779,97 +2818,51 @@ impl Renderer {
             }
             return;
         }
-        let stage_rows = total_rows.min(CHUNK_ROWS);
-        let slot_count = if total_rows > CHUNK_ROWS { 2 } else { 1 };
-        let stages: Vec<(wgpu::Buffer, std::sync::Arc<std::sync::atomic::AtomicBool>)> = (0..slot_count)
-            .map(|_| {
-                (
-                    device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("studio sdata stream chunk"),
-                        size: (stage_rows * 16) as u64,
-                        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
-                        mapped_at_creation: true,
-                    }),
-                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                )
-            })
-            .collect();
-
         // Logical row cursor across: 0=dynamic_prefix, 1=header, 2=pixels, 3=tail.
         let seg0_end = dynamic_prefix.len();
         let seg1_end = seg0_end + upload.header.len();
         let pixel_start = seg1_end + upload.gap();
         let seg2_end = pixel_start + upload.pixels.len();
-        let mut row_cursor = 0usize;
-        let mut chunk_idx = 0usize;
-        while row_cursor < total_rows {
-            let s = chunk_idx % slot_count;
-            let count = (total_rows - row_cursor).min(stage_rows);
-            let byte_len = (count * 16) as u64;
-            while !stages[s].1.load(std::sync::atomic::Ordering::Acquire) {
-                let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            }
-            {
-                let mut view = stages[s]
-                    .0
-                    .slice(..byte_len)
-                    .get_mapped_range_mut()
-                    .expect("sdata stage map");
-                let mut tmp = [[0.0f32; 4]; 1024];
-                let mut written = 0usize;
-                while written < count {
-                    let abs = row_cursor + written;
-                    let rem = count - written;
-                    if abs < seg0_end {
-                        let take = (seg0_end - abs).min(rem);
-                        view.slice(written * 16..(written + take) * 16)
-                            .copy_from_slice(bytemuck::cast_slice(&dynamic_prefix[abs..abs + take]));
-                        written += take;
-                    } else if abs < seg1_end {
-                        let off = abs - seg0_end;
-                        let take = (seg1_end - abs).min(rem);
-                        view.slice(written * 16..(written + take) * 16)
-                            .copy_from_slice(bytemuck::cast_slice(&upload.header[off..off + take]));
-                        written += take;
-                    } else if abs < pixel_start {
-                        let take = (pixel_start - abs).min(rem);
-                        view.slice(written * 16..(written + take) * 16).fill(0);
-                        written += take;
-                    } else if abs < seg2_end {
-                        let off = abs - pixel_start;
-                        let take = (seg2_end - abs).min(rem).min(tmp.len());
-                        for (out, p) in tmp[..take].iter_mut().zip(&upload.pixels[off..off + take]) {
-                            *out = p.to4(0.);
-                        }
-                        view.slice(written * 16..(written + take) * 16)
-                            .copy_from_slice(bytemuck::cast_slice(&tmp[..take]));
-                        written += take;
-                    } else {
-                        let off = abs - seg2_end;
-                        let take = (total_rows - abs).min(rem);
-                        view.slice(written * 16..(written + take) * 16)
-                            .copy_from_slice(bytemuck::cast_slice(&upload.tail[off..off + take]));
-                        written += take;
+        Self::stream_upload(device, queue, dst, total_rows * 16, |view, at, bytes| {
+            let (row_cursor, count) = (at / 16, bytes / 16);
+            let mut tmp = [[0.0f32; 4]; 1024];
+            let mut written = 0usize;
+            while written < count {
+                let abs = row_cursor + written;
+                let rem = count - written;
+                if abs < seg0_end {
+                    let take = (seg0_end - abs).min(rem);
+                    view.slice(written * 16..(written + take) * 16)
+                        .copy_from_slice(bytemuck::cast_slice(&dynamic_prefix[abs..abs + take]));
+                    written += take;
+                } else if abs < seg1_end {
+                    let off = abs - seg0_end;
+                    let take = (seg1_end - abs).min(rem);
+                    view.slice(written * 16..(written + take) * 16)
+                        .copy_from_slice(bytemuck::cast_slice(&upload.header[off..off + take]));
+                    written += take;
+                } else if abs < pixel_start {
+                    let take = (pixel_start - abs).min(rem);
+                    view.slice(written * 16..(written + take) * 16).fill(0);
+                    written += take;
+                } else if abs < seg2_end {
+                    let off = abs - pixel_start;
+                    let take = (seg2_end - abs).min(rem).min(tmp.len());
+                    for (out, p) in tmp[..take].iter_mut().zip(&upload.pixels[off..off + take]) {
+                        *out = p.to4(0.);
                     }
+                    view.slice(written * 16..(written + take) * 16)
+                        .copy_from_slice(bytemuck::cast_slice(&tmp[..take]));
+                    written += take;
+                } else {
+                    let off = abs - seg2_end;
+                    let take = (total_rows - abs).min(rem);
+                    view.slice(written * 16..(written + take) * 16)
+                        .copy_from_slice(bytemuck::cast_slice(&upload.tail[off..off + take]));
+                    written += take;
                 }
             }
-            stages[s].0.unmap();
-            let mut enc = device.create_command_encoder(&Default::default());
-            enc.copy_buffer_to_buffer(&stages[s].0, 0, dst, (row_cursor * 16) as u64, byte_len);
-            queue.submit([enc.finish()]);
-            row_cursor += count;
-            chunk_idx += 1;
-            let remaining_after_next = total_rows.saturating_sub(row_cursor + stage_rows * (slot_count - 1));
-            if remaining_after_next > 0 {
-                stages[s].1.store(false, std::sync::atomic::Ordering::Release);
-                let flag = stages[s].1.clone();
-                stages[s].0.slice(..).map_async(wgpu::MapMode::Write, move |_| {
-                    flag.store(true, std::sync::atomic::Ordering::Release);
-                });
-            }
-        }
-        drop(stages);
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        });
     }
 
     fn create_sdata_buffer_streamed(
@@ -2915,12 +2908,15 @@ impl Renderer {
         );
         self.instance_count = prepared.instancing.as_ref().map_or(1, |i| i.placements.len() as u32);
         let packed_materials = pack_materials_for_gpu(&prepared.materials);
+        let scene_buffer = |label, data, extra| {
+            Self::create_scene_buffer(&self.device, &self.queue, label, data, extra)
+        };
         self.scene_buffers = vec![
-            self.create_buffer_from_slices_chunked("tris", &[bytemuck::cast_slice(&prepared.tris)], wgpu::BufferUsages::empty()),
-            self.create_buffer_from_slices_chunked("nodes", &[bytemuck::cast_slice(&prepared.nodes)], wgpu::BufferUsages::empty()),
-            self.create_buffer_from_slices_chunked("materials", &[bytemuck::cast_slice(&packed_materials)], wgpu::BufferUsages::empty()),
-            self.create_buffer_from_slices_chunked("scene data", &[bytemuck::cast_slice(&prepared.sdata)], wgpu::BufferUsages::empty()),
-            self.create_buffer_from_slices_chunked("positions", &[bytemuck::cast_slice(&prepared.positions)], pos_extra),
+            scene_buffer("tris", bytemuck::cast_slice(&prepared.tris), wgpu::BufferUsages::empty()),
+            scene_buffer("nodes", bytemuck::cast_slice(&prepared.nodes), wgpu::BufferUsages::empty()),
+            scene_buffer("materials", bytemuck::cast_slice(&packed_materials), wgpu::BufferUsages::empty()),
+            scene_buffer("scene data", bytemuck::cast_slice(&prepared.sdata), wgpu::BufferUsages::empty()),
+            scene_buffer("positions", bytemuck::cast_slice(&prepared.positions), pos_extra),
         ];
         // Cache immutable per-geometry summary once on upload so placement and
         // material updates never need to rescan millions of triangles (or retain
@@ -3144,54 +3140,22 @@ impl Renderer {
             self.bounds = photon_bounds(prepared, top_nodes > 0);
             self.adaptive_floor = 0;
             self.set_camera(scene);
-            let mat_counts = (self.material_tri_counts.len() == prepared.materials.len())
-                .then_some(self.material_tri_counts.as_slice());
-            self.scene_caps = compute_scene_caps_cached(
-                prepared,
-                self.light_count,
-                self.instance_count,
-                Some(self.has_vertex_alpha),
-                mat_counts,
-                &mut self.coverage_layers,
-            );
-            self.scene_caps2 = compute_scene_caps2(scene, prepared);
-            self.aniso_tri_fraction =
-                compute_aniso_tri_fraction(&prepared.materials, mat_counts, self.total_tris);
-            self.base.opts[1] = (self.base.opts[1] & 1) | self.effective_scene_caps();
-            self.caustics = prepared.materials.iter().any(crate::scene::GpuMaterial::can_cast_caustics);
-        self.sharp_caustics = prepared.materials.iter().any(|m| {
-            m.max_transmission() > 0.5 || (m.base[3] > 0.5 && m.spec[0] < 0.12)
-        });
-            if !self.caustics && self.grid.size() > 64 {
-                let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-                self.grid = self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("photon grid"),
-                    size: 64,
-                    usage: rw,
-                    mapped_at_creation: false,
-                });
-                self.trace_group = None;
-            }
-            self.has_gi_surfaces = if self.material_tri_counts.len() == prepared.materials.len() {
-                compute_gi_eligible_from_counts(
-                    scene,
-                    &prepared.materials,
-                    &self.material_tri_counts,
-                    self.total_tris,
-                )
-            } else {
-                compute_gi_eligible(scene, prepared)
-            };
+            self.classify_scene(scene, prepared);
+            self.release_photon_grid();
 
-            let nodes_buf = self.create_buffer_from_slices_chunked(
+            let nodes_buf = Self::create_scene_buffer(
+                &self.device,
+                &self.queue,
                 "nodes",
-                &[bytemuck::cast_slice(&prepared.nodes)],
+                bytemuck::cast_slice(&prepared.nodes),
                 wgpu::BufferUsages::empty(),
             );
             let packed_materials = pack_materials_for_gpu(&prepared.materials);
-            let mats_buf = self.create_buffer_from_slices_chunked(
+            let mats_buf = Self::create_scene_buffer(
+                &self.device,
+                &self.queue,
                 "materials",
-                &[bytemuck::cast_slice(&packed_materials)],
+                bytemuck::cast_slice(&packed_materials),
                 wgpu::BufferUsages::empty(),
             );
 
@@ -3213,7 +3177,7 @@ impl Renderer {
                 let mask = self.trace_mask(self.uses_photons(mode_opt == 1), mode_opt)?;
                 let caps2 = self.effective_scene_caps2(mode_opt);
                 let rt = self.rt.as_ref()?;
-                if will_have_rt && !rt.trace_specialized.contains_key(&(mask, caps2, mode_opt, false)) {
+                if will_have_rt && !rt.trace_specialized.contains_key(&(mask, caps2, mode_opt)) {
                     Some((mask, caps2, mode_opt))
                 } else {
                     None
@@ -3252,29 +3216,7 @@ impl Renderer {
                 let pipe_handle = prewarm_spec.map(|(mask, caps2, mode_opt)| {
                     let rt = rt_ref.unwrap();
                     scope.spawn(move || {
-                        let t_pipe = Instant::now();
-                        let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                            label: Some("main specialized"),
-                            layout: Some(&rt.pl),
-                            module: &rt.module,
-                            entry_point: Some("main"),
-                            compilation_options: wgpu::PipelineCompilationOptions {
-                                constants: &[
-                                    ("cap_mask", f64::from(mask)),
-                                    ("cap_mask2", f64::from(caps2)),
-                                    ("trace_mode", f64::from(mode_opt)),
-                                ],
-                                ..Default::default()
-                            },
-                            cache: None,
-                        });
-                        if std::env::var_os("STUDIO_TIMINGS").is_some() {
-                            eprintln!(
-                                "STUDIO_RT_PIPE_COMPILE cap_mask=0x{mask:06x} cap_mask2=0x{caps2:x} mode={mode_opt} ms={:.2}",
-                                t_pipe.elapsed().as_secs_f64() * 1000.0,
-                            );
-                        }
-                        ((mask, caps2, mode_opt, false), pipe)
+                        ((mask, caps2, mode_opt), Self::compile_specialized(device, &rt.pl, &rt.module, mask, caps2, mode_opt))
                     })
                 });
                 let aniso_handle = prewarm_aniso.map(|(mask, caps2, mode_opt)| {
@@ -3312,11 +3254,11 @@ impl Renderer {
                 let sdata_buf = if let Some(wu) = world_upload {
                     Self::create_sdata_buffer_streamed(device, queue, dynamic_prefix, wu, reserved_rows)
                 } else {
-                    Self::create_buffer_from_slices_chunked_raw(
+                    Self::create_scene_buffer(
                         device,
                         queue,
                         "scene data",
-                        &[bytemuck::cast_slice(&prepared.sdata)],
+                        bytemuck::cast_slice(&prepared.sdata),
                         wgpu::BufferUsages::empty(),
                     )
                 };
@@ -3412,7 +3354,7 @@ impl Renderer {
                     self.light_count = prepared.lights.len() as u32;
                     self.update_env_texture_from_world_upload(wu);
                 } else {
-                    self.write_buffer_chunked(&self.scene_buffers[3], 0, bytemuck::cast_slice(&prepared.sdata));
+                    self.write_buffer_chunked(&self.scene_buffers[3], bytemuck::cast_slice(&prepared.sdata));
                     self.light_count = prepared.lights.len() as u32;
                     self.update_env_texture(prepared);
                 }
@@ -3447,32 +3389,13 @@ impl Renderer {
             let transform = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.];
             self.glow.update(&prepared.materials, &[whole], &[RtPlacement { geometry: 0, transform, triangle_offset: 0 }], true);
         }
-        let counts = (self.material_tri_counts.len() == prepared.materials.len()).then_some(self.material_tri_counts.as_slice());
-        self.scene_caps = compute_scene_caps_cached(prepared, self.light_count, self.instance_count, Some(self.has_vertex_alpha), counts, &mut self.coverage_layers);
-        self.scene_caps2 = compute_scene_caps2(scene, prepared);
-        self.aniso_tri_fraction = compute_aniso_tri_fraction(&prepared.materials, counts, self.total_tris);
-        self.base.opts[1] = (self.base.opts[1] & 1) | self.effective_scene_caps();
+        self.classify_scene(scene, prepared);
+        self.release_photon_grid();
         if let Some(i) = &prepared.instancing {
             self.build_instanced_rt(&i.geometries, &i.placements, true);
         } else {
             self.build_rt(prepared.positions.len() as u32);
         }
-        // Caustics only where something can focus light: glass or polished metal.
-        self.caustics = prepared.materials.iter().any(crate::scene::GpuMaterial::can_cast_caustics);
-        self.sharp_caustics = prepared.materials.iter().any(|m| {
-            m.max_transmission() > 0.5 || (m.base[3] > 0.5 && m.spec[0] < 0.12)
-        });
-        if !self.caustics && self.grid.size() > 64 {
-            let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-            self.grid = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("photon grid"),
-                size: 64,
-                usage: rw,
-                mapped_at_creation: false,
-            });
-            self.trace_group = None;
-        }
-        self.has_gi_surfaces = compute_gi_eligible_from_counts(scene, &prepared.materials, &self.material_tri_counts, self.total_tris);
     }
 
     /// Native host upload. Geometry stays resident across camera/transform edits.
@@ -3557,6 +3480,47 @@ impl Renderer {
         self.apply_placements(scene, prepared, &instances.geometries, &instances.placements, false);
     }
 
+    /// Derive every renderer choice that depends on the uploaded materials,
+    /// lights and instances. The per-geometry summaries must be current.
+    fn classify_scene(&mut self, scene: &Scene, prepared: &Prepared) {
+        let counts = (self.material_tri_counts.len() == prepared.materials.len())
+            .then_some(self.material_tri_counts.as_slice());
+        self.scene_caps = compute_scene_caps_cached(
+            prepared,
+            self.light_count,
+            self.instance_count,
+            Some(self.has_vertex_alpha),
+            counts,
+            &mut self.coverage_layers,
+        );
+        self.scene_caps2 = compute_scene_caps2(scene, prepared);
+        self.aniso_tri_fraction = compute_aniso_tri_fraction(&prepared.materials, counts, self.total_tris);
+        // Caustics only where something can focus light: glass or polished metal.
+        self.caustics = prepared.materials.iter().any(crate::scene::GpuMaterial::can_cast_caustics);
+        self.sharp_caustics = prepared
+            .materials
+            .iter()
+            .any(|m| m.max_transmission() > 0.5 || (m.base[3] > 0.5 && m.spec[0] < 0.12));
+        self.has_gi_surfaces = match counts {
+            Some(counts) => compute_gi_eligible_from_counts(scene, &prepared.materials, counts, self.total_tris),
+            None => compute_gi_eligible(scene, prepared),
+        };
+        self.base.opts[1] = (self.base.opts[1] & 1) | self.effective_scene_caps();
+    }
+
+    /// Give back a photon map that the new scene cannot use.
+    fn release_photon_grid(&mut self) {
+        if !self.caustics && self.grid.size() > 64 {
+            self.grid = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("photon grid"),
+                size: 64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            self.trace_group = None;
+        }
+    }
+
     fn apply_placements(&mut self, scene: &Scene, prepared: &Prepared,
         geometries: &[RtGeometry], placements: &[RtPlacement], geometry_changed: bool) {
         self.emitters.update(prepared, Some((geometries, placements)));
@@ -3567,20 +3531,7 @@ impl Renderer {
             self.previous_instance_worlds.clear();
         }
         self.current_instance_worlds = placements.iter().map(|p| p.transform).collect();
-        let counts = (self.material_tri_counts.len() == prepared.materials.len()).then_some(self.material_tri_counts.as_slice());
-        self.scene_caps = compute_scene_caps_cached(prepared, self.light_count, self.instance_count, Some(self.has_vertex_alpha), counts, &mut self.coverage_layers);
-        self.scene_caps2 = compute_scene_caps2(scene, prepared);
-        self.aniso_tri_fraction = compute_aniso_tri_fraction(&prepared.materials, counts, self.total_tris);
-        self.base.opts[1] = (self.base.opts[1] & 1) | self.effective_scene_caps();
-        self.caustics = prepared.materials.iter().any(crate::scene::GpuMaterial::can_cast_caustics);
-        self.sharp_caustics = prepared.materials.iter().any(|m| {
-            m.max_transmission() > 0.5 || (m.base[3] > 0.5 && m.spec[0] < 0.12)
-        });
-        self.has_gi_surfaces = if self.material_tri_counts.len() == prepared.materials.len() {
-            compute_gi_eligible_from_counts(scene, &prepared.materials, &self.material_tri_counts, self.total_tris)
-        } else {
-            compute_gi_eligible(scene, prepared)
-        };
+        self.classify_scene(scene, prepared);
         self.build_instanced_rt(geometries, placements, geometry_changed);
     }
 
@@ -4378,19 +4329,9 @@ impl Renderer {
             }
             return;
         }
-        let rw_entry = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
         let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("aniso split"),
-            entries: &[rw_entry(0, false)],
+            entries: &[storage(0, false)],
         });
         let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("aniso split"),
@@ -4403,7 +4344,7 @@ impl Renderer {
         });
         let prepare_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("aniso split prepare"),
-            entries: &[rw_entry(0, true), rw_entry(1, false)],
+            entries: &[storage(0, true), storage(1, false)],
         });
         let prepare_pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("aniso split prepare"),
@@ -4579,27 +4520,25 @@ impl Renderer {
         }
     }
 
-    fn ensure_rt_trace_specialized(&mut self, caps_mask: u32, caps2: u32, mode_opt: u32, opaque_native: bool) {
-        let Some(rt) = self.rt.as_mut() else { return };
-        let key = (caps_mask, caps2, mode_opt, opaque_native);
-        if rt.trace_specialized.contains_key(&key) {
-            return;
-        }
-        if rt.trace_specialized.len() >= 24 {
-            rt.trace_specialized.clear();
-        }
-        let t_pipe = Instant::now();
-        let pipe = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+    fn compile_specialized(
+        device: &wgpu::Device,
+        pl: &wgpu::PipelineLayout,
+        module: &wgpu::ShaderModule,
+        mask: u32,
+        caps2: u32,
+        mode_opt: u32,
+    ) -> wgpu::ComputePipeline {
+        let start = Instant::now();
+        let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("main specialized"),
-            layout: Some(&rt.pl),
-            module: &rt.module,
+            layout: Some(pl),
+            module,
             entry_point: Some("main"),
             compilation_options: wgpu::PipelineCompilationOptions {
                 constants: &[
-                    ("cap_mask", f64::from(caps_mask)),
+                    ("cap_mask", f64::from(mask)),
                     ("cap_mask2", f64::from(caps2)),
                     ("trace_mode", f64::from(mode_opt)),
-                    ("opaque_native", f64::from(u8::from(opaque_native))),
                 ],
                 ..Default::default()
             },
@@ -4607,10 +4546,23 @@ impl Renderer {
         });
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
             eprintln!(
-                "STUDIO_RT_PIPE_COMPILE cap_mask=0x{caps_mask:06x} cap_mask2=0x{caps2:x} mode={mode_opt} opaque={opaque_native} ms={:.2}",
-                t_pipe.elapsed().as_secs_f64() * 1000.0,
+                "STUDIO_RT_PIPE_COMPILE cap_mask=0x{mask:06x} cap_mask2=0x{caps2:x} mode={mode_opt} ms={:.2}",
+                start.elapsed().as_secs_f64() * 1000.0,
             );
         }
+        pipe
+    }
+
+    fn ensure_rt_trace_specialized(&mut self, mask: u32, caps2: u32, mode_opt: u32) {
+        let Some(rt) = self.rt.as_mut() else { return };
+        let key = (mask, caps2, mode_opt);
+        if rt.trace_specialized.contains_key(&key) {
+            return;
+        }
+        if rt.trace_specialized.len() >= 24 {
+            rt.trace_specialized.clear();
+        }
+        let pipe = Self::compile_specialized(&self.device, &rt.pl, &rt.module, mask, caps2, mode_opt);
         rt.trace_specialized.insert(key, pipe);
     }
 
@@ -4900,93 +4852,29 @@ impl Renderer {
         let photons = self.uses_photons(self.live);
         // Only emission needs its own submission. A stationary photon grid
         // may be read by the same encoder that produces the motion guides.
-        let receiver = (self.base.ground[3], self.has_shadow_catcher());
-        let changed = self.photon_bounces != bounces || self.photon_receiver != Some(receiver);
+        let stale = self.photon_map_is_stale(bounces);
         // A muted map keeps its pipelines and only skips photons and lookups.
         let mapped = photons && !self.caustic_watch.muted();
-        if mapped && (changed || !self.precompute_caustics || self.photons_emitted == 0.) {
+        if mapped && (stale || !self.precompute_caustics || self.photons_emitted == 0.) {
             return None;
         }
         let use_rt = self.uses_hardware_rt();
         if !use_rt {
             return None;
         }
-        let film_reset = std::mem::take(&mut self.film_reset);
-        let _ = film_reset;
-        self.timings = Default::default();
-        let (w, h) = (self.width, self.height);
-        let start = Instant::now();
-        if changed {
-            self.photons_emitted = 0.;
-            self.photon_bounces = bounces;
-            self.photon_receiver = Some(receiver);
-        }
-        let mode_opt: u32 = if self.live { 1 } else if self.instant_cycles { 3 } else if self.instant_neural { 2 } else { 0 };
-        self.native_film = mode_opt == 3;
+        let mode_opt = self.trace_mode();
         if mode_opt == 0 {
             return None;
         }
-        if mode_opt == 2 {
-            self.prepare_glow();
-        } else if self.samples_glow_inline(mode_opt) {
-            self.prepare_glow_tree();
-        }
-        if mode_opt == 3 {
-            self.ensure_full_ebuf();
-        }
-        let opaque_native = self.instant_cycles && !self.live && self.can_trace_opaque_native();
-        let native_guides = mode_opt == 3 && self.use_native_guides();
-        let want_di = ((self.live && self.light_count > 1)
-            || (self.instant_neural && self.light_count > RIG_LIGHTS)
-            || (self.instant_cycles && self.light_count > 8))
-            && self.resampled_lighting;
-        let want_gi = self.resampled_gi
-            && self.has_gi_surfaces
-            && (self.effective_scene_caps() & CAP_VOLUMES) == 0
-            && bounces >= 1;
-        let (use_di_reservoirs, use_gi_reservoirs) = if (want_di || want_gi) && self.can_allocate_reservoirs(want_di, want_gi) {
-            (want_di, want_gi)
-        } else if want_di && self.can_allocate_reservoirs(true, false) {
-            (true, false)
-        } else {
-            (false, false)
-        };
-        let use_reservoirs = use_di_reservoirs || use_gi_reservoirs;
-        let specialize_mask = self.trace_mask(photons, mode_opt);
-        let aniso_split_mask = (!use_reservoirs && !opaque_native)
-            .then(|| self.use_aniso_split(specialize_mask))
-            .flatten();
-        let flags = u32::from(use_di_reservoirs) | (u32::from(use_gi_reservoirs) << 1);
-        let caps2 = self.effective_scene_caps2(mode_opt);
-        let reservoir_key = (opaque_native, specialize_mask.unwrap_or(u32::MAX), caps2, mode_opt, flags);
-        if use_reservoirs {
-            self.ensure_rt_resampled(reservoir_key);
-        } else if opaque_native {
-            self.ensure_opaque_native();
-        } else if let Some(mask) = aniso_split_mask {
-            self.ensure_aniso_split_pipelines(mask, caps2, mode_opt);
-        } else if let Some(mask) = specialize_mask {
-            self.ensure_rt_trace_specialized(mask, caps2, mode_opt, false);
-        } else {
-            self.ensure_rt_trace();
-        }
-        let glow_add = self.ensure_glow_add(specialize_mask);
+        self.film_reset = false;
+        self.timings = Default::default();
+        self.refresh_shadow_masks();
+        let start = Instant::now();
+        self.drop_stale_photon_map(bounces);
+        let kernel = self.prepare_trace(mode_opt, photons, bounces);
         self.frame = self.frame.wrapping_add(1);
-        let mut p = self.base;
-        p.dims = [w, h, self.frame, spp];
-        p.ambient[3] = 0.;
-        if mapped {
-            p.caustic = [self.bounds[3] / 160., self.photons_emitted, 2., self.caustic_watch.probe_flag()];
-        }
-        p.counts = [self.light_count, bounces, 1, clamp];
-        p.opts = [mode_opt, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
-        if native_guides {
-            p.opts[1] |= NATIVE_GUIDES;
-        }
-        if self.lean_paths {
-            p.opts[1] |= LEAN_PATHS;
-        }
-        let project_emitters = self.prepare_motion_emitters(mode_opt, use_reservoirs);
+        let mut p = self.trace_params(&kernel, spp, bounces, clamp, true, mapped);
+        let project_emitters = self.prepare_motion_emitters(mode_opt, kernel.uses_reservoirs());
         if project_emitters {
             p.opts[1] |= EMITTER_BOUNDS;
         }
@@ -4995,40 +4883,220 @@ impl Renderer {
         if project_emitters {
             self.emitters.encode(enc, &group, &self.accum);
         }
-        let reservoirs = use_reservoirs.then(|| {
+        let reservoirs = kernel.uses_reservoirs().then(|| {
             self.reservoir_group(
-                mode_opt, use_di_reservoirs, use_gi_reservoirs,
+                mode_opt, kernel.di, kernel.gi,
                 resampling::IndirectTransport { bounces, clamp, photons: mapped },
             )
         });
-        if let Some(mask) = aniso_split_mask {
-            let rt = self.rt.as_ref().unwrap();
-            Self::encode_aniso_split_passes(enc, rt, &group, w, h, mask, caps2, mode_opt);
-        } else {
-            let mut pass = enc.begin_compute_pass(&named_pass("studio trace"));
-            let rt = self.rt.as_ref().unwrap();
-            if let Some(res_group) = &reservoirs {
-                pass.set_pipeline(&rt.resampled[&reservoir_key]);
-                pass.set_bind_group(2, res_group, &[]);
-            } else if opaque_native {
-                pass.set_pipeline(rt.opaque_native.as_ref().unwrap());
-            } else if let Some(mask) = specialize_mask {
-                pass.set_pipeline(rt.trace_specialized.get(&(mask, caps2, mode_opt, false)).unwrap());
-            } else {
-                pass.set_pipeline(rt.trace.as_ref().unwrap());
-            }
-            pass.set_bind_group(1, rt.group.as_ref(), &[]);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
-        }
-        if let Some(pipeline) = &glow_add {
+        self.encode_trace(enc, &kernel, &group, reservoirs.as_ref());
+        if let Some(pipeline) = &kernel.glow_add {
             self.encode_glow_add(enc, pipeline, &group);
         }
         self.last_trace_mode = mode_opt;
         self.samples = spp;
         self.timings.trace_ms = start.elapsed().as_secs_f64() * 1000.;
         self.timings.trace_deferred = true;
-        Some((mode_opt, use_di_reservoirs, use_gi_reservoirs))
+        Some((mode_opt, kernel.di, kernel.gi))
+    }
+
+    /// The photon map was traced for other bounces or another floor.
+    fn photon_map_is_stale(&self, bounces: u32) -> bool {
+        // Compare the final authored floor, after camera and view overrides.
+        // Camera-only movement must retain a stationary photon map.
+        self.photon_bounces != bounces
+            || self.photon_receiver != Some((self.base.ground[3], self.has_shadow_catcher()))
+    }
+
+    fn drop_stale_photon_map(&mut self, bounces: u32) {
+        if self.photon_map_is_stale(bounces) {
+            self.photons_emitted = 0.;
+            self.photon_bounces = bounces;
+            self.photon_receiver = Some((self.base.ground[3], self.has_shadow_catcher()));
+        }
+    }
+
+    /// The last trace left finished, exposed means in the film, not sums:
+    /// `bgsum.w` then holds a distance for the export stabiliser, not void
+    /// samples.
+    fn native_film(&self) -> bool {
+        self.last_trace_mode == 3
+    }
+
+    /// `opts.x` in trace.wgsl.
+    fn trace_mode(&self) -> u32 {
+        if self.live { 1 } else if self.instant_cycles { 3 } else if self.instant_neural { 2 } else { 0 }
+    }
+
+    /// Choose how to trace the current scene and compile what that needs.
+    fn prepare_trace(&mut self, mode_opt: u32, photons: bool, bounces: u32) -> TraceKernel {
+        let use_rt = self.uses_hardware_rt();
+        if mode_opt == 2 && use_rt {
+            self.prepare_glow();
+        } else if use_rt && self.samples_glow_inline(mode_opt) {
+            self.prepare_glow_tree();
+        }
+        if mode_opt == 0 || mode_opt == 3 {
+            self.ensure_full_ebuf();
+        }
+        // Small light rigs (<= 8 lights) stratify every emitter directly in trace.wgsl
+        // and neural frames weigh every lamp of a rig up to RIG_LIGHTS (sample_rig);
+        // for noise-free shadows and speculars; skip DI reservoir traffic for zero or one Live emitter.
+        // ReSTIR GI applies to eligible native interactive/motion modes when bounces >= 1.
+        let want_di = match mode_opt {
+            1 => self.light_count > 1,
+            2 => self.light_count > RIG_LIGHTS,
+            3 => self.light_count > 8,
+            _ => false,
+        } && self.resampled_lighting
+            && use_rt;
+        let want_gi = mode_opt != 0
+            && self.resampled_gi
+            && self.has_gi_surfaces
+            && (self.effective_scene_caps() & CAP_VOLUMES) == 0
+            && use_rt
+            && bounces >= 1;
+        let (di, gi) = if (want_di || want_gi) && self.can_allocate_reservoirs(want_di, want_gi) {
+            (want_di, want_gi)
+        } else if want_di && self.can_allocate_reservoirs(true, false) {
+            (true, false)
+        } else {
+            (false, false)
+        };
+        let opaque_native = mode_opt == 3 && self.can_trace_opaque_native();
+        let mask = self.trace_mask(photons, mode_opt);
+        let mut kernel = TraceKernel {
+            mode_opt,
+            use_rt,
+            opaque_native,
+            native_guides: mode_opt == 3 && self.use_native_guides(),
+            mask,
+            aniso_split: (!di && !gi && !opaque_native && use_rt)
+                .then(|| self.use_aniso_split(mask))
+                .flatten(),
+            caps2: self.effective_scene_caps2(mode_opt),
+            di,
+            gi,
+            glow_add: None,
+        };
+        if kernel.uses_reservoirs() {
+            self.ensure_rt_resampled(kernel.reservoir_key());
+        } else if opaque_native {
+            self.ensure_opaque_native();
+        } else if use_rt {
+            if let Some(mask) = kernel.aniso_split {
+                self.ensure_aniso_split_pipelines(mask, kernel.caps2, mode_opt);
+            } else if let Some(mask) = mask {
+                self.ensure_rt_trace_specialized(mask, kernel.caps2, mode_opt);
+            } else {
+                self.ensure_rt_trace();
+            }
+        }
+        kernel.glow_add = self.ensure_glow_add(mask.filter(|_| use_rt));
+        kernel
+    }
+
+    fn trace_params(&self, kernel: &TraceKernel, samples: u32, bounces: u32, clamp: u32, reset: bool, mapped: bool) -> Params {
+        let mut p = self.base;
+        p.dims = [self.width, self.height, self.frame, samples];
+        p.ambient[3] = 0.;
+        p.counts = [self.light_count, bounces, u32::from(reset), clamp];
+        p.opts = [kernel.mode_opt, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
+        if kernel.native_guides {
+            p.opts[1] |= NATIVE_GUIDES;
+        }
+        if self.lean_paths {
+            p.opts[1] |= LEAN_PATHS;
+        }
+        if mapped {
+            p.caustic = [self.bounds[3] / 160., self.photons_emitted, if self.precompute_caustics { 2. } else { 1. }, self.caustic_watch.probe_flag()];
+        }
+        p
+    }
+
+    /// One full-frame dispatch of a prepared kernel.
+    fn encode_trace(&self, enc: &mut wgpu::CommandEncoder, kernel: &TraceKernel, group: &wgpu::BindGroup, reservoirs: Option<&wgpu::BindGroup>) {
+        let (w, h) = (self.width, self.height);
+        if let Some(mask) = kernel.aniso_split {
+            let rt = self.rt.as_ref().unwrap();
+            Self::encode_aniso_split_passes(enc, rt, group, w, h, mask, kernel.caps2, kernel.mode_opt);
+            return;
+        }
+        let mut pass = enc.begin_compute_pass(&named_pass("studio trace"));
+        if kernel.use_rt {
+            let rt = self.rt.as_ref().unwrap();
+            if let Some(reservoirs) = reservoirs {
+                pass.set_pipeline(&rt.resampled[&kernel.reservoir_key()]);
+                pass.set_bind_group(2, reservoirs, &[]);
+            } else if kernel.opaque_native {
+                pass.set_pipeline(rt.opaque_native.as_ref().unwrap());
+            } else if let Some(mask) = kernel.mask {
+                pass.set_pipeline(&rt.trace_specialized[&(mask, kernel.caps2, kernel.mode_opt)]);
+            } else {
+                pass.set_pipeline(rt.trace.as_ref().unwrap());
+            }
+            pass.set_bind_group(1, rt.group.as_ref(), &[]);
+        } else {
+            pass.set_pipeline(&self.sw.as_ref().unwrap().trace);
+        }
+        pass.set_bind_group(0, group, &[]);
+        pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+    }
+
+    /// Photons to launch for the whole map under the current budget.
+    fn budgeted_photons(&mut self, complete: u32) -> u32 {
+        self.coarse_photons = self.precompute_caustics && self.photon_budget != PhotonBudget::Complete;
+        if self.coarse_photons { complete / self.photon_budget.divisor() } else { complete }
+    }
+
+    /// Trace `count` photons from every light into the grid, `chunk` at a time.
+    /// `p` describes the frame. Seed, launch count and progress are filled in.
+    /// `restart` clears the map first, as does an empty one. Returns false if
+    /// cancelled between chunks, which leaves no partial map marked complete.
+    fn emit_photons(&mut self, mut p: Params, count: u32, chunk: u32, mask: Option<u32>, restart: bool, cancelled: &dyn Fn() -> bool) -> bool {
+        if let Some(replay) = &mut self.photon_replay {
+            // Clearing the grid also clears the stored paths behind it.
+            replay.fall_back();
+            p.iris = [0.; 4];
+        }
+        let use_rt = self.uses_hardware_rt();
+        let mut emitted = 0;
+        let mut index = 0u32;
+        while emitted < count {
+            if index > 0 && cancelled() {
+                self.photons_emitted = 0.;
+                return false;
+            }
+            let batch = (count - emitted).min(chunk);
+            p.dims[2] = if self.precompute_caustics { index + 1 } else { self.frame.wrapping_add(index + 1) };
+            p.caustic[1] = self.photons_emitted + emitted as f32;
+            p.caustic[3] = batch as f32;
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            if index == 0 && (restart || self.photons_emitted == 0.) {
+                enc.clear_buffer(&self.grid, 0, None);
+            }
+            self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
+            let group = self.trace_group().clone();
+            {
+                let mut pass = enc.begin_compute_pass(&named_pass("studio photons"));
+                if use_rt {
+                    let rt = self.rt.as_ref().unwrap();
+                    pass.set_pipeline(&rt.photons[&mask]);
+                    pass.set_bind_group(1, rt.group.as_ref(), &[]);
+                } else {
+                    pass.set_pipeline(&self.sw.as_ref().unwrap().photons);
+                }
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(batch.div_ceil(64).min(4096), batch.div_ceil(64 * 4096), 1);
+            }
+            self.queue.submit([enc.finish()]);
+            emitted += batch;
+            index += 1;
+            if emitted < count {
+                self.wait();
+            }
+        }
+        true
     }
 
     fn trace_impl(&mut self, spp:u32, bounces:u32, reset:bool, clamp:u32, min_samples:u32, budget_ms:u64, cancelled:&dyn Fn()->bool, wait:bool, progress:Option<&dyn Fn(u32,u32)->bool>)->f64 {
@@ -5046,20 +5114,12 @@ impl Renderer {
             if !self.live && !self.instant_neural { self.frame = self.seed_salt.wrapping_mul(4099); }
             if !self.precompute_caustics { self.photons_emitted = 0.0; }
         }
-        // Compare the final authored floor, after camera and view overrides.
-        // Camera-only movement must retain a stationary photon map.
-        let receiver = (self.base.ground[3], self.has_shadow_catcher());
-        if self.photon_bounces != bounces || self.photon_receiver != Some(receiver) {
-            self.photons_emitted = 0.;
-            self.photon_bounces = bounces;
-            self.photon_receiver = Some(receiver);
-        }
+        self.drop_stale_photon_map(bounces);
         let photons = self.uses_photons(self.live);
         let mapped = photons && !self.caustic_watch.muted();
         let use_rt = self.uses_hardware_rt();
         if !use_rt { self.ensure_sw(); }
-        let mode_opt: u32 = if self.live { 1 } else if self.instant_cycles { 3 } else if self.instant_neural { 2 } else { 0 };
-        self.native_film = mode_opt == 3;
+        let mode_opt = self.trace_mode();
         let path_guiding = mode_opt == 0 && !mapped && spp >= 32 && bounces >= 2
             && std::env::var_os("STUDIO_NO_PATH_GUIDING").is_none();
         if photons {
@@ -5072,65 +5132,12 @@ impl Renderer {
             enc.clear_buffer(&self.grid, 0, Some(GUIDE_GRID_BYTES));
             self.queue.submit([enc.finish()]);
         }
-        if mode_opt == 2 && use_rt {
-            self.prepare_glow();
-        } else if use_rt && self.samples_glow_inline(mode_opt) {
-            self.prepare_glow_tree();
-        }
-        if mode_opt == 0 || mode_opt == 3 {
-            self.ensure_full_ebuf();
-        }
-        let opaque_native = self.instant_cycles && !self.live && self.can_trace_opaque_native();
-        let native_guides = mode_opt == 3 && self.use_native_guides();
-        // Small light rigs (<= 8 lights) stratify every emitter directly in trace.wgsl
-        // and neural frames weigh every lamp of a rig up to RIG_LIGHTS (sample_rig);
-        // for noise-free shadows and speculars; skip DI reservoir traffic for zero or one Live emitter.
-        // ReSTIR GI applies to eligible native interactive/motion modes when bounces >= 1.
-        let want_di = ((self.live && self.light_count > 1)
-            || (self.instant_neural && self.light_count > RIG_LIGHTS)
-            || (self.instant_cycles && self.light_count > 8))
-            && self.resampled_lighting
-            && use_rt;
-        let want_gi = mode_opt != 0
-            && self.resampled_gi
-            && self.has_gi_surfaces
-            && (self.effective_scene_caps() & CAP_VOLUMES) == 0
-            && use_rt
-            && bounces >= 1;
-        let (use_di_reservoirs, use_gi_reservoirs) = if (want_di || want_gi) && self.can_allocate_reservoirs(want_di, want_gi) {
-            (want_di, want_gi)
-        } else if want_di && self.can_allocate_reservoirs(true, false) {
-            (true, false)
-        } else {
-            (false, false)
-        };
-        let use_reservoirs = use_di_reservoirs || use_gi_reservoirs;
-        let specialize_mask = self.trace_mask(photons, mode_opt);
-        let photon_mask = if mode_opt == 2 { specialize_mask } else { None };
+        let kernel = self.prepare_trace(mode_opt, photons, bounces);
+        let use_reservoirs = kernel.uses_reservoirs();
+        let photon_mask = if mode_opt == 2 { kernel.mask } else { None };
         if use_rt && photons {
             self.ensure_rt_photons(photon_mask);
         }
-        let aniso_split_mask = (!use_reservoirs && !opaque_native && use_rt)
-            .then(|| self.use_aniso_split(specialize_mask))
-            .flatten();
-        // Discard unused DI/GI code, including its private state, at compile time.
-        let flags = u32::from(use_di_reservoirs) | (u32::from(use_gi_reservoirs) << 1);
-        let caps2 = self.effective_scene_caps2(mode_opt);
-        let reservoir_key = (opaque_native, specialize_mask.unwrap_or(u32::MAX), caps2, mode_opt, flags);
-        if use_reservoirs {
-            self.ensure_rt_resampled(reservoir_key);
-        } else if opaque_native {
-            self.ensure_opaque_native();
-        } else if use_rt {
-            if let Some(mask) = aniso_split_mask {
-                self.ensure_aniso_split_pipelines(mask, caps2, mode_opt);
-            } else if let Some(mask) = specialize_mask {
-                self.ensure_rt_trace_specialized(mask, caps2, mode_opt, false);
-            } else {
-                self.ensure_rt_trace();
-            }
-        }
-        let glow_add = self.ensure_glow_add(specialize_mask.filter(|_| use_rt));
         let batch_chunk: usize = if progress.is_some() || budget_ms > 0 || step_timings || self.live || self.instant_neural || self.instant_cycles || (photons && !self.precompute_caustics) {
             1
         } else {
@@ -5141,7 +5148,7 @@ impl Renderer {
         // dispatch. Never touch progressive accumulation or a separate guide pass.
         let project_emitters = reset && (1..=4).contains(&spp) && budget_ms == 0
             && (self.prepare_motion_emitters(mode_opt, use_reservoirs)
-                || (opaque_native && !native_guides && !use_reservoirs
+                || (kernel.opaque_native && !kernel.native_guides && !use_reservoirs
                     && self.base.cam_pos[3] == 0. && self.base.opts[3] == 0
                     && self.prepare_emitters()));
         let mut left = spp;
@@ -5169,71 +5176,18 @@ impl Renderer {
                 let glance = self.caustic_watch.glancing();
                 let replayed = !glance && self.photon_replay.is_some() && use_rt && self.precompute_caustics
                     && photon_mask.is_some_and(|mask| self.try_replay(p, mask));
-                let mut photon_cancelled = false;
                 if !replayed {
-                    if let Some(replay) = &mut self.photon_replay {
-                        replay.fall_back();
-                        p.iris = [0.; 4];
-                    }
-                    self.coarse_photons = self.precompute_caustics && self.photon_budget != PhotonBudget::Complete;
-                    if self.coarse_photons {
-                        photon_count /= self.photon_budget.divisor();
-                    }
+                    photon_count = self.budgeted_photons(photon_count);
                     if glance {
                         self.coarse_photons = true;
                         photon_count = photon_count.min(PHOTONS_PER_PASS * 64 / caustic_watch::GLANCE);
                     }
-                    let chunk_limit = if self.photon_replay.is_some() {
-                        photon_count.max(1)
-                    } else {
-                        PHOTONS_PER_PASS * 8
-                    };
-                    let mut remaining = photon_count;
-                    let mut chunk_idx = 0u32;
-                    let mut emitted_this_pass = 0u32;
-                    while remaining > 0 {
-                        if chunk_idx > 0 && cancelled() {
-                            self.photons_emitted = 0.0;
-                            photon_cancelled = true;
-                            break;
-                        }
-                        let batch_photons = remaining.min(chunk_limit);
-                        p.dims[2] = if self.precompute_caustics {
-                            chunk_idx.wrapping_add(1)
-                        } else {
-                            self.frame.wrapping_add(chunk_idx).wrapping_add(1)
-                        };
-                        p.caustic[1] = self.photons_emitted + emitted_this_pass as f32;
-                        p.caustic[3] = batch_photons as f32;
-                        let mut enc = self.device.create_command_encoder(&Default::default());
-                        if chunk_idx == 0 && (reset && first || self.photons_emitted == 0.) {
-                            enc.clear_buffer(&self.grid, 0, None);
-                        }
-                        self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
-                        let group = self.trace_group().clone();
-                        {
-                            let mut pass = enc.begin_compute_pass(&named_pass("studio photons"));
-                            if use_rt {
-                                let rt = self.rt.as_ref().unwrap();
-                                pass.set_pipeline(&rt.photons[&photon_mask]);
-                                pass.set_bind_group(1, rt.group.as_ref(), &[]);
-                            } else {
-                                pass.set_pipeline(&self.sw.as_ref().unwrap().photons);
-                            }
-                            pass.set_bind_group(0, &group, &[]);
-                            pass.dispatch_workgroups(batch_photons.div_ceil(64).min(4096), batch_photons.div_ceil(64 * 4096), 1);
-                        }
-                        self.queue.submit([enc.finish()]);
-                        if remaining > batch_photons {
-                            self.wait();
-                        }
-                        emitted_this_pass += batch_photons;
-                        remaining -= batch_photons;
-                        chunk_idx += 1;
+                    // A replay repeats the launches of one dispatch, so a full
+                    // map that stands in for it must not be split either.
+                    let chunk = if self.photon_replay.is_some() { photon_count.max(1) } else { PHOTON_CHUNK };
+                    if !self.emit_photons(p, photon_count, chunk, photon_mask, reset && first, cancelled) {
+                        break;
                     }
-                }
-                if photon_cancelled {
-                    break;
                 }
                 if self.precompute_caustics {
                     // Replayed deposits and the trace use the same queue. Waiting here
@@ -5257,14 +5211,13 @@ impl Renderer {
             } else {
                 batch_chunk
             };
-            let mut steps: Vec<(u32, bool, bool)> = Vec::with_capacity(max_steps);
+            let mut steps: Vec<bool> = Vec::with_capacity(max_steps);
             let mut chunk_samples = 0u32;
             for slot in 0..max_steps {
                 if left == 0 { break; }
                 let n = left.min(if budget_ms > 0 { self.budget_batch_samples.clamp(1, 4) } else { 4 });
                 self.frame = self.frame.wrapping_add(1);
-                let mut p = self.base;
-                p.dims = [w, h, self.frame, n];
+                let mut p = self.trace_params(&kernel, n, bounces, clamp, reset && first && slot == 0, mapped);
                 p.ambient[3] = match mode_opt {
                     0 => self.sampling_policy.packed() as f32,
                     // In neural exposures this lane carries the prior jitter weight.
@@ -5277,29 +5230,17 @@ impl Renderer {
                     }
                     _ => 0.,
                 };
-                p.counts = [self.light_count, bounces, if reset && first && slot == 0 { 1 } else { 0 }, clamp];
-                p.opts = [mode_opt, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
                 if project_emitters {
                     p.opts[1] |= EMITTER_BOUNDS;
                 }
-                if native_guides {
-                    p.opts[1] |= NATIVE_GUIDES;
-                }
-                if self.lean_paths {
-                    p.opts[1] |= LEAN_PATHS;
-                }
                 if path_guiding {
                     p.opts[1] |= PATH_GUIDING;
-                }
-                if mapped {
-                    p.caustic = [self.bounds[3] / 160., self.photons_emitted, if self.precompute_caustics { 2. } else { 1. }, self.caustic_watch.probe_flag()];
                 }
                 let off = slot * PARAMS_STRIDE as usize;
                 staged[off..off + params_size as usize].copy_from_slice(bytemuck::bytes_of(&p));
                 let cur_samples = if reset && first && slot == 0 { 0 } else { self.samples + chunk_samples };
                 let use_compact = mode_opt == 0 && self.adaptive_enabled && !(reset && first && slot == 0) && cur_samples >= min_samples.max(4);
-                let run_compact = use_compact;
-                steps.push((n, use_compact, run_compact));
+                steps.push(use_compact);
                 chunk_samples += n;
                 left -= n;
                 // Stop chunk at multiples of 32 for optional early-exit check.
@@ -5317,12 +5258,12 @@ impl Renderer {
             let group = self.trace_group().clone();
             let reservoirs = use_reservoirs.then(|| {
                 self.reservoir_group(
-                    mode_opt, use_di_reservoirs, use_gi_reservoirs,
+                    mode_opt, kernel.di, kernel.gi,
                     resampling::IndirectTransport { bounces, clamp, photons: mapped },
                 )
             });
             let mut enc = self.device.create_command_encoder(&Default::default());
-            for (slot, &(_n, use_compact, run_compact)) in steps.iter().enumerate() {
+            for (slot, &use_compact) in steps.iter().enumerate() {
                 if steps.len() > 1 {
                     enc.copy_buffer_to_buffer(&self.params_staging, slot as u64 * PARAMS_STRIDE, &self.params, 0, params_size);
                 }
@@ -5330,32 +5271,11 @@ impl Renderer {
                     self.emitters.encode(&mut enc, &group, &self.accum);
                 }
                 if use_compact {
-                    self.encode_compact_step(&mut enc, &group, run_compact, specialize_mask, caps2, false);
-                } else if let Some(mask) = aniso_split_mask {
-                    let rt = self.rt.as_ref().unwrap();
-                    Self::encode_aniso_split_passes(&mut enc, rt, &group, w, h, mask, caps2, mode_opt);
+                    self.encode_compact_step(&mut enc, &group, true, kernel.mask, kernel.caps2, false);
                 } else {
-                    let mut pass = enc.begin_compute_pass(&named_pass("studio trace"));
-                    if use_rt {
-                        let rt = self.rt.as_ref().unwrap();
-                        if let Some(res_group) = &reservoirs {
-                            pass.set_pipeline(&rt.resampled[&reservoir_key]);
-                            pass.set_bind_group(2, res_group, &[]);
-                        } else if opaque_native {
-                            pass.set_pipeline(rt.opaque_native.as_ref().unwrap());
-                        } else if let Some(mask) = specialize_mask {
-                            pass.set_pipeline(rt.trace_specialized.get(&(mask, caps2, mode_opt, false)).unwrap());
-                        } else {
-                            pass.set_pipeline(rt.trace.as_ref().unwrap());
-                        }
-                        pass.set_bind_group(1, rt.group.as_ref(), &[]);
-                    } else {
-                        pass.set_pipeline(&self.sw.as_ref().unwrap().trace);
-                    }
-                    pass.set_bind_group(0, &group, &[]);
-                    pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                    self.encode_trace(&mut enc, &kernel, &group, reservoirs.as_ref());
                 }
-                if let Some(pipeline) = &glow_add {
+                if let Some(pipeline) = &kernel.glow_add {
                     self.encode_glow_add(&mut enc, pipeline, &group);
                 }
             }
@@ -5367,7 +5287,7 @@ impl Renderer {
             if let Some(start)=step_start {
                 eprintln!("STUDIO_TRACE_STEP {}",serde_json::json!({"first_sample":spp-left-chunk_samples,"end_sample":spp-left,"target":spp,"ms":start.elapsed().as_secs_f64()*1000.}));
             }
-            if use_reservoirs { self.finish_reservoir_step(mode_opt, use_di_reservoirs, use_gi_reservoirs); }
+            if use_reservoirs { self.finish_reservoir_step(mode_opt, kernel.di, kernel.gi); }
             if reset && first {
                 self.samples = 0;
             }
@@ -5448,17 +5368,13 @@ impl Renderer {
         let max_samples = max_samples.max(min_samples);
 
         self.timings = Default::default();
+        self.refresh_shadow_masks();
         self.film_reset = false;
         self.frame = self.seed_salt.wrapping_mul(4099);
         if !self.precompute_caustics {
             self.photons_emitted = 0.0;
         }
-        let receiver = (self.base.ground[3], self.has_shadow_catcher());
-        if self.photon_bounces != bounces || self.photon_receiver != Some(receiver) {
-            self.photons_emitted = 0.0;
-            self.photon_bounces = bounces;
-            self.photon_receiver = Some(receiver);
-        }
+        self.drop_stale_photon_map(bounces);
 
         // Satin/brushed metals (roughness >= 0.12) cannot focus sharp caustics
         // and are sampled directly by BSDF paths; skip the 27-cell photon gather
@@ -5477,10 +5393,10 @@ impl Renderer {
         }
         self.ensure_full_ebuf();
 
-        let opaque_native = self.can_trace_opaque_native() && !self.samples_glow_inline(0);
+        let opaque_native = self.can_trace_opaque_native();
         let specialize_mask = self.trace_mask(photons, 0);
         if cancelled() {
-            return Err("Studio refinement superseded".into());
+            return Err(crate::SUPERSEDED.into());
         }
         if use_rt && photons {
             self.ensure_rt_photons(None);
@@ -5519,77 +5435,35 @@ impl Renderer {
 
         if cancelled() {
             restore(self);
-            return Err("Studio refinement superseded".into());
+            return Err(crate::SUPERSEDED.into());
         }
 
         // 1. Optional precomputed caustic photon pass (exact same physics as Path::Adaptive).
-        //    Chunk large photon passes (<= ~2.1M photons per submit) so slower Macs
-        //    stay well under the macOS GPU watchdog and stay cancellable mid-pass.
         if mapped && (!self.precompute_caustics || self.photons_emitted == 0.0) {
             let photon_start = Instant::now();
-            let mut photon_count = if self.precompute_caustics {
+            let photon_count = self.budgeted_photons(if self.precompute_caustics {
                 PHOTONS_PER_PASS * 64
             } else {
                 PHOTONS_PER_PASS * 4
-            };
-            self.coarse_photons = self.precompute_caustics && self.photon_budget != PhotonBudget::Complete;
-            if self.coarse_photons {
-                photon_count /= self.photon_budget.divisor();
+            });
+            let mut p = self.base;
+            p.dims = [w, h, 0, 4];
+            p.ambient[3] = self.sampling_policy.packed() as f32;
+            p.counts = [self.light_count, bounces, 1, clamp];
+            p.opts = [0, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
+            p.caustic = [self.bounds[3] / 160.0, 0., if self.precompute_caustics { 2.0 } else { 1.0 }, 0.];
+            if !self.emit_photons(p, photon_count, PHOTON_CHUNK, None, true, cancelled) {
+                restore(self);
+                return Err(crate::SUPERSEDED.into());
             }
-            let chunk_limit = PHOTONS_PER_PASS * 8;
-            let mut remaining = photon_count;
-            let mut chunk_idx = 0u32;
-            let mut emitted_in_pass = 0u32;
-            while remaining > 0 {
-                if cancelled() {
-                    // Never leave a partially emitted photon map marked complete.
-                    self.photons_emitted = 0.0;
-                    restore(self);
-                    return Err("Studio refinement superseded".into());
-                }
-                let batch_photons = remaining.min(chunk_limit);
-                let mut p = self.base;
-                let seed_frame = if self.precompute_caustics {
-                    chunk_idx.wrapping_add(1)
-                } else {
-                    self.frame.wrapping_add(chunk_idx).wrapping_add(1)
-                };
-                p.dims = [w, h, seed_frame, 4];
-                p.ambient[3] = self.sampling_policy.packed() as f32;
-                p.counts = [self.light_count, bounces, 1, clamp];
-                p.opts = [0, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
-                p.caustic = [self.bounds[3] / 160.0, self.photons_emitted + emitted_in_pass as f32, if self.precompute_caustics { 2.0 } else { 1.0 }, batch_photons as f32];
-                let mut enc = self.device.create_command_encoder(&Default::default());
-                if chunk_idx == 0 {
-                    enc.clear_buffer(&self.grid, 0, None);
-                }
-                self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
-                let group = self.trace_group().clone();
-                {
-                    let mut pass = enc.begin_compute_pass(&named_pass("studio photons"));
-                    if use_rt {
-                        let rt = self.rt.as_ref().unwrap();
-                        pass.set_pipeline(&rt.photons[&None]);
-                        pass.set_bind_group(1, rt.group.as_ref(), &[]);
-                    } else {
-                        pass.set_pipeline(&self.sw.as_ref().unwrap().photons);
-                    }
-                    pass.set_bind_group(0, &group, &[]);
-                    pass.dispatch_workgroups(batch_photons.div_ceil(64).min(4096), batch_photons.div_ceil(64 * 4096), 1);
-                }
-                self.queue.submit([enc.finish()]);
-                self.wait();
-                emitted_in_pass += batch_photons;
-                remaining -= batch_photons;
-                chunk_idx += 1;
-            }
-            self.photons_emitted += emitted_in_pass as f32;
+            self.wait();
+            self.photons_emitted += photon_count as f32;
             self.timings.photon_setup_ms += photon_start.elapsed().as_secs_f64() * 1000.0;
         }
 
         if cancelled() {
             restore(self);
-            return Err("Studio refinement superseded".into());
+            return Err(crate::SUPERSEDED.into());
         }
 
         let fast_flag = if fast_adaptive { FAST_ADAPTIVE } else { 0 };
@@ -5626,7 +5500,7 @@ impl Renderer {
         while samples_done < min_samples {
             if cancelled() {
                 restore(self);
-                return Err("Studio refinement superseded".into());
+                return Err(crate::SUPERSEDED.into());
             }
             let n = (min_samples - samples_done).min(4);
             let is_first = samples_done == 0;
@@ -5660,7 +5534,7 @@ impl Renderer {
         while samples_done < max_samples {
             if cancelled() {
                 restore(self);
-                return Err("Studio refinement superseded".into());
+                return Err(crate::SUPERSEDED.into());
             }
             let elapsed_ms = budget_start.elapsed().as_secs_f64() * 1000.0;
             if trace_budget_ms > 0 && elapsed_ms >= trace_budget_ms as f64 {
@@ -5916,7 +5790,7 @@ impl Renderer {
         self.ensure_post();
         self.ensure_post_buffers();
         let (w, h) = (self.width, self.height);
-        let params = PostParams { dims: [w, h, 1, 0], k: [self.exposure, 1.6, self.output_layer.map_or(0.,|l|(l+1) as f32), (u32::from(self.output_include_void) | (u32::from(self.straight_output) << 1) | ((self.base.opts[3]&1)<<2) | (u32::from(self.quality_temporal)<<3) | (u32::from(self.base.backdrop[3]>0.)<<4) | (u32::from(self.native_film)<<5)) as f32], backdrop: self.backdrop, cameras: [[0.0; 4]; 8], dof: [0.0; 4], iris: self.base.iris };
+        let params = PostParams { dims: [w, h, 1, 0], k: [self.exposure, 1.6, self.output_layer.map_or(0.,|l|(l+1) as f32), (u32::from(self.output_include_void) | (u32::from(self.straight_output) << 1) | ((self.base.opts[3]&1)<<2) | (u32::from(self.quality_temporal)<<3) | (u32::from(self.base.backdrop[3]>0.)<<4) | (u32::from(self.native_film())<<5)) as f32], backdrop: self.backdrop, cameras: [[0.0; 4]; 8], dof: [0.0; 4], iris: self.base.iris };
         self.queue.write_buffer(&self.post_params[0], 0, bytemuck::bytes_of(&params));
         let group = self.post_group(0, 1, 0);
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -6032,7 +5906,7 @@ impl Renderer {
             [0.0; 4]
         };
         let run = |enc: &mut wgpu::CommandEncoder, pipe: &wgpu::ComputePipeline, src: usize, dst: usize, step: u32, slot: &mut usize| {
-            let params = PostParams { dims: [w, h, step, u32::from(self.history_valid)], k: [self.exposure, 1.6, self.output_layer.map_or(0.,|l|(l+1) as f32), (u32::from(self.output_include_void) | (u32::from(self.straight_output) << 1) | ((self.base.opts[3]&1)<<2) | (u32::from(self.quality_temporal)<<3) | (u32::from(self.base.backdrop[3]>0.)<<4) | (u32::from(self.native_film)<<5)) as f32], backdrop: self.backdrop, cameras: [[self.base.cam_pos[0],self.base.cam_pos[1],self.base.cam_pos[2],self.base.ground[3]],self.base.cam_fwd,self.base.cam_right,self.base.cam_up,self.previous_camera[0],self.previous_camera[1],self.previous_camera[2],self.previous_camera[3]], dof: dof_vec, iris: self.base.iris };
+            let params = PostParams { dims: [w, h, step, u32::from(self.history_valid)], k: [self.exposure, 1.6, self.output_layer.map_or(0.,|l|(l+1) as f32), (u32::from(self.output_include_void) | (u32::from(self.straight_output) << 1) | ((self.base.opts[3]&1)<<2) | (u32::from(self.quality_temporal)<<3) | (u32::from(self.base.backdrop[3]>0.)<<4) | (u32::from(self.native_film())<<5)) as f32], backdrop: self.backdrop, cameras: [[self.base.cam_pos[0],self.base.cam_pos[1],self.base.cam_pos[2],self.base.ground[3]],self.base.cam_fwd,self.base.cam_right,self.base.cam_up,self.previous_camera[0],self.previous_camera[1],self.previous_camera[2],self.previous_camera[3]], dof: dof_vec, iris: self.base.iris };
             self.queue.write_buffer(&self.post_params[*slot], 0, bytemuck::bytes_of(&params));
             let group = self.post_group(*slot, src, dst);
             *slot += 1;
@@ -6182,7 +6056,7 @@ impl Renderer {
         self.ensure_post();
         self.ensure_post_buffers();
         self.ensure_readback_buffer();
-        let params=PostParams { dims:[w,h,1,0], k:[self.exposure,1.6,self.output_layer.map_or(0.,|l|(l+1) as f32),(u32::from(self.output_include_void)|(u32::from(self.straight_output)<<1)|(u32::from(self.native_film)<<5)) as f32],backdrop:self.backdrop,cameras:[[0.;4];8],dof:[0.;4],iris:self.base.iris };
+        let params=PostParams { dims:[w,h,1,0], k:[self.exposure,1.6,self.output_layer.map_or(0.,|l|(l+1) as f32),(u32::from(self.output_include_void)|(u32::from(self.straight_output)<<1)|(u32::from(self.native_film())<<5)) as f32],backdrop:self.backdrop,cameras:[[0.;4];8],dof:[0.;4],iris:self.base.iris };
         self.queue.write_buffer(&self.post_params[0],0,bytemuck::bytes_of(&params));
         let group=self.post_group(0,self.last_display,1-self.last_display);
         let mut enc=self.device.create_command_encoder(&Default::default());

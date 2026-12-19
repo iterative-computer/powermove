@@ -255,15 +255,6 @@ impl Input {
         }
     }
 
-    /// Container metadata value.
-    pub fn format_metadata(&self, key: &str) -> Option<String> {
-        let k = CString::new(key).ok()?;
-        unsafe {
-            let e = ff::av_dict_get((*self.fmt).metadata, k.as_ptr(), ptr::null(), 0);
-            if e.is_null() { None } else { cstr((*e).value) }
-        }
-    }
-
     /// Every metadata entry of the container and of stream `i`.
     pub fn all_metadata(&self, stream: Option<usize>) -> Vec<(String, String)> {
         let mut out = Vec::new();

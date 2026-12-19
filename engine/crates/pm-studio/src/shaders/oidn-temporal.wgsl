@@ -25,7 +25,7 @@ struct Temporal {
                       // w: objects moved, see oidn-motion.wgsl
 }
 @group(0) @binding(0) var<uniform> T: Temporal;
-@group(0) @binding(1) var<storage, read_write> denoised: array<vec4f>;  // written only by `apply`
+@group(0) @binding(1) var<storage, read_write> denoised: array<vec4f>;
 @group(0) @binding(2) var<storage, read> raw: array<vec4f>;
 // xyz: albedo guide, w: first-hit distance (negative for the void).
 @group(0) @binding(3) var<storage, read> guide: array<vec4f>;

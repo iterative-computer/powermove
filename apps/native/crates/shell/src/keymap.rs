@@ -10,9 +10,11 @@
 //! each of those keys from whatever had it, as the other editors' shortcut
 //! editors do.
 use crate::keyboard::{Binding, shipped};
+use pm_design::presets;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::RefCell;
+use std::sync::LazyLock;
 
 /// One command's keys.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -30,8 +32,9 @@ pub struct Keymap {
     #[serde(default)]
     pub bindings: Vec<Assign>,
 }
+const DEFAULT: &str = presets::EDITORS[0];
 fn default_preset() -> String {
-    PRESETS[0].0.into()
+    DEFAULT.into()
 }
 impl Default for Keymap {
     fn default() -> Self {
@@ -42,33 +45,20 @@ impl Default for Keymap {
     }
 }
 /// Every preset, the default first: id and name.
-pub const PRESETS: [(&str, &str); 4] = [
-    ("after-effects", "After Effects"),
-    ("premiere-pro", "Premiere Pro"),
-    ("final-cut-pro", "Final Cut Pro"),
-    ("davinci-resolve", "DaVinci Resolve"),
-];
+pub static PRESETS: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
+    let name = |id| presets::section(id, "name").expect("shipped preset");
+    presets::EDITORS.iter().map(|&id| (id, name(id))).collect()
+});
 /// A preset's entries over the shipped table.
 pub fn preset(id: &str) -> Option<Vec<Assign>> {
-    let text = match id {
-        "powermove" | "after-effects" => include_str!("../data/presets/after-effects.json"),
-        "premiere-pro" => include_str!("../data/presets/premiere-pro.json"),
-        "final-cut-pro" => include_str!("../data/presets/final-cut-pro.json"),
-        "davinci-resolve" => include_str!("../data/presets/davinci-resolve.json"),
-        _ => return None,
-    };
-    let map: Keymap = serde_json::from_str(text).expect("shipped preset");
-    Some(map.bindings)
+    presets::section(if id == "powermove" { DEFAULT } else { id }, "bindings")
 }
-/// All supported keymap presets, including `"powermove"`, `"after-effects"`,
-/// `"premiere-pro"`, `"final-cut-pro"`, and `"davinci-resolve"`.
+/// Every preset a keymap can name: [`PRESETS`] after `powermove`.
 pub fn list_presets() -> Vec<(&'static str, &'static str)> {
-    let mut out = vec![("powermove", "Powermove")];
-    out.extend_from_slice(&PRESETS);
-    out
+    [("powermove", "Powermove")].into_iter().chain(PRESETS.iter().copied()).collect()
 }
 fn is_known_preset(id: &str) -> bool {
-    id == "powermove" || PRESETS.iter().any(|(known, _)| *known == id)
+    id == "powermove" || presets::EDITORS.contains(&id)
 }
 /// A keymap as stored or imported: a known preset, commands named, every key
 /// a valid chord (written the way `normalize` reads them).
@@ -264,32 +254,8 @@ fn menu_bar_keys() -> Vec<(String, String, String)> {
         .into_iter()
         .flat_map(|(_, items)| items)
         .filter(|i| i.role.is_some() || crate::menu::is_equivalent(&i.command))
-        .filter_map(|i| Some((from_accelerator(&i.chord)?, i.command, i.label)))
+        .filter_map(|i| Some((normalize(&i.chord)?, i.command, i.label)))
         .collect()
-}
-/// `Command+Alt+H` (an Electron accelerator) as a table chord.
-pub fn from_accelerator(text: &str) -> Option<String> {
-    if text.is_empty() {
-        return None;
-    }
-    // A literal plus is the key after the last separator (`Command+Shift++`).
-    let (mods, key) = match text.strip_suffix("++") {
-        Some(mods) => (mods, "+"),
-        None => text.rsplit_once('+').unwrap_or(("", text)),
-    };
-    let words: Vec<String> = mods
-        .split('+')
-        .filter(|w| !w.is_empty())
-        .chain(std::iter::once(key))
-        .map(|w| match w.to_ascii_lowercase().as_str() {
-            "command" | "cmdorctrl" | "commandorcontrol" | "cmd" => "Command".into(),
-            "control" | "ctrl" => "Control".into(),
-            "alt" | "option" => "Option".into(),
-            "shift" => "Shift".into(),
-            other => other.to_owned(),
-        })
-        .collect();
-    normalize(&words.join("-"))
 }
 
 thread_local! {
@@ -329,10 +295,28 @@ pub fn active_keymap() -> Keymap {
     ACTIVE_KEYMAP.with(|k| k.borrow_mut().get_or_insert_with(Keymap::default).clone())
 }
 
+/// Builds a pure [`Keymap`] for preset `id` (`"powermove"`, `"after-effects"`,
+/// `"premiere-pro"`, `"final-cut-pro"`, `"davinci-resolve"`) without touching
+/// thread-local state.
+pub fn from_preset(id: &str) -> Result<Keymap, String> {
+    if !is_known_preset(id) {
+        return Err(format!("Unknown shortcut preset “{id}”."));
+    }
+    Ok(Keymap {
+        preset: id.to_owned(),
+        bindings: Vec::new(),
+    })
+}
+
+/// Validates a [`Keymap`] without mutating thread-local state.
+pub fn validate(map: &Keymap) -> Result<Keymap, String> {
+    parse(&to_value(map))
+}
+
 /// Validates and activates `map`, updating [`active_keymap`], [`set_user`],
 /// and [`set_current`] atomically.
 pub fn set_active_keymap(map: Keymap) -> Result<Vec<Binding>, String> {
-    let validated = parse(&to_value(&map))?;
+    let validated = validate(&map)?;
     let table = effective(&validated);
     set_user(&validated.bindings);
     set_current(table.clone());
@@ -340,141 +324,119 @@ pub fn set_active_keymap(map: Keymap) -> Result<Vec<Binding>, String> {
     Ok(table)
 }
 
-/// Switches to keymap preset `id` (`"powermove"`, `"after-effects"`,
-/// `"premiere-pro"`, `"final-cut-pro"`, `"davinci-resolve"`).
-pub fn apply_preset(id: &str) -> Result<Keymap, String> {
-    if !is_known_preset(id) {
-        return Err(format!("Unknown shortcut preset “{id}”."));
-    }
-    let map = Keymap {
-        preset: id.to_owned(),
-        bindings: Vec::new(),
-    };
-    set_active_keymap(map.clone())?;
-    Ok(map)
-}
-
-/// Binds `command` (with `args`) to `keys` on the active keymap.
-/// Passing an empty `keys` list unbinds `command`.
-pub fn bind(command: &str, keys: &[String], args: Vec<Value>) -> Result<Keymap, String> {
-    let cmd = command.trim();
-    if cmd.is_empty() {
-        return Err("A shortcut names no command.".into());
-    }
-    let mut normalized = Vec::with_capacity(keys.len());
-    for key in keys {
-        let chord = normalize(key).ok_or_else(|| format!("“{key}” is not a shortcut."))?;
-        if !normalized.contains(&chord) {
-            normalized.push(chord);
+impl Keymap {
+    /// Binds `command` (with `args`) to `keys` on this keymap without touching
+    /// thread-local state. Passing an empty `keys` list unbinds `command`.
+    pub fn bind(
+        &mut self,
+        command: &str,
+        keys: &[String],
+        args: Vec<Value>,
+    ) -> Result<Keymap, String> {
+        let cmd = command.trim();
+        if cmd.is_empty() {
+            return Err("A shortcut names no command.".into());
         }
-    }
-    let mut map = active_keymap();
-    // Remove colliding chords from existing user overrides so exported JSON stays clean.
-    for existing in &mut map.bindings {
-        if !(existing.command == cmd && existing.args == args) {
-            existing.keys.retain(|k| !normalized.contains(k));
+        let mut normalized = Vec::with_capacity(keys.len());
+        for key in keys {
+            let chord = normalize(key).ok_or_else(|| format!("“{key}” is not a shortcut."))?;
+            if !normalized.contains(&chord) {
+                normalized.push(chord);
+            }
         }
-    }
-    map.bindings.retain(|a| !(a.command == cmd && a.args == args));
-    map.bindings.push(Assign {
-        command: cmd.to_owned(),
-        args,
-        keys: normalized,
-    });
-    set_active_keymap(map.clone())?;
-    Ok(map)
-}
-
-/// Unbinds `keys` (or all keys if `keys` is empty) from `command` across any args variants.
-pub fn unbind(command: &str, keys: &[String]) -> Result<Keymap, String> {
-    let cmd = command.trim();
-    if cmd.is_empty() {
-        return Err("A shortcut names no command.".into());
-    }
-    let map = active_keymap();
-    let table = effective(&map);
-    let mut arg_groups: Vec<Vec<Value>> = Vec::new();
-    for b in table.iter().filter(|b| b.command == cmd) {
-        if !arg_groups.contains(&b.args) {
-            arg_groups.push(b.args.clone());
+        let mut next = self.clone();
+        // Remove colliding chords from existing user overrides so exported JSON stays clean.
+        for existing in &mut next.bindings {
+            if !(existing.command == cmd && existing.args == args) {
+                existing.keys.retain(|k| !normalized.contains(k));
+            }
         }
+        next.bindings.retain(|a| !(a.command == cmd && a.args == args));
+        next.bindings.push(Assign {
+            command: cmd.to_owned(),
+            args,
+            keys: normalized,
+        });
+        let validated = validate(&next)?;
+        *self = validated.clone();
+        Ok(validated)
     }
-    for a in map.bindings.iter().filter(|a| a.command == cmd) {
-        if !arg_groups.contains(&a.args) {
-            arg_groups.push(a.args.clone());
+
+    /// Unbinds `keys` (or all keys if `keys` is empty) from `command` across any
+    /// args variants on this keymap without touching thread-local state.
+    pub fn unbind(&mut self, command: &str, keys: &[String]) -> Result<Keymap, String> {
+        let cmd = command.trim();
+        if cmd.is_empty() {
+            return Err("A shortcut names no command.".into());
         }
-    }
-    if arg_groups.is_empty() {
-        arg_groups.push(Vec::new());
-    }
-    let mut out = map;
-    for args in &arg_groups {
-        out = unbind_with_args(cmd, keys, args)?;
-    }
-    Ok(out)
-}
-
-/// Unbinds `keys` (or all keys if `keys` is empty) from `(command, args)`.
-pub fn unbind_with_args(
-    command: &str,
-    keys: &[String],
-    args: &[Value],
-) -> Result<Keymap, String> {
-    let cmd = command.trim();
-    if cmd.is_empty() {
-        return Err("A shortcut names no command.".into());
-    }
-    let mut remove = Vec::with_capacity(keys.len());
-    for key in keys {
-        let chord = normalize(key).ok_or_else(|| format!("“{key}” is not a shortcut."))?;
-        if !remove.contains(&chord) {
-            remove.push(chord);
+        let table = effective(self);
+        let mut arg_groups: Vec<Vec<Value>> = Vec::new();
+        for b in table.iter().filter(|b| b.command == cmd) {
+            if !arg_groups.contains(&b.args) {
+                arg_groups.push(b.args.clone());
+            }
         }
+        for a in self.bindings.iter().filter(|a| a.command == cmd) {
+            if !arg_groups.contains(&a.args) {
+                arg_groups.push(a.args.clone());
+            }
+        }
+        if arg_groups.is_empty() {
+            arg_groups.push(Vec::new());
+        }
+        let mut next = self.clone();
+        for args in &arg_groups {
+            next.unbind_with_args(cmd, keys, args)?;
+        }
+        *self = next.clone();
+        Ok(next)
     }
-    let map = active_keymap();
-    let next_keys = if remove.is_empty() {
-        Vec::new()
-    } else {
-        let table = effective(&map);
-        table
-            .into_iter()
-            .filter(|b| b.command == cmd && b.args.as_slice() == args)
-            .map(|b| b.chord)
-            .filter(|chord| !remove.contains(chord))
-            .fold(Vec::new(), |mut acc, chord| {
-                if !acc.contains(&chord) {
-                    acc.push(chord);
-                }
-                acc
-            })
-    };
-    let mut next = map;
-    next.bindings
-        .retain(|a| !(a.command == cmd && a.args.as_slice() == args));
-    next.bindings.push(Assign {
-        command: cmd.to_owned(),
-        args: args.to_vec(),
-        keys: next_keys,
-    });
-    set_active_keymap(next.clone())?;
-    Ok(next)
-}
 
-/// Returns all shortcut conflicts in the currently active keymap table.
-pub fn current_conflicts() -> Vec<Clash> {
-    conflicts(&current())
-}
-
-/// Exports the active keymap as JSON (`{"preset": ..., "bindings": [...]}`).
-pub fn export_json() -> Value {
-    to_value(&active_keymap())
-}
-
-/// Validates and activates a keymap from JSON.
-pub fn import_json(value: &Value) -> Result<Keymap, String> {
-    let map = parse(value)?;
-    set_active_keymap(map.clone())?;
-    Ok(map)
+    /// Unbinds `keys` (or all keys if `keys` is empty) from `(command, args)`.
+    pub fn unbind_with_args(
+        &mut self,
+        command: &str,
+        keys: &[String],
+        args: &[Value],
+    ) -> Result<Keymap, String> {
+        let cmd = command.trim();
+        if cmd.is_empty() {
+            return Err("A shortcut names no command.".into());
+        }
+        let mut remove = Vec::with_capacity(keys.len());
+        for key in keys {
+            let chord = normalize(key).ok_or_else(|| format!("“{key}” is not a shortcut."))?;
+            if !remove.contains(&chord) {
+                remove.push(chord);
+            }
+        }
+        let next_keys = if remove.is_empty() {
+            Vec::new()
+        } else {
+            effective(self)
+                .into_iter()
+                .filter(|b| b.command == cmd && b.args.as_slice() == args)
+                .map(|b| b.chord)
+                .filter(|chord| !remove.contains(chord))
+                .fold(Vec::new(), |mut acc, chord| {
+                    if !acc.contains(&chord) {
+                        acc.push(chord);
+                    }
+                    acc
+                })
+        };
+        let mut next = self.clone();
+        next.bindings
+            .retain(|a| !(a.command == cmd && a.args.as_slice() == args));
+        next.bindings.push(Assign {
+            command: cmd.to_owned(),
+            args: args.to_vec(),
+            keys: next_keys,
+        });
+        let validated = validate(&next)?;
+        *self = validated.clone();
+        Ok(validated)
+    }
 }
 
 #[cfg(test)]
@@ -548,7 +510,7 @@ mod tests {
                     .iter()
                     .any(|(_, c, _)| crate::menu::split_palette_command(c).0 == command)
         };
-        for (id, _) in PRESETS {
+        for &(id, _) in PRESETS.iter() {
             let entries = preset(id).unwrap();
             for e in &entries {
                 assert!(known(&e.command), "{id}: {} is not a command", e.command);
@@ -706,7 +668,7 @@ mod tests {
             ("viewer.rulers", "cmd+r"),
             ("viewer.grid", "cmd+'"),
         ];
-        for (id, _) in PRESETS {
+        for &(id, _) in PRESETS.iter() {
             let table = effective(&Keymap {
                 preset: id.into(),
                 bindings: vec![],
@@ -786,22 +748,23 @@ mod tests {
         assert!(presets.iter().any(|(id, _)| *id == "premiere-pro"));
         assert!(presets.iter().any(|(id, _)| *id == "davinci-resolve"));
 
-        let ae = apply_preset("after-effects").unwrap();
+        let ae = from_preset("after-effects").unwrap();
         assert_eq!(ae.preset, "after-effects");
-        let ae_clashes = current_conflicts();
+        let ae_clashes = conflicts(&effective(&ae));
         assert!(
             !ae_clashes.is_empty(),
             "after-effects preset should expose expected multi-command/menu conflicts"
         );
-        let pm = apply_preset("powermove").unwrap();
+        let mut pm = from_preset("powermove").unwrap();
         assert_eq!(pm.preset, "powermove");
 
-        let bound = bind(
-            "timeline.split",
-            &["cmd+shift+d".into()],
-            vec![serde_json::json!({})],
-        )
-        .unwrap();
+        let bound = pm
+            .bind(
+                "timeline.split",
+                &["cmd+shift+d".into()],
+                vec![serde_json::json!({})],
+            )
+            .unwrap();
         assert!(
             bound
                 .bindings
@@ -809,9 +772,8 @@ mod tests {
                 .any(|b| b.command == "timeline.split" && b.keys == vec!["cmd+shift+d"])
         );
 
-        let exported = export_json();
-        let _ = apply_preset("after-effects").unwrap();
-        let imported = import_json(&exported).unwrap();
+        let exported = to_value(&pm);
+        let mut imported = parse(&exported).unwrap();
         assert_eq!(imported.preset, "powermove");
         assert!(
             imported
@@ -820,7 +782,9 @@ mod tests {
                 .any(|b| b.command == "timeline.split" && b.keys == vec!["cmd+shift+d"])
         );
 
-        let unbound = unbind("timeline.split", &["meta+shift+d".into()]).unwrap();
+        let unbound = imported
+            .unbind("timeline.split", &["meta+shift+d".into()])
+            .unwrap();
         assert!(
             !unbound
                 .bindings

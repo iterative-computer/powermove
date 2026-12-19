@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use pm_export::convert::{EncoderInput, PlaneData, WorkingFrame, rgb_to_ycbcr};
+use pm_export::convert::{EncoderInput, PlaneData, WorkingFrame};
 use pm_export::mac::reader::decode_frame;
 use pm_export::pipeline::test_sinks::MemorySink;
 use pm_export::render::*;
@@ -306,7 +306,7 @@ struct Measured {
 
 fn measure(decoded: &EncoderInput, line: Line, n: u64) -> Measured {
     let p = planes(decoded);
-    let red = rgb_to_ycbcr(RED);
+    let red = pm_color::ycbcr::Matrix::BT709.rgb_to_ycbcr(RED);
     let on = |x: usize, y: usize| match line {
         Line::Column(at) => x == at(n) as usize,
         Line::Row(at) => y == at(n) as usize,
@@ -559,9 +559,7 @@ fn untouched_420_footage_keeps_its_chroma_and_a_moved_clip_is_filtered() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------------------------------------------------------------------------
 // One chroma decimation for each continuous piece of picture
-// ---------------------------------------------------------------------------
 
 /// A source clip written by the exporter: `picture(x, y)` in every frame
 /// (intra-coded, so every frame decodes to the same values).
@@ -889,9 +887,7 @@ fn an_untouched_clip_keeps_its_chroma_up_to_a_cut_to_a_touched_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------------------------------------------------------------------------
 // The same composition frames, whatever range is exported
-// ---------------------------------------------------------------------------
 
 /// The encoder inputs of composition frames `range` (of the eight-frame
 /// test composition) exported to ProRes 422 HQ.
@@ -1041,9 +1037,7 @@ fn a_work_area_inside_untouched_footage_keeps_its_chroma() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------------------------------------------------------------------------
 // The inverse only when delivery leaves the footage's colour as it is
-// ---------------------------------------------------------------------------
 
 /// The largest difference between two encoder inputs' samples, in the
 /// format's own codes, and whether every sample is equal.
@@ -1177,7 +1171,7 @@ fn a_postprocessed_frame_of_untouched_footage_is_filtered() {
     );
     let p = planes(&delivered[0]);
     let carried: f64 = (0..p.cw).map(|cx| p.chroma[cx][1] / p.code).sum();
-    let red = rgb_to_ycbcr(RED)[2] / p.code;
+    let red = pm_color::ycbcr::Matrix::BT709.rgb_to_ycbcr(RED)[2] / p.code;
     eprintln!(
         "MEASURE a red stroke drawn on untouched footage at an odd column: Cr carried {carried:.1} codes of {:.1} (half the stroke's own)",
         red / 2.0

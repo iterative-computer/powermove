@@ -12,7 +12,7 @@
 //!   values directly to premultiplied outputs; otherwise unpremultiply,
 //!   transform, and write straight or re-premultiplied in the encoded domain.
 
-use pm_protocol::color::{AlphaMode, UNPREMULTIPLY_ALPHA_FLOOR, may_unpremultiply};
+use pm_protocol::color::{AlphaMode, may_unpremultiply};
 
 /// How a source's samples become premultiplied working values.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -108,92 +108,9 @@ pub fn transform_premultiplied(
     }
 }
 
-/// A source sample (stored values, then alpha) to premultiplied working
-/// values through `transform` (the input transform: transfer and primaries).
-pub fn source_to_working(
-    stored: [f64; 4],
-    plan: SourceAlpha,
-    transform: impl Fn(f64) -> f64,
-) -> [f64; 4] {
-    match plan {
-        SourceAlpha::Opaque => [
-            transform(stored[0]),
-            transform(stored[1]),
-            transform(stored[2]),
-            1.0,
-        ],
-        SourceAlpha::TransformThenPremultiply => premultiply([
-            transform(stored[0]),
-            transform(stored[1]),
-            transform(stored[2]),
-            stored[3],
-        ]),
-        SourceAlpha::AsIs => stored,
-        SourceAlpha::Unpremultiply => transform_premultiplied(stored, false, transform),
-        SourceAlpha::RemoveMatte { matte, identity } => {
-            let a = stored[3];
-            let premultiplied = [
-                stored[0] - (1.0 - a) * matte[0],
-                stored[1] - (1.0 - a) * matte[1],
-                stored[2] - (1.0 - a) * matte[2],
-                a,
-            ];
-            transform_premultiplied(premultiplied, identity, transform)
-        }
-    }
-}
-
-/// An output's alpha convention.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputAlpha {
-    /// No alpha channel: premultiplied values, i.e. composited over black.
-    Opaque,
-    Straight,
-    Premultiplied,
-}
-
-/// Premultiplied working RGBA to output RGBA (before quantization) through
-/// `transform` (working encoding to the output encoding; `identity` when
-/// it is the identity, as in Standard to an E-encoded output).
-pub fn working_to_output(
-    working: [f64; 4],
-    alpha: OutputAlpha,
-    identity: bool,
-    transform: impl Fn(f64) -> f64,
-) -> [f64; 4] {
-    match alpha {
-        OutputAlpha::Opaque => {
-            if identity {
-                [working[0], working[1], working[2], 1.0]
-            } else {
-                // Composited over black in the working space, then encoded.
-                [
-                    transform(working[0]),
-                    transform(working[1]),
-                    transform(working[2]),
-                    1.0,
-                ]
-            }
-        }
-        OutputAlpha::Premultiplied if identity => working,
-        OutputAlpha::Premultiplied => transform_premultiplied(working, false, transform),
-        OutputAlpha::Straight => match unpremultiply(working) {
-            Unpremultiplied::Straight(s) => {
-                [transform(s[0]), transform(s[1]), transform(s[2]), s[3]]
-            }
-            // Nothing visible: straight color under α ≈ 0 is zero.
-            Unpremultiplied::Kept(k) => [0.0, 0.0, 0.0, k[3]],
-        },
-    }
-}
-
-/// The unpremultiply floor (1/4096, safe at half float).
-pub const FLOOR: f64 = UNPREMULTIPLY_ALPHA_FLOOR;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transfer::{display_decode, display_encode};
 
     #[test]
     fn plans_follow_section_9() {
@@ -213,59 +130,15 @@ mod tests {
     }
 
     #[test]
-    fn identity_premultiplied_sources_are_untouched() {
-        let px = [0.2, 0.1, 0.05, 0.25];
-        assert_eq!(source_to_working(px, SourceAlpha::AsIs, display_decode), px);
-    }
-
-    #[test]
     fn additive_pixels_are_never_unpremultiplied() {
         let additive = [0.3, 0.2, 0.1, 0.0];
-        let out = source_to_working(additive, SourceAlpha::Unpremultiply, |v| v * 2.0);
+        let out = transform_premultiplied(additive, false, |v| v * 2.0);
         assert_eq!(out, additive);
         let tiny = [0.0001, 0.0, 0.0, 1.0 / 8192.0];
         assert_eq!(transform_premultiplied(tiny, false, |v| v * 2.0), tiny);
         assert!(matches!(
-            unpremultiply([0.1, 0.1, 0.1, FLOOR]),
+            unpremultiply([0.1, 0.1, 0.1, pm_protocol::color::UNPREMULTIPLY_ALPHA_FLOOR]),
             Unpremultiplied::Straight(_)
         ));
-    }
-
-    #[test]
-    fn non_identity_premultiplied_round_trips() {
-        let straight = [0.6, 0.3, 0.9, 0.5];
-        let stored = premultiply(straight);
-        let working = source_to_working(stored, SourceAlpha::Unpremultiply, display_decode);
-        let back = working_to_output(working, OutputAlpha::Straight, false, display_encode);
-        for i in 0..4 {
-            assert!((back[i] - straight[i]).abs() < 1e-12);
-        }
-    }
-
-    #[test]
-    fn matte_color_is_removed() {
-        // Stored = a·F + (1 − a)·M with F = 0.8, M = white, a = 0.25.
-        let (f, m, a) = (0.8, 1.0, 0.25);
-        let stored = a * f + (1.0 - a) * m;
-        let plan = source_plan(AlphaMode::PremultipliedWithColor { matte: [m; 3] }, true);
-        let w = source_to_working([stored, stored, stored, a], plan, |v| v);
-        assert!((w[0] - a * f).abs() < 1e-15);
-    }
-
-    #[test]
-    fn opaque_outputs_composite_over_black() {
-        let w = [0.25, 0.5, 0.0, 0.5];
-        assert_eq!(
-            working_to_output(w, OutputAlpha::Opaque, true, |v| v),
-            [0.25, 0.5, 0.0, 1.0]
-        );
-        assert_eq!(
-            working_to_output(w, OutputAlpha::Premultiplied, true, |v| v),
-            w
-        );
-        assert_eq!(
-            working_to_output([0.1, 0.0, 0.0, 0.0], OutputAlpha::Straight, true, |v| v),
-            [0.0, 0.0, 0.0, 0.0]
-        );
     }
 }

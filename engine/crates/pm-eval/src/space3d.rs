@@ -263,22 +263,6 @@ pub fn lift(m: &Mat2d) -> Mat4 {
     ]
 }
 
-/// `affinePlane(m)`: a front-facing plane with a constant perspective divide
-/// is exactly affine; tilted or behind-camera planes give `None`.
-pub fn affine_plane(m: &Mat3) -> Option<Mat2d> {
-    if m[2] != 0.0 || m[5] != 0.0 || m[8] <= 0.0001 || !m.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    Some([
-        m[0] / m[8],
-        m[1] / m[8],
-        m[3] / m[8],
-        m[4] / m[8],
-        m[6] / m[8],
-        m[7] / m[8],
-    ])
-}
-
 /// `projectPoint(m, p)`.
 pub fn project_point(m: &Mat3, x: f64, y: f64) -> (f64, f64) {
     let w = m[2] * x + m[5] * y + m[8];
@@ -925,7 +909,10 @@ impl<'d> Scope<'_, 'd> {
     }
 
     /// `planeMatrix(PM, L, T, positioning)`: layer pixels to composition
-    /// pixels.
+    /// pixels. A flat 3D layer is a plane in the scene, seen through its
+    /// camera. A 3D object, light or camera isn't: an object's picture
+    /// already fills the frame as the camera saw it, so what is placed on it
+    /// (its masks) keeps the layer's own pixels.
     pub fn plane_matrix(
         &mut self,
         layer: &'d Node,
@@ -938,7 +925,9 @@ impl<'d> Scope<'_, 'd> {
         }
         let m = self.world3d(layer, time, positioning)?;
         let (w, h) = self.comp_size();
-        if let Some(camera) = self.projection_camera_3d(time)? {
+        if Role3d::of(layer).is_none()
+            && let Some(camera) = self.projection_camera_3d(time)?
+        {
             return Ok(camera.project_plane(&m, w, h));
         }
         let cx = w / 2.0;
@@ -955,6 +944,24 @@ impl<'d> Scope<'_, 'd> {
             m[13] + cy * m[14] / f,
             1.0 + m[14] / f,
         ])
+    }
+
+    /// The plane whose `w` is the layer's depth from the camera, for depth of
+    /// field: the layer's own plane, or for a 3D object the one facing the
+    /// camera at the object's origin.
+    pub fn depth_plane(&mut self, layer: &'d Node, time: f64) -> JsResult<Mat3> {
+        if Role3d::of(layer) == Some(Role3d::Object)
+            && let Some(camera) = self.projection_camera_3d(time)?
+        {
+            let world = self.world3d(layer, time, false)?;
+            let [forward, _, _] = camera.basis();
+            let depth = dot(
+                std::array::from_fn(|i| world[12 + i] - camera.position[i]),
+                forward,
+            );
+            return Ok([depth, 0.0, 0.0, 0.0, depth, 0.0, 0.0, 0.0, depth]);
+        }
+        self.plane_matrix(layer, time, false)
     }
 
     /// `planeContains(PM, L, T, x, y, b)`: whether a composition point hits
@@ -1377,6 +1384,39 @@ mod tests {
             project_point(&free, 50., -12.),
             project_point(&legacy, 50., -12.),
         );
+    }
+
+    /// A camera close to the scene enlarged a 3D object's masks with the
+    /// flat layers around it.
+    #[test]
+    fn a_camera_moves_flat_layers_and_leaves_what_an_object_wears_in_place() {
+        let root = root(serde_json::json!([
+            {"id":"camera","type":"extension","threeD":true,"on":true,"from":0,"dur":10,
+             "p":{"position.z":{"v":1.5}},
+             "d":{"definition":"powermove.3d.camera","data":{"camera":{
+                "projection":"perspective","p":{"fov":{"v":45}}}}}},
+            {"id":"object","type":"extension","threeD":true,"on":true,"from":0,"dur":10,
+             "p":{"position.x":{"v":0.9},"position.z":{"v":-2}},
+             "d":{"definition":"powermove.3d.object","data":{"object":{
+                "source":{"primitive":"sphere"}}}}},
+            {"id":"flat","type":"solid","threeD":true,"on":true,"from":0,"dur":10,"p":{}}
+        ]));
+        let comp = Comp::at_node(&root, &root, "c", 1);
+        let mut ev = Evaluator::new();
+        let mut scope = Scope::open(&mut ev, &comp);
+        let [object, flat] = [&comp.layers()[1], &comp.layers()[2]];
+        assert_eq!(Role3d::of(object), Some(Role3d::Object));
+        let worn = scope.plane_matrix(object, 0., false).unwrap();
+        let (x, y) = project_point(&worn, 270., 100.);
+        assert!((x - 270.).abs() < 1. && (y - 100.).abs() < 1., "{x}, {y}");
+        let plane = scope.plane_matrix(flat, 0., false).unwrap();
+        assert!(project_point(&plane, 270., 100.).0 < 200.);
+
+        // The object is 3.5 units in front of the camera, at every pixel.
+        let depth = scope.depth_plane(object, 0.).unwrap();
+        let inverse = inverse_plane(&depth).unwrap();
+        assert_eq!([inverse[2], inverse[5]], [0., 0.]);
+        assert!((1. / inverse[8] - 3.5).abs() < 1e-12);
     }
 
     #[test]

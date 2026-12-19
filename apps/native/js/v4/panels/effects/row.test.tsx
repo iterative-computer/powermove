@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Evaluation } from "../../eval/harness";
+import { surfaceWire } from "../../eval/native-wire";
 import { fixture, itemRow } from "./fixtures";
 import { ids } from "./model";
 import { EffectsPanel } from "./panel";
@@ -11,7 +12,7 @@ const bindings = {
 
 test("effect row tooltip describes double-clicking to apply", async () => {
   const { model } = fixture();
-  const e = new Evaluation(process.env.PM_SURFACE_WIRE);
+  const e = new Evaluation(surfaceWire());
   try {
     await e.render(<EffectsPanel model={model} bindings={bindings} />);
     expect(e.node(ids.row(itemRow(model).key)).props.title).toBe(
@@ -25,7 +26,7 @@ test("effect row tooltip describes double-clicking to apply", async () => {
 
 test("double-click applies only when a layer is selected", async () => {
   const { model, applied } = fixture();
-  const e = new Evaluation(process.env.PM_SURFACE_WIRE);
+  const e = new Evaluation(surfaceWire());
   try {
     await e.render(<EffectsPanel model={model} bindings={bindings} />);
     const row = ids.row(itemRow(model).key);
@@ -43,7 +44,7 @@ test("double-click applies only when a layer is selected", async () => {
 
 test("double-click without a target displays a status hint", async () => {
   const { model } = fixture();
-  const e = new Evaluation(process.env.PM_SURFACE_WIRE);
+  const e = new Evaluation(surfaceWire());
   try {
     await e.render(<EffectsPanel model={model} bindings={bindings} />);
     await e.event(ids.row(itemRow(model).key), "doubleclick");
@@ -69,7 +70,7 @@ test("drag history can use the effect name independently of its accessibility la
     ],
     groups: ["Stylize"],
   });
-  const e = new Evaluation(process.env.PM_SURFACE_WIRE);
+  const e = new Evaluation(surfaceWire());
   try {
     await e.render(<EffectsPanel model={model} bindings={bindings} />);
     const { props } = e.node(

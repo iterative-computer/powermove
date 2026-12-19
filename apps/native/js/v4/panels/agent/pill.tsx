@@ -11,12 +11,11 @@
 import * as UI from "../../src/components";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { Json } from "../../src/protocol";
-import type { Action, NativeFacts, Snapshot } from "./contract";
-import { messages, providerName, workDuration, type Entry } from "./present";
+import type { NativeFacts, Snapshot } from "./contract";
+import { messages, providerName, type Entry } from "./present";
 
 const t = UI.token;
 type Style = Record<string, string | number | null | { token: string }>;
-type Send = (action: Action) => unknown;
 
 /** How long a turn works before its live line shows (a quick turn never flashes it). */
 export const SHOW_AFTER_MS = 400;

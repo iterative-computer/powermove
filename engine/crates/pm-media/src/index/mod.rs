@@ -204,6 +204,9 @@ pub struct CodecConfig {
     pub height: u16,
     /// MOV/MP4: the sample entry's child atoms (`avcC`, `hvcC`, `colr`, `fiel`, ...).
     pub atoms: Vec<([u8; 4], Vec<u8>)>,
+    /// Gamut paired with S-Log3 in a single-video Sony XAVC movie's metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sony_log_gamut: Option<pm_protocol::color::Primaries>,
     /// Matroska CodecID and CodecPrivate.
     pub codec_id: Option<String>,
     pub codec_private: Option<Vec<u8>>,
@@ -356,14 +359,6 @@ impl FrameIndex {
             shown[f.sample] = true;
         }
         shown.iter().filter(|s| !**s).count()
-    }
-
-    /// Duplicate presentation timestamps make "frame N" ambiguous.
-    pub fn duplicate_pts(&self) -> usize {
-        self.frames
-            .windows(2)
-            .filter(|w| w[0].pts == w[1].pts)
-            .count()
     }
 
     /// The sync sample decoding starts at for sample `s`: the last sync

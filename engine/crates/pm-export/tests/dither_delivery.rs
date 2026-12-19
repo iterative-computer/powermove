@@ -402,12 +402,7 @@ fn h264_at(dir: &Path, bpp: f64, dither: Dither, software: bool) -> (Vec<f64>, f
         overwrite: Overwrite::Replace,
         mode: None,
     };
-    let mut job = if software {
-        let sink = pm_export::software::SoftwareSink::new(&spec).unwrap();
-        pm_export::pipeline::Pipeline::new(spec, OutputSink::Software(Box::new(sink))).unwrap()
-    } else {
-        pm_export::export(spec).unwrap()
-    };
+    let mut job = pm_export::export(spec).unwrap();
     for _ in 0..frames {
         job.push_frame(&WorkingFrame {
             width: W,
@@ -423,80 +418,60 @@ fn h264_at(dir: &Path, bpp: f64, dither: Dither, software: bool) -> (Vec<f64>, f
     (each, mean, size(&out) as f64 * 8.0 / 1000.0)
 }
 
-fn software_h264() -> bool {
-    Command::new("ffmpeg")
-        .args(["-hide_banner", "-encoders"])
-        .output()
-        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("libx264"))
-}
-
-/// The rule's two sides on each H.264 encoder, over a whole second of
+/// The rule's two sides on VideoToolbox H.264, over a whole second of
 /// frames (one intra frame, the rest predicted): above the threshold the
 /// default rule dithers and every frame is free of banding; below it the
 /// default rule leaves the picture as it is with dither off.
 #[test]
 fn h264_dither_holds_on_predicted_frames_on_both_encoders() {
     let dir = scratch("gop");
-    for software in [false, true] {
-        let encoder = if software { "software" } else { "VideoToolbox" };
-        if software && !software_h264() {
-            eprintln!("SKIP software H.264 dither: ffmpeg lacks libx264");
-            continue;
-        }
-        let (on, on_mean, on_kb) = h264_at(&dir, 3.0, Dither::Default, software);
-        let (off, _, off_kb) = h264_at(&dir, 3.0, Dither::Off, software);
-        eprintln!(
-            "MEASURE h264 {encoder} 3.0 bpp, 24 frames: default rule banding {:.2}..{:.2} codes per frame ({on_mean:.3} averaged), {on_kb:.0} kb; off {:.2}..{:.2}, {off_kb:.0} kb",
-            best(&on),
-            worst(&on),
-            best(&off),
-            worst(&off)
-        );
-        assert!(
-            worst(&on) < 0.25,
-            "{encoder}: banding on a predicted frame with dither: {on:.2?}"
-        );
-        assert!(best(&off) > 0.4, "{encoder}: undithered banding {off:.2?}");
-        let (lean, _, lean_kb) = h264_at(&dir, 1.0, Dither::Default, software);
-        let (lean_off, _, lean_off_kb) = h264_at(&dir, 1.0, Dither::Off, software);
-        eprintln!(
-            "MEASURE h264 {encoder} 1.0 bpp: default rule banding {:.2}..{:.2}, {lean_kb:.0} kb; off {:.2}..{:.2}, {lean_off_kb:.0} kb",
-            best(&lean),
-            worst(&lean),
-            best(&lean_off),
-            worst(&lean_off)
-        );
-        assert!(
-            lean == lean_off && lean_kb == lean_off_kb,
-            "{encoder}: below the threshold the default rule is dither off"
-        );
-    }
+    let encoder = "VideoToolbox";
+    let (on, on_mean, on_kb) = h264_at(&dir, 3.0, Dither::Default, false);
+    let (off, _, off_kb) = h264_at(&dir, 3.0, Dither::Off, false);
+    eprintln!(
+        "MEASURE h264 {encoder} 3.0 bpp, 24 frames: default rule banding {:.2}..{:.2} codes per frame ({on_mean:.3} averaged), {on_kb:.0} kb; off {:.2}..{:.2}, {off_kb:.0} kb",
+        best(&on),
+        worst(&on),
+        best(&off),
+        worst(&off)
+    );
+    assert!(
+        worst(&on) < 0.25,
+        "{encoder}: banding on a predicted frame with dither: {on:.2?}"
+    );
+    assert!(best(&off) > 0.4, "{encoder}: undithered banding {off:.2?}");
+    let (lean, _, lean_kb) = h264_at(&dir, 1.0, Dither::Default, false);
+    let (lean_off, _, lean_off_kb) = h264_at(&dir, 1.0, Dither::Off, false);
+    eprintln!(
+        "MEASURE h264 {encoder} 1.0 bpp: default rule banding {:.2}..{:.2}, {lean_kb:.0} kb; off {:.2}..{:.2}, {lean_off_kb:.0} kb",
+        best(&lean),
+        worst(&lean),
+        best(&lean_off),
+        worst(&lean_off)
+    );
+    assert!(
+        lean == lean_off && lean_kb == lean_off_kb,
+        "{encoder}: below the threshold the default rule is dither off"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The H.264 dither threshold's measurement: the gradient at a sweep of
-/// bits per pixel per frame, dither off and on, on the hardware and the
-/// software encoder: banding of the worst frame and of the frames averaged,
-/// and the bits the encoder spent.
+/// bits per pixel per frame, dither off and on, on the hardware encoder.
 #[test]
 #[ignore = "measurement: run with --ignored to print the sweep"]
 fn measure_h264_dither_against_bits_per_pixel() {
     let dir = scratch("sweep");
-    for software in [false, true] {
-        if software && !software_h264() {
-            continue;
-        }
-        let encoder = if software { "software" } else { "VideoToolbox" };
-        for bpp in [0.05, 0.1, 0.5, 1.0, 1.25, 1.5, 2.0, 3.0] {
-            let (off, off_mean, off_kb) = h264_at(&dir, bpp, Dither::Off, software);
-            let (on, on_mean, on_kb) = h264_at(&dir, bpp, Dither::On, software);
-            eprintln!(
-                "MEASURE h264 {encoder} {bpp} bpp: off banding worst frame {:.3} (averaged {off_mean:.3}), {off_kb:.0} kb; on worst frame {:.3}, best {:.3} (averaged {on_mean:.3}), {on_kb:.0} kb",
-                worst(&off),
-                worst(&on),
-                best(&on)
-            );
-        }
+    let encoder = "VideoToolbox";
+    for bpp in [0.05, 0.1, 0.5, 1.0, 1.25, 1.5, 2.0, 3.0] {
+        let (off, off_mean, off_kb) = h264_at(&dir, bpp, Dither::Off, false);
+        let (on, on_mean, on_kb) = h264_at(&dir, bpp, Dither::On, false);
+        eprintln!(
+            "MEASURE h264 {encoder} {bpp} bpp: off banding worst frame {:.3} (averaged {off_mean:.3}), {off_kb:.0} kb; on worst frame {:.3}, best {:.3} (averaged {on_mean:.3}), {on_kb:.0} kb",
+            worst(&off),
+            worst(&on),
+            best(&on)
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

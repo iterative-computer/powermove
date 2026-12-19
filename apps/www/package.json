@@ -6,19 +6,15 @@
   "description": "Powermove marketing website (SvelteKit, prerendered static output).",
   "type": "module",
   "scripts": {
-    "predev": "bun run --cwd ../../packages/player build",
     "dev": "vite dev",
-    "prebuild": "bun run --cwd ../../packages/player build",
     "build": "vite build",
     "preview": "vite preview",
-    "precheck": "bun run --cwd ../../packages/player build",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "typecheck": "bun run check"
   },
   "dependencies": {
     "@lucide/svelte": "1.45.0",
     "@mediansh/widget": "0.12.0",
-    "@powermove/player": "workspace:*",
     "@powermove/tokens": "workspace:*"
   },
   "devDependencies": {

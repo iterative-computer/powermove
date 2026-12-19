@@ -177,11 +177,6 @@ impl Interaction {
                 detail.composition,
             )?;
         }
-        if matches!(event, "pointerup" | "pointercancel")
-            && let Some(pointer) = detail.pointer_id
-        {
-            self.release(pointer);
-        }
         Ok(NativeEvent {
             generation,
             plan,
@@ -310,10 +305,9 @@ mod tests {
         assert!(drive(&mut surface, 3, 2, "click").is_err());
     }
     #[test]
-    fn pointer_capture_routes_and_releases_typed_drag() {
+    fn typed_drag_detail_and_invalid_selection() {
         let mut surface = input();
         let mut interaction = Interaction::default();
-        interaction.capture(&surface, 7, 1).unwrap();
         let detail: EventDetail = serde_json::from_str(r#"{"pointerId":7,"x":1.25,"y":-3,"button":0,"buttons":1,"clickCount":2,"ctrlKey":true,"drag":{"types":["effect"],"data":{"effect":"test"},"effect":"copy"}}"#).unwrap();
         let mut malformed = detail.clone();
         malformed.selection = Some((2, 1));
@@ -322,12 +316,10 @@ mod tests {
                 .drive(&mut surface, 1, 1, 1, 0, "pointercancel", malformed)
                 .is_err()
         );
-        assert_eq!(interaction.captured(7), Some(1));
         let event = interaction
-            .drive(&mut surface, 1, 1, 1, 0, "pointerup", detail)
+            .drive(&mut surface, 1, 1, 1, 1, "pointerup", detail)
             .unwrap();
         assert_eq!(event.plan.target, 1);
-        assert_eq!(interaction.captured(7), None);
         assert!(serde_json::from_str::<EventDetail>(r#"{"unknown":1}"#).is_err());
     }
 }

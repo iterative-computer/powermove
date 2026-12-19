@@ -90,7 +90,6 @@ fn matrix_10_probe_and_gpu_decode_match_bt2020_table_4() {
     let color = probe.video.unwrap().color;
     assert_eq!(color.tagged.matrix, Some(10));
     assert_eq!(color.interpreted.matrix, MatrixCoefficients::Bt2020Cl);
-    assert_eq!(pm_color::cicp::matrix_code(color.interpreted.matrix), 10);
     assert!(pm_color::ycbcr::Matrix::of(color.interpreted.matrix).is_none());
     let mut doc = project(
         32,

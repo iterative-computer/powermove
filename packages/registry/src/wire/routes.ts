@@ -2,8 +2,6 @@ import { z } from 'zod';
 import { Category, Handle, IsoDate, Sha1, Slug, Uuid, Version, Visibility } from './common';
 import { CompareDto, ExtensionDetailDto, InstallDto, ListingDto, MeDto, PublisherDto, ReleaseDto, SessionDto, TreeDto } from './dto';
 
-export const CLIENT_HEADER = 'X-Powermove-Client';
-export const MULTIPART_OBJECT_TYPE = 'application/x-git-loose-object';
 const Empty = z.object({});
 const Ok = z.object({ ok: z.literal(true) });
 const NoContent = z.void();

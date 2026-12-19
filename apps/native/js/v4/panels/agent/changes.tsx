@@ -1,12 +1,11 @@
 /**
- * The Changes list: every agent turn that changed the project ends with
- * one (pm-panel-agentpanel `changes`), in the reading column under its
- * reply. One row per changed layer (its name and range, what changed under
- * it), then Play Changes, Before / After and the turn's own Undo. A row under the
+ * The latest turn has a compact disclosure for its changed layers,
+ * playback, comparison and Undo. A row under the
  * pointer rings its layer on the real timeline. In history a list is one
  * line, "<undo step> · <clip> · N changes · Undo", and "undone · Redo"
  * once it is taken back.
  */
+import { useState } from "preact/hooks";
 import * as UI from "../../src/components";
 import type { Action, ChangeCard, ChangeRow, Snapshot } from "./contract";
 import type { Entry, Message } from "./present";
@@ -49,18 +48,6 @@ export function changeWords(r: ChangeRow) {
 /** The clip a one-line card names: the one layer it changed, else its first. */
 export function clipName(card: ChangeCard) {
   return card.rows[0]?.name ?? "";
-}
-
-/**
- * The Undo a turn's row can offer ("Undo It" on a stopped turn): its
- * `undoTurn` action while run `runId`'s Changes card is in the project and
- * its own step can still be taken back, else `null`.
- */
-export function undoTurnAction(s: Pick<Snapshot, "changes">, runId: string | null | undefined) {
-  const card = runId ? s.changes?.find((c) => c.runId === runId) : undefined;
-  return card && card.state === "applied" && card.canUndo
-    ? ({ type: "undoTurn", runId: card.runId } as const)
-    : null;
 }
 
 /** The run a message's work came from. */
@@ -165,6 +152,8 @@ const control: Style = { borderRadius: t("radius.xs") };
 
 /** The latest turn's changes, whole. */
 function WholeCard({ card, send }: { card: ChangeCard; send: Send }) {
+  const [open, setOpen] = useState(false);
+  const expanded = open || !!card.review;
   const shown = card.rows.slice(0, MOST_ROWS);
   const more = card.rows.length - shown.length;
   return (
@@ -173,33 +162,54 @@ function WholeCard({ card, send }: { card: ChangeCard; send: Send }) {
       label={`${counted(card.rows.length)}, one undo step, ${card.label}`}
       style={{ ...column, gap: t("space.xs") }}
     >
-      <div role="list" label="Changes" style={column}>
-        {shown.map((r, i) => (
-          <ChangeLine key={r.layerId} card={card} r={r} send={send} first={i === 0} />
-        ))}
-        {more > 0 && <text style={muted}>{`${more} more`}</text>}
-      </div>
-      {/* Undo takes the whole turn back, one step; the reply names it. */}
-      <div style={{ ...row, flexWrap: "wrap", gap: t("metrics.text_padding") }}>
-        <UI.PushButton
-          label={card.review === "playing" ? "Stop" : "Play Changes"}
-          style={{ ...control, flexShrink: 0 }}
-          onClick={() => send({ type: "playChanges", runId: card.runId })}
-        />
-        <UI.PushButton
-          label={card.review === "before" ? "Showing Before" : card.review === "after" ? "Showing After" : "Before / After"}
-          style={{ ...control, flexShrink: 0 }}
-          onClick={() => send({ type: "compareChanges", runId: card.runId })}
-        />
-        <div style={{ flexGrow: 1 }} />
-        {card.canUndo && (
-          <UI.PushButton
-            label="Undo"
-            style={{ ...control, flexShrink: 0 }}
-            onClick={() => send({ type: "undoTurn", runId: card.runId })}
+      {!card.review && (
+        <button
+          role="button"
+          label={counted(card.rows.length)}
+          aria-expanded={expanded}
+          tabIndex={0}
+          onClick={() => setOpen(!open)}
+          metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
+          style={{ ...row, ...target, ...control, gap: t("metrics.gap") }}
+        >
+          <div
+            metadata={{ symbol: "chevron.right", disclose: expanded }}
+            style={{ color: t("colors.muted"), symbolSize: t("metrics.symbol_inline") }}
           />
-        )}
-      </div>
+          <text style={secondary}>{counted(card.rows.length)}</text>
+        </button>
+      )}
+      {expanded && (
+        <div metadata={{ reveal: true }} style={{ ...column, gap: t("space.xs") }}>
+          <div role="list" label="Changes" style={column}>
+            {shown.map((r, i) => (
+              <ChangeLine key={r.layerId} card={card} r={r} send={send} first={i === 0} />
+            ))}
+            {more > 0 && <text style={muted}>{`${more} more`}</text>}
+          </div>
+          {/* Undo takes the whole turn back, one step; the reply names it. */}
+          <div style={{ ...row, flexWrap: "wrap", gap: t("metrics.text_padding") }}>
+            <UI.PushButton
+              label={card.review === "playing" ? "Stop" : "Play Changes"}
+              style={{ ...control, flexShrink: 0 }}
+              onClick={() => send({ type: "playChanges", runId: card.runId })}
+            />
+            <UI.PushButton
+              label={card.review === "before" ? "Showing Before" : card.review === "after" ? "Showing After" : "Before / After"}
+              style={{ ...control, flexShrink: 0 }}
+              onClick={() => send({ type: "compareChanges", runId: card.runId })}
+            />
+            <div style={{ flexGrow: 1 }} />
+            {card.canUndo && (
+              <UI.PushButton
+                label="Undo"
+                style={{ ...control, flexShrink: 0 }}
+                onClick={() => send({ type: "undoTurn", runId: card.runId })}
+              />
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

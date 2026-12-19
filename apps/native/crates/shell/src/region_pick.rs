@@ -701,6 +701,7 @@ pub fn pick(window: &NSWindow, tokens: &pm_design::Tokens) -> async_channel::Rec
 /// drawn, Return and Escape from another window (or held, or with a
 /// modifier) are refused, and Return attaches exactly the box's pixels with
 /// the stroke burned in; a click takes the whole window, and Cancel ends it.
+#[cfg(any(debug_assertions, feature = "test-support"))]
 pub fn check_region_pick() {
     use std::sync::atomic::AtomicBool;
     let mtm = MainThreadMarker::new().unwrap();

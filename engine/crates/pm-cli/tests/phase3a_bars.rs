@@ -28,21 +28,10 @@ use serde_json::{Value, json};
 const W: u32 = 512;
 const H: u32 = 64;
 
-fn ch(v: Value) -> Value {
-    json!({ "v": v, "kf": [], "expr": null })
-}
-
-fn transform(x: f64, y: f64) -> Value {
-    json!({
-        "perspective": ch(json!(50)), "position.z": ch(json!(0)), "anchor.z": ch(json!(0)),
-        "scale.z": ch(json!(100)), "rotation.x": ch(json!(0)), "rotation.y": ch(json!(0)),
-        "orientation.x": ch(json!(0)), "orientation.y": ch(json!(0)), "orientation.z": ch(json!(0)),
-        "anchor.x": ch(json!(0)), "anchor.y": ch(json!(0)), "position.x": ch(json!(x)),
-        "position.y": ch(json!(y)), "scale.x": ch(json!(100)), "scale.y": ch(json!(100)),
-        "rotation": ch(json!(0)), "opacity": ch(json!(100)), "skew": ch(json!(0))
-    })
-}
-
+#[allow(dead_code)]
+#[path = "../../../test_support/document.rs"]
+mod document;
+use document::{ch, transform};
 fn layer(id: &str, ty: &str, x: f64, d: Value, fx: Value) -> Value {
     json!({
         "id": id, "type": ty, "name": id, "from": 0, "dur": 1, "on": true,

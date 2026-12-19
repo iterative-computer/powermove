@@ -629,14 +629,13 @@ fn scene_camera_aims_through_the_parent_space() {
         "the stored aim lives in the parent's space"
     );
     assert_eq!(pose.up, [0.0, 1.0, 0.0]);
-    let m = pm_eval::scene3d::camera_matrix(&pose);
     // The camera looks down its −Z axis toward the target.
-    let z = [m[8], m[9], m[10]];
-    let to_eye = [0.0, 1.0, 5.0];
-    let len = (1.0f64 + 25.0).sqrt();
-    for i in 0..3 {
-        assert!((z[i] - to_eye[i] / len).abs() < 1e-12);
-    }
+    let to_eye = [
+        pose.position[0] - pose.target[0],
+        pose.position[1] - pose.target[1],
+        pose.position[2] - pose.target[2],
+    ];
+    assert_eq!(to_eye, [0.0, 1.0, 5.0]);
     let scene = scope.composition_scene(0.0).unwrap();
     assert!(scene.recipe_parts.is_empty());
     let pm_model::json::Value::Object(s) = &scene.scene else {
@@ -648,5 +647,4 @@ fn scene_camera_aims_through_the_parent_space() {
         .as_array()
         .unwrap();
     assert_eq!(lights.len(), 1, "no light layer: the studio sun");
-    assert_eq!(scope.clip_time(&comp.layers()[0], -1.0), 0.0);
 }

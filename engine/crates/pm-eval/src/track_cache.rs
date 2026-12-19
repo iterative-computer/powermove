@@ -141,20 +141,6 @@ impl TrackCache {
         self.bytes = 0;
         self.tick = 0;
     }
-
-    /// Tracks held.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Estimated bytes held.
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
 }
 
 #[cfg(test)]
@@ -229,8 +215,8 @@ mod tests {
         assert_eq!(cache.prepared, 1);
         assert_eq!(cache.hits, 1);
         cache.clear();
-        assert_eq!(cache.bytes(), 0);
-        assert!(cache.is_empty());
+        assert_eq!(cache.bytes, 0);
+        assert!(cache.entries.is_empty());
         cache.get(Some(&keys)).unwrap();
         assert_eq!(cache.prepared, 2);
     }

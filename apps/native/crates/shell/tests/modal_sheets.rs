@@ -75,7 +75,7 @@ fn main() {
         };
         let mut tokens = pm_design::Tokens::new(scheme, original.accessibility);
         tokens.colors.accent = 0xFF6633;
-        let accent = pm_shell::native_color(tokens.colors.accent);
+        let accent = pm_shell::appkit::native_color(tokens.colors.accent);
         host.update_tokens(tokens);
         assert_eq!(item.backgroundTintColor().unwrap(), accent);
         host.set_extension_toolbar_mods(&[]);

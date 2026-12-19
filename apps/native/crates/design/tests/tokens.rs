@@ -37,12 +37,11 @@ fn placement_accessibility_and_motion_contract() {
         Surface::List,
         Surface::Panel,
     ] {
-        assert_eq!(t.material(s, true), Material::Solid);
+        assert_eq!(t.material(s), Material::Solid);
     }
-    assert_eq!(t.material(Surface::Menu, true), Material::Glass);
-    assert_eq!(t.material(Surface::Menu, false), Material::VisualEffect);
+    assert_eq!(t.material(Surface::Menu), Material::Glass);
     t.accessibility.reduce_transparency = true;
-    assert_eq!(t.material(Surface::Menu, true), Material::Solid);
+    assert_eq!(t.material(Surface::Menu), Material::Solid);
     assert_eq!(
         (
             t.motion.enter,

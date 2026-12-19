@@ -176,6 +176,29 @@ fn fire_lights_its_surroundings_without_luck() {
     assert!(noise < 0.15 * mean, "wall noise {noise} of {mean}");
 }
 
+/// A native frame is stored already exposed. Its radiance must not be.
+#[test]
+fn native_radiance_does_not_depend_on_exposure() {
+    let mut r = Renderer::new(48, 48).expect("GPU required");
+    let mut s = base_scene();
+    s.environment = (Vec3::splat(0.4), Vec3::splat(0.2));
+    s.materials.push(Material::dielectric(Vec3::splat(0.5), 1.));
+    s.objects.push(Object { mesh: mesh::sphere(Vec3::ZERO, 1.2, 32, 64), material: 0 });
+    r.set_scene(&s, &s.prepare());
+    if !r.uses_hardware_rt() {
+        return;
+    }
+    r.instant_cycles = true;
+    let mut ball = |exposure: f32| {
+        s.exposure = exposure;
+        r.set_scene(&s, &s.prepare());
+        r.trace(16, 4, true, 0);
+        patch_mean_rgb(&r.radiance(), 48, 20, 28, 20, 28)[1]
+    };
+    let (plain, bright) = (ball(1.), ball(3.));
+    assert!(plain > 0.05 && (bright / plain - 1.).abs() < 0.02, "{plain} at 1, {bright} at 3");
+}
+
 #[test]
 fn principled_hair_bsdf_conserves_energy_and_scatters() {
     let mut r = Renderer::new(32, 32).expect("GPU required");

@@ -224,82 +224,13 @@ fn captured_installed_stdio_pairs_replay_with_owner_3d_contract() {
                 && pair["response"]["result"]["tools"].is_array()
             {
                 let mut expected = pair["response"].clone();
-                let main: Value =
-                    serde_json::from_str(include_str!("../fixtures/catalog-main-c7f46a056.json"))
-                        .unwrap();
                 assert_eq!(
                     expected["result"]["tools"],
                     catalog::legacy_catalog()["tools"]
                 );
-                let studio: Value =
-                    serde_json::from_str(include_str!("../fixtures/studio3d-native-catalog.json"))
-                        .unwrap();
-                let mut tools = main["tools"].as_array().unwrap().clone();
-                let projects: Value =
-                    serde_json::from_str(include_str!("../fixtures/project-native-catalog.json"))
-                        .unwrap();
-                let media: Value =
-                    serde_json::from_str(include_str!("../fixtures/media-native-catalog.json"))
-                        .unwrap();
-                // Live viewer guidance is a pinned delta over the frozen catalog.
-                let viewer = include_bytes!("../fixtures/viewer-handles-native-catalog.json");
-                assert_eq!(
-                    pm_model::hash::sha256_hex(viewer),
-                    "8a91a83136fe5583fdc864670e713f0233d1cf9025cc7a50357c0f58b68d6293"
-                );
-                let viewer: Value = serde_json::from_slice(viewer).unwrap();
-                let speed: Value =
-                    serde_json::from_str(include_str!("../fixtures/mcp-speed-catalog.json"))
-                        .unwrap();
-                let extensions: Value =
-                    serde_json::from_str(include_str!("../fixtures/extension-session-native-catalog.json"))
-                        .unwrap();
-                for replacement in studio["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .chain(projects["tools"].as_array().unwrap())
-                    .chain(media["tools"].as_array().unwrap())
-                    .chain(viewer["tools"].as_array().unwrap())
-                    .chain(extensions["tools"].as_array().unwrap())
-                {
-                    *tools
-                        .iter_mut()
-                        .find(|t| t["name"] == replacement["name"])
-                        .unwrap() = replacement.clone();
-                }
-                for tool in &mut tools {
-                    if tool["name"] == "apply_commands" {
-                        let description = tool["description"].as_str().unwrap();
-                        tool["description"] = json!(format!(
-                            "{description} add_composition {{id?, name?, width?, height?, fps?, duration?, background?}} adds an empty composition (the open one's settings fill what is left out); duplicate_composition {{target, id?}} copies one with its layers; neither opens it: pass its id as compositionId to edit or export it. Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are convertShape, addPath, append, prepend, editPoints, insert, delete, bend, cut, close, open, reverse, outlineStroke, key, setMorph, morphToLayer, morphToGeometry, setStyle, addAnimator, setAnimator, removeAnimator, reorderAnimator, setFollow, staggerChildren. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels."
-                        ));
-                    }
-                    if tool["name"] == "render_frames" {
-                        tool["inputSchema"]["properties"]["width"]["maximum"] = json!(8192);
-                        // Colour reads instead of frames (w262).
-                        tool["inputSchema"]["properties"]["measure"] = json!({
-                            "type":"object","additionalProperties":false,
-                            "properties":{"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":0,"maximum":1}}},
-                            "description":"Return colour measurements of each frame (luma and RGB statistics, white-balance cast, black and white levels, saturation, a waveform and vectorscope summary) instead of the frames; region [x0, y0, x1, y1] as fractions of the frame."
-                        });
-                    }
-                    let overlay = &speed["overlays"][tool["name"].as_str().unwrap()];
-                    if let Some(note) = overlay["note"].as_str() {
-                        tool["description"] = json!(format!("{note}\n\n{}", tool["description"].as_str().unwrap()));
-                    }
-                    if let Some(properties) = overlay["properties"].as_object() {
-                        tool["inputSchema"]["properties"].as_object_mut().unwrap().extend(properties.clone());
-                    }
-                    if catalog::COMPOSITION_TOOLS.contains(&tool["name"].as_str().unwrap()) {
-                        tool["inputSchema"]["properties"]["compositionId"] = json!({"type":"string","minLength":1,"description":"Target composition ID from get_project_state.compositions. Omit for the open composition. Does not navigate the editor."});
-                    }
-                }
-                // The native window tools follow the pinned catalog.
-                tools.extend(catalog::native_tools().iter().cloned());
                 // Agents are listed run_script and the tools a script can't
                 // replace; the rest answer by name.
-                expected["result"]["tools"] = agent_listing(tools);
+                expected["result"]["tools"] = agent_listing(catalog::served_tools());
                 expected
             } else if pair["request"]["method"] == "initialize"
                 && pair["response"]["result"].is_object()
@@ -1482,6 +1413,44 @@ fn internal_project_or_full_access_run_does_not_downgrade_when_passing_editor_ac
 }
 
 #[test]
+fn served_catalog_output_is_pinned_for_every_client_kind() {
+    use pm_mcp::transport::ToolConnection;
+    let f = Fixture::new();
+    let mut session = f.session();
+    let agent_list = session.list().unwrap();
+    let names = catalog::names();
+    let app_permits: Vec<&String> = names.iter().filter(|n| catalog::permits("app", n)).collect();
+    let insp_permits: Vec<&String> = names
+        .iter()
+        .filter(|n| catalog::permits("inspection", n))
+        .collect();
+    let bundle = json!({
+        "catalog": catalog::catalog(),
+        "served_tools": catalog::served_tools(),
+        "agent_list": agent_list,
+        "names": names,
+        "composition_names": catalog::composition_names(),
+        "app_permits": app_permits,
+        "inspection_permits": insp_permits,
+    });
+    assert_eq!(
+        pm_model::hash::sha256_hex(&serde_json::to_vec(catalog::catalog()).unwrap()),
+        "7d57ba4bd4d1999f6ac99a8afc1309763ab484ea140986e89ee9b38a5f0a0169"
+    );
+    assert_eq!(
+        pm_model::hash::sha256_hex(&serde_json::to_vec(&catalog::served_tools()).unwrap()),
+        "3597c81c21701f99c4023ad62a72a9384e43871b01bb39ae7273fae9b8d527f7"
+    );
+    assert_eq!(
+        pm_model::hash::sha256_hex(&serde_json::to_vec(&agent_list).unwrap()),
+        "682ac42bd6a3de6d65f036b747f620e2c90dd598a0a3efb3a9e5f628e3a5b5c0"
+    );
+    assert_eq!(
+        pm_model::hash::sha256_hex(&serde_json::to_vec(&bundle).unwrap()),
+        "deba29e0dbe5388ff9648886bec2fc6eaea694fda19a9cbcc27ae3e6e4e2b392"
+    );
+}
+
 #[test]
 fn paired_cut_transition_add_and_remove_uses_v1_edge_objects() {
     let f = Fixture::new();

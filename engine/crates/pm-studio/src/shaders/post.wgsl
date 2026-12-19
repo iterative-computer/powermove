@@ -52,10 +52,14 @@ fn oct_decode(e: vec2f) -> vec3f {
 @group(0) @binding(9) var<storage, read_write> hist_out: array<Hist>;
 @group(0) @binding(10) var<storage, read> quality_guides: array<vec4f>;
 
+fn native_film() -> bool { return (u32(Q.k.w) & 32u) != 0u; }
+// The native film already holds exposed light. These passes expose later.
+fn unexpose() -> f32 { return select(1., 1. / max(Q.k.x, 1e-9), native_film()); }
+
 // Samples that missed everything: light and count (w). The native film keeps
 // its void in the coverage, and uses this plane for the denoiser's guides.
 fn void_light(i: u32) -> vec4f {
-  return select(bgsum[i], vec4f(0.), (u32(Q.k.w) & 32u) != 0u);
+  return select(bgsum[i], vec4f(0.), native_film());
 }
 
 @compute @workgroup_size(8, 8)
@@ -66,7 +70,7 @@ fn resolve(@builtin(global_invocation_id) g: vec3u) {
   let b = void_light(i);
   let scene_n = max(a.w - b.w, 0.0);
   var rgb = vec3f(0.0);
-  if (scene_n > 0.0) { rgb = a.xyz / scene_n; }
+  if (scene_n > 0.0) { rgb = a.xyz / scene_n * unexpose(); }
   var shade = 1.0;
   if (b.w > 0.0) { shade = dot(b.xyz / b.w, vec3f(1.0)) / max(dot(Q.backdrop.xyz, vec3f(1.0)), 1e-6); }
   // Pure precomputed shadow catchers keep total lit and unobstructed
@@ -109,7 +113,7 @@ fn compose(@builtin(global_invocation_id) g: vec3u) {
   if (shade < 1. && void_a > 0. && gbuf[i].w == -2. && unshadowed(g.xy)) { shade = 1.; }
   var c = Q.backdrop.xyz * shade * void_a;
   if (scene_n > 0.0) {
-    let mean = (d.xyz + ebuf[i].xyz / scene_n) * Q.k.x;
+    let mean = (d.xyz + ebuf[i].xyz / scene_n * unexpose()) * Q.k.x;
     c += encode(clamp(neutral(mean), vec3f(0.0), vec3f(1.0))) * (scene_n / n);
   }
   dst[i] = vec4f(c, scene_n / n + void_a);

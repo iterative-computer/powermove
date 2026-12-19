@@ -425,70 +425,10 @@ impl Properties {
                         contributed.as_ref().map_or("", |p| p.label.as_str()),
                         "",
                     ),
-                    Binding::Content { field, .. } => match field.as_str() {
-                        "text" => ("content.text", "Text", ""),
-                        "font" => ("content.font", "Font", ""),
-                        "weight" => ("content.weight", "Weight", ""),
-                        "align" => ("content.align", "Align", ""),
-                        "size" => ("content.size", "Size", "px"),
-                        "tracking" => ("content.tracking", "Tracking", "px"),
-                        "leading" => ("content.leading", "Leading", ""),
-                        "color" => (
-                            "content.color",
-                            if audio || target["first"]["type"] == "text" {
-                                "Color"
-                            } else {
-                                "Fill"
-                            },
-                            "",
-                        ),
-                        "w" => ("content.w", "Width", "px"),
-                        "h" => ("content.h", "Height", "px"),
-                        "shape" => ("content.shape", "Shape", ""),
-                        "radius" => ("content.radius", "Corner Radius", "px"),
-                        "radiusTL" => ("content.radiusTL", "Top Left", "px"),
-                        "radiusTR" => ("content.radiusTR", "Top Right", "px"),
-                        "radiusBL" => ("content.radiusBL", "Bottom Left", "px"),
-                        "radiusBR" => ("content.radiusBR", "Bottom Right", "px"),
-                        "smoothing" => ("content.smoothing", "Corner Smoothing", "%"),
-                        "independentCorners" => {
-                            ("content.independentCorners", "Independent Corners", "")
-                        }
-                        "stroke" => ("content.stroke", "Stroke", "px"),
-                        "strokeColor" => ("content.strokeColor", "Stroke Color", ""),
-                        "points" => ("content.points", "Points", ""),
-                        "fit" => ("content.fit", "Fit in Box", ""),
-                        "trim" => ("content.trim", "Trim Start", "s"),
-                        "speed" => ("content.speed", "Speed", ""),
-                        "timeRemap" => ("content.timeRemap", "Time Remap", ""),
-                        "sourceTime" => ("content.sourceTime", "Source Time", "s"),
-                        "gain" => ("content.gain", "Gain", ""),
-                        "fadeIn" => ("content.fadeIn", "Fade In", "s"),
-                        "fadeOut" => ("content.fadeOut", "Fade Out", "s"),
-                        "audioMuted" => ("content.audioMuted", "Mute Audio", ""),
-                        "audioGain" => ("content.audioGain", "Gain", ""),
-                        // DESIGN-TODO(opus): per-kind structured/contributed and
-                        // variable-font-axis control details need design review.
-                        // Retain authored data; no generic replacement control.
-                        _ => continue,
+                    _ => match field.row {
+                        Some(row) => (row.id, row.label, row.unit),
+                        None => continue,
                     },
-                    Binding::Layer { field, .. } => match field.as_str() {
-                        "parent" => ("layer.parent", "Parent", ""),
-                        "matteSource" => ("layer.matteSource", "Track Matte", ""),
-                        "threeD" => ("layer.threeD", "3D", ""),
-                        "continuousRaster" => ("layer.continuousRaster", "Rasterize", ""),
-                        "solo" => ("layer.solo", "Solo", ""),
-                        "visible" => ("layer.visible", "Visible", ""),
-                        "color" => ("layer.color", "Label Color", ""),
-                        _ => continue,
-                    },
-                    Binding::Property(id) => match id.path.as_str() {
-                        "l.blend" => ("layer.blend", "Blend Mode", ""),
-                        "l.mblur" => ("layer.mblur", "Motion Blur", ""),
-                        "l.matteMode" => ("layer.matteMode", "Matte Mode", ""),
-                        _ => continue,
-                    },
-                    _ => continue,
                 };
                 let state = match model.binding_state(&field.binding, time) {
                     Ok(state) => state,

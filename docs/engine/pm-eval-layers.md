@@ -106,8 +106,8 @@ for enums with the legacy fallbacks).
 
 | Test | What it compares | Measured (2026-10-12) |
 |---|---|---|
-| `tests/layer_parity.rs` | `tests/vectors/layer-vectors.json.gz` from `generate-layer-vectors.ts`: the TypeScript layer queries under bun over seeded random documents (parents and cycles, groups, 3D groups, cameras and lights, retimed media, text animators, range styles), plus `GL.bounds` and `GL.pick` through the compositor's own install | 148,721 numbers within section 25's tolerance (140,232 bit-identical, max relative error 6.6e-14), 17,181 other values, 318 user-facing error messages identical; 714 bounds and 2,592 picks match (82 fragile, all agree). 10x seeds 2 to 7 (layer queries): 1.39 to 1.46 million numbers each, all within tolerance; 10x seeds 2, 5, and 6 with bounds and picks: about 8,000 bounds and 26,000 picks each, all non-fragile cases match |
-| `tests/caption_parity.rs` | `caption-vectors.json.gz` from `generate-caption-vectors.ts` (captions model, layout, frame under bun, synthetic canvas) | 3,300 cases, 91,003 numbers, all bit-identical; 10x seeds 2 to 4: 0.89 to 0.92 million numbers each, all bit-identical |
+| `tests/layer_parity.rs` | `tests/vectors/layer-vectors.json.gz`: the TypeScript layer queries under bun over seeded random documents (parents and cycles, groups, 3D groups, cameras and lights, retimed media, text animators, range styles), plus `GL.bounds` and `GL.pick` through the compositor's own install | 148,721 numbers within section 25's tolerance (140,232 bit-identical, max relative error 6.6e-14), 17,181 other values, 318 user-facing error messages identical; 714 bounds and 2,592 picks match (82 fragile, all agree). 10x seeds 2 to 7 (layer queries): 1.39 to 1.46 million numbers each, all within tolerance; 10x seeds 2, 5, and 6 with bounds and picks: about 8,000 bounds and 26,000 picks each, all non-fragile cases match |
+| `tests/caption_parity.rs` | `caption-vectors.json.gz` (captions model, layout, frame under bun, synthetic canvas) | 3,300 cases, 91,003 numbers, all bit-identical; 10x seeds 2 to 4: 0.89 to 0.92 million numbers each, all bit-identical |
 | `tests/corpus.rs` | every evaluation dump of the newest `v0-*` capture (`PM_ENGINE_CORPUS` for another) | 422 dumps: 0 mismatches in every compared category (below); v1 capture identical |
 | `tests/layers_unit.rs` | picks (locked groups, 3D depth, host objects), the compositing boundary, transition edges, `Retiming::Engine`, camera aims through the parent space | 9 tests |
 | `examples/support/check-wasm-identity.ts` | native and wasm32 digests of the evaluation, layer, and caption replays | identical: 243,703 / 148,721 / 91,003 numbers; also on 10x seeds |
@@ -145,11 +145,7 @@ Run:
 ```sh
 source engine/env.sh
 cd engine && cargo test -p pm-eval --release
-bun engine/crates/pm-eval/tests/vectors/generate-layer-vectors.ts     # regenerates; deterministic
-bun engine/crates/pm-eval/tests/vectors/generate-caption-vectors.ts
 bun engine/crates/pm-eval/examples/support/check-wasm-identity.ts
-PM_LAYER_SCALE=10 PM_LAYER_SEED=2 PM_LAYER_OUT=/tmp/lv.json.gz bun engine/crates/pm-eval/tests/vectors/generate-layer-vectors.ts
-PM_LAYER_VECTORS=/tmp/lv.json.gz cargo test -p pm-eval --release --test layer_parity -- --nocapture
 ```
 
 ## Findings for pm-text (resolved 2026-10-13)

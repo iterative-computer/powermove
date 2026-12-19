@@ -108,16 +108,6 @@ fn run(case: &Value) -> Value {
         "cueRange" => json!(cue_range(&cues(&a[0]), n(1), n(2))),
         "moveLimits" => json!(move_limits(&cues(&a[0]), &strings(&a[1]))),
         "moveCues" => json!(move_cues(&cues(&a[0]), &strings(&a[1]), n(2))),
-        "trimCue" => json!(trim_cue(
-            &cues(&a[0]),
-            s(1),
-            if s(2) == "start" {
-                CueEdge::Start
-            } else {
-                CueEdge::End
-            },
-            n(3)
-        )),
         "updateCues" => json!(update_cues(&cues(&a[0]), &a[1])),
         "insertCues" => json!(insert_cues(&cues(&a[0]), &a[1], &mut make)),
         "deleteCues" => json!(delete_cues(&cues(&a[0]), &strings(&a[1]))),
@@ -137,12 +127,9 @@ fn run(case: &Value) -> Value {
         "joinWords" => json!(join_words(
             a[0].as_array().unwrap().iter().map(|s| s.as_str().unwrap())
         )),
-        "rebaseCuesForStart" => json!(rebase_cues_for_start(&cues(&a[0]), n(1))),
-        "clipCuesToEnd" => json!(clip_cues_to_end(&cues(&a[0]), n(1))),
-        "shiftAllCues" => json!(shift_all_cues(&cues(&a[0]), n(1))),
         "cueWords" => json!(cue_words(&serde_json::from_value(a[0].clone()).unwrap())),
-        "parseSrt" => json!(parse_srt(s(0))),
-        "parseVtt" => json!(parse_vtt(s(0))),
+        "parseSrt" => json!(parse_captions(s(0), Some(CaptionFormat::Srt), "")),
+        "parseVtt" => json!(parse_captions(s(0), Some(CaptionFormat::Vtt), "")),
         "parseCaptions" => json!(parse_captions(
             s(0),
             a.get(1).filter(|v| v.as_str() != Some("auto")).map(format),
@@ -183,7 +170,7 @@ fn check(op: &str) {
 }
 macro_rules! reference_tests {($($name:ident=>$op:literal),*$(,)?)=>{$(#[test]fn $name(){check($op);})*};}
 reference_tests! {
- normalize_cue_model=>"normalizeCues",normalize_content=>"normalizeCaptionsContent",normalize_styles=>"normalizeCaptionStyle",presets=>"presetStyle",style_patches=>"patchStyle",lookup=>"cueIndexAt",ranges=>"cueRange",move_bounds=>"moveLimits",moves=>"moveCues",trims=>"trimCue",updates=>"updateCues",inserts=>"insertCues",deletes=>"deleteCues",splits=>"splitCue",merges=>"mergeCues",words=>"cueWords",srt_import=>"parseSrt",vtt_import=>"parseVtt",auto_import=>"parseCaptions",srt_export=>"formatSrt",vtt_export=>"formatVtt",detection=>"detectCaptionFormat",timestamps=>"parseTimestamp",markup=>"stripMarkup",cjk_join=>"joinWords",display_width=>"displayLength",text_tokenization=>"textTokens",clip_rebase=>"rebaseCuesForStart",clip_end=>"clipCuesToEnd",shift_all=>"shiftAllCues"
+ normalize_cue_model=>"normalizeCues",normalize_content=>"normalizeCaptionsContent",normalize_styles=>"normalizeCaptionStyle",presets=>"presetStyle",style_patches=>"patchStyle",lookup=>"cueIndexAt",ranges=>"cueRange",move_bounds=>"moveLimits",moves=>"moveCues",updates=>"updateCues",inserts=>"insertCues",deletes=>"deleteCues",splits=>"splitCue",merges=>"mergeCues",words=>"cueWords",srt_import=>"parseSrt",vtt_import=>"parseVtt",auto_import=>"parseCaptions",srt_export=>"formatSrt",vtt_export=>"formatVtt",detection=>"detectCaptionFormat",timestamps=>"parseTimestamp",markup=>"stripMarkup",cjk_join=>"joinWords",display_width=>"displayLength",text_tokenization=>"textTokens"
 }
 #[test]
 fn every_subtitle_fixture_round_trips_both_formats_and_lossless_project_json() {

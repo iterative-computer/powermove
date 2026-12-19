@@ -162,10 +162,10 @@ fn main() {
                     // Drawn pixels away from the antialiased edge (and, for
                     // a blurred layer, from the smear past its center-time
                     // bounds).
-                    let mut inner = erode(mask, w, h);
+                    let mut inner = support::erode(mask, w, h);
                     if blurred_ids.contains(id) {
                         for _ in 0..4 {
-                            inner = erode(&inner, w, h);
+                            inner = support::erode(&inner, w, h);
                         }
                     }
                     let (mut drawn, mut missed) = (0usize, Vec::new());
@@ -361,7 +361,7 @@ fn level2_text_on_planes(failures: &mut Vec<String>) {
                 &pm_eval::node::array(pm_eval::node::member(Some(flat_comp.root()), "layers"))
                     .unwrap()[0];
             let world = flat_scope.world_matrix(flat_layer, 0.0).unwrap();
-            let mask = erode(&ink(&turned), w, h);
+            let mask = support::erode(&ink(&turned), w, h);
             let (mut drawn, mut off) = (0usize, Vec::new());
             for (i, v) in mask.iter().enumerate() {
                 if !*v {
@@ -439,18 +439,6 @@ fn with_opacity_zero(doc: &pm_model::Document, id: &str) -> pm_model::Document {
     let mut root = doc.to_value().expect("a document");
     visit(&mut root, id);
     pm_model::Document::new(Some(root), doc.revision() + 1)
-}
-
-/// Pixels whose 8 neighbours are all set.
-#[cfg(target_os = "macos")]
-fn erode(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
-    let mut out = vec![false; mask.len()];
-    for y in 1..h.saturating_sub(1) {
-        for x in 1..w.saturating_sub(1) {
-            out[y * w + x] = (0..9).all(|k| mask[(y + k / 3 - 1) * w + x + k % 3 - 1]);
-        }
-    }
-    out
 }
 
 #[cfg(target_os = "macos")]

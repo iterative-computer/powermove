@@ -42,10 +42,6 @@ impl CanvasPath {
         self.path
     }
 
-    pub fn current_point(&self) -> Option<Point> {
-        self.current
-    }
-
     /// `ctx.moveTo(x, y)`.
     pub fn move_to(&mut self, x: f64, y: f64) {
         if !finite(&[x, y]) {

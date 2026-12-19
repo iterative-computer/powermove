@@ -4,20 +4,17 @@
 //! Hovering a day names it and its credits above its bar. No axes. Every
 //! size and colour is a token (`pm_design::Settings`, `Colors`, `Ink`).
 use super::{font, regular, st, text_size};
-use objc2::{AllocAnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{
     NSAccessibility, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSBezierPath, NSColor, NSEvent, NSFontAttributeName, NSForegroundColorAttributeName,
-    NSStringDrawing, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSStringDrawing, NSTrackingAreaOptions, NSView,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSPoint, NSRect, NSSize, NSString};
 use pm_design::{Colors, Ink, Scheme};
+use pm_shell::appkit::{native_color_alpha, track_pointer};
 use std::cell::{Cell, RefCell};
 
-fn colour(rgb: u32, alpha: f64) -> Retained<NSColor> {
-    let channel = |shift: u32| ((rgb >> shift) & 255) as f64 / 255.;
-    NSColor::colorWithSRGBRed_green_blue_alpha(channel(16), channel(8), channel(0), alpha)
-}
 /// The colours for the appearance the view draws in now.
 fn colours(view: &NSView) -> Colors {
     let names = unsafe { [NSAppearanceNameAqua, NSAppearanceNameDarkAqua] };
@@ -61,7 +58,7 @@ define_class!(
                 NSPoint::new(0., s.credits_air as f64),
                 NSSize::new(bounds.size.width, h),
             );
-            fill(track, h / 2., &colour(c.text, Ink::new().edge as f64));
+            fill(track, h / 2., &native_color_alpha(c.text, Ink::new().edge as f64));
             // A fuel gauge: the fill is what is left, draining as credits
             // are spent, and turns to the warning colour under a tenth.
             let (used, included) = (self.ivars().used.get(), self.ivars().included.get());
@@ -72,7 +69,7 @@ define_class!(
                 // Never thinner than its own round ends.
                 let width = (bounds.size.width * share).max(h);
                 let bar = NSRect::new(track.origin, NSSize::new(width, h));
-                fill(bar, h / 2., &colour(ink, 1.));
+                fill(bar, h / 2., &native_color_alpha(ink, 1.));
             }
         }
     }
@@ -154,9 +151,9 @@ define_class!(
             let height = s.credits_chart as f64;
             let most = days.iter().map(|(_, c)| *c).max().unwrap_or(0).max(1);
             let hovered = state.hovered.get();
-            let quiet = colour(c.secondary, 1.);
-            let lit = colour(c.accent, 1.);
-            let faint = colour(c.text, Ink::new().edge as f64);
+            let quiet = native_color_alpha(c.secondary, 1.);
+            let lit = native_color_alpha(c.accent, 1.);
+            let faint = native_color_alpha(c.text, Ink::new().edge as f64);
             let caps = s.credits_bar_radius as f64;
             // Every day of the period has a slot: a day spent reaches up
             // from the baseline by its share of the busiest day; a day with
@@ -191,7 +188,7 @@ define_class!(
                     pm_agents::inference::grouped(*credits),
                     if *credits == 1 { "credit" } else { "credits" }
                 ));
-                let attrs = caption_attributes(&colour(c.text, 1.));
+                let attrs = caption_attributes(&native_color_alpha(c.text, 1.));
                 let size = unsafe { text.sizeWithAttributes(Some(&attrs)) };
                 let centre = (hovered.unwrap_or(0) as f64 + 0.5) * slot;
                 let x = (centre - size.width / 2.).clamp(0., (width - size.width).max(0.));
@@ -236,19 +233,7 @@ impl Chart {
                     + (s.credits_bar_gap + s.credits_today) as f64,
             )
             .setActive(true);
-        let tracking = unsafe {
-            NSTrackingArea::initWithRect_options_owner_userInfo(
-                NSTrackingArea::alloc(),
-                NSRect::ZERO,
-                NSTrackingAreaOptions::MouseEnteredAndExited
-                    | NSTrackingAreaOptions::MouseMoved
-                    | NSTrackingAreaOptions::ActiveAlways
-                    | NSTrackingAreaOptions::InVisibleRect,
-                Some(&view),
-                None,
-            )
-        };
-        view.addTrackingArea(&tracking);
+        track_pointer(&view, NSTrackingAreaOptions::MouseMoved | NSTrackingAreaOptions::ActiveAlways);
         view
     }
     /// The days so far and the period's length in days.

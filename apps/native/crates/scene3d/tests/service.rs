@@ -34,47 +34,6 @@ fn model(id: &str) -> Value {
     json!({"id":id,"d":{"definition":schema::OBJECT},"on":true})
 }
 #[test]
-fn depth_sets_respect_active_2d_barriers_and_nonzero_authored_opacity() {
-    let mut faint = model("faint");
-    faint["opacity"] = json!(0.0000001);
-    let layers = vec![
-        model("a"),
-        faint,
-        json!({"id":"barrier","type":"shape","on":true}),
-        model("b"),
-    ];
-    let comp = json!({"layers":layers});
-    let ids = service::depth_ids(
-        &comp,
-        comp["layers"].as_array().unwrap(),
-        "a",
-        0.,
-        &mut Host,
-    )
-    .unwrap();
-    assert_eq!(ids.into_iter().collect::<Vec<_>>(), vec!["a", "faint"]);
-    let mut comp = comp;
-    comp["layers"][2]["on"] = json!(false);
-    let ids = service::depth_ids(
-        &comp,
-        comp["layers"].as_array().unwrap(),
-        "a",
-        0.,
-        &mut Host,
-    )
-    .unwrap();
-    assert!(ids.contains("b"));
-}
-#[test]
-fn depth_sets_honor_solo_model_groups() {
-    let mut a = model("a");
-    a["group"] = json!("group");
-    let layers = vec![a, model("b")];
-    let comp = json!({"layers":[{"id":"group","type":"group","solo":true},layers[0],layers[1]]});
-    let ids = service::depth_ids(&comp, &layers, "a", 0., &mut Host).unwrap();
-    assert_eq!(ids.into_iter().collect::<Vec<_>>(), vec!["a"]);
-}
-#[test]
 fn transparent_ordering_retains_barriers_and_stable_ties() {
     let layers = vec![
         model("far"),

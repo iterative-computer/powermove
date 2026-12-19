@@ -35,7 +35,7 @@ pub fn route_signals() {
     // SAFETY: installs an async-signal-safe handler (atomics and write(2)).
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = on_signal as usize;
+        action.sa_sigaction = on_signal as *const () as usize;
         action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
         libc::sigemptyset(&mut action.sa_mask);
         for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {

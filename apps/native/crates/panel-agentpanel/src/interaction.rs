@@ -30,18 +30,7 @@ impl Panel {
     }
     /// The host supplies the id of a fresh run, or the current id for steering.
     /// NativeText/Paste routes are fulfilled by the platform text/IME adapter.
-    pub fn composer_key(
-        &mut self,
-        thread: &str,
-        key: &Key,
-        popover_open: bool,
-        ids: Submission<'_>,
-        now: u64,
-    ) -> Result<KeyOutcome> {
-        self.route_composer_key(thread, key, popover_open, ids, now, false)
-    }
-
-    pub(crate) fn route_composer_key(
+    pub fn route_composer_key(
         &mut self,
         thread: &str,
         key: &Key,
@@ -176,9 +165,4 @@ impl Panel {
             SlashAction::Skill => Ok(None),
         }
     }
-}
-/// Source: Composer.svelte:185–192. A canvas gesture may cancel platform focus;
-/// release it explicitly for primary/auxiliary clicks outside the composer.
-pub fn outside_composer_blurs(button: u8, focused: bool, inside: bool) -> bool {
-    matches!(button, 0 | 1) && focused && !inside
 }

@@ -2117,7 +2117,7 @@ impl Render for ProjectLibrary {
         // Newer work in the original app: one quiet line, never in the way.
         let recent = opening.is_none() && crate::recent_work::newer();
         if self.new_project.is_none() && pm_shell::text::available(window) {
-            let mut push = |identifier: &'static str, label: &'static str, symbol: &'static str, cx: &mut Context<Self>| {
+            let push = |identifier: &'static str, label: &'static str, symbol: &'static str, cx: &mut Context<Self>| {
                 let tokens = t.clone();
                 cx.new(|cx| {
                     NativeControl::new(

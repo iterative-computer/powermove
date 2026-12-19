@@ -10,7 +10,7 @@
 //! its acknowledgement (and observers their events, from the actor).
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use pm_model::Document;
 use pm_model::json::Value;
@@ -1155,9 +1155,6 @@ impl Kernel {
 pub fn base_hash_of(project: &Value) -> String {
     pm_model::hash::canonical_hash(&model::to_canonical(project.clone()))
 }
-
-#[allow(dead_code)]
-fn _paths(_: &Path) {}
 
 /// `settings_changed` for the allowlisted settings, with their new value.
 /// Settings › Privacy › Share Anonymous Usage and Crash Reports.

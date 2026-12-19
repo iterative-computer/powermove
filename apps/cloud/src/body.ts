@@ -8,6 +8,8 @@ import { V2Error } from './v2-error';
     route keeps only the newest images (`leaveOutOldImages`) before anything else holds the request. */
 export const AERO_BODY_BYTES = 32 * 1024 * 1024;
 export const WEBHOOK_BODY_BYTES = 512 * 1024;
+/** The request ids a client may choose. */
+export const REQUEST_ID = /^[A-Za-z0-9._:-]{8,128}$/;
 
 /** The body as text, at most `max` bytes; 413 past that. */
 export async function readLimited(c: Context<Env>, max: number): Promise<string> {

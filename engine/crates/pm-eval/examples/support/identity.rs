@@ -97,14 +97,10 @@ pub fn digest(vectors: &str) -> Digest {
             math::sin(a),
             math::cos(a),
             math::tan(a),
+            math::asin(a.clamp(-1.0, 1.0)),
             math::atan(a),
             math::atan2(a, 0.5 - a),
-            math::exp(a.min(700.0)),
-            math::log(a.abs()),
             math::pow(a.abs(), 0.37),
-            math::sinh(a.clamp(-700.0, 700.0)),
-            math::cbrt(a),
-            math::hypot(a, 3.0),
         ] {
             d.number(v);
         }

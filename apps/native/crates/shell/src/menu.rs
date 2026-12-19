@@ -1,26 +1,71 @@
 //! One menu model for AppKit and table verification.
-use serde::{Deserialize, Serialize};
 use serde_json::json;
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+use std::sync::LazyLock;
+/// The commands whose keys the menu bar itself matches, as its items name
+/// them, and the key of each that has none in the shipped table.
+const OWN_KEYS: [(&str, &str, &str); 35] = [
+    ("zoomIn", "Zoom In", ""),
+    ("zoomOut", "Zoom Out", ""),
+    ("actualSize", "Actual Size", ""),
+    ("fitComposition", "Fit Composition", ""),
+    ("toggleLayerControls", "Show/Hide Layer Controls", ""),
+    ("settings", "Settings…", ""),
+    ("newProject", "New Project", ""),
+    ("open", "Open Project…", ""),
+    ("closeTab", "Close Tab", "cmd+w"),
+    ("save", "Save Project", ""),
+    ("saveAs", "Save Project As…", ""),
+    ("import", "Import Media…", ""),
+    ("export", "Export…", ""),
+    ("contextUndo", "Undo", "cmd+z"),
+    ("contextRedo", "Redo", "cmd+shift+z"),
+    ("contextCut", "Cut", "cmd+x"),
+    ("contextCopy", "Copy", "cmd+c"),
+    ("contextPaste", "Paste", ""),
+    ("contextSelectAll", "Select All", "cmd+a"),
+    ("duplicate", "Duplicate Layers", ""),
+    ("split", "Split at Playhead", ""),
+    ("bringForward", "Bring Forward", ""),
+    ("sendBackward", "Send Backward", ""),
+    ("bringToFront", "Bring to Front", ""),
+    ("sendToBack", "Send to Back", ""),
+    ("newComposition", "New Composition…", ""),
+    ("compositionSettings", "Composition Settings…", ""),
+    ("precompose", "Pre-compose…", ""),
+    ("nextTab", "Show Next Tab", "ctrl+tab"),
+    ("previousTab", "Show Previous Tab", "ctrl+shift+tab"),
+    ("newWindow", "New Window", "cmd+shift+n"),
+    ("closeWindow", "Close Window", "cmd+shift+w"),
+    ("hide", "Hide", "cmd+h"),
+    ("hideOthers", "Hide Others", "cmd+alt+h"),
+    ("quit", "Quit", "cmd+q"),
+];
+#[derive(Clone, Debug, PartialEq)]
 pub struct Equivalent {
-    pub id: String,
-    pub accelerator: String,
-    pub command: String,
-    pub label: String,
+    pub command: &'static str,
+    pub label: &'static str,
+    pub chord: String,
 }
-pub fn equivalents() -> Vec<Equivalent> {
-    equivalents_ref().to_vec()
-}
-fn equivalents_ref() -> &'static [Equivalent] {
-    static EQUIVALENTS: std::sync::OnceLock<Vec<Equivalent>> = std::sync::OnceLock::new();
-    EQUIVALENTS.get_or_init(|| {
-        serde_json::from_str(include_str!("../data/menu-equivalents.json")).unwrap()
-    })
+/// Those commands with their keys while the person has not changed them.
+pub fn equivalents() -> &'static [Equivalent] {
+    static EQUIVALENTS: LazyLock<Vec<Equivalent>> = LazyLock::new(|| {
+        let shipped = crate::keyboard::shipped();
+        let key = |command| shipped.iter().find(|b| b.command == command && b.args.is_empty());
+        OWN_KEYS
+            .iter()
+            .map(|&(command, label, chord)| Equivalent {
+                command,
+                label,
+                chord: key(command).map_or(chord, |b| b.chord.as_str()).to_owned(),
+            })
+            .collect()
+    });
+    &EQUIVALENTS
 }
 /// A command whose key the menu bar itself matches (Save, Undo). A key the
 /// person records for it becomes the menu item's own (`menus`).
 pub fn is_equivalent(command: &str) -> bool {
-    equivalent_accelerator(command).is_some()
+    own_key(command).is_some()
 }
 /// The system's own items (Hide, Hide Others, Quit): their keys are macOS's
 /// and are never changed.
@@ -28,12 +73,8 @@ pub fn is_fixed(command: &str) -> bool {
     matches!(command, "hide" | "hideOthers" | "quit")
 }
 /// The key a menu-bar command has when the person has not changed it.
-pub fn equivalent_accelerator(command: &str) -> Option<String> {
-    let command = if command == "closeProject" { "closeTab" } else { command };
-    equivalents_ref()
-        .iter()
-        .find(|e| e.command == command)
-        .map(|e| e.accelerator.clone())
+pub fn own_key(command: &str) -> Option<&'static str> {
+    equivalents().iter().find(|e| e.command == command).map(|e| e.chord.as_str())
 }
 #[derive(Clone, Debug)]
 pub struct Item {
@@ -154,6 +195,26 @@ pub fn tools() -> Vec<Item> {
     .iter()
     .map(|(l, c)| Item::registered(&keymap, l, c, json!([])))
     .collect()
+}
+/// The toolbar's tools: command, SF Symbol and label. The toolbar shows the
+/// first five unless an extension picks others.
+pub(crate) const TOOLS: [(&str, &str, &str); 8] = [
+    ("toolSelect", "cursorarrow", "Select (V)"),
+    ("toolAnchor", "scope", "Anchor (Y)"),
+    ("toolShape", "square.on.circle", "Shape (Q)"),
+    ("toolPen", "pencil.tip", "Pen (G)"),
+    ("toolText", "textformat", "Text (⌘T)"),
+    ("toolHand", "hand.raised", "Hand (H)"),
+    ("toolZoom", "magnifyingglass", "Zoom (Z)"),
+    ("toolRotate", "rotate.right", "Rotate (W)"),
+];
+/// The [`TOOLS`] index of a tool by its command (`toolPen`) or short name
+/// (`pen`), in any case.
+pub(crate) fn tool_index(name: &str) -> Option<usize> {
+    let name = name.trim();
+    TOOLS.iter().position(|(command, ..)| {
+        command.eq_ignore_ascii_case(name) || command["tool".len()..].eq_ignore_ascii_case(name)
+    })
 }
 /// The native timeline's persistent edit tools: command, label, the key the
 /// timeline answers, glyph, the row's tooltip. Timeline ▸ Tools and the
@@ -327,19 +388,14 @@ pub fn app_name() -> &'static str {
 }
 pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
     let (app, updates) = APP.get().copied().unwrap_or(("Powermove", true));
-    let eq = equivalents();
     // The menu bar matches these keys itself: the person's key, once they
     // record one (or none, once they remove it), else the item's own.
     let m = |command: &str| {
-        let e = eq.iter().find(|e| e.command == command).unwrap();
+        let e = equivalents().iter().find(|e| e.command == command).unwrap();
         let mine = crate::keymap::user_keys(command)
             .filter(|_| !is_fixed(command))
             .map(|keys| keys.first().cloned().unwrap_or_default());
-        Item::command(
-            &e.label,
-            &e.command,
-            mine.as_deref().unwrap_or(&e.accelerator),
-        )
+        Item::command(e.label, e.command, mine.as_deref().unwrap_or(&e.chord))
     };
     let sep = || Item::command("", "", "");
     // Registry-only commands, labelled for the menu bar, with their W1 chords.
@@ -363,8 +419,8 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 sep(),
                 Item::role("Services", "services", ""),
                 sep(),
-                Item::role(&format!("Hide {app}"), "hide:", "Command+H"),
-                Item::role("Hide Others", "hideOtherApplications:", "Command+Alt+H"),
+                Item::role(&format!("Hide {app}"), "hide:", "cmd+h"),
+                Item::role("Hide Others", "hideOtherApplications:", "cmd+alt+h"),
                 Item::role("Show All", "unhideAllApplications:", ""),
                 sep(),
                 // Not `terminate:`: AppKit drops that while any window shows
@@ -372,7 +428,7 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 // question) up (PM-464). The app's quit delegate answers this
                 // action at the end of the responder chain and hands it to the
                 // quit coordinator, which says what holds the quit.
-                Item::role(&format!("Quit {app}"), QUIT_ACTION, "Command+Q"),
+                Item::role(&format!("Quit {app}"), QUIT_ACTION, "cmd+q"),
             ])
             .collect(),
         ),
@@ -451,7 +507,7 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 Item::role(
                     "Emoji & Symbols",
                     "orderFrontCharacterPalette:",
-                    "Control+Command+Space",
+                    "cmd+ctrl+space",
                 ),
             ],
         ),
@@ -659,14 +715,14 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 Item::role(
                     "Enter Full Screen",
                     "toggleFullScreen:",
-                    "Control+Command+F",
+                    "cmd+ctrl+f",
                 ),
             ],
         ),
         (
             "Window",
             vec![
-                Item::role("Minimize", "performMiniaturize:", "Command+M"),
+                Item::role("Minimize", "performMiniaturize:", "cmd+m"),
                 Item::role("Zoom", "performZoom:", ""),
                 sep(),
                 Item::command("Panels", "panels", ""),
@@ -1020,8 +1076,8 @@ mod every_menu_tests {
         assert!(!extras().is_empty());
         assert!(!palette_rows().is_empty());
         for e in equivalents() {
-            let (key, _) = accelerator(&e.accelerator);
-            assert!(!key.is_empty(), "{} ({})", e.command, e.accelerator);
+            let (key, _) = accelerator(&e.chord);
+            assert!(!key.is_empty(), "{} ({})", e.command, e.chord);
         }
     }
 }

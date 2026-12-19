@@ -103,7 +103,6 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-// ── Encoding ────────────────────────────────────────────────────────────────
 
 struct Writer {
     out: Vec<u8>,
@@ -225,7 +224,6 @@ pub fn encode(ops: &[Op]) -> Result<Vec<u8>, EncodeError> {
     Ok(w.out)
 }
 
-// ── Decoding ────────────────────────────────────────────────────────────────
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -408,20 +406,18 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Op>, DecodeError> {
     Ok(ops)
 }
 
-/// Whether `bytes` is a valid body in canonical form (it decodes and
-/// re-encodes to the same bytes).
-pub fn is_canonical(bytes: &[u8]) -> bool {
-    decode(bytes)
-        .ok()
-        .and_then(|ops| encode(&ops).ok())
-        .is_some_and(|again| again == bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::json::parse;
     use crate::path;
+
+    fn is_canonical(bytes: &[u8]) -> bool {
+        decode(bytes)
+            .ok()
+            .and_then(|ops| encode(&ops).ok())
+            .is_some_and(|again| again == bytes)
+    }
 
     #[test]
     fn round_trips_every_kind() {

@@ -73,13 +73,8 @@ premultiplied/straight/opaque snapshot encoding.
 
 ## Qualification
 
-The reproducible capture entry point is `engine/corpus/src/color-depth.ts`.
-Build the desktop and run its `--prepare` step outside the Electron lock;
-then capture under the lock. Supply an external artifact directory. The
-`pm-render` example `color_depth_parity` reads that directory, renders every
-sample, and writes native and amplified difference images and measurements.
-It fails if any output byte differs, with one reference-judged exception:
-text sampling (below). It has no residual allowlist.
+The comparisons below were run against the Electron app's captures while both engines
+existed; their one-off capture scripts are in git history.
 
 The slice has seven synthetic projects at all three depths: gradient, blend
 stack, feathered mask plus matte, blur, glow, vector and rotated text. The
@@ -110,9 +105,7 @@ represent. A separate depth-32 shader-layer project with a three-pass effect
 uses the production first-use ANGLE parity path for both programs. Its two
 runner requests settle to the same 8,192 float32 channels as today's app,
 with zero differing float bits. The reference includes 6,144 channels that
-would change if rounded to binary16. This gate uses
-`color-depth-fallback.ts` and the prebuilt `color_depth_fallback` example;
-build and prepare outside the Electron lock. Native transport regressions
+would change if rounded to binary16. Native transport regressions
 also cover interactive float32 input/result bands, job `.rgba32f` scratch
 files, short-file rejection, and snapshot validation. Targeted
 Rust tests exercise all depth switches, caller-owned targets, a native 3D scene
@@ -120,7 +113,7 @@ with a 2D overlay, source conversion/cache isolation, and actual session frame
 snapshots. Settings/migration and runner unit tests pass. Protocol fixtures and
 generated TypeScript are regenerated from the contract sources.
 
-The video/3D gate (`color-depth-media.ts`, `color_depth_media`) captures
+The video/3D gate captured
 15 samples: two flat red/green frames, two detailed mid-tone frames with
 scaling, rotation and partial opacity, and a visible three.js cube with a
 translucent 2D overlay, each at all three depths. Source Canvas pixels are
@@ -131,7 +124,7 @@ proven against an f64 reference rather than Chromium's bytes
 ([video-parity.md](video-parity.md)), so those six comparisons measure
 closeness to that reference, not byte equality.
 
-`color-depth-alpha.ts` captures actual legacy transparent PNGs with
+The alpha gate captured actual legacy transparent PNGs with
 identical overlapping solids and a blurred layer at depths 8, 16 and 32.
 Every readback and PNG contains 113 alpha codes. All three premultiplied
 frames match, including raw floats. Decoded PNGs differ at 176 / 2,968 / 179
@@ -146,7 +139,7 @@ Capture preparation happens outside the Electron lock; prebuilt opt-in
 Playwright batches hold a shared slot only for actual app execution. Each
 app profile is removed in `finally`.
 
-The extended depth-8 gate (`color-depth-expanded.ts`) adds 52 composition
+The extended depth-8 gate added 52 composition
 captures: every registered blend mode over opaque and transparent backdrops;
 layer, group and precomp motion blur at 3/6/16/20 samples with translation,
 rotation, scaling and partial alpha; all four transitions in and out; masked
@@ -219,9 +212,9 @@ caller-owned target is allocated inside the cold span. Unmeasured readback
 and CPU row reversal verify all 14 outputs byte for byte. The generic
 frame/export counts above retain their GPU row-reversal pass.
 
-`color-depth-today-counters.ts` opens a fresh app/context for each project and
-depth, suppresses automatic preview before project replacement, rejects warm
-source textures and working targets, and measures one cold frame, two
+The Electron measurement opened a fresh app/context for each project and
+depth, suppressed automatic preview before project replacement, rejected warm
+source textures and working targets, and measured one cold frame, two
 discarded warmups and twelve warm frames. The measured cold texture bytes
 for the composition endpoints are:
 

@@ -961,20 +961,23 @@ impl Renderer {
         if self.oidn_zc_failed || self.oidn_mtl.iter().any(Option::is_none) {
             return false;
         }
-        if self.oidn_zc.is_some() {
-            return true;
-        }
-        match ZeroCopyOidn::new(self) {
-            Ok(zc) => {
-                self.oidn_zc = Some(zc);
-                true
-            }
+        match self.ensure_zero_copy_oidn() {
+            Ok(()) => true,
             Err(error) => {
-                self.oidn_zc_failed = true;
                 eprintln!("Studio zero-copy Metal OIDN unavailable: {error}");
                 false
             }
         }
+    }
+
+    fn ensure_zero_copy_oidn(&mut self) -> Result<(), String> {
+        if self.oidn_zc_failed {
+            return Err("Studio zero-copy Metal OIDN previously failed to initialize".into());
+        }
+        if self.oidn_zc.is_none() {
+            self.oidn_zc = Some(ZeroCopyOidn::new(self).inspect_err(|_| self.oidn_zc_failed = true)?);
+        }
+        Ok(())
     }
 
     /// Native-resolution Cycles-quality render using adaptive R2 QMC path tracing
@@ -1282,7 +1285,7 @@ impl Renderer {
     ) -> Result<(Vec<u8>, Option<wgpu::Texture>, f64), String> {
         let start = Instant::now();
         if cancelled.is_some_and(|c| c()) {
-            return Err("Studio refinement superseded".into());
+            return Err(crate::SUPERSEDED.into());
         }
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         if let Some(fx) = &mut self.metalfx {
@@ -1297,20 +1300,9 @@ impl Renderer {
         }
         let ic_timings = std::env::var_os("STUDIO_IC_TIMINGS").is_some();
         let gpu_before_oidn = ic_timings.then(|| self.allocated_gpu_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0));
-        if self.oidn_zc_failed {
-            return Err("Studio zero-copy Metal OIDN previously failed to initialize".into());
-        }
-        if self.oidn_zc.is_none() {
-            match ZeroCopyOidn::new(self) {
-                Ok(zc) => self.oidn_zc = Some(zc),
-                Err(error) => {
-                    self.oidn_zc_failed = true;
-                    return Err(error);
-                }
-            }
-        }
+        self.ensure_zero_copy_oidn()?;
         if cancelled.is_some_and(|c| c()) {
-            return Err("Studio refinement superseded".into());
+            return Err(crate::SUPERSEDED.into());
         }
         // 1. Variable stream-compacted adaptive tracing fed into zero-copy Metal
         //    GPU OIDN, honoring authored sample bounds and convergence criteria.
@@ -1328,15 +1320,14 @@ impl Renderer {
                 "Adaptive zero-copy Metal OIDN requires hardware RT without separate shadow-catcher pass".into(),
             );
         }
-        let active_adaptive = adaptive_cfg;
-        let use_adaptive = active_adaptive.is_some();
+        let use_adaptive = adaptive_cfg.is_some();
         let prev_live = self.live;
         let prev_instant = self.instant_neural;
         let prev_cycles = self.instant_cycles;
         let t_trace = Instant::now();
         let stop = || cancelled.is_some_and(|c| c());
         let mut adaptive_stats: Option<(u32, f64, u32)> = None;
-        let trace_gpu_ms = if let Some(cfg) = active_adaptive {
+        let trace_gpu_ms = if let Some(cfg) = adaptive_cfg {
             self.live = false;
             self.instant_neural = false;
             self.instant_cycles = false;
@@ -1375,7 +1366,7 @@ impl Renderer {
             ms
         };
         if cancelled.is_some_and(|c| c()) {
-            return Err("Studio refinement superseded".into());
+            return Err(crate::SUPERSEDED.into());
         }
 
         // 2. Bind shared accum/bgsum/gbuf MTLBuffers directly (zero copies/blits).
@@ -1484,7 +1475,7 @@ impl Renderer {
         }
         if ic_timings { self.wait(); }
         if cancelled.is_some_and(|c| c()) {
-            return Err("Studio refinement superseded".into());
+            return Err(crate::SUPERSEDED.into());
         }
         if !use_adaptive && self.export_temporal {
             self.encode_export_temporal(w, h, true);

@@ -201,7 +201,6 @@ mod v4_view_tests;
 mod ui_latency_bench;
 mod gesture_publish;
 mod studio_panes;
-mod studio_estimate_probe;
 mod viewer2;
 mod vector_panels;
 mod viewer_overlays;
@@ -253,7 +252,6 @@ fn profile_refusal(
 ) -> Option<String> {
     if args.first().is_some_and(|a| {
         a == "--engine-job"
-            || a == "--studio3d-estimate-probe"
             || a == "--smoke"
             || a == "--gate-p1-smoke"
     }) {
@@ -499,28 +497,24 @@ fn main() -> Result<()> {
             mode => stage_capture::run(PathBuf::from(out), mode == Some("stills"), false),
         };
     }
-    if args.first().is_some_and(|a| a == "--cold-playback-bench") {
-        return pro_media::cold_playback_bench();
-    }
     let headless = args
         .first()
         .is_some_and(|a| a == "--engine-job" || a == "--smoke" || a == "--gate-p1-smoke")
         || mcp_mode
-        || eval_host
-        || args.first().is_some_and(|a| a == "--studio3d-estimate-probe");
+        || eval_host;
     if !headless {
         platform::route_sigterm();
     } else if mcp_mode || eval_host {
         headless_input::route_signals();
     }
-    if args.first().is_some_and(|a| a == "--studio3d-estimate-probe") {
-        return studio_estimate_probe::run(&args[1..]);
-    }
     if args.first().is_some_and(|a| a == "--engine-job") {
         return pm_engine_service::jobs::run_child();
     }
     if args.first().is_some_and(|a| a == "--smoke") {
+        #[cfg(debug_assertions)]
         return pm_shell::smoke();
+        #[cfg(not(debug_assertions))]
+        anyhow::bail!("--smoke needs a development build");
     }
     if args.first().is_some_and(|a| a == "--gate-p1-smoke") {
         let manifest = args
@@ -857,31 +851,10 @@ fn main() -> Result<()> {
                 entry::register(&entity, window.window_handle(), cx);
                 providers::init(profile.clone(), cx);
                 agent_clients::init(profile.clone(), cx);
-                if let Some(ns) = platform::ns_window(window) {
+                if let Some(ns) = pm_shell::appkit::ns_window(window) {
                     updates::after_launch(profile.clone(), ns, cx);
                 }
                 perf_gate::install(&entity, cx);
-                if let Some(section) = std::env::var_os("PM_NATIVE_OPEN_SETTINGS")
-                    .and_then(|v| v.into_string().ok())
-                    .filter(|v| !v.is_empty())
-                {
-                    let weak = entity.downgrade();
-                    let handle = window.window_handle();
-                    cx.spawn(async move |cx| {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(1200))
-                            .await;
-                        let _ = handle.update(cx, |_, window, cx| {
-                            if let Some(c) = weak.upgrade() {
-                                c.update(cx, |v, cx| {
-                                    v.builtins.settings_page = Some(section);
-                                    v.show_builtin("settings", window, cx);
-                                });
-                            }
-                        });
-                    })
-                    .detach();
-                }
                 Rc::new(session::Bridge(entity))
             }
         }),

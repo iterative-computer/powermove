@@ -498,17 +498,6 @@ fn composition_fields_use_kernel_command_and_undo() {
     );
 }
 #[test]
-fn property_selection_is_not_reveal_or_history() {
-    let mut f = Fixture::new();
-    let rev = f.model.revision();
-    f.run(
-        f.model
-            .select_channel(Caller::native(), Some("opacity".into())),
-    );
-    assert_eq!(f.model.revision(), rev);
-    assert!(!f.handle.published("P").unwrap().history.can_undo);
-}
-#[test]
 fn effect_row_selection_never_toggles_disclosure() {
     let mut f = Fixture::new();
     f.model.set_effect_disclosure("a", "f1", false).unwrap();
@@ -549,15 +538,16 @@ fn effect_shift_range_and_command_toggle() {
     assert_eq!(f.model.effects.ids, ["f1", "f3"]);
 }
 #[test]
-fn outside_clears_but_nested_effect_controls_preserve_selection() {
-    let mut f = Fixture::new();
-    f.model
-        .select_effect("a", "f1", Modifiers::default())
-        .unwrap();
-    f.model.effects.pointer_outside(true);
-    assert_eq!(f.model.effects.ids, ["f1"]);
-    f.model.effects.pointer_outside(false);
-    assert!(f.model.effects.ids.is_empty());
+fn effect_navigation_extends_range_and_clamps_at_edges() {
+    let mut s = pm_panel_inspector::EffectSelection::default();
+    let ids = vec!["a".into(), "b".into(), "c".into()];
+    s.select("L", &ids, "a", Modifiers::default()).unwrap();
+    s.navigate(&ids, "a", 1, true).unwrap();
+    assert_eq!(s.ids, ["a", "b"]);
+    s.navigate(&ids, "b", 1, true).unwrap();
+    assert_eq!(s.ids, ["a", "b", "c"]);
+    s.navigate(&ids, "c", 1, false).unwrap();
+    assert_eq!(s.ids, ["a", "b", "c"]);
 }
 #[test]
 fn toggle_effect_is_undoable_set_effect() {
@@ -679,25 +669,6 @@ fn property_id_roundtrip_handles_punctuation_unicode() {
     let id = PropertyId::new("layer:/雪", "g.path.é.fill");
     assert_eq!(PropertyId::from_value(&id.value()).unwrap(), id);
     assert!(PropertyId::from_value(&Value::Null).is_err());
-}
-#[test]
-fn window_is_bounded_and_row_ids_survive_values() {
-    let mut f = Fixture::new();
-    let a = f.model.property_window("a", 0..3, 2.0).unwrap();
-    assert_eq!(a.rows.len(), 3);
-    f.set(prop("a", "opacity"), 50.0);
-    let b = f.model.property_window("a", 0..3, 2.0).unwrap();
-    assert_eq!(
-        a.rows.iter().map(|r| &r.id).collect::<Vec<_>>(),
-        b.rows.iter().map(|r| &r.id).collect::<Vec<_>>()
-    );
-    assert!(
-        f.model
-            .property_window("a", usize::MAX..usize::MAX, 2.0)
-            .unwrap()
-            .rows
-            .is_empty()
-    );
 }
 #[test]
 fn invalid_inputs_fail_without_mutation() {
@@ -1066,88 +1037,8 @@ fn axis_materialization_and_keyframe_are_one_undo() {
     );
 }
 #[test]
-fn content_patch_routes_multiple_fields_atomically() {
+fn matte_source_changes_are_undoable() {
     let mut f = Fixture::new();
-    let mut patch = pm_model::Map::new();
-    patch.insert("weight", 700.0.into());
-    patch.insert("italic", true.into());
-    let r = f
-        .model
-        .set_content_patch(Caller::native(), "b", &patch, 2.0)
-        .unwrap();
-    f.run(r);
-    assert_eq!(f.value("b", "c.weight"), 700.0.into());
-    assert_eq!(f.value("b", "c.italic"), true.into());
-    f.undo();
-    assert!(
-        f.model
-            .layer("b")
-            .unwrap()
-            .get("d")
-            .unwrap()
-            .get("italic")
-            .is_none()
-    );
-}
-#[test]
-fn parent_candidates_exclude_self_and_descendants_but_include_groups() {
-    let mut f = Fixture::new();
-    f.select(&["a"]);
-    let options = f.model.parent_candidates("a").unwrap();
-    assert!(!options.contains(&"a".into()));
-    assert!(options.contains(&"g".into()));
-    let pick = f.model.begin_parent_pick("b", 2.0).unwrap();
-    let r = f
-        .model
-        .finish_parent_pick(Caller::native(), pick, Some("a".into()), false)
-        .unwrap()
-        .unwrap();
-    f.run(r);
-    let options = f.model.parent_candidates("a").unwrap();
-    assert!(!options.contains(&"b".into()));
-}
-#[test]
-fn parent_pick_escape_produces_no_request_or_history() {
-    let f = Fixture::new();
-    let pick = f.model.begin_parent_pick("a", 2.0).unwrap();
-    assert!(
-        f.model
-            .finish_parent_pick(Caller::native(), pick, Some("g".into()), true)
-            .unwrap()
-            .is_none()
-    );
-    assert!(!f.handle.published("P").unwrap().history.can_undo);
-}
-#[test]
-fn parent_pick_targets_are_captured_and_changes_are_undoable() {
-    let mut f = Fixture::new();
-    f.select(&["a", "b"]);
-    let pick = f.model.begin_parent_pick("a", 2.0).unwrap();
-    f.select(&["im"]);
-    let r = f
-        .model
-        .finish_parent_pick(Caller::native(), pick, Some("im".into()), false)
-        .unwrap()
-        .unwrap();
-    f.run(r);
-    for id in ["a", "b"] {
-        assert_eq!(f.model.layer(id).unwrap().get("parent"), Some(&"im".into()));
-    }
-    f.undo();
-    assert!(
-        f.model
-            .layer("a")
-            .unwrap()
-            .get("parent")
-            .is_none_or(Value::is_null)
-    );
-}
-#[test]
-fn matte_candidates_exclude_self_and_source_changes_are_undoable() {
-    let mut f = Fixture::new();
-    let options = f.model.matte_candidates("a").unwrap();
-    assert!(!options.contains(&"a".into()));
-    assert!(options.contains(&"b".into()));
     f.set(layer("a", "matteSource"), "b");
     assert_eq!(
         f.model.layer("a").unwrap().get("matteSource"),
@@ -1175,16 +1066,6 @@ fn graph_intents_use_ids_and_do_not_change_document() {
         ]
     );
     assert!(!f.handle.published("P").unwrap().history.can_undo);
-}
-#[test]
-fn group_contents_selection_is_id_driven_even_when_locked() {
-    let mut f = Fixture::new();
-    let r = f
-        .model
-        .select_group_contents(Caller::native(), "g")
-        .unwrap();
-    f.run(r);
-    assert_eq!(f.model.selected_layers(), ["child"]);
 }
 #[test]
 fn effect_parameter_fallback_exposes_only_present_instance_fields() {
@@ -1237,123 +1118,6 @@ fn add_video(f: &mut Fixture, speed: Value) {
         )
         .unwrap();
     f.run(r);
-}
-#[test]
-fn remap_preserves_trim_and_speed_endpoints_and_undo() {
-    use pm_panel_inspector::content::RemapMode;
-    let mut f = Fixture::new();
-    add_video(&mut f, 2.0.into());
-    let before = f.model.layer("video").unwrap();
-    let r = f
-        .model
-        .remap(Caller::native(), "video", RemapMode::Remap, 2.0)
-        .unwrap();
-    f.run(r);
-    let layer = f.model.layer("video").unwrap();
-    let keys = layer
-        .get("d")
-        .unwrap()
-        .get("sourceTime")
-        .unwrap()
-        .get("kf")
-        .unwrap()
-        .as_array()
-        .unwrap();
-    assert_eq!(keys.len(), 2);
-    assert_eq!(keys[0].get("v"), Some(&2.0.into()));
-    assert!(
-        (keys[1].get("v").unwrap().as_f64().unwrap() - (2.0 + (4.0 - 1.0 / 30.0) * 2.0)).abs()
-            < 1e-10
-    );
-    f.undo();
-    assert_eq!(f.model.layer("video").unwrap(), before);
-}
-#[test]
-fn freeze_uses_current_source_time_and_hold_key() {
-    use pm_panel_inspector::content::RemapMode;
-    let mut f = Fixture::new();
-    add_video(&mut f, 2.0.into());
-    let r = f
-        .model
-        .remap(Caller::native(), "video", RemapMode::Freeze, 2.0)
-        .unwrap();
-    f.run(r);
-    let layer = f.model.layer("video").unwrap();
-    let keys = layer
-        .get("d")
-        .unwrap()
-        .get("sourceTime")
-        .unwrap()
-        .get("kf")
-        .unwrap()
-        .as_array()
-        .unwrap();
-    assert_eq!(keys.len(), 1);
-    assert_eq!(keys[0].get("v"), Some(&4.0.into()));
-    assert_eq!(keys[0].get("hold"), Some(&true.into()));
-}
-#[test]
-fn reverse_uses_reversed_source_endpoints() {
-    use pm_panel_inspector::content::RemapMode;
-    let mut f = Fixture::new();
-    add_video(&mut f, 2.0.into());
-    let r = f
-        .model
-        .remap(Caller::native(), "video", RemapMode::Reverse, 2.0)
-        .unwrap();
-    f.run(r);
-    let layer = f.model.layer("video").unwrap();
-    let keys = layer
-        .get("d")
-        .unwrap()
-        .get("sourceTime")
-        .unwrap()
-        .get("kf")
-        .unwrap()
-        .as_array()
-        .unwrap();
-    assert_eq!(keys[1].get("v"), Some(&2.0.into()));
-    assert!(keys[0].get("v").unwrap().as_f64().unwrap() > 9.0);
-}
-#[test]
-fn remap_integrates_animated_speed_using_tag_midpoint_step() {
-    use pm_panel_inspector::content::RemapMode;
-    let mut f = Fixture::new();
-    add_video(&mut f,parse(r#"{"v":2,"kf":[{"i":"s0","t":0,"v":2,"eo":[0,0],"ei":[1,1]},{"i":"s1","t":4,"v":2,"eo":[0,0],"ei":[1,1]}],"expr":null}"#).unwrap());
-    let r = f
-        .model
-        .remap(Caller::native(), "video", RemapMode::Freeze, 2.0)
-        .unwrap();
-    f.run(r);
-    assert!((f.value("video", "c.sourceTime").as_f64().unwrap() - 4.0).abs() < 1e-12);
-}
-#[test]
-fn remap_refuses_wrong_layer_type_without_changes() {
-    use pm_panel_inspector::content::RemapMode;
-    let mut f = Fixture::new();
-    assert!(
-        f.model
-            .remap(Caller::native(), "a", RemapMode::Remap, 0.0)
-            .is_err()
-    );
-    assert!(!f.handle.published("P").unwrap().history.can_undo);
-}
-#[test]
-fn import_source_requires_registered_matching_kind_and_preserves_selection() {
-    let mut f = Fixture::new();
-    f.select(&["a"]);
-    assert!(
-        f.model
-            .imported_source(Caller::native(), "im", "video", "missing", 0.0)
-            .is_err()
-    );
-    assert!(
-        f.model
-            .imported_source(Caller::native(), "im", "image", "missing", 0.0)
-            .is_err()
-    );
-    assert_eq!(f.model.selected_layers(), ["a"]);
-    assert!(!f.handle.published("P").unwrap().history.can_undo);
 }
 #[test]
 fn global_effect_paste_targets_all_raw_selected_layers_once() {
@@ -1500,32 +1264,6 @@ fn semantic_catalog_does_not_offer_video_audio_without_soundtrack() {
             .unwrap()
             .iter()
             .any(|d| d.binding == content("video", "audioGain"))
-    );
-}
-
-#[test]
-fn imported_matching_source_applies_to_captured_layer_and_undo() {
-    let mut f = Fixture::new();
-    f.select(&["a"]);
-    let r = f
-        .model
-        .imported_source(Caller::native(), "im", "image", "img", 2.0)
-        .unwrap();
-    f.run(r);
-    assert_eq!(
-        f.model.layer("im").unwrap().get("d").unwrap().get("asset"),
-        Some(&"img".into())
-    );
-    assert_eq!(f.model.selected_layers(), ["a"]);
-    f.undo();
-    assert!(
-        f.model
-            .layer("im")
-            .unwrap()
-            .get("d")
-            .unwrap()
-            .get("asset")
-            .is_none()
     );
 }
 

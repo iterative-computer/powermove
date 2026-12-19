@@ -312,18 +312,6 @@ pub fn msl_stage(
     })
 }
 
-/// The module for one stage of a legacy program: ANGLE's calls through
-/// passthrough MSL where the device takes it, else wgpu's translation.
-pub fn stage_module(
-    device: &wgpu::Device,
-    label: &str,
-    module: naga::Module,
-    stage: naga::ShaderStage,
-    entries: &[Entry],
-) -> Result<Stage, pm_glsl::Failure> {
-    stage_module_with_trust(device, label, module, stage, entries, false)
-}
-
 pub fn stage_module_with_trust(
     device: &wgpu::Device,
     label: &str,

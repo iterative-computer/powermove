@@ -586,10 +586,6 @@ impl MeasureMemo {
         });
         self.bytes += bytes;
     }
-
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
 }
 
 fn measure_uncached(

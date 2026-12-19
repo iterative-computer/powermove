@@ -507,7 +507,7 @@ impl RtGeometryStream {
                         let local = mesh.triangle_materials[face_index] as usize;
                         palette.map_or(local, |p| p[local]) as f32
                     };
-                    let (p, tri) = pack_triangle(mesh, extra, face_index, t, mat_id);
+                    let (p, tri) = pack_triangle(mesh, extra, t, mat_id);
                     if has_extra_colors
                         && !has_vertex_alpha
                         && (((tri.n[0][3].to_bits() & tri.n[1][3].to_bits() & tri.n[2][3].to_bits()) >> 24) < 255)
@@ -850,7 +850,6 @@ pub fn validate_mesh(mesh: &Mesh, extra: Option<&VertexAttributes>) -> Result<()
 fn pack_triangle(
     mesh: &Mesh,
     extra: Option<&VertexAttributes>,
-    face_index: usize,
     t: [u32; 3],
     material_id: f32,
 ) -> ([Vec3; 3], GpuTri) {
@@ -890,7 +889,6 @@ fn pack_triangle(
         uv2_secondary: [secondary[2][0], secondary[2][1], 0., 0.],
         tangent_secondary: crate::packing::tangent(p, secondary),
     };
-    let _ = face_index;
     (p, tri)
 }
 
@@ -935,7 +933,7 @@ fn build(mesh: Arc<Mesh>, attributes: Option<Arc<VertexAttributes>>, build_bvh: 
             .get(face_index)
             .copied()
             .unwrap_or(0) as f32;
-        let (p, tri) = pack_triangle(&mesh, extra, face_index, t, local_mat);
+        let (p, tri) = pack_triangle(&mesh, extra, t, local_mat);
         for v in p {
             lo = lo.min(v);
             hi = hi.max(v);

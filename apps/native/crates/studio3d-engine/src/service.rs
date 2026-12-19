@@ -27,6 +27,19 @@ fn interactive_size(width: u32, height: u32, dense: bool, reconstruct: bool) -> 
 /// Playback trades resolution and path count for pace from this size up.
 const DENSE_TRIANGLES: usize = 250_000;
 
+/// A focus blur wider than this many pixels needs the native denoiser.
+const SHALLOW_BLUR_PX: f32 = 2.;
+
+/// The next frame of the same shot, at most an eighth of a second on.
+fn next_video_frame(prev: &SceneRequest, next: &SceneRequest) -> bool {
+    prev.composition == next.composition
+        && prev.revision == next.revision
+        && prev.width == next.width
+        && prev.height == next.height
+        && (1..=(pm_protocol::common::TICKS_PER_SECOND / 8))
+            .contains(&next.ticks.saturating_sub(prev.ticks))
+}
+
 #[derive(Clone)]
 struct GeometryIdentity {
     extracted: std::sync::Arc<Extracted>,
@@ -152,7 +165,7 @@ pub struct RenderedScene {
 }
 
 #[derive(Clone, Copy)]
-struct PreviewCamera {
+struct ShotCamera {
     illumination: motion::Illumination,
     non_camera_start: usize,
     eye: crate::math::Vec3,
@@ -179,7 +192,7 @@ fn starts_playback(prev_tier: Option<Tier>, prev: Option<&SceneRequest>, next: &
         || prev.is_none_or(|p| p.composition != next.composition || p.revision != next.revision)
 }
 
-impl PreviewCamera {
+impl ShotCamera {
     fn same_scene(self, last: Self, old: &[u8], key: &[u8]) -> bool {
         match (old.get(last.non_camera_start..), key.get(self.non_camera_start..)) {
             (Some(a), Some(b)) => a == b,
@@ -200,10 +213,15 @@ impl PreviewCamera {
             && self.same_scene(last, old, key)
     }
 
+    /// The furthest anything may move in one frame and still be motion.
+    fn step_limit(&self, prev: &Self) -> f32 {
+        self.radius.min(prev.radius) * 0.4
+    }
+
     // A nearby timeline tick can still be a hard cut. Keep the export
     // motion limits and reject large changes in projected field of view.
     fn follows(self, prev: Self) -> bool {
-        (self.eye - prev.eye).length() <= self.radius.min(prev.radius) * 0.4
+        (self.eye - prev.eye).length() <= self.step_limit(&prev)
             && self.forward.dot(prev.forward) >= 0.94
             && self.up.dot(prev.up) >= 0.94
             && focus_follows(self.focus_blur_px, prev.focus_blur_px)
@@ -212,11 +230,9 @@ impl PreviewCamera {
     }
 }
 
-struct HeldFrame {
-    // A hold may cross tiers without advancing the renderer's history.
-    // Track the last served tick separately so a stationary Live request
-    // can resume accumulation after a scrub.
-    last_served_ticks: i64,
+/// What a picture was asked for, apart from its tick and scene content.
+#[derive(Clone, Debug, PartialEq)]
+struct HeldView {
     composition: String,
     revision: u64,
     width: u32,
@@ -224,36 +240,27 @@ struct HeldFrame {
     flip_y: bool,
     combined: bool,
     interactive_preview: bool,
-    tier: Tier,
+    /// As authored, before a scene's own minimum is applied.
     quality: Option<crate::extract::FinalQuality>,
+}
+
+struct HeldFrame {
+    // A hold may cross tiers without advancing the renderer's history.
+    // Track the last served tick separately so a stationary Live request
+    // can resume accumulation after a scrub.
+    last_served_ticks: i64,
+    view: HeldView,
+    tier: Tier,
     key: Vec<u8>,
     layers: Vec<LayerTexture>,
     samples: u32,
     export_path: Option<Path>,
-    preview_camera: Option<PreviewCamera>,
+    preview_camera: Option<ShotCamera>,
 }
 
 impl HeldFrame {
-    fn try_reuse(
-        &mut self,
-        request: &SceneRequest,
-        tier: Tier,
-        flip_y: bool,
-        combined: bool,
-        interactive_preview: bool,
-        quality: Option<crate::extract::FinalQuality>,
-        key: &[u8],
-    ) -> bool {
-        if self.composition != request.composition
-            || self.revision != request.revision
-            || self.width != request.width
-            || self.height != request.height
-            || self.flip_y != flip_y
-            || self.combined != combined
-            || self.interactive_preview != interactive_preview
-            || self.quality != quality
-            || self.key.as_slice() != key
-        {
+    fn try_reuse(&mut self, ticks: i64, tier: Tier, view: &HeldView, key: &[u8]) -> bool {
+        if self.view != *view || self.key != key {
             return false;
         }
         let reuse = match tier {
@@ -261,14 +268,14 @@ impl HeldFrame {
                 self.tier == Tier::QualityPlayback || matches!(self.tier, Tier::Final { .. })
             }
             Tier::QualityLive => {
-                self.last_served_ticks != request.ticks
+                self.last_served_ticks != ticks
                     && (self.tier == Tier::QualityPlayback
                         || matches!(self.tier, Tier::Final { .. }))
             }
             _ => false,
         };
         if reuse {
-            self.last_served_ticks = request.ticks;
+            self.last_served_ticks = ticks;
         }
         reuse
     }
@@ -280,8 +287,9 @@ enum PrepareOutcome {
 }
 
 struct PreparedScene {
+    view: HeldView,
     preview_shading_cut: bool,
-    preview_camera: PreviewCamera,
+    preview_camera: ShotCamera,
     quality: Option<crate::extract::FinalQuality>,
     live_quality: Option<crate::extract::FinalQuality>,
     denoise: Denoise,
@@ -336,7 +344,7 @@ pub struct StudioService {
     fast: Option<Box<dyn FastRenderer>>,
     previous: Option<(SceneRequest, Vec<u8>)>,
     previous_tier: Option<Tier>,
-    last_preview_camera: Option<PreviewCamera>,
+    last_preview_camera: Option<ShotCamera>,
     last_trace_size: Option<(u32, u32)>,
     held_frame: Option<HeldFrame>,
     geometry_identity: Option<GeometryIdentity>,
@@ -526,7 +534,7 @@ impl StudioService {
             && source.is_cancellable_preview()
             && source.preview_cancelled(&request)
         {
-            return Err("Studio refinement superseded".into());
+            return Err(pm_studio::SUPERSEDED.into());
         }
         let mut quality = if matches!(tier, Tier::Final { .. }) {
             source
@@ -727,14 +735,24 @@ impl StudioService {
         let separate_backdrop = failures.is_empty() && combined_layers.is_some_and(|layers| {
             can_group_geometry(layers, &outputs, extracted.layers.len())
         });
-        if let Some(flip_y) = hold_flip_y
+        let view = HeldView {
+            composition: request.composition.clone(),
+            revision: request.revision,
+            width: request.width,
+            height: request.height,
+            flip_y: hold_flip_y.unwrap_or(false),
+            combined: combined_all,
+            interactive_preview,
+            quality: effective_quality,
+        };
+        if hold_flip_y.is_some()
             && failures.is_empty()
             && !geometry_changed
             && !textures_changed
             && let Some(r) = self.renderer.as_ref()
             && let Some(held) = self.held_frame.as_mut()
             && has_separate_backdrop(&held.layers) == separate_backdrop
-            && held.try_reuse(&request, tier, flip_y, combined_all, interactive_preview, effective_quality, &key)
+            && held.try_reuse(request.ticks, tier, &view, &key)
         {
             let layers = held.layers.clone();
             let samples = held.samples;
@@ -781,7 +799,7 @@ impl StudioService {
             || !matches!(self.previous_tier, Some(Tier::QualityRefine { .. }))
             || !matches!(tier, Tier::QualityRefine { .. });
         let features = Features::inspect(&input.scene, &extracted.prepared);
-        let heavy_scene = features.many_lights || extracted.triangle_count >= DENSE_TRIANGLES;
+        let heavy = features.many_lights || extracted.triangle_count >= DENSE_TRIANGLES;
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         if instant_cycles && !combined_all && outputs.len() != 1 {
             // A video frame can also hand over its background separately,
@@ -789,7 +807,7 @@ impl StudioService {
             // models. Cities keep the several times faster temporal path.
             instant_cycles = source.is_video_sequence()
                 && failures.is_empty()
-                && !heavy_scene
+                && !heavy
                 && owns_only_background(&outputs, extracted.layers.len())
                 && (separate_backdrop || outputs.len() == 2);
         }
@@ -812,36 +830,30 @@ impl StudioService {
         {
             instant_export &= path != Path::Adaptive;
         }
-        let _ = path;
-        let shallow_dof = {
-            let c = input.scene.camera;
-            let radius = c.aperture_radius(input.scene.meters_per_unit);
-            if radius > 0. && input.view.orthographic_span.is_none() {
-                let f_cam = input.view.basis.map_or_else(|| c.basis().0, |b| b[0]);
-                let focus = c.focus.map_or_else(
-                    || (c.target - c.position).length(),
-                    |p| (p - c.position).dot(f_cam),
-                );
-                let tan_half_fov = (0.5 * c.fov.to_radians()).tan();
-                let blur_px = radius * request.height as f32 * input.view.iris[3].max(1.)
-                    / (2. * tan_half_fov * focus.max(1e-6));
-                blur_px > 2.0
-            } else {
-                false
-            }
+        let c = input.scene.camera;
+        let (f_cam, right_cam, up_cam) = input
+            .view
+            .basis
+            .map_or_else(|| c.basis(), |b| (b[0], b[1], b[2]));
+        let radius = c.aperture_radius(input.scene.meters_per_unit);
+        let focus = c.focus.map_or_else(
+            || (c.target - c.position).length(),
+            |p| (p - c.position).dot(f_cam),
+        );
+        let tan_half_fov = (0.5 * c.fov.to_radians()).tan();
+        let focus_blur_px = if radius > 0. && input.view.orthographic_span.is_none() {
+            radius * request.height as f32 * input.view.iris[3].max(1.)
+                / (2. * tan_half_fov * focus.max(1e-6))
+        } else {
+            0.
         };
         let heavy_temporal_candidate = instant_export
-            && heavy_scene
-            && !shallow_dof
+            && heavy
+            && focus_blur_px <= SHALLOW_BLUR_PX
             && combined_all
             && outputs.len() > 1
             && quality.is_some_and(|q| !q.unhurried())
-            && !features.transmission
-            && !features.detailed
-            && !features.volume
-            && !features.subsurface
-            && !features.fiber
-            && !features.dispersion
+            && features.motion_safe()
             && self.last_instant_export.is_some();
         let (mut width, mut height) = match tier {
             Tier::QualityLive | Tier::QualityPlayback if input.view.orthographic_span.is_none() => {
@@ -1038,7 +1050,7 @@ impl StudioService {
                 // so warm_grid, paused heavy preview, orbit and playback share one
                 // compiled RT pipeline with zero redundant recompile stall on open.
                 let skip_caustics = matches!(tier, Tier::QualityLive | Tier::QualityPlayback)
-                    || (interactive_preview && heavy_scene);
+                    || (interactive_preview && heavy);
                 r.caustics_enabled = !skip_caustics && effective_quality.is_none_or(|q| q.caustics);
                 r.set_instanced_scene_streamed(
                     &input.scene,
@@ -1102,23 +1114,6 @@ impl StudioService {
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
             eprintln!("STUDIO_PREPARE_TIMING ticks={} geometry_ms={geometry_ms:.3} scene_compile_ms={compile_ms:.3} resource_upload_ms={:.3} texture_upload_ms={texture_ms:.3} positions={} triangles={} geometry_changed={geometry_changed} textures_changed={textures_changed}", request.ticks, upload_start.elapsed().as_secs_f64()*1000., extracted.position_count, extracted.triangle_count);
         }
-        let c = input.scene.camera;
-        let (f_cam, right_cam, up_cam) = input
-            .view
-            .basis
-            .map_or_else(|| c.basis(), |b| (b[0], b[1], b[2]));
-        let radius = c.aperture_radius(input.scene.meters_per_unit);
-        let focus = c.focus.map_or_else(
-            || (c.target - c.position).length(),
-            |p| (p - c.position).dot(f_cam),
-        );
-        let tan_half_fov = (0.5 * c.fov.to_radians()).tan();
-        let focus_blur_px = if radius > 0. && input.view.orthographic_span.is_none() {
-            radius * request.height as f32 * input.view.iris[3].max(1.)
-                / (2. * tan_half_fov * focus.max(1e-6))
-        } else {
-            0.
-        };
         if reset {
             r.set_camera(&input.scene);
             // Ordinary native layers leave uncovered/alpha-tested samples for
@@ -1155,18 +1150,20 @@ impl StudioService {
                 r.set_clip_planes(Some(near), Some(far));
             }
         }
+        let camera = ShotCamera {
+            illumination: motion::Illumination::from_input(&input, extracted.environment_generation),
+            non_camera_start: stable.start,
+            eye: c.position,
+            forward: f_cam,
+            up: up_cam,
+            radius: scene_bound,
+            tan_half_fov,
+            focus_blur_px,
+        };
         Ok(PrepareOutcome::Ready(Box::new(PreparedScene {
+            view,
             preview_shading_cut: preview_shading_cut || coverage_changed || edited_at_playhead,
-            preview_camera: PreviewCamera {
-                illumination: motion::Illumination::from_input(&input, extracted.environment_generation),
-                non_camera_start: stable.start,
-                eye: c.position,
-                forward: f_cam,
-                up: up_cam,
-                radius: scene_bound,
-                tan_half_fov,
-                focus_blur_px,
-            },
+            preview_camera: camera,
             quality,
             live_quality,
             denoise,
@@ -1177,26 +1174,17 @@ impl StudioService {
             width,
             height,
             features,
-            heavy: features.many_lights || extracted.triangle_count >= DENSE_TRIANGLES,
+            heavy,
             export: match (quality, tier) {
                 (Some(q), Tier::Final { samples, .. }) if instant_export || instant_cycles => {
                     Some(motion::Export {
                         motion: motion::Motion {
                             stable,
+                            camera,
                             lights: extracted.prepared.lights.clone(),
-                            illumination: motion::Illumination::from_input(
-                                &input,
-                                extracted.environment_generation,
-                            ),
                             materials: extracted.prepared.materials.clone(),
                             exposure: input.scene.exposure,
-                            eye: c.position,
-                            forward: f_cam,
-                            up: up_cam,
-                            radius: scene_bound,
                             focus: (c.f_stop > 0.).then_some(focus),
-                            focus_blur_px,
-                            tan_half_fov,
                             transforms: extracted
                                 .prepared
                                 .instancing
@@ -1276,6 +1264,7 @@ impl StudioService {
         let prior_preview = self.last_preview_camera.take();
         let prior_trace_size = self.last_trace_size.take();
         let PreparedScene {
+            view,
             preview_shading_cut,
             preview_camera,
             quality,
@@ -1307,7 +1296,7 @@ impl StudioService {
         let cancel_non_live = cancellable_preview && !live;
         let preview_final = interactive_preview && !live;
         if cancel_non_live && source.preview_cancelled(&request) {
-            return Err("Studio refinement superseded".into());
+            return Err(pm_studio::SUPERSEDED.into());
         }
         r.lean_paths = false;
         r.preserve_highlights = tier != Tier::QualityPlayback;
@@ -1330,7 +1319,7 @@ impl StudioService {
                             != bytemuck::cast_slice::<_, u8>(&next.motion.lights)
                         || bytemuck::cast_slice::<_, u8>(&old.motion.materials)
                             != bytemuck::cast_slice::<_, u8>(&next.motion.materials)
-                        || old.motion.illumination.changed(next.motion.illumination));
+                        || old.motion.camera.illumination != next.motion.camera.illumination);
                 // Freeze the last resolved frame on a hold, including the first
                 // frame after motion. Advancing jitter or switching denoisers
                 // here would make an otherwise stationary image shimmer.
@@ -1345,15 +1334,8 @@ impl StudioService {
                     let export_path = Some(if old.temporal { Path::Temporal } else { Path::Native });
                     self.held_frame = Some(HeldFrame {
                         last_served_ticks: request.ticks,
-                        composition: request.composition.clone(),
-                        revision: request.revision,
-                        width: request.width,
-                        height: request.height,
-                        flip_y,
-                        combined: combined_all,
-                        interactive_preview,
+                        view,
                         tier,
-                        quality,
                         key: key.clone(),
                         layers: layers.clone(),
                         samples: *samples,
@@ -1387,14 +1369,7 @@ impl StudioService {
             && !high_sample_custom
             && (source.is_video_sequence()
                 || (self.previous_tier == Some(tier)
-                    && self.previous.as_ref().is_some_and(|(prev, _)| {
-                        prev.composition == request.composition
-                            && prev.revision == request.revision
-                            && prev.width == request.width
-                            && prev.height == request.height
-                            && (1..=(pm_protocol::common::TICKS_PER_SECOND / 8))
-                                .contains(&request.ticks.saturating_sub(prev.ticks))
-                    })));
+                    && self.previous.as_ref().is_some_and(|(prev, _)| next_video_frame(prev, &request))));
         // Lamps or objects that move retrace the caustic map on every frame of an
         // export. History averages an eighth of the photons to the same picture.
         // A map that can be kept is refined to the full count once.
@@ -1414,16 +1389,11 @@ impl StudioService {
         // native Metal GPU OIDN for clean bokeh and zero pinhole-guide artifacts.
         let heavy_temporal = (moving || (sequence_export && prior_was_temporal))
             && heavy
-            && preview_camera.focus_blur_px <= 2.0
+            && preview_camera.focus_blur_px <= SHALLOW_BLUR_PX
             && combined_all
             && outputs.len() > 1
             && quality.is_some_and(|q| !q.unhurried())
-            && !features.transmission
-            && !features.detailed
-            && !features.volume
-            && !features.subsurface
-            && !features.fiber
-            && !features.dispersion;
+            && features.motion_safe();
         // Video exports that can denoise natively keep full resolution and
         // stabilise consecutive frames with reprojected history instead
         // (oidn-temporal.wgsl): sharper than a 2/3-resolution reconstruction
@@ -1451,6 +1421,7 @@ impl StudioService {
         if matches!(tier, Tier::Final { .. }) {
             timings.export_path = Some(Path::Adaptive);
         }
+        #[cfg_attr(not(all(feature = "oidn", target_os = "macos")), allow(unused_mut))]
         let mut oidn_adaptive_fallback = false;
         #[cfg(all(feature = "oidn", target_os = "macos"))]
         if instant_cycles && !temporal_motion {
@@ -1553,14 +1524,7 @@ impl StudioService {
             r.set_time_seed(salt);
             // Consecutive video frames reuse the previous frame's denoised
             // result where the same surface is visible, within its noise.
-            let follows = self.previous.as_ref().is_some_and(|(prev, _)| {
-                prev.composition == request.composition
-                    && prev.revision == request.revision
-                    && prev.width == request.width
-                    && prev.height == request.height
-                    && (1..=(pm_protocol::common::TICKS_PER_SECOND / 8))
-                        .contains(&request.ticks.saturating_sub(prev.ticks))
-            });
+            let follows = self.previous.as_ref().is_some_and(|(prev, _)| next_video_frame(prev, &request));
             r.export_temporal = sequence_export
                 && !adaptive_still
                 && std::env::var_os("STUDIO_NO_EXPORT_TEMPORAL").is_none();
@@ -1616,15 +1580,8 @@ impl StudioService {
                         }
                         self.held_frame = Some(HeldFrame {
                             last_served_ticks: request.ticks,
-                            composition: request.composition.clone(),
-                            revision: request.revision,
-                            width: request.width,
-                            height: request.height,
-                            flip_y,
-                            combined: combined_all,
-                            interactive_preview,
+                            view,
                             tier,
-                            quality,
                             key,
                             layers: layers.clone(),
                             samples: samples_done,
@@ -1643,7 +1600,7 @@ impl StudioService {
                         failures,
                     });
                 }
-                Err(error) if error == "Studio refinement superseded" => {
+                Err(error) if error == pm_studio::SUPERSEDED => {
                     return Err(error);
                 }
                 Err(error) => {
@@ -1656,7 +1613,6 @@ impl StudioService {
                 }
             }
         }
-        let _ = oidn_adaptive_fallback;
         // Run the export shader, jitter and denoiser on the viewer's working
         // grid for all interactive perspective scenes so orbit and playback
         // never fall back to the slower legacy live path.
@@ -1841,7 +1797,7 @@ impl StudioService {
                             texture: source_tex,
                         });
                     }
-                    Err(error) if error == "Studio refinement superseded" => {
+                    Err(error) if error == pm_studio::SUPERSEDED => {
                         return Err(error);
                     }
                     Err(error) => {
@@ -1882,33 +1838,14 @@ impl StudioService {
                             let texture = if direct_ring {
                                 source_tex
                             } else {
-                                let texture = r.device().create_texture(&wgpu::TextureDescriptor {
-                                    label: Some("Studio instant MetalFX export layer"),
-                                    size: source_tex.size(),
-                                    mip_level_count: 1,
-                                    sample_count: 1,
-                                    dimension: wgpu::TextureDimension::D2,
-                                    format: source_tex.format(),
-                                    usage: wgpu::TextureUsages::TEXTURE_BINDING
-                                        | wgpu::TextureUsages::COPY_DST
-                                        | wgpu::TextureUsages::COPY_SRC,
-                                    view_formats: &[],
-                                });
-                                let mut encoder = r.device().create_command_encoder(&Default::default());
-                                encoder.copy_texture_to_texture(
-                                    source_tex.as_image_copy(),
-                                    texture.as_image_copy(),
-                                    source_tex.size(),
-                                );
-                                r.queue().submit([encoder.finish()]);
-                                texture
+                                own_copy(r, &source_tex)
                             };
                             layers.push(LayerTexture {
                                 layer: layer.clone(),
                                 texture,
                             });
                         }
-                        Err(error) if error == "Studio refinement superseded" => {
+                        Err(error) if error == pm_studio::SUPERSEDED => {
                             return Err(error);
                         }
                         Err(error) => {
@@ -1948,15 +1885,8 @@ impl StudioService {
                 {
                     self.held_frame = Some(HeldFrame {
                         last_served_ticks: request.ticks,
-                        composition: request.composition.clone(),
-                        revision: request.revision,
-                        width: request.width,
-                        height: request.height,
-                        flip_y,
-                        combined: combined_all,
-                        interactive_preview,
+                        view,
                         tier,
-                        quality: quality.or(live_quality),
                         key,
                         layers: layers.clone(),
                         samples: samples_done,
@@ -2054,11 +1984,11 @@ impl StudioService {
         else if r.live && metalfx { r.queue_live_trace(bounces,6)?; }
         else { r.trace(samples, bounces, reset, if r.live { 6 } else { 0 }); }
         if cancelled.get() || (cancel_non_live && source.preview_cancelled(&request)) {
-            return Err("Studio refinement superseded".into());
+            return Err(pm_studio::SUPERSEDED.into());
         }
         if refining && !source.refine_progress(&request, RefineProgress {
             samples_done: completed.get(), samples_target: samples, stage: RefineStage::Denoising,
-        }) { return Err("Studio refinement superseded".into()); }
+        }) { return Err(pm_studio::SUPERSEDED.into()); }
         r.set_output_mask(None, false);
         let passes = if r.live || denoise == Denoise::Guided {
             4
@@ -2071,7 +2001,7 @@ impl StudioService {
                 || matches!(tier, Tier::QualityRefine { .. });
             prepare_oidn(r, width, height, half_guides, &mut timings)?;
             if cancel_non_live && source.preview_cancelled(&request) {
-                return Err("Studio refinement superseded".into());
+                return Err(pm_studio::SUPERSEDED.into());
             }
         } else if !metalfx {
             r.prepare_frame(passes, None)?;
@@ -2152,26 +2082,7 @@ impl StudioService {
                         let texture = if outputs.len() <= 2 {
                             source
                         } else {
-                            let texture = r.device().create_texture(&wgpu::TextureDescriptor {
-                                label: Some("Studio native MetalFX layer"),
-                                size: source.size(),
-                                mip_level_count: 1,
-                                sample_count: 1,
-                                dimension: wgpu::TextureDimension::D2,
-                                format: source.format(),
-                                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                                    | wgpu::TextureUsages::COPY_DST
-                                    | wgpu::TextureUsages::COPY_SRC,
-                                view_formats: &[],
-                            });
-                            let mut encoder = r.device().create_command_encoder(&Default::default());
-                            encoder.copy_texture_to_texture(
-                                source.as_image_copy(),
-                                texture.as_image_copy(),
-                                source.size(),
-                            );
-                            r.queue().submit([encoder.finish()]);
-                            texture
+                            own_copy(r, &source)
                         };
                         layers.push(LayerTexture {
                             layer: layer.clone(),
@@ -2222,22 +2133,15 @@ impl StudioService {
         }
         if refining && !source.refine_progress(&request, RefineProgress {
             samples_done: completed.get(), samples_target: samples, stage: RefineStage::Complete,
-        }) { return Err("Studio refinement superseded".into()); }
+        }) { return Err(pm_studio::SUPERSEDED.into()); }
         timings.pipeline = r.timings;
         timings.total_ms = frame_start.elapsed().as_secs_f64() * 1000.;
         self.resource_start = resource_start;
         if failures.is_empty() && matches!(tier, Tier::Final { .. }) {
             self.held_frame = Some(HeldFrame {
                 last_served_ticks: request.ticks,
-                composition: request.composition.clone(),
-                revision: request.revision,
-                width: request.width,
-                height: request.height,
-                flip_y,
-                combined: combined_done,
-                interactive_preview,
+                view,
                 tier,
-                quality,
                 key: key.clone(),
                 layers: layers.clone(),
                 samples: r.samples,
@@ -2305,6 +2209,32 @@ impl StudioService {
             .map(Renderer::queue)
             .or_else(|| self.shared_device.as_ref().map(|(_, queue)| queue))
     }
+}
+
+/// The renderer reuses its output textures in turn, so a frame with many
+/// layers copies the ones it keeps.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+fn own_copy(r: &Renderer, source: &wgpu::Texture) -> wgpu::Texture {
+    let texture = r.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("Studio MetalFX layer"),
+        size: source.size(),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: source.format(),
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let mut encoder = r.device().create_command_encoder(&Default::default());
+    encoder.copy_texture_to_texture(
+        source.as_image_copy(),
+        texture.as_image_copy(),
+        source.size(),
+    );
+    r.queue().submit([encoder.finish()]);
+    texture
 }
 
 fn has_separate_backdrop(layers: &[LayerTexture]) -> bool {
@@ -2550,7 +2480,7 @@ mod tests {
 
     #[test]
     fn preview_camera_detects_cuts_and_lens_jumps() {
-        let base = PreviewCamera {
+        let base = ShotCamera {
             illumination: Default::default(),
             non_camera_start: 0,
             eye: v3(0., 0., 5.),
@@ -2560,33 +2490,33 @@ mod tests {
             tan_half_fov: (20f32.to_radians()).tan(),
             focus_blur_px: 0.,
         };
-        let smooth = PreviewCamera {
+        let smooth = ShotCamera {
             eye: v3(0.2, 0., 5.),
             ..base
         };
         assert!(smooth.follows(base));
-        let blurred = PreviewCamera { focus_blur_px: 12., ..base };
-        let pull = PreviewCamera { focus_blur_px: 12.2, ..base };
+        let blurred = ShotCamera { focus_blur_px: 12., ..base };
+        let pull = ShotCamera { focus_blur_px: 12.2, ..base };
         assert!(pull.follows(blurred));
         assert!(!blurred.follows(base));
         assert!(!base.follows(blurred));
-        let cut = PreviewCamera {
+        let cut = ShotCamera {
             eye: v3(3.0, 0., 5.),
             ..base
         };
         assert!(!cut.follows(base));
-        let zoom = PreviewCamera {
+        let zoom = ShotCamera {
             tan_half_fov: base.tan_half_fov * 1.4,
             ..base
         };
         assert!(!zoom.follows(base));
-        let flip = PreviewCamera {
+        let flip = ShotCamera {
             up: -Vec3::Y,
             ..base
         };
         assert!(!flip.follows(base));
         let slow = pm_protocol::common::TICKS_PER_SECOND / 4;
-        let small = PreviewCamera { eye: v3(0.01, 0., 5.), non_camera_start: 1, ..base };
+        let small = ShotCamera { eye: v3(0.01, 0., 5.), non_camera_start: 1, ..base };
         assert!(small.same_scene(base, &[1, 2], &[0, 1, 2]));
         assert!(!small.same_scene(base, &[1, 2], &[0, 1, 3]));
         assert!(!small.same_scene(small, &[], &[]));
@@ -2614,59 +2544,54 @@ mod tests {
             half_resolution_guides: true,
             custom: false,
         };
-        let req = SceneRequest {
+        let view = HeldView {
             composition: "office".into(),
             revision: 3,
-            ticks: 0,
             width: 714,
             height: 402,
-        };
-        let mut held = HeldFrame {
-            last_served_ticks: req.ticks,
-            composition: req.composition.clone(),
-            revision: req.revision,
-            width: req.width,
-            height: req.height,
             flip_y: true,
             combined: false,
             interactive_preview: false,
-            tier: Tier::QualityPlayback,
             quality: Some(q),
+        };
+        let mut held = HeldFrame {
+            last_served_ticks: 0,
+            view: view.clone(),
+            tier: Tier::QualityPlayback,
             key: vec![1, 2, 3, 4],
             layers: vec![],
             samples: 2,
             export_path: Some(Path::Temporal),
             preview_camera: None,
         };
-        let next_tick = SceneRequest { ticks: 23_520_000, ..req.clone() };
-        assert!(held.try_reuse(&next_tick, Tier::QualityPlayback, true, false, false, Some(q), &[1, 2, 3, 4]));
-        // Interactive preview mode change (Auto <-> Full Quality) invalidates immediately.
-        assert!(!held.try_reuse(&next_tick, Tier::QualityPlayback, true, false, true, Some(q), &[1, 2, 3, 4]));
-        // Combined-mode mismatch invalidates immediately.
-        assert!(!held.try_reuse(&next_tick, Tier::QualityPlayback, true, true, false, Some(q), &[1, 2, 3, 4]));
-        // Key change (camera or scene edit) invalidates immediately.
-        assert!(!held.try_reuse(&next_tick, Tier::QualityPlayback, true, false, false, Some(q), &[1, 2, 3, 5]));
-        // Quality change invalidates immediately.
-        let mut q2 = q;
-        q2.max_bounces = 6;
-        assert!(!held.try_reuse(&next_tick, Tier::QualityPlayback, true, false, false, Some(q2), &[1, 2, 3, 4]));
-        // Flip / size / revision mismatch invalidates immediately.
-        assert!(!held.try_reuse(&next_tick, Tier::QualityPlayback, false, false, false, Some(q), &[1, 2, 3, 4]));
-        assert!(!held.try_reuse(&SceneRequest { width: 1920, ..next_tick.clone() }, Tier::QualityPlayback, true, false, false, Some(q), &[1, 2, 3, 4]));
-        assert!(!held.try_reuse(&SceneRequest { revision: 4, ..next_tick.clone() }, Tier::QualityPlayback, true, false, false, Some(q), &[1, 2, 3, 4]));
+        let playing = Tier::QualityPlayback;
+        let next = 23_520_000;
+        let key = &[1, 2, 3, 4];
+        assert!(held.try_reuse(next, playing, &view, key));
+        // A camera or scene edit changes the key.
+        assert!(!held.try_reuse(next, playing, &view, &[1, 2, 3, 5]));
+        for other in [
+            HeldView { interactive_preview: true, ..view.clone() },
+            HeldView { combined: true, ..view.clone() },
+            HeldView { quality: Some(crate::extract::FinalQuality { max_bounces: 6, ..q }), ..view.clone() },
+            HeldView { flip_y: false, ..view.clone() },
+            HeldView { width: 1920, ..view.clone() },
+            HeldView { revision: 4, ..view.clone() },
+        ] {
+            assert!(!held.try_reuse(next, playing, &other, key), "{other:?}");
+        }
         // Never downgrade Final or progressive QualityRefine to a QualityPlayback hold.
         let final_tier = Tier::Final { samples: 32, salt: 1, denoise: Denoise::Oidn };
-        assert!(!held.try_reuse(&next_tick, final_tier, true, false, false, Some(q), &[1, 2, 3, 4]));
-        assert!(!held.try_reuse(&next_tick, Tier::QualityRefine { samples: 32 }, true, false, false, Some(q), &[1, 2, 3, 4]));
+        assert!(!held.try_reuse(next, final_tier, &view, key));
+        assert!(!held.try_reuse(next, Tier::QualityRefine { samples: 32 }, &view, key));
         // A scrub to a different tick can reuse the image once. Repeating
         // that tick must resume Live accumulation even after switching tiers.
-        let scrub = SceneRequest { ticks: 47_040_000, ..req.clone() };
-        assert!(!held.try_reuse(&next_tick, Tier::QualityLive, true, false, false, Some(q), &[1, 2, 3, 4]));
-        assert!(held.try_reuse(&scrub, Tier::QualityLive, true, false, false, Some(q), &[1, 2, 3, 4]));
-        assert!(!held.try_reuse(&scrub, Tier::QualityLive, true, false, false, Some(q), &[1, 2, 3, 4]));
+        assert!(!held.try_reuse(next, Tier::QualityLive, &view, key));
+        assert!(held.try_reuse(2 * next, Tier::QualityLive, &view, key));
+        assert!(!held.try_reuse(2 * next, Tier::QualityLive, &view, key));
         // A converged Final hold can serve an identical QualityPlayback static interval.
         let mut final_held = HeldFrame { tier: final_tier, ..held };
-        assert!(final_held.try_reuse(&next_tick, Tier::QualityPlayback, true, false, false, Some(q), &[1, 2, 3, 4]));
+        assert!(final_held.try_reuse(next, playing, &view, key));
     }
 
     #[test]
@@ -2698,7 +2623,7 @@ mod tests {
             )
             .err()
             .expect("cancelled Full Quality preview must abort");
-        assert_eq!(err, "Studio refinement superseded");
+        assert_eq!(err, pm_studio::SUPERSEDED);
     }
 
     #[test]

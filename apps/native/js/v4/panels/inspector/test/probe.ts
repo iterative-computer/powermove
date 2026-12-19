@@ -1,4 +1,4 @@
-import { inspectorWire as binary } from "./setup";
+import { nativeExample, replay as validate } from "../../../eval/native-wire";
 import {
   createRoot,
   type Commit,
@@ -38,20 +38,10 @@ export interface ProbeResult {
   }[];
   edits: { type: string; binding: string; value?: Json }[];
 }
-export function replay(lines: Json[]): ProbeResult[] {
-  const child = Bun.spawnSync([binary], {
-    stdin: new TextEncoder().encode(
-      lines.map((line) => JSON.stringify(line)).join("\n") + "\n",
-    ),
-  });
-  if (child.exitCode !== 0)
-    throw new Error(new TextDecoder().decode(child.stderr));
-  return new TextDecoder()
-    .decode(child.stdout)
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-}
+// Built while this file loads: a cold build is not interaction time.
+const program = nativeExample("pm-panel-inspector", "inspector_wire");
+export const replay = (lines: Json[]): ProbeResult[] =>
+  validate(lines, { program });
 export class Probe {
   readonly commits: Commit[] = [];
   result!: ProbeResult;

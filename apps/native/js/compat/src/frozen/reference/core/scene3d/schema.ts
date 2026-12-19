@@ -1,4 +1,4 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
+// @ts-nocheck: v1 reference source, maintained here
 import { z } from 'zod';
 import { layer3DProperties } from './layers';
 
@@ -169,6 +169,3 @@ export function validateSceneChannel(path:string,property:unknown):void {
   schema.parse(property);
 }
 
-export function sceneAssetIds(scene: Scene3D): string[] {
-  return [...new Set(scene.objects.flatMap(o => [ ...('assetId' in o.source ? [o.source.assetId] : []), ...Object.values(o.material.maps) ].filter((x): x is string => !!x)))];
-}

@@ -652,7 +652,7 @@ impl crate::session::Controller {
             .get("settings")
             .copied()
             .and_then(|h| {
-                h.update(cx, |_, w, _| crate::platform::ns_window(w))
+                h.update(cx, |_, w, _| pm_shell::appkit::ns_window(w))
                     .ok()
                     .flatten()
             })

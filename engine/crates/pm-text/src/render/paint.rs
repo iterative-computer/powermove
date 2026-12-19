@@ -24,13 +24,6 @@ impl Image {
             data: vec![0.0; width as usize * height as usize * 4],
         }
     }
-
-    pub fn to_rgba8(&self) -> Vec<u8> {
-        self.data
-            .iter()
-            .map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8)
-            .collect()
-    }
 }
 
 fn phi(x: f64) -> f64 {
@@ -342,11 +335,7 @@ fn blur(image: &mut Image, sigma: f64) {
     }
 }
 
-pub fn paint(scene: &TextScene, atlas: &Atlas, pages: &[(u32, u32, Vec<u8>)]) -> Image {
-    paint_in_working(scene, atlas, pages, WorkingEncoding::Standard)
-}
-
-pub fn paint_in_working(
+fn paint_in_working(
     scene: &TextScene,
     atlas: &Atlas,
     pages: &[(u32, u32, Vec<u8>)],
@@ -370,11 +359,10 @@ pub fn paint_in_working(
                     continue;
                 }
                 let (pw, _, data) = &pages[cell.page];
-                let o = ((cell.y as usize + py as usize) * *pw as usize
+                let o = (cell.y as usize + py as usize) * *pw as usize
                     + cell.x as usize
-                    + px as usize)
-                    * 4;
-                return f32::from(data[o + 3]) / 255.0;
+                    + px as usize;
+                return f32::from(data[o]) / 255.0;
             }
             0.0
         };
@@ -440,9 +428,14 @@ pub fn render_cpu(scene: &TextScene) -> Image {
 }
 
 pub fn render_cpu_in_working(scene: &TextScene, working: WorkingEncoding) -> Image {
-    let atlas = super::atlas::pack(scene, 4096);
+    let region = kurbo::Rect::new(0., 0., scene.width as f64, scene.height as f64);
+    let atlas = super::atlas::pack_region(scene, 4096, region);
+    let mut rasterizer = super::cpu::Rasterizer::new();
     let pages: Vec<_> = (0..atlas.pages.len())
-        .map(|page| super::cpu::render_page(scene, &atlas, page))
+        .map(|page| {
+            let (w, h, alpha) = rasterizer.render_page_r8(scene, &atlas, page);
+            (w, h, alpha.to_vec())
+        })
         .collect();
     paint_in_working(scene, &atlas, &pages, working)
 }

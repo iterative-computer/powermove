@@ -25,9 +25,8 @@ pub use jsnum::{js_trim, number_to_js_string, string_to_number};
 pub use object_map::ObjectMap;
 pub(crate) use parse::{ParsedProjectStr, parse_project_str};
 pub use parse::{
-    JsonSlice, ParseError, Prebuilt, RawHistory, TreeBuilder, Unit, UnitScanner, member_order,
-    parse, parse_bytes, parse_bytes_parallel, parse_bytes_parallel_prebuilt, parse_bytes_with,
-    parse_file_text, parse_parallel, parse_project_file, parse_unit_with, parse_with,
+    JsonSlice, ParseError, RawHistory, TreeBuilder, Unit, UnitScanner, member_order, parse,
+    parse_bytes, parse_bytes_parallel, parse_file_text, parse_parallel, parse_with,
 };
 pub use string::JsString;
 pub use write::{to_canonical_string, write_canonical};
@@ -166,18 +165,6 @@ impl<'a> IntoIterator for &'a Map {
 }
 
 impl Value {
-    /// `"object"`-style kind name for diagnostics.
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Value::Null => "null",
-            Value::Bool(_) => "boolean",
-            Value::Number(_) => "number",
-            Value::String(_) => "string",
-            Value::Array(_) => "array",
-            Value::Object(_) => "object",
-        }
-    }
-
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
     }
@@ -312,17 +299,6 @@ impl Value {
             other => other.clone(),
         }
     }
-
-    /// Normalizes in place (see [`Value::json_normalized`]).
-    pub fn json_normalize(&mut self) {
-        match self {
-            Value::Number(n) if !n.is_finite() => *self = Value::Null,
-            Value::Number(n) if *n == 0.0 => *n = 0.0,
-            Value::Array(items) => items.iter_mut().for_each(Value::json_normalize),
-            Value::Object(map) => map.iter_mut().for_each(|(_, v)| v.json_normalize()),
-            _ => {}
-        }
-    }
 }
 
 impl From<bool> for Value {
@@ -376,24 +352,4 @@ impl From<Map> for Value {
     fn from(map: Map) -> Value {
         Value::Object(map)
     }
-}
-
-/// Builds a [`Value`] from JSON-like syntax in tests and examples.
-///
-/// ```
-/// use pm_model::json;
-/// let v = json!({"a": [1, true, null, "x"]});
-/// assert_eq!(v.get("a").unwrap().as_array().unwrap().len(), 4);
-/// ```
-#[macro_export]
-macro_rules! json {
-    (null) => { $crate::json::Value::Null };
-    ([ $($item:tt),* $(,)? ]) => { $crate::json::Value::Array(vec![ $( $crate::json!($item) ),* ]) };
-    ({ $($key:literal : $value:tt),* $(,)? }) => {{
-        #[allow(unused_mut)]
-        let mut map = $crate::json::Map::new();
-        $( map.insert($key, $crate::json!($value)); )*
-        $crate::json::Value::Object(map)
-    }};
-    ($other:expr) => { $crate::json::Value::from($other) };
 }

@@ -64,7 +64,6 @@ export function validateViewerHandles(def: any): void {
   }
 }
 
-export const MAX_GRADIENT_STOPS = 16;
 export function gradientDeclarations(key: string): string {
   let out = `uniform float u_${key}Count;\n`;
   for (let i = 0; i < 16; i++)

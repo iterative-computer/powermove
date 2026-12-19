@@ -8,8 +8,7 @@ Behaviour source (wins on behaviour and keys):
 `v1.2.0:apps/desktop/src/extensions/timeline/` (`timeline.ts`, `index.ts`,
 `comp-tabs.ts`, `markers.ts`, `property-reveal.ts`, `property-values.ts`,
 `keyframe-navigation.ts`, `directional-snap.ts`, `track-view.ts`,
-`graph-*.ts`). Workflows W051–W062, W079–W083 in
-[w1-workflows.md](../../w1-workflows.md).
+`graph-*.ts`).
 
 ## 1. Model contract (proposed names)
 
@@ -151,7 +150,7 @@ No index, no badge (language §15: track names stay).
   `c.separator` drops through the track area. Named markers show the name in
   `t.minimum` `c.muted` to the right when there is room.
 - **Playhead head**: 11 pt wide, `m.ruler − 4` tall, `c.accent`, radius 3 top
-  / 6 bottom (shape `ph-head` in the v3 mockup), centred on the playhead x.
+  / 6 bottom, centred on the playhead x.
 - **Render bar**: 3 pt strip at the very top of the ruler (under the header
   edge), states per reviews/na-cloud-promedia.md:
   `Missing`/`Stale` nothing; `Rendering` `c.muted` with moving 45° stripes

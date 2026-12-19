@@ -326,23 +326,6 @@ impl Decoded {
             self.sampled.push((index, frame));
         }
     }
-
-    /// [`Decoded::add`] for a frame that is read only as far as it is
-    /// needed: its signature, and the frame whole (`read`) when it is one
-    /// of the sampled ones.
-    pub fn add_with<E>(
-        &mut self,
-        index: u64,
-        frames: u64,
-        signature: FrameSignature,
-        read: impl FnOnce() -> Result<EncoderInput, E>,
-    ) -> Result<(), E> {
-        self.frames.push((index, signature));
-        if sampled_frames(frames).contains(&index) {
-            self.sampled.push((index, read()?));
-        }
-        Ok(())
-    }
 }
 
 /// What was measured of one sampled 16-pixel block.

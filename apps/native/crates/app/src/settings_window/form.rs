@@ -20,6 +20,7 @@ use objc2_foundation::{
     NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
 };
 use pm_builtins::Publication;
+use pm_shell::appkit::{native_color, track_pointer};
 use pm_shell::native_control::{ControlSpec, FormControl, Kind};
 use pm_surface::{Id, Node, Surface, events::EventDetail, kit::Component};
 use serde_json::{Value, json};
@@ -1706,13 +1707,6 @@ fn extension_badge_colors(category: &str) -> (u32, u32) {
     }
 }
 
-fn ns_rgb(hex: u32) -> Retained<NSColor> {
-    let r = ((hex >> 16) & 0xff) as f64 / 255.;
-    let g = ((hex >> 8) & 0xff) as f64 / 255.;
-    let b = (hex & 0xff) as f64 / 255.;
-    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.)
-}
-
 fn extension_badge_container(
     mtm: objc2::MainThreadMarker,
     letter: &str,
@@ -1741,7 +1735,7 @@ fn extension_badge_container(
     tile.setContentViewMargins(NSSize::ZERO);
     tile.setBorderWidth(0.);
     tile.setCornerRadius(radius);
-    tile.setFillColor(&ns_rgb(bg));
+    tile.setFillColor(&native_color(bg));
     tile.setTranslatesAutoresizingMaskIntoConstraints(false);
 
     let label = NSTextField::labelWithString(&NSString::from_str(letter), mtm);
@@ -1755,7 +1749,7 @@ fn extension_badge_container(
             st().heading_weight
         },
     )));
-    label.setTextColor(Some(&ns_rgb(fg)));
+    label.setTextColor(Some(&native_color(fg)));
     label.setAccessibilityElement(false);
 
     let content = tile.contentView().expect("NSBox has a content view");
@@ -4104,19 +4098,7 @@ fn help_button(mtm: objc2::MainThreadMarker, help: &str) -> Retained<NSButton> {
     button.setTranslatesAutoresizingMaskIntoConstraints(false);
     button.setAccessibilityLabel(Some(&NSString::from_str("More Info")));
     button.setAccessibilityHelp(Some(&NSString::from_str(help)));
-    let tracking = unsafe {
-        NSTrackingArea::initWithRect_options_owner_userInfo(
-            NSTrackingArea::alloc(),
-            objc2_foundation::NSRect::ZERO,
-            NSTrackingAreaOptions::MouseEnteredAndExited
-                | NSTrackingAreaOptions::MouseMoved
-                | NSTrackingAreaOptions::ActiveAlways
-                | NSTrackingAreaOptions::InVisibleRect,
-            Some(&button),
-            None,
-        )
-    };
-    button.addTrackingArea(&tracking);
+    track_pointer(&button, NSTrackingAreaOptions::MouseMoved | NSTrackingAreaOptions::ActiveAlways);
     button
 }
 

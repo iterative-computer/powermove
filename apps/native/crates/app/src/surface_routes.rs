@@ -208,10 +208,6 @@ impl Controller {
                 let plan = command.trim_start_matches("cloudCheckout.").to_owned();
                 crate::cloud::subscribe(plan, cx)
             }
-            "providerSetUp" => {
-                let window = self.account_window(cx);
-                crate::providers::open(window, cx)
-            }
             "providerDisconnect" => crate::providers::disconnect(cx),
             "providerKey.openai" | "providerKey.anthropic" => {
                 let kind = if name == "providerKey.openai" {
@@ -371,7 +367,7 @@ impl Controller {
         self.builtins
             .windows
             .get("settings")
-            .and_then(|h| h.update(cx, |_, w, _| crate::platform::ns_window(w)).ok())
+            .and_then(|h| h.update(cx, |_, w, _| pm_shell::appkit::ns_window(w)).ok())
             .flatten()
             .unwrap_or_else(|| self.host.borrow().window.clone())
     }

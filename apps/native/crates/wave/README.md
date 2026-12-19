@@ -23,8 +23,8 @@ DistortionWave::new(state.clone(), from_view)
 ```
 
 The state exposes `set_revealed`, `play`, `reverse`, `reset`, `prepare`, `scrub`,
-`on_finish`, `set_focus`, `set_source`, `set_style`, `set_corner_radius`, and
-`set_reduced_motion`. Controls accept the current window to request a repaint;
+`on_finish`, `set_focus`, `set_source`, `set_style` and `set_corner_radius`.
+Controls accept the current window to request a repaint;
 `error()` reports capture/render errors. `WaveSource::track(control)` measures an
 element source in the overlay. A source click supplies the lean automatically.
 The shader radius also follows a radius set through GPUI's `Styled` helpers.

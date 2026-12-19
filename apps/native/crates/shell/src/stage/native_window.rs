@@ -9,6 +9,7 @@
 //! the person switches to them. It is shown once its ground has drawn, so the
 //! hand-over from the stage's drawing of the window never shows a frame
 //! without it.
+use crate::appkit::ns_window;
 use super::Stage;
 use crate::welcome_view::WelcomeView;
 use gpui::{prelude::*, *};
@@ -18,7 +19,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance, NSAppearanceCustomization,
-    NSAppearanceNameDarkAqua, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSAppearanceNameDarkAqua, NSWindow, NSWindowCollectionBehavior,
     NSWindowDidDeminiaturizeNotification, NSWindowTitleVisibility,
     NSWindowWillMiniaturizeNotification,
 };
@@ -102,18 +103,6 @@ impl Render for NativeWelcome {
         }
         content
     }
-}
-
-/// The AppKit window behind a GPUI window.
-pub fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(RawWindowHandle::AppKit(handle)) =
-        HasWindowHandle::window_handle(window).map(|h| h.as_raw())
-    else {
-        return None;
-    };
-    let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
-    view.window()
 }
 
 /// Opens the Welcome's real window on `bounds` (screen points) over the

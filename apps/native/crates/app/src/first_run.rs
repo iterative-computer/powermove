@@ -2700,7 +2700,7 @@ impl Driver {
                     let handle = AGENT_WINDOW.with(|w| w.borrow().as_ref().and_then(|f| f(cx)))?;
                     handle
                         .update(cx, |_, window, _| {
-                            crate::platform::ns_window(window)
+                            pm_shell::appkit::ns_window(window)
                                 .map(|ns| (ns.windowNumber() as u32, window.scale_factor()))
                         })
                         .ok()
@@ -2712,7 +2712,7 @@ impl Driver {
                 let image = cx
                     .background_executor()
                     .spawn(async move {
-                        let mut rgba = crate::platform::capture_window(number)?;
+                        let mut rgba = pm_shell::window_capture::capture(number, None, false)?;
                         // GPUI's sprites are BGRA.
                         for p in rgba.pixels_mut() {
                             p.0.swap(0, 2);

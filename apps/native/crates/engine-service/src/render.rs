@@ -568,6 +568,25 @@ enum Presenter {
     Headless(u64),
 }
 
+/// How one viewer looks at its scene: what of a picture, beside its frame,
+/// is its viewer's. The viewers share one engine, so every picture it is
+/// asked for comes with its own viewer's, the settled ones too.
+#[derive(Clone)]
+pub(crate) struct Look {
+    pub doc_id: u64,
+    pub studio_preview: crate::studio::Preview,
+    /// Whether 3D is drawn at the composition's own quality rather than its
+    /// fast preview. Resting pictures of the two differ in `studio_preview`
+    /// too, which is how the frame cache tells them apart.
+    pub studio_full_quality: bool,
+    pub studio_view: crate::studio::ViewCamera,
+    pub camera_motion: bool,
+    pub focus_group: Option<String>,
+    pub point_edit_layer: Option<String>,
+    pub mastering: crate::color::Mastering,
+    pub resources: Arc<crate::resources::ResourceSnapshot>,
+}
+
 struct CachedFrame {
     key: crate::policy::CacheKey,
     composition: String,
@@ -678,7 +697,7 @@ pub struct Engine {
     #[cfg(test)]
     effects_registered: u64,
     pub(crate) studio_progress: Option<crate::studio::RefineObserver>,
-    pub(crate) studio_cancel: Option<crate::studio::PreviewCancel>,
+    pub(crate) studio_viewer_frame: Option<crate::studio::ViewerFrameProbe>,
     studio_preview: crate::studio::Preview,
     studio_view: crate::studio::ViewCamera,
     focus_group: Option<String>,
@@ -1278,7 +1297,7 @@ impl Engine {
         next.cache_enabled = self.cache_enabled;
         next.studio_preview = self.studio_preview;
         next.studio_progress = self.studio_progress.clone();
-        next.studio_cancel = self.studio_cancel.clone();
+        next.studio_viewer_frame = self.studio_viewer_frame.clone();
         next.studio_view = self.studio_view.clone();
         next.focus_group = self.focus_group.clone();
         next.point_edit_layer = self.point_edit_layer.clone();
@@ -1483,7 +1502,7 @@ impl Engine {
             #[cfg(test)]
             effects_registered: 0,
             studio_progress: None,
-            studio_cancel: None,
+            studio_viewer_frame: None,
             studio_preview: crate::studio::Preview::debug_default().map_err(anyhow::Error::msg)?,
             studio_view: crate::studio::ViewCamera::Active,
             focus_group: None,
@@ -1955,13 +1974,21 @@ impl Engine {
         }
         self.resources = resources;
     }
+    /// The next pictures are this viewer's.
+    pub(crate) fn look(&mut self, look: &Look) {
+        self.studio_preview = look.studio_preview;
+        self.studio_view = look.studio_view.clone();
+        self.camera_motion = look.camera_motion;
+        self.focus_group = look.focus_group.clone();
+        self.point_edit_layer = look.point_edit_layer.clone();
+        self.mastering = look.mastering;
+        self.set_resources(look.resources.clone());
+        self.use_compat_document(look.doc_id);
+    }
     /// Each viewer supplies its tier before rendering on this shared worker.
     /// Frame cache identities include the tier, independently for each view.
     pub fn studio_preview(&mut self, preview: crate::studio::Preview) {
         self.studio_preview = preview;
-    }
-    pub(crate) fn camera_motion(&mut self, moving: bool) {
-        self.camera_motion = moving;
     }
     fn frame_sampling(&self, _scene: &Scene, spec: &FrameSpec) -> pm_render::sampling::Sampling {
         if !spec.exact && (self.camera_motion || spec.moment == Moment::Scrub) {
@@ -1972,12 +1999,6 @@ impl Engine {
     }
     pub fn studio_camera(&mut self, camera: crate::studio::ViewCamera) {
         self.studio_view = camera;
-    }
-    pub fn focus_group(&mut self, group: Option<String>) {
-        self.focus_group = group;
-    }
-    pub fn point_edit_layer(&mut self, layer: Option<String>) {
-        self.point_edit_layer = layer;
     }
     #[cfg(feature = "kernel")]
     pub(crate) fn start_export_calibration(
@@ -2010,11 +2031,6 @@ impl Engine {
             .map_err(anyhow::Error::msg)
     }
     fn sync_studio(&mut self, scene: &Scene, time: Ticks) -> Result<()> {
-        let trace_open = {
-            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ON.get_or_init(|| std::env::var_os("PM_OPEN_TRACE").is_some())
-        };
-        let t_sync = Instant::now();
         self.renderer.set_plane_camera(crate::studio::plane_camera(
             &self.studio_view,
             &scene.doc,
@@ -2073,7 +2089,6 @@ impl Engine {
             // A bad contribution draws nothing and is reported; frames carry on.
             // A compiler slot that was busy is retried, never reported as broken.
             let busy = |e: &str| e.contains("compiler-busy");
-            let t_fx = Instant::now();
             let failures = self
                 .renderer
                 .set_document_effects(&scene.doc, &self.resources.definitions)
@@ -2084,9 +2099,6 @@ impl Engine {
                         anyhow::Error::msg(e)
                     }
                 })?;
-            if trace_open {
-                eprintln!("OPEN_TRACE set_document_effects={:.1}ms", t_fx.elapsed().as_secs_f64() * 1e3);
-            }
             if failures.iter().any(|failure| busy(&failure.message)) {
                 return Err(anyhow::Error::new(CompilerBusy));
             }
@@ -2122,7 +2134,6 @@ impl Engine {
             #[cfg(feature = "kernel")]
             {
                 if studio {
-                    let t_st = Instant::now();
                     // Select a stable preview policy for this composition. The
                     // compositor provides the actual drawable size per frame.
                     let size = composition_size(scene).unwrap_or(Size::new(1, 1));
@@ -2141,15 +2152,12 @@ impl Engine {
                         self.studio_view.clone(),
                         self.fonts.as_ref(),
                         self.studio_progress.clone(),
-                        self.studio_cancel.clone(),
+                        self.studio_viewer_frame.clone(),
                         self.studio_resources.clone(),
                     )
                     .map_err(anyhow::Error::msg)?;
                     if let Some(source) = &self.studio_source {
                         source.attach(&mut self.renderer);
-                    }
-                    if trace_open {
-                        eprintln!("OPEN_TRACE studio_source_new={:.1}ms", t_st.elapsed().as_secs_f64() * 1e3);
                     }
                 } else if self.studio_source.take().is_some() {
                     self.renderer.set_studio_source(None, Default::default());
@@ -2158,7 +2166,6 @@ impl Engine {
                 self.studio_source_preview = self.studio_source.as_ref().map(|_| self.studio_preview);
             }
             if need_prewarm && !self.drag_frame {
-                let t_pw = Instant::now();
                 // Background program compilation (effects + custom GLSL shader
                 // layers) runs off the frame thread, so large scenes benefit
                 // from priming them ahead of playback without blocking the
@@ -2167,11 +2174,7 @@ impl Engine {
                 if self.frame_interrupt.is_none() || !large_scene(scene) {
                     self.renderer.prewarm(&scene.doc);
                 }
-                let t_pw2 = Instant::now();
                 self.renderer.prewarm_programs_for(&scene.doc, &scene.comp);
-                if trace_open {
-                    eprintln!("OPEN_TRACE prewarm={:.1}ms prewarm_programs={:.1}ms sync_total={:.1}ms", (t_pw2 - t_pw).as_secs_f64() * 1e3, t_pw2.elapsed().as_secs_f64() * 1e3, t_sync.elapsed().as_secs_f64() * 1e3);
-                }
                 self.prewarm_key = Some(prewarm_key);
             }
             self.studio_content = Some(key);
@@ -6923,7 +6926,7 @@ mod layer_drag_profile {
                     .into(),
                 );
             };
-            engine.camera_motion(true);
+            engine.camera_motion = true;
             move_camera(&mut engine, 0);
             draw(&mut engine, spec, false);
             let samples: Vec<_> = (1..=20)
@@ -6938,7 +6941,7 @@ mod layer_drag_profile {
                 &samples,
             );
 
-            engine.camera_motion(false);
+            engine.camera_motion = false;
             let settled = FrameSpec {
                 settled: true,
                 ..spec
@@ -7153,12 +7156,12 @@ mod layer_drag_profile {
             )
         };
         assert!(spec.final_picture(&scene));
-        engine.camera_motion(true);
+        engine.camera_motion = true;
         assert_eq!(
             engine.frame_sampling(&scene, &spec),
             pm_render::sampling::Sampling::Playback
         );
-        engine.camera_motion(false);
+        engine.camera_motion = false;
         assert_eq!(
             engine.frame_sampling(&scene, &spec),
             pm_render::sampling::Sampling::Final

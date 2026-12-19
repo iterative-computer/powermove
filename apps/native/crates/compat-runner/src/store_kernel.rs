@@ -139,6 +139,7 @@ impl<'a> KernelStoreAdapter<'a> {
     /// catalog checksums and extension input JSON cannot provision trust. Return
     /// the exact verified virtual files for the compiler after durable install.
     /// Permission prompts/grants remain the separate reviewed native flow.
+    #[cfg(test)]
     pub fn install_archive(
         &mut self,
         artifacts: &mut impl pm_store_host::artifact::ArtifactStore,

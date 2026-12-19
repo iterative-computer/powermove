@@ -11065,8 +11065,13 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
         },
         "role": "listitem",
         "style": {
+          "alignItems": "center",
           "display": "flex",
-          "flexDirection": "column",
+          "flexDirection": "row",
+          "justifyContent": "end",
+          "paddingLeft": {
+            "token": "metrics.section_gap",
+          },
         },
       },
       "text": "",
@@ -11082,6 +11087,7 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
       "parent": 15,
       "props": {
         "style": {
+          "alignItems": "end",
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -11104,6 +11110,12 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
       "parent": 16,
       "props": {
         "style": {
+          "background": {
+            "token": "colors.field",
+          },
+          "borderRadius": {
+            "token": "metrics.panel_radius",
+          },
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -11111,6 +11123,18 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
             "token": "space.xs",
           },
           "overflow": "hidden",
+          "paddingBottom": {
+            "token": "space.md",
+          },
+          "paddingLeft": {
+            "token": "space.lg",
+          },
+          "paddingRight": {
+            "token": "space.lg",
+          },
+          "paddingTop": {
+            "token": "space.md",
+          },
         },
       },
       "text": "",
@@ -11151,6 +11175,7 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
           "gap": {
             "token": "metrics.inset",
           },
+          "justifyContent": "center",
           "minHeight": {
             "token": "metrics.hit",
           },
@@ -11181,17 +11206,12 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
           "color": {
             "token": "colors.text",
           },
-          "flexShrink": 1,
           "fontSize": {
             "token": "typography.reading",
-          },
-          "fontWeight": {
-            "token": "typography.display_weight",
           },
           "lineHeight": {
             "token": "typography.reading_leading",
           },
-          "overflow": "hidden",
         },
       },
       "text": "",
@@ -20385,8 +20405,13 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
         },
         "role": "listitem",
         "style": {
+          "alignItems": "center",
           "display": "flex",
-          "flexDirection": "column",
+          "flexDirection": "row",
+          "justifyContent": "end",
+          "paddingLeft": {
+            "token": "metrics.section_gap",
+          },
         },
       },
       "text": "",
@@ -20402,6 +20427,7 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
       "parent": 13,
       "props": {
         "style": {
+          "alignItems": "end",
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -20424,6 +20450,12 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
       "parent": 14,
       "props": {
         "style": {
+          "background": {
+            "token": "colors.field",
+          },
+          "borderRadius": {
+            "token": "metrics.panel_radius",
+          },
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -20431,6 +20463,18 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
             "token": "space.xs",
           },
           "overflow": "hidden",
+          "paddingBottom": {
+            "token": "space.md",
+          },
+          "paddingLeft": {
+            "token": "space.lg",
+          },
+          "paddingRight": {
+            "token": "space.lg",
+          },
+          "paddingTop": {
+            "token": "space.md",
+          },
         },
       },
       "text": "",
@@ -20471,6 +20515,7 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
           "gap": {
             "token": "metrics.inset",
           },
+          "justifyContent": "center",
           "minHeight": {
             "token": "metrics.hit",
           },
@@ -20501,17 +20546,12 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
           "color": {
             "token": "colors.text",
           },
-          "flexShrink": 1,
           "fontSize": {
             "token": "typography.reading",
-          },
-          "fontWeight": {
-            "token": "typography.display_weight",
           },
           "lineHeight": {
             "token": "typography.reading_leading",
           },
-          "overflow": "hidden",
         },
       },
       "text": "",
@@ -22319,8 +22359,13 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
         },
         "role": "listitem",
         "style": {
+          "alignItems": "center",
           "display": "flex",
-          "flexDirection": "column",
+          "flexDirection": "row",
+          "justifyContent": "end",
+          "paddingLeft": {
+            "token": "metrics.section_gap",
+          },
         },
       },
       "text": "",
@@ -22336,6 +22381,7 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
       "parent": 13,
       "props": {
         "style": {
+          "alignItems": "end",
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -22358,6 +22404,12 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
       "parent": 14,
       "props": {
         "style": {
+          "background": {
+            "token": "colors.field",
+          },
+          "borderRadius": {
+            "token": "metrics.panel_radius",
+          },
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -22365,6 +22417,18 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
             "token": "space.xs",
           },
           "overflow": "hidden",
+          "paddingBottom": {
+            "token": "space.md",
+          },
+          "paddingLeft": {
+            "token": "space.lg",
+          },
+          "paddingRight": {
+            "token": "space.lg",
+          },
+          "paddingTop": {
+            "token": "space.md",
+          },
         },
       },
       "text": "",
@@ -22405,6 +22469,7 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
           "gap": {
             "token": "metrics.inset",
           },
+          "justifyContent": "center",
           "minHeight": {
             "token": "metrics.hit",
           },
@@ -22435,17 +22500,12 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
           "color": {
             "token": "colors.text",
           },
-          "flexShrink": 1,
           "fontSize": {
             "token": "typography.reading",
-          },
-          "fontWeight": {
-            "token": "typography.display_weight",
           },
           "lineHeight": {
             "token": "typography.reading_leading",
           },
-          "overflow": "hidden",
         },
       },
       "text": "",
@@ -30776,8 +30836,13 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
         },
         "role": "listitem",
         "style": {
+          "alignItems": "center",
           "display": "flex",
-          "flexDirection": "column",
+          "flexDirection": "row",
+          "justifyContent": "end",
+          "paddingLeft": {
+            "token": "metrics.section_gap",
+          },
         },
       },
       "text": "",
@@ -30793,6 +30858,7 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
       "parent": 13,
       "props": {
         "style": {
+          "alignItems": "end",
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -30815,6 +30881,12 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
       "parent": 14,
       "props": {
         "style": {
+          "background": {
+            "token": "colors.field",
+          },
+          "borderRadius": {
+            "token": "metrics.panel_radius",
+          },
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -30822,6 +30894,18 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
             "token": "space.xs",
           },
           "overflow": "hidden",
+          "paddingBottom": {
+            "token": "space.md",
+          },
+          "paddingLeft": {
+            "token": "space.lg",
+          },
+          "paddingRight": {
+            "token": "space.lg",
+          },
+          "paddingTop": {
+            "token": "space.md",
+          },
         },
       },
       "text": "",
@@ -30862,6 +30946,7 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
           "gap": {
             "token": "metrics.inset",
           },
+          "justifyContent": "center",
           "minHeight": {
             "token": "metrics.hit",
           },
@@ -30892,17 +30977,12 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
           "color": {
             "token": "colors.text",
           },
-          "flexShrink": 1,
           "fontSize": {
             "token": "typography.reading",
-          },
-          "fontWeight": {
-            "token": "typography.display_weight",
           },
           "lineHeight": {
             "token": "typography.reading_leading",
           },
-          "overflow": "hidden",
         },
       },
       "text": "",
@@ -32710,8 +32790,13 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
         },
         "role": "listitem",
         "style": {
+          "alignItems": "center",
           "display": "flex",
-          "flexDirection": "column",
+          "flexDirection": "row",
+          "justifyContent": "end",
+          "paddingLeft": {
+            "token": "metrics.section_gap",
+          },
         },
       },
       "text": "",
@@ -32727,6 +32812,7 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
       "parent": 13,
       "props": {
         "style": {
+          "alignItems": "end",
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -32749,6 +32835,12 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
       "parent": 14,
       "props": {
         "style": {
+          "background": {
+            "token": "colors.field",
+          },
+          "borderRadius": {
+            "token": "metrics.panel_radius",
+          },
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -32756,6 +32848,18 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
             "token": "space.xs",
           },
           "overflow": "hidden",
+          "paddingBottom": {
+            "token": "space.md",
+          },
+          "paddingLeft": {
+            "token": "space.lg",
+          },
+          "paddingRight": {
+            "token": "space.lg",
+          },
+          "paddingTop": {
+            "token": "space.md",
+          },
         },
       },
       "text": "",
@@ -32796,6 +32900,7 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
           "gap": {
             "token": "metrics.inset",
           },
+          "justifyContent": "center",
           "minHeight": {
             "token": "metrics.hit",
           },
@@ -32826,17 +32931,12 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
           "color": {
             "token": "colors.text",
           },
-          "flexShrink": 1,
           "fontSize": {
             "token": "typography.reading",
-          },
-          "fontWeight": {
-            "token": "typography.display_weight",
           },
           "lineHeight": {
             "token": "typography.reading_leading",
           },
-          "overflow": "hidden",
         },
       },
       "text": "",
@@ -34619,8 +34719,13 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
         },
         "role": "listitem",
         "style": {
+          "alignItems": "center",
           "display": "flex",
-          "flexDirection": "column",
+          "flexDirection": "row",
+          "justifyContent": "end",
+          "paddingLeft": {
+            "token": "metrics.section_gap",
+          },
         },
       },
       "text": "",
@@ -34636,6 +34741,7 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
       "parent": 12,
       "props": {
         "style": {
+          "alignItems": "end",
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -34658,6 +34764,12 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
       "parent": 13,
       "props": {
         "style": {
+          "background": {
+            "token": "colors.field",
+          },
+          "borderRadius": {
+            "token": "metrics.panel_radius",
+          },
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -34665,6 +34777,18 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
             "token": "space.xs",
           },
           "overflow": "hidden",
+          "paddingBottom": {
+            "token": "space.md",
+          },
+          "paddingLeft": {
+            "token": "space.lg",
+          },
+          "paddingRight": {
+            "token": "space.lg",
+          },
+          "paddingTop": {
+            "token": "space.md",
+          },
         },
       },
       "text": "",
@@ -34705,6 +34829,7 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
           "gap": {
             "token": "metrics.inset",
           },
+          "justifyContent": "center",
           "minHeight": {
             "token": "metrics.hit",
           },
@@ -34735,17 +34860,12 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
           "color": {
             "token": "colors.text",
           },
-          "flexShrink": 1,
           "fontSize": {
             "token": "typography.reading",
-          },
-          "fontWeight": {
-            "token": "typography.display_weight",
           },
           "lineHeight": {
             "token": "typography.reading_leading",
           },
-          "overflow": "hidden",
         },
       },
       "text": "",
@@ -36324,8 +36444,13 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
         },
         "role": "listitem",
         "style": {
+          "alignItems": "center",
           "display": "flex",
-          "flexDirection": "column",
+          "flexDirection": "row",
+          "justifyContent": "end",
+          "paddingLeft": {
+            "token": "metrics.section_gap",
+          },
         },
       },
       "text": "",
@@ -36341,6 +36466,7 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
       "parent": 12,
       "props": {
         "style": {
+          "alignItems": "end",
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -36363,6 +36489,12 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
       "parent": 13,
       "props": {
         "style": {
+          "background": {
+            "token": "colors.field",
+          },
+          "borderRadius": {
+            "token": "metrics.panel_radius",
+          },
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -36370,6 +36502,18 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
             "token": "space.xs",
           },
           "overflow": "hidden",
+          "paddingBottom": {
+            "token": "space.md",
+          },
+          "paddingLeft": {
+            "token": "space.lg",
+          },
+          "paddingRight": {
+            "token": "space.lg",
+          },
+          "paddingTop": {
+            "token": "space.md",
+          },
         },
       },
       "text": "",
@@ -36410,6 +36554,7 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
           "gap": {
             "token": "metrics.inset",
           },
+          "justifyContent": "center",
           "minHeight": {
             "token": "metrics.hit",
           },
@@ -36440,17 +36585,12 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
           "color": {
             "token": "colors.text",
           },
-          "flexShrink": 1,
           "fontSize": {
             "token": "typography.reading",
-          },
-          "fontWeight": {
-            "token": "typography.display_weight",
           },
           "lineHeight": {
             "token": "typography.reading_leading",
           },
-          "overflow": "hidden",
         },
       },
       "text": "",
@@ -44647,8 +44787,13 @@ exports[`spec §4 stalled: op-tree snapshot and Rust wire/accessibility validato
         },
         "role": "listitem",
         "style": {
+          "alignItems": "center",
           "display": "flex",
-          "flexDirection": "column",
+          "flexDirection": "row",
+          "justifyContent": "end",
+          "paddingLeft": {
+            "token": "metrics.section_gap",
+          },
         },
       },
       "text": "",
@@ -44664,6 +44809,7 @@ exports[`spec §4 stalled: op-tree snapshot and Rust wire/accessibility validato
       "parent": 13,
       "props": {
         "style": {
+          "alignItems": "end",
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -44686,6 +44832,12 @@ exports[`spec §4 stalled: op-tree snapshot and Rust wire/accessibility validato
       "parent": 14,
       "props": {
         "style": {
+          "background": {
+            "token": "colors.field",
+          },
+          "borderRadius": {
+            "token": "metrics.panel_radius",
+          },
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -44693,6 +44845,18 @@ exports[`spec §4 stalled: op-tree snapshot and Rust wire/accessibility validato
             "token": "space.xs",
           },
           "overflow": "hidden",
+          "paddingBottom": {
+            "token": "space.md",
+          },
+          "paddingLeft": {
+            "token": "space.lg",
+          },
+          "paddingRight": {
+            "token": "space.lg",
+          },
+          "paddingTop": {
+            "token": "space.md",
+          },
         },
       },
       "text": "",
@@ -44733,6 +44897,7 @@ exports[`spec §4 stalled: op-tree snapshot and Rust wire/accessibility validato
           "gap": {
             "token": "metrics.inset",
           },
+          "justifyContent": "center",
           "minHeight": {
             "token": "metrics.hit",
           },
@@ -44763,17 +44928,12 @@ exports[`spec §4 stalled: op-tree snapshot and Rust wire/accessibility validato
           "color": {
             "token": "colors.text",
           },
-          "flexShrink": 1,
           "fontSize": {
             "token": "typography.reading",
-          },
-          "fontWeight": {
-            "token": "typography.display_weight",
           },
           "lineHeight": {
             "token": "typography.reading_leading",
           },
-          "overflow": "hidden",
         },
       },
       "text": "",
@@ -46631,11 +46791,9 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     44,
     48,
     58,
-    82,
+    62,
+    67,
     84,
-    87,
-    90,
-    107,
   ],
   "nodes": {
     "0": {
@@ -46654,7 +46812,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "children": [
         2,
         9,
-        89,
+        66,
       ],
       "id": 1,
       "input": null,
@@ -46733,351 +46891,6 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "100": {
-      "children": [
-        101,
-      ],
-      "id": 100,
-      "input": null,
-      "listeners": {},
-      "parent": 99,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.faint",
-          },
-          "flexShrink": 1,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "overflow": "hidden",
-          "textOverflow": "ellipsis",
-          "whiteSpace": "nowrap",
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
-    "101": {
-      "children": [],
-      "id": 101,
-      "input": null,
-      "listeners": {},
-      "parent": 100,
-      "props": {},
-      "text": "High",
-      "type": "text",
-    },
-    "102": {
-      "children": [],
-      "id": 102,
-      "input": null,
-      "listeners": {},
-      "parent": 99,
-      "props": {
-        "metadata": {
-          "symbol": "composer.chevron",
-          "turn": false,
-        },
-        "style": {
-          "color": {
-            "token": "colors.faint",
-          },
-          "flexShrink": 0,
-          "height": {
-            "token": "metrics.composer_symbol",
-          },
-          "marginLeft": {
-            "token": "space.xs",
-          },
-          "symbolSize": {
-            "token": "metrics.composer_symbol",
-          },
-          "width": {
-            "token": "metrics.composer_symbol",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "103": {
-      "children": [
-        104,
-        106,
-      ],
-      "id": 103,
-      "input": null,
-      "listeners": {
-        "click": {
-          "bubble": true,
-          "capture": false,
-          "keys": [],
-          "preventDefault": false,
-        },
-        "keydown": {
-          "bubble": true,
-          "capture": false,
-          "keys": [
-            "Enter",
-            " ",
-          ],
-          "preventDefault": true,
-        },
-      },
-      "parent": 91,
-      "props": {
-        "aria-expanded": false,
-        "aria-haspopup": "menu",
-        "disabled": true,
-        "id": "agent-access",
-        "label": "Approvals, Composition only",
-        "metadata": {
-          "menuAnchor": true,
-        },
-        "open": false,
-        "preventDefault": {
-          "keydown": [
-            "Enter",
-            " ",
-          ],
-        },
-        "role": "button",
-        "style": {
-          "alignItems": "center",
-          "borderRadius": {
-            "token": "metrics.inner_radius",
-          },
-          "display": "flex",
-          "flexDirection": "row",
-          "flexShrink": 8,
-          "height": {
-            "token": "metrics.hit",
-          },
-          "minHeight": {
-            "token": "metrics.hit",
-          },
-          "minWidth": {
-            "token": "metrics.hit",
-          },
-          "overflow": "hidden",
-          "paddingLeft": {
-            "token": "space.sm",
-          },
-          "paddingRight": {
-            "token": "space.sm",
-          },
-        },
-        "tabIndex": 0,
-        "title": "Approvals",
-      },
-      "text": "",
-      "type": "button",
-    },
-    "104": {
-      "children": [
-        105,
-      ],
-      "id": 104,
-      "input": null,
-      "listeners": {},
-      "parent": 103,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.faint",
-          },
-          "flexShrink": 1,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "overflow": "hidden",
-          "textOverflow": "ellipsis",
-          "whiteSpace": "nowrap",
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
-    "105": {
-      "children": [],
-      "id": 105,
-      "input": null,
-      "listeners": {},
-      "parent": 104,
-      "props": {},
-      "text": "Composition only",
-      "type": "text",
-    },
-    "106": {
-      "children": [],
-      "id": 106,
-      "input": null,
-      "listeners": {},
-      "parent": 103,
-      "props": {
-        "metadata": {
-          "symbol": "composer.chevron",
-          "turn": false,
-        },
-        "style": {
-          "color": {
-            "token": "colors.faint",
-          },
-          "flexShrink": 0,
-          "height": {
-            "token": "metrics.composer_symbol",
-          },
-          "marginLeft": {
-            "token": "space.xs",
-          },
-          "symbolSize": {
-            "token": "metrics.composer_symbol",
-          },
-          "width": {
-            "token": "metrics.composer_symbol",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "107": {
-      "children": [],
-      "id": 107,
-      "input": null,
-      "listeners": {
-        "click": {
-          "bubble": true,
-          "capture": false,
-          "keys": [],
-          "preventDefault": false,
-        },
-        "keydown": {
-          "bubble": true,
-          "capture": false,
-          "keys": [
-            "Enter",
-            " ",
-          ],
-          "preventDefault": true,
-        },
-      },
-      "parent": 91,
-      "props": {
-        "disabled": false,
-        "id": "agent-capture",
-        "label": "Capture Window",
-        "metadata": {
-          "symbol": "composer.capture",
-          "userGestureOnly": true,
-        },
-        "preventDefault": {
-          "keydown": [
-            "Enter",
-            " ",
-          ],
-        },
-        "role": "button",
-        "style": {
-          "alignItems": "center",
-          "borderRadius": {
-            "token": "metrics.hit",
-          },
-          "color": {
-            "token": "colors.muted",
-          },
-          "display": "flex",
-          "flexDirection": "row",
-          "flexShrink": 0,
-          "height": {
-            "token": "metrics.hit",
-          },
-          "justifyContent": "center",
-          "minHeight": {
-            "token": "metrics.hit",
-          },
-          "minWidth": {
-            "token": "metrics.hit",
-          },
-          "symbolSize": {
-            "token": "metrics.composer_symbol",
-          },
-          "width": {
-            "token": "metrics.hit",
-          },
-        },
-        "tabIndex": 0,
-        "title": "Capture the window or drag over part of it, then mark it up",
-      },
-      "text": "",
-      "type": "button",
-    },
-    "108": {
-      "children": [],
-      "id": 108,
-      "input": null,
-      "listeners": {},
-      "parent": 91,
-      "props": {
-        "style": {
-          "flexGrow": 1,
-          "minWidth": {
-            "token": "space.xs",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "109": {
-      "children": [
-        110,
-      ],
-      "id": 109,
-      "input": null,
-      "listeners": {
-        "click": {
-          "bubble": true,
-          "capture": false,
-          "keys": [],
-          "preventDefault": false,
-        },
-      },
-      "parent": 91,
-      "props": {
-        "disabled": true,
-        "id": "agent-send",
-        "label": "Send",
-        "role": "button",
-        "style": {
-          "alignItems": "center",
-          "borderRadius": {
-            "token": "metrics.hit",
-          },
-          "display": "flex",
-          "flexDirection": "row",
-          "flexShrink": 0,
-          "height": {
-            "token": "metrics.hit",
-          },
-          "justifyContent": "center",
-          "minHeight": {
-            "token": "metrics.hit",
-          },
-          "minWidth": {
-            "token": "metrics.hit",
-          },
-          "width": {
-            "token": "metrics.hit",
-          },
-        },
-        "tabIndex": 0,
-        "title": "Send",
-      },
-      "text": "",
-      "type": "button",
-    },
     "11": {
       "children": [
         12,
@@ -47113,44 +46926,6 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "110": {
-      "children": [],
-      "id": 110,
-      "input": null,
-      "listeners": {},
-      "parent": 109,
-      "props": {
-        "metadata": {
-          "symbol": "composer.send",
-        },
-        "style": {
-          "alignItems": "center",
-          "background": {
-            "token": "colors.composer_send_idle",
-          },
-          "borderRadius": {
-            "token": "metrics.inner_radius",
-          },
-          "color": {
-            "token": "colors.muted",
-          },
-          "display": "flex",
-          "flexDirection": "row",
-          "height": {
-            "token": "metrics.hit",
-          },
-          "justifyContent": "center",
-          "symbolSize": {
-            "token": "metrics.composer_symbol",
-          },
-          "width": {
-            "token": "metrics.hit",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
     "12": {
       "children": [
         13,
@@ -47166,8 +46941,13 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
         },
         "role": "listitem",
         "style": {
+          "alignItems": "center",
           "display": "flex",
-          "flexDirection": "column",
+          "flexDirection": "row",
+          "justifyContent": "end",
+          "paddingLeft": {
+            "token": "metrics.section_gap",
+          },
         },
       },
       "text": "",
@@ -47183,6 +46963,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "parent": 12,
       "props": {
         "style": {
+          "alignItems": "end",
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -47205,6 +46986,12 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "parent": 13,
       "props": {
         "style": {
+          "background": {
+            "token": "colors.field",
+          },
+          "borderRadius": {
+            "token": "metrics.panel_radius",
+          },
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -47212,6 +46999,18 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
             "token": "space.xs",
           },
           "overflow": "hidden",
+          "paddingBottom": {
+            "token": "space.md",
+          },
+          "paddingLeft": {
+            "token": "space.lg",
+          },
+          "paddingRight": {
+            "token": "space.lg",
+          },
+          "paddingTop": {
+            "token": "space.md",
+          },
         },
       },
       "text": "",
@@ -47252,6 +47051,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "gap": {
             "token": "metrics.inset",
           },
+          "justifyContent": "center",
           "minHeight": {
             "token": "metrics.hit",
           },
@@ -47282,17 +47082,12 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "color": {
             "token": "colors.text",
           },
-          "flexShrink": 1,
           "fontSize": {
             "token": "typography.reading",
-          },
-          "fontWeight": {
-            "token": "typography.display_weight",
           },
           "lineHeight": {
             "token": "typography.reading_leading",
           },
-          "overflow": "hidden",
         },
       },
       "text": "",
@@ -47995,16 +47790,15 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
         },
         "role": "listitem",
         "style": {
-          "borderColor": {
-            "token": "colors.hairline",
-          },
-          "borderTopWidth": {
-            "token": "metrics.border",
-          },
+          "alignItems": "center",
           "display": "flex",
-          "flexDirection": "column",
+          "flexDirection": "row",
+          "justifyContent": "end",
+          "paddingLeft": {
+            "token": "metrics.section_gap",
+          },
           "paddingTop": {
-            "token": "metrics.agent_gap",
+            "token": "metrics.gap",
           },
         },
       },
@@ -48021,6 +47815,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "parent": 41,
       "props": {
         "style": {
+          "alignItems": "end",
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -48043,6 +47838,12 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "parent": 42,
       "props": {
         "style": {
+          "background": {
+            "token": "colors.field",
+          },
+          "borderRadius": {
+            "token": "metrics.panel_radius",
+          },
           "display": "flex",
           "flexDirection": "column",
           "flexShrink": 1,
@@ -48050,6 +47851,18 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
             "token": "space.xs",
           },
           "overflow": "hidden",
+          "paddingBottom": {
+            "token": "space.md",
+          },
+          "paddingLeft": {
+            "token": "space.lg",
+          },
+          "paddingRight": {
+            "token": "space.lg",
+          },
+          "paddingTop": {
+            "token": "space.md",
+          },
         },
       },
       "text": "",
@@ -48090,6 +47903,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "gap": {
             "token": "metrics.inset",
           },
+          "justifyContent": "center",
           "minHeight": {
             "token": "metrics.hit",
           },
@@ -48120,17 +47934,12 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "color": {
             "token": "colors.text",
           },
-          "flexShrink": 1,
           "fontSize": {
             "token": "typography.reading",
-          },
-          "fontWeight": {
-            "token": "typography.display_weight",
           },
           "lineHeight": {
             "token": "typography.reading_leading",
           },
-          "overflow": "hidden",
         },
       },
       "text": "",
@@ -48525,7 +48334,6 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "61": {
       "children": [
         62,
-        81,
       ],
       "id": 61,
       "input": null,
@@ -48548,60 +48356,70 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "62": {
       "children": [
         63,
-        72,
+        64,
       ],
       "id": 62,
       "input": null,
-      "listeners": {},
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
       "parent": 61,
       "props": {
-        "label": "Changes",
-        "role": "list",
+        "aria-expanded": false,
+        "label": "2 changes",
+        "metadata": {
+          "hoverGroup": true,
+          "hoverStyle": {
+            "background": {
+              "token": "colors.hover",
+            },
+          },
+        },
+        "role": "button",
         "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "radius.xs",
+          },
           "display": "flex",
-          "flexDirection": "column",
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "63": {
-      "children": [
-        64,
-        70,
-      ],
-      "id": 63,
-      "input": null,
-      "listeners": {
-        "pointerenter": {
-          "bubble": true,
-          "capture": false,
-          "keys": [],
-          "preventDefault": false,
-        },
-        "pointerleave": {
-          "bubble": true,
-          "capture": false,
-          "keys": [],
-          "preventDefault": false,
-        },
-      },
-      "parent": 62,
-      "props": {
-        "label": "Warm wash, added · Blur, 0:00–0:03",
-        "role": "listitem",
-        "style": {
-          "display": "flex",
-          "flexDirection": "column",
-          "justifyContent": "center",
+          "flexDirection": "row",
+          "gap": {
+            "token": "metrics.gap",
+          },
           "minHeight": {
             "token": "metrics.hit",
           },
-          "paddingBottom": {
-            "token": "metrics.gap",
+          "minWidth": {
+            "token": "metrics.hit",
           },
-          "paddingTop": {
-            "token": "metrics.gap",
+        },
+        "tabIndex": 0,
+      },
+      "text": "",
+      "type": "button",
+    },
+    "63": {
+      "children": [],
+      "id": 63,
+      "input": null,
+      "listeners": {},
+      "parent": 62,
+      "props": {
+        "metadata": {
+          "disclose": false,
+          "symbol": "chevron.right",
+        },
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "symbolSize": {
+            "token": "metrics.symbol_inline",
           },
         },
       },
@@ -48611,632 +48429,43 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "64": {
       "children": [
         65,
-        67,
-        68,
       ],
       "id": 64,
       "input": null,
       "listeners": {},
-      "parent": 63,
+      "parent": 62,
       "props": {
         "style": {
-          "alignItems": "center",
-          "display": "flex",
-          "flexDirection": "row",
-          "gap": {
-            "token": "metrics.text_padding",
+          "color": {
+            "token": "colors.secondary",
+          },
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "lineHeight": {
+            "token": "typography.reading_leading",
           },
         },
       },
       "text": "",
-      "type": "div",
+      "type": "text",
     },
     "65": {
-      "children": [
-        66,
-      ],
+      "children": [],
       "id": 65,
       "input": null,
       "listeners": {},
       "parent": 64,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.text",
-          },
-          "flexShrink": 1,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "fontWeight": {
-            "token": "typography.medium_weight",
-          },
-          "lineHeight": {
-            "token": "typography.reading_leading",
-          },
-          "overflow": "hidden",
-          "textOverflow": "ellipsis",
-          "whiteSpace": "nowrap",
-        },
-      },
-      "text": "",
+      "props": {},
+      "text": "2 changes",
       "type": "text",
     },
     "66": {
-      "children": [],
+      "children": [
+        67,
+        68,
+      ],
       "id": 66,
-      "input": null,
-      "listeners": {},
-      "parent": 65,
-      "props": {},
-      "text": "Warm wash",
-      "type": "text",
-    },
-    "67": {
-      "children": [],
-      "id": 67,
-      "input": null,
-      "listeners": {},
-      "parent": 64,
-      "props": {
-        "style": {
-          "flexGrow": 1,
-          "minWidth": {
-            "token": "metrics.gap",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "68": {
-      "children": [
-        69,
-      ],
-      "id": 68,
-      "input": null,
-      "listeners": {},
-      "parent": 64,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.secondary",
-          },
-          "flexShrink": 0,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "fontVariantNumeric": "tabular-nums",
-          "lineHeight": {
-            "token": "typography.reading_leading",
-          },
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
-    "69": {
-      "children": [],
-      "id": 69,
-      "input": null,
-      "listeners": {},
-      "parent": 68,
-      "props": {},
-      "text": "0:00–0:03",
-      "type": "text",
-    },
-    "7": {
-      "children": [],
-      "id": 7,
-      "input": null,
-      "listeners": {},
-      "parent": 2,
-      "props": {
-        "style": {
-          "flexGrow": 1,
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "70": {
-      "children": [
-        71,
-      ],
-      "id": 70,
-      "input": null,
-      "listeners": {},
-      "parent": 63,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.muted",
-          },
-          "flexShrink": 1,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "lineHeight": {
-            "token": "typography.reading_leading",
-          },
-          "minWidth": 0,
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
-    "71": {
-      "children": [],
-      "id": 71,
-      "input": null,
-      "listeners": {},
-      "parent": 70,
-      "props": {},
-      "text": "Added · Blur",
-      "type": "text",
-    },
-    "72": {
-      "children": [
-        73,
-        79,
-      ],
-      "id": 72,
-      "input": null,
-      "listeners": {
-        "pointerenter": {
-          "bubble": true,
-          "capture": false,
-          "keys": [],
-          "preventDefault": false,
-        },
-        "pointerleave": {
-          "bubble": true,
-          "capture": false,
-          "keys": [],
-          "preventDefault": false,
-        },
-      },
-      "parent": 62,
-      "props": {
-        "label": "Charge anywhere., added, 0:20–0:23",
-        "role": "listitem",
-        "style": {
-          "borderColor": {
-            "token": "colors.hairline",
-          },
-          "borderTopWidth": {
-            "token": "metrics.border",
-          },
-          "display": "flex",
-          "flexDirection": "column",
-          "justifyContent": "center",
-          "minHeight": {
-            "token": "metrics.hit",
-          },
-          "paddingBottom": {
-            "token": "metrics.gap",
-          },
-          "paddingTop": {
-            "token": "metrics.gap",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "73": {
-      "children": [
-        74,
-        76,
-        77,
-      ],
-      "id": 73,
-      "input": null,
-      "listeners": {},
-      "parent": 72,
-      "props": {
-        "style": {
-          "alignItems": "center",
-          "display": "flex",
-          "flexDirection": "row",
-          "gap": {
-            "token": "metrics.text_padding",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "74": {
-      "children": [
-        75,
-      ],
-      "id": 74,
-      "input": null,
-      "listeners": {},
-      "parent": 73,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.text",
-          },
-          "flexShrink": 1,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "fontWeight": {
-            "token": "typography.medium_weight",
-          },
-          "lineHeight": {
-            "token": "typography.reading_leading",
-          },
-          "overflow": "hidden",
-          "textOverflow": "ellipsis",
-          "whiteSpace": "nowrap",
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
-    "75": {
-      "children": [],
-      "id": 75,
-      "input": null,
-      "listeners": {},
-      "parent": 74,
-      "props": {},
-      "text": "Charge anywhere.",
-      "type": "text",
-    },
-    "76": {
-      "children": [],
-      "id": 76,
-      "input": null,
-      "listeners": {},
-      "parent": 73,
-      "props": {
-        "style": {
-          "flexGrow": 1,
-          "minWidth": {
-            "token": "metrics.gap",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "77": {
-      "children": [
-        78,
-      ],
-      "id": 77,
-      "input": null,
-      "listeners": {},
-      "parent": 73,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.secondary",
-          },
-          "flexShrink": 0,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "fontVariantNumeric": "tabular-nums",
-          "lineHeight": {
-            "token": "typography.reading_leading",
-          },
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
-    "78": {
-      "children": [],
-      "id": 78,
-      "input": null,
-      "listeners": {},
-      "parent": 77,
-      "props": {},
-      "text": "0:20–0:23",
-      "type": "text",
-    },
-    "79": {
-      "children": [
-        80,
-      ],
-      "id": 79,
-      "input": null,
-      "listeners": {},
-      "parent": 72,
-      "props": {
-        "style": {
-          "color": {
-            "token": "colors.muted",
-          },
-          "flexShrink": 1,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "lineHeight": {
-            "token": "typography.reading_leading",
-          },
-          "minWidth": 0,
-        },
-      },
-      "text": "",
-      "type": "text",
-    },
-    "8": {
-      "children": [],
-      "id": 8,
-      "input": null,
-      "listeners": {
-        "click": {
-          "bubble": true,
-          "capture": false,
-          "keys": [],
-          "preventDefault": false,
-        },
-      },
-      "parent": 2,
-      "props": {
-        "data-pm-component": "toolbar-item",
-        "disabled": false,
-        "id": "agent-new",
-        "label": "New Thread",
-        "metadata": {
-          "symbol": "plus",
-        },
-        "style": {
-          "color": {
-            "token": "colors.secondary",
-          },
-          "flexShrink": 0,
-          "minHeight": {
-            "token": "metrics.hit",
-          },
-          "minWidth": {
-            "token": "metrics.hit",
-          },
-          "symbolSize": {
-            "token": "metrics.symbol_panel",
-          },
-        },
-        "title": "New Thread",
-      },
-      "text": "",
-      "type": "button",
-    },
-    "80": {
-      "children": [],
-      "id": 80,
-      "input": null,
-      "listeners": {},
-      "parent": 79,
-      "props": {},
-      "text": "Added",
-      "type": "text",
-    },
-    "81": {
-      "children": [
-        82,
-        84,
-        86,
-        87,
-      ],
-      "id": 81,
-      "input": null,
-      "listeners": {},
-      "parent": 61,
-      "props": {
-        "style": {
-          "alignItems": "center",
-          "display": "flex",
-          "flexDirection": "row",
-          "flexWrap": "wrap",
-          "gap": {
-            "token": "metrics.text_padding",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "82": {
-      "children": [
-        83,
-      ],
-      "id": 82,
-      "input": null,
-      "listeners": {
-        "click": {
-          "bubble": true,
-          "capture": false,
-          "keys": [],
-          "preventDefault": false,
-        },
-      },
-      "parent": 81,
-      "props": {
-        "data-pm-component": "push-button",
-        "label": "Play Changes",
-        "metadata": {
-          "pmKit": {
-            "buttonRole": "normal",
-          },
-        },
-        "style": {
-          "borderRadius": {
-            "token": "radius.xs",
-          },
-          "color": {
-            "token": "colors.text",
-          },
-          "flexShrink": 0,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "height": {
-            "token": "metrics.control",
-          },
-          "minHeight": {
-            "token": "metrics.hit",
-          },
-          "minWidth": {
-            "token": "metrics.hit",
-          },
-        },
-      },
-      "text": "",
-      "type": "button",
-    },
-    "83": {
-      "children": [],
-      "id": 83,
-      "input": null,
-      "listeners": {},
-      "parent": 82,
-      "props": {},
-      "text": "Play Changes",
-      "type": "text",
-    },
-    "84": {
-      "children": [
-        85,
-      ],
-      "id": 84,
-      "input": null,
-      "listeners": {
-        "click": {
-          "bubble": true,
-          "capture": false,
-          "keys": [],
-          "preventDefault": false,
-        },
-      },
-      "parent": 81,
-      "props": {
-        "data-pm-component": "push-button",
-        "label": "Before / After",
-        "metadata": {
-          "pmKit": {
-            "buttonRole": "normal",
-          },
-        },
-        "style": {
-          "borderRadius": {
-            "token": "radius.xs",
-          },
-          "color": {
-            "token": "colors.text",
-          },
-          "flexShrink": 0,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "height": {
-            "token": "metrics.control",
-          },
-          "minHeight": {
-            "token": "metrics.hit",
-          },
-          "minWidth": {
-            "token": "metrics.hit",
-          },
-        },
-      },
-      "text": "",
-      "type": "button",
-    },
-    "85": {
-      "children": [],
-      "id": 85,
-      "input": null,
-      "listeners": {},
-      "parent": 84,
-      "props": {},
-      "text": "Before / After",
-      "type": "text",
-    },
-    "86": {
-      "children": [],
-      "id": 86,
-      "input": null,
-      "listeners": {},
-      "parent": 81,
-      "props": {
-        "style": {
-          "flexGrow": 1,
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "87": {
-      "children": [
-        88,
-      ],
-      "id": 87,
-      "input": null,
-      "listeners": {
-        "click": {
-          "bubble": true,
-          "capture": false,
-          "keys": [],
-          "preventDefault": false,
-        },
-      },
-      "parent": 81,
-      "props": {
-        "data-pm-component": "push-button",
-        "label": "Undo",
-        "metadata": {
-          "pmKit": {
-            "buttonRole": "normal",
-          },
-        },
-        "style": {
-          "borderRadius": {
-            "token": "radius.xs",
-          },
-          "color": {
-            "token": "colors.text",
-          },
-          "flexShrink": 0,
-          "fontSize": {
-            "token": "typography.body",
-          },
-          "height": {
-            "token": "metrics.control",
-          },
-          "minHeight": {
-            "token": "metrics.hit",
-          },
-          "minWidth": {
-            "token": "metrics.hit",
-          },
-        },
-      },
-      "text": "",
-      "type": "button",
-    },
-    "88": {
-      "children": [],
-      "id": 88,
-      "input": null,
-      "listeners": {},
-      "parent": 87,
-      "props": {},
-      "text": "Undo",
-      "type": "text",
-    },
-    "89": {
-      "children": [
-        90,
-        91,
-      ],
-      "id": 89,
       "input": null,
       "listeners": {
         "dragleave": {
@@ -49300,30 +48529,9 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "9": {
-      "children": [
-        10,
-      ],
-      "id": 9,
-      "input": null,
-      "listeners": {},
-      "parent": 1,
-      "props": {
-        "style": {
-          "display": "flex",
-          "flexDirection": "column",
-          "flexGrow": 1,
-          "flexShrink": 1,
-          "overflow": "hidden",
-          "position": "relative",
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "90": {
+    "67": {
       "children": [],
-      "id": 90,
+      "id": 67,
       "input": {
         "composing": false,
         "composition": null,
@@ -49355,7 +48563,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": false,
         },
       },
-      "parent": 89,
+      "parent": 66,
       "props": {
         "control": "text",
         "data-pm-component": "text-field",
@@ -49401,19 +48609,19 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "textarea",
     },
-    "91": {
+    "68": {
       "children": [
-        92,
-        93,
-        103,
-        107,
-        108,
-        109,
+        69,
+        70,
+        80,
+        84,
+        85,
+        86,
       ],
-      "id": 91,
+      "id": 68,
       "input": null,
       "listeners": {},
-      "parent": 89,
+      "parent": 66,
       "props": {
         "id": "agent-options",
         "style": {
@@ -49443,9 +48651,9 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "92": {
+    "69": {
       "children": [],
-      "id": 92,
+      "id": 69,
       "input": null,
       "listeners": {
         "click": {
@@ -49464,7 +48672,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": true,
         },
       },
-      "parent": 91,
+      "parent": 68,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -49517,15 +48725,29 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "button",
     },
-    "93": {
-      "children": [
-        94,
-        99,
-      ],
-      "id": 93,
+    "7": {
+      "children": [],
+      "id": 7,
       "input": null,
       "listeners": {},
-      "parent": 91,
+      "parent": 2,
+      "props": {
+        "style": {
+          "flexGrow": 1,
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "70": {
+      "children": [
+        71,
+        76,
+      ],
+      "id": 70,
+      "input": null,
+      "listeners": {},
+      "parent": 68,
       "props": {
         "id": "agent-chooser",
         "metadata": {
@@ -49542,13 +48764,13 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "94": {
+    "71": {
       "children": [
-        95,
-        96,
-        98,
+        72,
+        73,
+        75,
       ],
-      "id": 94,
+      "id": 71,
       "input": null,
       "listeners": {
         "click": {
@@ -49567,7 +48789,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": true,
         },
       },
-      "parent": 93,
+      "parent": 70,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -49616,12 +48838,12 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "button",
     },
-    "95": {
+    "72": {
       "children": [],
-      "id": 95,
+      "id": 72,
       "input": null,
       "listeners": {},
-      "parent": 94,
+      "parent": 71,
       "props": {
         "metadata": {
           "symbol": "provider.chatgpt",
@@ -49648,14 +48870,14 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "96": {
+    "73": {
       "children": [
-        97,
+        74,
       ],
-      "id": 96,
+      "id": 73,
       "input": null,
       "listeners": {},
-      "parent": 94,
+      "parent": 71,
       "props": {
         "style": {
           "color": {
@@ -49673,22 +48895,22 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "text",
     },
-    "97": {
+    "74": {
       "children": [],
-      "id": 97,
+      "id": 74,
       "input": null,
       "listeners": {},
-      "parent": 96,
+      "parent": 73,
       "props": {},
       "text": "GPT-6.1",
       "type": "text",
     },
-    "98": {
+    "75": {
       "children": [],
-      "id": 98,
+      "id": 75,
       "input": null,
       "listeners": {},
-      "parent": 94,
+      "parent": 71,
       "props": {
         "metadata": {
           "pill": "reveal",
@@ -49717,12 +48939,12 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "99": {
+    "76": {
       "children": [
-        100,
-        102,
+        77,
+        79,
       ],
-      "id": 99,
+      "id": 76,
       "input": null,
       "listeners": {
         "click": {
@@ -49741,7 +48963,7 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": true,
         },
       },
-      "parent": 93,
+      "parent": 70,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -49789,6 +49011,451 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
       },
       "text": "",
       "type": "button",
+    },
+    "77": {
+      "children": [
+        78,
+      ],
+      "id": 77,
+      "input": null,
+      "listeners": {},
+      "parent": 76,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.faint",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "78": {
+      "children": [],
+      "id": 78,
+      "input": null,
+      "listeners": {},
+      "parent": 77,
+      "props": {},
+      "text": "High",
+      "type": "text",
+    },
+    "79": {
+      "children": [],
+      "id": 79,
+      "input": null,
+      "listeners": {},
+      "parent": 76,
+      "props": {
+        "metadata": {
+          "symbol": "composer.chevron",
+          "turn": false,
+        },
+        "style": {
+          "color": {
+            "token": "colors.faint",
+          },
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.composer_symbol",
+          },
+          "marginLeft": {
+            "token": "space.xs",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.composer_symbol",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "8": {
+      "children": [],
+      "id": 8,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 2,
+      "props": {
+        "data-pm-component": "toolbar-item",
+        "disabled": false,
+        "id": "agent-new",
+        "label": "New Thread",
+        "metadata": {
+          "symbol": "plus",
+        },
+        "style": {
+          "color": {
+            "token": "colors.secondary",
+          },
+          "flexShrink": 0,
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.symbol_panel",
+          },
+        },
+        "title": "New Thread",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "80": {
+      "children": [
+        81,
+        83,
+      ],
+      "id": 80,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 68,
+      "props": {
+        "aria-expanded": false,
+        "aria-haspopup": "menu",
+        "disabled": true,
+        "id": "agent-access",
+        "label": "Approvals, Composition only",
+        "metadata": {
+          "menuAnchor": true,
+        },
+        "open": false,
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.inner_radius",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 8,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "overflow": "hidden",
+          "paddingLeft": {
+            "token": "space.sm",
+          },
+          "paddingRight": {
+            "token": "space.sm",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Approvals",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "81": {
+      "children": [
+        82,
+      ],
+      "id": 81,
+      "input": null,
+      "listeners": {},
+      "parent": 80,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.faint",
+          },
+          "flexShrink": 1,
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
+        },
+      },
+      "text": "",
+      "type": "text",
+    },
+    "82": {
+      "children": [],
+      "id": 82,
+      "input": null,
+      "listeners": {},
+      "parent": 81,
+      "props": {},
+      "text": "Composition only",
+      "type": "text",
+    },
+    "83": {
+      "children": [],
+      "id": 83,
+      "input": null,
+      "listeners": {},
+      "parent": 80,
+      "props": {
+        "metadata": {
+          "symbol": "composer.chevron",
+          "turn": false,
+        },
+        "style": {
+          "color": {
+            "token": "colors.faint",
+          },
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.composer_symbol",
+          },
+          "marginLeft": {
+            "token": "space.xs",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.composer_symbol",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "84": {
+      "children": [],
+      "id": 84,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 68,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "85": {
+      "children": [],
+      "id": 85,
+      "input": null,
+      "listeners": {},
+      "parent": 68,
+      "props": {
+        "style": {
+          "flexGrow": 1,
+          "minWidth": {
+            "token": "space.xs",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "86": {
+      "children": [
+        87,
+      ],
+      "id": 86,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 68,
+      "props": {
+        "disabled": true,
+        "id": "agent-send",
+        "label": "Send",
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Send",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "87": {
+      "children": [],
+      "id": 87,
+      "input": null,
+      "listeners": {},
+      "parent": 86,
+      "props": {
+        "metadata": {
+          "symbol": "composer.send",
+        },
+        "style": {
+          "alignItems": "center",
+          "background": {
+            "token": "colors.composer_send_idle",
+          },
+          "borderRadius": {
+            "token": "metrics.inner_radius",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "9": {
+      "children": [
+        10,
+      ],
+      "id": 9,
+      "input": null,
+      "listeners": {},
+      "parent": 1,
+      "props": {
+        "style": {
+          "display": "flex",
+          "flexDirection": "column",
+          "flexGrow": 1,
+          "flexShrink": 1,
+          "overflow": "hidden",
+          "position": "relative",
+        },
+      },
+      "text": "",
+      "type": "div",
     },
   },
   "ops": [
@@ -50067,99 +49734,15 @@ exports[`spec §4 changes: op-tree snapshot and Rust wire/accessibility validato
     "setProps",
     "setProps",
     "setProps",
-    "create",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setProps",
-    "create",
-    "setProps",
-    "create",
-    "setProps",
-    "create",
-    "setText",
-    "insertBefore",
-    "insertBefore",
-    "create",
-    "setProps",
-    "insertBefore",
-    "create",
-    "setProps",
-    "create",
-    "setText",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "create",
-    "setProps",
-    "create",
-    "setText",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "create",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setProps",
-    "create",
-    "setProps",
-    "create",
-    "setProps",
-    "create",
-    "setText",
-    "insertBefore",
-    "insertBefore",
-    "create",
-    "setProps",
-    "insertBefore",
-    "create",
-    "setProps",
-    "create",
-    "setText",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "create",
-    "setProps",
-    "create",
-    "setText",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "create",
-    "setProps",
-    "create",
-    "setProps",
     "setProps",
     "setListeners",
     "setProps",
     "setProps",
     "create",
-    "setText",
-    "insertBefore",
-    "insertBefore",
-    "create",
     "setProps",
-    "setProps",
-    "setListeners",
-    "setProps",
-    "setProps",
-    "create",
-    "setText",
-    "insertBefore",
-    "insertBefore",
-    "create",
     "setProps",
     "insertBefore",
     "create",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setProps",
     "setProps",
     "create",
     "setText",

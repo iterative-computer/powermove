@@ -31,8 +31,7 @@ use std::sync::Arc;
 use crate::effects::program::Call;
 
 pub use pm_protocol::shader_fallback::{
-    ShaderFallbackCall as FallbackCall, ShaderFallbackInput as FallbackInputBand,
-    ShaderFallbackPixels as FallbackBand, ShaderFallbackRequest as FallbackRequest,
+    ShaderFallbackCall as FallbackCall, ShaderFallbackRequest as FallbackRequest,
     ShaderFallbackUnit as FallbackUnit,
 };
 
@@ -347,30 +346,6 @@ pub fn program_id(request: &FallbackRequest) -> String {
     crate::effects::fallback::program_id_of(&request.vertex, &request.fragment)
 }
 
-/// Splits pixels into row bands that fit a message, at most `max_bytes`
-/// each: `(row, rows, bytes)`.
-pub fn bands(pixels: &FallbackPixels, max_bytes: usize) -> Vec<(u32, u32, Vec<u8>)> {
-    let row_bytes = pixels.width as usize * if pixels.rgba32f.is_some() { 16 } else { 8 };
-    let per = (max_bytes / row_bytes.max(1)).max(1) as u32;
-    let mut out = Vec::new();
-    let mut row = 0;
-    while row < pixels.height {
-        let rows = per.min(pixels.height - row);
-        let start = row as usize * pixels.width as usize * 4;
-        let end = (row + rows) as usize * pixels.width as usize * 4;
-        out.push((
-            row,
-            rows,
-            match &pixels.rgba32f {
-                Some(bits) => float_bytes(&bits[start..end]),
-                None => half_bytes(&pixels.rgba16f[start..end]),
-            },
-        ));
-        row += rows;
-    }
-    out
-}
-
 /// Why the runner could not draw a request (`ShaderFallbackMessage::Failed`,
 /// or the host's error).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,83 +397,6 @@ pub struct FallbackJob {
 /// runner is asynchronous instead (`RenderError::ShaderFallbackPending`).
 pub trait FallbackHost: Send + Sync {
     fn run(&self, job: &FallbackJob) -> Result<FallbackPixels, FallbackFailure>;
-}
-
-/// Collects a request's row bands (`ShaderFallbackMessage::Pixels`) into
-/// its pixels.
-#[derive(Debug, Default)]
-pub struct Bands {
-    partial: HashMap<String, (FallbackPixels, Vec<bool>)>,
-}
-
-impl Bands {
-    /// Adds a band; returns the request's pixels once every row arrived.
-    /// A band whose size disagrees with earlier ones restarts the request.
-    pub fn add(&mut self, band: &FallbackBand) -> Option<(String, FallbackPixels)> {
-        let (w, h) = (band.width, band.height);
-        let float32 = band.rgba32f.is_some();
-        let fresh = || {
-            (
-                FallbackPixels {
-                    width: w,
-                    height: h,
-                    rgba16f: if float32 {
-                        Vec::new()
-                    } else {
-                        vec![0; w as usize * h as usize * 4]
-                    },
-                    rgba32f: float32.then(|| vec![0; w as usize * h as usize * 4]),
-                },
-                vec![false; h as usize],
-            )
-        };
-        let entry = self.partial.entry(band.key.clone()).or_insert_with(&fresh);
-        if entry.0.width != w || entry.0.height != h || entry.0.rgba32f.is_some() != float32 {
-            *entry = fresh();
-        }
-        let row_values = w as usize * 4;
-        let start = band.row as usize * row_values;
-        let values = if float32 {
-            band.rgba32f.as_ref()?.0.len() / 4
-        } else {
-            band.rgba16f.0.len() / 2
-        };
-        let end = start + values;
-        if band.row + band.rows > h
-            || values != band.rows as usize * row_values
-            || end > w as usize * h as usize * 4
-        {
-            return None;
-        }
-        if let Some(bits) = &mut entry.0.rgba32f {
-            bits[start..end].copy_from_slice(&float_bits(&band.rgba32f.as_ref()?.0));
-        } else {
-            entry.0.rgba16f[start..end].copy_from_slice(&halves(&band.rgba16f.0));
-        }
-        for r in band.row..band.row + band.rows {
-            entry.1[r as usize] = true;
-        }
-        if entry.1.iter().all(|r| *r) {
-            let (pixels, _) = self.partial.remove(&band.key).expect("present");
-            return Some((band.key.clone(), pixels));
-        }
-        None
-    }
-
-    /// Forgets a request (the runner failed it, or the session that asked
-    /// for it closed).
-    pub fn forget(&mut self, key: &str) {
-        self.partial.remove(key);
-    }
-
-    /// Requests with some bands held.
-    pub fn len(&self) -> usize {
-        self.partial.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.partial.is_empty()
-    }
 }
 
 /// The runner's result: binary16 bits at depth 16, exact byte codes in u16
@@ -642,10 +540,6 @@ impl FallbackStore {
 
     pub fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     pub fn bytes(&self) -> u64 {
@@ -865,32 +759,5 @@ mod tests {
             serde_json::json!({"fn": "2f", "name": "iResolution", "v": [320.0, 180.0]})
         );
         assert_eq!(call("iFrame", &Call::I(7)).function, "1i");
-    }
-
-    #[test]
-    fn bands_assemble_in_any_order() {
-        let band = |row: u32, rows: u32, v: u8| FallbackBand {
-            key: "k".into(),
-            width: 2,
-            height: 3,
-            row,
-            rows,
-            rgba16f: pm_protocol::common::Bytes(vec![v; 2 * rows as usize * 8]),
-            rgba32f: None,
-        };
-        let mut bands = Bands::default();
-        assert!(bands.add(&band(2, 1, 3)).is_none());
-        assert!(bands.add(&band(4, 1, 9)).is_none(), "past the last row");
-        let (key, px) = bands.add(&band(0, 2, 1)).unwrap();
-        assert_eq!(key, "k");
-        assert_eq!(px.rgba16f.len(), 24);
-        assert_eq!(px.rgba16f[0], 0x0101);
-        assert_eq!(px.rgba16f[16], 0x0303);
-        assert!(bands.is_empty());
-        // A request forgotten mid-transfer lets its bands go.
-        assert!(bands.add(&band(0, 1, 1)).is_none());
-        assert_eq!(bands.len(), 1);
-        bands.forget("k");
-        assert!(bands.is_empty());
     }
 }

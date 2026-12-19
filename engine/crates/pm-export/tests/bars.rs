@@ -249,9 +249,6 @@ fn transparency_prores_422_hq_through_the_export_job() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Codec generation
-// ---------------------------------------------------------------------------
 
 fn file_url(path: &Path) -> objc2::rc::Retained<NSURL> {
     NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))

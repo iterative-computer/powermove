@@ -322,7 +322,6 @@ fn authored_effect_controls_mount_and_follow_kernel_selection() {
         &pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
         &Default::default(),
         None,
-        false,
     );
     assert!(
         prepared
@@ -362,8 +361,7 @@ fn status_bar_shell_facts_and_generation_health() {
     let kit = pm_surface::kit::Panel::prepare(
         initial.surface.clone(),
         &pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
-        &Default::default(), None, false,
-    );
+        &Default::default(), None);
     assert!(kit.diagnostics.is_empty(), "{:?}", kit.diagnostics);
     for (id, kind) in [
         ("status-workspace", "workspace"),
@@ -441,7 +439,6 @@ fn every_authored_entry_mounts_and_publishes_an_accessible_native_tree() {
             &pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
             &Default::default(),
             None,
-            false,
         );
         assert!(kit.accessibility.nodes.len() > 1, "{} missing AX", p.panel);
         assert!(
@@ -616,7 +613,9 @@ fn a_finder_drop_on_the_project_panel_imports_into_that_target_without_a_layer()
         request.received.is_some(),
         "the queued effect carries the drop lease"
     );
-    let effect: pm_panel_media::HostRequest = serde_json::from_value(request.input).unwrap();
+    let Some(PlatformAction::Project(effect)) = request.typed else {
+        panic!("expected typed project.effect, got {:?}", request.typed);
+    };
     assert_eq!(
         effect.effect,
         pm_panel_media::Effect::Import {
@@ -2045,11 +2044,10 @@ fn viewer_studio_badge_requires_active_work_even_without_a_progress_report() {
     };
     let idle = publish(json!({"playing":false}));
     assert_eq!(idle["hasScene"], true);
-    assert!(idle["pending"].is_null());
+    assert!(idle["render"].is_null());
     let job = json!({"id":1,"width":1920,"height":1080});
     let active = publish(json!({"studioRender":job}));
     assert_eq!(active["render"], job);
-    assert_eq!(active["pending"], true);
     assert_eq!(publish(json!({"studioRender":job,"playing":true})), idle);
     assert_eq!(publish(json!({"studioRefineProgress":{"stage":"sampling"}})), idle);
     assert_eq!(publish(json!({})), idle);
@@ -5504,7 +5502,7 @@ fn stale_settings_presses_never_reach_a_different_account_or_provider() {
     assert!(press(
         &mut backend,
         &seen,
-        "account.disconnect",
+        "providers.compatible",
         "provider.disconnect"
     ));
     // Provider B replaced A: Disconnect seen on A must not disconnect B.
@@ -5513,7 +5511,7 @@ fn stale_settings_presses_never_reach_a_different_account_or_provider() {
     assert!(!press(
         &mut backend,
         &seen,
-        "account.disconnect",
+        "providers.compatible",
         "provider.disconnect"
     ));
     // Another Powermove account signed in: Sign Out and Delete seen on the
@@ -7528,7 +7526,7 @@ fn delete_toast_is_emitted_only_after_project_delete_acknowledgement() {
         let args = serde_json::to_value(pm_panel_media::v4::Request { owner: catalog.stamp, action: pm_panel_media::v4::Action::Input(input) }).unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         data::Data(backend.clone()).enqueue(HostRequest { version: HOST_API_VERSION, realm: identity.realm, generation: 1, project: "toast".into(), request_id: 1, expected_revision: before.revision(), expected_state_revision: None, operation: HostOperation::Command { command: "panel.project".into(), args } }, tx).unwrap();
-        assert!(!backend.lock().unwrap().native.platform.iter().any(|(_, v)| serde_json::from_value::<pm_panel_media::HostRequest>(v.clone()).is_ok_and(|r| matches!(r.effect, pm_panel_media::Effect::Deleted { .. }))));
+        assert!(!backend.lock().unwrap().native.typed_platform.iter().any(|action| matches!(action, PlatformAction::Project(r) if matches!(r.effect, pm_panel_media::Effect::Deleted { .. }))));
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             backend.lock().unwrap().tick().unwrap();
@@ -7536,8 +7534,8 @@ fn delete_toast_is_emitted_only_after_project_delete_acknowledgement() {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
         }
-        let effects = std::mem::take(&mut backend.lock().unwrap().native.platform);
-        let deleted: Vec<_> = effects.into_iter().filter(|(op, _)| op == "project.effect").map(|(_, v)| serde_json::from_value::<pm_panel_media::HostRequest>(v).unwrap()).filter(|r| matches!(r.effect, pm_panel_media::Effect::Deleted { .. })).collect();
+        let effects = std::mem::take(&mut backend.lock().unwrap().native.typed_platform);
+        let deleted: Vec<_> = effects.into_iter().filter_map(|action| match action { PlatformAction::Project(r) if matches!(r.effect, pm_panel_media::Effect::Deleted { .. }) => Some(r), _ => None }).collect();
         assert_eq!(deleted.len(), 1);
         assert_eq!(deleted[0].owner.revision, kernel.published("toast").unwrap().revision());
         kernel.call("toast", Request::new(Caller::native(), pm_kernel::HistoryCall::Undo).with_document(deleted[0].owner.document).outside_revision(deleted[0].owner.revision)).wait().unwrap().unwrap();
@@ -7563,7 +7561,7 @@ fn layer_and_keyframe_deletion_never_emit_delete_toast() {
         apply(command);
         backend.sync().unwrap();
         backend.tick().unwrap();
-        assert!(!backend.native.platform.iter().any(|(_, v)| serde_json::from_value::<pm_panel_media::HostRequest>(v.clone()).is_ok_and(|r| matches!(r.effect, pm_panel_media::Effect::Deleted { .. }))));
+        assert!(!backend.native.typed_platform.iter().any(|action| matches!(action, PlatformAction::Project(r) if matches!(r.effect, pm_panel_media::Effect::Deleted { .. }))));
         kernel.call("synthetic", Request::new(Caller::native(), pm_kernel::HistoryCall::Undo)).wait().unwrap().unwrap();
         assert_eq!(kernel.published("synthetic").unwrap().snapshot.document.to_value().unwrap(), before);
     }

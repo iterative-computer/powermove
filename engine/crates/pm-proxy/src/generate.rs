@@ -1,5 +1,4 @@
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +8,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tempfile::NamedTempFile;
 
+use crate::scale::{Codes, Grid};
 use crate::{
     ProxyError, ProxyRecipe, ProxyStore, Result, StoredProxy, disk_guard_for_job,
     estimated_output_bytes, free_bytes,
@@ -194,42 +194,31 @@ fn verify_source_hash(
     expected: &str,
     control: &GenerationControl<'_>,
 ) -> Result<()> {
-    let mut file = File::open(source)?;
-    let before = file.metadata()?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 1 << 20];
-    let mut was_paused = false;
-    loop {
-        if control.cancel.load(Ordering::Relaxed) {
-            return Err(ProxyError::Cancelled);
-        }
-        while (control.pause)() {
-            if !was_paused {
-                (control.on_pause)(Some(PauseReason::InteractiveWork));
-                was_paused = true;
-            }
+    let actual = crate::store::hash_file(
+        source,
+        &mut vec![0; 1 << 20],
+        "source changed while it was hashed",
+        || {
+            let mut was_paused = false;
             if control.cancel.load(Ordering::Relaxed) {
                 return Err(ProxyError::Cancelled);
             }
-            thread::sleep(Duration::from_millis(200));
-        }
-        if was_paused {
-            (control.on_pause)(None);
-            was_paused = false;
-        }
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let after = std::fs::metadata(source)?;
-    if before.len() != after.len() || before.modified()? != after.modified()? {
-        return Err(ProxyError::InvalidMedia(
-            "source changed while it was hashed".into(),
-        ));
-    }
-    let actual = hasher.finalize().to_hex().to_string();
+            while (control.pause)() {
+                if !was_paused {
+                    (control.on_pause)(Some(PauseReason::InteractiveWork));
+                    was_paused = true;
+                }
+                if control.cancel.load(Ordering::Relaxed) {
+                    return Err(ProxyError::Cancelled);
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            if was_paused {
+                (control.on_pause)(None);
+            }
+            Ok(())
+        },
+    )?;
     if actual != expected.to_ascii_lowercase() {
         return Err(ProxyError::InvalidMedia(
             "source changed since its content hash was recorded".into(),
@@ -329,11 +318,20 @@ fn has_alpha(v: &Value) -> bool {
     })
 }
 
+fn rgb_output_matrix(video: &Value) -> &'static str {
+    if string(video, "color_primaries") == Some("bt2020") {
+        "bt2020nc"
+    } else {
+        "bt709"
+    }
+}
+
 /// The source stores R′G′B′ (or palette) samples, which the proxy converts
 /// to Y′CbCr.
 fn rgb_source(v: &Value) -> bool {
     string(v, "color_space") == Some("gbr")
-        || string(v, "pix_fmt").is_some_and(pm_media::ff::rgb_pixel_format)
+        || string(v, "pix_fmt")
+            .is_some_and(|f| pm_media::ff::rgb_pixel_format(f) || f.starts_with("xyz"))
 }
 
 /// The source's colour reading as FFmpeg tag values, one per field: what the
@@ -452,32 +450,33 @@ fn transcode(
     cmd.args(["-map_metadata:s:v:0", "0:s:v:0"]);
     let rgb_source = rgb_source(source_video);
     let (reading, full_range) = source_reading(source_video, native_source)?;
-    let output_matrix = if string(source_video, "color_primaries") == Some("bt2020") {
-        "bt2020nc"
-    } else {
-        "bt709"
-    };
+    let output_matrix = rgb_output_matrix(source_video);
     // The frames carry the reading as well as the container: VideoToolbox
     // writes the frame's properties into the bitstream, and an untagged
     // source's frames have none.
     let [(_, primaries), (_, transfer), (_, matrix), _] = &reading;
-    let scale = if rgb_source {
-        format!(
-            "scale={}:{}:flags=lanczos:in_range=full:out_range=tv:out_color_matrix={output_matrix},\
-             setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={output_matrix}:range=tv",
-            recipe.width, recipe.height
-        )
+    let native_video = native_source
+        .probe
+        .video
+        .as_ref()
+        .ok_or_else(|| ProxyError::InvalidMedia("source has no video".into()))?;
+    let (codes, matrix) = if rgb_source {
+        let matrix = output_matrix;
+        (Codes::Rgb { matrix }, matrix)
     } else {
         // Limited-range Y′CbCr codes pass through unchanged; full-range
         // ones are rescaled (`pm_render::footage::for_copy` reads such a
         // copy).
-        let codes = if full_range { "full" } else { "tv" };
-        format!(
-            "scale={}:{}:flags=lanczos:in_range={codes}:out_range=tv,\
-             setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}:range=tv",
-            recipe.width, recipe.height
-        )
+        let codes = Codes::YCbCr {
+            full: full_range,
+            grid: Grid::of(native_video),
+        };
+        (codes, matrix.as_str())
     };
+    let scale = format!(
+        "{},setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}:range=tv",
+        crate::scale::filter(recipe, &codes)
+    );
     cmd.args([
         "-vf",
         &scale,
@@ -486,12 +485,7 @@ fn transcode(
         "-enc_time_base",
         "demux",
     ]);
-    let pix = match recipe.codec() {
-        "prores_4444" => "ayuv64le",
-        "hevc_10" => "p010le",
-        _ => "p216le",
-    };
-    cmd.args(["-pix_fmt", pix]);
+    cmd.args(["-pix_fmt", crate::scale::encoder_format(recipe)]);
     match recipe.codec() {
         "prores_4444" => {
             cmd.args(["-c:v", "prores_videotoolbox", "-profile:v", "4444"]);
@@ -530,7 +524,7 @@ fn transcode(
     if rgb_source {
         cmd.args(["-colorspace", output_matrix, "-color_range", "tv"]);
     }
-    // `scale` adjusts sample aspect for the rounded output dimensions to
+    // `zscale` adjusts sample aspect for the rounded output dimensions to
     // preserve display aspect. `-aspect` would override that adjustment.
     let audio_streams = audio(input);
     if !audio_streams.is_empty() {
@@ -571,6 +565,29 @@ fn transcode(
         .and_then(|d| d.parse::<f64>().ok())
         .filter(|d| d.is_finite() && *d > 0.0)
         .map(|d| d * 1e6);
+    let frames = native_source
+        .probe
+        .video
+        .as_ref()
+        .map_or(1, |v| v.frames as u64);
+    run_encoder(
+        request,
+        cmd,
+        destination,
+        estimated_output_bytes(recipe, frames),
+        disk_space,
+        total_us.map(|total| (progress.path(), total)),
+    )
+}
+
+pub(crate) fn run_encoder(
+    request: &GenerationRequest<'_>,
+    mut cmd: Command,
+    destination: &Path,
+    estimated: u64,
+    disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
+    progress: Option<(&Path, f64)>,
+) -> Result<()> {
     let log = NamedTempFile::new_in(request.store.root())?;
     let stderr = log.reopen()?;
     cmd.stdout(Stdio::null()).stderr(Stdio::from(stderr));
@@ -597,8 +614,8 @@ fn transcode(
                 .collect::<String>();
             return Err(ProxyError::Codec(format!("{status}: {tail}")));
         }
-        if let Some(total) = total_us
-            && let Ok(text) = std::fs::read_to_string(progress.path())
+        if let Some((progress, total)) = progress
+            && let Ok(text) = std::fs::read_to_string(progress)
             && let Some(done) = text
                 .lines()
                 .rev()
@@ -610,15 +627,7 @@ fn transcode(
         let disk_low = !disk_guard_pair(
             request.store.root(),
             disk_space,
-            estimated_output_bytes(
-                recipe,
-                native_source
-                    .probe
-                    .video
-                    .as_ref()
-                    .map_or(1, |v| v.frames as u64),
-            )
-            .saturating_sub(std::fs::metadata(destination).map_or(0, |m| m.len())),
+            estimated.saturating_sub(std::fs::metadata(destination).map_or(0, |m| m.len())),
         )?;
         let reason = if disk_low {
             Some(PauseReason::LowDisk)
@@ -643,7 +652,7 @@ fn transcode(
     }
 }
 
-fn disk_guard_pair(
+pub(crate) fn disk_guard_pair(
     root: &Path,
     disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
     output_bytes: u64,
@@ -902,11 +911,7 @@ fn validate(
         }
     }
     if rgb_source(src) {
-        let expected_matrix = if string(src, "color_primaries") == Some("bt2020") {
-            "bt2020nc"
-        } else {
-            "bt709"
-        };
+        let expected_matrix = rgb_output_matrix(src);
         if string(dst, "color_space") != Some(expected_matrix)
             || string(dst, "color_range") != Some("tv")
         {

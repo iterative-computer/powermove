@@ -1,5 +1,5 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
-import { is3DLayer, world3D, parent3D, poseValues3D, CHANNELS_3D,inverse3D } from './space-3d';
+// @ts-nocheck: v1 reference source, maintained here
+import { is3DLayer, parent3D, poseValues3D, CHANNELS_3D, inverse3D } from './space-3d';
 import {layer3DRole} from '../../core/scene3d/layers';
 export function aimProperties3D(layer:any):Array<{key:string;prop:any}> {
   const role=layer3DRole(layer);if(role!=='camera'&&role!=='light')return [];
@@ -28,12 +28,6 @@ export function preserveWorldAim(PM:any,layer:any,world:number[]|null,time:numbe
     else{prop.v+=offset;for(const k of prop.kf)k.v+=offset;}
   }
   PM.touch();
-}
-/** Reparent using ordinary editable channels, keeping key identities and easing. */
-export function preserveParentPose(PM: any, layer: any, parent: any, time: number): void {
-  const aim=worldAim3D(PM,layer,time);
-  preserveWorldPose(PM, layer, is3DLayer(PM,layer) ? world3D(PM,layer,time) : PM.worldMatrix(layer, time), time, parent);
-  preserveWorldAim(PM,layer,aim,time,parent3D(PM,layer,time,parent));
 }
 
 /** Rebase editable channels into a new grouping/parent coordinate space. */

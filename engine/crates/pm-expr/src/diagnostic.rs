@@ -11,21 +11,6 @@ const CONTEXT_NAMES: [&str; 11] = [
     "time", "t", "T", "fps", "value", "layer", "comp", "ch", "idx", "PI", "Math",
 ];
 
-/// `EXPRESSION_NAMES`: context names, helpers, then `Math` functions. The
-/// native dialect adds `frame` after `fps`.
-pub fn expression_names(dialect: Dialect) -> Vec<&'static str> {
-    let mut names = Vec::with_capacity(40);
-    for name in CONTEXT_NAMES {
-        names.push(name);
-        if name == "fps" && dialect == Dialect::Native {
-            names.push("frame");
-        }
-    }
-    names.extend(Helper::ALL.iter().map(|h| h.name()));
-    names.extend(MathFunction::ALL.iter().map(|m| m.name()));
-    names
-}
-
 fn is_known(name: &str, dialect: Dialect) -> bool {
     CONTEXT_NAMES.contains(&name)
         || (dialect == Dialect::Native && name == "frame")
@@ -33,16 +18,7 @@ fn is_known(name: &str, dialect: Dialect) -> bool {
         || MathFunction::from_name(name).is_some()
 }
 
-/// `expressionDiagnostic(source)`: `None` when the editor accepts the
-/// expression, otherwise the message it shows. Identifiers are checked on the
-/// parsed tree (string literals and member keys are not names), in the order
-/// `expression.ts` visits nodes, so the first problem reported is the same.
-pub fn expression_diagnostic(source: &str, dialect: Dialect) -> Option<String> {
-    let units: Vec<u16> = source.encode_utf16().collect();
-    expression_diagnostic_utf16(&units, dialect)
-}
-
-/// [`expression_diagnostic`] for a JavaScript string given as UTF-16 code
+/// `expressionDiagnostic(source)` for a JavaScript string given as UTF-16 code
 /// units (lone surrogates allowed).
 pub fn expression_diagnostic_utf16(units: &[u16], dialect: Dialect) -> Option<String> {
     if units.len() > MAX_SOURCE_CHARS {

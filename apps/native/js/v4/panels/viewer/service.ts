@@ -5,8 +5,8 @@ import { snapshot, type ViewerSnapshot } from "./contract";
 
 export const viewerChannel = "viewer.chrome";
 export const viewerCommand = "viewer.chrome.drive";
-/** A worker client. The app must register these routes to the Rust Session.
- * No optimistic model/document mirror, local settings writes or automatic retries.
+/** Client of the native viewer session: no optimistic copy of the model, no
+ * local settings writes and no automatic retries.
  */
 export class ViewerService {
   private current: ViewerSnapshot | undefined;

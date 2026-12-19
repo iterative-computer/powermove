@@ -2788,12 +2788,7 @@ fn brush_cross_factor(k:f32, ax:vec2f, v:vec2f, l:vec2f) -> f32 {
 // Only the first GGX reflection is traced by metal photons. The coating,
 // diffuse substrate, sheen and recovered multiple scattering still need
 // both ordinary light sampling and the matching BSDF-hit estimate.
-struct Reflection { total: vec3f, residual: vec3f }
 var<private> photon_lighting: bool = false;
-fn eval_reflect(m: Material, n: vec3f, v: vec3f, l: vec3f) -> vec3f {
-  let f = reflection_parts(m, n, v, l);
-  return select(f.total, f.residual, photon_lighting);
-}
 
 fn isotropic_multiple_scattering(m: Material, nv: f32, nl: f32) -> vec3f {
   let q = clamp(m.spec.x, 0., 1.) * 15.;
@@ -2821,95 +2816,6 @@ fn polished_response(m: Material, n: vec3f, v: vec3f, l: vec3f) -> vec4f {
     f += isotropic_multiple_scattering(m, nv, nl);
   }
   return vec4f(f, ndf_factor * smith_g1(nv, a)) * sampling_lobes.y;
-}
-
-// BSDF × cos for reflection (coat over specular + diffuse).
-fn reflection_parts(m: Material, n: vec3f, v: vec3f, l: vec3f) -> Reflection {
-  // A two-sided thin Lambert sheet: reflection + diffuse transmission sum to
-  // the leaf albedo. It has no fictitious solid-glass interior or random walk.
-  if (thin_leaf(m)) {
-    let f = sampling_lobes.x * m.base.xyz * abs(dot(n,l)) / PI * select(0.35,0.65,dot(n,l)>=0.);
-    return Reflection(f, f);
-  }
-  if (is_hair(m)) {
-    let hp = eval_hair_pdf(m, n, v, l);
-    return Reflection(hp.total, hp.residual);
-  }
-  let nl = dot(n, l);
-  let nv = dot(n, v);
-  if (nl <= 0.0 || nv <= 0.0) { return Reflection(vec3f(0.), vec3f(0.)); }
-  let h = safe_normalize(v + l);
-  let nh = max(dot(n, h), 0.0);
-  let vh = max(dot(v, h), 0.0);
-  let metallic = m.base.w;
-  let a = m.spec.x * m.spec.x;
-  let F = thin_film(m, vh);
-  var spec = F * ggx_d(nh, a) * smith_g2(nv, nl, a) / (4.0 * nv);
-  var multi = vec3f(0.);
-  let recover = metallic > 0. && m.layers.y <= 0.;
-  let diffuse_base = metallic < 1. && m.spec.w < 1. && m.emit.w <= 0.;
-  let blend = select(0., brushed_base_blend(m), diffuse_base);
-  var diffuse_weight = 1.;
-  if (diffuse_base && blend < 1.) {
-    diffuse_weight = isotropic_diffuse_weight(m, nv, nl);
-  }
-  if (spec_on(262144u) && m.extra.w != 0.0) {
-    let local = transpose(aniso_frame(n));
-    let ax = aniso_alpha(a, m.extra.w);
-    let view = local * v;
-    let light = local * l;
-    let lambda_v = aniso_lambda(view, ax);
-    let lambda_l = aniso_lambda(light, ax);
-    let dg = aniso_d(local * h, ax) / (1. + lambda_v + lambda_l);
-    spec = F * dg / (4.0 * nv);
-    if (recover || blend > 0.) {
-      let q_fit = saturate(vec2f(m.spec.x, abs(m.extra.w))) * vec2f(10., 5.);
-      let p_fit = min(vec2u(q_fit), vec2u(9u, 4u));
-      let f_fit = q_fit - vec2f(p_fit);
-      let i_fit = p_fit.x * 6u + p_fit.y;
-      let loss = vec2f(aniso_loss_at(i_fit, f_fit, view.xy * ax, lambda_v, m.extra.w < 0.),
-                       aniso_loss_at(i_fit, f_fit, light.xy * ax, lambda_l, m.extra.w < 0.));
-      // Preserve near-mirror precision by interpolating the change from
-      // normal incidence per squared slope width.
-      let c2_fit = aniso_loss_col(i_fit, f_fit, 2u);
-      let mean_loss = c2_fit.z + c2_fit.w * dot(ax, ax);
-      if (recover) {
-        let narrow = select(vec2f(view.x, light.x), vec2f(view.y, light.y), m.extra.w > 0.);
-        let angular = brush_kernel(brush_correlation(m), narrow, aniso_loss_col(i_fit, f_fit, 3u));
-        let across = brush_cross_factor(m.extra.w, ax, view.xy, light.xy);
-        multi = ggx_multiscatter(m, nl, 1. - mean_loss, loss) * (angular * across);
-      }
-      if (blend > 0.) {
-        let weight = brushed_diffuse_weight(m, ax, view, light, 1. - loss, 1. - mean_loss);
-        diffuse_weight = mix(diffuse_weight, weight, blend);
-      }
-    }
-  } else if (recover) {
-    multi = isotropic_multiple_scattering(m, nv, nl);
-  }
-  let tr = m.spec.w * (1.0 - metallic);
-  // Glass reflects through its transmission lobe (Fresnel-weighted with the
-  // refraction); here only the opaque part's specular remains.
-  spec = spec * (1.0 - tr) + multi;
-  let diff = select(m.base.xyz * (1.0 - metallic) * (1.0 - m.spec.w) * diffuse_weight * nl / PI, vec3f(0.0), m.emit.w > 0.0);
-  var coat = 0.0;
-  var atten = 1.0;
-  if (spec_on(134217728u) && m.spec.y > 0.0) {
-    let ca = m.spec.z * m.spec.z;
-    let fc = m.spec.y * fresnel_dielectric(vh, 1.5);
-    let cnv=max(dot(shading.coat_normal,v),1e-4);let cnl=max(dot(shading.coat_normal,l),0.);let cnh=max(dot(shading.coat_normal,h),0.);
-    coat = fc * ggx_d(cnh, ca) * smith_g2(cnv, cnl, ca) / (4.0 * cnv);
-    atten = 1.0 - m.spec.y * coat_layer_albedo(m.spec.z, cnv);
-  }
-  let layer = sheen_layer_weight(m,nv,nl);
-  let top = sampling_lobes.y * vec3f(coat);
-  let fabric = sampling_lobes.x * sheen(m, n, v, l, nh, nl, nv);
-  let matte = sampling_lobes.x * diff;
-  // Evaluate the small residual directly to avoid cancellation at a glint.
-  return Reflection(
-    top + (fabric + (sampling_lobes.y * spec + matte) * layer) * atten,
-    top + (fabric + (sampling_lobes.y * multi + matte) * layer) * atten,
-  );
 }
 
 // Thin-film interference integrates polarized Airy reflectance over the
@@ -3520,9 +3426,6 @@ fn sample_rig(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> vec3f {
     value *= transmittance(p - select(vec3f(0.), n * ray_epsilon() * 2., (thin_leaf(m) || is_hair(m)) && dot(n, s.dir) < 0.), s.dir, s.dist);
   }
   return value;
-}
-fn sample_one_light(li:u32,p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit: bool) -> vec3f {
-  return sample_one_light_pmf(li, light_selection_pdf(li, p), p, n, v, m, w, floor_hit);
 }
 fn sample_one_light_pmf(li:u32,sel_pmf:f32,p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit: bool) -> vec3f {
   if (!light_links_surface(li, select(shading.light_group, 0u, floor_hit))) { return vec3f(0.0); }
@@ -4659,9 +4562,6 @@ fn motion_lens_budget(px: vec2f) -> u32 {
   return 1u;
 }
 
-const FIRST_GAIN: f32 = 2.;
-const FIRST_KEEP: f32 = .2;
-const FAR_GAIN: f32 = .5;
 fn path_core(px: vec2f)->Sample {
   near_epsilon = 1e30;
   sampling_lobes=vec2f(1.);

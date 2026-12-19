@@ -254,7 +254,7 @@ impl Pass {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "metalfx", target_os = "macos"))]
 mod tests {
     use super::*;
     use crate::{

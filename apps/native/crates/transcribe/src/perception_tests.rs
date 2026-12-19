@@ -412,10 +412,10 @@ fn a_cut_edge_in_a_sounding_word_snaps_onto_quiet_or_is_held() {
     let same = |t: f64| t;
     let c = clip(&words, &levels, &quiet, &same);
     // Inside the word's timing but on measured quiet: kept.
-    assert_eq!(place_edge(&c, 1.62, false), Placed::Kept);
-    assert_eq!(place_edge(&c, 3.3, false), Placed::Kept);
+    assert_eq!(place_edge_within(&c, 1.62, false, None, None), Placed::Kept);
+    assert_eq!(place_edge_within(&c, 3.3, false, None, None), Placed::Kept);
     // 1.46 s is in "alpha" while it sounds; quiet starts a frame or two on.
-    match place_edge(&c, 1.46, false) {
+    match place_edge_within(&c, 1.46, false, None, None) {
         Placed::Snapped { to, word } => {
             assert_eq!(word, "“alpha”");
             assert!(to > 1.5 && to - 1.46 <= SNAP_LIMIT + 1e-6, "{to}");
@@ -424,7 +424,7 @@ fn a_cut_edge_in_a_sounding_word_snaps_onto_quiet_or_is_held() {
         other => panic!("{other:?}"),
     }
     // The middle of "beta": quiet is over half a second away either side.
-    match place_edge(&c, 2.3, false) {
+    match place_edge_within(&c, 2.3, false, None, None) {
         Placed::Held {
             word,
             quiet_before,
@@ -449,11 +449,11 @@ fn a_cut_edge_in_a_sounding_word_snaps_onto_quiet_or_is_held() {
     let missed = sound(4., &[(1.0, 2.0, "voice")]);
     let (levels, _, quiet) = read(&missed);
     let c = clip(&[], &levels, &quiet, &same);
-    match place_edge(&c, 1.5, false) {
+    match place_edge_within(&c, 1.5, false, None, None) {
         Placed::Held { word, .. } => assert_eq!(word, "sound at speaking level no word explains"),
         other => panic!("{other:?}"),
     }
-    assert!(matches!(place_edge(&c, 1.95, false), Placed::Snapped { .. }));
+    assert!(matches!(place_edge_within(&c, 1.95, false, None, None), Placed::Snapped { .. }));
 }
 
 /// w248: the one-breath dip is read against the recording's own speaking
@@ -483,7 +483,7 @@ fn the_one_breath_dip_follows_the_recording_level() {
         let (levels, _, quiet) = read(&pcm);
         let same = |t: f64| t;
         let c = clip(&words, &levels, &quiet, &same);
-        match place_edge(&c, 1.52, false) {
+        match place_edge_within(&c, 1.52, false, None, None) {
             Placed::Snapped { to, word } => {
                 assert!((to - 1.5).abs() < 1e-6, "gain {gain}: {to}");
                 assert!(word.starts_with("the dip between “but” and “um”"), "gain {gain}: {word}");
@@ -520,19 +520,19 @@ fn an_edge_between_words_said_in_one_breath_goes_at_their_dip() {
     let same = |t: f64| t;
     let c = clip(&words, &levels, &quiet, &same);
     assert!(!c.quiet_at(1.51), "no quiet run at the junction");
-    match place_edge(&c, 1.52, false) {
+    match place_edge_within(&c, 1.52, false, None, None) {
         Placed::Snapped { to, word } => {
             assert!((to - 1.5).abs() < 1e-6, "{to}");
             assert!(word.starts_with("the dip between “but” and “um”"), "{word}");
         }
         other => panic!("{other:?}"),
     }
-    match place_edge(&c, 3.0, false) {
+    match place_edge_within(&c, 3.0, false, None, None) {
         Placed::Held { word, .. } => assert_eq!(word, "“it” and “goes” where they run together"),
         other => panic!("{other:?}"),
     }
     // The clip's very first word starts at the media's first moment.
-    assert_eq!(place_edge(&c, 0.0, false), Placed::Kept);
+    assert_eq!(place_edge_within(&c, 0.0, false, None, None), Placed::Kept);
 }
 
 /// "um" runs into "today" in one breath: the voice dips about 12 dB between
@@ -570,9 +570,9 @@ fn words_said_in_one_breath_are_cut_at_their_lowest_point_without_a_click() {
     };
     let mut c = clip(&words, &levels, &quiet, &same);
     // Levels only: no quiet in reach, no -44 dBFS dip, so held as before.
-    assert!(matches!(place_edge(&c, 1.53, false), Placed::Held { .. }));
+    assert!(matches!(place_edge_within(&c, 1.53, false, None, None), Placed::Held { .. }));
     c.pcm = Some(&slice);
-    let (to, dip_db, below_db) = match place_edge(&c, 1.53, false) {
+    let (to, dip_db, below_db) = match place_edge_within(&c, 1.53, false, None, None) {
         Placed::Tight { to, word, dip_db, below_db } => {
             assert_eq!(word, "the lowest point between “um” and “today”");
             (to, dip_db, below_db)
@@ -603,12 +603,12 @@ fn words_said_in_one_breath_are_cut_at_their_lowest_point_without_a_click() {
     assert!((pcm[raw] - pcm[a - 1]).abs() > 0.05, "{}", pcm[raw]);
     // An out edge lands on a frame (the piece before it ends on one): here
     // the dip is on a frame.
-    match place_edge(&c, 1.5, true) {
+    match place_edge_within(&c, 1.5, true, None, None) {
         Placed::Tight { to, .. } => assert!(((to * 30.).round() - to * 30.).abs() < 1e-6 && (to - 1.5).abs() < 0.06, "{to}"),
         other => panic!("{other:?}"),
     }
     // Mid-vowel: nothing dips under the voice either side; held.
-    assert!(matches!(place_edge(&c, 1.75, false), Placed::Held { .. }), "{:?}", place_edge(&c, 1.75, false));
+    assert!(matches!(place_edge_within(&c, 1.75, false, None, None), Placed::Held { .. }), "{:?}", place_edge_within(&c, 1.75, false, None, None));
 }
 
 #[test]
@@ -868,12 +868,12 @@ fn a_tight_edge_never_enters_the_word_it_keeps() {
     let mut c = clip(&words, &levels, &quiet, &same);
     c.pcm = Some(&slice);
     // Where "today" begins (the um is cut): not past 1.47.
-    match place_edge(&c, 1.47, false) {
+    match place_edge_within(&c, 1.47, false, None, None) {
         Placed::Tight { to, .. } | Placed::Snapped { to, .. } => assert!(to <= 1.47 + 1e-6, "{to}"),
         _ => {}
     }
     // Where a kept "um" ends (today is cut): free to go to 1.50.
-    match place_edge(&c, 1.47, true) {
+    match place_edge_within(&c, 1.47, true, None, None) {
         Placed::Tight { to, .. } => assert!(to >= 1.46 - 1e-6, "{to}"),
         other => panic!("{other:?}"),
     }
@@ -915,7 +915,7 @@ fn on_a_noisy_floor_an_edge_snaps_to_the_local_room_tone() {
     let same = |t: f64| t;
     let c = clip(&words, &levels, &quiet, &same);
     // In "rich"'s timing but only street sound: onto the room tone near it.
-    match place_edge(&c, 1.1, true) {
+    match place_edge_within(&c, 1.1, true, None, None) {
         Placed::Snapped { to, word } => {
             assert!((to - 1.1).abs() <= SNAP_LIMIT + 1e-6 && to > 1.02, "{to}");
             assert!(word.contains("room tone"), "{word}");
@@ -924,7 +924,7 @@ fn on_a_noisy_floor_an_edge_snaps_to_the_local_room_tone() {
     }
     // In the middle of the voiced word: no room tone in reach.
     assert!(
-        !matches!(place_edge(&c, 0.75, true), Placed::Snapped { ref word, .. } if word.contains("room tone"))
+        !matches!(place_edge_within(&c, 0.75, true, None, None), Placed::Snapped { ref word, .. } if word.contains("room tone"))
     );
 }
 
@@ -939,7 +939,7 @@ fn an_edge_never_moves_past_the_words_its_cut_names() {
     let words = [w("crazy", 1.0, 1.5), w("um", 1.5, 1.56)];
     let same = |t: f64| t;
     let c = clip(&words, &levels, &quiet, &same);
-    match place_edge(&c, 1.5, true) {
+    match place_edge_within(&c, 1.5, true, None, None) {
         Placed::Snapped { to, .. } => assert!(to > 1.56, "{to}"),
         other => panic!("{other:?}"),
     }
@@ -1017,7 +1017,7 @@ fn a_room_tone_snap_never_lands_inside_the_word_it_keeps() {
     // The dip is room tone by the measure (the street after "are" sets it),
     // three frames before the edge.
     assert!(c.room_tone(2.1, &[2.0]).is_some(), "the dip reads as the room");
-    match place_edge(&c, 2.1, true) {
+    match place_edge_within(&c, 2.1, true, None, None) {
         Placed::Snapped { to, .. } | Placed::Tight { to, .. } => {
             assert!(!(1.62..2.08).contains(&to), "{to} is inside \"people\"")
         }

@@ -74,17 +74,18 @@ pub(super) struct Resampling {
 }
 
 impl Resampling {
-    pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
-        let _ = (width, height);
-        let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        let make = |name| {
+    fn make_buffers(device: &wgpu::Device, size: u64) -> [wgpu::Buffer; 2] {
+        ["reservoir a", "reservoir b"].map(|label| {
             device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(name),
-                size: RESERVOIR_STRIDE_BYTES,
-                usage: rw,
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
-        };
+        })
+    }
+
+    pub fn new(device: &wgpu::Device) -> Self {
         Self {
             layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("studio reservoirs"),
@@ -96,7 +97,7 @@ impl Resampling {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            buffers: [make("reservoir a"), make("reservoir b")],
+            buffers: Self::make_buffers(device, RESERVOIR_STRIDE_BYTES),
             groups: None,
             index: 0,
             di_valid: false,
@@ -126,16 +127,8 @@ impl Resampling {
         if self.buffers[0].size() <= RESERVOIR_STRIDE_BYTES {
             return;
         }
-        let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         self.groups = None;
-        self.buffers = std::array::from_fn(|i| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(if i == 0 { "reservoir a" } else { "reservoir b" }),
-                size: RESERVOIR_STRIDE_BYTES,
-                usage: rw,
-                mapped_at_creation: false,
-            })
-        });
+        self.buffers = Self::make_buffers(device, RESERVOIR_STRIDE_BYTES);
         self.index = 0;
         self.invalidate();
     }
@@ -159,14 +152,7 @@ impl Resampling {
         if self.buffers[0].size() >= size {
             return false;
         }
-        self.buffers = std::array::from_fn(|_| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("live reservoirs"),
-                size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
+        self.buffers = Self::make_buffers(device, size);
         self.groups = None;
         self.index = 0;
         self.di_valid = false;

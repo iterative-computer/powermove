@@ -3,7 +3,7 @@
 //! There is no renderer, document writer, codec fallback or fake job in this module.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -483,80 +483,4 @@ impl Intent {
         planned.validate().map_err(|e| e.to_string())?;
         Ok(Some(planned))
     }
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Destination {
-    File(PathBuf),
-    Folder(PathBuf),
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BeginResult<J> {
-    DestinationCancelled,
-    Started(J),
-}
-/// Implement on a worker; UI enqueues requests and never calls these inline.
-/// A host must reserve the per-project export slot before entering `begin` and
-/// release it on cancelled destination/error. Capability checks precede all work.
-pub trait ExportHost {
-    /// A pin of the actual kernel snapshot/revision, NOT a JS document mirror.
-    type Frozen;
-    type Job;
-    fn available(&self, format: Format) -> Result<(), String>;
-    /// Preserve unknown defaults and archive prior same-name presets. Wait only
-    /// on the worker for the real actor ack, including durability errors.
-    fn remember(&mut self, options: &Options) -> Result<Self::Frozen, String>;
-    /// NSSavePanel or NSOpenPanel (PNG folder), nested on the Export sheet.
-    fn choose_destination(
-        &mut self,
-        suggested: &str,
-        folder: bool,
-    ) -> Result<Option<Destination>, String>;
-    /// Freeze intent into engine-service ExportRequest/JobSpec::Export; register
-    /// TaskKind::Export in BackgroundTasks, start_scheduled with interactive
-    /// activity, originals only, verified no-clobber publication. This method
-    /// must refuse unsupported captions/resources rather than omit them.
-    fn render(
-        &mut self,
-        frozen: Self::Frozen,
-        intent: Intent,
-        destination: Destination,
-    ) -> Result<Self::Job, String>;
-    /// PMV4 portable writer with original-media closure; no render job/encoder.
-    fn save_project(
-        &mut self,
-        frozen: Self::Frozen,
-        destination: PathBuf,
-    ) -> Result<Self::Job, String>;
-}
-/// Implements B440/A264: remember → destination → work. Cancelling the picker
-/// never touches engine resources; a failure never becomes success-shaped data.
-pub fn begin<H: ExportHost>(
-    host: &mut H,
-    name: &str,
-    options: &Options,
-    has_audio: bool,
-    caption_layers: usize,
-) -> Result<BeginResult<H::Job>, String> {
-    let intent = options.intent(has_audio, caption_layers)?;
-    host.available(options.format)?;
-    let frozen = host.remember(options)?;
-    let folder = options.format == Format::Png;
-    let suggested = format!("{name}.{}", options.format.extension());
-    let Some(destination) = host.choose_destination(&suggested, folder)? else {
-        return Ok(BeginResult::DestinationCancelled);
-    };
-    match (&destination, folder) {
-        (Destination::File(path), false) | (Destination::Folder(path), true)
-            if !path.as_os_str().is_empty() => {}
-        _ => return Err("destination kind does not match export format".into()),
-    }
-    let job = if options.format == Format::Json {
-        let Destination::File(path) = destination else {
-            unreachable!("validated file destination")
-        };
-        host.save_project(frozen, path)?
-    } else {
-        host.render(frozen, intent, destination)?
-    };
-    Ok(BeginResult::Started(job))
 }

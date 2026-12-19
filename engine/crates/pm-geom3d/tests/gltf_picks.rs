@@ -173,12 +173,10 @@ fn skinned_picks_follow_the_pose() {
 /// S7's targets on the 1M-vertex skinned model: the first pick after a
 /// time change ≤ 33 ms, picks at an unchanged frame ≤ 2 ms.
 #[test]
-#[ignore]
+#[ignore = "manual 1M-vertex benchmark; set PM_GLTF_BIG"]
 fn million_vertex_picks_meet_the_targets() {
-    let Some(path) = std::env::var_os("PM_GLTF_BIG") else {
-        eprintln!("PM_GLTF_BIG not set");
-        return;
-    };
+    let path = std::env::var_os("PM_GLTF_BIG")
+        .expect("set PM_GLTF_BIG=/path/to/model.glb to run the 1M-vertex pick benchmark");
     let bytes = std::fs::read(path).unwrap();
     let t0 = std::time::Instant::now();
     let model = Arc::new(gltf::load(&bytes).expect("loads"));

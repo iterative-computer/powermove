@@ -774,19 +774,22 @@ fn exports_after_preview_renders_equal_empty_cache_exports() {
     let mut fresh = Renderer::headless().unwrap();
     let empty_cache = encoder_input(&mut fresh);
     let mut warmed = Renderer::headless().unwrap();
-    let mut routing = StillRouting::new();
     for (edge, n) in [(160u32, 0u64), (80, 3), (160, 7), (80, 14), (320, 9)] {
         let t = Ticks::new(n as i64 * TICKS_PER_SECOND / 30).unwrap();
-        render_still(
+        let size = Size::new(edge, (edge * 9 / 16).max(2));
+        let request = pm_render::RenderRequest {
+            output_kind: pm_render::OutputKind::Final,
+            ..pm_render::RenderRequest::sized(size, Precision::Float16)
+        };
+        render_frame(
             &mut warmed,
             &document,
             "Ptest-root",
             t,
-            edge,
+            &request,
             &j.media,
-            &mut routing,
             &Unrestricted,
-            1,
+            pass_key(1, size),
             &AtomicBool::new(false),
         )
         .unwrap();

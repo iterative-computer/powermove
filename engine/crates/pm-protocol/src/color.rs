@@ -46,29 +46,6 @@ pub enum Primaries {
     Unspecified,
 }
 
-impl Primaries {
-    pub const fn h273(self) -> u8 {
-        match self {
-            Primaries::Bt709 => 1,
-            Primaries::Bt601_625 => 5,
-            Primaries::Bt601_525 => 6,
-            Primaries::Bt2020 => 9,
-            Primaries::DisplayP3 => 12,
-            Primaries::Bt470M => 4,
-            Primaries::GenericFilm => 8,
-            Primaries::DciP3 => 11,
-            Primaries::Ebu3213 => 22,
-            Primaries::SGamut3
-            | Primaries::SGamut3Cine
-            | Primaries::VGamut
-            | Primaries::AwgGen3
-            | Primaries::AwgGen4
-            | Primaries::AppleWideGamut
-            | Primaries::Unspecified => 2,
-        }
-    }
-}
-
 /// How code values map to light.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -174,17 +151,6 @@ pub enum ChromaSiting {
 }
 
 impl ChromaSiting {
-    pub const fn h273(self) -> u8 {
-        match self {
-            ChromaSiting::Left => 0,
-            ChromaSiting::Center => 1,
-            ChromaSiting::TopLeft => 2,
-            ChromaSiting::Top => 3,
-            ChromaSiting::BottomLeft => 4,
-            ChromaSiting::Bottom => 5,
-        }
-    }
-
     /// Whether chroma samples are horizontally co-sited with luma samples.
     /// Co-sited samples are kept exact by upsampling and by point decimation
     /// in the encoder-input shader.
@@ -230,29 +196,6 @@ pub struct ColorDescription {
     pub alpha: AlphaMode,
     /// Code value bit depth of the stored samples (8, 10, 12, 16, or 32 for float).
     pub bit_depth: u8,
-}
-
-impl ColorDescription {
-    /// The Standard reading of an sRGB still or a full-range RGB frame.
-    pub const SRGB_RGBA8: Self = Self {
-        primaries: Primaries::Bt709,
-        transfer: Transfer::DisplayE,
-        matrix: MatrixCoefficients::Identity,
-        range: Range::Full,
-        subsampling: Subsampling::S444,
-        siting: ChromaSiting::Center,
-        alpha: AlphaMode::Straight,
-        bit_depth: 8,
-    };
-
-    /// Whether reading this source into the working space is the identity:
-    /// BT.709 primaries and E transfer in Standard color. Premultiplied
-    /// identity sources are used as they are; others unpremultiply first.
-    pub fn input_is_identity(&self, working: WorkingEncoding) -> bool {
-        working == WorkingEncoding::Standard
-            && self.primaries == Primaries::Bt709
-            && self.transfer == Transfer::DisplayE
-    }
 }
 
 /// The encoding of intermediates (section 8).
@@ -408,14 +351,6 @@ impl ProjectColor {
             WorkingEncoding::Standard
         }
     }
-
-    /// Color depth is shared with the shipped engine; only the additional
-    /// color operations require the native engine.
-    pub fn requires_native(&self) -> bool {
-        self.mode != Self::DEFAULT.mode
-            || self.linear_blending
-            || self.blend_domain != Self::DEFAULT.blend_domain
-    }
 }
 
 /// The nine blend modes.
@@ -442,21 +377,6 @@ impl BlendMode {
             BlendMode::Screen | BlendMode::Overlay | BlendMode::SoftLight
         )
     }
-}
-
-/// 3D tone mapping (decision 17): curves differ by design at cutover.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    tag = "kind"
-)]
-pub enum ToneMapping3d {
-    /// Native 3D: three.js r180 `ACESFilmicToneMapping` with its
-    /// `exposure / 0.6` pre-scale, then three's sRGB OETF, per fragment.
-    AcesFilmicR180 { exposure: f64 },
-    /// Blender: AgX view transform to piecewise-sRGB PNG codes (pinned worker settings).
-    AgxBlender,
 }
 
 /// An output's color tag choice (section 9, output tags).
@@ -543,29 +463,6 @@ impl OutputColor {
     }
 }
 
-/// The color-related components of a render cache key (section 8). The
-/// render graph hashes [`ColorKey::key_bytes`] together with its other inputs.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ColorKey {
-    pub working: WorkingEncoding,
-    pub precision: Precision,
-    pub blend_domain: BlendDomain,
-    pub output: OutputColor,
-    pub dither: bool,
-}
-
-impl ColorKey {
-    /// A stable byte encoding (positional MessagePack, no maps), identical on
-    /// every target.
-    pub fn key_bytes(&self) -> Vec<u8> {
-        rmp_serde::to_vec(self).expect("color keys always encode")
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Normative reference functions
-// ---------------------------------------------------------------------------
 
 const E_LINEAR_BREAK: f64 = 0.003_130_8;
 const E_ENCODED_BREAK: f64 = 0.040_45;
@@ -593,17 +490,6 @@ pub fn display_decode(encoded: f64) -> f64 {
     linear.copysign(encoded)
 }
 
-/// three.js r180's `sRGBTransferOETF`, which the native 3D pass reproduces
-/// for parity: exponent 0.41666 (not 1/2.4) and no extension below 0.
-/// Only the 3D scene pass uses this; compositing uses [`display_encode`].
-pub fn three_r180_srgb_oetf(linear: f64) -> f64 {
-    if linear <= E_LINEAR_BREAK {
-        linear * 12.92
-    } else {
-        libm::pow(linear, 0.41666) * 1.055 - 0.055
-    }
-}
-
 /// BT.1886 EOTF with zero black level (pure gamma 2.4), extended odd-symmetric.
 pub fn bt1886_decode(encoded: f64) -> f64 {
     libm::pow(encoded.abs(), 2.4).copysign(encoded)
@@ -620,48 +506,6 @@ pub fn bt709_inverse_oetf(encoded: f64) -> f64 {
     linear.copysign(encoded)
 }
 
-/// three.js r180 `ACESFilmicToneMapping` on linear BT.709 RGB, including
-/// the `exposure / 0.6` pre-scale and the final saturate. The result is
-/// linear; the 3D pass then applies [`three_r180_srgb_oetf`].
-pub fn aces_filmic_r180(rgb: [f64; 3], exposure: f64) -> [f64; 3] {
-    // GLSL mat3(vec3, vec3, vec3) takes columns; these are r180's columns.
-    const INPUT: [[f64; 3]; 3] = [
-        [0.59719, 0.07600, 0.02840],
-        [0.35458, 0.90834, 0.13383],
-        [0.04823, 0.01566, 0.83777],
-    ];
-    const OUTPUT: [[f64; 3]; 3] = [
-        [1.60475, -0.10208, -0.00327],
-        [-0.53108, 1.10813, -0.07276],
-        [-0.07367, -0.00605, 1.07602],
-    ];
-    fn mul(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
-        let mut out = [0.0; 3];
-        for (row, value) in out.iter_mut().enumerate() {
-            *value = m[0][row] * v[0] + m[1][row] * v[1] + m[2][row] * v[2];
-        }
-        out
-    }
-    let scale = exposure / 0.6;
-    let mut color = mul(&INPUT, [rgb[0] * scale, rgb[1] * scale, rgb[2] * scale]);
-    for c in &mut color {
-        let a = *c * (*c + 0.024_578_6) - 0.000_090_537;
-        let b = *c * (0.983_729 * *c + 0.432_951_0) + 0.238_081;
-        *c = a / b;
-    }
-    let color = mul(&OUTPUT, color);
-    [
-        color[0].clamp(0.0, 1.0),
-        color[1].clamp(0.0, 1.0),
-        color[2].clamp(0.0, 1.0),
-    ]
-}
-
-/// BT.709 luma of E-encoded values, used by luma mattes (section 9).
-pub fn luma_709(r: f64, g: f64, b: f64) -> f64 {
-    0.2126 * r + 0.7152 * g + 0.0722 * b
-}
-
 /// Below this alpha, premultiplied values are not unpremultiplied at half
 /// float (section 9, alpha).
 pub const UNPREMULTIPLY_ALPHA_FLOOR: f64 = 1.0 / 4096.0;
@@ -670,17 +514,6 @@ pub const UNPREMULTIPLY_ALPHA_FLOOR: f64 = 1.0 / 4096.0;
 /// transform. Additive pixels (α = 0, RGB > 0) never are.
 pub fn may_unpremultiply(alpha: f64) -> bool {
     alpha >= UNPREMULTIPLY_ALPHA_FLOOR
-}
-
-/// The codable range Y′CbCr outputs clip to (section 9), inclusive.
-/// Superwhites and sub-blacks survive the pipeline and clip only here.
-pub const fn ycbcr_codable_range(bit_depth: u8) -> Option<(u32, u32)> {
-    match bit_depth {
-        8 => Some((1, 254)),
-        10 => Some((4, 1019)),
-        12 => Some((16, 4079)),
-        _ => None,
-    }
 }
 
 /// Offsets and scales that normalize integer code values to Y′ in 0..1 and
@@ -692,16 +525,6 @@ pub struct Normalization {
     pub luma_scale: f64,
     pub chroma_offset: f64,
     pub chroma_scale: f64,
-}
-
-impl Normalization {
-    pub fn luma(&self, code: f64) -> f64 {
-        (code - self.luma_offset) / self.luma_scale
-    }
-
-    pub fn chroma(&self, code: f64) -> f64 {
-        (code - self.chroma_offset) / self.chroma_scale
-    }
 }
 
 /// How sample bits sit in their container word.
@@ -816,8 +639,8 @@ mod tests {
         let x420 = normalization(10, SampleAlignment::MsbIn16, Range::Limited);
         for c in [64.0, 512.0, 940.0, 1019.0] {
             let v = c * 64.0;
-            assert!(close(x420.luma(v), (c - 64.0) / 876.0, 1e-12));
-            assert!(close(x420.chroma(v), (c - 512.0) / 896.0, 1e-12));
+            assert!(close((v - x420.luma_offset) / x420.luma_scale, (c - 64.0) / 876.0, 1e-12));
+            assert!(close((v - x420.chroma_offset) / x420.chroma_scale, (c - 512.0) / 896.0, 1e-12));
         }
         // y416: Y' = (v − 4096) / 56064, C = (v − 32768) / 57344.
         let y416 = normalization(16, SampleAlignment::Full16, Range::Limited);
@@ -832,57 +655,12 @@ mod tests {
         let lsb8 = normalization(8, SampleAlignment::Lsb, Range::Limited);
         assert_eq!((lsb8.luma_offset, lsb8.luma_scale), (16.0, 219.0));
         let full8 = normalization(8, SampleAlignment::Lsb, Range::Full);
-        assert_eq!(full8.luma(255.0), 1.0);
-        assert_eq!(full8.chroma(128.0), 0.0);
+        assert_eq!((255.0 - full8.luma_offset) / full8.luma_scale, 1.0);
+        assert_eq!((128.0 - full8.chroma_offset) / full8.chroma_scale, 0.0);
     }
 
     #[test]
-    fn codable_ranges() {
-        assert_eq!(ycbcr_codable_range(8), Some((1, 254)));
-        assert_eq!(ycbcr_codable_range(10), Some((4, 1019)));
-        assert_eq!(ycbcr_codable_range(12), Some((16, 4079)));
-        assert_eq!(ycbcr_codable_range(16), None);
-    }
-
-    #[test]
-    fn aces_r180_reference_points() {
-        assert_eq!(aces_filmic_r180([0.0; 3], 1.0), {
-            // a(0) / b(0) = −0.000090537 / 0.238081, then output matrix, then saturate.
-            [0.0, 0.0, 0.0]
-        });
-        let white = aces_filmic_r180([1.0; 3], 1.0);
-        assert!(white.iter().all(|c| *c > 0.7 && *c < 0.95), "{white:?}");
-        let hot = aces_filmic_r180([100.0; 3], 1.0);
-        assert!(hot.iter().all(|c| close(*c, 1.0, 0.05)), "{hot:?}");
-        // Monotonic in exposure.
-        let a = aces_filmic_r180([0.18; 3], 1.0)[1];
-        let b = aces_filmic_r180([0.18; 3], 2.0)[1];
-        assert!(b > a);
-    }
-
-    #[test]
-    fn three_oetf_differs_from_e_only_slightly() {
-        // The exponents differ by 1/2.4 − 0.41666 ≈ 6.7e-6, so the curves
-        // differ inside (break, 1), meet at 1, and diverge again above 1
-        // (three's curve is not extended, but the 3D pass saturates first).
-        for x in [0.01, 0.18, 0.5, 0.9] {
-            let difference = (three_r180_srgb_oetf(x) - display_encode(x)).abs();
-            assert!(difference > 0.0 && difference < 2e-5, "{x}: {difference}");
-        }
-        assert!((three_r180_srgb_oetf(1.0) - display_encode(1.0)).abs() < 1e-15);
-        assert_eq!(three_r180_srgb_oetf(0.002), display_encode(0.002));
-    }
-
-    #[test]
-    fn identity_input_rule() {
-        let srgb = ColorDescription::SRGB_RGBA8;
-        assert!(srgb.input_is_identity(WorkingEncoding::Standard));
-        assert!(!srgb.input_is_identity(WorkingEncoding::LinearLight));
-        let bt1886 = ColorDescription {
-            transfer: Transfer::Bt1886,
-            ..srgb
-        };
-        assert!(!bt1886.input_is_identity(WorkingEncoding::Standard));
+    fn unpremultiply_alpha_floor() {
         assert!(may_unpremultiply(1.0 / 4096.0));
         assert!(!may_unpremultiply(0.0));
     }
@@ -890,37 +668,5 @@ mod tests {
     #[test]
     fn project_color_default_is_decision_1() {
         assert_eq!(ProjectColor::DEFAULT.working(), WorkingEncoding::Standard);
-        assert!(!ProjectColor::DEFAULT.requires_native());
-        for precision in [Precision::Unorm8, Precision::Float16, Precision::Float32] {
-            assert!(
-                !ProjectColor {
-                    precision,
-                    ..ProjectColor::DEFAULT
-                }
-                .requires_native()
-            );
-        }
-        let linear = ProjectColor {
-            linear_blending: true,
-            ..ProjectColor::DEFAULT
-        };
-        assert!(linear.requires_native());
-    }
-
-    #[test]
-    fn color_key_bytes_are_stable() {
-        let key = ColorKey {
-            working: WorkingEncoding::Standard,
-            precision: Precision::Float16,
-            blend_domain: BlendDomain::HdrSafe,
-            output: OutputColor::Rec709Broadcast,
-            dither: true,
-        };
-        assert_eq!(key.key_bytes(), key.key_bytes());
-        let other = ColorKey {
-            dither: false,
-            ..key
-        };
-        assert_ne!(key.key_bytes(), other.key_bytes());
     }
 }

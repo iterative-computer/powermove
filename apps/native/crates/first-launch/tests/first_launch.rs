@@ -751,57 +751,6 @@ fn production_decrypt_path_refuses_wrong_password_version_and_padding() {
         .is_err()
     );
 }
-#[test]
-fn multiple_snapshot_batches_share_one_verified_closure_pass() {
-    use pm_native_migrate::{
-        indexeddb,
-        migration::{ClosureInput, OwnerKind, migrate_many},
-        snapshot::{BlobCopy, Snapshot},
-    };
-    let t = tempdir().unwrap();
-    let config = profile(t.path());
-    let dir = config
-        .electron_profile
-        .join("IndexedDB/app_powermove_0.indexeddb.leveldb");
-    let blobs = config
-        .electron_profile
-        .join("IndexedDB/app_powermove_0.indexeddb.blob");
-    let a = Snapshot::capture(&dir, Some(&blobs), &t.path().join("a"), BlobCopy::All).unwrap();
-    let b = Snapshot::capture(&dir, Some(&blobs), &t.path().join("b"), BlobCopy::All).unwrap();
-    let records = indexeddb::read(&a).unwrap().records;
-    let closure = ClosureInput {
-        inventoried: [
-            OwnerKind::Current,
-            OwnerKind::Trash,
-            OwnerKind::Take,
-            OwnerKind::Undo,
-            OwnerKind::Redo,
-            OwnerKind::Agent,
-        ]
-        .into_iter()
-        .collect(),
-        references: vec![],
-    };
-    let dest = t.path().join("media");
-    let pass = migrate_many(
-        &[(&a, &records[..1]), (&b, &records[1..])],
-        &closure,
-        &dest,
-        |_| Ok(()),
-    )
-    .unwrap();
-    assert_eq!(pass.records.len(), 3);
-    assert!(pass.cutover_ready);
-    let before = fs::read(dest.join("migration.json")).unwrap();
-    migrate_many(
-        &[(&a, &records[..1]), (&b, &records[1..])],
-        &closure,
-        &dest,
-        |_| panic!("no-op pass"),
-    )
-    .unwrap();
-    assert_eq!(before, fs::read(dest.join("migration.json")).unwrap());
-}
 
 #[test]
 fn interrupted_delta_keeps_unknown_quarantined_archives_and_beta_changes() {
@@ -994,11 +943,29 @@ fn not_now_finishes_without_keychain_and_never_prompts_on_later_launch() {
         values: Vec::new(),
         fail: false,
     };
-    pm_first_launch::retry_secret_consent(&config, &mut access, |_| Ok(())).unwrap();
+    retry_in_attached_library(&config, &mut access);
     assert_eq!(access.reads, 1);
     assert_eq!(access.values.len(), 1);
     assert_eq!(source, files(&config.electron_profile));
 }
+fn retry_in_attached_library(
+    config: &pm_first_launch::Config,
+    access: &mut dyn SecretAccess,
+) -> pm_first_launch::SecretRetryOutcome {
+    let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+    let handle = actor.handle();
+    handle
+        .shell(pm_kernel::session::ShellCall::AttachLibrary {
+            profile: config.native_profile.clone(),
+            format: pm_kernel::persistence::DiskFormat::V1_2,
+            electron_profile: None,
+        })
+        .wait()
+        .unwrap()
+        .unwrap();
+    pm_first_launch::retry_secret_consent_in_library(config, &handle, access, |_| Ok(())).unwrap()
+}
+
 #[test]
 fn later_consent_reads_current_signout_and_keeps_old_ciphertext_archived() {
     let t = tempdir().unwrap();
@@ -1018,7 +985,7 @@ fn later_consent_reads_current_signout_and_keeps_old_ciphertext_archived() {
         values: Vec::new(),
         fail: false,
     };
-    pm_first_launch::retry_secret_consent(&config, &mut access, |_| Ok(())).unwrap();
+    retry_in_attached_library(&config, &mut access);
     assert_eq!(access.reads, 0);
     assert!(access.values.is_empty());
     let old: Value = read(
@@ -1231,7 +1198,7 @@ fn declining_after_partial_secret_import_retains_receipts_and_retries_only_remai
     assert_eq!(state.imported_secrets.len(), 1);
     assert_eq!(state.secrets, SecretStep::Skipped);
     access.fail = false;
-    pm_first_launch::retry_secret_consent(&config, &mut access, |_| Ok(())).unwrap();
+    retry_in_attached_library(&config, &mut access);
     assert_eq!(access.ids.len(), 2);
     assert_eq!(access.reads, 2);
     assert_eq!(source, files(&config.electron_profile));

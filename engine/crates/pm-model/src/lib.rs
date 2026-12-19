@@ -30,7 +30,7 @@ pub mod patch;
 pub mod schema;
 
 pub use doc::{ApplyOutcome, Document, Node, NodeKind};
-pub use ingest::{IngestRate, IngestedTime, ingest_project, ingest_project as v1_ingest};
+pub use ingest::{IngestRate, IngestedTime};
 pub use json::{JsString, Map, Value};
 pub use ops::Op;
 pub use patch::{Patch, PatchError, PatchErrorKind, PathPart};

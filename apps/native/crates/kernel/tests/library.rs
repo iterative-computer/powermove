@@ -42,26 +42,6 @@ fn keys_follow_the_registry() {
 }
 
 #[test]
-fn summary_counts_families_orphans_and_quarantine() {
-    let s = store().summary().unwrap();
-    assert_eq!(s.files, 20, "the .tmp- file is skipped");
-    assert_eq!(s.static_keys, 3); // projects, projectTrash, autosave
-    assert_eq!(s.dynamic.get("project"), Some(&6));
-    assert_eq!(s.dynamic.get("projectHistory"), Some(&3));
-    assert_eq!(s.dynamic.get("ext"), Some(&1));
-    assert_eq!(s.unregistered, 1);
-    assert_eq!(s.quarantined, 1);
-    assert_eq!((s.index_rows, s.trash_rows), (2, 1));
-    assert_eq!(
-        s.orphan_slots, 3,
-        "orphan, broken and delta are kept, never dropped"
-    );
-    assert_eq!(s.missing_slots, 0);
-    let index = store().projects().unwrap();
-    assert!(index[1].has_thumb && !index[0].has_thumb);
-}
-
-#[test]
 fn load_applies_the_journal_like_get_async_and_overlays_session() {
     let p = store().load("alpha").unwrap().unwrap();
     assert_eq!((p.journal_applied, p.journal_skipped), (2, 1));

@@ -873,6 +873,34 @@ impl View {
             self.dirty = true;
         }
     }
+    /// How the renderer draws this viewer's next picture: a `capture` is the
+    /// export's, and one that moves keeps 3D interactive.
+    fn look(&self, capture: bool, playing: bool, scrubbing: bool) -> render::Look {
+        use studio::Preview;
+        let camera_motion = !capture && self.camera_rest_at.is_some();
+        render::Look {
+            doc_id: self.stamp.doc_id,
+            studio_preview: if capture {
+                Preview::Final
+            } else if playing && !camera_motion && self.studio_preview == Preview::Refine {
+                Preview::Playback
+            } else if (playing || scrubbing || camera_motion)
+                && matches!(self.studio_preview, Preview::Refine | Preview::Final)
+            {
+                Preview::Live
+            } else {
+                self.studio_preview
+            },
+            studio_full_quality: self.quality == Quality::Full
+                || self.studio_preview == Preview::Final,
+            studio_view: if capture { Default::default() } else { self.studio_view.clone() },
+            camera_motion,
+            focus_group: self.focus_group.clone().filter(|_| !capture),
+            point_edit_layer: self.point_edit_layer.clone().filter(|_| !capture),
+            mastering: self.mastering,
+            resources: self.resources.clone(),
+        }
+    }
     fn set_studio_preview(&mut self, preview: studio::Preview) {
         if self.studio_preview != preview {
             self.studio_preview = preview;
@@ -1935,15 +1963,6 @@ impl Viewer {
         })
     }
 
-    pub fn tick_and_status(&self, tick: Option<(f64, f64)>) -> (ViewerStatus, Option<Stamp>) {
-        let mut state = self.shared.state.lock().unwrap();
-        let Some(v) = state.views.get_mut(&self.id) else {
-            return (ViewerStatus::default(), None);
-        };
-        self.apply_tick(v, tick);
-        (v.current_status(), Some(v.stamp))
-    }
-
     fn apply_tick(&self, v: &mut View, tick: Option<(f64, f64)>) {
         if let Some((target, interval)) = tick
             && target.is_finite()
@@ -2035,10 +2054,6 @@ impl EngineService {
     /// A document's raster override answers (`compat::CompatStore`).
     pub fn compat(&self, doc_id: u64) -> Arc<compat::CompatStore> {
         self.compat.document(doc_id)
-    }
-    /// A document closed: its answers go.
-    pub fn forget_compat(&self, doc_id: u64) {
-        self.compat.forget(doc_id);
     }
     /// The renderer's latest cache counters (not OS or allocator footprint).
     pub fn memory_usage(&self) -> memory::CacheUsage {
@@ -2647,10 +2662,7 @@ struct SettleAsk {
     stamp: Stamp,
     scene: Scene,
     spec: FrameSpec,
-    mastering: color::Mastering,
-    resources: Arc<resources::ResourceSnapshot>,
-    focus_group: Option<String>,
-    point_edit_layer: Option<String>,
+    look: render::Look,
 }
 /// The longest lead of a playing frame, in refreshes (50 ms at 120 Hz):
 /// what an edit made while playing waits at most before it is drawn.
@@ -2679,19 +2691,12 @@ struct Work {
     rendered_media: Arc<pm_export::render::MediaPaths>,
     spec: FrameSpec,
     keep_playback_loop: bool,
-    studio_preview: studio::Preview,
-    studio_full_quality: bool,
-    studio_view: studio::ViewCamera,
-    camera_motion: bool,
-    focus_group: Option<String>,
-    point_edit_layer: Option<String>,
+    look: render::Look,
     layer: Option<metal::MetalLayer>,
     overlays: OverlayGeometry,
     provider: Option<LockedOverlayProvider>,
     capture: bool,
     due: Option<f64>,
-    mastering: color::Mastering,
-    resources: Arc<resources::ResourceSnapshot>,
     input: Option<f64>,
     pipeline: trace::Pipeline,
     audio_host: Option<f64>,
@@ -2758,11 +2763,7 @@ fn request_settle(
     use std::sync::atomic::{AtomicBool, Ordering};
     let (id, stamp) = (ask.id, ask.stamp);
     let spec = ask.spec;
-    engine.focus_group(ask.focus_group.clone());
-    engine.point_edit_layer(ask.point_edit_layer.clone());
-    engine.mastering = ask.mastering;
-    engine.set_resources(ask.resources.clone());
-    engine.use_compat_document(stamp.doc_id);
+    engine.look(&ask.look);
     let cancel = Arc::new(AtomicBool::new(false));
     // Its viewer asked for something newer (a command not even taken yet
     // counts), went away, or the service is stopping.
@@ -3044,11 +3045,19 @@ impl Drop for LoopPool {
 fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc::Receiver<()>) {
     // A stable observer survives cached sources; its work identity changes per frame.
     let mut studio_render_id = 0u64;
-    let progress_work = Arc::new(Mutex::new(None::<(u64, Stamp, bool, bool)>));
+    /// Whose frame is being drawn. `viewer` is `None` for a capture, else
+    /// whether it is a fast preview.
+    #[derive(Clone, Copy)]
+    struct Drawing {
+        id: u64,
+        stamp: Stamp,
+        viewer: Option<bool>,
+    }
+    let progress_work = Arc::new(Mutex::new(None::<Drawing>));
     let progress_context = progress_work.clone();
     let weak = Arc::downgrade(&shared);
     engine.studio_progress = Some(Arc::new(move |_request, progress| {
-        let Some((id, stamp, _, _)) = *progress_context.lock().unwrap() else { return true; };
+        let Some(Drawing { id, stamp, .. }) = *progress_context.lock().unwrap() else { return true; };
         let Some(shared) = weak.upgrade() else { return false; };
         let mut state = shared.state.lock().unwrap();
         if state.stop || state.halted.is_some() { return false; }
@@ -3063,18 +3072,19 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
     }));
     let cancel_context = progress_work.clone();
     let cancel_weak = Arc::downgrade(&shared);
-    engine.studio_cancel = Some(Arc::new(move || {
-        let Some((id, stamp, can_cancel, fast_preview)) = *cancel_context.lock().unwrap() else { return None; };
-        if !can_cancel {
-            return None;
-        }
-        let Some(shared) = cancel_weak.upgrade() else { return Some((fast_preview, true)); };
-        let state = shared.state.lock().unwrap();
-        if state.stop || state.halted.is_some() {
-            return Some((fast_preview, true));
-        }
-        let Some(v) = state.views.get(&id) else { return Some((fast_preview, true)); };
-        Some((fast_preview, v.stamp != stamp || !v.commands.is_empty()))
+    engine.studio_viewer_frame = Some(Arc::new(move || {
+        let Drawing { id, stamp, viewer } = (*cancel_context.lock().unwrap())?;
+        let fast = viewer?;
+        let superseded = cancel_weak.upgrade().is_none_or(|shared| {
+            let state = shared.state.lock().unwrap();
+            state.stop
+                || state.halted.is_some()
+                || state
+                    .views
+                    .get(&id)
+                    .is_none_or(|v| v.stamp != stamp || !v.commands.is_empty())
+        });
+        Some(studio::ViewerFrame { fast, superseded })
     }));
     engine.set_waker(Some(shared.wake.clone()));
     engine.disk = Some(shared.disk.clone());
@@ -4190,10 +4200,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         stamp: v.stamp,
                         scene,
                         spec,
-                        mastering: v.mastering,
-                        resources: v.resources.clone(),
-                        focus_group: v.focus_group.clone(),
-                        point_edit_layer: v.point_edit_layer.clone(),
+                        look: v.look(false, false, false),
                     });
                 }
             }
@@ -4377,6 +4384,14 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             {
                 continue;
             }
+            let mut look = v.look(capture, transport_running, moment == Moment::Scrub);
+            if full_studio && resting {
+                look.studio_preview = studio::Preview::Final;
+            } else if warm_grid.is_some() {
+                // The first transient frame primes the interactive scaler
+                // before idle refinement creates the full-size one.
+                look.studio_preview = studio::Preview::Live;
+            }
             v.dirty = false;
             let frame_ticks = v.config.rate.exact_frame_ticks().unwrap_or(0);
             let keep_playback_loop = sample.loop_range.is_some_and(|range| {
@@ -4413,26 +4428,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     settled,
                 },
                 keep_playback_loop,
-                studio_preview: if capture || (full_studio && !camera_motion && moment == Moment::Paused && !transport_running) {
-                    studio::Preview::Final
-                } else if warm_grid.is_some() {
-                    // The first transient frame primes the interactive scaler
-                    // before idle refinement creates the full-size one.
-                    studio::Preview::Live
-                } else if transport_running && !camera_motion && v.studio_preview == studio::Preview::Refine {
-                    studio::Preview::Playback
-                } else if (transport_running || moment == Moment::Scrub || camera_motion)
-                    && matches!(v.studio_preview, studio::Preview::Refine | studio::Preview::Final)
-                {
-                    studio::Preview::Live
-                } else {
-                    v.studio_preview
-                },
-                studio_full_quality: v.quality == Quality::Full || v.studio_preview == studio::Preview::Final,
-                studio_view: if capture { studio::ViewCamera::Active } else { v.studio_view.clone() },
-                camera_motion: !capture && v.camera_rest_at.is_some(),
-                focus_group: if capture { None } else { v.focus_group.clone() },
-                point_edit_layer: if capture { None } else { v.point_edit_layer.clone() },
+                look,
                 layer: v.config.layer.clone(),
                 overlays: if v.overlay_time.is_none_or(|t| t == time) {
                     v.overlays.clone()
@@ -4445,8 +4441,6 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     std::mem::take(&mut v.capture)
                 },
                 due,
-                mastering: v.mastering,
-                resources: v.resources.clone(),
                 input: v.input,
                 pipeline: v.pipeline,
                 audio_host: r
@@ -4570,19 +4564,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             rendered_media,
             spec,
             keep_playback_loop,
-            studio_preview,
-            studio_full_quality,
-            studio_view,
-            camera_motion,
-            focus_group,
-            point_edit_layer,
+            look,
             layer,
             overlays,
             provider,
             capture,
             due,
-            mastering,
-            resources,
             input,
             pipeline,
             audio_host,
@@ -4604,8 +4591,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 });
             let started = trace::now();
             // Live playback, scrubbing and captures never publish per-frame UI.
-            let studio_job = if matches!(studio_preview, studio::Preview::Refine | studio::Preview::Final)
-                && !camera_motion
+            let studio_job = if matches!(look.studio_preview, studio::Preview::Refine | studio::Preview::Final)
+                && !look.camera_motion
                 && spec.moment == Moment::Paused && !capture
                 && engine.draws_studio(&scene, spec.time)
                 && let Some(view) = state.views.get_mut(&id)
@@ -4630,14 +4617,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 count_work: recorder.is_some(),
                 ..Default::default()
             }));
-            engine.studio_preview(studio_preview);
-            engine.studio_camera(studio_view);
-            engine.camera_motion(camera_motion);
-            engine.focus_group(focus_group.clone());
-            engine.point_edit_layer(point_edit_layer.clone());
-            engine.mastering = mastering;
-            engine.set_resources(resources.clone());
-            engine.use_compat_document(stamp.doc_id);
+            engine.look(&look);
             engine.reuse_scene_setup(&scene, setup_edition);
             let overrides = engine
                 .compat()
@@ -4692,10 +4672,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     stamp,
                     scene: scene.clone(),
                     spec,
-                    mastering,
-                    resources,
-                    focus_group,
-                    point_edit_layer,
+                    look: look.clone(),
                 };
                 let asked = if settling.is_some() {
                     Ok(render::Asked::Busy)
@@ -4756,7 +4733,11 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // Whose frame a 3D refinement's progress and preview cancellation belong to.
             // Full Quality viewer frames stay cancellable if the user moves, but run
             // the full native adaptive Metal OIDN path instead of fast MetalFX preview.
-            *progress_work.lock().unwrap() = Some((id, stamp, !capture, !capture && !studio_full_quality));
+            *progress_work.lock().unwrap() = Some(Drawing {
+                id,
+                stamp,
+                viewer: (!capture).then_some(!look.studio_full_quality),
+            });
             let result = if !drag_commit && interrupted() {
                 Err(pm_render::RenderError::Abandoned.into())
             } else {
@@ -4850,7 +4831,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 );
                 let was_interrupted = interrupted();
                 let allow_moved = !abandoned
-                    && only_moved(v, stamp, moves, spec.moment, camera_motion, capture);
+                    && only_moved(v, stamp, moves, spec.moment, look.camera_motion, capture);
                 let drag_starved = spec.moment == Moment::Scrub
                     && allow_moved
                     && (drag_commit
@@ -5028,8 +5009,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                             stamp,
                             moves,
                             spec,
-                            camera_motion,
-                            settled: !camera_motion && spec.final_picture(&scene),
+                            camera_motion: look.camera_motion,
+                            settled: !look.camera_motion && spec.final_picture(&scene),
                             submission: s,
                             gpu_done: false,
                             drag_bytes: (spec.moment == Moment::Scrub && !spec.exact)
@@ -5406,17 +5387,6 @@ impl Headless {
     /// Submit a preview frame without allocating a CPU pixel readback.
     pub fn preview(&mut self, scene: &Scene, spec: FrameSpec) -> Result<()> {
         self.preview_inner(scene, spec)
-    }
-
-    /// Pump the main-thread font broker while the render thread waits for
-    /// replies, including during a frame's first text layout.
-    pub fn preview_with_pump(
-        &mut self,
-        scene: &Scene,
-        spec: FrameSpec,
-        pump: impl FnMut(),
-    ) -> Result<()> {
-        with_pump(|| self.preview_inner(scene, spec), pump)
     }
 
     /// Keep one render thread for a sequence while the caller pumps its
@@ -6131,7 +6101,7 @@ mod worker_tests {
         v.scrub_at(Ticks::from_whole_seconds(1), input).unwrap();
         signal.recv_timeout(Duration::from_secs(10)).unwrap();
         // Like a UI publication arriving while its first frame encodes.
-        v.studio_preview(studio::Preview::Refine).unwrap();
+        v.studio_preview(studio::Preview::Fast).unwrap();
         release.send(()).unwrap();
         let status = drawn(&v);
         assert!(status.stale_rejections > 0);
@@ -7169,7 +7139,6 @@ mod worker_tests {
         assert_eq!((job.width, job.height), (160, 90));
         assert!(status.refine_progress.is_none(), "the production path reports no samples");
         wait_for(&v, "3D preview ready", |s| s.presented > 0 && s.studio_render.is_none());
-        assert!(v.tick_and_status(None).0.studio_render.is_none());
         v.retire();
     }
 

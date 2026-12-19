@@ -59,27 +59,6 @@ impl PartialEq for GltfAsset {
     }
 }
 
-impl GltfAsset {
-    /// Whether texture `t` loads (its image decodes).
-    pub fn texture_loads(&self, t: usize) -> bool {
-        self.model
-            .textures
-            .get(t)
-            .and_then(|t| self.images.get(t.image))
-            .is_some_and(Option::is_some)
-    }
-}
-
-fn hash(parts: &[&[u8]]) -> u64 {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    for p in parts {
-        h.update((p.len() as u64).to_le_bytes());
-        h.update(p);
-    }
-    u64::from_le_bytes(h.finalize()[..8].try_into().unwrap())
-}
-
 type Version = (PathBuf, u64, Option<std::time::SystemTime>);
 
 type Loaded = Mutex<HashMap<Version, Result<Arc<GltfAsset>, String>>>;
@@ -128,7 +107,7 @@ pub fn from_bytes(bytes: &[u8]) -> Result<Arc<GltfAsset>, String> {
         .map(|i| decode(&i.bytes).ok().map(Arc::new))
         .collect();
     Ok(Arc::new(GltfAsset {
-        key: hash(&[b"gltf asset 1", bytes]),
+        key: crate::scene3d::model::sha_key(&[b"gltf asset 1", bytes]),
         model: Arc::new(model),
         images,
         geometry_cache: Mutex::new(HashMap::new()),
@@ -154,7 +133,7 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedImage, String> {
     if !chromium_decodes(format) {
         return Err(format!("{format:?} images do not decode in Chromium"));
     }
-    let key = hash(&[b"gltf image 1", bytes]);
+    let key = crate::scene3d::model::sha_key(&[b"gltf image 1", bytes]);
     // `pm-media` reads files: the bytes go to a content-addressed file in
     // the temporary directory (written once).
     let dir = std::env::temp_dir().join("powermove-gltf-images");

@@ -1118,48 +1118,6 @@ impl Effects {
         self.configured
     }
 
-    pub fn generation(&self) -> Option<Seq> {
-        self.set.generation()
-    }
-
-    /// Applies a kernel update (contract 10) and translates what changed.
-    /// Returns the failures of the definitions it upserted, for
-    /// `DefinitionsApplied`.
-    ///
-    /// A delta's upserts are registrations (a register or a hot reload of
-    /// that id): each starts with a fresh watchdog record, so an effect the
-    /// watchdog turned off runs again even when its source is unchanged. A
-    /// full update (session start, after a refused push) re-sends the set
-    /// and keeps the records of unchanged definitions.
-    pub fn apply(&mut self, update: &DefinitionsUpdate) -> Result<Vec<EngineError>, UpdateError> {
-        self.set.apply(update)?;
-        self.definitions_digest = std::sync::OnceLock::new();
-        self.configured = true;
-        if update.full {
-            self.missing_ids.clear();
-        }
-        let mut failures = Vec::new();
-        if update.full {
-            let live: std::collections::BTreeSet<_> = update
-                .upserts
-                .iter()
-                .map(|d| (d.kind, d.id.clone()))
-                .collect();
-            self.drop_entries(|k| !live.contains(k));
-        }
-        for removal in &update.removals {
-            let key = (removal.kind, removal.id.clone());
-            self.drop_entries(|k| *k == key);
-        }
-        for snapshot in &update.upserts {
-            if !update.full {
-                self.watchdog.forget(snapshot.kind, &snapshot.id);
-            }
-        }
-        failures.extend(self.translate_batch(&update.upserts));
-        Ok(failures)
-    }
-
     /// Replaces every definition with an embedded set (an export job, a
     /// collected project, `pm-cli`, tests, the interactive engine's view).
     /// Definitions whose source did not change keep their program and their
@@ -1428,43 +1386,6 @@ impl Effects {
             .as_ref()
     }
 
-    /// Every definition-scoped failure (refused and fallback programs).
-    pub fn failures(&self) -> Vec<EngineError> {
-        self.entries
-            .iter()
-            .filter_map(|((_, id), e)| definition_error(id, &e.status))
-            .collect()
-    }
-
-    /// Whether a definition's GPU program is built (it is on first use, and
-    /// kept while its source does not change).
-    pub fn has_program(&self, kind: DefinitionKind, id: &str) -> bool {
-        self.entries
-            .get(&(kind, DefinitionId::from(id)))
-            .is_some_and(|e| e.program.is_some())
-    }
-
-    /// Keeps translated sources and per-definition policy while releasing
-    /// resources bound to a retiring GPU device. A successful CPU translation
-    /// whose GPU pipeline failed may be tried again on the next device.
-    pub fn release_device(&mut self) -> bool {
-        if !self.watchdog.release_device() {
-            return false;
-        }
-        for entry in self.entries.values_mut() {
-            entry.program = None;
-            if (entry.prepared.get().is_some() || entry.lazy_source.is_some())
-                && matches!(entry.status, Status::NeedsFallback(_))
-            {
-                entry.status = Status::Ready;
-            }
-        }
-        self.prewarm = Default::default();
-        self.dummies.clear();
-        self.simple = Default::default();
-        true
-    }
-
     /// The source hash of a definition's program (content keys).
     pub fn source_key(&self, kind: DefinitionKind, id: &str) -> Option<pm_glsl::Key> {
         self.entries
@@ -1709,34 +1630,10 @@ impl Effects {
         queued
     }
 
-    /// Programs built ahead: (built, their µs, frames that waited, their µs,
-    /// still in flight).
-    pub fn prewarm_stats(&self) -> (u64, u64, u64, u64, usize) {
-        let p = &self.prewarm;
-        (p.built, p.built_us, p.waited, p.waited_us, p.pending())
-    }
-
     /// Time spent building or awaiting native programs since the previous
     /// sample, in microseconds. Call from the renderer's worker.
     pub fn take_program_build_us(&mut self) -> u64 {
         std::mem::take(&mut self.frame_build_us)
-    }
-
-    /// Builds a ready definition's GPU pipeline for the working format, as
-    /// its first frame would (the Metal compiler runs here), and returns its
-    /// definition-scoped failure, if any: `ShaderCompile` for a program WebGL
-    /// refuses too, `NotHeadlessRenderable` for one only the fallback runner
-    /// draws (a device refusal turns a ready definition into that). What
-    /// `validate_effect` and the job engine's acknowledgment report.
-    pub fn build(
-        &mut self,
-        device: &wgpu::Device,
-        kind: DefinitionKind,
-        id: &str,
-    ) -> Option<EngineError> {
-        let _ = self.program(device, kind, id, wgpu::TextureFormat::Rgba16Float);
-        self.status(kind, id)
-            .and_then(|status| definition_error(&DefinitionId::from(id), status))
     }
 
     /// The GPU program of a ready definition, built on first use. A build
@@ -2339,6 +2236,7 @@ mod tests {
     /// then 200 ms), not once per draw, and a build that works ends it.
     #[test]
     fn draws_during_a_busy_compiler_build_once_per_backoff_window() {
+        retry::advance(std::time::Duration::ZERO);
         use std::time::Duration;
         let gpu = pm_gpu::Gpu::new("build backoff test").unwrap();
         let format = wgpu::TextureFormat::Rgba16Float;
@@ -2364,13 +2262,13 @@ mod tests {
         };
         draw(&mut effects, 30);
         assert_eq!(effects.builds, 1, "one build in the first window");
-        std::thread::sleep(Duration::from_millis(120));
+        retry::advance(Duration::from_millis(120));
         draw(&mut effects, 30);
         assert_eq!(effects.builds, 2);
-        std::thread::sleep(Duration::from_millis(120));
+        retry::advance(Duration::from_millis(120));
         draw(&mut effects, 30);
         assert_eq!(effects.builds, 2, "the second window is 200 ms");
-        std::thread::sleep(Duration::from_millis(100));
+        retry::advance(Duration::from_millis(100));
         draw(&mut effects, 30);
         assert_eq!(effects.builds, 3);
         assert!(matches!(
@@ -2379,7 +2277,7 @@ mod tests {
         ));
         // The compiler is back: the next build after the window works.
         effects.fail_builds = None;
-        std::thread::sleep(Duration::from_millis(420));
+        retry::advance(Duration::from_millis(420));
         effects
             .program(&gpu.device, def.kind, def.id.as_str(), format)
             .unwrap();

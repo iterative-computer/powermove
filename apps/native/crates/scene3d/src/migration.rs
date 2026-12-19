@@ -358,34 +358,3 @@ fn mark_failed(layer: &mut Value, reason: &str) {
         "This 3D layer couldn’t be upgraded.".into()
     });
 }
-/// Restore only the retained source in memory, then retry the normal upgrader.
-/// The archive is never removed from a saved document by this operation.
-pub fn retry(project: &mut Value, id: &str) -> Result<Report> {
-    fn restore(comp: &mut Value, id: &str) -> bool {
-        if let Some(layers) = comp["layers"].as_array_mut() {
-            for layer in layers {
-                if layer["id"] == id
-                    && layer["d"]["definition"] == "powermove.3d.unupgraded"
-                    && let Some(source) = layer["native3dArchive"].get("source").cloned()
-                {
-                    *layer = source;
-                    return true;
-                }
-            }
-        }
-        false
-    }
-    let mut found = restore(project, id);
-    if !found && let Some(comps) = project.get_mut("comps").and_then(Value::as_object_mut) {
-        for (_, comp) in comps {
-            if restore(comp, id) {
-                found = true;
-                break;
-            }
-        }
-    }
-    if !found {
-        return Err(Error("No retained 3D upgrade source".into()));
-    }
-    upgrade_project(project)
-}

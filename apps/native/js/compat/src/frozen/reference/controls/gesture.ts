@@ -1,4 +1,4 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
+// @ts-nocheck: v1 reference source, maintained here
 /*
  * EditGesture — the three-mode write dispatcher from legacy ui/controls.js:8-18
  * as one object, so a control cannot mismatch begin/commit.

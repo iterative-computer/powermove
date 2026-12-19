@@ -1,59 +1,19 @@
 //! Suite 7: 10-scenario Video Editing & Timeline Integrity Benchmark (`E01`–`E10`).
-use crate::harness::{BenchSession, repo_root};
+use crate::harness::{
+    BenchSession, ScenarioReport, check_ts, is_pm_call_declared, pm_call_paths, repo_root, scenario,
+};
 use pm_kernel::{Command as KernelCommand, MediaCommand, Origin};
 use pm_mcp::{
     Automation, McpSession,
     media::{MediaRegistry, MediaState},
     script::{declarations, registry},
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct EditingScenario {
-    pub id: String,
-    pub name: String,
-    pub category: String,
-    pub passed: bool,
-    pub detail: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct EditingIntegrityReport {
-    pub passed: usize,
-    pub total: usize,
-    pub pass_rate_pct: f64,
-    pub scenarios: Vec<EditingScenario>,
-}
-
-fn scenario(
-    id: &str,
-    name: &str,
-    category: &str,
-    result: Result<(), String>,
-) -> EditingScenario {
-    match result {
-        Ok(()) => EditingScenario {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            category: category.to_owned(),
-            passed: true,
-            detail: None,
-        },
-        Err(err) => EditingScenario {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            category: category.to_owned(),
-            passed: false,
-            detail: Some(err),
-        },
-    }
-}
 
 struct SyntheticMediaRegistry;
 
@@ -202,16 +162,6 @@ impl VideoFixture {
         let _ = s.call("finish_session", json!({ "commit": true }));
         Ok((ok, body, bytes))
     }
-}
-
-fn check_ts(decls: &str, body: &str) -> Result<(), String> {
-    let wrapped = format!("async function __main() {{\n{body}\n}}");
-    let diags = pm_runtime_v8::type_check(decls, &wrapped)?;
-    if !diags.is_empty() {
-        let msgs: Vec<String> = diags.iter().map(|d| d.message.clone()).collect();
-        return Err(format!("TS diagnostics ({}): {}", diags.len(), msgs.join("; ")));
-    }
-    Ok(())
 }
 
 fn e01_multi_clip_ripple_cut_and_butt_integrity() -> Result<(), String> {
@@ -611,35 +561,6 @@ fn e08_strict_ts_editing_workflows(decls: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn is_pm_call_declared(dts: &str, parts: &[&str]) -> Option<bool> {
-    if parts.is_empty() {
-        return None;
-    }
-    for ns in &parts[..parts.len() - 1] {
-        if !dts.contains(&format!("namespace {ns} {{")) && !dts.contains(&format!("const {ns}: {{")) {
-            return None;
-        }
-    }
-    let name = parts[parts.len() - 1];
-    if dts.contains(&format!("const {name}: NotYetBuilt")) {
-        return Some(false);
-    }
-    [
-        format!("function {name}("),
-        format!("function {name}<"),
-        format!("    {name}("),
-        format!("    {name}<"),
-        format!("    readonly {name}: "),
-        format!("    {name}: "),
-        format!("namespace {name} {{"),
-        format!("const {name}: {{"),
-        format!("const {name}: "),
-    ]
-    .iter()
-    .any(|form| dts.contains(form.as_str()))
-    .then_some(true)
-}
-
 fn e09_skills_size_and_api_parity(decls: &str) -> Result<(), String> {
     let skills_dir = repo_root().join("apps/native/crates/agents/skills");
     let mut entries: Vec<PathBuf> = fs::read_dir(&skills_dir)
@@ -677,18 +598,7 @@ fn e09_skills_size_and_api_parity(decls: &str) -> Result<(), String> {
                 violations.push(format!("{name}/SKILL.md references stale tool {stale}"));
             }
         }
-        for (at, _) in raw.match_indices("pm.") {
-            if at > 0 && raw.as_bytes()[at - 1].is_ascii_alphanumeric() {
-                continue;
-            }
-            let call_path: String = raw[at + 3..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '.')
-                .collect();
-            let trimmed = call_path.trim_end_matches('.');
-            if trimmed.is_empty() || trimmed == "*" {
-                continue;
-            }
+        for trimmed in pm_call_paths(&raw) {
             let parts: Vec<&str> = trimmed.split('.').collect();
             match is_pm_call_declared(decls, &parts) {
                 Some(true) => {}
@@ -737,7 +647,7 @@ fn e10_layered_composition_and_project_check() -> Result<(), String> {
     Ok(())
 }
 
-pub fn run() -> EditingIntegrityReport {
+pub fn run() -> ScenarioReport {
     let reg = registry(&pm_kernel::state::StateSnapshot::seeded(), None);
     let decls = declarations(&reg);
 
@@ -804,20 +714,7 @@ pub fn run() -> EditingIntegrityReport {
         ),
     ];
 
-    let total = scenarios.len();
-    let passed = scenarios.iter().filter(|s| s.passed).count();
-    let pass_rate_pct = if total == 0 {
-        0.0
-    } else {
-        (passed as f64 / total as f64) * 100.0
-    };
-
-    EditingIntegrityReport {
-        passed,
-        total,
-        pass_rate_pct,
-        scenarios,
-    }
+    ScenarioReport::from_scenarios(scenarios)
 }
 
 #[cfg(test)]
