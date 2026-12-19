@@ -367,6 +367,7 @@ const SPEC2_HETERO_VOL: u32 = 1 << 2;
 const SPEC2_LIGHT_LINKS: u32 = 1 << 3;
 const SPEC2_GLOW_INLINE: u32 = 1 << 4;
 const SPEC2_GLOW_CROWD: u32 = 1 << 5;
+const SPEC2_GLOW_HAZE: u32 = 1 << 6;
 
 fn compute_scene_caps2(scene: &Scene, prepared: &Prepared) -> u32 {
     let mut caps2 = 0u32;
@@ -4149,6 +4150,11 @@ impl Renderer {
             caps2 |= SPEC2_GLOW_INLINE;
             if mode_opt != 2 && self.glow.crowded() {
                 caps2 |= SPEC2_GLOW_CROWD;
+            }
+            // Costs a street full of lamps a quarter of its speed, and there
+            // the lamps light the haze.
+            if mode_opt == 3 && self.scene_caps & CAP_VOLUMES != 0 && self.base.counts[0] <= 8 {
+                caps2 |= SPEC2_GLOW_HAZE;
             }
         }
         caps2

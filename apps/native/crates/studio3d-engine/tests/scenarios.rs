@@ -347,6 +347,40 @@ fn frost_lights() -> Scene {
     s
 }
 
+/// Neon tubes as the only light.
+fn tubes(s: &mut Scene) {
+    for (x, z, light) in [(-1.5, -0.6, v3(16., 2., 6.)), (1.5, -0.8, v3(2., 7., 16.)), (0.2, -2., v3(14., 8., 2.))] {
+        let mut tube = Material::dielectric(Vec3::ZERO, 0.5);
+        tube.emission = light;
+        add(s, boxed(v3(x, 1., z), v3(0.03, 0.8, 0.03)), tube);
+    }
+}
+
+/// Neon in fog: the glow around each tube is light scattered by the air.
+fn neon_fog() -> Scene {
+    let mut s = empty(Camera::lens(v3(0., 1.1, 4.2), v3(0., 0.9, 0.), 40., 0.));
+    floor_and_wall(&mut s, Material::dielectric(Vec3::splat(0.15), 0.3), Material::dielectric(Vec3::splat(0.3), 0.9));
+    tubes(&mut s);
+    add(&mut s, mesh::sphere(v3(0., 0.45, 0.3), 0.45, 48, 96), Material::dielectric(Vec3::splat(0.6), 0.5));
+    s.world.atmosphere.density = 0.08;
+    s.world.atmosphere.anisotropy = 0.3;
+    s.world.atmosphere.distance = 20.;
+    s
+}
+
+/// Wax and skin-like solids lit by nothing but neon.
+fn neon_wax() -> Scene {
+    let mut s = empty(Camera::lens(v3(0., 1., 4.), v3(0., 0.6, 0.), 40., 0.));
+    floor_and_wall(&mut s, Material::dielectric(Vec3::splat(0.3), 0.5), Material::dielectric(Vec3::splat(0.3), 0.9));
+    tubes(&mut s);
+    for (x, tint) in [(-0.6, v3(0.9, 0.6, 0.45)), (0.5, v3(0.85, 0.85, 0.7))] {
+        let mut wax = Material::dielectric(tint, 0.4);
+        wax.subsurface = 0.08;
+        add(&mut s, mesh::sphere(v3(x, 0.45, 0.3), 0.45, 48, 96), wax);
+    }
+    s
+}
+
 /// Low sun through blinds into a hazy dark room: light shafts, striped
 /// shadows and light that reaches the rest only by bouncing.
 fn blinds() -> Scene {
@@ -831,6 +865,8 @@ fn hard_scenarios() {
         ("hdri", hdri_table(), 0.5),
         ("pool", pool(), 0.5),
         ("frost-lights", frost_lights(), 0.5),
+        ("neon-fog", neon_fog(), 0.5),
+        ("neon-wax", neon_wax(), 0.5),
     ]);
     for name in ["glass", "interior", "interior-night", "interior-white", "skin", "fiber", "smoke", "env-room", "env-street"] {
         let s = preset(name, "space-gray", 0.).unwrap();

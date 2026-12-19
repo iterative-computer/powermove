@@ -3360,6 +3360,12 @@ fn glow_exit_receiver(p: vec3f, n: vec3f, v: vec3f, m: Material) -> GlowReceiver
   return GlowReceiver(p, -n, -reflect(out, n), 1e-4, 1., 1. / (4. * max(-dot(out, n), .08)), a * a, 0., 1.);
 }
 
+// A point in haze scatters light from all around: no normal, and one even lobe.
+var<private> glow_air_g: f32 = 0.;
+fn glow_air_receiver(p: vec3f, rd: vec3f) -> GlowReceiver {
+  return GlowReceiver(p, vec3f(0.), -rd, 1e-4, 1., .25, 1., 0., 1.);
+}
+
 // Reflectance toward a light of angular radius `size`, as a whole.
 fn glow_response(r: GlowReceiver, dir: vec3f, cosine: f32, size: f32) -> f32 {
   let half_v = r.v + dir;
@@ -4659,6 +4665,7 @@ fn path_core(px: vec2f)->Sample {
   var last_pdf = 0.0;   // BSDF pdf of the last bounce (0: camera or delta)
   var glow_shared = false;
   var prev_glow_sampled = false;
+  var fog_glow_r: GlowReceiver;
   // Whether the last surface already took its share of light from flames.
   var fire_shared = false;
   // The same, when haze rather than a surface scattered the light.
@@ -4745,6 +4752,8 @@ fn path_core(px: vec2f)->Sample {
         last_pdf = select(0., fog_pdf, map_count() > 0u);
         fire_shared = fire_on();
         haze_pdf = fog_pdf;
+        prev_glow_r = fog_glow_r;
+        prev_glow_sampled = glow_inline_on() && spec2_on(64u);
         indirect = true;
         chain = select(3, 0, map_count() > 0u);
       }
@@ -4835,6 +4844,14 @@ fn path_core(px: vec2f)->Sample {
               s.radiance += scattered * fire_arriving(point, aim.d) *
                   (toward * aim.pdf / (aim.pdf * aim.pdf + toward * toward));
             }
+          }
+          if (glow_inline_on() && spec2_on(64u)) {
+            fog_glow_r = glow_air_receiver(point, rd);
+            glow_air_g = med.g;
+            shading.light_group = 0xffffffffu;
+            primary_lighting = true;
+            s.radiance += scattered * glow_inline_from(fog_glow_r, floor_material(), Lobes(0., 0., 1., 0., 0.));
+            primary_lighting = false;
           }
           // Follow the haze further in proportion to how much of it there is.
           let follow = clamp(2. * hazy, 0.2, 1.);
@@ -5124,7 +5141,7 @@ fn path_core(px: vec2f)->Sample {
       } else {
         var value = limit_indirect(tp * emitted, indirect);
         if (glow_on() && glow_shared && glow_put_aside(h, last_pdf, value)) { value = vec3f(0.); }
-        if (prev_glow_sampled) { value *= glow_inline_mis(h, prev_glow_r, last_pdf); }
+        if (prev_glow_sampled) { value *= glow_inline_mis(h, prev_glow_r, select(last_pdf, fog_pdf, all(prev_glow_r.n == vec3f(0.)))); }
         let detail = value * select(0., reflection_detail, b == 1u);
         s.emit += detail;
         s.radiance += value - detail;
@@ -5499,14 +5516,21 @@ fn path_core(px: vec2f)->Sample {
       let exit_w = Lobes(0.0, 0.0, 1.0, 0.0, 0.0);
       let saved_guide_sss = guide_read_active;
       guide_read_active = false;
-      s.radiance += limit_indirect(tp * (sample_lights(exit_p, exit_n, exit_n, exit_m, exit_w, false) + sample_environment(exit_p, exit_n, exit_n, exit_m, exit_w)), indirect);
+      var leaving = sample_lights(exit_p, exit_n, exit_n, exit_m, exit_w, false) + sample_environment(exit_p, exit_n, exit_n, exit_m, exit_w);
+      prev_glow_sampled = glow_inline_on() && mode() != 2u && (mode() != 3u || !was_indirect);
+      if (prev_glow_sampled) {
+        primary_lighting = was_primary;
+        prev_glow_r = glow_receiver(exit_p, exit_n, exit_n, exit_m);
+        leaving += glow_inline_from(prev_glow_r, exit_m, exit_w);
+        primary_lighting = false;
+      }
+      s.radiance += limit_indirect(tp * leaving, indirect);
       guide_read_active = saved_guide_sss;
       ro = exit_p;
       rd = cosine_dir(exit_n, rnd2());
       last_pdf = max(dot(exit_n, rd), 1e-4) / PI;
       chain = 0;
       view_blur = 1.;
-      prev_glow_sampled = false;
       fire_shared = false;
       continue;
     } else {

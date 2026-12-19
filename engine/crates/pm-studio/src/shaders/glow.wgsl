@@ -31,7 +31,7 @@ fn glow_inline_on() -> bool { return cap_mask2 != 0xffffffffu && spec2_on(16u); 
 fn glow_local(r: GlowReceiver, inst: u32) -> GlowReceiver {
   var q = r;
   q.p = to_object(inst, r.p, 1.);
-  q.n = normalize(to_object(inst, r.n, 0.));
+  q.n = safe_normalize(to_object(inst, r.n, 0.));
   q.v = normalize(to_object(inst, r.v, 0.));
   return q;
 }
@@ -666,7 +666,7 @@ fn glow_point(r: GlowReceiver, u: vec2f) -> GlowPoint {
   let dist = sqrt(d2);
   let dir = d / dist;
   let cast_area = abs(dot(g.area_normal, dir)) * exp2(-f32(cut & 255u));
-  if (dot(r.n, dir) <= 0. || cast_area <= 0.) { return none; }
+  if (dot(r.n, dir) < 0. || cast_area <= 0.) { return none; }
   let p_glow = pmf * d2 / cast_area;
   // The far side of a closed lamp is hidden by its near side.
   let side = select(1., .05, dot(g.area_normal, dir) > 0.);
@@ -683,6 +683,10 @@ fn glow_point(r: GlowReceiver, u: vec2f) -> GlowPoint {
 // What the surface sends this way, or lets out if it is the far side of
 // frosted glass.
 fn glow_surface(r: GlowReceiver, m: Material, w: Lobes, dir: vec3f) -> ReflectionPdf {
+  if (all(r.n == vec3f(0.))) {
+    let phase = phase_hg(-dot(r.v, dir), glow_air_g);
+    return ReflectionPdf(vec3f(phase), vec3f(phase), phase);
+  }
   if (glass_exit_nee) { return eval_transmit_pdf(m, w, -r.n, glass_exit_v, dir); }
   return eval_reflect_pdf(m, w, r.n, r.v, dir);
 }
@@ -740,7 +744,7 @@ fn glow_single(r: GlowReceiver, m: Material, w: Lobes) -> GlowChoice {
   let dist = sqrt(d2);
   let dir = d / dist;
   let cast_area = abs(dot(g.area_normal, dir)) * exp2(-f32(cut & 255u));
-  if (dot(r.n, dir) <= 0. || cast_area <= 0.) { return GlowChoice(); }
+  if (dot(r.n, dir) < 0. || cast_area <= 0.) { return GlowChoice(); }
   let p_glow = pmf * d2 / cast_area;
   let rp = glow_surface(r, m, w, dir);
   // Photons never carry emissive-mesh light, so always use the full BSDF.
@@ -799,7 +803,7 @@ fn glow_inline_mis(h: Hit, prev_r: GlowReceiver, last_pdf: f32) -> f32 {
   if (link.z == 0u) { return 1.; }
   let g = glow_triangle(tri, h.inst);
   let d = g.a + g.ab * h.b.x + g.ac * h.b.y - prev_r.p;
-  if (dot(prev_r.n, d) <= 0.) { return 1.; }
+  if (dot(prev_r.n, d) < 0.) { return 1.; }
   let cast_area = abs(dot(g.area_normal, safe_normalize(d))) * exp2(-f32(halvings));
   if (cast_area <= 0.) { return 1.; }
   let top = bitcast<u32>(glow[0].y);

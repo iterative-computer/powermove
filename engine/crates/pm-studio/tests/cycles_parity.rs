@@ -839,60 +839,88 @@ fn native_hdri_light_is_even_and_unbiased() {
     assert!(noise < 0.3, "noise {noise} of the mean");
 }
 
-/// A dim wall and a glowing rod, both seen only through a frosted pane.
-#[test]
-fn native_glow_through_frosted_glass_matches_the_reference() {
+/// Exports a 64-pixel frame sixteen times and holds each patch (name, columns,
+/// rows, most noise) to a long render.
+fn native_matches_reference(s: &Scene, patches: &[(&str, [usize; 2], [usize; 2], f32)]) {
     const N: usize = 64;
     let mut r = Renderer::new(N as u32, N as u32).expect("GPU required");
-    let mut s = base_scene();
-    s.camera = Camera::lens(v3(0., 0., 5.), Vec3::ZERO, 60., 0.);
-    s.materials.push(Material::glass(Vec3::splat(0.97), 0.3));
-    let pane = |z: f32, sign: f32| {
-        let mut m = floor_quad(0., 2.);
-        for p in &mut m.positions { *p = v3(p.x, -sign * p.z, z); }
-        for n in &mut m.normals { *n = v3(0., 0., sign); }
-        m
-    };
-    for (z, sign) in [(0.04, 1.), (-0.04, -1.)] {
-        s.objects.push(Object { mesh: pane(z, sign), material: 0 });
-    }
-    s.materials.push(Material::dielectric(Vec3::splat(0.5), 0.9));
-    s.objects.push(Object { mesh: pane(-2., 1.), material: 1 });
-    let mut rod = Material::dielectric(Vec3::ZERO, 0.5);
-    rod.emission = v3(30., 20., 10.);
-    s.materials.push(rod);
-    let mut glow = mesh::sphere(Vec3::ZERO, 1., 12, 24);
-    for p in &mut glow.positions { *p = v3(p.x * 0.04 - 0.5, p.y, p.z * 0.04 - 1.); }
-    s.objects.push(Object { mesh: glow, material: 2 });
-    r.set_scene(&s, &s.prepare());
-    r.trace(2048, 8, true, 0);
+    r.set_scene(s, &s.prepare());
+    r.trace(1024, 8, true, 0);
     if !r.uses_hardware_rt() { return; }
     let reference = r.linear_beauty();
     r.instant_cycles = true;
     let mut frames = Vec::new();
     for seed in 0..16 {
         r.set_time_seed(seed);
-        r.set_scene(&s, &s.prepare());
+        r.set_scene(s, &s.prepare());
         r.trace(4, 8, true, 0);
         frames.push(r.linear_beauty());
     }
     r.instant_cycles = false;
-    // Clear of the rod's bright core: its spread on the left, the wall right.
-    for (name, x0, x1) in [("spread", 8, 18), ("wall", 40, 60)] {
-        let expected = patch_mean_rgb(&reference, N, x0, x1, 16, 48)[1];
-        let mean = frames.iter().map(|f| patch_mean_rgb(f, N, x0, x1, 16, 48)[1]).sum::<f32>() / 16.;
+    for &(name, [x0, x1], [y0, y1], most) in patches {
+        let expected = patch_mean_rgb(&reference, N, x0, x1, y0, y1)[1];
+        let mean = frames.iter().map(|f| patch_mean_rgb(f, N, x0, x1, y0, y1)[1]).sum::<f32>() / 16.;
         let mut spread = 0.;
-        for y in 16..48 {
+        for y in y0..y1 {
             for x in x0..x1 {
                 let v = |f: &Vec<f32>| f[(y * N + x) * 4 + 1];
                 let m = frames.iter().map(v).sum::<f32>() / 16.;
                 spread += frames.iter().map(|f| (v(f) - m).powi(2)).sum::<f32>() / 15.;
             }
         }
-        let noise = (spread / ((x1 - x0) * 32) as f32).sqrt() / mean;
+        let noise = (spread / ((x1 - x0) * (y1 - y0)) as f32).sqrt() / mean;
         eprintln!("{name}: native {mean} reference {expected} noise {noise}");
         assert!((mean / expected - 1.).abs() < 0.05, "{name}: native {mean}, reference {expected}");
-        // Left to chance, the wall behind the pane scatters by three.
-        assert!(noise < 1.5, "{name}: noise {noise} of the mean");
+        assert!(noise < most, "{name}: noise {noise} of the mean");
     }
+}
+
+fn upright_quad(z: f32, sign: f32) -> pm_studio::mesh::Mesh {
+    let mut m = floor_quad(0., 2.);
+    for p in &mut m.positions { *p = v3(p.x, -sign * p.z, z); }
+    for n in &mut m.normals { *n = v3(0., 0., sign); }
+    m
+}
+
+fn glowing_rod(s: &mut Scene, x: f32, z: f32) {
+    let mut rod = Material::dielectric(Vec3::ZERO, 0.5);
+    rod.emission = v3(30., 20., 10.);
+    s.materials.push(rod);
+    let mut mesh = mesh::sphere(Vec3::ZERO, 1., 12, 24);
+    for p in &mut mesh.positions { *p = v3(p.x * 0.04 + x, p.y, p.z * 0.04 + z); }
+    s.objects.push(Object { mesh, material: s.materials.len() - 1 });
+}
+
+/// A dim wall and a glowing rod, both seen only through a frosted pane.
+#[test]
+fn native_glow_through_frosted_glass_matches_the_reference() {
+    let mut s = base_scene();
+    s.camera = Camera::lens(v3(0., 0., 5.), Vec3::ZERO, 60., 0.);
+    s.materials.push(Material::glass(Vec3::splat(0.97), 0.3));
+    s.materials.push(Material::dielectric(Vec3::splat(0.5), 0.9));
+    s.objects.push(Object { mesh: upright_quad(0.04, 1.), material: 0 });
+    s.objects.push(Object { mesh: upright_quad(-0.04, -1.), material: 0 });
+    s.objects.push(Object { mesh: upright_quad(-2., 1.), material: 1 });
+    glowing_rod(&mut s, -0.5, -1.);
+    // Beside the rod's bright core, and the wall. Left to chance, the wall
+    // scatters by three.
+    native_matches_reference(&s, &[("spread", [8, 18], [16, 48], 1.), ("wall", [40, 60], [16, 48], 1.5)]);
+}
+
+/// The air and a ball of wax, lit by nothing but a glowing rod.
+#[test]
+fn native_glow_in_haze_and_wax_matches_the_reference() {
+    let mut s = base_scene();
+    s.camera = Camera::lens(v3(0., 0., 5.), Vec3::ZERO, 60., 0.);
+    let mut wax = Material::dielectric(Vec3::splat(0.8), 0.5);
+    wax.subsurface = 0.05;
+    s.materials.push(wax);
+    s.objects.push(Object { mesh: mesh::sphere(v3(0.6, 0., 0.), 0.5, 48, 96), material: 0 });
+    glowing_rod(&mut s, -0.7, 0.);
+    // Left to chance, the wax scatters by three.
+    native_matches_reference(&s, &[("wax", [30, 40], [26, 38], 1.5)]);
+    s.world.atmosphere.density = 0.1;
+    s.world.atmosphere.anisotropy = 0.3;
+    s.world.atmosphere.distance = 20.;
+    native_matches_reference(&s, &[("haze", [4, 60], [2, 14], 0.4)]);
 }
