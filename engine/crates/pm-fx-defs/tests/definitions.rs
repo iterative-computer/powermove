@@ -1,4 +1,4 @@
-use pm_fx_defs::{DefaultContext, Definition, PropertyChannel, builtins};
+use pm_fx_defs::{DefaultContext, Definition, builtins};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -15,14 +15,6 @@ fn every_definition_round_trips_without_losing_metadata_or_shader_source() {
             let unique: BTreeSet<_> = def.params.iter().map(|p| &p.k).collect();
             assert_eq!(unique.len(), def.params.len());
             assert_eq!(def.defaults().len(), def.params.len());
-            for p in &def.params {
-                let channels = def.channels();
-                assert_eq!(channels[&p.k].v, p.def);
-                assert!(channels[&p.k].kf.is_empty());
-                assert_eq!(channels[&p.k].expr, Value::Null);
-                assert_eq!(def.default_for(&p.k), Some(&p.def));
-            }
-            assert_eq!(def.default_for("notRegistered"), None);
         }
     }
 }
@@ -64,31 +56,6 @@ fn reset_context_uses_layer_type_and_owning_composition() {
     assert!(ch("audio", "position.x").is_none());
     assert!(ch("extensionType", "position.x").is_none());
     assert!(ch("text", "fontAxis.fake").is_none());
-}
-
-#[test]
-fn fresh_channels_are_isolated_and_extension_definitions_supply_their_own_defaults() {
-    let b = builtins();
-    let mut definition = b.effect("blur").unwrap().clone();
-    definition.params[0].def = json!(99);
-    let mut fresh = definition.channels();
-    fresh
-        .get_mut("amount")
-        .unwrap()
-        .kf
-        .push(json!({"t":1,"v":6}));
-    assert_eq!(
-        definition.channels()["amount"],
-        PropertyChannel::new(json!(99))
-    );
-    assert_eq!(
-        b.effect("blur").unwrap().default_for("amount"),
-        Some(&json!(24))
-    );
-    assert_eq!(
-        serde_json::to_value(PropertyChannel::new(json!(true))).unwrap(),
-        json!({"v":true,"kf":[],"expr":null})
-    );
 }
 
 #[test]

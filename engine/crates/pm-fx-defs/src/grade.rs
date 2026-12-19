@@ -8,7 +8,7 @@ use crate::{
     Definition, Parameter,
     catalog::{EffectShader, MainEffects},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
 pub const WHEELS: &str = "colorWheels";
 pub const CURVES: &str = "colorCurves";
@@ -342,10 +342,4 @@ pub(crate) fn add(main: &mut MainEffects) {
         });
         main.effects.push(definition);
     }
-}
-
-/// Whether a registered effect definition asks to be listed in the Color
-/// panel (`grade: true`).
-pub fn is_grade(definition: &Value) -> bool {
-    definition.get("grade").and_then(Value::as_bool) == Some(true)
 }

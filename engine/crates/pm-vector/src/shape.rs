@@ -9,7 +9,7 @@
 
 use core::f64::consts::PI;
 
-use kurbo::{Affine, BezPath, Cap, Join, Rect, Stroke};
+use kurbo::{Affine, BezPath, Cap, Join, Stroke};
 
 use crate::canvas::{CanvasPath, CanvasTransform, NegativeRadius};
 use crate::corner::{self, CornerContent};
@@ -264,12 +264,6 @@ pub struct Selection {
     pub h: f64,
 }
 
-impl Selection {
-    pub fn rect(&self) -> Rect {
-        Rect::new(self.x0, self.y0, self.x1, self.y1)
-    }
-}
-
 /// `shapeRasterGeometry(d, scale)`: the bitmap today's renderer allocates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShapeRaster {
@@ -424,7 +418,7 @@ mod tests {
     #[test]
     fn square_rect_is_four_lines() {
         let g = shape_geometry(&shape(ShapeKind::Rect, 30.0, 20.0)).unwrap();
-        assert_eq!(g.path.bounding_box(), Rect::new(0.0, 0.0, 30.0, 20.0));
+        assert_eq!(g.path.bounding_box(), kurbo::Rect::new(0.0, 0.0, 30.0, 20.0));
         assert!(
             g.path
                 .elements()

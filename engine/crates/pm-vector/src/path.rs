@@ -572,15 +572,6 @@ impl PathLayer {
         self.bitmap_transform(raster).affine()
     }
 
-    /// Layer pixels to presented layer pixels as today's compositor draws the
-    /// bitmap: `width` × `height` pixels stretched over `w` × `h` units from
-    /// (x0, y0), so content shrinks slightly when the pixel size rounds up.
-    pub fn presented(&self, raster: &PathRaster) -> Affine {
-        let (sx, sy) = (self.bounds.w / raster.width, self.bounds.h / raster.height);
-        Affine::new([sx, 0.0, 0.0, sy, self.bounds.x0, self.bounds.y0])
-            * self.layer_to_pixels(raster)
-    }
-
     pub fn draw_path<'a>(&'a self, draw: &'a PathDraw) -> &'a BezPath {
         draw.outline.as_ref().unwrap_or(&self.traced[draw.path])
     }

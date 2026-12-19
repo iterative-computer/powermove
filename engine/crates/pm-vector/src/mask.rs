@@ -138,21 +138,6 @@ impl ParametricMask {
             inverted: m.inverted,
         }
     }
-
-    /// The mask outline in layer pixels (the zero level of its distance
-    /// function), for drawing or level 2 coverage.
-    pub fn outline(&self) -> BezPath {
-        let mut ctx = CanvasPath::new();
-        let (w, h) = self.size;
-        match self.shape {
-            MaskShape::Rect => ctx.rect(-w / 2.0, -h / 2.0, w, h),
-            MaskShape::Ellipse => {
-                let _ = ctx.ellipse(0.0, 0.0, w / 2.0, h / 2.0, 0.0, 0.0, core::f64::consts::TAU);
-            }
-        }
-        let place = Affine::translate(self.center.to_vec2()) * path::rotate(self.rotation);
-        place * ctx.finish()
-    }
 }
 
 /// Composition pixels to layer pixels for the parametric route (`u_inv`):

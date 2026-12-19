@@ -30,11 +30,6 @@ pub fn num(n: f64) -> Option<Value> {
     Some(Value::Number(n))
 }
 
-/// The JavaScript value of an optional node.
-pub fn js(node: Option<&Node>) -> JsValue {
-    node::js_value_opt(node)
-}
-
 /// `PM.P(v)`: `{ v, kf: [], expr: null }`.
 pub fn property(v: Option<Value>) -> Value {
     let mut map = Map::new();

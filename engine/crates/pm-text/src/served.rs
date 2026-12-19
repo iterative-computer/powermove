@@ -118,19 +118,6 @@ impl ServedResolver {
         self.round_trips
     }
 
-    /// Asks the server for every query not answered yet, in one round trip
-    /// (a document's families on open).
-    pub fn prefetch(&mut self, queries: &[Query]) {
-        let todo: Vec<Query> = queries
-            .iter()
-            .filter(|q| !self.answers.contains_key(*q))
-            .cloned()
-            .collect();
-        if !todo.is_empty() {
-            self.ask(&todo);
-        }
-    }
-
     fn ask(&mut self, queries: &[Query]) {
         self.round_trips += 1;
         match self.server.serve(queries) {
@@ -486,17 +473,6 @@ mod tests {
         assert_eq!(r.face(1).data.as_slice(), &[1, 2, 3]);
         assert!(r.take_failures().is_empty());
         assert!(r.is_current());
-    }
-
-    #[test]
-    fn prefetch_is_one_round_trip() {
-        let server = remote();
-        let mut r = ServedResolver::new(server.clone());
-        r.prefetch(&[Query::family("A", &desc()), Query::standard(&desc())]);
-        assert_eq!(server.trips.load(Ordering::SeqCst), 1);
-        assert_eq!(r.family("A", &desc()), Some(0));
-        assert_eq!(r.standard(&desc()), Some(0));
-        assert_eq!(server.trips.load(Ordering::SeqCst), 1);
     }
 
     #[test]

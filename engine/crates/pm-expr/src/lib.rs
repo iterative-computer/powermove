@@ -260,10 +260,6 @@ impl Expression {
         })
     }
 
-    pub fn dialect(&self) -> Dialect {
-        self.dialect
-    }
-
     /// Binds only document/fps/index inputs of the typed numeric plan. The
     /// embedding must discard this binding on every document revision. Time,
     /// local time, frame and the keyframed value remain dynamic. The complete

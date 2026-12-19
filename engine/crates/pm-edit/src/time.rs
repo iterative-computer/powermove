@@ -22,11 +22,6 @@ impl Clock {
         Clock { rate, fps }
     }
 
-    /// The composition's float rate as the legacy code divides by.
-    pub fn fps(&self) -> f64 {
-        self.fps
-    }
-
     /// The ticks of a stored time, when the rate resolves and the time is
     /// finite.
     pub fn ticks(&self, seconds: f64) -> Option<Tick> {
