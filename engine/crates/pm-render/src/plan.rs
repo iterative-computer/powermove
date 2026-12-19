@@ -2998,6 +2998,21 @@ fn native_content_quad<'d>(
                     }
                 };
             }
+            let sequence = crate::footage::is_sequence(record);
+            let mut interpret = crate::footage::interpretation(record);
+            let mut path = path;
+            // Drawn from a proxy or optimized copy: the interpretation as
+            // the copy carries it, or the original when it can't.
+            if let Some(original) = b.assets.original(&asset_id).filter(|o| *o != path) {
+                let i = interpret.take().unwrap_or_default();
+                interpret = match crate::footage::for_copy(i, &path, &original, sequence) {
+                    crate::footage::CopyReading::Copy(i) => i,
+                    crate::footage::CopyReading::Original(i) => {
+                        path = original;
+                        Some(i)
+                    }
+                };
+            }
             if ty == "video"
                 && let Some(manifest) = crate::media::native_sequence(&path)
             {
@@ -3015,7 +3030,6 @@ fn native_content_quad<'d>(
                     &manifest,
                 );
             }
-            let sequence = crate::footage::is_sequence(record);
             if sequence {
                 match crate::media::sequence_rendition(&path) {
                     Ok(true) => {}
@@ -3043,20 +3057,6 @@ fn native_content_quad<'d>(
             let bh = js::or_number(js::get(&d, "h"), hf);
             let fit = js::string(js::get(&d, "fit"));
             let uv = fit_uv(&fit, sw, sh, bw, bh);
-            let mut interpret = crate::footage::interpretation(record);
-            let mut path = path;
-            // Drawn from a proxy or optimized copy: the interpretation as
-            // the copy carries it, or the original when it can't.
-            if let Some(original) = b.assets.original(&asset_id).filter(|o| *o != path) {
-                let i = interpret.take().unwrap_or_default();
-                interpret = match crate::footage::for_copy(i, &original, sequence) {
-                    crate::footage::CopyReading::Copy(i) => i,
-                    crate::footage::CopyReading::Original(i) => {
-                        path = original;
-                        Some(i)
-                    }
-                };
-            }
             let source = if ty == "video" {
                 // Inside motion-blur samples video keeps the center time's
                 // frame (`crate::motion`).

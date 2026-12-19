@@ -1032,7 +1032,8 @@ fn an_interpretation_reads_a_generated_proxy_as_it_reads_the_original() {
         );
     }
 
-    // R′G′B′ tagged Rec.2020: saturated bands, where a wrong matrix shows.
+    // R′G′B′ tagged Rec.2020: saturated bands, where a wrong matrix shows,
+    // wide enough that ProRes Proxy codes their centres as flat blocks.
     let colours = [
         [200u8, 40, 40],
         [40, 200, 40],
@@ -1040,9 +1041,9 @@ fn an_interpretation_reads_a_generated_proxy_as_it_reads_the_original() {
         [128, 128, 128],
     ];
     let mut raw = Vec::new();
-    for _ in 0..8 * h as usize {
-        for x in 0..w as usize {
-            raw.extend(colours[x / 16]);
+    for _ in 0..8 * 4 * h as usize {
+        for x in 0..4 * w as usize {
+            raw.extend(colours[x / 64]);
         }
     }
     let input = dir.path().join("rgb.raw");
@@ -1053,7 +1054,7 @@ fn an_interpretation_reads_a_generated_proxy_as_it_reads_the_original() {
     let ffmpeg = PathBuf::from(std::env::var_os("PM_FFMPEG_DIR").unwrap()).join("bin/ffmpeg");
     let status = std::process::Command::new(ffmpeg)
         .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24"])
-        .args(["-s", "64x48", "-r", "25", "-i"])
+        .args(["-s", "256x192", "-r", "25", "-i"])
         .arg(&input)
         .args([
             "-vf",
@@ -1231,7 +1232,8 @@ fn saved_auto_footage_keeps_its_render_until_imported_with_camera_log_detection(
             pm_protocol::color::Transfer::LogC3
         ))
     );
-    match pm_render::footage::for_copy(interp, &dir.path().join("offline.mov"), false) {
+    let offline = dir.path().join("offline.mov");
+    match pm_render::footage::for_copy(interp, &control, &offline, false) {
         pm_render::footage::CopyReading::Copy(Some(copy)) => {
             assert!(copy.original.is_none());
             assert_eq!(

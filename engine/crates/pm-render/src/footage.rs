@@ -15,6 +15,7 @@ use pm_media::interlace::{self, DeinterlaceOutput, FieldOverride, FieldPlan};
 use pm_media::interpret::VideoReading;
 use pm_media::interpret::{CAMERA_LOG_VIDEO_COLOR, Interpretation, OriginalReading};
 use pm_media::probe::FieldInfo;
+use pm_media::probe::color::SequenceFrames;
 use pm_time::{Rate, Tick};
 
 /// How an asset record says its file is read: the `interpret` member
@@ -56,11 +57,13 @@ pub enum CopyReading {
 /// maker (`pm_proxy`) tags the copy with the original's reading and writes
 /// limited-range Y′CbCr.
 /// - A copy of a limited-range Y′CbCr original holds the original's codes,
-///   so every member applies to it as it stands.
+///   so every member but the siting applies to it as it stands.
 /// - A copy of a full-range Y′CbCr original holds its codes rescaled to
-///   limited range: matrix, siting and the rest apply, but a corrected range
-///   says the original's codes were never full-range ones, which the
-///   rescaled copy cannot express, so the clip is drawn from its original.
+///   limited range: matrix and the rest apply, but a corrected range says
+///   the original's codes were never full-range ones, which the rescaled
+///   copy cannot express, so the clip is drawn from its original.
+/// - Either copy had its chroma resampled from where the file sites it, so
+///   a corrected siting is drawn from the original too.
 /// - A copy of an R′G′B′ original was converted to Y′CbCr by its maker,
 ///   which chose the matrix and range and tagged them: the asset's matrix,
 ///   range and chroma siting do nothing on the original and would misread
@@ -73,13 +76,20 @@ pub enum CopyReading {
 ///
 /// An original that can't be read is taken as limited-range Y′CbCr, what
 /// cameras and editors write, and the copy keeps its own tags.
+///
+/// The movie made of an image sequence says what it holds of its frames
+/// ([`SequenceFrames`]), which are stills: [`for_sequence_copy`].
 pub fn for_copy(
     mut interp: Interpretation,
+    copy: &std::path::Path,
     original: &std::path::Path,
     sequence: bool,
 ) -> CopyReading {
     use crate::media::StoredCodes;
     use pm_protocol::color::Range;
+    if let Some(frames) = crate::media::original_facts(copy).and_then(|f| f.color.sequence_frames) {
+        return for_sequence_copy(interp, frames, original);
+    }
     let facts = crate::media::original_facts(original);
     if interp.matrix.is_some() || interp.range.is_some() || interp.siting.is_some() {
         match facts.as_ref().map(|f| f.codes) {
@@ -88,7 +98,10 @@ pub fn for_copy(
                 interp.range = None;
                 interp.siting = None;
             }
-            Some(StoredCodes::YCbCr(Range::Full)) if interp.range.is_some() => {
+            Some(StoredCodes::YCbCr(range))
+                if interp.siting.is_some()
+                    || (range == Range::Full && interp.range.is_some()) =>
+            {
                 return CopyReading::Original(interp);
             }
             _ => (),
@@ -101,6 +114,65 @@ pub fn for_copy(
             transfer: reading.transfer,
             matrix: (facts.codes != StoredCodes::Rgb).then_some(reading.matrix),
         });
+    }
+    CopyReading::Copy((!interp.is_empty()).then_some(interp))
+}
+
+/// An image sequence's interpretation as it applies to the movie made of its
+/// frames. The frames are stills, so what a still has no reading of (matrix,
+/// range, siting, fields, aperture, camera logs, Electron's video reading)
+/// does nothing on them and nothing on the movie. Of the rest:
+///
+/// - A movie of the frames' own codes ([`SequenceFrames::Codes`]) takes every
+///   choice as they do.
+/// - A carrier holds the light the frames' own reading gave, so another
+///   reading of their codes (primaries, transfer, alpha, the SDR base of a
+///   gain map) is drawn from the frames. So are frames no single tone map
+///   covers, and HLG frames given the reference conversion, which starts
+///   from HLG's scene light.
+///
+/// While the frames are offline the movie stands in for them, read as it is.
+fn for_sequence_copy(
+    mut interp: Interpretation,
+    frames: SequenceFrames,
+    original: &std::path::Path,
+) -> CopyReading {
+    use pm_media::image::Rendition;
+    use pm_media::interpret::{AlphaChoice, REFERENCE_TONE_MAPPING};
+    use pm_protocol::color::Transfer;
+    interp = Interpretation {
+        primaries: interp.primaries,
+        transfer: interp.transfer,
+        alpha: interp.alpha,
+        alpha_matte: interp.alpha_matte,
+        gain_map: interp.gain_map,
+        tone_mapping: interp.tone_mapping,
+        frame_rate: interp.frame_rate,
+        clip: interp.clip,
+        ..Default::default()
+    };
+    let another_reading = interp.primaries.is_some()
+        || interp.transfer.is_some()
+        || interp.alpha.is_some_and(|a| a != AlphaChoice::Ignore)
+        || interp.gain_map == Some(Rendition::SdrBase);
+    let carried = match frames {
+        SequenceFrames::Codes => true,
+        SequenceFrames::Light => !another_reading,
+        SequenceFrames::Hdr { signal, .. } => {
+            !another_reading
+                && !(signal == Transfer::Hlg && interp.tone_mapping == Some(REFERENCE_TONE_MAPPING))
+        }
+        SequenceFrames::Varied => false,
+    };
+    if !carried {
+        let online = crate::media::native_sequence(original)
+            .is_some_and(|frames| frames.file(frames.first).exists());
+        if online {
+            return CopyReading::Original(interp);
+        }
+        interp.primaries = None;
+        interp.transfer = None;
+        interp.alpha = interp.alpha.filter(|a| *a == AlphaChoice::Ignore);
     }
     CopyReading::Copy((!interp.is_empty()).then_some(interp))
 }

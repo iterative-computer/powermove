@@ -612,7 +612,14 @@ pub fn hdr_content(
                         .iter()
                         .filter_map(|(path, interpret, still)| match still {
                             true => still_light(path, interpret.as_ref()),
-                            false => source_light(path, interpret.as_ref()),
+                            // A sequence read in place is taken at its first
+                            // frame: each file is a whole still to open.
+                            false => match native_sequence(path) {
+                                Some(frames) => {
+                                    still_light(&frames.file(frames.first), interpret.as_ref())
+                                }
+                                None => source_light(path, interpret.as_ref()),
+                            },
                         })
                         .collect::<Vec<_>>()
                 })
@@ -668,15 +675,17 @@ fn source_light(path: &Path, interp: Option<&Interpretation>) -> Option<SourceLi
         pm_media::probe::probe(path).ok()?.probe.video
     })??;
     let none = Interpretation::default();
-    let reading = resolve_video(&video, interp.unwrap_or(&none));
-    match reading.transfer.value {
+    // The movie of a sequence of SDR or scene-linear frames has no tone map,
+    // and is no HDR source, as its frames are none.
+    let tone = resolve_video(&video, interp.unwrap_or(&none)).tone_map?;
+    match tone.transfer {
         Transfer::Pq | Transfer::Hlg => Some(SourceLight {
-            peak_nits: reading.tone_map.map_or(1000.0, |t| t.peak_nits),
+            peak_nits: tone.peak_nits,
             mastering: video.color.mastering.clone(),
             content_light: video.color.content_light,
         }),
         camera if pm_color::camera_log::is_log(camera) => Some(SourceLight {
-            peak_nits: pm_media::interpret::camera_log_peak(camera)?,
+            peak_nits: tone.peak_nits,
             mastering: None,
             content_light: None,
         }),
@@ -1021,26 +1030,8 @@ fn video_color(
             (true, AlphaMode::Opaque) if interp.alpha.is_none() => AlphaMode::Straight,
             (true, other) => other,
         },
-        // A sequence's proxy or optimized movie carries its frames' light
-        // (pm-proxy's BT.2020 PQ), which draws as the frames do: tone mapped
-        // when its frames are HDR signals (the carrier says so), else
-        // untone mapped unless Interpret Footage chooses a tone mapping.
-        tone_map: pm_media::interpret::default_tone_mapping(desc.transfer)
-            .filter(|_| {
-                !hdr_light
-                    && (!sequence || interp.tone_mapping.is_some() || v.color.hdr_frames.is_some())
-            })
-            .map(|automatic| {
-                reading
-                    .tone_map
-                    .filter(|t| t.transfer == desc.transfer)
-                    .unwrap_or(ToneMap {
-                        transfer: desc.transfer,
-                        peak_nits: pm_media::interpret::camera_log_peak(desc.transfer)
-                            .unwrap_or(1000.0),
-                        method: interp.tone_mapping.unwrap_or(automatic),
-                    })
-            }),
+        tone_map: pm_media::interpret::video_tone_map(&v.color, desc.transfer, interp)
+            .filter(|_| !hdr_light),
         chromaticities: None,
         power: None,
     }

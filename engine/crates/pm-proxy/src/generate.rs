@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tempfile::NamedTempFile;
 
+use crate::scale::{Codes, Grid};
 use crate::{
     ProxyError, ProxyRecipe, ProxyStore, Result, StoredProxy, disk_guard_for_job,
     estimated_output_bytes, free_bytes,
@@ -333,7 +334,8 @@ fn has_alpha(v: &Value) -> bool {
 /// to Y′CbCr.
 fn rgb_source(v: &Value) -> bool {
     string(v, "color_space") == Some("gbr")
-        || string(v, "pix_fmt").is_some_and(pm_media::ff::rgb_pixel_format)
+        || string(v, "pix_fmt")
+            .is_some_and(|f| pm_media::ff::rgb_pixel_format(f) || f.starts_with("xyz"))
 }
 
 /// The source's colour reading as FFmpeg tag values, one per field: what the
@@ -461,23 +463,28 @@ fn transcode(
     // writes the frame's properties into the bitstream, and an untagged
     // source's frames have none.
     let [(_, primaries), (_, transfer), (_, matrix), _] = &reading;
-    let scale = if rgb_source {
-        format!(
-            "scale={}:{}:flags=lanczos:in_range=full:out_range=tv:out_color_matrix={output_matrix},\
-             setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={output_matrix}:range=tv",
-            recipe.width, recipe.height
-        )
+    let native_video = native_source
+        .probe
+        .video
+        .as_ref()
+        .ok_or_else(|| ProxyError::InvalidMedia("source has no video".into()))?;
+    let (codes, matrix) = if rgb_source {
+        let matrix = output_matrix;
+        (Codes::Rgb { matrix }, matrix)
     } else {
         // Limited-range Y′CbCr codes pass through unchanged; full-range
         // ones are rescaled (`pm_render::footage::for_copy` reads such a
         // copy).
-        let codes = if full_range { "full" } else { "tv" };
-        format!(
-            "scale={}:{}:flags=lanczos:in_range={codes}:out_range=tv,\
-             setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}:range=tv",
-            recipe.width, recipe.height
-        )
+        let codes = Codes::YCbCr {
+            full: full_range,
+            grid: Grid::of(native_video),
+        };
+        (codes, matrix.as_str())
     };
+    let scale = format!(
+        "{},setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}:range=tv",
+        crate::scale::filter(recipe, &codes)
+    );
     cmd.args([
         "-vf",
         &scale,
@@ -486,12 +493,7 @@ fn transcode(
         "-enc_time_base",
         "demux",
     ]);
-    let pix = match recipe.codec() {
-        "prores_4444" => "ayuv64le",
-        "hevc_10" => "p010le",
-        _ => "p216le",
-    };
-    cmd.args(["-pix_fmt", pix]);
+    cmd.args(["-pix_fmt", crate::scale::encoder_format(recipe)]);
     match recipe.codec() {
         "prores_4444" => {
             cmd.args(["-c:v", "prores_videotoolbox", "-profile:v", "4444"]);
@@ -530,7 +532,7 @@ fn transcode(
     if rgb_source {
         cmd.args(["-colorspace", output_matrix, "-color_range", "tv"]);
     }
-    // `scale` adjusts sample aspect for the rounded output dimensions to
+    // `zscale` adjusts sample aspect for the rounded output dimensions to
     // preserve display aspect. `-aspect` would override that adjustment.
     let audio_streams = audio(input);
     if !audio_streams.is_empty() {

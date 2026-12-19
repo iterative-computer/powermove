@@ -9,6 +9,7 @@ mod generate;
 mod manifest;
 mod policy;
 #[cfg(feature = "generation")]
+mod scale;
 mod sequence;
 mod store;
 

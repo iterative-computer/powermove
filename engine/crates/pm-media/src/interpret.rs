@@ -35,7 +35,7 @@
 use crate::interlace::FieldOverride;
 use crate::probe::camera_log::CameraLog;
 use crate::probe::color::{
-    ColorInfo, HdrFormat, MasteringDisplay, electron_frame_reading, frame_reading,
+    ColorInfo, HdrFormat, SequenceFrames, electron_frame_reading, frame_reading,
 };
 use crate::probe::{CleanAperture, FieldOrder, VideoProbe};
 use pm_protocol::color::{
@@ -151,7 +151,7 @@ pub struct Interpretation {
     /// How an HDR or camera log source is tone mapped into an SDR project
     /// (an index of [`TONE_MAPPING`]: `pm_color::cst::TONE_MAPPING`'s, then
     /// [`REFERENCE_TONE_MAPPING`]); `None` is the source's default
-    /// ([`default_tone_mapping`]).
+    /// ([`ToneMap::automatic`]).
     pub tone_mapping: Option<u32>,
     /// Set when the frames come from a converted copy of the asset's
     /// original (a proxy or optimized media): the original's own reading,
@@ -470,10 +470,14 @@ pub const APPLE_LOG_TONE_MAPPING: u32 = 7;
 /// takes in an SDR project when Interpret Footage chose none.
 pub const REFERENCE_TONE_MAPPING: u32 = 8;
 
-/// The tone mapping a video source with `transfer` takes in an SDR project
-/// when Interpret Footage chose none; `None` when it draws as it reads.
-pub fn default_tone_mapping(transfer: Transfer) -> Option<u32> {
+/// The tone mapping a source with `transfer` takes in an SDR project when
+/// Interpret Footage chose none; `None` when it draws as it reads. `still`:
+/// its pictures are stills (an image, an image sequence's frames, or the
+/// movie made of them), which keep perceptual where video takes the
+/// reference conversion.
+fn default_tone_mapping(transfer: Transfer, still: bool) -> Option<u32> {
     match transfer {
+        Transfer::Pq | Transfer::Hlg if still => Some(DEFAULT_TONE_MAPPING),
         Transfer::Pq | Transfer::Hlg => Some(REFERENCE_TONE_MAPPING),
         Transfer::SLog3 | Transfer::VLog | Transfer::LogC3 | Transfer::LogC4 => {
             Some(DEFAULT_TONE_MAPPING)
@@ -551,9 +555,12 @@ pub struct ToneMap {
     /// Peak luminance of the HDR content in cd/m² (L_HDR): 1000 for HLG;
     /// for PQ the mastering display's maximum when tagged, else 1000.
     pub peak_nits: f64,
-    /// [`TONE_MAPPING`] index: [`REFERENCE_TONE_MAPPING`] for PQ and HLG
-    /// video, [`DEFAULT_TONE_MAPPING`] (perceptual) for HDR stills and the
-    /// camera logs other than Apple's, unless Interpret Footage chose another.
+    /// The [`TONE_MAPPING`] index the source takes by itself:
+    /// [`REFERENCE_TONE_MAPPING`] for PQ and HLG video,
+    /// [`DEFAULT_TONE_MAPPING`] (perceptual) for HDR stills and the camera
+    /// logs other than Apple's.
+    pub automatic: u32,
+    /// The index in use: `automatic`, unless Interpret Footage chose another.
     pub method: u32,
 }
 
@@ -634,28 +641,46 @@ impl VideoReading {
     }
 }
 
-fn hdr_tone_map(transfer: Transfer, mastering: Option<&MasteringDisplay>) -> Option<ToneMap> {
-    match transfer {
-        Transfer::Hlg => Some(ToneMap {
-            transfer,
-            peak_nits: 1000.0,
-            method: REFERENCE_TONE_MAPPING,
-        }),
-        Transfer::Pq => Some(ToneMap {
-            transfer,
-            peak_nits: mastering
-                .and_then(|m| m.max_luminance)
-                .filter(|l| l.is_finite() && *l >= 100.0)
-                .map_or(1000.0, |l| l.min(10000.0)),
-            method: REFERENCE_TONE_MAPPING,
-        }),
-        camera if pm_color::camera_log::is_log(camera) => Some(ToneMap {
-            transfer,
-            peak_nits: camera_log_peak(camera)?,
-            method: default_tone_mapping(camera)?,
-        }),
-        _ => None,
-    }
+/// A source's tone map into an SDR project: from its signal, its content's
+/// peak (a PQ source's, when it states one), whether its pictures are stills,
+/// and the method Interpret Footage chose.
+fn tone_map(
+    transfer: Transfer,
+    peak_nits: Option<f64>,
+    still: bool,
+    interp: &Interpretation,
+) -> Option<ToneMap> {
+    let automatic = default_tone_mapping(transfer, still)?;
+    Some(ToneMap {
+        transfer,
+        peak_nits: match transfer {
+            Transfer::Pq => peak_nits.unwrap_or(1000.0),
+            Transfer::Hlg => 1000.0,
+            camera => camera_log_peak(camera)?,
+        },
+        automatic,
+        method: interp.tone_mapping.unwrap_or(automatic),
+    })
+}
+
+/// The tone map of a video source read with `transfer` in an SDR project.
+/// An image sequence's movie takes its frames' ([`SequenceFrames`]).
+pub fn video_tone_map(
+    color: &ColorInfo,
+    transfer: Transfer,
+    interp: &Interpretation,
+) -> Option<ToneMap> {
+    let stated = match color.sequence_frames {
+        Some(SequenceFrames::Light) => return None,
+        Some(SequenceFrames::Hdr { peak_nits, .. }) => Some(peak_nits),
+        _ => color
+            .mastering
+            .as_ref()
+            .and_then(|m| m.max_luminance)
+            .filter(|l| l.is_finite() && *l >= 100.0)
+            .map(|l| l.min(10000.0)),
+    };
+    tone_map(transfer, stated, color.sequence_frames.is_some(), interp)
 }
 
 /// Resolves a video source's reading: the probe's (file tags and section 9
@@ -786,10 +811,7 @@ pub fn resolve_video(v: &VideoProbe, interp: &Interpretation) -> VideoReading {
         bit_depth: auto.bit_depth,
     };
     VideoReading {
-        tone_map: hdr_tone_map(transfer.value, c.mastering.as_ref()).map(|t| ToneMap {
-            method: interp.tone_mapping.unwrap_or(t.method),
-            ..t
-        }),
+        tone_map: video_tone_map(c, transfer.value, interp),
         primaries,
         transfer,
         matrix,
@@ -817,14 +839,15 @@ pub struct StillReading {
     pub tone_map: Option<ToneMap>,
 }
 
-/// Resolves a still's reading. `primaries` and `transfer` come from the
-/// reader (ICC profile class, EXR chromaticities, PNG chunks); stills
-/// without any read as sRGB, as today.
-pub fn resolve_still(
+/// Resolves a still's reading. `primaries`, `transfer` and a PQ still's
+/// content peak come from the reader (ICC profile class, EXR
+/// chromaticities, PNG chunks); stills without any read as sRGB, as today.
+fn resolve_still(
     primaries: (Primaries, Origin),
     transfer: (Transfer, Origin),
     alpha: (AlphaMode, Origin),
     has_alpha: bool,
+    peak_nits: Option<f64>,
     interp: &Interpretation,
 ) -> StillReading {
     let alpha_over = interp.alpha.map(|a| match a {
@@ -838,16 +861,7 @@ pub fn resolve_still(
     let transfer = field(transfer.0, transfer.1, interp.transfer);
     StillReading {
         primaries: field(primaries.0, primaries.1, interp.primaries),
-        // HDR stills keep perceptual: the reference conversion is measured
-        // on video.
-        tone_map: hdr_tone_map(transfer.value, None).map(|t| ToneMap {
-            method: if t.method == REFERENCE_TONE_MAPPING {
-                DEFAULT_TONE_MAPPING
-            } else {
-                t.method
-            },
-            ..t
-        }),
+        tone_map: tone_map(transfer.value, peak_nits, true, interp),
         transfer,
         alpha: field(alpha.0, alpha.1, alpha_over.filter(|_| has_alpha)),
     }
@@ -1011,19 +1025,14 @@ pub fn interpret_still(
     } else {
         default("No alpha channel")
     };
-    let mut reading = resolve_still(
+    let reading = resolve_still(
         primaries,
         transfer,
         (color.alpha, alpha_origin),
         has_alpha,
+        color.mastering_peak,
         interp,
     );
-    // A PQ still's content peak is its mastering display's, as video's.
-    if let (Some(t), Some(peak)) = (reading.tone_map.as_mut(), color.mastering_peak)
-        && t.transfer == Transfer::Pq
-    {
-        t.peak_nits = peak;
-    }
     StillInterpretation { reading, colorsync }
 }
 
@@ -1130,25 +1139,29 @@ mod tests {
     }
 
     #[test]
-    fn pq_peak_follows_mastering() {
-        let m = MasteringDisplay {
-            red: None,
-            green: None,
-            blue: None,
-            white: None,
-            min_luminance: Some(0.005),
-            max_luminance: Some(4000.0),
+    fn a_tone_map_follows_the_signal_its_peak_and_a_choice() {
+        let auto = Interpretation::default();
+        let chosen = Interpretation {
+            tone_mapping: Some(4),
+            ..Default::default()
         };
-        assert_eq!(
-            hdr_tone_map(Transfer::Pq, Some(&m)).unwrap().peak_nits,
-            4000.0
-        );
-        assert_eq!(hdr_tone_map(Transfer::Pq, None).unwrap().peak_nits, 1000.0);
-        assert_eq!(
-            hdr_tone_map(Transfer::Hlg, Some(&m)).unwrap().peak_nits,
-            1000.0
-        );
-        assert_eq!(hdr_tone_map(Transfer::DisplayE, None), None);
+        for still in [false, true] {
+            let map = |t, peak, i| tone_map(t, peak, still, i).unwrap();
+            assert_eq!(map(Transfer::Pq, Some(4000.0), &auto).peak_nits, 4000.0);
+            assert_eq!(map(Transfer::Pq, None, &auto).peak_nits, 1000.0);
+            assert_eq!(map(Transfer::Hlg, Some(4000.0), &auto).peak_nits, 1000.0);
+            assert_eq!(tone_map(Transfer::DisplayE, None, still, &chosen), None);
+            let automatic = if still {
+                DEFAULT_TONE_MAPPING
+            } else {
+                REFERENCE_TONE_MAPPING
+            };
+            for signal in [Transfer::Pq, Transfer::Hlg] {
+                let (a, c) = (map(signal, None, &auto), map(signal, None, &chosen));
+                assert_eq!((a.automatic, a.method), (automatic, automatic));
+                assert_eq!((c.automatic, c.method), (automatic, 4));
+            }
+        }
     }
 
     /// Every camera log takes a tone map in an SDR project: Apple's look
@@ -1163,7 +1176,7 @@ mod tests {
             (Transfer::LogC4, DEFAULT_TONE_MAPPING, 10000.0),
         ];
         for (transfer, method, peak) in expect {
-            let t = hdr_tone_map(transfer, None).unwrap();
+            let t = tone_map(transfer, None, false, &Interpretation::default()).unwrap();
             assert_eq!(t.method, method, "{transfer:?}");
             assert!(
                 (t.peak_nits - peak).abs() < 0.01 * peak,
