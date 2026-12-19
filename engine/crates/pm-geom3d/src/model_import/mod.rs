@@ -304,29 +304,6 @@ pub struct Model {
     pub extensions_used: Vec<String>,
 }
 
-/// Extensions three.js r180 loads with the app's configuration (no Draco,
-/// meshopt, or KTX2 decoder).
-pub const SUPPORTED: &[&str] = &[
-    "KHR_mesh_quantization",
-    "EXT_mesh_gpu_instancing",
-    "EXT_texture_webp",
-    "EXT_texture_avif",
-    "KHR_texture_transform",
-    "KHR_materials_unlit",
-    "KHR_materials_emissive_strength",
-    "KHR_materials_clearcoat",
-    "KHR_materials_sheen",
-    "KHR_materials_iridescence",
-    "KHR_materials_specular",
-    "KHR_materials_ior",
-    "KHR_materials_transmission",
-    "KHR_materials_volume",
-    "KHR_materials_dispersion",
-    "KHR_materials_anisotropy",
-    "EXT_materials_bump",
-    "KHR_lights_punctual",
-];
-
 fn f(a: &[Value], i: usize) -> f64 {
     a.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0)
 }
