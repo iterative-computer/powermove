@@ -19,7 +19,8 @@ impl DesignTokenTable {
     pub fn from_design(tokens: &Tokens) -> Self {
         Self(serde_json::to_value(tokens).expect("finite pm-design tokens"))
     }
-    pub fn from_host(table: Value) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_host(table: Value) -> Self {
         Self(table)
     }
     pub fn metric(&self, name: &str) -> Option<f64> {
