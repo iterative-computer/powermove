@@ -5764,9 +5764,19 @@ impl Renderer {
 
     /// Linear scene radiance before exposure and tone mapping.
     pub fn radiance(&mut self) -> Vec<f32> {
+        let (w, h) = (self.width, self.height);
+        if self.last_trace_mode == 3 {
+            // A native frame is stored as exposed means with coverage, and
+            // keeps its guides where the other modes count background samples.
+            let mut pixels = self.read_f32(&self.accum, u64::from(w) * u64::from(h) * 16);
+            for p in pixels.chunks_exact_mut(4) {
+                let weight = if p[3] > 0. { 1. / (p[3] * self.exposure) } else { 0. };
+                *<&mut [f32; 4]>::try_from(p).unwrap() = [p[0] * weight, p[1] * weight, p[2] * weight, 1.];
+            }
+            return pixels;
+        }
         self.ensure_post();
         self.ensure_post_buffers();
-        let (w, h) = (self.width, self.height);
         let params = PostParams { dims: [w, h, 1, 0], k: [self.exposure, 1.6, self.output_layer.map_or(0.,|l|(l+1) as f32), (u32::from(self.output_include_void) | (u32::from(self.straight_output) << 1) | ((self.base.opts[3]&1)<<2) | (u32::from(self.quality_temporal)<<3) | (u32::from(self.base.backdrop[3]>0.)<<4)) as f32], backdrop: self.backdrop, cameras: [[0.0; 4]; 8], dof: [0.0; 4], iris: self.base.iris };
         self.queue.write_buffer(&self.post_params[0], 0, bytemuck::bytes_of(&params));
         let group = self.post_group(0, 1, 0);
