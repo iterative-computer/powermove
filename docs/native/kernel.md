@@ -202,7 +202,7 @@ legacy journal entries applied; 0 failures.** Run it with
 
 ## Behaviour oracle: golden trace replay
 
-`tests/trace_replay.rs` replays `tools/trace-recorder/golden` against the API
+`tests/trace_replay.rs` replays `js/compat/tests/traces/golden` against the API
 layer: root `api.*` calls, the `api.*` calls inside `gesture.*` adapters,
 callback writes recovered from the recorded states, and raw writes between
 calls as direct writes. It compares return forms and post-state (depth, undo

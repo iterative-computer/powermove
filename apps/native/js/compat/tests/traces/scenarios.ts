@@ -1,4 +1,4 @@
-/** Runs inside the real Electron renderer. Only synthetic data and disposable DOM. */
+/** The program each golden trace was recorded from, in v1.2.0. `replay.ts` runs it again. */
 export const scenarios = ['history-nesting', 'history-cancel', 'edit-cancel', 'edit-admission',
   'external-history', 'gesture-modes', 'workspace-direct', 'keymap-fields', 'keymap-order', 'menu-equivalents', 'history-async'];
 export function runScenario({name, metadata}: {name:string; metadata:Record<string, unknown>}) {

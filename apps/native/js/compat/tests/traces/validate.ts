@@ -1,4 +1,4 @@
-/** Structural gate shared by captures and future native/compat replay readers. */
+/** Refuses a golden trace that is cut short or out of order. */
 export function validateTrace(jsonl: string) {
   const rows=jsonl.trimEnd().split('\n').map(line=>JSON.parse(line));
   const header=rows[0], end=rows.at(-1);
