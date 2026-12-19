@@ -1,40 +1,7 @@
-//! Budget leases (contract 8, section 19 "Memory and GPU").
-//!
-//! Main grants each engine a memory lease from one global budget and shrinks
-//! the job engine's lease during playback. Each engine enforces its lease
-//! across frame cache, render cache, Blender surfaces, 3D geometry, surface
-//! pool, decoders, and pipelines. A shrink is acknowledged once usage fits.
+//! Memory usage categories shared across engine subsystems.
 
-use crate::common::{ByteSize, Seq};
-use crate::error::EngineProcess;
-use crate::validate::{ContractId, Validate, Violation, ensure};
+use crate::common::ByteSize;
 use serde::{Deserialize, Serialize};
-
-/// Why a lease changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LeaseReason {
-    Initial,
-    PlaybackStarted,
-    PlaybackStopped,
-    MemoryPressure,
-    Requested,
-    PeerExited,
-}
-
-/// A memory allowance from the host. Epochs increase with every change;
-/// only the latest epoch is in force.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Lease {
-    pub process: EngineProcess,
-    pub epoch: Seq,
-    /// Total bytes the process may hold across every category (unified memory).
-    pub bytes: ByteSize,
-    pub reason: LeaseReason,
-    /// When the lease shrinks, the engine evicts and acknowledges within this time.
-    pub ack_deadline_ms: u32,
-}
 
 /// Bytes held per category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -70,52 +37,6 @@ impl LeaseCategories {
     }
 }
 
-/// Engine usage against a lease epoch. Sent as the acknowledgement of a
-/// lease change and periodically (at least every 5 s while non-idle).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LeaseUsage {
-    pub process: EngineProcess,
-    pub epoch: Seq,
-    pub total: ByteSize,
-    pub categories: LeaseCategories,
-    /// True when this report acknowledges `epoch` (usage fits the lease).
-    pub ack: bool,
-}
-
-/// Engine to host: ask for more.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LeaseRequest {
-    pub process: EngineProcess,
-    pub wanted: ByteSize,
-    pub reason: LeaseReason,
-}
-
-impl Validate for LeaseUsage {
-    fn validate(&self) -> Result<(), Violation> {
-        ensure(
-            self.categories.total() == Some(self.total),
-            ContractId::Lease,
-            || {
-                format!(
-                    "usage total {} does not equal the category sum {:?}",
-                    self.total,
-                    self.categories.total()
-                )
-            },
-        )
-    }
-}
-
-impl Validate for Lease {
-    fn validate(&self) -> Result<(), Violation> {
-        ensure(self.ack_deadline_ms > 0, ContractId::Lease, || {
-            "a lease needs an acknowledgement deadline".into()
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,26 +45,13 @@ mod tests {
         ByteSize::new(n).unwrap()
     }
 
-    fn usage(epoch: u64, frame_cache: u64, ack: bool) -> LeaseUsage {
+    #[test]
+    fn totals_sum_categories_and_reject_overflow() {
         let categories = LeaseCategories {
-            frame_cache: bytes(frame_cache),
+            frame_cache: bytes(100),
             ..Default::default()
         };
-        LeaseUsage {
-            process: EngineProcess::Job,
-            epoch: Seq::new(epoch).unwrap(),
-            total: categories.total().unwrap(),
-            categories,
-            ack,
-        }
-    }
-
-    #[test]
-    fn totals_must_equal_the_category_sum() {
-        let mut report = usage(1, 100, false);
-        assert!(report.validate().is_ok());
-        report.total = bytes(99);
-        assert!(report.validate().is_err());
+        assert_eq!(categories.total(), Some(bytes(100)));
         let overflow = LeaseCategories {
             frame_cache: ByteSize::MAX,
             render_cache: bytes(1),

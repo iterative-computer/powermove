@@ -334,22 +334,8 @@ impl<'d> Scope<'_, 'd> {
     }
 
     /// `compositingLayers(layers, parentGroup, boundary)`: the members of one
-    /// compositing pass, in stack order. Groups that are not boundaries are
-    /// flattened into the pass (recursively); boundary groups stay as one
-    /// entry that renders its own members.
-    pub fn compositing_layers(
-        &mut self,
-        layers: &[&'d Node],
-        parent_group: Option<&JsValue>,
-        boundary: &mut dyn FnMut(&mut Self, &'d Node) -> JsResult<bool>,
-    ) -> JsResult<Vec<&'d Node>> {
-        let owners = LayerOwners::of(layers);
-        self.compositing_layers_with(layers, &owners, parent_group, boundary)
-    }
-
-    /// [`Self::compositing_layers`] with the layers' groups read beforehand
-    /// ([`LayerOwners::of`] over the same `layers`), for callers that build
-    /// several passes over one layer list (each boundary group of a frame).
+    /// compositing pass, in stack order, with the layers' groups read beforehand
+    /// ([`LayerOwners::of`] over the same `layers`).
     pub fn compositing_layers_with(
         &mut self,
         layers: &[&'d Node],

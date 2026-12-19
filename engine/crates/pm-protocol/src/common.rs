@@ -249,10 +249,6 @@ macro_rules! string_id {
 pub const MAX_ID_BYTES: usize = 256;
 
 string_id!(
-    /// A document: the open project as one mirror stream.
-    DocumentId
-);
-string_id!(
     /// A composition id from the document.
     CompositionId
 );
@@ -275,18 +271,6 @@ string_id!(
 string_id!(
     /// A render, export, generation, or Blender job.
     JobId
-);
-string_id!(
-    /// An agent run (harness run id). Cancelling the run cancels its jobs.
-    AgentRunId
-);
-string_id!(
-    /// A project in the profile store.
-    ProjectId
-);
-string_id!(
-    /// An extension id from its manifest.
-    ExtensionId
 );
 
 /// A size in whole pixels.
@@ -328,31 +312,8 @@ impl PixelRect {
     }
 }
 
-/// A rectangle in composition or view units (floating point).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Rect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
-/// A 2D affine or projective transform, column-major 3×3.
-pub type Mat3 = [f64; 9];
 /// A 3D transform, column-major 4×4.
 pub type Mat4 = [f64; 16];
-
-pub const MAT3_IDENTITY: Mat3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-pub const MAT4_IDENTITY: Mat4 = [
-    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-];
-
-/// A 32-byte content hash (BLAKE3 for media and surfaces, section 13). The
-/// protocol carries the digest; hashing is the producer's job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ContentHash(#[serde(with = "serde_bytes")] pub [u8; 32]);
 
 /// Bytes carried inline. Bulk data never travels inline: frames and surfaces
 /// use shared surfaces, large payloads use cache files behind capability
@@ -360,17 +321,6 @@ pub struct ContentHash(#[serde(with = "serde_bytes")] pub [u8; 32]);
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Bytes(#[serde(with = "serde_bytes")] pub Vec<u8>);
-
-/// An RGBA color with straight alpha, components in the working encoding
-/// (E-encoded in Standard color), not clamped.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Rgba {
-    pub r: f64,
-    pub g: f64,
-    pub b: f64,
-    pub a: f64,
-}
 
 #[cfg(test)]
 mod tests {

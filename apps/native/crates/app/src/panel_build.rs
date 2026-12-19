@@ -1,7 +1,6 @@
 //! Deterministic timing primitives for the dot matrix panel creation effect.
 //! Times are seconds since the corresponding agent event.
 //! Build lifecycle events are shared by generated and extension panel slots.
-#![allow(dead_code)]
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Stage {

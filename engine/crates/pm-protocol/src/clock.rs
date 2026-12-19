@@ -7,7 +7,7 @@
 //! governor) derives media time from the latest sample with the same integer
 //! math, so they agree to the tick.
 
-use crate::common::{AssetId, HostMicros, PlaybackRate, Seq, TICKS_PER_SECOND, TickRange, Ticks};
+use crate::common::{HostMicros, PlaybackRate, Seq, TICKS_PER_SECOND, TickRange, Ticks};
 use crate::validate::{ContractId, Validate, Violation, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -143,59 +143,6 @@ pub enum TransportCommand {
     },
 }
 
-/// The mix's monitor and its data for the renderer's audio panels (plan
-/// section 16, appendix C: "Timeline waveforms; mixer meters, solo, retune |
-/// Engine"). One event carries the four messages, each naming its
-/// direction; all are session-bound.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    tag = "audio"
-)]
-pub enum AudioMessage {
-    /// Renderer → engine: the mixer's monitor solo, the strips heard (top-
-    /// level layer ids; empty: every strip). A listening aid: never part of
-    /// the document or an export.
-    Monitor { solo: Vec<String> },
-    /// Engine → renderer: the levels of what is heard now, about 30 times
-    /// a second while the engine plays, and once (silent) when it stops.
-    Levels(AudioLevels),
-    /// Renderer → engine: the waveform envelope of an asset of the
-    /// session's document. Answered with [`AudioMessage::Peaks`].
-    PeaksWanted {
-        asset: String,
-        /// Echoed by the decoder so replaced sources and resyncs cannot
-        /// accept a prior request's envelope.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        request: Option<Seq>,
-    },
-    /// Engine → renderer: an asset's waveform envelope (`peakEnvelope` of
-    /// today's engine: `peaks_per_second` buckets a second of the source,
-    /// each the largest magnitude over every channel), or why there is none.
-    Peaks(AudioPeaks),
-    /// Renderer → engine: source monitor transport, isolated from the composition.
-    SourceMonitor {
-        asset: Option<AssetId>,
-        time: Ticks,
-        playing: bool,
-        generation: u32,
-    },
-    /// Engine → renderer: source monitor clock/status.
-    SourceStatus {
-        asset: AssetId,
-        time: Ticks,
-        playing: bool,
-        generation: u32,
-        // Original media's presentation endpoint; absent when unavailable.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        duration: Option<Ticks>,
-        levels: ChannelLevels,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-}
-
 /// Linear levels per bus channel (peak magnitude and RMS over the last
 /// render), with the media time they were heard at.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -219,93 +166,6 @@ pub struct StripLevels {
 pub struct ChannelLevels {
     pub peak: Vec<f32>,
     pub rms: Vec<f32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AudioPeaks {
-    pub asset: String,
-    /// The request generation of `PeaksWanted` (absent for older senders).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request: Option<Seq>,
-    pub peaks_per_second: f64,
-    /// Program seconds of the source.
-    pub duration: f64,
-    pub peaks: Vec<f32>,
-    /// Why there are no peaks (no audio stream, offline media, a decode
-    /// failure).
-    pub error: Option<String>,
-}
-
-/// The most strips a levels message carries.
-pub const MAX_LEVEL_STRIPS: usize = 4096;
-/// The most buckets a peaks message carries (about 40 hours at 100 a
-/// second; the 16 MiB message limit holds 4 bytes a bucket).
-pub const MAX_PEAKS: usize = 3_600_000;
-
-impl Validate for AudioMessage {
-    fn validate(&self) -> Result<(), Violation> {
-        const C: ContractId = ContractId::Clock;
-        let finite = |l: &ChannelLevels| {
-            l.peak.len() == l.rms.len()
-                && l.peak.len() <= 32
-                && l.peak
-                    .iter()
-                    .chain(&l.rms)
-                    .all(|v| v.is_finite() && *v >= 0.0)
-        };
-        match self {
-            AudioMessage::SourceMonitor {
-                asset,
-                time,
-                playing,
-                ..
-            } => ensure(
-                time.get() >= 0
-                    && asset.as_ref().is_none_or(AssetId::is_valid)
-                    && (!playing || asset.is_some()),
-                C,
-                || "invalid source monitor state".into(),
-            ),
-            AudioMessage::SourceStatus {
-                asset,
-                time,
-                duration,
-                levels,
-                ..
-            } => ensure(
-                asset.is_valid()
-                    && time.get() >= 0
-                    && duration.is_none_or(|duration| duration.get() > 0)
-                    && finite(levels),
-                C,
-                || "invalid source status".into(),
-            ),
-            AudioMessage::Monitor { solo } => ensure(solo.len() <= MAX_LEVEL_STRIPS, C, || {
-                "too many solo strips".into()
-            }),
-            AudioMessage::Levels(levels) => ensure(
-                levels.strips.len() <= MAX_LEVEL_STRIPS
-                    && finite(&levels.master)
-                    && levels.strips.iter().all(|s| finite(&s.levels)),
-                C,
-                || "levels must be finite, non-negative, and per channel".into(),
-            ),
-            AudioMessage::PeaksWanted { asset, .. } => {
-                ensure(!asset.is_empty(), C, || "peaks need an asset".into())
-            }
-            AudioMessage::Peaks(peaks) => ensure(
-                peaks.peaks.len() <= MAX_PEAKS
-                    && peaks.peaks_per_second.is_finite()
-                    && peaks.peaks_per_second > 0.0
-                    && peaks.duration.is_finite()
-                    && peaks.duration >= 0.0
-                    && peaks.peaks.iter().all(|v| v.is_finite() && *v >= 0.0),
-                C,
-                || "peaks must be finite and non-negative".into(),
-            ),
-        }
-    }
 }
 
 /// J/K/L rates: 1× and 2× forward and reverse (section 15).
@@ -346,71 +206,6 @@ impl Validate for TransportCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn source_audio_generation_and_levels_round_trip() {
-        let wanted = AudioMessage::SourceMonitor {
-            asset: Some("a".into()),
-            time: Ticks::from_whole_seconds(2),
-            playing: true,
-            generation: 4,
-        };
-        assert!(wanted.validate().is_ok());
-        let bytes = rmp_serde::to_vec_named(&wanted).unwrap();
-        assert_eq!(
-            rmp_serde::from_slice::<AudioMessage>(&bytes).unwrap(),
-            wanted
-        );
-        let status = AudioMessage::SourceStatus {
-            asset: "a".into(),
-            time: Ticks::from_whole_seconds(2),
-            playing: true,
-            generation: 4,
-            duration: Some(Ticks::from_whole_seconds(5)),
-            levels: ChannelLevels {
-                peak: vec![0.5, 0.25],
-                rms: vec![0.2, 0.1],
-            },
-            error: None,
-        };
-        assert!(status.validate().is_ok());
-        let bytes = rmp_serde::to_vec_named(&status).unwrap();
-        assert_eq!(
-            rmp_serde::from_slice::<AudioMessage>(&bytes).unwrap(),
-            status
-        );
-    }
-
-    #[test]
-    fn source_audio_status_accepts_unknown_duration_but_rejects_invalid_endpoint() {
-        let mut status = AudioMessage::SourceStatus {
-            asset: "a".into(),
-            time: Ticks::ZERO,
-            playing: false,
-            generation: 1,
-            duration: None,
-            levels: ChannelLevels {
-                peak: vec![],
-                rms: vec![],
-            },
-            error: None,
-        };
-        assert!(status.validate().is_ok());
-        let value = serde_json::to_value(&status).unwrap();
-        assert!(value.get("duration").is_none());
-        assert_eq!(
-            serde_json::from_value::<AudioMessage>(value).unwrap(),
-            status
-        );
-        if let AudioMessage::SourceStatus { duration, .. } = &mut status {
-            *duration = Some(Ticks::ZERO);
-        }
-        assert!(status.validate().is_err());
-        if let AudioMessage::SourceStatus { duration, .. } = &mut status {
-            *duration = Some(Ticks::from_whole_seconds(-1));
-        }
-        assert!(status.validate().is_err());
-    }
 
     fn sample(rate: PlaybackRate) -> ClockSample {
         ClockSample {

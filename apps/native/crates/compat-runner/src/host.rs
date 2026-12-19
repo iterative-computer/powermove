@@ -1331,7 +1331,8 @@ impl ExtensionHost {
             .send(Input::Menu(String::new(), Value::Array(pairs), key));
     }
     /// Contributions for one open menu. A `key` keeps the reply tied to it.
-    pub fn gather_menu(&self, location: &str, context: Value, key: u64) {
+    #[cfg(test)]
+    fn gather_menu(&self, location: &str, context: Value, key: u64) {
         let _ = self
             .inbox
             .send(Input::Menu(location.to_owned(), context, key));

@@ -78,23 +78,11 @@ impl ImageSequence {
         })
     }
 
-    /// Compat level 1 plays the available files consecutively, skipping
-    /// missing numbers. This differs from `file_for`'s numbered hold mode.
-    pub fn available_file(&self, index: usize) -> Option<&Path> {
-        self.frames.get(index).map(|f| f.1.as_path())
-    }
-
     pub fn first(&self) -> i64 {
         self.frames[0].0
     }
     pub fn last(&self) -> i64 {
         self.frames[self.frames.len() - 1].0
-    }
-    /// The file showing for frame number `n`: the frame itself, or the last
-    /// frame before a gap (gaps hold the previous image).
-    pub fn file_for(&self, n: i64) -> Option<&Path> {
-        let i = self.frames.partition_point(|f| f.0 <= n).checked_sub(1)?;
-        Some(&self.frames[i].1)
     }
 }
 
@@ -446,8 +434,6 @@ mod tests {
         );
         assert_eq!(s.gaps, vec![(4, 5), (8, 9)]);
         assert_eq!(s.padding, 4);
-        assert_eq!(s.file_for(5).unwrap().file_name().unwrap(), "shot.0003.png");
-        assert_eq!(s.file_for(0), None);
     }
 
     #[test]

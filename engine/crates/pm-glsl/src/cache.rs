@@ -154,7 +154,8 @@ impl Cache {
         }
     }
 
-    pub fn set_deadline(&mut self, deadline: Duration) {
+    #[cfg(test)]
+    fn set_deadline(&mut self, deadline: Duration) {
         self.deadline = deadline;
     }
 

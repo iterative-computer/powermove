@@ -68,7 +68,7 @@ fn operators_match_v8() {
             ("===", js_sem::strict_eq(&a, &b), flag("seq")),
             ("<", js_sem::less_than(&a, &b), flag("lt")),
             ("<=", js_sem::less_equal(&a, &b), flag("le")),
-            (">", js_sem::greater_than(&a, &b), flag("gt")),
+            (">", js_sem::less_than(&b, &a), flag("gt")),
             (">=", js_sem::greater_equal(&a, &b), flag("ge")),
         ];
         for (op, got, want) in flags {

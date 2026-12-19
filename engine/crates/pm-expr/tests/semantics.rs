@@ -2,9 +2,8 @@
 //! errors, and diagnostics. Bit-for-bit parity with V8 is in `parity.rs`.
 
 use pm_expr::{
-    ChannelValue, Context, ContextReads, Dialect, EvalError, Expression, FieldRead, JsStr,
-    JsonHost, JsonRef, NOT_FINITE_MESSAGE, Root, SYNTAX_INVALID_MESSAGE, Step, Value,
-    evaluate_channel, expression_diagnostic, expression_names,
+    Context, ContextReads, Dialect, EvalError, Expression, FieldRead, JsStr, JsonHost, JsonRef,
+    Root, Step, Value, expression_diagnostic, expression_names,
 };
 use pm_model::json::{Value as Json, parse};
 
@@ -71,11 +70,9 @@ fn records_member_paths() {
         ]
     );
     assert_eq!(deps.context, ContextReads::empty());
-    assert!(!deps.depends_on_time());
-    assert!(deps.affected_by(Root::Layer, &[key("p"), key("x"), key("v")]));
-    assert!(deps.affected_by(Root::Layer, &[key("p")]));
-    assert!(!deps.affected_by(Root::Layer, &[key("name")]));
-    assert!(!deps.affected_by(Root::Comp, &[]));
+    assert!(!deps.context.intersects(
+        ContextReads::LOCAL_TIME | ContextReads::TIME | ContextReads::FRAME
+    ));
 }
 
 #[test]
@@ -93,7 +90,6 @@ fn records_context_reads() {
     assert_eq!(deps.context, all);
     let (_, deps) = eval("wiggle(2, 10)", Dialect::Native);
     assert_eq!(deps.context, ContextReads::LOCAL_TIME);
-    assert!(deps.depends_on_time());
     let (_, deps) = eval("random(3) + PI + Math.E", Dialect::Native);
     assert_eq!(deps.context, ContextReads::empty());
     assert!(deps.fields.is_empty());
@@ -183,7 +179,6 @@ fn frame_exists_only_in_the_native_dialect() {
     let (r, deps) = eval("frame + 1", Dialect::Native);
     assert_eq!(number(&r), 46.0);
     assert_eq!(deps.context, ContextReads::FRAME);
-    assert!(deps.depends_on_time());
     let (r, _) = eval("frame + 1", Dialect::Legacy);
     assert!(number(&r).is_nan());
     assert_eq!(expression_diagnostic("frame", Dialect::Native), None);
@@ -197,33 +192,6 @@ fn frame_exists_only_in_the_native_dialect() {
     assert_eq!(&legacy[..4], ["time", "t", "T", "fps"]);
     assert_eq!(&native[..5], ["time", "t", "T", "fps", "frame"]);
     assert_eq!(legacy.last(), Some(&"tan"));
-}
-
-#[test]
-fn channel_outcomes_follow_eval_prop() {
-    let d = doc();
-    let c = ctx(&d);
-    let host = JsonHost::new();
-    let run =
-        |s: &str| evaluate_channel(Expression::compile(s, Dialect::Native).as_ref(), &host, &c);
-    assert_eq!(run("value * 2").value, Some(ChannelValue::Number(20.0)));
-    assert_eq!(
-        run("'#ff0000'").value,
-        Some(ChannelValue::String(JsStr::from("#ff0000")))
-    );
-    assert_eq!(run("t > 0").value, Some(ChannelValue::Bool(true)));
-    for kept in ["1 / 0", "layer", "undefined", "null", "0 / 0"] {
-        let out = run(kept);
-        assert_eq!(out.value, None, "{kept}");
-        assert_eq!(out.error.as_deref(), Some(NOT_FINITE_MESSAGE), "{kept}");
-    }
-    let out = run("layer + 1");
-    assert_eq!(
-        out.error.as_deref(),
-        Some("Cannot convert object to primitive value")
-    );
-    let out = run("1 +");
-    assert_eq!(out.error.as_deref(), Some(SYNTAX_INVALID_MESSAGE));
 }
 
 #[test]

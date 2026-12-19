@@ -498,14 +498,6 @@ pub fn stagger_length(values: &Content, count: usize, order: Order) -> f64 {
         + js_max(0.0, num(get(values, "stagger"), 0.0)) * rank_span(order, count)
 }
 
-/// `staggerWindow(values, count, order)`: start, duration, cascade, end.
-pub fn stagger_window(values: &Content, count: usize, order: Order) -> [f64; 4] {
-    let start = num(get(values, "delay"), 0.0);
-    let duration = js_max(0.0, num(get(values, "duration"), 0.5));
-    let cascade = js_max(0.0, num(get(values, "stagger"), 0.0)) * rank_span(order, count);
-    [start, duration, cascade, start + duration + cascade]
-}
-
 /// JavaScript's `\s` (WhiteSpace and LineTerminator).
 fn is_space_cp(c: u32) -> bool {
     c <= 0xFFFF && pm_text::blink::chars::is_js_space(c as u16)

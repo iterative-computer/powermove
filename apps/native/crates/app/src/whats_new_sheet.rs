@@ -370,7 +370,6 @@ struct RowMetrics {
 }
 
 struct SheetLayout {
-    has_image: bool,
     header_y: f64,
     title_h: f64,
     summary_h: f64,
@@ -461,7 +460,6 @@ fn measure(content: &WhatsNewContent, fonts: &Fonts, has_image: bool) -> SheetLa
     let footer_y = card_y + card_h + 16.;
     let total_h = (footer_y + FOOTER_HEIGHT + SIDE_INSET).ceil();
     SheetLayout {
-        has_image,
         header_y,
         title_h,
         summary_h,

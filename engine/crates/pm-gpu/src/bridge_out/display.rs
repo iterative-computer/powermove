@@ -73,16 +73,6 @@ pub struct DisplayParams {
     pub noise_offset: [u32; 2],
 }
 
-impl DisplayParams {
-    /// The offset sequence the engine uses: a different tile phase per frame.
-    pub fn noise_offset_for(seq: u64) -> [u32; 2] {
-        [
-            ((seq * 17) % u64::from(NOISE_SIZE)) as u32,
-            ((seq * 29) % u64::from(NOISE_SIZE)) as u32,
-        ]
-    }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Uniforms {

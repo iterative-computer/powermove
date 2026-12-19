@@ -125,7 +125,7 @@ fn expression_errors_and_context() {
     assert_eq!(cx.seconds_at(ticks), 60.0 / 29.97);
     let id = ev.intern(PropAddress::channel("C", "A", "skew"));
     assert_eq!(
-        ev.ev_id_ticks(&doc, id, ticks).unwrap(),
+        ev.ev_id(&doc, id, cx.seconds_at(ticks)).unwrap(),
         JsValue::Number(60.0)
     );
     assert_eq!(
@@ -161,7 +161,7 @@ fn static_channel_shortcut_only_waits_for_errors_on_its_own_layer() {
 
     ev.ev_p(&cx, Some(broken), value, 2., &"rotation".into())
         .unwrap();
-    assert_eq!(ev.expression_errors().count(), 0);
+    assert_eq!(ev.expression_error("C", "A", "rotation"), None);
     assert_eq!(
         ev.static_channel(&cx, broken, value),
         Some(JsValue::Number(10.))

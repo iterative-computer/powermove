@@ -204,12 +204,6 @@ pub fn detect_caption_format(text: &str, name: &str) -> CaptionFormat {
         CaptionFormat::Srt
     }
 }
-pub fn parse_srt(text: &str) -> ParsedCaptions {
-    parse_with_ids(text, CaptionFormat::Srt, &mut local_ids())
-}
-pub fn parse_vtt(text: &str) -> ParsedCaptions {
-    parse_with_ids(text, CaptionFormat::Vtt, &mut local_ids())
-}
 fn local_ids() -> impl FnMut() -> String {
     let mut n = 0;
     move || {

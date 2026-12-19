@@ -265,3 +265,70 @@ pub fn peaks(x: &[f32], threshold: f32) -> Vec<usize> {
     }
     out
 }
+
+pub fn sample_range(t0: i64, t1: i64, rate: u32) -> (i64, i64) {
+    let a = offline::sample_of_ticks(t0, rate);
+    (a, offline::sample_of_ticks(t1, rate).max(a))
+}
+
+pub fn read_wav(bytes: &[u8]) -> Option<(PcmFormat, u16, u32, Vec<f32>)> {
+    if bytes.len() < 12 || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut at = 12;
+    let (mut fmt, mut channels, mut rate, mut bits, mut data) = (0u16, 0u16, 0u32, 0u16, None);
+    let mut ds64_data = None;
+    while at + 8 <= bytes.len() {
+        let id = &bytes[at..at + 4];
+        let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().ok()?) as usize;
+        let body = at + 8;
+        match id {
+            b"ds64" => {
+                ds64_data =
+                    Some(u64::from_le_bytes(bytes[body + 8..body + 16].try_into().ok()?) as usize)
+            }
+            b"fmt " => {
+                fmt = u16::from_le_bytes(bytes[body..body + 2].try_into().ok()?);
+                channels = u16::from_le_bytes(bytes[body + 2..body + 4].try_into().ok()?);
+                rate = u32::from_le_bytes(bytes[body + 4..body + 8].try_into().ok()?);
+                bits = u16::from_le_bytes(bytes[body + 14..body + 16].try_into().ok()?);
+                if fmt == 0xFFFE {
+                    fmt = u16::from_le_bytes(bytes[body + 24..body + 26].try_into().ok()?);
+                }
+            }
+            b"data" => {
+                let size = if size == u32::MAX as usize {
+                    ds64_data?
+                } else {
+                    size
+                };
+                data = Some(&bytes[body..(body + size).min(bytes.len())]);
+                break;
+            }
+            _ => {}
+        }
+        at = body + size + (size & 1);
+    }
+    let data = data?;
+    let format = match (fmt, bits) {
+        (3, 32) => PcmFormat::F32,
+        (1, 24) => PcmFormat::S24,
+        (1, 16) => PcmFormat::S16,
+        _ => return None,
+    };
+    let samples = match format {
+        PcmFormat::F32 => data
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect(),
+        PcmFormat::S24 => data
+            .chunks_exact(3)
+            .map(|b| (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8_388_608.0)
+            .collect(),
+        PcmFormat::S16 => data
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32_768.0)
+            .collect(),
+    };
+    Some((format, channels, rate, samples))
+}

@@ -350,7 +350,8 @@ fn material_label(index: usize, material: &serde_json::Value) -> String {
 /// Slots of an asset imported before `native3dMaterials` was recorded, read
 /// from its file: a GLB's or glTF's JSON material names (cheap: no geometry),
 /// else a full load (FBX).
-pub fn material_slots_from_file(name: &str, bytes: &[u8]) -> Vec<(usize, String)> {
+#[cfg(test)]
+fn material_slots_from_file(name: &str, bytes: &[u8]) -> Vec<(usize, String)> {
     if let Some(text) = material_json(name, bytes) {
         let Ok(doc) = serde_json::from_slice::<serde_json::Value>(text) else {
             return vec![];

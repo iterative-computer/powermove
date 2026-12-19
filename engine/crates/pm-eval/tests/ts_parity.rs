@@ -271,10 +271,23 @@ fn temporal_ease_matches_typescript() {
                 true,
             );
         }
-        match (
-            temporal::segment_unit_curve(&a, &b),
-            case.get("unit").unwrap(),
-        ) {
+        let unit = {
+            let dt = b.t - a.t;
+            match (a.v, b.v) {
+                (Some(va), Some(vb)) if dt > 1e-6 && (vb - va).abs() > 1e-6 => {
+                    let dv = vb - va;
+                    let curve = temporal::segment_control_points(&a, &b);
+                    Some([
+                        (curve.p1.t - a.t) / dt,
+                        (curve.p1.v - va) / dv,
+                        (curve.p2.t - a.t) / dt,
+                        (curve.p2.v - va) / dv,
+                    ])
+                }
+                _ => None,
+            }
+        };
+        match (unit, case.get("unit").unwrap()) {
             (None, Value::Null) => stats.others += 1,
             (Some(got), want @ Value::Array(_)) => {
                 for (g, w) in got.iter().zip(fs(want)) {

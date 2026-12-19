@@ -292,7 +292,8 @@ pub fn grid(pts: &[i64], timebase: Rational, rate: Rate) -> Vec<i64> {
 
 /// The source frame composition frame `n` should show on `grid`: the last
 /// frame whose slot is at or before n (a hole holds the previous frame).
-pub fn expected_frame(grid: &[i64], n: i64) -> Option<usize> {
+#[cfg(test)]
+fn expected_frame(grid: &[i64], n: i64) -> Option<usize> {
     grid.partition_point(|&m| m <= n).checked_sub(1)
 }
 

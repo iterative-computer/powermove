@@ -12,22 +12,6 @@ string_enum! {
 }
 
 string_enum! {
-    pub enum VectorCap {
-        Butt = "butt",
-        Round = "round",
-        Square = "square",
-    }
-}
-
-string_enum! {
-    pub enum VectorJoin {
-        Miter = "miter",
-        Round = "round",
-        Bevel = "bevel",
-    }
-}
-
-string_enum! {
     pub enum StrokeAlign {
         Inside = "inside",
         Center = "center",

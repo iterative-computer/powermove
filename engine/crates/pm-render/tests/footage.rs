@@ -1834,7 +1834,7 @@ fn interpreted_cmyk_stills_draw_their_converted_samples() {
 /// answers stay; a new time reads the file again.
 #[test]
 fn interpreted_probes_follow_the_file_stamp() {
-    use pm_render::media::{ProbeIssue, probe_interpreted_image, probe_interpreted_video};
+    use pm_render::media::{ProbeIssue, probe_interpreted_image, probe_interpreted_video_issue};
     let dir = std::env::temp_dir().join(format!("pm-render-probe-stamp-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     struct Clean(std::path::PathBuf);
@@ -1886,11 +1886,11 @@ fn interpreted_probes_follow_the_file_stamp() {
         let copy = dir.join("video.mov");
         std::fs::copy(&video, &copy).unwrap();
         for i in &interps {
-            assert_eq!(probe_interpreted_video(&copy, i), Ok(()));
+            assert_eq!(probe_interpreted_video_issue(&copy, i), Ok(()));
         }
         rewrite(&copy);
         for i in &interps {
-            assert!(probe_interpreted_video(&copy, i).is_err());
+            assert!(probe_interpreted_video_issue(&copy, i).is_err());
         }
     }
 }
@@ -2184,7 +2184,7 @@ fn every_source_with_a_reading_draws_without_an_interpretation() {
         };
         assert_eq!(pm_render::media::probe_video(&path), Ok(()), "{file}");
         assert_eq!(
-            pm_render::media::probe_interpreted_video(&path, &restated),
+            pm_render::media::probe_interpreted_video_issue(&path, &restated),
             Ok(()),
             "{file} interpreted"
         );

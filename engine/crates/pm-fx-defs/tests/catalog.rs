@@ -3,7 +3,10 @@ use serde_json::{Value, json};
 
 #[test]
 fn pinned_main_has_every_family_and_full_historical_revisions() {
-    assert_eq!(main_effects().commit, MAIN_COMMIT);
+    assert_eq!(
+        main_effects().commit,
+        "c7f46a05641b23944d3692c9d80f9677c7e1ef1d"
+    );
     // Main's 43, the three grading effects (`grade`), and native Fill + Noise.
     assert_eq!(main_effects().effects.len(), 48);
     // 53 pinned from main, Apply Color LUT's native revision 2, the four

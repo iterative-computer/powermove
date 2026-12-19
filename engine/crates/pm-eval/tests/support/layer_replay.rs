@@ -235,8 +235,9 @@ pub fn replay_with(vectors: &Value, memoize: bool, check: &mut Check<'_>) {
                                 .iter()
                                 .any(|b| pm_eval::js_sem::strict_eq(b, &id)))
                         };
+                    let owners = pm_eval::groups::LayerOwners::of(&all);
                     result(
-                        scope.compositing_layers(&all, parent.as_ref(), &mut boundary),
+                        scope.compositing_layers_with(&all, &owners, parent.as_ref(), &mut boundary),
                         |o| {
                             V::A(
                                 o.iter()
@@ -290,7 +291,22 @@ pub fn replay_with(vectors: &Value, memoize: bool, check: &mut Check<'_>) {
                         "plane" => result(scope.plane_matrix(l, t, false), |m| nums(&m)),
                         "planepos" => result(scope.plane_matrix(l, t, true), |m| nums(&m)),
                         "affine" => result(scope.plane_matrix(l, t, false), |m| {
-                            pm_eval::space3d::affine_plane(&m).map_or(V::Z, |a| nums(&a))
+                            if m[2] != 0.0
+                                || m[5] != 0.0
+                                || m[8] <= 0.0001
+                                || !m.iter().all(|v| v.is_finite())
+                            {
+                                V::Z
+                            } else {
+                                nums(&[
+                                    m[0] / m[8],
+                                    m[1] / m[8],
+                                    m[3] / m[8],
+                                    m[4] / m[8],
+                                    m[6] / m[8],
+                                    m[7] / m[8],
+                                ])
+                            }
                         }),
                         "inverse3d" => {
                             let world: [f64; 16] = hexes(case, "world").try_into().unwrap();

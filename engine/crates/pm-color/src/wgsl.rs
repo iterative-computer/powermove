@@ -6,9 +6,6 @@
 //!
 //! - `pm_e_encode(x: f32) -> f32`, `pm_e_encode3(c: vec3<f32>)`: E, extended;
 //! - `pm_e_decode(x: f32) -> f32`, `pm_e_decode3`: E⁻¹, extended;
-//! - `pm_luma709(c: vec3<f32>) -> f32`: Rec.709 luma (luma mattes);
-//! - `pm_premultiply(c: vec4<f32>)`, `pm_unpremultiply(c: vec4<f32>)`: the
-//!   section 9 rules with the 1/4096 guard (pixels below it are kept);
 //! - `pm_premultiplied_e_to_linear(c)`, `pm_premultiplied_linear_to_e(c)`:
 //!   [`crate::linear::premultiplied_e_to_linear`] and its inverse.
 //!
@@ -52,23 +49,8 @@ fn pm_e_decode3(c: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(pm_e_decode(c.x), pm_e_decode(c.y), pm_e_decode(c.z));
 }
 
-fn pm_luma709(c: vec3<f32>) -> f32 {
-    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-}
-
-fn pm_premultiply(c: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(c.rgb * c.a, c.a);
-}
-
 fn pm_may_unpremultiply(a: f32) -> bool {
     return a >= PM_UNPREMULTIPLY_FLOOR;
-}
-
-fn pm_unpremultiply(c: vec4<f32>) -> vec4<f32> {
-    if (pm_may_unpremultiply(c.a)) {
-        return vec4<f32>(c.rgb / c.a, c.a);
-    }
-    return c;
 }
 
 fn pm_premultiplied_e_to_linear(c: vec4<f32>) -> vec4<f32> {

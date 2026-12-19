@@ -232,7 +232,8 @@ impl StoreRuntimeHost {
         Ok(Some(json!({})))
     }
     /// Private diagnostics only; callers must not publish source strings.
-    pub fn private_reports(&self) -> Vec<Value> {
+    #[cfg(test)]
+    fn private_reports(&self) -> Vec<Value> {
         self.reports.lock().unwrap().0.clone()
     }
 }

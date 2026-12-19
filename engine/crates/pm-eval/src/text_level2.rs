@@ -28,7 +28,8 @@ pub fn is_level2(layer: &Node) -> bool {
 /// `compat` and draws these at level 1, so a legacy capture of such a
 /// document is no level 2 reference: the parity gates send it to the native
 /// semantic gate instead of comparing it.
-pub fn level2_text_layers(doc: &pm_model::Document) -> Vec<String> {
+#[cfg(test)]
+fn level2_text_layers(doc: &pm_model::Document) -> Vec<String> {
     let root = doc.root();
     let mut lists = vec![node::member(root, "layers")];
     if let Some(comps) = node::member(root, "comps") {

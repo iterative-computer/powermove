@@ -1,5 +1,7 @@
 //! S097. Tag: mixer/{strips,edits,levels,level-control}.ts, MixerPanel.svelte.
-use super::{Session, Ticket, invalid, stale, ticket};
+#[cfg(test)]
+use super::{Session, Ticket, stale, ticket};
+use super::invalid;
 use crate::Result;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -216,14 +218,16 @@ pub fn mute_command(strip: &Strip, time: f64) -> Result<Value> {
         json!({"type":"set_content","target":strip.id,"patch":{"audioMuted":!strip.muted},"overrideLock":true})
     })
 }
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
-pub struct LevelGesture {
+pub(crate) struct LevelGesture {
     pub ticket: Ticket,
     pub session: Session,
     pub revision: u64,
     pub at: f64,
     pub strip: Option<Strip>,
 }
+#[cfg(test)]
 impl LevelGesture {
     pub fn new(session: Session, revision: u64, at: f64, strip: Option<Strip>) -> Result<Self> {
         level_command(strip.as_ref(), 1., at)?;

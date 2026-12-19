@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use common::*;
-use pm_audio::offline::{self, PcmFormat, WavWriter, read_wav, sample_range};
+use common::{read_wav, sample_range};
+use pm_audio::offline::{self, PcmFormat, WavWriter};
 use pm_audio::source::BLOCK;
 use pm_audio::waveform::Waveform;
 use pm_audio::{MixFormat, SourceCache};
@@ -337,7 +338,14 @@ fn waveforms() {
             assert!(e[0] >= -0.26 && e[1] <= 0.26 && e[0] <= e[1]);
         }
     }
-    assert_eq!(w.level_for(1000).samples_per_bucket, 1024);
+    assert_eq!(
+        w.levels
+            .iter()
+            .find(|l| l.samples_per_bucket >= 1000)
+            .unwrap_or_else(|| w.levels.last().unwrap())
+            .samples_per_bucket,
+        1024
+    );
     let _ = Arc::new(());
 }
 

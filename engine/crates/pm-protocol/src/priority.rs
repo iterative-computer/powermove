@@ -1,12 +1,8 @@
 //! Job priorities, export settings and submission validation.
 
 use crate::color::{OutputColor, Precision};
-use crate::common::{
-    AgentRunId, AssetId, CompositionId, FrameRate, JobId, SessionId, Size, TickRange, Ticks,
-};
+use crate::common::{CompositionId, FrameRate, JobId, SessionId, Size, TickRange, Ticks};
 use crate::error::EngineError;
-use crate::host::OutputChoice;
-use crate::snapshot::{SourceColor, SourceFit};
 use crate::validate::{ContractId, Validate, Violation, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -27,25 +23,6 @@ pub enum PriorityClass {
     AgentSnapshot,
     /// Viewer frames, scrubbing, playback. Never preempted.
     Interactive,
-}
-
-impl PriorityClass {
-    /// Which engine process serves the class. Agent snapshots run in the job
-    /// engine so they never pause playback.
-    pub const fn process(self) -> crate::error::EngineProcess {
-        match self {
-            PriorityClass::Interactive => crate::error::EngineProcess::Interactive,
-            _ => crate::error::EngineProcess::Job,
-        }
-    }
-
-    /// Classes that are jobs (submitted with [`SubmitJob`]) rather than frames.
-    pub const fn is_job(self) -> bool {
-        !matches!(
-            self,
-            PriorityClass::Interactive | PriorityClass::AgentSnapshot
-        )
-    }
 }
 
 impl Validate for JobStatus {
@@ -502,235 +479,11 @@ pub enum JobSpec {
         composition: CompositionId,
         settings: ExportSettings,
     },
-    /// Generate a whole-clip proxy (Phase 4a). Sources with alpha always get
-    /// ProRes 4444 at proxy size, whatever `format` says.
-    GenerateProxy {
-        asset: AssetId,
-        format: ProxyFormat,
-        size: ProxySize,
-    },
-    /// Frames in request order, tightly packed RGBA8, one output file.
-    SourceFilmstrip {
-        session: SessionId,
-        asset: AssetId,
-        times: Vec<Ticks>,
-        output_size: Size,
-        fit: SourceFit,
-        color: SourceColor,
-    },
-    /// Browser-compatible rendition of one frozen source.
-    BrowserRendition {
-        session: SessionId,
-        asset: AssetId,
-        format: BrowserRenditionFormat,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum BrowserRenditionFormat {
-    Png,
-    Webm,
-}
-
-/// Submit a job to the job engine (host → job engine).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubmitJob {
-    pub job: JobId,
-    pub class: PriorityClass,
-    /// The agent run that owns the job. Cancelling or rolling back the run
-    /// cancels its jobs.
-    pub run: Option<AgentRunId>,
-    pub spec: JobSpec,
-    /// Where the output goes; the job engine asks host services for a
-    /// destination handle with it (contract 14). Agents never choose paths.
-    pub output: Option<OutputChoice>,
-}
-
-impl Validate for SubmitJob {
-    fn validate(&self) -> Result<(), Violation> {
-        const C: ContractId = ContractId::Priority;
-        ensure(self.job.is_valid(), C, || "invalid job id".into())?;
-        ensure(self.class.is_job(), C, || {
-            format!("{:?} is not a job class", self.class)
-        })?;
-        ensure(
-            (self.class == PriorityClass::AgentExport) == self.run.is_some(),
-            C,
-            || "agent exports, and only agent exports, belong to an agent run".into(),
-        )?;
-        match &self.spec {
-            JobSpec::Export {
-                composition,
-                settings,
-                ..
-            } => {
-                ensure(composition.is_valid(), C, || {
-                    "invalid composition id".into()
-                })?;
-                settings.validate()?;
-                ensure(
-                    matches!(
-                        self.class,
-                        PriorityClass::UserJob
-                            | PriorityClass::AgentExport
-                            | PriorityClass::Background
-                    ),
-                    C,
-                    || "exports run as user, agent, or background jobs".into(),
-                )?;
-                let output = self
-                    .output
-                    .as_ref()
-                    .ok_or_else(|| Violation::new(C, "an export needs an output choice"))?;
-                ensure(
-                    matches!(output, OutputChoice::AgentAutomatic { .. })
-                        == (self.class == PriorityClass::AgentExport),
-                    C,
-                    || {
-                        "agent exports use the automatic destination; user exports use a chosen one"
-                            .into()
-                    },
-                )?;
-                ensure(
-                    !(settings.draft_from_proxies && self.class == PriorityClass::AgentExport),
-                    C,
-                    || "agent exports never render from proxies".into(),
-                )
-            }
-            JobSpec::GenerateProxy { .. } => {
-                ensure(self.class == PriorityClass::Generation, C, || {
-                    "proxy generation runs in the generation class".into()
-                })?;
-                ensure(self.output.is_none(), C, || {
-                    "generated media goes to the generated-media store, not an output".into()
-                })
-            }
-            JobSpec::SourceFilmstrip {
-                asset,
-                times,
-                output_size,
-                ..
-            } => {
-                ensure(asset.is_valid(), C, || "invalid source asset id".into())?;
-                ensure(
-                    !times.is_empty() && times.len() <= 64 && times.iter().all(|t| t.get() >= 0),
-                    C,
-                    || "filmstrip needs 1 to 64 nonnegative source times".into(),
-                )?;
-                ensure(
-                    !output_size.is_empty()
-                        && output_size.width <= 16_384
-                        && output_size.height <= 16_384
-                        && u64::from(output_size.width)
-                            * u64::from(output_size.height)
-                            * 4
-                            * times.len() as u64
-                            <= 512 * 1024 * 1024,
-                    C,
-                    || "filmstrip output exceeds 512 MiB".into(),
-                )?;
-                ensure(
-                    self.class == PriorityClass::UserJob && self.output.is_some(),
-                    C,
-                    || "filmstrip needs a user-job output".into(),
-                )
-            }
-            JobSpec::BrowserRendition { asset, .. } => {
-                ensure(asset.is_valid(), C, || {
-                    "invalid browser-rendition asset id".into()
-                })?;
-                ensure(
-                    self.class == PriorityClass::UserJob && self.output.is_some(),
-                    C,
-                    || "browser rendition needs a user-job output".into(),
-                )
-            }
-        }
-    }
-}
-
-/// The job engine accepted a job.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JobAccepted {
-    pub job: JobId,
-    pub state: JobState,
-    /// Jobs ahead of it in its class and above.
-    pub position: u32,
-}
-
-/// What to cancel.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    tag = "kind"
-)]
-pub enum CancelJobs {
-    Job {
-        job: JobId,
-    },
-    /// Every job of an agent run (the run was cancelled or rolled back).
-    Run {
-        run: AgentRunId,
-    },
-}
-
-/// The jobs a cancel stopped.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JobsCancelled {
-    pub jobs: Vec<JobId>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::CapabilityHandle;
-
-    #[test]
-    fn source_jobs_validate_and_round_trip() {
-        let output = Some(OutputChoice::UserChosen {
-            destination: CapabilityHandle::from_random_bytes([7; 16]),
-        });
-        let mut submit = SubmitJob {
-            job: "source-job".into(),
-            class: PriorityClass::UserJob,
-            run: None,
-            spec: JobSpec::SourceFilmstrip {
-                session: SessionId::new(9).unwrap(),
-                asset: "a".into(),
-                times: vec![Ticks::ZERO, Ticks::from_whole_seconds(2)],
-                output_size: Size::new(160, 90),
-                fit: SourceFit::Cover,
-                color: SourceColor::Display,
-            },
-            output: output.clone(),
-        };
-        assert!(submit.validate().is_ok());
-        let bytes = rmp_serde::to_vec_named(&submit).unwrap();
-        assert_eq!(rmp_serde::from_slice::<SubmitJob>(&bytes).unwrap(), submit);
-        if let JobSpec::SourceFilmstrip { times, .. } = &mut submit.spec {
-            times.clear();
-        }
-        assert!(submit.validate().is_err());
-        submit.spec = JobSpec::BrowserRendition {
-            session: SessionId::new(9).unwrap(),
-            asset: "a".into(),
-            format: BrowserRenditionFormat::Webm,
-        };
-        assert!(submit.validate().is_ok());
-        assert_eq!(
-            serde_json::to_value(&submit.spec).unwrap(),
-            serde_json::json!({
-                "kind": "browserRendition", "session": 9, "asset": "a", "format": "webm"
-            })
-        );
-        submit.output = None;
-        assert!(submit.validate().is_err());
-    }
 
     #[test]
     fn class_order_matches_section_4_and_17() {
@@ -758,7 +511,6 @@ mod tests {
         assert!(
             Interactive > AgentSnapshot && AgentSnapshot > AgentExport && AgentExport > UserJob
         );
-        assert_eq!(AgentSnapshot.process(), crate::error::EngineProcess::Job);
     }
 
     pub(crate) fn export_settings() -> ExportSettings {
@@ -782,23 +534,6 @@ mod tests {
             dither: false,
             draft_from_proxies: false,
             delivery: Default::default(),
-        }
-    }
-
-    pub(crate) fn agent_export() -> SubmitJob {
-        SubmitJob {
-            job: "job-1".into(),
-            class: PriorityClass::AgentExport,
-            run: Some("run-1".into()),
-            spec: JobSpec::Export {
-                session: crate::common::SessionId::new(4).unwrap(),
-                composition: "main".into(),
-                settings: export_settings(),
-            },
-            output: Some(OutputChoice::AgentAutomatic {
-                suggested_name: "Launch cut".into(),
-                extension: "mov".into(),
-            }),
         }
     }
 
@@ -933,51 +668,5 @@ mod tests {
         json.as_object_mut().unwrap().remove("delivery");
         let back: ExportSettings = serde_json::from_value(json).unwrap();
         assert_eq!(back.delivery, DeliveryOptions::default());
-    }
-
-    #[test]
-    fn job_submission_rules() {
-        assert!(agent_export().validate().is_ok());
-        let user_choosing_agent_output = SubmitJob {
-            class: PriorityClass::UserJob,
-            run: None,
-            ..agent_export()
-        };
-        assert!(user_choosing_agent_output.validate().is_err());
-        let orphan = SubmitJob {
-            run: None,
-            ..agent_export()
-        };
-        assert!(orphan.validate().is_err(), "agent exports belong to a run");
-        let mut drafty = agent_export();
-        if let JobSpec::Export { settings, .. } = &mut drafty.spec {
-            settings.draft_from_proxies = true;
-        }
-        assert!(drafty.validate().is_err(), "agents never export proxies");
-        let snapshot_class = SubmitJob {
-            class: PriorityClass::AgentSnapshot,
-            ..agent_export()
-        };
-        assert!(snapshot_class.validate().is_err());
-        let proxy = SubmitJob {
-            job: "gen-1".into(),
-            class: PriorityClass::Generation,
-            run: None,
-            spec: JobSpec::GenerateProxy {
-                asset: "a1".into(),
-                format: ProxyFormat::ProResProxy,
-                size: ProxySize::Automatic,
-            },
-            output: None,
-        };
-        assert!(proxy.validate().is_ok());
-        assert!(
-            SubmitJob {
-                class: PriorityClass::UserJob,
-                ..proxy
-            }
-            .validate()
-            .is_err()
-        );
     }
 }

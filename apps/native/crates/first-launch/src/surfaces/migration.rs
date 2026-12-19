@@ -490,8 +490,6 @@ impl Summary {
 /// The title of the library's finished copy, in the first run's sentence
 /// case; the app's own "opening" frame shows it too.
 pub const LIBRARY_READY: &str = "Your library is ready";
-pub const PROXY_EXPORT_WARNING: &str =
-    "This uses proxy-only media, so quality may be lower. Relink the originals for full quality.";
 pub const REPORT_SECTIONS: [(&str, &str); 8] = [
     ("Projects Without Undo History", "Open"),
     ("Projects With Nothing Saved", "Show in Finder"),

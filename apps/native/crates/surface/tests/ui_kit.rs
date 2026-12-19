@@ -521,7 +521,8 @@ fn diagonal_scrubs_sum_axes_and_use_tagged_drag_precision() {
 #[test]
 fn accessibility_reads_native_text_observations_and_progress_ranges() {
     let mut s = surface(Component::TextField);
-    s.observe_input(1, "入力 🎬".into(), (0, 2), true).unwrap();
+    s.observe_input_composition(1, "入力 🎬".into(), (0, 2), true, None)
+        .unwrap();
     assert_eq!(
         accessibility_tree(&s, &Layout::new(), None).nodes[1]
             .1

@@ -326,8 +326,8 @@ fn the_dither_moves_with_the_noise_offset_but_keeps_its_mean() {
         let row: Vec<f32> = (0..W).map(|x| px.r(x, 100)).collect();
         (row.iter().sum::<f32>() / W as f32, row)
     };
-    let (a_mean, a) = mean_and_row(DisplayParams::noise_offset_for(1));
-    let (b_mean, b) = mean_and_row(DisplayParams::noise_offset_for(2));
+    let (a_mean, a) = mean_and_row([17, 29]);
+    let (b_mean, b) = mean_and_row([34, 58]);
     assert_ne!(a, b);
     assert!(
         (a_mean - b_mean).abs() * 1023.0 < 0.25,

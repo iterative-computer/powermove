@@ -116,7 +116,12 @@ fn low_disk_during_transcode_pauses_then_resumes_the_same_generation() {
         assert!(generated.stored.byte_size > 0);
         assert!(
             store
-                .find_for_source(&hash, Some(ProxyFormat::ProResProxy), Some(ProxySize::Half))
+                .find_for_source_cancel(
+                    &hash,
+                    Some(ProxyFormat::ProResProxy),
+                    Some(ProxySize::Half),
+                    || false,
+                )
                 .unwrap()
                 .is_some()
         );

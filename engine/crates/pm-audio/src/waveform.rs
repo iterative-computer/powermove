@@ -288,14 +288,6 @@ impl Waveform {
             levels,
         })
     }
-
-    /// The finest level whose buckets span at least `samples` samples.
-    pub fn level_for(&self, samples: u64) -> &Level {
-        self.levels
-            .iter()
-            .find(|l| l.samples_per_bucket >= samples)
-            .unwrap_or_else(|| self.levels.last().unwrap())
-    }
 }
 
 impl Level {

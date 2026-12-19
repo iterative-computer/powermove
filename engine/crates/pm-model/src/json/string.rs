@@ -125,7 +125,8 @@ impl JsString {
     }
 
     /// Whether the string contains unpaired surrogates.
-    pub fn has_lone_surrogates(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn has_lone_surrogates(&self) -> bool {
         matches!(self.0, Repr::Wtf8(_))
     }
 

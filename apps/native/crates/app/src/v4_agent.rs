@@ -19,7 +19,9 @@ pub struct Target {
 pub struct Reading {
     pub text: String,
     pub controls: Vec<Control>,
+    #[cfg(test)]
     pub revision: u64,
+    #[cfg(test)]
     pub generation: u64,
 }
 const TEXT_LIMIT: usize = 12_000;
@@ -308,11 +310,14 @@ impl SurfaceView {
             }
             stack.extend(view.children.iter().rev());
         }
+        #[cfg(test)]
         let (revision, generation) = self.agent_revision();
         Reading {
             text: clip(&text, TEXT_LIMIT),
             controls,
+            #[cfg(test)]
             revision,
+            #[cfg(test)]
             generation,
         }
     }

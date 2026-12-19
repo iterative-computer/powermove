@@ -235,18 +235,9 @@ impl ProxyStore {
 
     /// Rebinds generated media after a move, relink or relaunch using the
     /// original's full hash. Newest validated matching recipe wins.
-    pub fn find_for_source(
-        &self,
-        source_hash: &str,
-        format: Option<ProxyFormat>,
-        size: Option<ProxySize>,
-    ) -> Result<Option<StoredProxy>> {
-        self.find_for_source_cancel(source_hash, format, size, || false)
-    }
-
-    /// As `find_for_source`, but interruption is checked during directory
-    /// scanning and after each hash chunk. Viewer-owned workers use this to
-    /// stop promptly when their view closes.
+    /// Interruption is checked during directory scanning and after each hash
+    /// chunk. Viewer-owned workers use this to stop promptly when their view
+    /// closes.
     pub fn find_for_source_cancel(
         &self,
         source_hash: &str,

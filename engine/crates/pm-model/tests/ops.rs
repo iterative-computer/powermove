@@ -2,12 +2,29 @@
 //! preserved, and the generated operations give the same document (and the
 //! same revisioned tree) as `diffPatches`' leaf patches.
 
-use pm_model::binary::{decode, encode, is_canonical};
+use pm_model::binary::{decode, encode};
 use pm_model::json::{Map, Value, parse};
-use pm_model::ops::{Op, apply_ops, diff_ops, is_id_keyed};
+use pm_model::ops::{Op, apply_ops, diff_ops};
 use pm_model::patch::{PathPart, apply_patches, diff_patches};
 use pm_model::{Document, path};
 use proptest::prelude::*;
+
+fn is_canonical(bytes: &[u8]) -> bool {
+    decode(bytes)
+        .ok()
+        .and_then(|ops| encode(&ops).ok())
+        .is_some_and(|again| again == bytes)
+}
+
+fn is_id_keyed(items: &[Value]) -> bool {
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    items.iter().all(|item| {
+        matches!(
+            item.as_object().and_then(|o| o.get("id")),
+            Some(Value::String(id)) if seen.insert(id)
+        )
+    })
+}
 
 fn v(text: &str) -> Value {
     parse(text).unwrap()

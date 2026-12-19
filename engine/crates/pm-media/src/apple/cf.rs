@@ -86,7 +86,6 @@ pub const kCFNumberSInt64Type: isize = 4;
 pub const kCFStringEncodingUTF8: u32 = 0x0800_0100;
 pub const kCMBlockBufferAssureMemoryNowFlag: u32 = 1;
 pub const kCVPixelBufferLock_ReadOnly: u64 = 1;
-pub const kCVAttachmentMode_ShouldPropagate: u32 = 1;
 pub const kVTDecodeInfo_FrameDropped: u32 = 1 << 1;
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -140,7 +139,6 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub static kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: CFStringRef;
     pub static kCMFormatDescriptionExtension_FullRangeVideo: CFStringRef;
-    pub fn CMFormatDescriptionGetExtensions(desc: CMFormatDescriptionRef) -> CFDictionaryRef;
     pub fn CMVideoFormatDescriptionCreate(
         alloc: CFAllocatorRef,
         codec_type: u32,
@@ -209,7 +207,6 @@ unsafe extern "C" {
     pub fn CVPixelBufferGetWidth(pb: CVPixelBufferRef) -> usize;
     pub fn CVPixelBufferGetHeight(pb: CVPixelBufferRef) -> usize;
     pub fn CVPixelBufferIsPlanar(pb: CVPixelBufferRef) -> u8;
-    pub fn CVPixelBufferGetPlaneCount(pb: CVPixelBufferRef) -> usize;
     pub fn CVPixelBufferGetWidthOfPlane(pb: CVPixelBufferRef, plane: usize) -> usize;
     pub fn CVPixelBufferGetHeightOfPlane(pb: CVPixelBufferRef, plane: usize) -> usize;
     pub fn CVPixelBufferGetBytesPerRowOfPlane(pb: CVPixelBufferRef, plane: usize) -> usize;
@@ -219,7 +216,6 @@ unsafe extern "C" {
     pub fn CVPixelBufferLockBaseAddress(pb: CVPixelBufferRef, flags: u64) -> CVReturn;
     pub fn CVPixelBufferUnlockBaseAddress(pb: CVPixelBufferRef, flags: u64) -> CVReturn;
     pub fn CVPixelBufferGetIOSurface(pb: CVPixelBufferRef) -> *mut c_void;
-    pub fn CVBufferCopyAttachments(buf: CVPixelBufferRef, mode: u32) -> CFDictionaryRef;
     pub fn CVMetalTextureCacheCreate(
         alloc: CFAllocatorRef,
         cache_attributes: CFDictionaryRef,
@@ -240,11 +236,6 @@ unsafe extern "C" {
     ) -> CVReturn;
     pub fn CVMetalTextureGetTexture(texture: CVMetalTextureRef) -> *mut c_void;
     pub fn CVMetalTextureCacheFlush(cache: CVMetalTextureCacheRef, options: u64);
-    pub fn CVBufferCopyAttachment(
-        buf: CVPixelBufferRef,
-        key: CFStringRef,
-        mode: *mut u32,
-    ) -> CFTypeRef;
     pub fn CVPixelBufferGetDataSize(pb: CVPixelBufferRef) -> usize;
     pub static kCVImageBufferYCbCrMatrixKey: CFStringRef;
     pub static kCVImageBufferColorPrimariesKey: CFStringRef;
@@ -254,7 +245,6 @@ unsafe extern "C" {
 
 #[link(name = "VideoToolbox", kind = "framework")]
 unsafe extern "C" {
-    pub static kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: CFStringRef;
     pub static kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: CFStringRef;
     pub static kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder: CFStringRef;
     pub fn VTDecompressionSessionCreate(
@@ -287,7 +277,6 @@ unsafe extern "C" {
     ) -> OSStatus;
     pub fn VTIsHardwareDecodeSupported(codec_type: u32) -> u8;
     pub fn VTRegisterProfessionalVideoWorkflowVideoDecoders();
-    pub fn VTRegisterSupplementalVideoDecoderIfAvailable(codec_type: u32);
 }
 
 /// One owned CoreFoundation reference.

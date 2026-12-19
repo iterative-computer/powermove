@@ -21,7 +21,7 @@ use pm_model::hash::canonical_hash;
 use pm_model::json::{JsString, Map, Value, parse, to_canonical_string};
 use pm_model::schema::{
     BlendMode, BlenderMaterial, ChannelValue, Codec, Composition, LayerType, Project, Prop,
-    SavedDocument, WebScene, mismatches,
+    mismatches,
 };
 
 fn manifest() -> PathBuf {
@@ -144,22 +144,6 @@ fn every_project_fixture_round_trips_through_the_typed_schema() {
     }
 }
 
-#[test]
-fn whole_files_round_trip() {
-    for path in sorted_files(&manifest().join("tests/fixtures/containers"), "pmv") {
-        let bytes = std::fs::read(&path).unwrap();
-        if let Ok(container) = read_container_bytes(&bytes, ReadOptions::default())
-            && container.document.get("proj").is_some()
-        {
-            assert_lossless::<SavedDocument>(&path.display().to_string(), &container.document);
-        }
-    }
-    for (name, scene) in web_scenes() {
-        let typed = assert_lossless::<WebScene>(&name, &scene);
-        assert_eq!(typed.format.unwrap().as_str(), Some("powermove-web"));
-    }
-}
-
 /// Paths below the corpus whose shape differs from the TypeScript. A new
 /// entry here is a schema gap to fix, not an expected result.
 #[test]
@@ -192,7 +176,10 @@ fn typed_views_read_real_content() {
     assert!(!layers.is_empty());
     let modes: Vec<&BlendMode> = layers
         .iter()
-        .filter_map(|l| l.blend.as_ref()?.as_static())
+        .filter_map(|l| match l.blend.as_ref()? {
+            Prop::Static(v) => Some(v),
+            Prop::Animated(_) => None,
+        })
         .collect();
     assert!(modes.contains(&&BlendMode::Multiply), "{modes:?}");
     assert!(layers.iter().all(|l| l.layer_type.is_some()));
@@ -264,8 +251,8 @@ fn unknown_members_and_new_values_survive() {
     assert!(project.extra.contains_key("futureRoot"));
     let layers = project.layers.as_ref().unwrap();
     assert_eq!(
-        layers[0].blend.as_ref().unwrap().as_static(),
-        Some(&BlendMode::Other(JsString::from("hardmix")))
+        layers[0].blend.as_ref(),
+        Some(&Prop::Static(BlendMode::Other(JsString::from("hardmix"))))
     );
     assert_eq!(
         layers[1].layer_type,
@@ -374,16 +361,17 @@ fn animated_content_fields_decode_as_channels() {
         "text": "hi", "fontAxis": {"wght": 400, "wdth": {"v": 100, "kf": [], "expr": "time"}}}}"##;
     let layer = assert_lossless::<pm_model::schema::Layer>("text", &parse(text).unwrap());
     let d = layer.d.unwrap();
-    let size = d.size.unwrap();
-    let channel = size.as_channel().unwrap();
+    let Prop::Animated(channel) = d.size.unwrap() else {
+        panic!("expected animated size channel");
+    };
     assert_eq!(
         channel.v.as_ref().and_then(ChannelValue::as_f64),
         Some(48.0)
     );
-    assert_eq!(d.text.unwrap().as_static().unwrap().as_str(), Some("hi"));
+    assert!(matches!(d.text.unwrap(), Prop::Static(ref s) if s.as_str() == Some("hi")));
     let axis = d.font_axis.unwrap();
     assert!(matches!(axis[&JsString::from("wght")], Prop::Static(v) if v == 400.0));
-    assert!(axis[&JsString::from("wdth")].as_channel().is_some());
+    assert!(matches!(axis[&JsString::from("wdth")], Prop::Animated(_)));
 }
 
 const MATERIAL_SAMPLE: &str = r##"{

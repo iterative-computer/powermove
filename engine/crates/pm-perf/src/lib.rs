@@ -377,29 +377,19 @@ impl std::fmt::Debug for Counters {
     }
 }
 
-/// Counts the work between its creation and [`Scope::finish`]: on this
-/// thread, and on every thread ([`Scope::finish_global`]).
+/// Counts the work between its creation and [`Scope::finish`] on this thread.
 pub struct Scope {
     start: Counters,
-    start_global: Counters,
 }
 
 impl Scope {
     pub fn begin() -> Scope {
-        Scope {
-            start: snapshot(),
-            start_global: snapshot_global(),
-        }
+        Scope { start: snapshot() }
     }
 
     /// This thread's counts since [`Scope::begin`].
     pub fn finish(&self) -> Counters {
         snapshot().since(&self.start)
-    }
-
-    /// Every thread's counts since [`Scope::begin`].
-    pub fn finish_global(&self) -> Counters {
-        snapshot_global().since(&self.start_global)
     }
 }
 
@@ -468,6 +458,7 @@ mod tests {
     #[test]
     fn scopes_count_this_thread_only() {
         count_globally(true);
+        let global_before = snapshot_global();
         let scope = Scope::begin();
         bump(Counter::DrawCalls);
         add(Counter::UploadBytes, 40);
@@ -475,7 +466,7 @@ mod tests {
         std::thread::spawn(|| add(Counter::DrawCalls, 1000))
             .join()
             .unwrap();
-        assert!(scope.finish_global().get(Counter::DrawCalls) >= 1001);
+        assert!(snapshot_global().since(&global_before).get(Counter::DrawCalls) >= 1001);
         let c = scope.finish();
         assert_eq!(c.get(Counter::DrawCalls), 1);
         assert_eq!(c.get(Counter::UploadBytes), 40);

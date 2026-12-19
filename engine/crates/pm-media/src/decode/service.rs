@@ -17,8 +17,6 @@ use crate::probe::{MediaProbe, Probed};
 use crate::time::{NominalRate, select_frame};
 use crate::vt::DecodePurpose;
 use pm_protocol::color::ColorDescription;
-use pm_protocol::common::ByteSize;
-use pm_protocol::lease::LeaseCategories;
 use pm_time::{Rate, Tick};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -290,19 +288,6 @@ pub struct MediaUsage {
     pub cache: CacheStats,
     pub pool: PoolStats,
     pub sessions: usize,
-}
-
-impl MediaUsage {
-    /// The service's share of a lease usage report (contract 8): the frame
-    /// cache and decoder categories. `None` beyond the protocol's safe
-    /// integer range.
-    pub fn lease_categories(&self) -> Option<LeaseCategories> {
-        Some(LeaseCategories {
-            frame_cache: ByteSize::new(self.frame_cache as u64).ok()?,
-            decoders: ByteSize::new(self.decoders as u64).ok()?,
-            ..LeaseCategories::default()
-        })
-    }
 }
 
 /// Playback direction for read-ahead.

@@ -93,35 +93,6 @@ pub enum ErrorScope {
     Connection,
 }
 
-/// What the engine does about an error in this scope.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Isolation {
-    FailRequest,
-    TransparentLayer,
-    SkipEffect,
-    MarkDefinitionFailed,
-    MarkAssetFailed,
-    FailJob,
-    RestartSession,
-    CloseConnection,
-}
-
-impl ErrorScope {
-    pub const fn isolation(&self) -> Isolation {
-        match self {
-            ErrorScope::Request { .. } => Isolation::FailRequest,
-            ErrorScope::Layer { .. } => Isolation::TransparentLayer,
-            ErrorScope::Effect { .. } => Isolation::SkipEffect,
-            ErrorScope::Definition { .. } => Isolation::MarkDefinitionFailed,
-            ErrorScope::Asset { .. } => Isolation::MarkAssetFailed,
-            ErrorScope::Job { .. } => Isolation::FailJob,
-            ErrorScope::Session { .. } => Isolation::RestartSession,
-            ErrorScope::Connection => Isolation::CloseConnection,
-        }
-    }
-}
-
 /// Whether the same request can succeed later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(
@@ -249,27 +220,4 @@ impl std::error::Error for EngineError {}
 pub enum EngineProcess {
     Interactive,
     Job,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scopes_map_to_isolation_rules() {
-        assert_eq!(
-            ErrorScope::Layer { layer: "l".into() }.isolation(),
-            Isolation::TransparentLayer
-        );
-        let effect = ErrorScope::Effect {
-            layer: "l".into(),
-            effect: "e".into(),
-            definition: "d".into(),
-        };
-        assert_eq!(effect.isolation(), Isolation::SkipEffect);
-        assert_eq!(
-            ErrorScope::Connection.isolation(),
-            Isolation::CloseConnection
-        );
-    }
 }

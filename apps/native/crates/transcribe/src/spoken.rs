@@ -224,7 +224,8 @@ pub fn spoken(word: &str) -> Vec<String> {
     out
 }
 /// A run of text as spoken words, in order.
-pub fn spoken_text(text: &str) -> Vec<String> {
+#[cfg(test)]
+fn spoken_text(text: &str) -> Vec<String> {
     text.split_whitespace().flat_map(spoken).collect()
 }
 

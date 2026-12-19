@@ -122,7 +122,8 @@ pub use tx::{
 };
 
 /// Compile-time checks of the threading contract.
-#[allow(dead_code)]
+#[cfg(test)]
+#[test]
 fn assert_thread_bounds() {
     fn send<T: Send>() {}
     fn send_sync<T: Send + Sync>() {}

@@ -50,13 +50,13 @@ fn recipe_key_and_store_survive_relink_and_reopen() {
         .unwrap();
     let reopened = ProxyStore::open(temp.path()).unwrap();
     let relinked = reopened
-        .find_for_source(&hash, None, None)
+        .find_for_source_cancel(&hash, None, None, || false)
         .unwrap()
         .unwrap();
     assert_eq!(relinked.blake3, saved.blake3);
     assert!(
         reopened
-            .find_for_source(&hash.to_uppercase(), None, None)
+            .find_for_source_cancel(&hash.to_uppercase(), None, None, || false)
             .unwrap()
             .is_some()
     );
@@ -64,7 +64,7 @@ fn recipe_key_and_store_survive_relink_and_reopen() {
     assert!(reopened.lookup(&hash, &recipe).is_err());
     assert!(
         reopened
-            .find_for_source(&hash, None, None)
+            .find_for_source_cancel(&hash, None, None, || false)
             .unwrap()
             .is_none()
     );

@@ -664,11 +664,6 @@ impl Evaluator {
             .map(String::as_str)
     }
 
-    /// All recorded expression errors.
-    pub fn expression_errors(&self) -> impl Iterator<Item = (&ErrorKey, &str)> {
-        self.errors.iter().map(|(k, v)| (k, v.as_str()))
-    }
-
     fn error_key(cx: &Comp<'_>, layer: Option<&Node>, key: &JsString) -> ErrorKey {
         ErrorKey {
             comp: cx.id().clone(),
@@ -1772,25 +1767,6 @@ impl Evaluator {
             state.memo = Some((time_bits, value.clone()));
         }
         value
-    }
-
-    /// Evaluates an interned id at a tick of its composition's grid. The tick
-    /// becomes the document's own float seconds ([`Comp::seconds_at`]), so a
-    /// frame-aligned tick evaluates exactly where the legacy evaluator does.
-    pub fn ev_id_ticks(
-        &mut self,
-        doc: &Document,
-        id: PropId,
-        ticks: pm_time::Tick,
-    ) -> JsResult<JsValue> {
-        let Some(address) = self.address(id) else {
-            return Ok(JsValue::Undefined);
-        };
-        let seconds = match Comp::resolve(doc, &address.comp.to_string_lossy()) {
-            Ok(cx) => cx.seconds_at(ticks),
-            Err(_) => pm_time::seconds_from_ticks(ticks),
-        };
-        self.ev_id(doc, id, seconds)
     }
 
     /// Evaluates many ids at one time into `out` (numbers) and `kinds`.

@@ -259,22 +259,6 @@ pub fn lift(m: &Mat2d) -> Mat4 {
     ]
 }
 
-/// `affinePlane(m)`: a front-facing plane with a constant perspective divide
-/// is exactly affine; tilted or behind-camera planes give `None`.
-pub fn affine_plane(m: &Mat3) -> Option<Mat2d> {
-    if m[2] != 0.0 || m[5] != 0.0 || m[8] <= 0.0001 || !m.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    Some([
-        m[0] / m[8],
-        m[1] / m[8],
-        m[3] / m[8],
-        m[4] / m[8],
-        m[6] / m[8],
-        m[7] / m[8],
-    ])
-}
-
 /// `projectPoint(m, p)`.
 pub fn project_point(m: &Mat3, x: f64, y: f64) -> (f64, f64) {
     let w = m[2] * x + m[5] * y + m[8];

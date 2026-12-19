@@ -436,21 +436,6 @@ impl BlendMode {
     }
 }
 
-/// 3D tone mapping (decision 17): curves differ by design at cutover.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    tag = "kind"
-)]
-pub enum ToneMapping3d {
-    /// Native 3D: three.js r180 `ACESFilmicToneMapping` with its
-    /// `exposure / 0.6` pre-scale, then three's sRGB OETF, per fragment.
-    AcesFilmicR180 { exposure: f64 },
-    /// Blender: AgX view transform to piecewise-sRGB PNG codes (pinned worker settings).
-    AgxBlender,
-}
-
 /// An output's color tag choice (section 9, output tags).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(
@@ -576,11 +561,6 @@ pub fn bt709_inverse_oetf(encoded: f64) -> f64 {
         libm::pow((magnitude + 0.099) / 1.099, 1.0 / 0.45)
     };
     linear.copysign(encoded)
-}
-
-/// BT.709 luma of E-encoded values, used by luma mattes (section 9).
-pub fn luma_709(r: f64, g: f64, b: f64) -> f64 {
-    0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
 /// Below this alpha, premultiplied values are not unpremultiplied at half

@@ -3432,7 +3432,8 @@ fn same_node(a: &Node, b: &Node) -> bool {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
+#[test]
 fn _assert_send() {
     fn send<T: Send>() {}
     send::<Project>();

@@ -232,29 +232,3 @@ impl Composition {
         Some([int(num)?, int(den)?])
     }
 }
-
-record! {
-    /// The saved document inside a project file: `{ v, proj, history, ws }`.
-    /// Older files store a bare project instead
-    /// ([`crate::canonical::project_of`]). `minReaderVersion` may also be
-    /// stamped here (`shared/reader-version.ts`).
-    pub struct SavedDocument {
-        v: f64 = "v",
-        proj: Project = "proj",
-        /// Undo history (`legacy/core/history.ts`), kept as raw JSON.
-        history: Value = "history",
-        /// Workspace state, kept as raw JSON.
-        ws: Value = "ws",
-        min_reader_version: Value = "minReaderVersion",
-    }
-}
-
-record! {
-    /// A web export scene (`format: "powermove-web"`), as shipped in the
-    /// onboarding and www hero scenes.
-    pub struct WebScene {
-        format: JsString = "format",
-        version: f64 = "version",
-        project: Project = "project",
-    }
-}

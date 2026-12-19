@@ -439,11 +439,6 @@ pub fn diff_node_ops(before: Option<&Node>, after: Option<&Node>) -> Vec<Op> {
     out
 }
 
-/// Whether every element is an object with a string `id`, no two alike.
-pub fn is_id_keyed(items: &[Value]) -> bool {
-    id_keyed(items)
-}
-
 fn id_keyed<T: DiffTree>(items: &[T]) -> bool {
     let mut seen = std::collections::HashSet::with_capacity(items.len());
     items

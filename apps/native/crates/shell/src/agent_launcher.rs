@@ -106,7 +106,8 @@ impl Launcher {
             Tone::Idle
         }
     }
-    pub fn attention_unseen(&self) -> bool {
+    #[cfg(test)]
+    fn attention_unseen(&self) -> bool {
         self.snapshot
             .tasks
             .iter()

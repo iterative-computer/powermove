@@ -91,38 +91,6 @@ pub fn matrix(code: u8) -> Option<MatrixCoefficients> {
     }
 }
 
-/// The H.273 transfer code a description writes (E writes 13 for full-range
-/// RGB images and 1 for Rec.709 video unless the output says otherwise).
-pub fn transfer_code(transfer: Transfer) -> u8 {
-    match transfer {
-        Transfer::DisplayE => 13,
-        Transfer::Bt1886 | Transfer::SceneReferredBt709 => 1,
-        Transfer::Linear => 8,
-        Transfer::Gamma22 => 4,
-        Transfer::Pq => 16,
-        Transfer::Hlg => 18,
-        Transfer::Log100 => 9,
-        Transfer::Log316 => 10,
-        // Vendor curves have no H.273 code point: unspecified.
-        Transfer::AppleLog
-        | Transfer::SLog3
-        | Transfer::VLog
-        | Transfer::LogC3
-        | Transfer::LogC4 => 2,
-    }
-}
-
-/// The H.273 matrix code of a description.
-pub fn matrix_code(matrix: MatrixCoefficients) -> u8 {
-    match matrix {
-        MatrixCoefficients::Identity => 0,
-        MatrixCoefficients::Bt709 => 1,
-        MatrixCoefficients::Bt601 => 6,
-        MatrixCoefficients::Bt2020Ncl => 9,
-        MatrixCoefficients::Bt2020Cl => 10,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,21 +131,12 @@ mod tests {
         assert_eq!(transfer(2), None);
         for (code, curve) in [(9, Transfer::Log100), (10, Transfer::Log316)] {
             assert_eq!(transfer(code), Some(curve));
-            assert_eq!(transfer_code(curve), code);
         }
         assert_eq!(matrix(6), Some(MatrixCoefficients::Bt601));
         assert_eq!(matrix(10), Some(MatrixCoefficients::Bt2020Cl));
-        assert_eq!(matrix_code(MatrixCoefficients::Bt2020Cl), 10);
         assert_eq!(matrix(2), None);
         let d = ColorDescription::SRGB_RGBA8;
-        assert_eq!(
-            (
-                d.primaries.h273(),
-                transfer_code(d.transfer),
-                matrix_code(d.matrix),
-                d.range == Range::Full,
-            ),
-            (1, 13, 0, true)
-        );
+        assert_eq!(d.primaries.h273(), 1);
+        assert_eq!(d.range, Range::Full);
     }
 }
