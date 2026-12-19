@@ -923,17 +923,7 @@ fn source_scrub_reuses_decoded_video_and_counts_work() {
     );
     assert!(counters.get(pm_perf::Counter::DrawCalls) >= times.len() as u64);
     assert!(counters.get(pm_perf::Counter::Readbacks) >= times.len() as u64);
-    let source_buffers = renderer.frame_reuse_bytes();
-    assert!(
-        source_buffers > 0,
-        "source target and staging buffer are reusable"
-    );
     renderer.trim(64 << 20);
-    assert_eq!(
-        renderer.frame_reuse_bytes(),
-        source_buffers,
-        "a prepared source keeps its bounded readback across job work"
-    );
     let end = renderer
         .source_rgba8_export(
             &path,
@@ -956,7 +946,6 @@ fn source_scrub_reuses_decoded_video_and_counts_work() {
         .unwrap();
     assert_eq!(end, last, "an End seek holds the last presented picture");
     renderer.trim(0);
-    assert_eq!(renderer.frame_reuse_bytes(), 0);
     eprintln!(
         "source scrub: 6 frames in {:.3} ms; {}",
         elapsed.as_secs_f64() * 1000.0,

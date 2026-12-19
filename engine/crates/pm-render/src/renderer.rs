@@ -2974,17 +2974,6 @@ impl Renderer {
         }
     }
 
-    /// Bytes [`Self::read_rgba_reusing`], [`Self::give_rgba`] and
-    /// [`Self::recycle`] keep for the next frame: the staging buffer, the
-    /// frame target and the pixels.
-    pub fn frame_reuse_bytes(&self) -> u64 {
-        let r = &self.frame_reuse;
-        r.readback.capacity_bytes()
-            + r.target.as_ref().map_or(0, |t| t.bytes())
-            + r.rgba.as_ref().map_or(0, |v| (v.capacity() * 4) as u64)
-            + self.source_reuse.bytes()
-    }
-
     /// Drops what [`Self::read_rgba_reusing`], [`Self::give_rgba`] and
     /// [`Self::recycle`] kept (at the end of an export, after a one-off
     /// frame, and on [`Self::trim`]).

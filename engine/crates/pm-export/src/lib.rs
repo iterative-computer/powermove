@@ -41,7 +41,6 @@ mod readback;
 pub mod render;
 pub mod schedule;
 pub mod settings;
-pub mod software;
 pub mod timescale;
 pub mod verify;
 #[cfg(all(feature = "engine", target_os = "macos"))]
@@ -73,7 +72,6 @@ pub enum OutputSink {
     /// the conversion.
     #[cfg(all(feature = "engine", target_os = "macos"))]
     Webm(Box<pipeline::Overlapped<webm::WebmSink>>),
-    Software(Box<software::SoftwareSink>),
     Png(Box<png::PngSink>),
 }
 
@@ -92,9 +90,9 @@ impl OutputSink {
                 }
                 #[cfg(not(all(feature = "engine", target_os = "macos")))]
                 {
-                    Ok(OutputSink::Software(Box::new(software::SoftwareSink::new(
-                        spec,
-                    )?)))
+                    Err(Error::Encode(
+                        "video export requires macOS with the engine feature".into(),
+                    ))
                 }
             }
             Container::Webm => {
@@ -106,9 +104,9 @@ impl OutputSink {
                 }
                 #[cfg(not(all(feature = "engine", target_os = "macos")))]
                 {
-                    Ok(OutputSink::Software(Box::new(software::SoftwareSink::new(
-                        spec,
-                    )?)))
+                    Err(Error::Encode(
+                        "WebM export requires macOS with the engine feature".into(),
+                    ))
                 }
             }
             Container::PngSequence | Container::PngStill => {
@@ -127,7 +125,6 @@ impl Sink for OutputSink {
             OutputSink::VideoToolbox(s) => s.video(index, input),
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::Webm(s) => s.video(index, input),
-            OutputSink::Software(s) => s.video(index, input),
             OutputSink::Png(s) => s.video(index, input),
         }
     }
@@ -138,7 +135,6 @@ impl Sink for OutputSink {
             OutputSink::VideoToolbox(s) => s.video(index, &input),
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::Webm(s) => s.video_owned(index, input),
-            OutputSink::Software(s) => s.video_owned(index, input),
             OutputSink::Png(s) => s.video(index, &input),
         }
     }
@@ -172,7 +168,6 @@ impl Sink for OutputSink {
             OutputSink::VideoToolbox(s) => s.audio(interleaved),
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::Webm(s) => s.audio(interleaved),
-            OutputSink::Software(s) => s.audio(interleaved),
             OutputSink::Png(s) => s.audio(interleaved),
         }
     }
@@ -191,7 +186,6 @@ impl Sink for OutputSink {
             OutputSink::VideoToolbox(s) => s.finish(),
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::Webm(s) => s.finish(),
-            OutputSink::Software(s) => s.finish(),
             OutputSink::Png(s) => s.finish(),
         }
     }
@@ -200,7 +194,6 @@ impl Sink for OutputSink {
         match self {
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.count_checked(checked),
-            OutputSink::Software(s) => s.count_checked(checked),
             _ => {}
         }
     }
@@ -216,7 +209,6 @@ impl Sink for OutputSink {
             OutputSink::VideoToolbox(s) => s.finish_with_cancel(cancel),
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::Webm(s) => s.finish_with_cancel(cancel),
-            OutputSink::Software(s) => s.finish_with_cancel(cancel),
             OutputSink::Png(s) => s.finish_with_cancel(cancel),
         }
     }
