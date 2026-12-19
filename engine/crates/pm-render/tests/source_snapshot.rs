@@ -1232,9 +1232,10 @@ fn minified_source_draws_reuse_one_pyramid() {
         play(&mut renderer, frame);
     }
     let counters = scope.finish();
+    // Each new frame is kept by the media cache; its pyramid adds nothing.
     assert_eq!(
-        counters.get(pm_perf::Counter::TextureAllocs),
-        0,
+        counters.get(pm_perf::Counter::TextureAllocBytes),
+        4 * 320 * 180 * 8,
         "playback rebuilds the kept pyramid: {}",
         counters.to_json()
     );
