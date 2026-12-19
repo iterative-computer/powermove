@@ -18,10 +18,7 @@ pub mod loader;
 mod pack;
 
 #[cfg(feature = "import")]
-pub use pack::{
-    Bundle, ImportFile, Prepared, Selection, bump_normal_map, export_normals, items,
-    prepare_import, select,
-};
+pub use pack::{Bundle, ImportFile, Prepared, Selection, bump_normal_map, export_normals, items, select};
 
 /// A parsed OBJ mesh (`ObjMesh`).
 #[derive(Debug, Clone, PartialEq)]

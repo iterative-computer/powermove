@@ -30,26 +30,6 @@ pub enum ObjectKind {
 }
 
 impl ObjectKind {
-    /// three.js's `type` string (`InstancedMesh` keeps `Mesh`).
-    pub fn type_name(self) -> &'static str {
-        match self {
-            ObjectKind::Group => "Group",
-            ObjectKind::Object3D => "Object3D",
-            ObjectKind::Bone => "Bone",
-            ObjectKind::Mesh | ObjectKind::InstancedMesh => "Mesh",
-            ObjectKind::SkinnedMesh => "SkinnedMesh",
-            ObjectKind::Points => "Points",
-            ObjectKind::LineSegments => "LineSegments",
-            ObjectKind::LineLoop => "LineLoop",
-            ObjectKind::Line => "Line",
-            ObjectKind::DirectionalLight => "DirectionalLight",
-            ObjectKind::PointLight => "PointLight",
-            ObjectKind::SpotLight => "SpotLight",
-            ObjectKind::PerspectiveCamera => "PerspectiveCamera",
-            ObjectKind::OrthographicCamera => "OrthographicCamera",
-        }
-    }
-
     /// three.js's `isMesh` (what `loadGltf` counts).
     pub fn is_mesh(self) -> bool {
         matches!(

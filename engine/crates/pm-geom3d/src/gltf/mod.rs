@@ -609,12 +609,6 @@ pub struct Object {
     pub scale: Vec3,
 }
 
-impl Object {
-    pub fn local(&self) -> Mat4 {
-        math::compose(self.position, self.quaternion, self.scale)
-    }
-}
-
 /// `new Skeleton(bones, boneInverses)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Skin {
