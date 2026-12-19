@@ -60,6 +60,8 @@ struct Params {
 
 /// Hashed photon grid slots (8 words each); must match trace.wgsl.
 const GRID_CELLS: u64 = 1 << 19;
+/// Scene uploads larger than this stream through staging buffers of this size.
+const UPLOAD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// Photons traced per sample batch when caustics are on.
 const PHOTONS_PER_PASS: u32 = 1 << 18;
 /// Photons per submission, so that slower Macs stay well under the GPU
@@ -211,9 +213,7 @@ struct Present {
     pipelines: std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
 }
 
-/// Pipelines and acceleration structures for hardware ray tracing.
-/// Secondary pipelines (photons, aovs, resampled) and the full trace kernel
-/// compile lazily on first use so cold startup only compiles what is dispatched.
+/// The compacted pass brushed metal is traced in, and its queue.
 struct AnisoSplit {
     layout: wgpu::BindGroupLayout,
     pl: wgpu::PipelineLayout,
@@ -228,6 +228,9 @@ struct AnisoSplit {
     prepare_group: wgpu::BindGroup,
 }
 
+/// Pipelines and acceleration structures for hardware ray tracing.
+/// Secondary pipelines (photons, aovs, resampled) and the full trace kernel
+/// compile lazily on first use so cold startup only compiles what is dispatched.
 struct Rt {
     layout: wgpu::BindGroupLayout,
     module: wgpu::ShaderModule,
@@ -910,6 +913,22 @@ mod native_shadow_tests {
             );
         }
         assert_eq!(r.read_f32(&dst, 16 * 12), [&[3.; 12][..], &[6.; 24], &[9.; 12]].concat());
+    }
+
+    #[test]
+    fn large_scene_uploads_arrive_whole_across_staging_buffers() {
+        let Ok(r) = Renderer::new(16, 16) else { return };
+        for len in [UPLOAD_CHUNK_BYTES, UPLOAD_CHUNK_BYTES + 4, UPLOAD_CHUNK_BYTES * 3 + 20] {
+            let data: Vec<u32> = (0..len as u32 / 4).map(|i| i.wrapping_mul(2654435761) >> 9).collect();
+            let dst = Renderer::create_scene_buffer(
+                &r.device, &r.queue, "test", bytemuck::cast_slice(&data), wgpu::BufferUsages::COPY_SRC,
+            );
+            let bits = |r: &Renderer| r.read_f32(&dst, len as u64).iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&r), data);
+            let edited: Vec<u32> = data.iter().map(|v| v ^ 1).collect();
+            r.write_buffer_chunked(&dst, bytemuck::cast_slice(&edited));
+            assert_eq!(bits(&r), edited);
+        }
     }
 
     #[test]
@@ -2608,153 +2627,93 @@ impl Renderer {
         true
     }
 
-    fn create_buffer_from_slices_chunked(
-        &self,
-        label: &str,
-        slices: &[&[u8]],
-        extra: wgpu::BufferUsages,
-    ) -> wgpu::Buffer {
-        Self::create_buffer_from_slices_chunked_raw(&self.device, &self.queue, label, slices, extra)
-    }
-
-    fn create_buffer_from_slices_chunked_raw(
+    /// Copy `len` bytes into `dst` through at most two mapped 4 MB buffers, so
+    /// a large upload never needs a second copy of its full size. `fill` writes
+    /// the bytes from `at` on. Returns once the GPU has read them.
+    fn stream_upload(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        label: &str,
-        slices: &[&[u8]],
-        extra: wgpu::BufferUsages,
-    ) -> wgpu::Buffer {
-        const CHUNK_BYTES: usize = 4 * 1024 * 1024;
-        let fallback = [0u8; std::mem::size_of::<crate::scene::GpuMaterial>()];
-        let total: usize = slices.iter().map(|s| s.len()).sum();
-        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra;
-        if total == 0 {
-            return device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: &fallback,
-                usage,
-            });
-        }
-        if slices.len() == 1 && total <= CHUNK_BYTES {
-            return device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: slices[0],
-                usage,
-            });
-        }
-        let size = (total as u64 + 3) & !3;
-        let dst = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size,
-            usage,
-            mapped_at_creation: false,
-        });
-        let stage_size = (total.min(CHUNK_BYTES) as u64 + 3) & !3;
-        let slot_count = if total > CHUNK_BYTES { 2 } else { 1 };
-        let stages: Vec<(wgpu::Buffer, std::sync::Arc<std::sync::atomic::AtomicBool>)> = (0..slot_count)
+        dst: &wgpu::Buffer,
+        len: usize,
+        mut fill: impl FnMut(&mut wgpu::BufferViewMut, usize, usize),
+    ) {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let chunk = len.min(UPLOAD_CHUNK_BYTES);
+        let aligned = |bytes: usize| (bytes as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+        let stages: Vec<_> = (0..len.div_ceil(chunk.max(1)).min(2))
             .map(|_| {
-                (
-                    device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("studio upload chunk"),
-                        size: stage_size,
-                        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
-                        mapped_at_creation: true,
-                    }),
-                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                )
+                let stage = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("studio upload chunk"),
+                    size: aligned(chunk),
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
+                    mapped_at_creation: true,
+                });
+                (stage, Arc::new(AtomicBool::new(true)))
             })
             .collect();
-        let mut slice_idx = 0usize;
-        let mut slice_pos = 0usize;
-        let mut dst_off = 0u64;
-        let mut chunk_idx = 0usize;
-        while (dst_off as usize) < total {
-            let s = chunk_idx % slot_count;
-            let chunk_len = (total - dst_off as usize).min(CHUNK_BYTES);
-            let copy_len = (chunk_len as u64 + 3) & !3;
-            while !stages[s].1.load(std::sync::atomic::Ordering::Acquire) {
+        for (i, at) in (0..len).step_by(chunk.max(1)).enumerate() {
+            let (stage, ready) = &stages[i % stages.len()];
+            while !ready.load(Ordering::Acquire) {
                 let _ = device.poll(wgpu::PollType::wait_indefinitely());
             }
+            let count = chunk.min(len - at);
+            let copy = aligned(count);
             {
-                let mut view = stages[s].0.slice(..copy_len).get_mapped_range_mut().expect("upload stage map");
-                let mut filled = 0usize;
-                while filled < chunk_len {
-                    while slice_idx < slices.len() && slice_pos >= slices[slice_idx].len() {
-                        slice_idx += 1;
-                        slice_pos = 0;
-                    }
-                    let src = &slices[slice_idx][slice_pos..];
-                    let take = src.len().min(chunk_len - filled);
-                    view.slice(filled..filled + take).copy_from_slice(&src[..take]);
-                    filled += take;
-                    slice_pos += take;
-                }
-                if (copy_len as usize) > chunk_len {
-                    view.slice(chunk_len..copy_len as usize).fill(0);
-                }
+                let mut view = stage.slice(..copy).get_mapped_range_mut().expect("upload stage map");
+                fill(&mut view, at, count);
+                view.slice(count..copy as usize).fill(0);
             }
-            stages[s].0.unmap();
+            stage.unmap();
             let mut enc = device.create_command_encoder(&Default::default());
-            enc.copy_buffer_to_buffer(&stages[s].0, 0, &dst, dst_off, copy_len);
+            enc.copy_buffer_to_buffer(stage, 0, dst, at as u64, copy);
             queue.submit([enc.finish()]);
-            dst_off += chunk_len as u64;
-            chunk_idx += 1;
-            let remaining_after_next = total.saturating_sub(dst_off as usize + CHUNK_BYTES * (slot_count - 1));
-            if remaining_after_next > 0 {
-                stages[s].1.store(false, std::sync::atomic::Ordering::Release);
-                let flag = stages[s].1.clone();
-                stages[s].0.slice(..).map_async(wgpu::MapMode::Write, move |_| {
-                    flag.store(true, std::sync::atomic::Ordering::Release);
-                });
+            if at + stages.len() * chunk < len {
+                ready.store(false, Ordering::Release);
+                let flag = ready.clone();
+                stage.slice(..).map_async(wgpu::MapMode::Write, move |_| flag.store(true, Ordering::Release));
             }
         }
         drop(stages);
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
+    fn create_scene_buffer(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        data: &[u8],
+        extra: wgpu::BufferUsages,
+    ) -> wgpu::Buffer {
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra;
+        if data.len() <= UPLOAD_CHUNK_BYTES {
+            // A binding may not be empty.
+            let fallback = [0u8; std::mem::size_of::<crate::scene::GpuMaterial>()];
+            return device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: if data.is_empty() { &fallback } else { data },
+                usage,
+            });
+        }
+        let dst = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (data.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+            usage,
+            mapped_at_creation: false,
+        });
+        Self::stream_upload(device, queue, &dst, data.len(), |view, at, count| {
+            view.slice(..count).copy_from_slice(&data[at..at + count]);
+        });
         dst
     }
 
-    fn write_buffer_chunked(&self, dst: &wgpu::Buffer, dst_offset: u64, data: &[u8]) {
-        const CHUNK_BYTES: usize = 4 * 1024 * 1024;
-        if data.is_empty() {
+    fn write_buffer_chunked(&self, dst: &wgpu::Buffer, data: &[u8]) {
+        if data.len() <= UPLOAD_CHUNK_BYTES {
+            self.queue.write_buffer(dst, 0, data);
             return;
         }
-        if data.len() <= CHUNK_BYTES {
-            self.queue.write_buffer(dst, dst_offset, data);
-            return;
-        }
-        let stage = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("studio write chunk"),
-            size: CHUNK_BYTES as u64,
-            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
-            mapped_at_creation: true,
+        Self::stream_upload(&self.device, &self.queue, dst, data.len(), |view, at, count| {
+            view.slice(..count).copy_from_slice(&data[at..at + count]);
         });
-        let mut first = true;
-        for (i, chunk) in data.chunks(CHUNK_BYTES).enumerate() {
-            let copy_len = (chunk.len() as u64 + 3) & !3;
-            if !first {
-                let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let flag = done.clone();
-                stage.slice(..copy_len).map_async(wgpu::MapMode::Write, move |_| {
-                    flag.store(true, std::sync::atomic::Ordering::Release);
-                });
-                while !done.load(std::sync::atomic::Ordering::Acquire) {
-                    let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-                }
-            }
-            first = false;
-            {
-                let mut view = stage.slice(..copy_len).get_mapped_range_mut().expect("write stage map");
-                view.slice(..chunk.len()).copy_from_slice(chunk);
-                if (copy_len as usize) > chunk.len() {
-                    view.slice(chunk.len()..copy_len as usize).fill(0);
-                }
-            }
-            stage.unmap();
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            enc.copy_buffer_to_buffer(&stage, 0, dst, dst_offset + (i * CHUNK_BYTES) as u64, copy_len);
-            self.queue.submit([enc.finish()]);
-        }
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
     fn write_world_upload_into(
@@ -2764,14 +2723,13 @@ impl Renderer {
         dynamic_prefix: &[[f32; 4]],
         upload: WorldUpload<'_>,
     ) {
-        const CHUNK_ROWS: usize = (4 * 1024 * 1024) / 16;
         let total_rows = upload.stream_rows(dynamic_prefix.len());
         if total_rows == 0 {
             return;
         }
         // Small non-HDR updates (e.g. animated lights) can ride the next
         // submission. Staging and waiting here drains the entire preview queue.
-        if upload.pixels.is_empty() && total_rows <= CHUNK_ROWS {
+        if upload.pixels.is_empty() && total_rows * 16 <= UPLOAD_CHUNK_BYTES {
             let mut offset = 0;
             for rows in [dynamic_prefix, &upload.header[..], upload.tail] {
                 if !rows.is_empty() {
@@ -2782,97 +2740,51 @@ impl Renderer {
             }
             return;
         }
-        let stage_rows = total_rows.min(CHUNK_ROWS);
-        let slot_count = if total_rows > CHUNK_ROWS { 2 } else { 1 };
-        let stages: Vec<(wgpu::Buffer, std::sync::Arc<std::sync::atomic::AtomicBool>)> = (0..slot_count)
-            .map(|_| {
-                (
-                    device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("studio sdata stream chunk"),
-                        size: (stage_rows * 16) as u64,
-                        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
-                        mapped_at_creation: true,
-                    }),
-                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                )
-            })
-            .collect();
-
         // Logical row cursor across: 0=dynamic_prefix, 1=header, 2=pixels, 3=tail.
         let seg0_end = dynamic_prefix.len();
         let seg1_end = seg0_end + upload.header.len();
         let pixel_start = seg1_end + upload.gap();
         let seg2_end = pixel_start + upload.pixels.len();
-        let mut row_cursor = 0usize;
-        let mut chunk_idx = 0usize;
-        while row_cursor < total_rows {
-            let s = chunk_idx % slot_count;
-            let count = (total_rows - row_cursor).min(stage_rows);
-            let byte_len = (count * 16) as u64;
-            while !stages[s].1.load(std::sync::atomic::Ordering::Acquire) {
-                let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            }
-            {
-                let mut view = stages[s]
-                    .0
-                    .slice(..byte_len)
-                    .get_mapped_range_mut()
-                    .expect("sdata stage map");
-                let mut tmp = [[0.0f32; 4]; 1024];
-                let mut written = 0usize;
-                while written < count {
-                    let abs = row_cursor + written;
-                    let rem = count - written;
-                    if abs < seg0_end {
-                        let take = (seg0_end - abs).min(rem);
-                        view.slice(written * 16..(written + take) * 16)
-                            .copy_from_slice(bytemuck::cast_slice(&dynamic_prefix[abs..abs + take]));
-                        written += take;
-                    } else if abs < seg1_end {
-                        let off = abs - seg0_end;
-                        let take = (seg1_end - abs).min(rem);
-                        view.slice(written * 16..(written + take) * 16)
-                            .copy_from_slice(bytemuck::cast_slice(&upload.header[off..off + take]));
-                        written += take;
-                    } else if abs < pixel_start {
-                        let take = (pixel_start - abs).min(rem);
-                        view.slice(written * 16..(written + take) * 16).fill(0);
-                        written += take;
-                    } else if abs < seg2_end {
-                        let off = abs - pixel_start;
-                        let take = (seg2_end - abs).min(rem).min(tmp.len());
-                        for (out, p) in tmp[..take].iter_mut().zip(&upload.pixels[off..off + take]) {
-                            *out = p.to4(0.);
-                        }
-                        view.slice(written * 16..(written + take) * 16)
-                            .copy_from_slice(bytemuck::cast_slice(&tmp[..take]));
-                        written += take;
-                    } else {
-                        let off = abs - seg2_end;
-                        let take = (total_rows - abs).min(rem);
-                        view.slice(written * 16..(written + take) * 16)
-                            .copy_from_slice(bytemuck::cast_slice(&upload.tail[off..off + take]));
-                        written += take;
+        Self::stream_upload(device, queue, dst, total_rows * 16, |view, at, bytes| {
+            let (row_cursor, count) = (at / 16, bytes / 16);
+            let mut tmp = [[0.0f32; 4]; 1024];
+            let mut written = 0usize;
+            while written < count {
+                let abs = row_cursor + written;
+                let rem = count - written;
+                if abs < seg0_end {
+                    let take = (seg0_end - abs).min(rem);
+                    view.slice(written * 16..(written + take) * 16)
+                        .copy_from_slice(bytemuck::cast_slice(&dynamic_prefix[abs..abs + take]));
+                    written += take;
+                } else if abs < seg1_end {
+                    let off = abs - seg0_end;
+                    let take = (seg1_end - abs).min(rem);
+                    view.slice(written * 16..(written + take) * 16)
+                        .copy_from_slice(bytemuck::cast_slice(&upload.header[off..off + take]));
+                    written += take;
+                } else if abs < pixel_start {
+                    let take = (pixel_start - abs).min(rem);
+                    view.slice(written * 16..(written + take) * 16).fill(0);
+                    written += take;
+                } else if abs < seg2_end {
+                    let off = abs - pixel_start;
+                    let take = (seg2_end - abs).min(rem).min(tmp.len());
+                    for (out, p) in tmp[..take].iter_mut().zip(&upload.pixels[off..off + take]) {
+                        *out = p.to4(0.);
                     }
+                    view.slice(written * 16..(written + take) * 16)
+                        .copy_from_slice(bytemuck::cast_slice(&tmp[..take]));
+                    written += take;
+                } else {
+                    let off = abs - seg2_end;
+                    let take = (total_rows - abs).min(rem);
+                    view.slice(written * 16..(written + take) * 16)
+                        .copy_from_slice(bytemuck::cast_slice(&upload.tail[off..off + take]));
+                    written += take;
                 }
             }
-            stages[s].0.unmap();
-            let mut enc = device.create_command_encoder(&Default::default());
-            enc.copy_buffer_to_buffer(&stages[s].0, 0, dst, (row_cursor * 16) as u64, byte_len);
-            queue.submit([enc.finish()]);
-            row_cursor += count;
-            chunk_idx += 1;
-            let remaining_after_next = total_rows.saturating_sub(row_cursor + stage_rows * (slot_count - 1));
-            if remaining_after_next > 0 {
-                stages[s].1.store(false, std::sync::atomic::Ordering::Release);
-                let flag = stages[s].1.clone();
-                stages[s].0.slice(..).map_async(wgpu::MapMode::Write, move |_| {
-                    flag.store(true, std::sync::atomic::Ordering::Release);
-                });
-            }
-        }
-        drop(stages);
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        });
     }
 
     fn create_sdata_buffer_streamed(
@@ -2918,12 +2830,15 @@ impl Renderer {
         );
         self.instance_count = prepared.instancing.as_ref().map_or(1, |i| i.placements.len() as u32);
         let packed_materials = pack_materials_for_gpu(&prepared.materials);
+        let scene_buffer = |label, data, extra| {
+            Self::create_scene_buffer(&self.device, &self.queue, label, data, extra)
+        };
         self.scene_buffers = vec![
-            self.create_buffer_from_slices_chunked("tris", &[bytemuck::cast_slice(&prepared.tris)], wgpu::BufferUsages::empty()),
-            self.create_buffer_from_slices_chunked("nodes", &[bytemuck::cast_slice(&prepared.nodes)], wgpu::BufferUsages::empty()),
-            self.create_buffer_from_slices_chunked("materials", &[bytemuck::cast_slice(&packed_materials)], wgpu::BufferUsages::empty()),
-            self.create_buffer_from_slices_chunked("scene data", &[bytemuck::cast_slice(&prepared.sdata)], wgpu::BufferUsages::empty()),
-            self.create_buffer_from_slices_chunked("positions", &[bytemuck::cast_slice(&prepared.positions)], pos_extra),
+            scene_buffer("tris", bytemuck::cast_slice(&prepared.tris), wgpu::BufferUsages::empty()),
+            scene_buffer("nodes", bytemuck::cast_slice(&prepared.nodes), wgpu::BufferUsages::empty()),
+            scene_buffer("materials", bytemuck::cast_slice(&packed_materials), wgpu::BufferUsages::empty()),
+            scene_buffer("scene data", bytemuck::cast_slice(&prepared.sdata), wgpu::BufferUsages::empty()),
+            scene_buffer("positions", bytemuck::cast_slice(&prepared.positions), pos_extra),
         ];
         // Cache immutable per-geometry summary once on upload so placement and
         // material updates never need to rescan millions of triangles (or retain
@@ -3146,15 +3061,19 @@ impl Renderer {
             self.classify_scene(scene, prepared);
             self.release_photon_grid();
 
-            let nodes_buf = self.create_buffer_from_slices_chunked(
+            let nodes_buf = Self::create_scene_buffer(
+                &self.device,
+                &self.queue,
                 "nodes",
-                &[bytemuck::cast_slice(&prepared.nodes)],
+                bytemuck::cast_slice(&prepared.nodes),
                 wgpu::BufferUsages::empty(),
             );
             let packed_materials = pack_materials_for_gpu(&prepared.materials);
-            let mats_buf = self.create_buffer_from_slices_chunked(
+            let mats_buf = Self::create_scene_buffer(
+                &self.device,
+                &self.queue,
                 "materials",
-                &[bytemuck::cast_slice(&packed_materials)],
+                bytemuck::cast_slice(&packed_materials),
                 wgpu::BufferUsages::empty(),
             );
 
@@ -3251,11 +3170,11 @@ impl Renderer {
                 let sdata_buf = if let Some(wu) = world_upload {
                     Self::create_sdata_buffer_streamed(device, queue, dynamic_prefix, wu, reserved_rows)
                 } else {
-                    Self::create_buffer_from_slices_chunked_raw(
+                    Self::create_scene_buffer(
                         device,
                         queue,
                         "scene data",
-                        &[bytemuck::cast_slice(&prepared.sdata)],
+                        bytemuck::cast_slice(&prepared.sdata),
                         wgpu::BufferUsages::empty(),
                     )
                 };
@@ -3351,7 +3270,7 @@ impl Renderer {
                     self.light_count = prepared.lights.len() as u32;
                     self.update_env_texture_from_world_upload(wu);
                 } else {
-                    self.write_buffer_chunked(&self.scene_buffers[3], 0, bytemuck::cast_slice(&prepared.sdata));
+                    self.write_buffer_chunked(&self.scene_buffers[3], bytemuck::cast_slice(&prepared.sdata));
                     self.light_count = prepared.lights.len() as u32;
                     self.update_env_texture(prepared);
                 }
@@ -4305,19 +4224,9 @@ impl Renderer {
             }
             return;
         }
-        let rw_entry = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
         let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("aniso split"),
-            entries: &[rw_entry(0, false)],
+            entries: &[storage(0, false)],
         });
         let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("aniso split"),
@@ -4330,7 +4239,7 @@ impl Renderer {
         });
         let prepare_layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("aniso split prepare"),
-            entries: &[rw_entry(0, true), rw_entry(1, false)],
+            entries: &[storage(0, true), storage(1, false)],
         });
         let prepare_pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("aniso split prepare"),
