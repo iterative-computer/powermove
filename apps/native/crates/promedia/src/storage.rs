@@ -7,6 +7,23 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub(crate) fn digest(
+    path: &Path,
+    mut checkpoint: impl FnMut() -> io::Result<()>,
+) -> io::Result<blake3::Hash> {
+    let mut file = File::open(path)?;
+    let mut digest = blake3::Hasher::new();
+    let mut block = [0u8; 65536];
+    loop {
+        checkpoint()?;
+        let n = file.read(&mut block)?;
+        if n == 0 {
+            return Ok(digest.finalize());
+        }
+        digest.update(&block[..n]);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum StorageClass {
     Originals,
@@ -261,16 +278,7 @@ impl Storage {
             }
             output.sync_all()?;
             // Verify the durable destination before unlinking the active copy.
-            let mut verify = File::open(&target)?;
-            let mut archived = blake3::Hasher::new();
-            loop {
-                let n = verify.read(&mut block)?;
-                if n == 0 {
-                    break;
-                }
-                archived.update(&block[..n]);
-            }
-            if archived.finalize() != hash.finalize() {
+            if digest(&target, || Ok(()))? != hash.finalize() {
                 return Err(io::Error::other(
                     "archive verification failed; source retained",
                 ));

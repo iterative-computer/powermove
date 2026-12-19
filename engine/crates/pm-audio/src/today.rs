@@ -73,9 +73,6 @@ pub fn time_to_sample_frame(time: f64, rate: f64, rounding: Rounding) -> f64 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Decode resampling
-// ---------------------------------------------------------------------------
 
 /// `SincResampler::InitializeKernel` for a rate ratio (source / output).
 pub fn blink_kernel(ratio: f64) -> Vec<f32> {
@@ -254,9 +251,6 @@ pub fn conversion(source: u64, frames: u64, source_rate: u32, rate: u32) -> Arc<
     c
 }
 
-// ---------------------------------------------------------------------------
-// The source node
-// ---------------------------------------------------------------------------
 
 /// `x` advanced by `k` additions of 1.0 in `f64`, as the source node's
 /// running read index advances one frame at a time: exact within a binade,
@@ -420,9 +414,6 @@ impl SourceRead {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The voice
-// ---------------------------------------------------------------------------
 
 /// Today's export range: context frame 0 is project sample `origin`, at
 /// `t0` seconds; clips are cut at `t1`.

@@ -7,43 +7,14 @@
 //! minted for the job engine's host port (contract 14: the engine accepts no
 //! raw paths); the engine resolves it with `resolveHandle`.
 
-use crate::host::CapabilityHandle;
-use crate::validate::{Validate, Violation, ensure};
-use crate::version::ContractId;
+use crate::validate::{ContractId, Validate, Violation, ensure};
 use serde::{Deserialize, Serialize};
 
-/// Longest `interpret` member text a probe carries.
-pub const MAX_INTERPRET_BYTES: usize = 16 * 1024;
 /// Most fact lines and settings in an answer.
 pub const MAX_FACT_LINES: usize = 64;
 pub const MAX_SETTINGS: usize = 32;
 /// Longest string in an answer.
 pub const MAX_FACT_TEXT: usize = 1024;
-
-/// Host → job engine: the facts of the file a handle names. Answer:
-/// `mediaFacts`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProbeMedia {
-    /// A `mediaRead` handle bound to the job engine's host port and
-    /// session 0 (no engine session).
-    pub handle: CapabilityHandle,
-    /// The asset's `interpret` member as JSON text, when it has one: the
-    /// answer then shows the overridden values.
-    pub interpret: Option<String>,
-}
-
-impl Validate for ProbeMedia {
-    fn validate(&self) -> Result<(), Violation> {
-        ensure(
-            self.interpret
-                .as_ref()
-                .is_none_or(|t| t.len() <= MAX_INTERPRET_BYTES),
-            ContractId::HostServices,
-            || format!("an interpret member is at most {MAX_INTERPRET_BYTES} bytes"),
-        )
-    }
-}
 
 /// What kind of media a file holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -5,7 +5,7 @@ use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
     runtime::AnyObject, sel,
 };
-use objc2_app_kit::{NSMenu, NSMenuItem, NSView};
+use objc2_app_kit::{NSMenu, NSMenuItem};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use serde_json::Value;
 use std::cell::Cell;
@@ -73,20 +73,14 @@ pub fn menu_at(
     cx: &mut App,
     choose: impl FnOnce(Option<usize>, &mut App) + 'static,
 ) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     // A window with no AppKit view (a headless test's) shows no menu: it
     // closes unchosen.
-    let Some(RawWindowHandle::AppKit(handle)) = HasWindowHandle::window_handle(window)
-        .ok()
-        .map(|h| h.as_raw())
-    else {
+    let Some(view) = pm_shell::appkit::gpui_view(window) else {
         #[cfg(test)]
         SHOWN.with(|shown| *shown.borrow_mut() = options.to_vec());
         cx.defer(move |cx| choose(None, cx));
         return;
     };
-    let view: Retained<NSView> =
-        unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
     // An agent's panel action never leaves a menu on screen: its item is
     // chosen by label, or the menu closes and the agent gets its items.
     if let Some(ns_window) = view.window()

@@ -593,13 +593,13 @@ fn source_read(
             label: Some("source storage test"),
         });
     let mut uniforms = crate::exec::UniformPool::default();
-    let target = convert_format(
+    let target = convert_format_scaled(
         &gpu.device,
         &gpu.queue,
         pipelines,
         &mut encoder,
         &mut uniforms,
-        &normalized,
+        SourcePlanes::Normalized(&normalized),
         color,
         working,
         precision,
@@ -607,6 +607,7 @@ fn source_read(
         None,
         format,
         false,
+        None,
         None,
     );
     gpu.queue.submit([encoder.finish()]);
@@ -744,6 +745,7 @@ fn hdr_projects_keep_bt2100_light_and_sdr_projects_tone_map_it() {
     color.tone_map = Some(ToneMap {
         transfer: Transfer::Pq,
         peak_nits: 1000.0,
+        automatic: 1,
         method: 1,
     });
     let neutral: Vec<[f32; 4]> = (0..21)
@@ -985,13 +987,13 @@ fn chroma_follows_its_siting_with_section_9_filters_at_every_storage_depth() {
     let converted = |format| {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let mut uniforms = crate::exec::UniformPool::default();
-        let target = convert_format(
+        let target = convert_format_scaled(
             &gpu.device,
             &gpu.queue,
             &pipelines,
             &mut encoder,
             &mut uniforms,
-            &normalized,
+            SourcePlanes::Normalized(&normalized),
             &color,
             WorkingEncoding::Standard,
             if format == wgpu::TextureFormat::Rgba32Float {
@@ -1003,6 +1005,7 @@ fn chroma_follows_its_siting_with_section_9_filters_at_every_storage_depth() {
             None,
             format,
             false,
+            None,
             None,
         );
         gpu.queue.submit([encoder.finish()]);
@@ -1198,13 +1201,13 @@ fn packed_still_fusion_matches_separate_normalization_byte_for_byte() {
                 };
                 let mut uniforms = crate::exec::UniformPool::default();
                 let mut convert = |input: &Normalized, packed| {
-                    convert_format(
+                    convert_format_scaled(
                         &gpu.device,
                         &gpu.queue,
                         &pipelines,
                         &mut encoder,
                         &mut uniforms,
-                        input,
+                        SourcePlanes::Normalized(input),
                         &color,
                         working,
                         precision,
@@ -1213,6 +1216,7 @@ fn packed_still_fusion_matches_separate_normalization_byte_for_byte() {
                         working_format(precision),
                         false,
                         packed,
+                        None,
                     )
                 };
                 let expected = convert(&normalized, None);

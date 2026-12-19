@@ -254,10 +254,6 @@ impl Prewarm {
         false
     }
 
-    pub fn pending(&self) -> usize {
-        self.in_flight.len()
-    }
-
     /// The builds that finished, without waiting.
     pub fn take(&mut self) -> Vec<Built> {
         let mut out = Vec::new();

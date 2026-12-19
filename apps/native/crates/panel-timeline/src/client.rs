@@ -286,25 +286,6 @@ impl TimelineClient {
         }
         Ok(plan.effects)
     }
-    /// Explicit idempotency supplied by an agent's per-writer sequence.
-    pub async fn transact_idempotent(
-        &mut self,
-        commands: Vec<pm_kernel::Command>,
-        txid: u64,
-    ) -> Result<Ack, ClientError> {
-        let request = self.model.transact(self.caller, commands, txid);
-        let ack = self
-            .kernel
-            .call(&self.project, request)
-            .await
-            .ok_or(ClientError::Closed)?
-            .map_err(|e| ClientError::Kernel(e.to_string()))?;
-        self.sync()?;
-        if let Reply::Throw(e) = &ack.reply {
-            return Err(ClientError::Rejected(e.to_string()));
-        }
-        Ok(ack)
-    }
     pub async fn begin_drag(&mut self, kind: DragKind) -> Result<(), ClientError> {
         if self.active.is_some() || self.preview.is_some() {
             return Err(ClientError::GestureActive);

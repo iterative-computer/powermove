@@ -6,7 +6,8 @@ import { user, verification } from '../db/auth-schema';
 import { createAuth } from '../auth';
 import { clientIp, enforce } from '../abuse';
 import { medianConfig } from '../median/config';
-import { icons, page } from '../page';
+import { base64url } from '../base64url';
+import { escapeHtml, icons, page } from '../page';
 import { rateAuth, requireSession } from './session';
 
 /* Support (Median). The help center and Mallo's chat live on Median's site, support.trypowermove.com, which signs
@@ -27,12 +28,10 @@ const VISIT_COOKIE = '__Host-pm-support';
 const SITE = 'https://support.trypowermove.com';
 const MEDIAN_REQUEST = /^[A-Za-z0-9._~-]{1,512}$/;
 
-const encode = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-const random = () => encode(crypto.getRandomValues(new Uint8Array(32)));
+const random = () => base64url(crypto.getRandomValues(new Uint8Array(32)));
 async function hashed(kind: 'support' | 'support-visit', secret: string): Promise<string> {
-  return `${kind}:${encode(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret))))}`;
+  return `${kind}:${base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret))))}`;
 }
-const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 const siteOf = (env: CloudflareBindings) => env.SUPPORT_SITE_URL ?? SITE;
 
 /** Deletes a verification row as it is read, only while unexpired: whatever it held, once. */

@@ -20,7 +20,6 @@
 use crate::error::{MediaError, Result};
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// Apple silicon page size: `newBufferWithBytesNoCopy` needs page alignment.
@@ -28,8 +27,6 @@ pub const PAGE: usize = 16384;
 /// Row and plane alignment: Metal's linear-texture alignment and every
 /// FFmpeg `linesize_align` fit in it.
 pub const ROW_ALIGN: usize = 256;
-
-static NEXT_POOL: AtomicU64 = AtomicU64::new(1);
 
 /// GPU objects cached on a slot by an importer, tagged with the device
 /// they belong to.
@@ -91,9 +88,6 @@ impl SlotRef {
     pub fn len(&self) -> usize {
         self.slot().len
     }
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
     /// Identifies the slot's memory (stable while any reference lives).
     pub fn id(&self) -> usize {
         self.slot().ptr as usize
@@ -144,12 +138,6 @@ pub struct ExternalHold {
     pool: Weak<PoolInner>,
 }
 
-impl ExternalHold {
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-}
-
 impl Drop for ExternalHold {
     fn drop(&mut self) {
         if let Some(p) = self.pool.upgrade() {
@@ -167,7 +155,6 @@ impl std::fmt::Debug for ExternalHold {
 }
 
 struct PoolInner {
-    id: u64,
     state: Mutex<State>,
     /// Zero slots when first allocated (decoders that require zeroed buffers).
     zero_new: bool,
@@ -200,17 +187,12 @@ impl FramePool {
 
     pub fn with_zeroing(max_free_bytes: usize, zero_new: bool) -> FramePool {
         FramePool(Arc::new(PoolInner {
-            id: NEXT_POOL.fetch_add(1, Ordering::Relaxed),
             state: Mutex::new(State {
                 max_free_bytes,
                 ..Default::default()
             }),
             zero_new,
         }))
-    }
-
-    pub fn id(&self) -> u64 {
-        self.0.id
     }
 
     /// Leases a slot of at least `len` bytes (rounded up to whole pages).

@@ -1,12 +1,10 @@
-// @ts-nocheck: verbatim reference source (scripts/freeze-reference.ts)
+// @ts-nocheck: v1 reference source, maintained here
 import * as THREE from 'three';
 import { world3D,parent3D,depthOrderedLayers } from '../../legacy/core/space-3d';
 import { SceneRuntime } from './runtime';
-import { createScene,parseScene,SCENE3D_DEFINITION,type Scene3D } from './schema';
 import { compositionScene, layer3DRole,isModelGroup } from './layers';
 
 const runtimes = new WeakMap<object,Map<string,SceneRuntime>>();
-const legacyScenes = new WeakMap<object,{signature:string;scene:Scene3D}>();
 const compositionCache=new WeakMap<SceneRuntime,{comp:any;time:number;revision:number;assets:any;references:Map<string,any>}>();
 type AssetReference = {id:string;asset:any;scan:number};
 type ReferenceScan = {busy:boolean;generation:number;ids:string[];local:string[];byId:Map<string,AssetReference>;records:AssetReference[];size:number};
@@ -150,46 +148,4 @@ export function compositionOrderedLayers(PM:any,layers:any[],time:number,camera?
     start=end;
   }
   return result;
-}
-export function sceneForLayer(PM:any,layer:any,time:number):Scene3D|null {
-  if(layer.d?.definition===SCENE3D_DEFINITION)return layer.d.data?.scene || null;
-  const definition=PM.layerDefinition?.(layer.d?.definition);
-  if(definition?.renderer?.kind!=='mesh')return null;
-  const get=(key:string,fallback:any)=> {
-    const prop=layer.d.params?.[key];return prop?PM.evP(layer,prop,time,`x.${key}`):fallback;
-  };
-  const values={yaw:get('yaw',28),pitch:get('pitch',18),distance:get('distance',4.2),
-    rx:get('rotationX',0),ry:get('rotationY',25),rz:get('rotationZ',0),size:get('size',1.35),
-    roughness:get('roughness',.25),metalness:get('metalness',.7),color:get('objectColor','#C7C4FF'),
-    lightColor:get('lightColor','#FFB36B'),background:get('background','#0C0D12'),
-    assetId:layer.d.data?.[definition.renderer.assetField],autoRotate:get('autoRotate',false),speed:get('speed',25)};
-  if(values.autoRotate)values.ry+=(time-layer.from)*values.speed;
-  const signature=JSON.stringify(values),cached=legacyScenes.get(layer);
-  if(cached?.signature===signature)return cached.scene;
-  if(!values.assetId)return null;
-  const yaw=values.yaw*Math.PI/180,pitch=values.pitch*Math.PI/180,dist=values.distance;
-  const scene=parseScene({ ...createScene(),objects:[{id:'model',name:layer.name,source:{assetId:values.assetId},
-    p:{rx:values.rx,ry:values.ry,rz:values.rz,sx:values.size,sy:values.size,sz:values.size},
-    material:{p:{color:values.color,roughness:values.roughness,metalness:values.metalness}}}],
-    lights:[{id:'key',name:'Key',type:'sun',p:{color:values.lightColor}}],
-    camera:{p:{x:dist*Math.cos(pitch)*Math.sin(yaw),y:dist*Math.sin(pitch),z:dist*Math.cos(pitch)*Math.cos(yaw),fov:58.109208}},
-    environment:{background:values.background,p:{ambient:.4}} });
-  legacyScenes.set(layer,{signature,scene});return scene;
-}
-export function sceneRuntime(PM:any,layer:any,time=PM.time || 0):SceneRuntime|null {
-  const scene=sceneForLayer(PM,layer,time);if(!scene)return null;
-  let pool=runtimes.get(PM);if(!pool){pool=new Map();runtimes.set(PM,pool);}
-  let runtime=pool.get(layer.id);if(!runtime){runtime=new SceneRuntime();pool.set(layer.id,runtime);}
-  // Retain geometry across edits and frame changes; refresh only evaluated channels.
-  runtime.sync(scene,(id:string)=>PM.assets?.get?.(id), (prop:any,path:string)=>PM.evP?PM.evP(layer,prop,time,path):prop.v,time-layer.from);
-  return runtime;
-}
-export function pruneSceneRuntimes(PM:any):void {
-  const pool=runtimes.get(PM);if(!pool)return;
-  const all=PM.ProjectIndex?.allLayers?.() || [...(PM.proj?.layers || []),...Object.values<any>(PM.proj?.comps || {}).flatMap(c=>c.layers || [])];
-  const keep=new Set(all.filter((l:any)=>l.type==='extension').map((l:any)=>l.id));
-  for(const [id,runtime] of pool)if(!id.startsWith('composition:')&&!keep.has(id)){runtime.dispose();pool.delete(id);}
-}
-export function disposeSceneRuntimes(PM:any):void {
-  const pool=runtimes.get(PM);for(const runtime of pool?.values() || [])runtime.dispose();pool?.clear();
 }

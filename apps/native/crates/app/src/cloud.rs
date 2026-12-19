@@ -27,8 +27,6 @@ use pm_services::{
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-// ---- The session in the Keychain ----
-
 /// Where the session token lives. Implementations never log what they hold.
 pub trait Vault: Send {
     fn read(&self) -> Result<Option<Vec<u8>>, String>;
@@ -379,13 +377,7 @@ fn unix_seconds(iso: &str) -> Option<u64> {
     let seconds = t.next()?? * 3600 + t.next()?? * 60 + t.next()??;
     u64::try_from(day).ok().map(|d| d * 86_400 + seconds)
 }
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
-// ---- The registry ----
+use pm_kernel::locks::now_ms;
 
 /// How long a registry request may take.
 const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -897,8 +889,6 @@ fn cached(profile: &Path, origin: &str) -> Option<Account> {
         .flatten()
 }
 
-// ---- App state ----
-
 /// A sign-in with Google, waiting for its `powermove://auth` return link:
 /// told the account's email, or the error.
 type Google = Box<dyn FnOnce(Result<String, String>, &mut App)>;
@@ -1096,17 +1086,13 @@ pub(crate) fn local_session_from(origin: &str, token: Option<String>) -> Option<
             .into_bytes(),
     )
 }
-async fn wait<T>(pending: pm_services::worker::Pending<T>, cx: &mut AsyncApp) -> Option<T> {
-    loop {
-        match pending.try_take() {
-            Ok(Some(value)) => return Some(value),
-            Ok(None) => {}
-            Err(_) => return None,
-        }
-        cx.background_executor()
-            .timer(std::time::Duration::from_millis(16))
-            .await;
-    }
+async fn wait<T: Send + 'static>(
+    pending: pm_services::worker::Pending<T>,
+    cx: &mut AsyncApp,
+) -> Option<T> {
+    cx.background_executor()
+        .spawn(async move { pending.wait().ok() })
+        .await
 }
 #[derive(Clone, Default)]
 struct SessionSnapshot(std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>);
@@ -1242,16 +1228,10 @@ pub fn headless_account(profile: PathBuf) {
     let Ok(pending) = worker.submit(|host| host.billing()) else {
         return;
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let answer = loop {
-        match pending.try_take() {
-            Ok(Some(answer)) => break Some(answer),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            _ => break None,
-        }
-    };
+    let answer = pending
+        .wait_timeout(std::time::Duration::from_secs(10))
+        .ok()
+        .flatten();
     let aerolite = matches!(answer, Some(BillingAnswer::Billing(ref b))
         if b.subscribed() && b.status == Some(pm_agents::inference::Status::Active));
     pm_builtins::speech::set_plan(pm_builtins::speech::Plan { signed_in: true, aerolite });
@@ -1402,14 +1382,7 @@ fn run_code(
             .unwrap_or_else(|| Err("unavailable".into()));
         cx.update(|cx| {
             if let Ok(CloudReply::Account(account)) = &result {
-                let cloud = cx.global_mut::<Cloud>();
-                cloud.signed_in = account.is_some();
-                cloud.account = account.clone();
-                if account.is_some() {
-                    cloud.ended = false;
-                }
-                changed(cx);
-                refresh_billing(cx);
+                apply_account(account.clone(), cx);
             }
             done(result, cx);
         });
@@ -1788,29 +1761,32 @@ fn submit(work: CloudWork, cx: &mut App) {
     })
     .detach();
 }
-fn complete(done: pm_services::surfaces::agent_auth::CloudCompletion, cx: &mut App) {
+fn apply_account(account: Option<Account>, cx: &mut App) {
     let cloud = cx.global_mut::<Cloud>();
-    cloud.busy = false;
-    match &done.result {
-        Ok(CloudReply::Account(account)) => {
-            cloud.signed_in = account.is_some();
-            cloud.account = account.clone();
-            if account.is_some() {
-                cloud.ended = false;
-            }
-        }
-        Ok(CloudReply::SignedOut) => {
-            cloud.signed_in = false;
-            cloud.account = None;
-            cloud.ended = false;
-        }
-        _ => {}
+    cloud.signed_in = account.is_some();
+    if account.is_some() {
+        cloud.ended = false;
     }
-    if let Err(error) = &done.result {
-        crate::alert::note(&explain_settings(&error.to_string()), "");
-    }
+    cloud.account = account;
     changed(cx);
     refresh_billing(cx);
+}
+fn complete(done: pm_services::surfaces::agent_auth::CloudCompletion, cx: &mut App) {
+    cx.global_mut::<Cloud>().busy = false;
+    match &done.result {
+        Ok(CloudReply::Account(account)) => apply_account(account.clone(), cx),
+        Ok(CloudReply::SignedOut) => {
+            cx.global_mut::<Cloud>().ended = false;
+            apply_account(None, cx);
+        }
+        _ => {
+            if let Err(error) = &done.result {
+                crate::alert::note(&explain_settings(&error.to_string()), "");
+            }
+            changed(cx);
+            refresh_billing(cx);
+        }
+    }
 }
 fn explain_settings(code: &str) -> String {
     if code == "network" {
@@ -1821,8 +1797,6 @@ fn explain_settings(code: &str) -> String {
         "Your account couldn’t be updated. Try again.".into()
     }
 }
-
-// ---- Billing (Settings › Account) ----
 
 /// Reads the account's billing on the worker; Settings › Account and Aero
 /// follow the answer. Signed out: forgotten.

@@ -1,7 +1,6 @@
 # Main's UI changes in the native language
 
-Rows U01–U16, plus the UI parts of the P, E and A rows of
-[main-delta.md](../../main-delta.md). Grammar: [README](README.md) §1–5. Reference:
+Changes U01–U16, plus the UI parts of P, E and A. Grammar: [README](README.md) §1–5. Reference:
 `origin/main` at `c7f46a05641b23944d3692c9d80f9677c7e1ef1d`, the parity target since the
 owner decision of 2026-11-04.
 

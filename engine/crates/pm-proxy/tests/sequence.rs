@@ -578,10 +578,19 @@ mod real {
                 "{name}: {stream}"
             );
             assert_eq!(stream["r_frame_rate"], "24000/1001");
-            // Only a carrier of HDR-signal frames is tone mapped as an HDR
-            // source; one of EXR or ICC frames carries no marker.
+            // Converted frames that are no HDR signal (EXR, ICC) are light,
+            // never tone mapped; the rest keep their codes.
             let probed = pm_media::probe::probe(&output.stored.path).unwrap().probe;
-            assert_eq!(probed.video.unwrap().color.hdr_frames, None, "{name}");
+            let frames = if expected_transfer == "smpte2084" {
+                pm_media::probe::color::SequenceFrames::Light
+            } else {
+                pm_media::probe::color::SequenceFrames::Codes
+            };
+            assert_eq!(
+                probed.video.unwrap().color.sequence_frames,
+                Some(frames),
+                "{name}"
+            );
             if name == "exr" {
                 let decoded = Command::new(&ffmpeg)
                     .args(["-v", "error", "-i"])

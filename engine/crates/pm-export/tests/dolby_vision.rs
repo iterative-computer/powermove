@@ -352,7 +352,12 @@ fn a_dolby_vision_8_4_clip_reads_as_its_hlg_base_layer() {
         video.color.interpreted.primaries,
         pm_protocol::color::Primaries::Bt2020
     );
-    let facts = pm_media::facts::media_facts(&on, None).unwrap();
+    let facts = pm_media::facts::media_facts_as(
+        &on,
+        None,
+        pm_media::clip::ClipTiming::Presentation,
+    )
+    .unwrap();
     assert!(
         facts
             .facts

@@ -142,11 +142,6 @@ impl FontSet {
             registrations: 0,
         }
     }
-
-    /// Fonts added so far (`add_font` and `add_face` calls).
-    pub fn registrations(&self) -> usize {
-        self.registrations
-    }
 }
 
 /// Font bytes as Parley shares them. Parley's shaping caches are keyed by

@@ -329,7 +329,30 @@ impl Level2Routes {
     /// Whether the project's document holds level 2 text (recorded under
     /// `label`); `name` is its corpus id.
     pub fn route(&mut self, label: &str, name: &str, doc: &pm_model::Document) -> bool {
-        let layers = pm_eval::text_level2::level2_text_layers(doc);
+        let layers: Vec<String> = {
+            let root = doc.root();
+            let mut lists = vec![pm_eval::node::member(root, "layers")];
+            if let Some(comps) = pm_eval::node::member(root, "comps") {
+                lists.extend(
+                    pm_eval::node::entries(comps)
+                        .into_iter()
+                        .map(|(_, comp)| pm_eval::node::member(comp.node(), "layers")),
+                );
+            }
+            lists
+                .into_iter()
+                .filter_map(pm_eval::node::array)
+                .flatten()
+                .filter(|l| {
+                    pm_eval::node::is_str(pm_eval::node::member(Some(l), "type"), "text")
+                        && pm_eval::text_level2::is_level2(l)
+                })
+                .map(|l| {
+                    pm_eval::node::to_js_string(pm_eval::node::member(Some(l), "id"))
+                        .to_string_lossy()
+                })
+                .collect()
+        };
         if layers.is_empty() {
             return false;
         }

@@ -17,8 +17,6 @@ use crate::probe::{MediaProbe, Probed};
 use crate::time::{NominalRate, select_frame};
 use crate::vt::DecodePurpose;
 use pm_protocol::color::ColorDescription;
-use pm_protocol::common::ByteSize;
-use pm_protocol::lease::LeaseCategories;
 use pm_time::{Rate, Tick};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -55,13 +53,6 @@ pub struct MediaSource {
 }
 
 impl MediaSource {
-    /// Prepare a stable file's content-hash-keyed probe and frame index at
-    /// import time. The first [`open`](Self::open) can reuse that work; no
-    /// decoded or converted frame is retained by this cache.
-    pub fn prewarm(path: &Path) -> Result<()> {
-        crate::probe::cache::prewarm(path)
-    }
-
     /// Interruptible import preparation for a renderer background worker.
     pub fn prewarm_cancelled(path: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<()> {
         crate::probe::cache::prewarm_cancelled(path, cancel)
@@ -178,11 +169,6 @@ impl MediaSource {
         }
     }
 
-    /// Clip time of presented frame `n`, in ticks.
-    pub fn time_of(&self, n: usize) -> Tick {
-        crate::time::ticks_of(self.pts[n], self.index.timebase)
-    }
-
     /// The clip's length in ticks: from the start of the file's
     /// presentation to the latest end of any of its streams.
     pub fn duration(&self) -> Tick {
@@ -292,37 +278,6 @@ pub struct MediaUsage {
     pub sessions: usize,
 }
 
-impl MediaUsage {
-    /// The service's share of a lease usage report (contract 8): the frame
-    /// cache and decoder categories. `None` beyond the protocol's safe
-    /// integer range.
-    pub fn lease_categories(&self) -> Option<LeaseCategories> {
-        Some(LeaseCategories {
-            frame_cache: ByteSize::new(self.frame_cache as u64).ok()?,
-            decoders: ByteSize::new(self.decoders as u64).ok()?,
-            ..LeaseCategories::default()
-        })
-    }
-}
-
-/// Playback direction for read-ahead.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Direction {
-    Forward,
-    Reverse,
-}
-
-/// What playback is about to need.
-#[derive(Clone, Copy, Debug)]
-pub struct ReadAhead {
-    pub direction: Direction,
-    /// Source frames advanced per output frame (1 for real time, 2 for 2×,
-    /// 0.5 for half speed).
-    pub speed: f64,
-    /// Output frames to prepare.
-    pub frames: usize,
-}
-
 pub struct DecodeService {
     pool: FramePool,
     cache: Arc<FrameCache>,
@@ -367,11 +322,6 @@ impl SessionGuard<'_> {
 
     pub fn stats(&self) -> super::session::SessionStats {
         self.session.as_ref().unwrap().stats.clone()
-    }
-
-    /// See [`Session::set_skip_disposable`].
-    pub fn set_skip_disposable(&mut self, on: bool) {
-        self.session.as_mut().unwrap().set_skip_disposable(on);
     }
 
     /// Presented frame `n` when this session's run has already passed it
@@ -556,14 +506,6 @@ impl SessionGuard<'_> {
             .set_keep_before(frames, stride);
     }
 
-    /// Rule 7 selection then decode; `None` before the first frame.
-    pub fn frame_at(&mut self, t: Tick) -> Result<Option<DecodedFrame>> {
-        match self.source.select(t) {
-            Some(n) => self.frame(n).map(Some),
-            None => Ok(None),
-        }
-    }
-
     /// The previous, current, and next presented frames around `n`, for
     /// deinterlacing (random access includes neighboring fields). At the
     /// ends the current frame stands in for the missing neighbor, and
@@ -591,25 +533,6 @@ impl SessionGuard<'_> {
             next: next.unwrap_or_else(|| cur.clone()),
             cur,
         })
-    }
-
-    /// Decodes the read-ahead plan from presented frame `from` into the
-    /// cache. Returns the frames decoded (cache hits excluded).
-    pub fn read_ahead(&mut self, from: usize, plan: ReadAhead) -> Result<usize> {
-        let mut decoded = 0;
-        for n in read_ahead_order(&self.source, from, plan) {
-            let sample = self.source.index.frames[n].sample;
-            let key = FrameKey {
-                source: self.source.id,
-                sample,
-                purpose: self.key.purpose,
-            };
-            if !self.service.cache.contains(&key) {
-                self.frame(n)?;
-                decoded += 1;
-            }
-        }
-        Ok(decoded)
     }
 }
 
@@ -1164,58 +1087,6 @@ impl DecodeService {
             cache,
             pool,
             sessions: self.open_sessions.load(Ordering::Relaxed) as usize,
-        }
-    }
-}
-
-/// Presented frames read-ahead needs from `from`, in the order that decodes
-/// each GOP once: forward in presentation order; reverse GOP by GOP from the
-/// newest, each GOP forward (a reverse step then finds its frame cached).
-pub fn read_ahead_order(source: &MediaSource, from: usize, plan: ReadAhead) -> Vec<usize> {
-    let n = source.pts.len();
-    if n == 0 || plan.frames == 0 {
-        return vec![];
-    }
-    let mut wanted: Vec<usize> = Vec::with_capacity(plan.frames);
-    let t0 = source.time_of(from.min(n - 1));
-    let frame = source.rate().frame_start(1).unwrap_or(1) as f64;
-    for i in 1..=plan.frames {
-        let dt = (i as f64 * plan.speed.abs() * frame).round() as Tick;
-        let t = match plan.direction {
-            Direction::Forward => t0.saturating_add(dt),
-            Direction::Reverse => t0.saturating_sub(dt),
-        };
-        if let Some(k) = source.select(t)
-            && wanted.last() != Some(&k)
-            && k != from
-        {
-            wanted.push(k);
-        }
-        if plan.direction == Direction::Reverse && source.select(t).is_none() {
-            break;
-        }
-    }
-    match plan.direction {
-        Direction::Forward => wanted,
-        Direction::Reverse => {
-            // Group by the sync sample each frame decodes from.
-            let gop_of = |k: usize| source.index.sync_for(source.index.frames[k].sample);
-            let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
-            for k in wanted {
-                let g = gop_of(k);
-                match groups.iter_mut().find(|(s, _)| *s == g) {
-                    Some((_, v)) => v.push(k),
-                    None => groups.push((g, vec![k])),
-                }
-            }
-            groups.sort_by_key(|(g, _)| std::cmp::Reverse(*g));
-            groups
-                .into_iter()
-                .flat_map(|(_, mut v)| {
-                    v.sort_unstable();
-                    v
-                })
-                .collect()
         }
     }
 }

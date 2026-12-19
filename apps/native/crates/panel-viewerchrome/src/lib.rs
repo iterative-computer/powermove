@@ -1,17 +1,14 @@
 //! Viewer chrome MODEL only. No renderer, JS, platform event loop, or UI copy.
 //! Plans are inspectable; only the kernel owns document/state/history writes.
 pub mod geometry;
-pub mod input;
-pub mod inspection;
 pub mod source;
 pub mod state;
 pub mod transport;
 pub mod v4;
 
 pub use geometry::*;
-pub use inspection::*;
 use pm_kernel::{
-    Call, Caller, Command, CompCommand, KernelHandle, Published, QueryMirror, Request,
+    Call, Caller, Command, CompCommand, KernelHandle, Published, Request,
     SelectionCall, Snapshot, WriteBody, model,
     state::{StateOp, StateTransaction, UiState},
 };
@@ -26,7 +23,6 @@ pub enum Error {
     Invalid(&'static str),
     Closed,
     Stale,
-    Query(pm_kernel::QueryError),
     Unsupported(String),
 }
 impl std::fmt::Display for Error {
@@ -113,16 +109,6 @@ impl ViewModel {
             fit_inset,
         }
         .checked()
-    }
-    /// Bounded ID inspection for agents. No row list or per-frame walk over all
-    /// layers: chrome is constant-size even for 60k+ layers.
-    pub fn selection_page(&self, start: usize, limit: usize) -> &[String] {
-        let ids = self.selection.layers();
-        let start = start.min(ids.len());
-        &ids[start..start.saturating_add(limit.min(1024)).min(ids.len())]
-    }
-    pub fn snapshot(&self) -> &Snapshot {
-        &self.snapshot
     }
     pub fn plan(&self, action: Action, caller: Caller) -> Result<Plan, Error> {
         let mut ui = self.ui.clone();
@@ -519,97 +505,6 @@ impl ViewModel {
         };
         self.plan(action, caller)
     }
-    /// Engine query errors remain errors (fonts/models/host unavailable is never
-    /// interpreted as empty canvas). Context-menu picking includes locked layers.
-    pub fn pick(
-        &self,
-        mirror: &mut ViewerQueries,
-        point: Point,
-        context_menu: bool,
-    ) -> Result<Option<String>, Error> {
-        point.checked()?;
-        if mirror.document != self.stamp.document || mirror.mirror.revision() != self.stamp.revision
-        {
-            return Err(Error::Stale);
-        }
-        mirror
-            .mirror
-            .queries()
-            .pick(
-                self.composition.as_deref(),
-                point.x,
-                point.y,
-                self.transport.time,
-                &pm_kernel::PickOptions {
-                    include_locked: context_menu,
-                    focus_group: self
-                        .ui
-                        .timeline
-                        .get("nativeModel")
-                        .and_then(|v| v.get("focusedGroup"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned),
-                },
-            )
-            .map(|hit| hit.layer_id)
-            .map_err(Error::Query)
-    }
-    /// Resolve raw engine hit IDs with tag group-entry semantics. Cmd/Ctrl is
-    /// deep selection; double-click descends one selected group at a time.
-    pub fn pick_target(
-        &self,
-        hit: Option<&str>,
-        deep: bool,
-        drill: bool,
-    ) -> Result<Option<String>, Error> {
-        let Some(id) = hit else {
-            return Ok(None);
-        };
-        let root = self.snapshot.root().ok_or(Error::Invalid("project"))?;
-        let comp = model::comp_node(root, self.composition.as_deref())
-            .ok_or(Error::Invalid("composition"))?;
-        let loc = model::find_layer(root, id).ok_or(Error::Invalid("layer id"))?;
-        if loc.comp_id != self.composition {
-            return Err(Error::Invalid("layer composition"));
-        }
-        let layer = model::layer_at(root, &loc).ok_or(Error::Invalid("layer id"))?;
-        let id_of = |node: &Node| match node.get("id").map(Node::kind) {
-            Some(NodeKind::String(s)) => s.as_str().map(str::to_owned),
-            _ => None,
-        };
-        let mut chain: Vec<_> = model::group_ancestors(comp, layer)
-            .into_iter()
-            .rev()
-            .filter_map(id_of)
-            .collect();
-        if drill {
-            chain.push(id.into());
-            let index = chain.iter().rposition(|id| self.selection.contains(id));
-            return Ok(index.and_then(|index| chain.get(index + 1)).cloned());
-        }
-        if deep {
-            return Ok(Some(id.into()));
-        }
-        let mut entered = std::collections::HashSet::new();
-        for selected in self.selection.layers() {
-            if let Some(loc) = model::find_layer(root, selected)
-                && let Some(layer) = model::layer_at(root, &loc)
-            {
-                entered.extend(
-                    model::group_ancestors(comp, layer)
-                        .into_iter()
-                        .filter_map(id_of),
-                );
-            }
-        }
-        Ok(Some(
-            chain
-                .into_iter()
-                .find(|group| !entered.contains(group))
-                .unwrap_or_else(|| id.into()),
-        ))
-    }
     pub fn context_menu(&self, layer: Option<String>) -> Result<Plan, Error> {
         if let Some(id) = &layer {
             let valid = model::layer_ids(
@@ -624,23 +519,6 @@ impl ViewModel {
             layer,
             time: self.transport.time,
         }))
-    }
-}
-/// A query mirror bound to a document lifetime, not merely a numeric revision.
-pub struct ViewerQueries {
-    document: u64,
-    mirror: QueryMirror,
-}
-impl ViewerQueries {
-    pub fn new(published: &Published) -> Self {
-        Self {
-            document: published.snapshot.doc_id,
-            mirror: QueryMirror::new(published),
-        }
-    }
-    pub fn sync(&mut self, published: &Published) {
-        self.document = published.snapshot.doc_id;
-        self.mirror.sync(published);
     }
 }
 fn node_number(node: &Node) -> Result<f64, Error> {
@@ -727,28 +605,6 @@ pub enum NavigationMode {
     Orbit,
     Pan,
     Dolly,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SceneState {
-    pub transform: TransformMode,
-    pub axes: AxisSpace,
-    pub view: SceneView,
-    pub navigation: NavigationMode,
-}
-impl SceneState {
-    /// GizmoToolbar.svelte:20–24. Framing is an action, not a navigation mode.
-    pub fn apply(&mut self, command: &SceneCommand) {
-        match *command {
-            SceneCommand::Transform(mode) => {
-                self.navigation = NavigationMode::Select;
-                self.transform = mode;
-            }
-            SceneCommand::Axes(space) => self.axes = space,
-            SceneCommand::View(view) => self.view = view,
-            SceneCommand::Navigate(mode) => self.navigation = mode,
-            SceneCommand::FrameSelection | SceneCommand::FrameAll => {}
-        }
-    }
 }
 #[derive(Clone, Debug)]
 pub struct Plan {

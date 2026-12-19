@@ -250,13 +250,6 @@ pub fn div(a: &JsValue, b: &JsValue) -> f64 {
     a.to_number() / b.to_number()
 }
 
-/// `a % b` on numbers: the remainder of truncating division, with the sign
-/// of the dividend (`-7 % 3` is `-1`, `-6 % 3` is `-0`). Rust's `%` on `f64`
-/// is C's `fmod`, which is exactly ECMAScript's `Number::remainder`.
-pub fn rem(a: f64, b: f64) -> f64 {
-    a % b
-}
-
 /// `a === b`.
 pub fn strict_eq(a: &JsValue, b: &JsValue) -> bool {
     match (a, b) {
@@ -265,22 +258,6 @@ pub fn strict_eq(a: &JsValue, b: &JsValue) -> bool {
         (JsValue::Number(x), JsValue::Number(y)) => x == y,
         (JsValue::String(x), JsValue::String(y)) => x == y,
         _ => false,
-    }
-}
-
-/// `a == b` (IsLooselyEqual, ECMA-262 §7.2.14).
-pub fn loose_eq(a: &JsValue, b: &JsValue) -> bool {
-    use JsValue::*;
-    match (a, b) {
-        (Undefined | Null, Undefined | Null) => true,
-        (Undefined | Null, _) | (_, Undefined | Null) => false,
-        (Object(_), Object(_)) => false,
-        (Number(_), String(_)) | (String(_), Number(_)) => a.to_number() == b.to_number(),
-        (Bool(x), _) => loose_eq(&Number(f64::from(u8::from(*x))), b),
-        (_, Bool(y)) => loose_eq(a, &Number(f64::from(u8::from(*y)))),
-        (Object(_), _) => loose_eq(&a.to_primitive(), b),
-        (_, Object(_)) => loose_eq(a, &b.to_primitive()),
-        _ => strict_eq(a, b),
     }
 }
 
@@ -302,11 +279,6 @@ fn is_less_than(a: &JsValue, b: &JsValue) -> Option<bool> {
 /// `a < b`.
 pub fn less_than(a: &JsValue, b: &JsValue) -> bool {
     is_less_than(a, b) == Some(true)
-}
-
-/// `a > b`.
-pub fn greater_than(a: &JsValue, b: &JsValue) -> bool {
-    is_less_than(b, a) == Some(true)
 }
 
 /// `a <= b`.
@@ -335,11 +307,6 @@ pub fn math_round(x: f64) -> f64 {
     let floor = x.floor();
     // Exact: x and floor(x) are within one unit of each other.
     if x - floor >= 0.5 { floor + 1.0 } else { floor }
-}
-
-/// `Number.isFinite(x)` on a value (no coercion).
-pub fn number_is_finite(v: &JsValue) -> bool {
-    v.is_finite_number()
 }
 
 /// `parseInt(string, radix)` for radix 2 to 36 (other radices answer NaN;

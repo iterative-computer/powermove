@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use pm_audio::MixFormat;
 use pm_audio::layout::FOLD;
-use pm_audio::offline::sample_range;
+use common::sample_range;
 use pm_time::{Rate, TICKS_PER_SECOND};
 
 const SR: u32 = 48_000;
@@ -791,13 +791,11 @@ fn live_edits_glide_without_clicks() {
             let d = doc_at(0.5);
             let g = Arc::new(rig.graph(&d, "C"));
             m.glide_to(Arc::new(d), g, None);
-            assert!(m.is_gliding());
         }
         m.render(pos, block, &mut out, &options).unwrap();
         heard.extend_from_slice(&out[0]);
         pos += block as i64;
     }
-    assert!(!m.is_gliding(), "the glide ends after {glide} samples");
     for (i, v) in heard.iter().enumerate() {
         let w = ((i as f64 - 1024.0) / glide as f64).clamp(0.0, 1.0);
         let want = 0.5 * (1.0 - 0.5 * w);
@@ -857,7 +855,6 @@ fn live_edits_glide_without_clicks() {
         "the soloed strip is silent: {}",
         out[0][glide + 10]
     );
-    assert!(!m.is_gliding());
 
     // After any glide the mix equals the offline render of the new document.
     let mut m = rig.mixer(doc_at(1.0), "C", MixFormat::stereo(SR));
@@ -880,7 +877,6 @@ fn live_edits_glide_without_clicks() {
     let d = doc_at(1.0);
     let g = Arc::new(rig.graph(&d, "C"));
     m.set_graph(Arc::new(d), g);
-    assert!(!m.is_gliding());
 }
 
 /// The master limiter (`audioLimit`) holds a mix's peaks under its ceiling

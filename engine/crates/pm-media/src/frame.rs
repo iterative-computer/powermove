@@ -268,10 +268,6 @@ impl CvBuffer {
             self.hold = Some(pool.hold_external(bytes));
         }
     }
-
-    pub fn is_tracked(&self) -> bool {
-        self.hold.is_some()
-    }
 }
 
 impl std::ops::Deref for CvBuffer {

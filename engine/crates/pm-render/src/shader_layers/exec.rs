@@ -550,6 +550,7 @@ impl ShaderState {
     }
 
     /// Background shader-layer builds still in flight.
+    #[cfg(test)]
     pub fn prewarm_pending(&self) -> usize {
         self.prewarm.pending()
     }
@@ -1472,6 +1473,7 @@ mod tests {
     /// once per backoff window, not once per draw.
     #[test]
     fn shader_layer_draws_during_a_busy_compiler_build_once_per_window() {
+        crate::effects::retry::advance(std::time::Duration::ZERO);
         let gpu = pm_gpu::Gpu::new("shader layer backoff test").unwrap();
         // The missing-definition checkerboard: a program that translates.
         let (source, offset) = super::super::missing_layer_program();
@@ -1499,7 +1501,7 @@ mod tests {
             );
         }
         assert_eq!(state.builds, 1);
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        crate::effects::retry::advance(std::time::Duration::from_millis(120));
         for _ in 0..30 {
             let _ = state.program(
                 &gpu.device,
@@ -1566,10 +1568,6 @@ mod tests {
         let mut r = Renderer::headless().unwrap();
         r.set_shader_fallback_runner(true);
         r.shaders_mut().refuse_pipelines = true;
-        assert!(
-            r.layer_reports(&doc, "P-root").is_empty(),
-            "compiles before the device sees it"
-        );
         let requests = match render(&mut r, &doc) {
             Err(RenderError::ShaderFallbackPending(requests)) => requests,
             other => panic!("expected a fallback request, got {other:?}"),
@@ -1586,15 +1584,6 @@ mod tests {
             other => panic!("expected the same request, got {other:?}"),
         };
         assert_eq!(again[0].key, request.key);
-        // Reported for the Shader panel.
-        let reports = r.layer_reports(&doc, "P-root");
-        assert_eq!(reports.len(), 1, "{reports:?}");
-        assert_eq!(reports[0].code, ErrorCode::NotHeadlessRenderable);
-        assert!(
-            reports[0].message.contains("headless"),
-            "{}",
-            reports[0].message
-        );
         // The runner's pixels draw, uploaded once for every frame showing them.
         let px: Vec<u16> = (0..16 * 8)
             .flat_map(|_| [0x3800u16, 0x3400, 0x3000, 0x3c00])

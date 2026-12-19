@@ -376,20 +376,6 @@ impl QueryContext {
             .unwrap_or_default()
     }
 
-    /// Several channels of one layer at composition time `t` (seconds).
-    pub fn values(
-        &mut self,
-        comp_id: Option<&str>,
-        layer_id: &str,
-        channels: &[&str],
-        t: f64,
-    ) -> Vec<Result<Value, QueryError>> {
-        channels
-            .iter()
-            .map(|c| self.evaluate(comp_id, layer_id, c, t))
-            .collect()
-    }
-
     fn resolve(
         &mut self,
         comp_id: Option<&str>,

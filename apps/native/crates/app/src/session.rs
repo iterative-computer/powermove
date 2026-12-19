@@ -1852,7 +1852,7 @@ impl Controller {
             settling_open: 0,
             rows: Default::default(),
             saving_note: false,
-            output_mode: crate::viewer2::OutputMode::from_env(),
+            output_mode: Default::default(),
             media_mode: Default::default(),
             quality: Default::default(),
             focus_group: None,
@@ -2610,7 +2610,7 @@ impl Controller {
             && self.shape_variant != variant
         {
             self.shape_variant = variant.to_owned();
-            self.host.borrow().select_shape(&self.shape_variant);
+            self.host.borrow().set_shape_variant(&self.shape_variant);
         }
         // An Undo or a save waits for an agent's edit still applying (PM-718).
         let was_waiting = self.published.as_ref().is_some_and(|q| q.history.waiting);
@@ -5436,7 +5436,7 @@ impl Controller {
             } else if cmd.token.is_some() && self.tool == "toolShape" {
                 self.shape_variant = variants[(at + 1) % variants.len()].into();
             }
-            self.host.borrow().select_shape(&self.shape_variant);
+            self.host.borrow().set_shape_variant(&self.shape_variant);
         }
         if cmd.name.starts_with("tool") && cmd.name.len() > 4 {
             if self.tool != cmd.name {
@@ -5747,27 +5747,8 @@ impl Controller {
                 return crate::gizmo::text::edit_selected_text_after(gizmos, window, cx);
             }
             // The viewer's View-menu actions, for the palette and for keys.
-            "viewer.safeAreas"
-            | "viewer.guides"
-            | "viewer.showRGB"
-            | "viewer.showRed"
-            | "viewer.showGreen"
-            | "viewer.showBlue"
-            | "viewer.showAlpha"
-            | "viewer.showAlphaOverlay"
-            | "viewer.showRangeOverlay"
-            | "viewer.rulers"
-            | "viewer.grid"
-            | "viewer.snapping"
-            | "viewer.lockGuides"
-            | "viewer.clearGuides"
-            | "viewer.popout"
-            | "viewer.toggleProxies"
-            | "viewer.renderSelection"
-            | "viewer.keepRendered"
-            | "viewer.deleteRendered"
-            | "viewer.applyLut" => {
-                let Some(action) = crate::viewer2::command_action(&cmd.name) else {
+            name if crate::viewer2::command_action(name).is_some() => {
+                let Some(action) = crate::viewer2::command_action(name) else {
                     return false;
                 };
                 if self.viewer.is_none() {
@@ -5950,10 +5931,7 @@ impl Controller {
                 self.replace_project(crate::entry::Pending::Library(id), cx);
             }
             // Rename Project… is the Name row of Settings › Project.
-            "renameProject" => {
-                self.builtins.settings_page = Some("project".into());
-                self.show_builtin("settings", window, cx);
-            }
+            "renameProject" => self.open_settings("project", window, cx),
             "revealProject" => match self.path.clone() {
                 Some(path) => crate::platform::reveal(&path),
                 None => {
@@ -6383,35 +6361,27 @@ impl Controller {
                 };
                 self.run_layer_plan(plan, cx);
             }
-            // First run's Bring My Workspace (v1's onboarding handoff): it
-            // needs a project, so with none open a blank one comes first.
-            "firstRunWorkspace" => {
-                if self.session.is_some() {
-                    self.bring_workspace(window, cx);
-                } else if let Some(library) = self.library(cx) {
-                    self.workspace_after_open = true;
-                    library.update(cx, |v, cx| {
-                        let _ = v.controller.refresh();
-                        let _ = v.controller.begin_new(
-                            String::new(),
-                            None,
-                            &crate::project_library::default_format(),
-                        );
-                        let _ = v.controller.create();
-                        v.pump(cx);
-                    });
-                }
-            }
-            // First run's editor mash: the Agent panel needs a project, so
-            // with none open a blank one comes first.
-            "firstRunInterfaceMash" => {
-                let Some(mash) = cmd.args.first().filter(|m| m.is_object()).cloned() else {
-                    return false;
+            // First run's Bring My Workspace / editor mash (onboarding handoffs):
+            // both need a project, so with none open a blank one comes first.
+            "firstRunWorkspace" | "firstRunInterfaceMash" => {
+                let mash = if cmd.name == "firstRunInterfaceMash" {
+                    let Some(m) = cmd.args.first().filter(|m| m.is_object()).cloned() else {
+                        return false;
+                    };
+                    Some(m)
+                } else {
+                    None
                 };
                 if self.session.is_some() {
-                    self.send_interface_mash(mash, window, cx);
+                    match mash {
+                        Some(m) => self.send_interface_mash(m, window, cx),
+                        None => self.bring_workspace(window, cx),
+                    }
                 } else if let Some(library) = self.library(cx) {
-                    self.mash_after_open = Some(mash);
+                    match mash {
+                        Some(m) => self.mash_after_open = Some(m),
+                        None => self.workspace_after_open = true,
+                    }
                     library.update(cx, |v, cx| {
                         let _ = v.controller.refresh();
                         let _ = v.controller.begin_new(
@@ -6424,27 +6394,15 @@ impl Controller {
                     });
                 }
             }
-            // Settings › Account (the billing return link, Aero's Subscribe).
-            "accountSettings" => {
-                self.builtins.settings_page = Some("account".into());
-                self.show_builtin("settings", window, cx);
-            }
-            // Settings › Transcription (Cloud | Local).
-            "transcriptionSettings" => {
-                self.builtins.settings_page = Some("transcription".into());
-                self.show_builtin("settings", window, cx);
-            }
-            // Edit ▸ Keyboard Shortcuts… (After Effects' place for it).
-            "keyboardShortcuts" => {
-                self.builtins.settings_page = Some("shortcuts".into());
-                self.show_builtin("settings", window, cx);
-            }
+            // Settings › Account / Transcription / Shortcuts / Project.
+            "accountSettings" => self.open_settings("account", window, cx),
+            "transcriptionSettings" => self.open_settings("transcription", window, cx),
+            "keyboardShortcuts" => self.open_settings("shortcuts", window, cx),
             "projectSettings" => {
                 if self.published.is_none() {
                     return false;
                 }
-                self.builtins.settings_page = Some("project".into());
-                self.show_builtin("settings", window, cx);
+                self.open_settings("project", window, cx);
             }
             "actualSize" => self.step_zoom(1., Some(1.), window, cx),
             "viewer.zoom200" => self.step_zoom(1., Some(2.), window, cx),
@@ -7509,7 +7467,7 @@ impl Controller {
             && self.shape_variant != defaults.shape.variant
         {
             self.shape_variant = defaults.shape.variant.clone();
-            self.host.borrow().select_shape(&self.shape_variant);
+            self.host.borrow().set_shape_variant(&self.shape_variant);
         }
         let kernel = self.kernel.clone();
         let tool = self.tool.clone();

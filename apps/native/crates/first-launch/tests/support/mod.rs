@@ -134,10 +134,11 @@ pub fn profile(root: &Path) -> Config {
     fs::create_dir_all(source.join("store")).unwrap();
     media_db(&source, false);
     let fp = |number| {
-        pm_native_migrate::migration::sampled_fingerprint(&source.join(format!(
+        let path = source.join(format!(
             "IndexedDB/app_powermove_0.indexeddb.blob/1/00/{number:x}"
-        )))
-        .unwrap()
+        ));
+        let size = fs::metadata(&path).unwrap().len();
+        pm_kernel::media_archive::sampled_fingerprint(&path, size).unwrap()
     };
     let original = json!({"id":"clip","storageKey":"media:original","fingerprint":fp(2),"revision":"synthetic-revision","kind":"video"});
     let proxy = json!({"id":"proxy","storageKey":"media:proxy","fingerprint":fp(2),"playbackProxy":true,"playbackProxyVersion":2,"revision":"synthetic-revision","kind":"video"});

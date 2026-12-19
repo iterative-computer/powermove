@@ -15,7 +15,7 @@ use pm_model::{JsString, Node, NodeKind};
 use crate::address;
 use crate::comp::Comp;
 use crate::easing::SpringTables;
-use crate::js_sem::{JsResult, JsValue};
+use crate::js_sem::JsValue;
 use crate::keyframes;
 use crate::motion_path::PathTiming;
 use crate::node::{self, Got};
@@ -54,13 +54,6 @@ impl ExprDeps {
         params: true,
         index: true,
         document: true,
-    };
-    pub const NONE: ExprDeps = ExprDeps {
-        layer: false,
-        comp: false,
-        params: false,
-        index: false,
-        document: false,
     };
 }
 
@@ -141,30 +134,6 @@ pub struct ExprContext<'a> {
     /// The layer's index in the composition when [`CompiledExpression::needs_idx`],
     /// otherwise 0.
     pub idx: f64,
-}
-
-impl ExprContext<'_> {
-    /// `param(name)`: `comp.params && comp.params[name]`, then its `value`,
-    /// or 0 when there is no such parameter.
-    pub fn param(&self, name: &JsString) -> JsResult<JsValue> {
-        let params = self.comp.get(b"params");
-        if !params.truthy() {
-            return Ok(JsValue::Number(0.0));
-        }
-        // `params` is a member, so a node; `params[name]` may be computed
-        // (a string's character or `length`), whose `value` is undefined.
-        let p = match params {
-            Got::Node(n) => node::get(n, name.as_bytes()),
-            _ => Got::Undefined,
-        };
-        if !p.truthy() {
-            return Ok(JsValue::Number(0.0));
-        }
-        Ok(match p {
-            Got::Node(n) => node::get(n, b"value").to_js(),
-            _ => JsValue::Undefined,
-        })
-    }
 }
 
 impl<'a> ExprContext<'a> {

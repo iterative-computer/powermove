@@ -2053,14 +2053,14 @@ mod tests {
                     for precision in [Precision::Float16, Precision::Float32] {
                         let what = format!("{what} {kind:?} ×{scale} {precision:?}");
                         r.set_effect_scissor(false);
-                        let scope = pm_perf::Scope::begin();
+                        let before = pm_perf::snapshot();
                         let whole = render(&mut r, &doc, kind, scale, precision);
-                        let off = scope.finish().get(pm_perf::Counter::EffectScissorHits);
+                        let off = pm_perf::snapshot().since(&before).get(pm_perf::Counter::EffectScissorHits);
                         assert_eq!(off, 0, "{what}: scissored with the scissor off");
                         r.set_effect_scissor(true);
-                        let scope = pm_perf::Scope::begin();
+                        let before = pm_perf::snapshot();
                         let kept = render(&mut r, &doc, kind, scale, precision);
-                        let hits = scope.finish().get(pm_perf::Counter::EffectScissorHits);
+                        let hits = pm_perf::snapshot().since(&before).get(pm_perf::Counter::EffectScissorHits);
                         assert_eq!(whole.len(), kept.len(), "{what}");
                         if let Some(i) = whole.iter().zip(&kept).position(|(a, b)| a != b) {
                             panic!(

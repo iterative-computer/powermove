@@ -89,6 +89,7 @@ fn box_gaussian(sigma: f64) -> (i32, Vec<f32>) {
 }
 
 /// Lagrange weights of the nodes at −2 … 3 for `t` in [0, 1).
+#[cfg(test)]
 fn lagrange6(t: f64) -> [f64; 6] {
     let (a, b, d, e, f) = (t + 2.0, t + 1.0, t - 1.0, t - 2.0, t - 3.0);
     [
@@ -140,7 +141,6 @@ impl Kernel {
         })
     }
 
-    /// The identity.
     pub fn identity() -> Kernel {
         Kernel {
             step: 1,
@@ -181,6 +181,7 @@ impl Kernel {
 
     /// The CPU model of the GPU passes: `src` (`channels` values per pixel
     /// over `rect`, transparent outside) blurred, over `out`.
+    #[cfg(test)]
     pub fn blur_cpu(
         &self,
         src: &[f32],

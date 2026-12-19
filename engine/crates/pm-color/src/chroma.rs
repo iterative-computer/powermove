@@ -25,7 +25,7 @@
 //! The functions here are the CPU reference; `pm-render`'s source pass
 //! evaluates the same weights in WGSL and its tests compare the two.
 
-use pm_protocol::color::{AlphaMode, ChromaSiting, ColorDescription, Subsampling};
+use pm_protocol::color::ChromaSiting;
 
 /// Chroma subsampling factors (luma pixels per chroma sample) from the
 /// log2 factors a decoded frame reports.
@@ -40,14 +40,6 @@ impl Factors {
         Factors {
             x: 1 << log2_w,
             y: 1 << log2_h,
-        }
-    }
-
-    pub fn of(subsampling: Subsampling) -> Factors {
-        match subsampling {
-            Subsampling::S444 => Factors { x: 1, y: 1 },
-            Subsampling::S422 => Factors { x: 2, y: 1 },
-            Subsampling::S420 => Factors { x: 2, y: 2 },
         }
     }
 
@@ -205,58 +197,6 @@ pub const TENT_COSITED: [(i64, f64); 3] = [(-1, 0.25), (0, 0.5), (1, 0.25)];
 /// and `2y + 1` (4:2:0 siting types 0 and 1): rows `2y − 1` to `2y + 2`.
 pub const TENT_CENTERED: [(i64, f64); 4] = [(-1, 0.125), (0, 0.375), (1, 0.375), (2, 0.125)];
 
-/// Decimates by the exact inverse of [`upsample`] (untouched footage's
-/// chroma; deliveries of rendered frames use the tent kernels above) a
-/// luma-resolution channel to chroma resolution for an output
-/// with `siting` (encoder input): point sampling at co-sited positions;
-/// where a 2× output sample is centered between two rows or columns, the
-/// declared inverse-linear filter ([`VERTICAL_420`]); other factors average
-/// the two neighbours.
-pub fn downsample(
-    full: &[f32],
-    width: u32,
-    height: u32,
-    factors: Factors,
-    siting: ChromaSiting,
-) -> Vec<f32> {
-    let (cw, ch) = factors.chroma_size(width, height);
-    let (ox, oy) = sample_origin(siting, factors);
-    let axis = |c: u32, origin: f64, factor: u32, size: u32| -> Vec<(u32, f64)> {
-        if factor == 1 {
-            return vec![(c, 1.0)];
-        }
-        let p = f64::from(c * factor) + origin;
-        let lo = p.floor();
-        let clamp = |v: f64| (v as i64).clamp(0, i64::from(size) - 1) as u32;
-        if p == lo {
-            vec![(clamp(lo), 1.0)]
-        } else if factor == 2 && p - lo == 0.5 {
-            VERTICAL_420
-                .iter()
-                .map(|&(k, w)| (clamp(lo + k as f64), w))
-                .collect()
-        } else {
-            let t = p - lo;
-            vec![(clamp(lo), 1.0 - t), (clamp(lo + 1.0), t)]
-        }
-    };
-    let mut out = Vec::with_capacity((cw * ch) as usize);
-    for cy in 0..ch {
-        let ty = axis(cy, oy, factors.y, height);
-        for cx in 0..cw {
-            let tx = axis(cx, ox, factors.x, width);
-            let mut acc = 0.0f64;
-            for &(y, wy) in &ty {
-                for &(x, wx) in &tx {
-                    acc += wx * wy * f64::from(full[(y * width + x) as usize]);
-                }
-            }
-            out.push(acc as f32);
-        }
-    }
-    out
-}
-
 /// The composition-level facts pass-through needs (section 9, "Pass-through").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameFacts {
@@ -270,35 +210,9 @@ pub struct FrameFacts {
     pub effect_free: bool,
 }
 
-/// Whether the engine copies a source's Y′CbCr planes into the output
-/// unchanged: a single opaque, untransformed, effect-free source whose
-/// format, range, and subsampling match the output.
-pub fn pass_through(
-    source: &ColorDescription,
-    output: &ColorDescription,
-    facts: FrameFacts,
-) -> bool {
-    let opaque = matches!(source.alpha, AlphaMode::Opaque);
-    let output_opaque = matches!(output.alpha, AlphaMode::Opaque);
-    let sited = source.subsampling == Subsampling::S444 || source.siting == output.siting;
-    facts.single_source
-        && facts.untransformed
-        && facts.effect_free
-        && opaque
-        && output_opaque
-        && source.primaries == output.primaries
-        && source.transfer == output.transfer
-        && source.matrix == output.matrix
-        && source.range == output.range
-        && source.subsampling == output.subsampling
-        && source.bit_depth == output.bit_depth
-        && sited
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_protocol::color::{MatrixCoefficients, Primaries, Range, Transfer};
 
     fn ramp(w: u32, h: u32) -> Vec<f32> {
         (0..w * h)
@@ -308,14 +222,14 @@ mod tests {
 
     #[test]
     fn origins_follow_h273() {
-        let f420 = Factors::of(Subsampling::S420);
+        let f420 = Factors { x: 2, y: 2 };
         assert_eq!(sample_origin(ChromaSiting::Left, f420), (0.0, 0.5));
         assert_eq!(sample_origin(ChromaSiting::Center, f420), (0.5, 0.5));
         assert_eq!(sample_origin(ChromaSiting::TopLeft, f420), (0.0, 0.0));
         assert_eq!(sample_origin(ChromaSiting::Top, f420), (0.5, 0.0));
         assert_eq!(sample_origin(ChromaSiting::BottomLeft, f420), (0.0, 1.0));
         assert_eq!(sample_origin(ChromaSiting::Bottom, f420), (0.5, 1.0));
-        let f422 = Factors::of(Subsampling::S422);
+        let f422 = Factors { x: 2, y: 1 };
         assert_eq!(sample_origin(ChromaSiting::Left, f422), (0.0, 0.0));
         let f411 = Factors::from_log2(2, 0);
         assert_eq!(sample_origin(ChromaSiting::Center, f411), (1.5, 0.0));
@@ -330,7 +244,7 @@ mod tests {
             height: ch,
             samples: &samples,
         };
-        let f = Factors::of(Subsampling::S422);
+        let f = Factors { x: 2, y: 1 };
         let up = upsample(&plane, 2 * cw, ch, f, ChromaSiting::Left);
         for y in 0..ch {
             for i in 0..cw {
@@ -349,9 +263,6 @@ mod tests {
                 assert!((v - want).abs() < 1e-6);
             }
         }
-        // Point decimation at the co-sited columns recovers the plane.
-        let down = downsample(&up, 2 * cw, ch, f, ChromaSiting::Left);
-        assert_eq!(down, samples);
     }
 
     #[test]
@@ -363,7 +274,7 @@ mod tests {
             height: ch,
             samples: &samples,
         };
-        let f = Factors::of(Subsampling::S420);
+        let f = Factors { x: 2, y: 2 };
         let up = upsample(&plane, 2 * cw, 2 * ch, f, ChromaSiting::TopLeft);
         for j in 0..ch {
             for i in 0..cw {
@@ -373,28 +284,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn declared_420_filter_inverts_linear_upsampling() {
-        // Left siting (type 0): co-sited horizontally, centered vertically.
-        let (cw, ch) = (5u32, 6u32);
-        let samples: Vec<f32> = (0..cw * ch)
-            .map(|i| ((i * 37 % 101) as f32) / 101.0 - 0.2)
-            .collect();
-        let plane = Plane {
-            width: cw,
-            height: ch,
-            samples: &samples,
-        };
-        let f = Factors { x: 2, y: 2 };
-        let full = upsample(&plane, cw * 2, ch * 2, f, ChromaSiting::Left);
-        let back = downsample(&full, cw * 2, ch * 2, f, ChromaSiting::Left);
-        for (a, b) in back.iter().zip(&samples) {
-            assert!((a - b).abs() < 1e-6, "{a} against {b}");
-        }
-        let weights: f64 = VERTICAL_420.iter().map(|t| t.1).sum();
-        assert_eq!(weights, 1.0);
     }
 
     #[test]
@@ -419,8 +308,11 @@ mod tests {
             ChromaSiting::TopLeft,
             ChromaSiting::Bottom,
         ] {
-            for s in [Subsampling::S420, Subsampling::S422, Subsampling::S444] {
-                let f = Factors::of(s);
+            for f in [
+                Factors { x: 2, y: 2 },
+                Factors { x: 2, y: 1 },
+                Factors { x: 1, y: 1 },
+            ] {
                 let (w, h) = (13, 9);
                 let (cw, ch) = f.chroma_size(w, h);
                 let samples = vec![0.3125f32; (cw * ch) as usize];
@@ -446,57 +338,5 @@ mod tests {
             assert!((w.iter().sum::<f64>() - 1.0).abs() < 1e-15);
         }
         assert_eq!(catmull_rom_weights(0.0), [0.0, 1.0, 0.0, 0.0]);
-    }
-
-    #[test]
-    fn pass_through_needs_matching_formats_and_a_plain_frame() {
-        let source = ColorDescription {
-            primaries: Primaries::Bt709,
-            transfer: Transfer::DisplayE,
-            matrix: MatrixCoefficients::Bt709,
-            range: Range::Limited,
-            subsampling: Subsampling::S422,
-            siting: ChromaSiting::Left,
-            alpha: AlphaMode::Opaque,
-            bit_depth: 10,
-        };
-        let facts = FrameFacts {
-            single_source: true,
-            untransformed: true,
-            effect_free: true,
-        };
-        assert!(pass_through(&source, &source, facts));
-        assert!(!pass_through(
-            &source,
-            &ColorDescription {
-                range: Range::Full,
-                ..source
-            },
-            facts
-        ));
-        assert!(!pass_through(
-            &source,
-            &ColorDescription {
-                subsampling: Subsampling::S420,
-                ..source
-            },
-            facts
-        ));
-        assert!(!pass_through(
-            &ColorDescription {
-                alpha: AlphaMode::Straight,
-                ..source
-            },
-            &source,
-            facts
-        ));
-        assert!(!pass_through(
-            &source,
-            &source,
-            FrameFacts {
-                untransformed: false,
-                ..facts
-            }
-        ));
     }
 }

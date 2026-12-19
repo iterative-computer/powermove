@@ -7,7 +7,7 @@ import {
   type ListenerFlags,
   type SurfaceEvent,
 } from "powermove-v4";
-import { nativeWire } from "./native-wire";
+import { replay } from "./native-wire";
 
 export interface SnapshotNode {
   id: number;
@@ -24,7 +24,7 @@ interface WireResult {
   accepted: boolean;
   revision: number;
   nodes: Record<string, WireNode>;
-  diagnostics?: unknown[];
+  wireDiagnostics?: unknown[];
   error?: unknown;
 }
 
@@ -64,21 +64,7 @@ export class Evaluation {
     );
   }
   replay(commits: Commit[], allowWebview = true): WireResult[] {
-    const child = Bun.spawnSync([this.wire ?? nativeWire().surface], {
-      stdin: new TextEncoder().encode(
-        commits.map((commit) => JSON.stringify(commit)).join("\n") + "\n",
-      ),
-      env: { ...process.env, PM_SURFACE_WEBVIEW: allowWebview ? "1" : "0" },
-    });
-    deepStrictEqual(child.exitCode, 0, new TextDecoder().decode(child.stderr));
-    const rows = new TextDecoder()
-      .decode(child.stdout)
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as WireResult);
-    deepStrictEqual(rows.length, commits.length, "one response per batch");
-    return rows;
+    return replay(commits, { program: this.wire, webview: allowWebview });
   }
   async render(view: ComponentChild) {
     const start = performance.now();

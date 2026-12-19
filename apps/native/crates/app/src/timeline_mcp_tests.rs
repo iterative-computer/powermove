@@ -100,7 +100,6 @@ fn call(tools: &mut crate::mcp::Connection, name: &str, args: Value) -> Value {
 }
 
 // The normal Rust test executable uses libtest's main and cannot serve
-// --engine-job. Lane runs supply a separate headless worker.
 fn render_frame(tools: &mut crate::mcp::Connection, args: Value) {
     if std::env::var_os("PM_TIMELINE_ENGINE_WORKER").is_some() {
         call(tools, "render_frames", args);

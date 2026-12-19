@@ -254,9 +254,6 @@ fn u8s(input: &EncoderInput, k: usize) -> &[u8] {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Bit depth
-// ---------------------------------------------------------------------------
 
 #[test]
 fn bit_depth_bar_ramps_through_prores_422_hq_and_16_bit_png() {
@@ -454,9 +451,6 @@ fn bit_depth_bar_ramps_through_prores_422_hq_and_16_bit_png() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// Alpha
-// ---------------------------------------------------------------------------
 
 /// The straight color of the alpha source at row `y`.
 fn alpha_color(y: u32, h: u32) -> [f64; 3] {
@@ -521,7 +515,7 @@ fn alpha_bar_prores_4444_exact_straight_and_premultiplied() {
                 } else {
                     rgb
                 };
-                let want = pm_export::convert::rgb_to_ycbcr(rgb);
+                let want = pm_color::ycbcr::Matrix::BT709.rgb_to_ycbcr(rgb);
                 let got = [
                     (p[i + 1] as f64 - 4096.0) / 56064.0,
                     (p[i + 2] as f64 - 32768.0) / 57344.0,
@@ -692,9 +686,6 @@ fn alpha_bar_hevc_alpha_psnr_matches_avfoundations_preset() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// SDR color
-// ---------------------------------------------------------------------------
 
 /// The chart: ColorChecker (sRGB D65 values), a grey scale, primaries and
 /// secondaries.
@@ -986,7 +977,7 @@ fn sdr_color_bar_chart_through_h264_hevc10_and_prores() {
             let (col, row) = (i as u32 % COLS, i as u32 / COLS);
             let (cx, cy) = (col * pw + pw / 2 - block / 2, row * ph + ph / 2 - block / 2);
             let want_rgb = c.map(|v| v as f64 / 255.0);
-            let want = pm_export::convert::rgb_to_ycbcr(want_rgb);
+            let want = pm_color::ycbcr::Matrix::BT709.rgb_to_ycbcr(want_rgb);
             let want_codes = [
                 (16.0 + 219.0 * want[0]) * scale,
                 (128.0 + 224.0 * want[1]) * scale,
@@ -1031,11 +1022,11 @@ fn sdr_color_bar_chart_through_h264_hevc10_and_prores() {
             ));
             // A perfect codec at this depth: the analytic codes, rounded, back to RGB.
             let q = want_codes.map(|v| v.round());
-            let back = pm_export::convert::ycbcr_to_rgb(
+            let back = pm_color::ycbcr::Matrix::BT709.ycbcr_to_rgb([
                 (q[0] / scale - 16.0) / 219.0,
                 (q[1] / scale - 128.0) / 224.0,
                 (q[2] / scale - 128.0) / 224.0,
-            );
+            ]);
             de_ideal.push(delta_e_2000(
                 srgb_to_lab(want_rgb),
                 srgb_to_lab(back.map(|v| v.clamp(0.0, 1.0))),
@@ -1077,9 +1068,6 @@ fn sdr_color_bar_chart_through_h264_hevc10_and_prores() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// Audio
-// ---------------------------------------------------------------------------
 
 /// A mono 32-bit float WAV at 48 kHz: a single full-scale click at sample 0.
 fn click_wav(path: &Path, seconds: f64) {

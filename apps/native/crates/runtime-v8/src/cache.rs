@@ -6,9 +6,6 @@ use std::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SnapshotKind {
-    Editor,
-    Rest,
-    Agent,
     Extension,
     Compat,
     Compiler,
@@ -17,9 +14,6 @@ pub enum SnapshotKind {
 impl SnapshotKind {
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::Editor => "editor",
-            Self::Rest => "rest",
-            Self::Agent => "agent",
             Self::Extension => "extension",
             Self::Compat => "compat",
             Self::Compiler => "compiler",

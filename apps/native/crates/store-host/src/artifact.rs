@@ -90,9 +90,6 @@ impl TrustStore {
         self.0.insert(id, (key, identity));
         Ok(())
     }
-    pub fn revoke(&mut self, publisher: &str, key_id: &str) {
-        self.0.remove(&trust_id(publisher, key_id));
-    }
 }
 fn trust_id(publisher: &str, key_id: &str) -> String {
     format!("{}:{publisher}{key_id}", publisher.len())

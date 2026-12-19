@@ -46,13 +46,6 @@ pub fn clean_cue_text(value: &Value) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-pub fn apply_text_case(text: &str, text_case: &str) -> String {
-    match text_case {
-        "upper" => text.to_uppercase(),
-        "lower" => text.to_lowercase(),
-        _ => text.to_owned(),
-    }
-}
 pub fn is_cjk_char(c: char) -> bool {
     matches!(c as u32,0x2e80..=0x303f|0x3040..=0x30ff|0x31f0..=0x31ff|0x3400..=0x4dbf|0x4e00..=0x9fff|0xf900..=0xfaff|0xff00..=0xffef|0x20000..=0x2ffff)
 }

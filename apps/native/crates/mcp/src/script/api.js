@@ -99,9 +99,7 @@
   };
   const instanceOf = (e) => ("effect" in e && "layer" in e ? { layer: e.layer, id: e.id } : fail("Pass an effect from pm.effects.add or pm.effects.on."));
   const ease = (e) => e;
-  // A checked MediaSource (see `checkArgs`) as tool arguments.
   const source = (s) => ("asset" in s ? { assetId: s.asset } : "path" in s ? { path: s.path } : { layerId: s.clip });
-  // A read's { start, end } window as tool arguments.
   const windowArgs = (o) => ({ ...(o.start !== undefined ? { start: o.start } : {}), ...(o.end !== undefined ? { end: o.end } : {}) });
   // Times to the millisecond: a read stays small enough to return or keep.
   const ms = (t) => (typeof t === "number" ? Math.round(t * 1000) / 1000 : t);
@@ -428,7 +426,6 @@
   const uiCommands = (call) => (call("list_commands", {}).commands ?? []);
   const uiNorm = (k) => String(k).toLowerCase().replace(/\s+/g, "");
 
-  // Per-session scratchpad backed by host `script.state`.
   const stateCall = (args) => JSON.parse(raw("script.state", JSON.stringify(args)));
   const skillsCall = (args) => JSON.parse(raw("script.skills", JSON.stringify(args)));
   const skillsApi = Object.freeze({
@@ -749,7 +746,6 @@
       const widest = (text) => String(text).trim().split(/\s+/).reduce((m, w) => (wordEm(w, st) > wordEm(m, st) ? w : m), "");
       return { fits: size >= st.size - 1e-6, size: Math.floor(size * 100) / 100, column: Math.round(col), worst: worst ? widest(worst.text) : null, longest };
     };
-    // Shrinks a captions layer until every cue fits (see captionFit).
     const fitCaptions = async (layer, width) => {
       const comp = openComp();
       if (!comp?.width) return null;
@@ -4485,23 +4481,6 @@
       };
       structureKept.set(asset, out);
       return out;
-    };
-    // The spans tighten keeps whole on a clip (source seconds): the
-    // protected sections detected on its media (unless protect: false or
-    // structure: false) and the agent's own protect: [[s, e]].
-    const protectedSpans = async (assetId, o) => {
-      const spans = [];
-      if (o.protect !== undefined && o.protect !== false) {
-        if (!Array.isArray(o.protect) || !o.protect.every((x) => Array.isArray(x) && x.length === 2 && x.every((v) => typeof v === "number" && Number.isFinite(v)) && x[1] > x[0]))
-          fail(`protect is a list of source spans to keep whole, [[start, end], …] in seconds (end after start), or false; got ${JSON.stringify(o.protect)}.`);
-        for (const [a, b] of o.protect) spans.push({ start: a, end: b, kind: "asked", why: "protected as asked" });
-      }
-      if (o.protect !== false && o.structure !== false) {
-        try {
-          for (const x of (await structureOf(assetId)).sections) if (x.protect) spans.push({ start: x.start, end: x.end, kind: x.kind, why: x.why });
-        } catch { /* no structure read: only what was asked */ }
-      }
-      return spans.sort((a, b) => a.start - b.start);
     };
     // The dialogue read as the host gives it, its words spelled as
     // corrected (w234: timeline.transcript showed "INEV" while the captions

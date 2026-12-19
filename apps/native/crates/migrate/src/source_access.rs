@@ -226,14 +226,6 @@ pub fn asked() -> Vec<(String, usize)> {
     })
 }
 
-/// The Finder name of the guarded folder holding `path`, if any.
-pub fn folder_of(path: &Path) -> Option<String> {
-    POLICY.with(|p| {
-        p.borrow()
-            .as_ref()
-            .and_then(|policy| root_of(policy, path).map(|(_, name)| name))
-    })
-}
 fn root_of(policy: &Policy, path: &Path) -> Option<(PathBuf, String)> {
     let resolved = resolve(path);
     policy
@@ -353,15 +345,6 @@ pub fn begin_bytes(total: u64) {
             policy.activity.total.store(total, Ordering::Relaxed);
         }
     });
-}
-
-/// A source that couldn't be opened because of folder access: denied by macOS,
-/// skipped, not answered, or not asked yet. The caller records it as not reached.
-pub fn is_unreached(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .filter_map(|e| e.downcast_ref::<io::Error>())
-        .any(|e| e.kind() == io::ErrorKind::PermissionDenied)
 }
 
 fn not_reached() -> io::Error {

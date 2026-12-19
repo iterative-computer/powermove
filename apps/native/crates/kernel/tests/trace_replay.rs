@@ -1,5 +1,5 @@
 //! Behaviour oracle: replays the frozen-reference golden traces
-//! (`tools/trace-recorder/golden`, v1.2.0) against the kernel's API layer.
+//! (`js/compat/tests/traces/golden`, v1.2.0) against the kernel's API layer.
 //!
 //! Stimuli come from the traces: each root `api.*` call (and the `api.*`
 //! calls nested inside `gesture.*` adapters) becomes a kernel [`Call`];
@@ -50,7 +50,7 @@ const OUT_OF_SCOPE: &[&str] = &["keymap-fields", "keymap-order", "menu-equivalen
 
 fn golden(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../tools/trace-recorder/golden")
+        .join("../../js/compat/tests/traces/golden")
         .join(format!("{name}.jsonl"))
 }
 

@@ -1,11 +1,8 @@
-# v4 native extension surfaces (P3 packages 13/14)
+# v4 native extension surfaces
 
-Status: merged UI-kit/API integration and concrete worker data service tested on
-Linux; **application KernelData binding, native rendering and cutover gates open**.
-Owned implementation: `apps/native/js/v4` (`powermove-v4`) and
-`apps/native/crates/surface` (`pm-surface`). No Electron, compatibility realm,
-project/profile data, built-in panel, vendor, or application source is replaced.
-The frozen control source is `v1.2.0` (`07ed5fa17ee640659cb075f9cad1af2095011d60`).
+How a v4 panel reaches the screen: JSX in a V8 realm (`apps/native/js/v4`,
+`powermove-v4`) publishes a checked tree of native nodes
+(`apps/native/crates/surface`, `pm-surface`).
 
 ## Protocol and ownership
 
@@ -369,117 +366,8 @@ binding remains present. Menu labels are child text, not `props.label`.
 Disclosure/Row/Menu generate semantic IDs; use labels/associations or inspect the
 accepted numeric ID. No renderer/component implementation was changed here.
 
-## Eval and verification
+## Tests
 
-`eval/tasks.ts` has 40 synthetic task records: ten built-in-style, ten wild, ten
-held-out, ten owner-approved anonymized panel specs. The owner records include
-inputs, interactions, required host reads/writes, edge cases and acceptance checks.
-Their fixtures now report headless `status`, `fixtureStatus` and `serviceStatus`
-separately from `productionReady: false`, `fullAcceptance` and `integrationGates`.
-A headless pass requires executable public-client/native-data-service checks and
-the authored behavior fixture; static absence strings no longer determine that
-score. **This is not full owner-panel acceptance:** permission/media/resource and
-application wiring gates remain explicit even when the headless score is 40/40. No private owner panel name, ID,
-code or source is tracked. The held-out group runs only when explicitly selected;
-because its specs are public this is a separation of evaluation sets, not a claim of secret tests.
-`eval/scenarios.tsx` provides the original 30 scaffold fixtures and ten authored
-owner behavior fixtures. Each owner run exercises the public HostClient through
-the real Rust HostRouter/HostDataService and synthetic KernelData backend. The
-annotation fixture additionally uses public project/time queries, time subscription,
-acknowledged edits and current text through `inspect().nodes`; rejected edits
-retain its observable draft. Other domain/media behavior still uses authored test
-seams. These are not independent production extension ports. The runner reports failures
-and returns nonzero. `--candidate=./module.ts` selects
-a module exporting the same `createRoot` adapter API for reconciler comparisons. `--wire` builds the standalone examples and additionally
-replays every emitted batch into the real Rust validator and compares final
-native types/children; this is a headless protocol subset, not visual acceptance.
-The webview fixture opts in only in its test process.
-
-```sh
-source /workspace/.tools/activate.sh
-cd /workspace/powermove/apps/native
-cargo test --locked -p pm-surface
-# Linux harness, same sources/tests:
-cargo test --locked --manifest-path crates/surface/standalone/Cargo.toml -p pm-surface
-cargo clippy --locked --manifest-path crates/surface/standalone/Cargo.toml -p pm-surface --all-targets -- -D warnings
-cargo fmt --manifest-path crates/surface/standalone/Cargo.toml --check
-cargo build --locked --manifest-path crates/surface/standalone/Cargo.toml --examples
-cd js/v4
-bun install --frozen-lockfile
-bun test # preload builds all native examples; no skipped conformance tests
-bun run typecheck
-bun run format
-bun run eval --include-held-out
-bun run eval --include-held-out --wire
-bun run bench
-cd ../..
-cargo run --release --locked --manifest-path crates/surface/standalone/Cargo.toml --example budget
-```
-
-The current locked workspace supports `cargo test --locked -p pm-surface`.
-The standalone wire harness still validates identical surface sources. No macOS
-binary or existing app test is claimed verified by these Linux checks.
-
-## Rule-selected decisions
-
-| Decision | Selecting rule / evidence |
-|---|---|
-| Real pinned Preact first; separate development Refresh entry | Smallest passing candidate rule; S1's 32,129 vs 705,706-byte diagnostic favors Preact; production native/macOS gate still open |
-| Atomic staged tree + stylesheet validation; reject without partial publication | N1/N3: authored intent/correctness; valid leading ops cannot leak through an invalid tail |
-| Keep all v1–3 paths and shipped components intact | N4/N6 and prune rule: this opt-in v4 API has not retired any old consumer |
-| Structured data instead of HTML/CSS serialization | N3 and quirk policy: false, empty strings, typed values and exact authored text survive without DOM property coercion |
-| Native declared defaults, focus/capture and Rust binding seam | N7/N8: inspect/drive by stable ID; no main-thread JS waits or second document writer |
-| Monotonic element IDs + per-root revisions + explicit fencing | N3/N7: stale events or ambiguous acknowledgements cannot silently address new state |
-| Host opt-in for webview; no browser dependency for other primitives | N8; native operation and bundled JS pass document-free tests |
-| Owner specs run with explicit headless/full-acceptance reporting | N1/N3: 40 headless passes do not certify production owner ports; native resource and application gates stay open |
-| Queries read immutable publications; edits forward one transaction through KernelData | N3/N7/N8: pm-kernel remains the single writer; no UI-thread wait or local optimistic document |
-| Registration ack supplies initial state; subscription IDs never recycle | N3/N7: avoid lost updates and stale delivery into a replacement subscription |
-| Neutral semantic controls and token references | Design ownership rule: no lane-selected visual language; DESIGN-TODO(opus) above |
-
-Performance evidence and final verification counts follow in the lane result
-update below. Linux timings do not approve the signed V8/GPUI/physical macOS gate.
-
-## Historical package-13 result (Linux, 2026-11-01)
-
-The following numbers predate the pre-freeze fix pass. Current evidence and
-freeze recommendation are in v4-eval.md.
-
-- Rust 1.96.1: **35 tests passed** using the locked standalone manifest; clippy
-  with `--all-targets -- -D warnings` and rustfmt check passed.
-- Bun 1.4.4: **55 tests passed, zero skipped** with `PM_SURFACE_WIRE` set. This
-  includes all 30 available eval cases replayed into the Rust validator, a
-  rejection-tail/controlled-prop regression, compatible/incompatible Refresh,
-  asynchronous hook publication and a document-free browser bundle smoke test.
-- TypeScript typecheck, Prettier check, browser-target builds and frozen Bun
-  install passed. CLI eval using `--candidate=./src/index.ts` and `--wire`
-  reports **30 passed / 0 failed / 10 pending-owner**. These fixture checks do
-  not establish full built-in conversion, visual parity or 40 owner passes.
-
-CPU diagnostics (30 warmups, 100 samples; synthetic data only):
-
-| Path | Native nodes | p50 / p95 ms | Scope/verdict |
-|---|---:|---:|---|
-| JS Preact, production runtime bundle 19,497 bytes minified | 1,000 | 1.737 / 3.145 | Pass provisional separate 4-ms diagnostic |
-| JS Preact, same adapter, S1-size workload | 2,002 | 4.239 / 5.654 | **Fails** that provisional ceiling |
-| Rust release atomic commit | 1,000 | 1.633 / 2.037 | JSON decode/staging/validation/publication only |
-
-The JS runtime size excludes UI, JSX-runtime and development Refresh entry
-bundles. Timing includes JS op generation and accepted inspector snapshots with
-an immediate synthetic acknowledgement. Rust timing is a separate run/workload;
-**do not add these percentiles or call either an end-to-end budget pass**. Earlier
-JS 1,000-node p95 readings were 3.308 and 2.861 ms; the S1-size diagnostic remains
-over budget. Preact is the smallest provisional candidate passing the available
-1,000-node subset and Refresh here. N1/N2 keep final reconciler selection open
-until signed V8, real transport, native validation/layout/paint and stable macOS
-measurements pass the intended complete eval.
-
-Remaining integration (outside owned paths): install the published compiler
-aliases and Refresh instrumentation; connect the published generation/ack
-recovery and kernel host contracts to the runtime and live query/time publications; implement the
-GPUI/AppKit renderer and every primitive/control renderer with pm-design
-materials/tokens; apply focus/anchor/virtual-list/resource handling. On macOS verify
-accessibility, IME/selection/clipboard and field shortcut ownership; default
-cancellation and pointer capture/lock at display scales; layout/grid, anchored
-menus and material accessibility fallbacks; no main-thread waits and physical
-commit/presentation latency. Supply the ten owner specs before claiming the full
-eval. See the DESIGN-TODO(opus) above for the provisional visual surfaces.
+`bun test` and `bun run typecheck` in `apps/native/js/v4`, and
+`cargo test -p pm-surface` in `apps/native`. The authoring evaluation is described in
+[`eval/README.md`](../../apps/native/js/v4/eval/README.md).

@@ -1,6 +1,6 @@
 // @ts-nocheck: frozen reference with native menu dismissal
 // A menu opened from a button. Native menus are for right-click; a button's
-// menu is ours, drawn as the select listbox is (select/menu.ts): a raised
+// menu is ours, drawn as the select listbox is: a raised
 // sheet, 30px rows on a 6px corner, one hover layer gliding between rows, and
 // the same fade, scale and slide from the trigger's edge. It may carry a
 // header above its rows, such as who you are signed in as. Rows that carry

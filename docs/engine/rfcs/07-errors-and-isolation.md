@@ -1,5 +1,7 @@
 # RFC 07: Errors and isolation
 
+> The engine still shares error and scope types. The bridge failure reports, crash ledger and restart schedule have been retired.
+
 Status: draft, version 0. Module: `pm_protocol::error`. Gates Phase 2;
 freezes when Phase 2 starts. Owner: Engine and platform (section 27).
 

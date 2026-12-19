@@ -662,24 +662,10 @@ impl Run {
             return;
         };
         self.events.reading.store(true, Ordering::Release);
-        struct Realmward(Vec<Value>);
-        impl TrySink<pm_remote_dom::protocol::PageMessage> for Realmward {
-            fn try_send(
-                &mut self,
-                message: pm_remote_dom::protocol::PageMessage,
-            ) -> std::result::Result<(), pm_remote_dom::Error> {
-                self.0.push(
-                    serde_json::to_value(message)
-                        .map_err(|_| pm_remote_dom::Error::Invalid("page message"))?,
-                );
-                Ok(())
-            }
-        }
-        let mut delivered = Realmward(vec![]);
-        if router.receive(message, &mut delivered).is_err() {
+        let Ok(delivered) = router.received(message) else {
             return;
-        }
-        for message in &delivered.0 {
+        };
+        for message in &delivered {
             if message["kind"] == "layout"
                 && let Some(request) = message["request"].as_u64()
             {
@@ -690,9 +676,9 @@ impl Run {
                     .answer(request, message);
             }
         }
-        if !delivered.0.is_empty()
+        if !delivered.is_empty()
             && let Some((_, _, host)) = &self.live
-            && host.push_page_messages(std::mem::take(&mut delivered.0))
+            && host.push_page_messages(delivered)
         {
             self.queue.push_back("__compat.receivePage()".into());
         }

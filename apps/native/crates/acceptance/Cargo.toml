@@ -1,14 +1,22 @@
 [package]
 name = "pm-acceptance"
-description = "Headless W1 acceptance inventory, execution and coverage reporting"
+description = "Headless checks of the product through its MCP session, kernel, keys, compat runtime and services"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
 [dependencies]
+pm-compat-runner = { path = "../compat-runner" }
 pm-kernel = { path = "../kernel" }
 pm-mcp = { path = "../mcp" }
 pm-model = { path = "../../../../engine/crates/pm-model" }
+pm-promedia = { path = "../promedia" }
+pm-recorder = { path = "../recorder" }
+pm-remote-dom = { path = "../remote-dom" }
+pm-runtime-v8 = { path = "../runtime-v8" }
+pm-services = { path = "../services" }
+pm-store-host = { path = "../store-host" }
+pm-surface = { path = "../surface" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,10 +1,4 @@
 type N = any;
-export type SelectionState = {
-  anchor: number | null;
-  anchor_offset: number;
-  focus: number | null;
-  focus_offset: number;
-};
 /** Stable realm-local text selection identity. Geometry remains asynchronous. */
 export class RemoteSelection {
   anchorNode: N = null;

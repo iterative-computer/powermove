@@ -171,8 +171,6 @@ fn locked<T>(task: impl FnOnce() -> Result<T>) -> Result<T> {
     task()
 }
 
-// ---- trees -------------------------------------------------------------------
-
 struct Budget {
     files: usize,
     bytes: u64,
@@ -396,8 +394,6 @@ fn now_iso() -> String {
         rem % 1000
     )
 }
-
-// ---- stage -------------------------------------------------------------------
 
 /// Interface mods own only interface-contributing extensions, not creative
 /// effects/transitions/layers/media-only packages.
@@ -1068,8 +1064,6 @@ pub fn restore(host: &dyn ExtensionHost, project: &str, change_set: &str) -> Res
     Ok(record)
 }
 
-// ---- forks -------------------------------------------------------------------
-
 fn manifest_object(data: Option<&Vec<u8>>, label: &str) -> Result<serde_json::Map<String, Value>> {
     let data = data.ok_or_else(|| invalid(format!("{label} is missing manifest.json.")))?;
     match serde_json::from_slice::<Value>(data) {
@@ -1516,3 +1510,5 @@ pub fn rebase(host: &dyn ExtensionHost, fork_id: &str, staging: &Path) -> Result
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+#[cfg(test)]
+mod recording_tests;

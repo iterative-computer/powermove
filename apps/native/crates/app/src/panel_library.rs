@@ -475,7 +475,7 @@ impl PanelLibrary {
             editor.update(cx, |e, cx| e.delete_workspace_now(id, name, cx));
             return;
         }
-        let sheet_window = crate::platform::ns_window(window)
+        let sheet_window = pm_shell::appkit::ns_window(window)
             .unwrap_or_else(|| editor.read(cx).host.borrow().window.clone());
         let this = cx.entity().downgrade();
         let on_confirm = Box::new(move |cx: &mut App| {
@@ -493,7 +493,7 @@ impl PanelLibrary {
         };
         let now = std::time::Instant::now();
         let skip_confirm = self.should_skip_delete_confirm(now);
-        let sheet_window = crate::platform::ns_window(window)
+        let sheet_window = pm_shell::appkit::ns_window(window)
             .unwrap_or_else(|| editor.read(cx).host.borrow().window.clone());
         if let Some(ext_id) = command.strip_prefix("extensionArchive.") {
             if skip_confirm {
@@ -603,7 +603,7 @@ impl PanelLibrary {
         cx: &mut Context<Self>,
     ) -> Option<Entity<pm_shell::native_control::NativeControl>> {
         use pm_shell::native_control::{ControlSpec, Kind, NativeControl};
-        crate::platform::ns_window(window)?;
+        pm_shell::appkit::ns_window(window)?;
         let key = format!("{command}|{title}");
         if !self.buttons.contains_key(&key) {
             let prefix = format!("{command}|");

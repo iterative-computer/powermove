@@ -173,28 +173,6 @@ impl Pass {
             backend.begin_frame();
         }
     }
-    pub fn prewarm(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        document: &pm_model::Document,
-        request: &SceneRequest,
-        tier: Tier,
-    ) {
-        if self.backend.is_none()
-            && let Ok(backend) = self.source.create(
-                device.clone(),
-                queue.clone(),
-                request.width.max(1),
-                request.height.max(1),
-            )
-        {
-            self.backend = Some(backend);
-        }
-        if let Some(backend) = &mut self.backend {
-            backend.prewarm(document, request, tier);
-        }
-    }
     pub fn counters(&self) -> Counters {
         self.backend
             .as_ref()

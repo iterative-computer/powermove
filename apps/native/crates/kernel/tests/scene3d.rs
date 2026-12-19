@@ -2,7 +2,7 @@ mod common;
 use pm_kernel::commands::{
     keyframes::{CopiedKey, KeyframeSpec, ReplaceKeyframes},
     layers::LayerPatch,
-    properties::SetProperty,
+    properties::{KeyMode, SetProperty},
 };
 use pm_kernel::{
     Command, DocumentStore, KeyframeCommand, LayerCommand, Origin, PropertyCommand, Scene3dCommand,
@@ -371,6 +371,55 @@ fn native_channels_preserve_temporal_metadata_on_full_assignment() {
         c
     );
 }
+#[test]
+fn agents_edit_the_original_hand_keyed_camera_in_place() {
+    for origin in [Origin::Agent, Origin::Mcp] {
+        let mut s = store();
+        apply(&mut s, json!({"operation":"add_camera","id":"cam"}));
+        for (channel, value) in [("position.x", 100.), ("camera.fov", 50.)] {
+            let mut p = SetProperty::new("cam", channel, value, 7.43);
+            p.mode = KeyMode::Keyframe;
+            p.mark_intent = true;
+            s.execute(PropertyCommand::Set(p).into(), Origin::Interface)
+                .unwrap();
+        }
+        let before = project(&s);
+        let commands = [
+            PropertyCommand::Set(SetProperty::new("cam", "position.x", 140., 7.43)).into(),
+            KeyframeCommand::Replace(Box::new(ReplaceKeyframes {
+                layer_id: "cam".into(),
+                channel: "camera.fov".into(),
+                keyframes: vec![KeyframeSpec::new(7.43, 60.)],
+                replace: true,
+                expression: None,
+                preserve_hand_edits: true,
+                time: 7.43,
+            }))
+            .into(),
+        ];
+        assert!(s.transact("Camera", Origin::Extension, &commands).is_err());
+        s.transact("Camera", origin, &commands).unwrap();
+        let cam = layer(&s, "cam");
+        assert_eq!(cam["p"]["position.x"]["kf"].as_array().unwrap().len(), 1);
+        assert_eq!(cam["p"]["position.x"]["kf"][0]["v"], 140.);
+        assert_eq!(camera_fov_keys(&s)[0]["v"], 60.);
+        s.undo().unwrap();
+        assert_eq!(project(&s), before);
+        s.execute(
+            command(json!({"operation":"shot","shot":"orbit","duration":4})),
+            origin,
+        )
+        .unwrap();
+        assert_eq!(
+            layer(&s, "cam")["p"]["position.x"]["kf"]
+                .as_array()
+                .unwrap()
+                .len(),
+            9
+        );
+    }
+}
+
 #[test]
 fn shots_are_normal_tracks_and_one_undo() {
     let mut s = store();

@@ -3,11 +3,10 @@
 //! Converts premultiplied RGBA working frames (Rec.709 primaries; E-encoded in
 //! Standard, linear with linear blending on) into what each encoder takes:
 //! `y416` for ProRes 4444, `v216` for ProRes 422 (amendment 6), `420v` for H.264
-//! and HEVC Main, `x420` for HEVC Main10, `v0a8` for HEVC with alpha (S2),
+//! and HEVC Main, `x420` for HEVC Main10, `v0a8` for HEVC with alpha,
 //! `yuv420p` and `yuva420p` for libvpx, and full-range RGBA for PNG. This is the
 //! reference the GPU encoder-input pass is checked against and the fallback when
-//! no GPU pass runs. It follows S2's prototype pass
-//! (spike S2's `pipeline.wgsl`, docs/engine/spikes/S2.md) exactly, in f64:
+//! no GPU pass runs. In f64:
 //!
 //! * alpha: opaque outputs take premultiplied values (compositing over black);
 //!   straight outputs unpremultiply, guarded below α = 1/4096; premultiplied outputs
@@ -34,12 +33,10 @@
 //!   `x420` 4..1019 in the high bits), 8-bit 1..254. Alpha and RGB are full range.
 
 use crate::Error;
-use crate::dither::dither_offset;
 use crate::settings::{AlphaOutput, ChromaLocation, ColorTags, InputFormat, WorkingEncoding};
+use pm_color::dither::dither_offset;
 
-pub const KR: f64 = 0.2126;
-pub const KB: f64 = 0.0722;
-pub const KG: f64 = 1.0 - KR - KB;
+use pm_color::ycbcr::Matrix;
 
 /// Below this alpha, unpremultiplied color is zero (section 9, "Alpha").
 pub const ALPHA_GUARD: f64 = 1.0 / 4096.0;
@@ -223,21 +220,6 @@ pub fn e_decode(x: f64) -> f64 {
         ((a + 0.055) / 1.055).powf(2.4)
     };
     v.copysign(x)
-}
-
-pub fn rgb_to_ycbcr(c: [f64; 3]) -> [f64; 3] {
-    let y = KR * c[0] + KG * c[1] + KB * c[2];
-    [
-        y,
-        (c[2] - y) / (2.0 * (1.0 - KB)),
-        (c[0] - y) / (2.0 * (1.0 - KR)),
-    ]
-}
-
-pub fn ycbcr_to_rgb(y: f64, cb: f64, cr: f64) -> [f64; 3] {
-    let r = y + 2.0 * (1.0 - KR) * cr;
-    let b = y + 2.0 * (1.0 - KB) * cb;
-    [r, (y - KR * r - KB * b) / KG, b]
 }
 
 /// Encoded (stream-domain) RGB and alpha of a premultiplied working pixel.
@@ -655,7 +637,7 @@ pub fn convert_tagged(
     }
     let dither = params
         .dither
-        .then(|| crate::dither::FrameDither::new(params.frame));
+        .then(|| pm_color::dither::FrameDither::new(params.frame));
     let d = |x: usize, y: usize, ch: u32| -> f64 {
         dither
             .as_ref()
@@ -697,12 +679,12 @@ pub fn convert_tagged(
             crate::hdr::output_ycbcra(pixel(frame, x, y), params.working, params.alpha, tags)
         } else {
             let (rgb, alpha) = extended(x, y);
-            let v = rgb_to_ycbcr(rgb);
+            let v = Matrix::BT709.rgb_to_ycbcr(rgb);
             if fit_of(v) {
                 (v, alpha)
             } else {
                 let (rgb, alpha) = delivered(x, y);
-                (rgb_to_ycbcr(rgb), alpha)
+                (Matrix::BT709.rgb_to_ycbcr(rgb), alpha)
             }
         }
     };
@@ -750,25 +732,25 @@ pub fn convert_tagged(
             let sited = if vertical { y - y % 2 } else { y };
             if sited != y && *fits_row != sited {
                 for (cx, fit) in fits.iter_mut().enumerate() {
-                    *fit = fit_of(rgb_to_ycbcr(extended(2 * cx, sited).0));
+                    *fit = fit_of(Matrix::BT709.rgb_to_ycbcr(extended(2 * cx, sited).0));
                 }
                 *fits_row = sited;
             }
             for (cx, fit) in fits.iter_mut().enumerate() {
                 let (x0, x1) = (2 * cx, 2 * cx + 1);
                 let (rgb, a) = extended(x0, y);
-                let v = rgb_to_ycbcr(rgb);
+                let v = Matrix::BT709.rgb_to_ycbcr(rgb);
                 if sited == y {
                     *fit = fit_of(v);
                 }
                 if *fit {
                     put(x0, (v, a));
                     let (rgb, alpha) = extended(x1, y);
-                    put(x1, (rgb_to_ycbcr(rgb), alpha));
+                    put(x1, (Matrix::BT709.rgb_to_ycbcr(rgb), alpha));
                 } else {
                     for x in [x0, x1] {
                         let (rgb, alpha) = delivered(x, y);
-                        put(x, (rgb_to_ycbcr(rgb), alpha));
+                        put(x, (Matrix::BT709.rgb_to_ycbcr(rgb), alpha));
                     }
                 }
             }
@@ -1323,8 +1305,8 @@ mod tests {
     #[test]
     fn matrix_round_trips() {
         for c in [[1.0, 0.0, 0.0], [0.2, 0.5, 0.9], [-0.1, 1.2, 0.3]] {
-            let v = rgb_to_ycbcr(c);
-            let back = ycbcr_to_rgb(v[0], v[1], v[2]);
+            let v = Matrix::BT709.rgb_to_ycbcr(c);
+            let back = Matrix::BT709.ycbcr_to_rgb(v);
             for i in 0..3 {
                 assert!((back[i] - c[i]).abs() < 1e-12);
             }
@@ -1539,14 +1521,16 @@ mod tests {
         };
         let v216 = convert(&wf, InputFormat::V216, &params(AlphaOutput::None, false)).unwrap();
         let s = sample_ycbcra(&v216, 1, 0);
-        let even = rgb_to_ycbcr([0.0, 0.0, 0.25]);
+        let even = Matrix::BT709.rgb_to_ycbcr([0.0, 0.0, 0.25]);
         assert!(
             (s[1] - even[1]).abs() < 1e-4,
             "odd pixel carries the co-sited chroma"
         );
         let v420 = convert(&wf, InputFormat::V420, &params(AlphaOutput::None, false)).unwrap();
         let s = sample_ycbcra(&v420, 2, 1);
-        let mean = (rgb_to_ycbcr([0.5, 0.0, 0.25])[2] + rgb_to_ycbcr([0.5, 0.5, 0.25])[2]) / 2.0;
+        let mean = (Matrix::BT709.rgb_to_ycbcr([0.5, 0.0, 0.25])[2]
+            + Matrix::BT709.rgb_to_ycbcr([0.5, 0.5, 0.25])[2])
+            / 2.0;
         assert!((s[2] - mean).abs() < 0.5 / 224.0 + 1e-9);
         assert!(v420.validate().is_ok() && v216.validate().is_ok());
         assert!(
@@ -1619,7 +1603,7 @@ mod tests {
         assert_eq!(v0a8.planes[2], i420a.planes[3]);
         // Straight red under 50% alpha is full red.
         let red = sample_ycbcra(&v0a8, 0, 2);
-        assert!((red[0] - KR).abs() < 0.5 / 219.0, "{red:?}");
+        assert!((red[0] - Matrix::BT709.kr).abs() < 0.5 / 219.0, "{red:?}");
 
         let rgba8 = convert(&wf, InputFormat::Rgba8, &straight).unwrap();
         let p = rgba8.planes[0].u8().unwrap();

@@ -182,7 +182,7 @@ fn new_layer(
         .unwrap()
         .clone())
 }
-fn protected(l: &Value, layers: &[Value], seen: &mut HashSet<String>) -> bool {
+pub(crate) fn protected(l: &Value, layers: &[Value], seen: &mut HashSet<String>) -> bool {
     if l["lock"] == true {
         return true;
     }

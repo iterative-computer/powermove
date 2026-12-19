@@ -1307,14 +1307,6 @@ fn lut_project(code: &str, fx: Value, adjustment: bool) -> Value {
     value
 }
 
-fn lut_resolver(dir: &tempfile::TempDir, text: &str) -> MapResolver {
-    let path = dir.path().join("grade.cube");
-    std::fs::write(&path, text).unwrap();
-    let mut resolver = MapResolver::default();
-    resolver.paths.insert("grade".into(), path);
-    resolver
-}
-
 /// E-encoded Rec.709 working values for the reference.
 fn e_decode(v: f64) -> f64 {
     pm_reference::color::Transfer::Srgb.to_linear(v)
@@ -1327,7 +1319,7 @@ fn e_encode(v: f64) -> f64 {
 fn metal_lut_revision_two_is_tetrahedral_and_matches_f64_per_clip_and_adjustment() {
     let dir = tempfile::tempdir().unwrap();
     let text = twisted_cube(5);
-    let resolver = lut_resolver(&dir, &text);
+    let resolver = support::lut_resolver(&dir, &text);
     let lut = pm_color::lut::CubeLut::parse(&text).unwrap();
     let mut renderer = Renderer::headless().unwrap();
     for input in [
@@ -1369,7 +1361,7 @@ fn metal_lut_revision_two_reads_large_cubes_shapers_and_keeps_revision_one_exact
         format!("LUT_1D_SIZE 5\n{rows}"),
         format!("LUT_1D_SIZE 5\n{cube_size}\n{rows}{cube_rows}"),
     ] {
-        let resolver = lut_resolver(&dir, &text);
+        let resolver = support::lut_resolver(&dir, &text);
         let lut = pm_color::lut::CubeLut::parse(&text).unwrap();
         let expected = lut.apply(input).unwrap();
         let value = lut_project(code, lut_layer(0., 0.), false);
@@ -1384,7 +1376,7 @@ fn metal_lut_revision_two_reads_large_cubes_shapers_and_keeps_revision_one_exact
     }
     // Saved revision 1 keeps main's trilinear result, which differs here.
     let text = twisted_cube(3);
-    let resolver = lut_resolver(&dir, &text);
+    let resolver = support::lut_resolver(&dir, &text);
     let mut one = lut_project(code, lut_layer(0., 0.), false);
     one["layers"][0]["fx"][0]["version"] = json!(1);
     one["layers"][0]["fx"][0]["p"] = json!({"amount":ch(json!(100))});
@@ -1448,7 +1440,7 @@ fn metal_lut_spaces_convert_through_the_stated_camera_encoding() {
     ];
     for (space, (encode, decode)) in &spaces {
         let value = lut_project(code, lut_layer(*space, *space), false);
-        let resolver = lut_resolver(&dir, identity);
+        let resolver = support::lut_resolver(&dir, identity);
         let pixels = draw(&mut renderer, &value, &resolver, 32);
         for c in 0..3 {
             assert!(
@@ -1457,7 +1449,7 @@ fn metal_lut_spaces_convert_through_the_stated_camera_encoding() {
                 &pixels[..3]
             );
         }
-        let resolver = lut_resolver(&dir, half);
+        let resolver = support::lut_resolver(&dir, half);
         let pixels = draw(&mut renderer, &value, &resolver, 32);
         let encoded = encode(rec709);
         let halved = decode(encoded.map(|v| v / 2.0));

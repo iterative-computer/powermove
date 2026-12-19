@@ -31,6 +31,7 @@ use objc2_foundation::{
 };
 use pm_design::{Colors, Ink, Scheme, Tokens};
 use pm_services::surface_backing::maintenance::Release;
+use pm_shell::appkit::native_color_alpha;
 use std::cell::RefCell;
 
 const SHEET_WIDTH: f64 = 456.;
@@ -301,13 +302,6 @@ fn infer_symbol(title: &str, subtitle: &str) -> String {
     .to_owned()
 }
 
-fn srgb(rgb: u32, alpha: f64) -> Retained<NSColor> {
-    let r = ((rgb >> 16) & 0xff) as f64 / 255.;
-    let g = ((rgb >> 8) & 0xff) as f64 / 255.;
-    let b = (rgb & 0xff) as f64 / 255.;
-    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, alpha)
-}
-
 fn attributes(
     font: &NSFont,
     ink: &NSColor,
@@ -376,7 +370,6 @@ struct RowMetrics {
 }
 
 struct SheetLayout {
-    has_image: bool,
     header_y: f64,
     title_h: f64,
     summary_h: f64,
@@ -467,7 +460,6 @@ fn measure(content: &WhatsNewContent, fonts: &Fonts, has_image: bool) -> SheetLa
     let footer_y = card_y + card_h + 16.;
     let total_h = (footer_y + FOOTER_HEIGHT + SIDE_INSET).ceil();
     SheetLayout {
-        has_image,
         header_y,
         title_h,
         summary_h,
@@ -512,7 +504,7 @@ define_class!(
             let layout = measure(&state.content, &fonts, has_image);
 
             // Sheet ground.
-            let sheet_bg = srgb(c.window, 1.);
+            let sheet_bg = native_color_alpha(c.window, 1.);
             sheet_bg.setFill();
             NSBezierPath::fillRect(bounds);
 
@@ -528,11 +520,11 @@ define_class!(
                 NSGraphicsContext::restoreGraphicsState_class();
 
                 let stops = NSArray::from_retained_slice(&[
-                    srgb(c.window, 0.00),
-                    srgb(c.window, 0.04),
-                    srgb(c.window, 0.36),
-                    srgb(c.window, 0.82),
-                    srgb(c.window, 1.00),
+                    native_color_alpha(c.window, 0.00),
+                    native_color_alpha(c.window, 0.04),
+                    native_color_alpha(c.window, 0.36),
+                    native_color_alpha(c.window, 0.82),
+                    native_color_alpha(c.window, 1.00),
                 ]);
                 let locations = [0.0_f64, 0.36, 0.58, 0.80, 1.0];
                 if let Some(grad) = unsafe {
@@ -556,15 +548,15 @@ define_class!(
                 );
                 let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(pill_rect, 6., 6.);
                 let dark_c = Colors::of(Scheme::Dark);
-                srgb(dark_c.window, 0.62).setFill();
+                native_color_alpha(dark_c.window, 0.62).setFill();
                 pill.fill();
-                srgb(dark_c.text, 0.16).setStroke();
+                native_color_alpha(dark_c.text, 0.16).setStroke();
                 pill.setLineWidth(0.5);
                 pill.stroke();
                 draw_text(
                     badge,
                     &fonts.badge,
-                    &srgb(dark_c.text, 0.90),
+                    &native_color_alpha(dark_c.text, 0.90),
                     NSRect::new(
                         NSPoint::new(pill_rect.origin.x + 8., pill_rect.origin.y + 3.),
                         NSSize::new(bw - 16., bh - 6.),
@@ -579,21 +571,21 @@ define_class!(
                 draw_text(
                     "What’s New",
                     &fonts.kicker,
-                    &srgb(c.muted, 1.),
+                    &native_color_alpha(c.muted, 1.),
                     NSRect::new(NSPoint::new(tx, y), NSSize::new(tw, kicker_h)),
                 );
                 y += kicker_h + 4.;
                 draw_text(
                     &state.content.title,
                     &fonts.title_hero,
-                    &srgb(c.text, 1.),
+                    &native_color_alpha(c.text, 1.),
                     NSRect::new(NSPoint::new(tx, y), NSSize::new(tw, layout.title_h)),
                 );
                 y += layout.title_h + 6.;
                 draw_text(
                     &state.content.summary,
                     &fonts.summary,
-                    &srgb(c.secondary, 1.),
+                    &native_color_alpha(c.secondary, 1.),
                     NSRect::new(NSPoint::new(tx, y), NSSize::new(tw, layout.summary_h)),
                 );
             } else {
@@ -612,15 +604,15 @@ define_class!(
                     NSSize::new(bw, bh),
                 );
                 let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(pill_rect, 6., 6.);
-                srgb(c.panel, 1.).setFill();
+                native_color_alpha(c.panel, 1.).setFill();
                 pill.fill();
-                srgb(c.text, ink.edge as f64).setStroke();
+                native_color_alpha(c.text, ink.edge as f64).setStroke();
                 pill.setLineWidth(0.5);
                 pill.stroke();
                 draw_text(
                     badge,
                     &fonts.badge,
-                    &srgb(c.muted, 1.),
+                    &native_color_alpha(c.muted, 1.),
                     NSRect::new(
                         NSPoint::new(pill_rect.origin.x + 8., pill_rect.origin.y + 3.),
                         NSSize::new(bw - 16., bh - 6.),
@@ -634,13 +626,13 @@ define_class!(
                 draw_text(
                     &state.content.title,
                     &fonts.title_compact,
-                    &srgb(c.text, 1.),
+                    &native_color_alpha(c.text, 1.),
                     NSRect::new(NSPoint::new(tx, ty), NSSize::new(tw, layout.title_h)),
                 );
                 draw_text(
                     &state.content.summary,
                     &fonts.kicker,
-                    &srgb(c.muted, 1.),
+                    &native_color_alpha(c.muted, 1.),
                     NSRect::new(
                         NSPoint::new(tx, ty + layout.title_h + 2.),
                         NSSize::new(tw, layout.summary_h),
@@ -658,9 +650,9 @@ define_class!(
                 CARD_RADIUS,
                 CARD_RADIUS,
             );
-            srgb(c.panel, 1.).setFill();
+            native_color_alpha(c.panel, 1.).setFill();
             card_path.fill();
-            srgb(c.text, if dark { 0.08 } else { 0.09 }).setStroke();
+            native_color_alpha(c.text, if dark { 0.08 } else { 0.09 }).setStroke();
             card_path.setLineWidth(0.5);
             card_path.stroke();
 
@@ -670,7 +662,7 @@ define_class!(
             for (idx, (item, rm)) in state.content.highlights.iter().zip(&layout.rows).enumerate() {
                 let ry = layout.card_y + rm.y;
                 if idx > 0 {
-                    srgb(c.text, ink.well as f64).setFill();
+                    native_color_alpha(c.text, ink.well as f64).setFill();
                     NSBezierPath::fillRect(NSRect::new(
                         NSPoint::new(copy_x, ry),
                         NSSize::new(card_x + card_w - ROW_PAD_X - copy_x, 0.5),
@@ -684,9 +676,9 @@ define_class!(
                     NSSize::new(ICON_BOX, ICON_BOX),
                 );
                 let well = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(well_rect, 7., 7.);
-                srgb(c.text, ink.well as f64).setFill();
+                native_color_alpha(c.text, ink.well as f64).setFill();
                 well.fill();
-                srgb(c.text, ink.edge as f64).setStroke();
+                native_color_alpha(c.text, ink.edge as f64).setStroke();
                 well.setLineWidth(0.5);
                 well.stroke();
 
@@ -696,14 +688,14 @@ define_class!(
                 draw_text(
                     &item.title,
                     &fonts.row_title,
-                    &srgb(c.text, 1.),
+                    &native_color_alpha(c.text, 1.),
                     NSRect::new(NSPoint::new(copy_x, cy), NSSize::new(copy_w, rm.title_h)),
                 );
                 if rm.sub_h > 0. {
                     draw_text(
                         &item.subtitle,
                         &fonts.row_sub,
-                        &srgb(c.muted, 1.),
+                        &native_color_alpha(c.muted, 1.),
                         NSRect::new(
                             NSPoint::new(copy_x, cy + rm.title_h + 2.),
                             NSSize::new(copy_w, rm.sub_h),
@@ -796,7 +788,7 @@ pub fn present(owner: &NSWindow, content: WhatsNewContent, tokens: &Tokens) {
         }
     };
     window.setAppearance(NSAppearance::appearanceNamed(appearance_name).as_deref());
-    window.setBackgroundColor(Some(&srgb(tokens.colors.window, 1.)));
+    window.setBackgroundColor(Some(&native_color_alpha(tokens.colors.window, 1.)));
     window.setTitle(&NSString::from_str("What’s New"));
 
     let canvas: Retained<Canvas> = unsafe {
@@ -817,7 +809,7 @@ pub fn present(owner: &NSWindow, content: WhatsNewContent, tokens: &Tokens) {
         unsafe { NSFontWeightRegular },
         NSImageSymbolScale::Medium,
     );
-    let sym_tint = srgb(tokens.colors.secondary, 1.);
+    let sym_tint = native_color_alpha(tokens.colors.secondary, 1.);
     for (item, rm) in content.highlights.iter().zip(&layout.rows) {
         let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
             &NSString::from_str(&item.symbol),
@@ -867,7 +859,7 @@ pub fn present(owner: &NSWindow, content: WhatsNewContent, tokens: &Tokens) {
         tokens.text_size.sm as f64,
         unsafe { NSFontWeightRegular },
     )));
-    notes_btn.setContentTintColor(Some(&srgb(tokens.colors.muted, 1.)));
+    notes_btn.setContentTintColor(Some(&native_color_alpha(tokens.colors.muted, 1.)));
     let notes_w = line_width("Release Notes ↗", &fonts.summary) + 8.;
     notes_btn.setFrame(NSRect::new(
         NSPoint::new(SIDE_INSET + TITLE_INSET - 2., layout.footer_y + 2.),
@@ -886,7 +878,7 @@ pub fn present(owner: &NSWindow, content: WhatsNewContent, tokens: &Tokens) {
     };
     cont_btn.setBezelStyle(NSBezelStyle::Push);
     cont_btn.setControlSize(NSControlSize::Regular);
-    cont_btn.setBezelColor(Some(&srgb(tokens.colors.accent, 1.)));
+    cont_btn.setBezelColor(Some(&native_color_alpha(tokens.colors.accent, 1.)));
     cont_btn.setKeyEquivalent(&NSString::from_str("\r"));
     let cont_w = (line_width("Continue", &fonts.row_title) + 32.).max(88.);
     cont_btn.setFrame(NSRect::new(

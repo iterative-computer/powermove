@@ -11,7 +11,6 @@
 //! An option's label is its lines: name, price, period, note, action (a
 //! button's title, or `=` and a quiet status), then one feature a line
 //! (`title\tdetail`). A plan's value is its index; the button sends it.
-use super::ring::srgb;
 use super::{font, regular, space, st, text_size};
 use objc2::{
     AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained,
@@ -28,6 +27,7 @@ use objc2_foundation::{
     NSAlignmentOptions, NSArray, NSAttributedString, NSDictionary, NSEdgeInsets, NSObjectProtocol,
     NSPoint, NSRect, NSSize, NSString,
 };
+use pm_shell::appkit::native_color_alpha;
 use pm_design::{Colors, Ink, Scheme};
 use serde_json::{Value, json};
 use std::{cell::OnceCell, rc::Rc};
@@ -341,9 +341,9 @@ fn draw_card(plan: &Plan, card: NSRect, r: f64, dark: bool, pixel: f64) {
     if plan.offered() {
         // Paper Powermove Aerolite: Night Zenith (#061322) with Sky-Blue
         // aurora glow (#0284C7 / #38BDF8) and crisp sky-blue rim.
-        let night = srgb(pm_shell::brand::AEROLITE_NIGHT, 1.);
-        let deep = srgb(pm_shell::brand::AEROLITE_DEEP, 1.);
-        let sky = srgb(pm_shell::brand::AEROLITE_SKY, 1.);
+        let night = native_color_alpha(pm_shell::brand::AEROLITE_NIGHT, 1.);
+        let deep = native_color_alpha(pm_shell::brand::AEROLITE_DEEP, 1.);
+        let sky = native_color_alpha(pm_shell::brand::AEROLITE_SKY, 1.);
         let stops = NSArray::from_retained_slice(&[deep.clone(), night.clone(), night.clone()]);
         let locations = [0., 0.46, 1.];
         // SAFETY: three locations for three colours, in the device's sRGB.
@@ -377,7 +377,7 @@ fn draw_card(plan: &Plan, card: NSRect, r: f64, dark: bool, pixel: f64) {
             );
             objc2_app_kit::NSGraphicsContext::restoreGraphicsState_class();
         }
-        srgb(pm_shell::brand::AEROLITE_SKY, 0.28).setStroke();
+        native_color_alpha(pm_shell::brand::AEROLITE_SKY, 0.28).setStroke();
         let edge = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
             NSRect::new(
                 NSPoint::new(card.origin.x + 0.5, card.origin.y + 0.5),
@@ -389,27 +389,27 @@ fn draw_card(plan: &Plan, card: NSRect, r: f64, dark: bool, pixel: f64) {
         edge.setLineWidth(1.0);
         edge.stroke();
     } else {
-        srgb(here.text, Ink::new().well as f64).setFill();
+        native_color_alpha(here.text, Ink::new().well as f64).setFill();
         shape.fill();
         NSColor::separatorColor().setStroke();
         shape.setLineWidth(0.5);
         shape.stroke();
     }
-    let (white, light) = (plan.offered(), |a: f64| srgb(0xffffff, a));
+    let (white, light) = (plan.offered(), |a: f64| native_color_alpha(0xffffff, a));
     let label = if white {
         light(1.)
     } else {
-        srgb(here.text, 1.)
+        native_color_alpha(here.text, 1.)
     };
     let secondary = if white {
-        srgb(pm_shell::brand::AEROLITE_TINT, 0.78)
+        native_color_alpha(pm_shell::brand::AEROLITE_TINT, 0.78)
     } else {
-        srgb(here.secondary, 1.)
+        native_color_alpha(here.secondary, 1.)
     };
     let quiet = if white {
-        srgb(pm_shell::brand::AEROLITE_TINT, 0.60)
+        native_color_alpha(pm_shell::brand::AEROLITE_TINT, 0.60)
     } else {
-        srgb(here.muted, 1.)
+        native_color_alpha(here.muted, 1.)
     };
     let p = padding();
     let (x, width) = (card.origin.x + p, card.size.width - 2. * p);
@@ -462,7 +462,7 @@ fn draw_card(plan: &Plan, card: NSRect, r: f64, dark: bool, pixel: f64) {
         line(status, &ty.note, &quiet, NSPoint::new(x, y), width);
     }
     if white {
-        srgb(pm_shell::brand::AEROLITE_LIGHT, 0.16)
+        native_color_alpha(pm_shell::brand::AEROLITE_LIGHT, 0.16)
     } else {
         NSColor::separatorColor()
     }
@@ -475,7 +475,7 @@ fn draw_card(plan: &Plan, card: NSRect, r: f64, dark: bool, pixel: f64) {
     let text_x = x + side + space().sm as f64;
     let text = width - (text_x - x);
     let mark = if white {
-        srgb(pm_shell::brand::AEROLITE_SKY, 1.)
+        native_color_alpha(pm_shell::brand::AEROLITE_SKY, 1.)
     } else {
         secondary.clone()
     };
@@ -598,10 +598,10 @@ impl Plans {
                 };
                 button.setBezelStyle(NSBezelStyle::Push);
                 button.setControlSize(NSControlSize::Regular);
-                button.setBezelColor(Some(&srgb(pm_shell::brand::AEROLITE_SKY, 1.)));
+                button.setBezelColor(Some(&native_color_alpha(pm_shell::brand::AEROLITE_SKY, 1.)));
                 let btn_attrs = attributes(
                     &font(text_size().base, st().heading_weight),
-                    &srgb(pm_shell::brand::AEROLITE_NIGHT, 1.),
+                    &native_color_alpha(pm_shell::brand::AEROLITE_NIGHT, 1.),
                 );
                 let attr_title = unsafe {
                     NSAttributedString::initWithString_attributes(

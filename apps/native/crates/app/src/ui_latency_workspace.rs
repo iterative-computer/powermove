@@ -62,8 +62,6 @@ const EFFECTS: [&str; 8] = [
 ];
 const VSYNC: Duration = Duration::from_nanos(8_333_333);
 
-// ------------------------------------------------------------- the dock
-
 /// The shell's integration: built-in panels only, bodies as the app builds
 /// them.
 struct Dock {
@@ -163,8 +161,6 @@ impl pm_shell::integration::Integration for Dock {
         )
     }
 }
-
-// -------------------------------------------------------- the workspace
 
 struct Workspace {
     /// Publications that reached each view since the last case.
@@ -484,8 +480,6 @@ impl Workspace {
     }
 }
 
-// ---------------------------------------------------- playback driver
-
 /// A real engine viewer playing offscreen, ticked on the display's
 /// cadence from the main thread, as the display link does.
 struct Playback {
@@ -672,8 +666,6 @@ impl Playback {
         self.tick_ms.clear();
     }
 }
-
-// ----------------------------------------------------------------- cases
 
 /// One timed iteration around `input`: the result drawn, playback ticking
 /// meanwhile when it runs.

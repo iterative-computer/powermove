@@ -35,8 +35,8 @@ use crate::queries::QueryContext;
 use crate::selection::Selection;
 use crate::tx::{Ack, Notice, RealmMessage, Request, Writer};
 
-// ── a small oneshot future (no runtime dependency) ─────────────────────────
 
+// A small oneshot future (no runtime dependency).
 struct Slot<T> {
     value: Option<T>,
     waker: Option<Waker>,
@@ -217,7 +217,6 @@ fn assert_not_main_thread() {
     }
 }
 
-// ── publication ─────────────────────────────────────────────────────────────
 
 /// Undo menu state.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -2056,7 +2055,6 @@ mod fault_tests;
 #[path = "actor_undo_race_tests.rs"]
 mod undo_race_tests;
 
-// ── the UI's synchronous query mirror ───────────────────────────────────────
 
 /// A [`QueryContext`] owned by the UI thread, following published changes.
 pub struct QueryMirror {

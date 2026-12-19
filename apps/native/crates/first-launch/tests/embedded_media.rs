@@ -1,5 +1,5 @@
 //! A project whose media exist only inside its v1 project file. The fixtures
-//! were written by v1.2.0's own save path (`fixtures/v1-embedded/generate.ts`):
+//! were written by v1.2.0's own save path:
 //! the library entry's `savedHash` is v1's fingerprint of the project JSON,
 //! never the file's SHA-256, so media must be found per asset.
 mod support;

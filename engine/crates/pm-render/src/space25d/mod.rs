@@ -47,17 +47,6 @@ pub const DRAWN_TYPES: [&str; 11] = [
 /// `Float32Array`), applied to `(u, v, 1)`.
 pub type Plane = [f64; 9];
 
-/// `compositionOrderedLayers(PM, pass, T)` for a pass in stack order (top
-/// first): runs of 2.5D layers depth ordered, 3D object blocks kept in
-/// stack order (the 3D scene pass orders the models it draws).
-pub fn order<'d>(
-    scope: &mut Scope<'_, 'd>,
-    pass: Vec<&'d Node>,
-    time: f64,
-) -> JsResult<Vec<&'d Node>> {
-    scope.pick_order(&pass, time)
-}
-
 /// The homography of a 2.5D layer's content quad in target pixels, or
 /// `None` for a flat layer: `planeMatrix(PM, L, T)` with today's
 /// `outputScale` (`scale`) and the quad's size `w × h` and anchor `(ax,

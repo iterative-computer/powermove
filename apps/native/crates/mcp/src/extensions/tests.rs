@@ -72,7 +72,7 @@ impl Fixture {
         self.host.roots[1].clone()
     }
 }
-fn extension(dir: &Path, id: &str, body: &str) {
+pub(super) fn extension(dir: &Path, id: &str, body: &str) {
     fs::create_dir_all(dir.join(id)).unwrap();
     fs::write(
         dir.join(id).join("manifest.json"),

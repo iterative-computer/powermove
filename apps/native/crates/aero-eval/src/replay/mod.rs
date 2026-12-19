@@ -12,7 +12,6 @@
 //! [`Review`] before it may enter the public repo ([`Recording::validate_for_repo`]).
 pub mod hold;
 pub mod http;
-pub mod recorder;
 pub mod replayer;
 pub mod sse;
 

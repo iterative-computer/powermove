@@ -135,12 +135,6 @@ fn tiff_orientation(t: &[u8]) -> Option<u8> {
     None
 }
 
-/// Reads the header.
-pub fn info(bytes: &[u8]) -> Result<JpegInfo> {
-    let h = Handle::new()?;
-    header(&h, bytes)
-}
-
 fn header(h: &Handle, bytes: &[u8]) -> Result<JpegInfo> {
     // Keep ICC profiles (APP2) for tj3GetICCProfile.
     h.set(tj::TJPARAM_SAVEMARKERS, 2)?;

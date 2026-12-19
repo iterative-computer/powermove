@@ -68,7 +68,7 @@ and placed as follows; nothing else is added:
 | Hue mapping | the same pull-down, section `Hue Mapping`, with the shipped options (Title Case, checkmarked) |
 | Gradient midpoint | a small diamond (`m.keyframe − 2`) between adjacent stops on the gradient bar, draggable; ←/→ ±1 % when focused |
 | Eyedropper | as §7 (`NSColorSampler`) |
-| Recent colours | §7 row stays (native addition, marked as such in surfaces.md) |
+| Recent colours | §7 row stays (native addition) |
 
 ## S051 Text context menu and text services
 

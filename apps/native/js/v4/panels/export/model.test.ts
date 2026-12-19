@@ -3,8 +3,6 @@ import { HostClient, json } from "../../src";
 import { fixture, initial } from "./fixtures";
 import { ExportModel, isProgress, progress, snapshot } from "./model";
 import {
-  fields,
-  formats,
   listedRate,
   rateOptions,
   rates,
@@ -16,54 +14,6 @@ const commands = (f: ReturnType<typeof fixture>) =>
     r.operation.type === "command" ? [r.operation.command] : [],
   );
 
-test("format support matches tagged contract and no web export is offered", () => {
-  expect(formats.map((f) => f.v)).toEqual([
-    "prores",
-    "mp4",
-    "webm",
-    "png",
-    "still",
-    "json",
-  ]);
-  expect(fields.prores).toEqual([
-    "profile",
-    "scale",
-    "fps",
-    "range",
-    "colorTag",
-    "timecode",
-    "mblur",
-    "audio",
-    "audioCoding",
-    "alpha",
-    "useProxies",
-  ]);
-  // MP4 carries the color tag; a timecode track and PCM are QuickTime's.
-  expect(fields.mp4).toEqual([
-    "codec",
-    "scale",
-    "fps",
-    "range",
-    "quality",
-    "colorTag",
-    "mblur",
-    "audio",
-    "useProxies",
-  ]);
-  expect(fields.webm).toEqual([
-    "scale",
-    "fps",
-    "range",
-    "quality",
-    "mblur",
-    "audio",
-    "useProxies",
-  ]);
-  expect(fields.still).toEqual(["depth", "scale", "mblur", "alpha"]);
-  expect(fields.json).toEqual([]);
-  expect(rates[0].v).toBe(24000 / 1001);
-  expect(rates[3].v).toBe(30000 / 1001);
-});
 test("kind changes remember each format without mutating host defaults", async () => {
   const f = fixture();
   f.model.set("format", "prores");

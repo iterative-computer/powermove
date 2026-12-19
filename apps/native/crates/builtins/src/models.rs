@@ -61,6 +61,7 @@ pub(crate) struct Models {
     pub facts: std::sync::Arc<Value>,
     pub fields: BTreeMap<String, String>,
     pub platform: Vec<(String, Value)>,
+    pub typed_platform: Vec<crate::PlatformAction>,
     /// The export the viewer last measured a 3D estimate for (size, length,
     /// revision), so the sheet asks once per change.
     pub export_estimate_key: Option<String>,
@@ -195,6 +196,7 @@ impl Models {
             facts: std::sync::Arc::new(json!({"time":0.,"playing":false,"stage":[640.,360.],"light":false})),
             fields: BTreeMap::new(),
             platform: vec![],
+            typed_platform: vec![],
             export_estimate_key: None,
             export_estimate_seen: (String::new(), 0),
             agent,
@@ -797,14 +799,12 @@ impl Backend {
             .map_err(|e| format!("{e:?}"))?;
         if let Some(outcome) = reply.outcome.as_mut() {
             for effect in outcome.effects.drain(..) {
-                self.native.platform.push((
-                    "project.effect".into(),
-                    serde_json::to_value(pm_panel_media::HostRequest {
+                self.native
+                    .typed_platform
+                    .push(crate::PlatformAction::Project(pm_panel_media::HostRequest {
                         owner: catalog.stamp.clone(),
                         effect,
-                    })
-                    .map_err(|e| e.to_string())?,
-                ));
+                    }));
             }
             if let Some(edit) = outcome.edit.take() {
                 let prepared = catalog
@@ -2732,38 +2732,9 @@ impl Backend {
                         return Ok(NativeCommand::Kernel(request));
                     }
                     pm_panel_viewerchrome::Effect::Host(action) => {
-                        use pm_panel_viewerchrome::{HostAction, TransportAction};
-                        let action = match action {
-                            HostAction::Transport(action) => match action {
-                                TransportAction::Seek(time) => json!({"kind":"seek","time":time}),
-                                TransportAction::Step(frames) => {
-                                    json!({"kind":"command","name":"stepFrames","args":[frames]})
-                                }
-                                TransportAction::Toggle => json!({"kind":"command","name":"play"}),
-                                TransportAction::Start => {
-                                    json!({"kind":"command","name":"gotoStart"})
-                                }
-                                TransportAction::End => json!({"kind":"command","name":"gotoEnd"}),
-                                TransportAction::WorkIn => {
-                                    json!({"kind":"command","name":"gotoWorkIn"})
-                                }
-                                TransportAction::WorkOut => {
-                                    json!({"kind":"command","name":"gotoWorkOut"})
-                                }
-                                TransportAction::Pause => json!({"kind":"pause"}),
-                            },
-                            HostAction::OpenComposition(id) => {
-                                json!({"kind":"openComposition","id":id})
-                            }
-                            HostAction::FocusGroup(id) => {
-                                json!({"kind":"focusGroup","id":id})
-                            }
-                            HostAction::Command { id, args } => {
-                                json!({"kind":"command","name":id,"args":args.iter().map(wire).collect::<Vec<_>>()})
-                            }
-                            other => json!({"kind":"unavailable","action":format!("{other:?}")}),
-                        };
-                        self.native.platform.push(("viewer.action".into(), action));
+                        self.native
+                            .typed_platform
+                            .push(crate::PlatformAction::Viewer(action));
                         Value::Null
                     }
                 }

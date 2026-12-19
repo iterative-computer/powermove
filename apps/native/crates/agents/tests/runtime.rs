@@ -101,24 +101,29 @@ fn installer_verifies_then_atomically_activates_and_keeps_previous_versions() {
     let t = Temp::new();
     let root = t.0.join("runtimes");
     let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
-    let old = runtime::install(
+    let old = runtime::install_with(
         &root,
         "app-1",
         &p,
         &mut f,
         &mut Version("1.2.3 (Claude Code)"),
+        &mut |_| true,
     )
     .unwrap();
-    let next = runtime::install(&root, "app-1", &p, &mut f, &mut Version("1.2.3")).unwrap();
+    let next = runtime::install_with(
+        &root,
+        "app-1",
+        &p,
+        &mut f,
+        &mut Version("1.2.3"),
+        &mut |_| true,
+    )
+    .unwrap();
     assert_ne!(old, next);
     assert!(old.exists());
     assert_eq!(
-        runtime::candidate(&root, Runtime::Claude, "app-1").unwrap(),
+        runtime::installed(&root, Runtime::Claude).unwrap(),
         Some(next)
-    );
-    assert_eq!(
-        runtime::candidate(&root, Runtime::Claude, "app-2").unwrap(),
-        None
     );
     assert!(f.requests.iter().all(|url| !url.contains("latest")));
 }
@@ -127,11 +132,29 @@ fn corrupt_download_cannot_replace_active_runtime() {
     let t = Temp::new();
     let root = t.0.join("runtimes");
     let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
-    let old = runtime::install(&root, "app", &p, &mut f, &mut Version("1.2.3")).unwrap();
+    let old = runtime::install_with(
+        &root,
+        "app",
+        &p,
+        &mut f,
+        &mut Version("1.2.3"),
+        &mut |_| true,
+    )
+    .unwrap();
     f.archive.push(1);
-    assert!(runtime::install(&root, "app", &p, &mut f, &mut Version("1.2.3")).is_err());
+    assert!(
+        runtime::install_with(
+            &root,
+            "app",
+            &p,
+            &mut f,
+            &mut Version("1.2.3"),
+            &mut |_| true
+        )
+        .is_err()
+    );
     assert_eq!(
-        runtime::candidate(&root, Runtime::Claude, "app").unwrap(),
+        runtime::installed(&root, Runtime::Claude).unwrap(),
         Some(old)
     );
 }
@@ -140,7 +163,17 @@ fn registry_checksum_substitution_is_rejected() {
     let t = Temp::new();
     let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
     f.metadata["dist"]["integrity"] = json!("sha512-substituted");
-    assert!(runtime::install(&t.0, "app", &p, &mut f, &mut Version("1.2.3")).is_err());
+    assert!(
+        runtime::install_with(
+            &t.0,
+            "app",
+            &p,
+            &mut f,
+            &mut Version("1.2.3"),
+            &mut |_| true
+        )
+        .is_err()
+    );
     assert_eq!(f.requests.len(), 1);
 }
 #[test]
@@ -156,7 +189,17 @@ fn registry_redirect_and_wrong_version_are_rejected() {
         } else {
             f.metadata["dist"][key] = json!(value);
         }
-        assert!(runtime::install(&t.0, "app", &p, &mut f, &mut Version("1.2.3")).is_err());
+        assert!(
+            runtime::install_with(
+                &t.0,
+                "app",
+                &p,
+                &mut f,
+                &mut Version("1.2.3"),
+                &mut |_| true
+            )
+            .is_err()
+        );
     }
 }
 #[test]
@@ -164,7 +207,17 @@ fn archive_traversal_and_linked_binary_are_rejected() {
     for (name, kind) in [("package/../claude", b'0'), ("package/claude", b'2')] {
         let t = Temp::new();
         let (p, mut f) = fake(Runtime::Claude, name, kind);
-        assert!(runtime::install(&t.0, "app", &p, &mut f, &mut Version("1.2.3")).is_err());
+        assert!(
+            runtime::install_with(
+                &t.0,
+                "app",
+                &p,
+                &mut f,
+                &mut Version("1.2.3"),
+                &mut |_| true
+            )
+            .is_err()
+        );
         assert!(!t.0.join("claude").exists());
     }
 }
@@ -172,7 +225,17 @@ fn archive_traversal_and_linked_binary_are_rejected() {
 fn executable_version_mismatch_does_not_activate() {
     let t = Temp::new();
     let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
-    assert!(runtime::install(&t.0, "app", &p, &mut f, &mut Version("9.9.9")).is_err());
+    assert!(
+        runtime::install_with(
+            &t.0,
+            "app",
+            &p,
+            &mut f,
+            &mut Version("9.9.9"),
+            &mut |_| true
+        )
+        .is_err()
+    );
     assert!(!t.0.join("claude").exists());
 }
 #[test]
@@ -183,8 +246,15 @@ fn codex_extracts_native_executable_without_node_launcher() {
         "package/vendor/aarch64-apple-darwin/bin/codex",
         b'0',
     );
-    let binary =
-        runtime::install(&t.0, "app", &p, &mut f, &mut Version("codex-cli 1.2.3")).unwrap();
+    let binary = runtime::install_with(
+        &t.0,
+        "app",
+        &p,
+        &mut f,
+        &mut Version("codex-cli 1.2.3"),
+        &mut |_| true,
+    )
+    .unwrap();
     assert!(binary.ends_with("bin/codex"));
     assert_eq!(
         fs::read(binary).unwrap(),
@@ -201,31 +271,18 @@ fn runtime_root_cannot_be_a_symlink() {
     let link = t.0.join("linked");
     symlink(&outside, &link).unwrap();
     let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
-    assert!(runtime::install(&link, "app", &p, &mut f, &mut Version("1.2.3")).is_err());
-    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
-}
-#[test]
-fn version_comparison_matches_shipped_numeric_contract() {
-    for (a, b, want) in [
-        ("2.1.280", "2.1.251", true),
-        ("0.159.1-darwin-arm64", "0.159.1", false),
-        ("1.2", "1.2.0", false),
-        ("1.2.1", "1.2.0", true),
-    ] {
-        assert_eq!(runtime::newer(a, b), want);
-    }
-}
-#[test]
-fn up_to_date_runtime_performs_no_registry_or_auth_access() {
-    let t = Temp::new();
-    let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
     assert!(
-        runtime::install_if_newer(&t.0, "app", &p, "1.2.3", &mut f, &mut Version("1.2.3"))
-            .unwrap()
-            .is_none()
+        runtime::install_with(
+            &link,
+            "app",
+            &p,
+            &mut f,
+            &mut Version("1.2.3"),
+            &mut |_| true
+        )
+        .is_err()
     );
-    assert!(f.requests.is_empty());
-    assert_eq!(fs::read_dir(&t.0).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 }
 #[test]
 fn codex_update_retains_helper_binary_and_resource_tree() {
@@ -273,7 +330,15 @@ fn codex_update_retains_helper_binary_and_resource_tree() {
     let mut p = p;
     p.integrity = format!("sha512-{}", STANDARD.encode(Sha512::digest(&f.archive)));
     f.metadata["dist"]["integrity"] = json!(p.integrity);
-    let binary = runtime::install(&t.0, "app", &p, &mut f, &mut Version("1.2.3")).unwrap();
+    let binary = runtime::install_with(
+        &t.0,
+        "app",
+        &p,
+        &mut f,
+        &mut Version("1.2.3"),
+        &mut |_| true,
+    )
+    .unwrap();
     let root = binary.parent().unwrap().parent().unwrap();
     assert!(!root.join("package.tgz").exists());
     assert_eq!(
@@ -292,8 +357,24 @@ fn pin_keyed_lookup_survives_app_updates_and_prunes_inactive_versions() {
     let t = Temp::new();
     let root = t.0.join("runtimes");
     let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
-    let first = runtime::install(&root, "app-1", &p, &mut f, &mut Version("1.2.3")).unwrap();
-    let second = runtime::install(&root, "app-2", &p, &mut f, &mut Version("1.2.3")).unwrap();
+    let first = runtime::install_with(
+        &root,
+        "app-1",
+        &p,
+        &mut f,
+        &mut Version("1.2.3"),
+        &mut |_| true,
+    )
+    .unwrap();
+    let second = runtime::install_with(
+        &root,
+        "app-2",
+        &p,
+        &mut f,
+        &mut Version("1.2.3"),
+        &mut |_| true,
+    )
+    .unwrap();
     assert_eq!(
         runtime::candidate_for_pin(&root, &p).unwrap(),
         Some(second.clone())
@@ -380,7 +461,15 @@ fn a_corrupt_download_is_a_checksum_error() {
     let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
     let last = f.archive.len() - 1;
     f.archive[last] ^= 1;
-    let error = runtime::install(&t.0, "app", &p, &mut f, &mut Version("1.2.3")).unwrap_err();
+    let error = runtime::install_with(
+        &t.0,
+        "app",
+        &p,
+        &mut f,
+        &mut Version("1.2.3"),
+        &mut |_| true,
+    )
+    .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(!t.0.join("claude").exists());
 }

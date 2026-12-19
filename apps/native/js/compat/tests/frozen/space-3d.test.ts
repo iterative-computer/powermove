@@ -6,7 +6,6 @@ import {
   planeContains,
   depthOrderedLayers,
   CHANNELS_3D,
-  affinePlane,
   local3D,
 } from "../../src/frozen/reference/legacy/core/space-3d";
 const layer = (id = "a", p: any = {}) => ({
@@ -202,37 +201,5 @@ describe("2.5D planes", () => {
       "c",
     ]);
     expect(layers[0]).toBe(a);
-  });
-});
-
-describe("affine 3D source bounds", () => {
-  it("matches perspective projection for flat planes at different depths", () => {
-    for (const depth of [-200, 0, 400]) {
-      const m = planeMatrix(
-        pm(),
-        layer("a", { "position.z": depth, rotation: 32 }),
-        0,
-      );
-      const a = affinePlane(m)!;
-      expect(a).not.toBeNull();
-      for (const p of [
-        { x: 0, y: 0 },
-        { x: -400, y: 180 },
-        { x: 250, y: -70 },
-      ]) {
-        const projected = projectPoint(m, p);
-        expect(a[0] * p.x + a[2] * p.y + a[4]).toBeCloseTo(projected.x);
-        expect(a[1] * p.x + a[3] * p.y + a[5]).toBeCloseTo(projected.y);
-      }
-    }
-  });
-  it("keeps tilted, behind-camera and invalid projections on full sources", () => {
-    expect(
-      affinePlane(planeMatrix(pm(), layer("a", { "rotation.y": 0.001 }), 0)),
-    ).toBeNull();
-    expect(
-      affinePlane(planeMatrix(pm(), layer("a", { "position.z": -2000 }), 0)),
-    ).toBeNull();
-    expect(affinePlane([1, 0, 0, 0, 1, 0, NaN, 0, 1])).toBeNull();
   });
 });

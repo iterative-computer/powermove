@@ -436,8 +436,7 @@ impl GizmoSurface {
     }
 
     pub(super) fn pen_reread(&mut self, cx: &mut Context<Self>) {
-        self.pen_reading += 1;
-        self.pen_read_again = false;
+        self.pen_read.bump();
         let tool = self.host.tool(cx);
         let mode_changed =
             std::mem::replace(&mut self.pen_editing, tool.edits_points()) != tool.edits_points();
@@ -471,12 +470,9 @@ impl GizmoSurface {
         if tool != Tool::Pen {
             self.pen_active = None;
         }
-        if self.pen_read_out {
-            self.pen_read_again = true;
+        let Some(ticket) = self.pen_read.start(()) else {
             return;
-        }
-        self.pen_read_out = true;
-        let ticket = self.pen_reading;
+        };
         let own_work = self.busy || !self.queue.is_empty() || self.pen_drag.is_some();
         let kernel = self.kernel.clone();
         let project = self.project.clone();
@@ -510,9 +506,9 @@ impl GizmoSurface {
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
-                s.pen_read_out = false;
-                if s.pen_reading != ticket {
-                    if s.pen_read_again {
+                s.pen_read.end();
+                if !s.pen_read.is_current(ticket) {
+                    if s.pen_read.take_pending().is_some() {
                         s.pen_reread(cx);
                     }
                     return;

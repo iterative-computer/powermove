@@ -1,6 +1,7 @@
 //! Color metadata (section 13 probe item 2) and its interpretation under
 //! section 9's rules for sources that are untagged.
 
+use super::camera_log::CameraLog;
 use crate::ff::CodecInfo;
 use crate::interpret::Origin;
 use crate::sys::ffmpeg as ff;
@@ -62,11 +63,18 @@ pub fn video_reading(tagged: &TaggedColor, width: u32, height: u32) -> VideoRead
 /// primaries Rec.709. The importer converts sRGB stills with FFmpeg's BT.601
 /// default; renditions written before it tagged them carry no colour tags.
 pub fn frame_reading(color: &ColorInfo, sequence: bool) -> ColorDescription {
-    let mut desc = color.interpreted;
-    if sequence && color.tagged.matrix.is_none() {
+    sequence_reading(color.interpreted, &color.tagged, sequence)
+}
+
+fn sequence_reading(
+    mut desc: ColorDescription,
+    tags: &TaggedColor,
+    sequence: bool,
+) -> ColorDescription {
+    if sequence && tags.matrix.is_none() {
         desc.matrix = MatrixCoefficients::Bt601;
     }
-    if sequence && color.tagged.primaries.is_none() {
+    if sequence && tags.primaries.is_none() {
         desc.primaries = Primaries::Bt709;
     }
     desc
@@ -180,6 +188,9 @@ pub struct ColorInfo {
     pub tagged: TaggedColor,
     /// Section 9's reading (Interpret Footage can override it).
     pub interpreted: ColorDescription,
+    /// Camera metadata does not change the reading for already-saved assets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) camera_log: Option<CameraLog>,
     /// One line per rule that filled in an untagged value.
     pub defaults_applied: Vec<String>,
     /// Where each value of `interpreted` came from (Interpret Footage shows
@@ -190,26 +201,72 @@ pub struct ColorInfo {
     /// Size of an embedded ICC profile and its BLAKE3 hash.
     pub icc: Option<IccProfile>,
     pub hdr: Option<HdrFormat>,
-    /// An image sequence's proxy or optimized movie (pm-proxy's BT.2020 PQ
-    /// carrier) whose every frame holds this HDR signal ([`HDR_FRAMES_TAG`]):
-    /// it is tone mapped as its frames are.
-    pub hdr_frames: Option<Transfer>,
+    /// What an image sequence's proxy or optimized movie holds of its frames
+    /// ([`SEQUENCE_FRAMES_TAG`]); `None` for any other movie.
+    pub sequence_frames: Option<SequenceFrames>,
 }
 
-/// The container tag pm-proxy writes on a sequence's PQ carrier when every
-/// frame is an HDR signal: `pq` or `hlg`.
-pub const HDR_FRAMES_TAG: &str = "com.powermove.hdr-frames";
+/// What the movie pm-proxy makes of an image sequence holds of its frames,
+/// so it is drawn as they are drawn. A movie has one colour reading; frames
+/// that need more than [`SequenceFrames::Codes`] are converted to BT.2020
+/// light in PQ (a "carrier").
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SequenceFrames {
+    /// The frames' own code values: every interpretation of the frames
+    /// applies to the movie.
+    Codes,
+    /// A carrier of SDR or scene-linear frames: drawn as light, never tone
+    /// mapped.
+    Light,
+    /// A carrier of frames that all hold this HDR signal (PQ or HLG), tone
+    /// mapped from this peak in cd/m².
+    Hdr { signal: Transfer, peak_nits: f64 },
+    /// A carrier of frames that are not all tone mapped alike (HDR among
+    /// SDR, two signals, or two peaks): no one reading draws them.
+    Varied,
+}
 
-/// The HDR signal a container's [`HDR_FRAMES_TAG`] names.
-pub fn hdr_frames(metadata: &[(String, String)]) -> Option<Transfer> {
-    metadata
-        .iter()
-        .find(|(k, _)| k == HDR_FRAMES_TAG)
-        .and_then(|(_, v)| match v.as_str() {
-            "pq" => Some(Transfer::Pq),
-            "hlg" => Some(Transfer::Hlg),
-            _ => None,
-        })
+/// The container tag that carries [`SequenceFrames`].
+pub const SEQUENCE_FRAMES_TAG: &str = "com.powermove.sequence-frames";
+
+impl SequenceFrames {
+    /// The tag's value: `codes`, `light`, `varied`, or the signal and its
+    /// peak (`pq 1624`).
+    pub fn tag(self) -> String {
+        match self {
+            Self::Codes => "codes".into(),
+            Self::Light => "light".into(),
+            Self::Hdr { signal, peak_nits } => {
+                let name = if signal == Transfer::Hlg { "hlg" } else { "pq" };
+                format!("{name} {peak_nits}")
+            }
+            Self::Varied => "varied".into(),
+        }
+    }
+
+    /// The tag's meaning in a container's metadata, for a movie read with
+    /// `transfer`: only a PQ movie is a carrier.
+    pub fn of(metadata: &[(String, String)], transfer: Transfer) -> Option<Self> {
+        let (_, value) = metadata.iter().find(|(k, _)| k == SEQUENCE_FRAMES_TAG)?;
+        let frames = match value.split_once(' ') {
+            None => match value.as_str() {
+                "codes" => return Some(Self::Codes),
+                "light" => Self::Light,
+                "varied" => Self::Varied,
+                _ => return None,
+            },
+            Some((signal, peak)) => Self::Hdr {
+                signal: match signal {
+                    "pq" => Transfer::Pq,
+                    "hlg" => Transfer::Hlg,
+                    _ => return None,
+                },
+                peak_nits: peak.parse().ok().filter(|p: &f64| p.is_finite() && *p > 0.0)?,
+            },
+        };
+        (transfer == Transfer::Pq).then_some(frames)
+    }
 }
 
 /// The origin of each value of [`ColorInfo::interpreted`].
@@ -254,20 +311,13 @@ pub fn log_space(logs: &[u8]) -> Option<(Transfer, Primaries)> {
     }
 }
 
-/// Reads tags from FFmpeg's codec parameters and the MOV `colr` and `logs`
-/// atoms, then applies section 9 ("Per-source interpretation"):
-///
-/// * untagged matrix, primaries, transfer and range follow [`video_reading`],
-///   the table the source monitor, composition and export share;
-/// * MJPEG, `yuvj`, and RGB codecs are full range;
-/// * untagged chroma siting is left (type 0);
-/// * BT.709, BT.601, BT.2020 SDR, and sRGB transfers read as display encoding E.
-pub fn interpret(
+pub(crate) fn interpret_with_camera_log(
     info: &CodecInfo,
     colr: Option<&[u8]>,
     logs: Option<&[u8]>,
     side: &SideData,
     alpha: Option<AlphaMode>,
+    camera_log: Option<CameraLog>,
 ) -> ColorInfo {
     let mut tagged = TaggedColor {
         primaries: tag(info.color_primaries, &[2, 0]),
@@ -405,6 +455,24 @@ pub fn interpret(
         }
         _ => primaries,
     };
+    // A camera log in other metadata can replace generic SDR placeholders
+    // but never a declared HDR signal, nor a log the file names itself (above).
+    // Matrix and range describe the stored codes. A log known only by its
+    // transfer (an MXF label) takes the primaries the file declares, and the
+    // camera's own gamut only when it declares none.
+    let camera_log = camera_log
+        .filter(|_| {
+            log.is_none()
+                && side.dovi.is_none()
+                && !matches!(transfer, Transfer::Pq | Transfer::Hlg)
+        })
+        .map(|camera| match camera.gamut {
+            super::camera_log::Gamut::Declared if tagged.primaries.is_some() => CameraLog {
+                primaries,
+                ..camera
+            },
+            _ => camera,
+        });
     let matrix = if rgb_format {
         from[2] = Some(file("RGB pixel format"));
         MatrixCoefficients::Identity
@@ -526,6 +594,7 @@ pub fn interpret(
     };
     ColorInfo {
         tagged,
+        camera_log,
         interpreted: ColorDescription {
             primaries,
             transfer,
@@ -546,7 +615,7 @@ pub fn interpret(
             data: d.clone(),
         }),
         hdr,
-        hdr_frames: None,
+        sequence_frames: None,
     }
 }
 
@@ -724,11 +793,12 @@ mod interpret_tests {
                 (256, 144, [2, 2, 1], Bt709),
                 (1920, 1080, [2, 2, 2], Bt709),
             ] {
-                let c = interpret(
+                let c = interpret_with_camera_log(
                     &info(codec, w, h, tags),
                     None,
                     None,
                     &SideData::default(),
+                    None,
                     None,
                 );
                 let table = video_reading(&c.tagged, w as u32, h as u32);
@@ -754,6 +824,18 @@ mod interpret_tests {
             }
         }
     }
+
+    #[test]
+    fn conflicting_camera_metadata_does_not_override_hdr_tags() {
+        let log = Some(super::super::camera_log::v_log());
+        for tag in [16, 18] {
+            let codec = info("hevc", 1920, 1080, [9, tag, 9]);
+            assert_eq!(
+                interpret_with_camera_log(&codec, None, None, &SideData::default(), None, log),
+                interpret_with_camera_log(&codec, None, None, &SideData::default(), None, None)
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -773,7 +855,7 @@ mod electron_tests {
         info.color_primaries = tags[0] as _;
         info.color_trc = tags[1] as _;
         info.color_space = tags[2] as _;
-        interpret(&info, None, None, &SideData::default(), None)
+        interpret_with_camera_log(&info, None, None, &SideData::default(), None, None)
     }
 
     #[test]

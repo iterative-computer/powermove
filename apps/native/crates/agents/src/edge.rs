@@ -107,12 +107,6 @@ impl Secrets for RefusedKeychain {
     }
 }
 impl FakeKeychain {
-    /// The development switch's fake store, when the environment names one.
-    pub fn from_env(vars: &BTreeMap<String, String>) -> Option<Self> {
-        vars.get("PM_AGENT_FAKE_KEYCHAIN")
-            .filter(|p| cfg!(debug_assertions) && p.ends_with(".json"))
-            .map(|p| Self(p.into()))
-    }
     fn key(service: &str, account: &str) -> String {
         format!("{service}\t{account}")
     }
@@ -563,11 +557,6 @@ mod tests {
         assert!((0..8).all(|i| a.read("S", &format!("k{i}")).unwrap().is_some()));
         b.delete("S", "a").unwrap();
         assert_eq!(a.read("S", "a").unwrap(), None);
-        let vars = BTreeMap::from([(
-            "PM_AGENT_FAKE_KEYCHAIN".to_owned(),
-            path.display().to_string(),
-        )]);
-        assert!(FakeKeychain::from_env(&vars).is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

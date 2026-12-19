@@ -797,7 +797,6 @@ fn matte_depth_cycles_and_group_sources() {
     assert!(close(px(&rgba, 8, 4, 4), [1.0, 1.0, 1.0, 1.0], 1e-6));
 }
 
-// ── Effects through a test host ──────────────────────────────────────
 
 const EFFECT_WGSL: &str = r#"
 struct P { shift: vec4<i32>, mode: vec4<i32> };

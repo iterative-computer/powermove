@@ -119,12 +119,7 @@ fn is_still(path: &Path) -> Result<bool> {
 }
 
 /// The facts of a file, read with `interpret` (an asset's `interpret`
-/// member as JSON text), its lengths measured by its presentation.
-pub fn media_facts(path: &Path, interpret: Option<&str>) -> Result<MediaFacts> {
-    media_facts_as(path, interpret, ClipTiming::Presentation)
-}
-
-/// [`media_facts`] with the lengths (`duration`, `audio_duration`) an
+/// member as JSON text), with the lengths (`duration`, `audio_duration`) an
 /// asset with `timing` reads: a relinked asset keeps its own reading.
 pub fn media_facts_as(
     path: &Path,
@@ -409,6 +404,7 @@ fn video_facts(
                     4 => "BT.2446 Method A",
                     5 => "BT.2446 Method C",
                     7 => "Apple Log to Rec.709",
+                    8 => "Reference",
                     _ => "Perceptual",
                 },
                 t.peak_nits

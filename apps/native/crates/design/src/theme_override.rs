@@ -375,146 +375,11 @@ impl ThemeOverride {
         Ok(resolved.schema())
     }
 
-    /// Authentic Adobe After Effects dark slate/blue theme preset
-    /// (`#1D1D1D` canvas, `#232323` surface, `#2D8CEB` accent, `#383838` borders).
-    pub fn after_effects_preset() -> Self {
-        let mut dark = BTreeMap::new();
-        for (k, v) in [
-            ("colors.window", "#1D1D1D"),
-            ("colors.viewer", "#1D1D1D"),
-            ("colors.panel", "#232323"),
-            ("colors.panel_secondary", "#1D1D1D"),
-            ("colors.field", "#1A1A1A"),
-            ("colors.floating", "#2C2C2C"),
-            ("colors.hover", "#2E2E2E"),
-            ("colors.separator", "#383838"),
-            ("colors.text", "#E0E0E0"),
-            ("colors.secondary", "#B0B0B0"),
-            ("colors.muted", "#8A8A8A"),
-            ("colors.accent", "#2D8CEB"),
-            ("colors.accent_text", "#5BA8F5"),
-            ("colors.accent_wash", "#1E3A56"),
-            ("colors.focus", "#2D8CEB"),
-            ("colors.selected_fill", "#323232"),
-            ("colors.timeline_selected", "#244668"),
-            ("colors.timeline_selected_hover", "#2D5780"),
-            ("metrics.panel_radius", "4"),
-            ("metrics.control_radius", "2"),
-            ("metrics.inner_radius", "2"),
-            ("metrics.gap", "4"),
-            ("metrics.border", "1"),
-        ] {
-            dark.insert(k.to_owned(), v.to_owned());
-        }
-        Self {
-            mode: Some("dark".into()),
-            dark_tokens: dark,
-            light_tokens: BTreeMap::new(),
-            custom_css: None,
-        }
-    }
-
-    /// Adobe Premiere Pro dark slate/blue theme preset.
-    pub fn premiere_pro_preset() -> Self {
-        let mut dark = BTreeMap::new();
-        for (k, v) in [
-            ("colors.window", "#1B1B1B"),
-            ("colors.viewer", "#161616"),
-            ("colors.panel", "#232323"),
-            ("colors.panel_secondary", "#1B1B1B"),
-            ("colors.field", "#1A1A1A"),
-            ("colors.floating", "#2D2D2D"),
-            ("colors.separator", "#363636"),
-            ("colors.accent", "#3D82E0"),
-            ("colors.accent_text", "#6AA2EE"),
-            ("colors.focus", "#3D82E0"),
-            ("metrics.panel_radius", "4"),
-            ("metrics.control_radius", "2"),
-            ("metrics.gap", "4"),
-        ] {
-            dark.insert(k.to_owned(), v.to_owned());
-        }
-        Self {
-            mode: Some("dark".into()),
-            dark_tokens: dark,
-            light_tokens: BTreeMap::new(),
-            custom_css: None,
-        }
-    }
-
-    /// DaVinci Resolve dark charcoal theme preset.
-    pub fn davinci_resolve_preset() -> Self {
-        let mut dark = BTreeMap::new();
-        for (k, v) in [
-            ("colors.window", "#1B1B1E"),
-            ("colors.viewer", "#141417"),
-            ("colors.panel", "#242428"),
-            ("colors.panel_secondary", "#1D1D21"),
-            ("colors.field", "#19191D"),
-            ("colors.floating", "#2E2E34"),
-            ("colors.separator", "#34343B"),
-            ("colors.accent", "#E05252"),
-            ("colors.accent_text", "#F07878"),
-            ("colors.focus", "#E05252"),
-            ("metrics.panel_radius", "4"),
-            ("metrics.control_radius", "3"),
-            ("metrics.gap", "4"),
-        ] {
-            dark.insert(k.to_owned(), v.to_owned());
-        }
-        Self {
-            mode: Some("dark".into()),
-            dark_tokens: dark,
-            light_tokens: BTreeMap::new(),
-            custom_css: None,
-        }
-    }
-
-    /// Built-in Final Cut Pro dark pro studio theme preset (deep neutral grey
-    /// panels, crisp dark viewer well, Apple Pro blue accent).
-    pub fn final_cut_pro_preset() -> Self {
-        let mut dark = BTreeMap::new();
-        for (k, v) in [
-            ("colors.window", "#1E1E1E"),
-            ("colors.viewer", "#000000"),
-            ("colors.panel", "#262626"),
-            ("colors.panel_secondary", "#1E1E1E"),
-            ("colors.field", "#1A1A1A"),
-            ("colors.floating", "#323232"),
-            ("colors.separator", "#3A3A3D"),
-            ("colors.accent", "#0A84FF"),
-            ("colors.accent_text", "#409CFF"),
-            ("colors.focus", "#0A84FF"),
-            ("colors.labels.blue", "#3A6EC4"),
-            ("colors.labels.violet", "#6E4EA8"),
-            ("colors.labels.green", "#3C8F52"),
-            ("colors.labels.teal", "#2C8FA8"),
-            ("colors.labels.orange", "#C9752B"),
-            ("colors.labels.gray", "#456FA8"),
-            ("metrics.panel_radius", "4"),
-            ("metrics.control_radius", "4"),
-            ("metrics.gap", "2"),
-        ] {
-            dark.insert(k.to_owned(), v.to_owned());
-        }
-        Self {
-            mode: Some("dark".into()),
-            dark_tokens: dark,
-            light_tokens: BTreeMap::new(),
-            custom_css: None,
-        }
-    }
-
-    /// Returns a built-in theme preset by id (`"powermove"`, `"after-effects"`,
-    /// `"premiere-pro"`, `"davinci-resolve"`, `"final-cut-pro"`).
+    /// A built-in theme by preset id; Powermove's own is the stock theme.
     pub fn preset(id: &str) -> Option<Self> {
         match id {
             "powermove" | "default" => Some(Self::default()),
-            "after-effects" => Some(Self::after_effects_preset()),
-            "premiere-pro" => Some(Self::premiere_pro_preset()),
-            "davinci-resolve" => Some(Self::davinci_resolve_preset()),
-            "final-cut-pro" | "fcp" | "fcpx" => Some(Self::final_cut_pro_preset()),
-            _ => None,
+            _ => crate::presets::section(crate::presets::canonical(id), "theme"),
         }
     }
 }
@@ -525,7 +390,7 @@ mod tests {
 
     #[test]
     fn after_effects_preset_applies_authentic_colors() {
-        let preset = ThemeOverride::after_effects_preset();
+        let preset = ThemeOverride::preset("after-effects").unwrap();
         let tokens = preset
             .resolve(Scheme::Dark, Accessibility::default())
             .expect("after effects theme resolves");
@@ -622,7 +487,7 @@ mod tests {
         assert_eq!(updated.colors.labels.violet, 0x7C5BC2);
 
         // Final Cut Pro preset carries authentic clip label colours.
-        let fcp = ThemeOverride::final_cut_pro_preset()
+        let fcp = ThemeOverride::preset("final-cut-pro").unwrap()
             .resolve(Scheme::Dark, Accessibility::default())
             .expect("FCP preset resolves");
         assert_eq!(fcp.colors.labels.blue, 0x3A6EC4);

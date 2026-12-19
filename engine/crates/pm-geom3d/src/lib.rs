@@ -13,15 +13,13 @@
 //! [`gltf`] loads glTF and GLB models as three.js r180's `GLTFLoader` and
 //! today's importer do, animates them with the `AnimationMixer` rule, and
 //! picks posed models (skinned, morphed, instanced, points, lines).
-//! [`model_import`] is the formats lane's import check: `loadGltf`'s checks
-//! and normalization and the object graph three.js builds, with the facts
-//! the importer reports (Phase 3b). Recipe parts are another lane's.
+//! [`model_import`] writes imported models as GLB files.
 
 pub mod earcut;
 pub mod extrusion;
 pub mod gltf;
 #[cfg(feature = "import")]
-mod js;
+pub mod js;
 pub mod layering;
 pub mod model_import;
 pub mod normals;

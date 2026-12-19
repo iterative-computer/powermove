@@ -67,7 +67,7 @@ accident. `verify.sh` checks that afterwards with `otool -L`.
 | SVT-AV1 | 4.2.0 | BSD-3-Clause-Clear (+ AOM patent license) | AV1 encode (fixtures, after-cutover export) |
 | FreeType | 2.14.3 | FTL (BSD-style) | `drawtext` |
 | HarfBuzz | 14.6.0 | MIT | `drawtext` (FFmpeg requires it alongside FreeType) |
-| zimg | 3.0.6 | WTFPL | `zscale`, the SDR color reference (plan sections 2 and 25) |
+| zimg | 3.0.6 | WTFPL | `zscale`: every proxy's scaler, and the SDR color reference (plan sections 2 and 25) |
 | meson | 1.12.1 | Apache-2.0 | build tool only, never shipped |
 
 Dependencies are static libraries linked into the FFmpeg dylibs (zlib included: the

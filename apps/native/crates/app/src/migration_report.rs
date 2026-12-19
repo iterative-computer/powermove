@@ -114,8 +114,6 @@ impl Render for ReportWindow {
             .collect();
         kit.utility_window(
             "Migration Report",
-            None,
-            vec![],
             body.into_any_element(),
             footer,
         )

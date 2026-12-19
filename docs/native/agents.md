@@ -592,13 +592,13 @@ Codex 0.159.1 App Server protocol: for example, the tag omits text_elements on
 text inputs. That omission is replayed as shipped; no provider protocol is
 guessed from a newer SDK.
 
-`capture-oracle.cjs` uses `git show v1.2.0` and TypeScript 5.9.3 to execute the
-unmodified TypeScript client/parser methods with injected fake processes. It uses
-synthetic requests from the shipped test patterns, the shipped Claude shell
-fixture and the shipped Codex recorded NDJSON. No account, user profile, live
-provider request or private project participates. Temporary App Server paths are
-normalized to `/workspace/agent`; object property order is immaterial. The script
-records inbound/outbound JSON, user control actions and expected trace/progress/
+The transcripts in `fixtures/replay` were recorded from the unmodified v1.2.0
+client/parser methods with injected fake processes. They hold synthetic requests
+from the shipped test patterns, the shipped Claude shell fixture and the shipped
+Codex recorded NDJSON. No account, user profile, live provider request or private
+project participates. Temporary App Server paths are normalized to
+`/workspace/agent`; object property order is immaterial. Each transcript
+holds inbound/outbound JSON, user control actions and expected trace/progress/
 result events. A second fixture process replays the wire frames over real pipes.
 
 | Transcript | Compared observations | Result |
@@ -664,10 +664,7 @@ and `cargo fmt -p pm-agents --check`, without changing the shared lockfile. The
 switch does not enable experimental language features in shipped code. After the
 workspace owner adds the new package entry to the shared lock, ordinary locked
 commands need no switch. Python 3 is required only for fake-runtime pipe tests.
-TypeScript/npm are required only to regenerate reference evidence, not to build
-or run pm-agents. To regenerate, install TypeScript 5.9.3 and Codex 0.159.1 under
-`work/oracle`, then run
-`capture-oracle.cjs`; all retained inputs are public synthetic fixtures.
+All retained inputs are public synthetic fixtures.
 
 Verification on Linux: **87 Cargo tests pass** (11 transcript, 4 conversation, 10 persistence,
 32 protocol, 12 runtime, 6 process transport, and 12 workspace). Strict Clippy (`--all-targets --no-deps -D warnings`),
@@ -869,14 +866,11 @@ requires fresh run consent. Requests reaching stdio remain user questions or
 fallback approval cards. This supersedes the old claim that Claude has no
 classifier. No runtime-availability flag or live-provider pass is inferred.
 
-Three portable tests compare all arguments and stdin against **12 executions of
-main's unmodified adapter**, verify pinned source/recorder hashes, and reject
-missing instructions/schema/MCP maps. CLI JSON values compare structurally;
+Two portable tests compare all arguments and stdin against **12 executions of
+main's unmodified adapter** and reject missing instructions/schema/MCP maps. CLI JSON values compare structurally;
 all flag positions and other argument bytes remain exact. The recorder injects
 synthetic native/external MCP descriptors and instruction strings, so it tests
 launch policy, not tool catalog availability or generated workspace instructions.
-Regenerate with `node crates/agents/scripts/capture-main-claude-launch.cjs --check`
-from `apps/native` after installing the existing `work/oracle` TypeScript package.
 
 `cargo run --locked -p pm-agents --example live-provider-check` is an explicitly
 opted-in editor-only credential check. See the example's `PM_AGENT_LIVE_*`

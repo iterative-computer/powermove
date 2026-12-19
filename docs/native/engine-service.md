@@ -303,31 +303,8 @@ unlock. All physical rows below remain **UNVERIFIED**; there is no pass claim.
 | Resize/zoom placement and display moves | Not measured | **UNVERIFIED** |
 | Playback while exporting | Not measured | **UNVERIFIED** |
 
-Ready-to-run after unlocking, on power, with load below 12 and the other GUI
-lanes stopped:
-
-```sh
-source engine/env.sh
-export CARGO_TARGET_DIR="$HOME/Developer/pm-target"
-cargo +1.96.1 build --manifest-path apps/native/Cargo.toml -p pm-native-app
-bun apps/native/crates/app/tools/prepare-corpus.ts /tmp/es2-corpus
-python3 tools/perf-gate/foreground.py \
-  /tmp/es2-corpus/projects/shapes/primitives/document.json --hz 120 --seconds 60
-# Repeat at --hz 60; use the audio corpus document for the A/V row.
-# For physical scrub, add --scrub and click/drag the real timeline strip.
-# Do not count stdin seek commands as physical input.
-```
-
-The script uses the opt-in `PM_PERF_GATE` stdin seam, refuses a non-temporary
-project, creates a fresh disposable profile, logs readiness, requires positive
-presentedTime, and bounds its acquired-lock batch to under ten minutes. It
-acquires `/tmp/pm-shots/gui.lock` exclusively as `engsvc2`, retries every 30 s,
-and releases only its own lock on every exit. It never unlocks the Mac. Repeat
-with a real audio clip and inspect matching non-null `audio_host`/`display`
-values; no audio samples means no A/V result. Human scrubs must retain the
-NSEvent-origin samples and separate exact cache hits. Screenshots, if needed,
-belong only at `/tmp/pm-shots/es2-*.png`. Full §5 certification still requires
-paired Electron measurements, the required machines/corpora and ≥30 runs.
+`PM_PERF_GATE=1` lets a script drive the app over stdin and read readiness and
+output facts from stdout. The app refuses it outside a temporary project and profile.
 
 Analyze a real-app trace after graceful exit with:
 
@@ -430,13 +407,6 @@ spans are shorter than 60 seconds, and missing presentations remain missing;
 counts/scanout gaps do not establish complete content-frame delivery. The public
 shape project is 30 fps, so it cannot certify P1's 60-fps workload either.
 
-Future runs should use `python3 tools/perf-gate/foreground.py` with the documented
-arguments. Its small clock adapter uses Quartz host seconds while preserving the
-original temporary-profile, lock and timeout guards. The host clock is checked
-against independent Mach absolute ticks in the **21/21 passing** harness suite.
-Only harness code changed. Native trace NDJSON now parses without promoting
-missing display timestamps to zero. Traces and window markers remain in `/tmp`.
-
 Window-specific screenshots (outside Git): `onscreen-engine-120.png`,
 `onscreen-engine-60.png` and `onscreen-engine-audio.png` under `/tmp/pm-shots`.
 They show the actual app and were taken before their playback windows. Remaining:
@@ -469,8 +439,7 @@ stages, GPU timestamps, commit, intended target and physical presentation.
 Submitted stale frames are retained as diagnostics. Missing presentation remains
 null. Edit origins wait for a new revision, so an old playback frame cannot take
 the token. The native harness matches input, presented revision and new viewer
-identity for scrub/edit/open respectively. See `tools/perf-gate/native.py` for
-release-only, lock-owned foreground diagnostics and display restoration.
+identity for scrub/edit/open respectively.
 
 No engine, vendor, shell structure or dependency-lock changes were made.
 The only kernel edit adds actor/publication timing in `actor.rs`.

@@ -1,5 +1,7 @@
 # RFC 14: Host services
 
+> Historical design. The native engine runs in process. The message protocol described here was retired.
+
 Status: draft, version 0. Module: `pm_protocol::host` (with the lease
 messages in `lease`, the Blender messages in `blender`, and the definition
 set in `definitions`). Gates Phase 2; freezes when Phase 2 starts. Owner:

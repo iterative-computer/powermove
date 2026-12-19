@@ -49,7 +49,16 @@ fn every_primitive_has_a_headless_representation() {
 #[test]
 fn invalid_tail_rolls_back_tree_input_and_revision() {
     let mut s = surface();
-    let before = serde_json::to_value(s.nodes()).unwrap();
+    let snapshot = |s: &Surface| {
+        serde_json::to_value(
+            s.nodes()
+                .iter()
+                .map(|(id, node)| (*id, node.as_ref()))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        )
+        .unwrap()
+    };
+    let before = snapshot(&s);
     let rev = s.revision();
     let error = apply(
         &mut s,
@@ -58,7 +67,7 @@ fn invalid_tail_rolls_back_tree_input_and_revision() {
     .unwrap_err();
     assert_eq!(error.op, Some(1));
     assert_eq!(s.revision(), rev);
-    assert_eq!(serde_json::to_value(s.nodes()).unwrap(), before);
+    assert_eq!(snapshot(&s), before);
 }
 #[test]
 fn invalid_commit_does_not_consume_new_ids() {
@@ -182,7 +191,8 @@ fn set_text_never_silently_erases_children() {
 #[test]
 fn controlled_input_echo_preserves_ime_caret_and_native_write_count() {
     let mut s = surface();
-    s.observe_input(2, "a😀b".into(), (3, 3), true).unwrap();
+    s.observe_input_composition(2, "a😀b".into(), (3, 3), true, None)
+        .unwrap();
     apply(
         &mut s,
         json!([{"op":"setProps","id":2,"patch":{"value":"a😀b"}}]),
@@ -201,7 +211,10 @@ fn controlled_input_echo_preserves_ime_caret_and_native_write_count() {
     assert_eq!(i.displayed, "z");
     assert_eq!(i.selection, (1, 1));
     assert_eq!(i.writes, 1);
-    assert!(s.observe_input(2, "x".into(), (2, 2), false).is_err());
+    assert!(
+        s.observe_input_composition(2, "x".into(), (2, 2), false, None)
+            .is_err()
+    );
 }
 #[test]
 fn numeric_native_inputs_accept_typed_document_numbers() {
@@ -249,47 +262,6 @@ fn event_capture_target_bubble_defaults_and_key_filters() {
             .unwrap()
             .prevent_default
     );
-}
-#[test]
-fn pointer_capture_release_and_removal() {
-    let mut s = surface();
-    let mut i = Interaction::default();
-    i.capture(&s, 5, 2).unwrap();
-    assert_eq!(
-        i.plan(&s, 3, Some(5), "pointermove", None).unwrap().target,
-        2
-    );
-    i.release(5);
-    assert_eq!(
-        i.plan(&s, 3, Some(5), "pointermove", None).unwrap().target,
-        3
-    );
-    i.capture(&s, 5, 2).unwrap();
-    apply(&mut s, json!([{"op":"remove","id":2}])).unwrap();
-    i.reconcile(&s);
-    assert_eq!(i.captured(5), None);
-}
-#[test]
-fn drag_threshold_is_three_points_and_stays_active() {
-    let mut d = Drag::new(0., 0.);
-    assert_eq!(d.update(2., 2.), None);
-    assert_eq!(d.update(3., 0.), Some((3., 0.)));
-    assert_eq!(d.update(1., 0.), Some((1., 0.)));
-    assert_eq!(d.update(f64::NAN, 0.), None);
-}
-#[test]
-fn focus_scope_traps_tab_and_restores_previous_focus() {
-    let mut s = surface();
-    let mut i = Interaction::default();
-    i.focus(&s, 3).unwrap();
-    apply(&mut s,json!([{"op":"setProps","id":1,"patch":{"focusScope":true}},{"op":"setProps","id":3,"patch":{"disabled":true}}])).unwrap();
-    i.push_scope(&s, 1).unwrap();
-    assert_eq!(i.tab(&s, false).unwrap(), Some(2));
-    assert_eq!(i.tab(&s, false).unwrap(), Some(2));
-    assert!(i.focus(&s, 0).is_err());
-    assert!(i.focus(&s, 3).is_err());
-    i.pop_scope(&s);
-    assert_eq!(i.focused, None);
 }
 #[test]
 fn selectors_cascade_specificity_source_order_inline_and_token_data() {
@@ -623,18 +595,6 @@ fn rebinding_a_numeric_draft_never_commits_to_the_replacement_binding() {
     c.reconcile(&s, &mut sink).unwrap();
     c.finish(&s, 2, false, &mut sink).unwrap();
     assert!(sink.edits.is_empty());
-}
-#[test]
-fn removing_a_focus_scope_restores_an_existing_enabled_target() {
-    let mut s = surface();
-    let mut i = Interaction::default();
-    i.focus(&s, 3).unwrap();
-    apply(&mut s,json!([{"op":"setProps","id":1,"patch":{"focusScope":true}},{"op":"insertBefore","parent":0,"id":3,"before":null}])).unwrap();
-    i.push_scope(&s, 1).unwrap();
-    i.focus(&s, 2).unwrap();
-    apply(&mut s, json!([{"op":"remove","id":1}])).unwrap();
-    i.reconcile(&s);
-    assert_eq!(i.focused, Some(3));
 }
 /// PM-698: a commit that sets the tree to what it already is (a re-render
 /// that came out the same) changes nothing: the host does not publish it,

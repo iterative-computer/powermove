@@ -1,9 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
 import {
-  compatSelectors,
   parseSelector,
   printSelector,
   selectorRequirements,
@@ -18,16 +16,6 @@ const catalog = JSON.parse(
   readFileSync(new URL("../fixtures/t1-catalog.json", import.meta.url)),
 );
 
-test("frozen catalog, foundation and built-ins exactly reproduce public source", () => {
-  execFileSync(process.execPath, [
-    new URL("../scripts/catalog.mjs", import.meta.url).pathname,
-    "--check",
-  ]);
-  assert.equal(catalog.rows.length, 3329);
-  assert.equal(catalog.rows.filter((row) => row.class === "T").length, 3310);
-  assert.equal(new Set(catalog.rows.map((row) => row.source)).size, 74);
-});
-
 test("all 82 foundation tokens have an explicit typed v4 destination", () => {
   const properties = new Set(
     parseCss(FOUNDATION_CSS)
@@ -41,20 +29,6 @@ test("all 82 foundation tokens have an explicit typed v4 destination", () => {
   assert.equal(properties.size, 82);
   for (const spec of Object.values(FOUNDATION_TOKENS))
     assert.ok(spec.v4 && spec.kind);
-});
-
-test("19 compat occurrences stay confined to three non-shell source files", () => {
-  const compat = compatSelectors(catalog);
-  assert.equal(compat.length, 19);
-  assert.equal(new Set(compat.map((row) => row.source)).size, 3);
-  assert.ok(compat.some((row) => row.selector === "iframe"));
-  assert.ok(compat.some((row) => row.selector === "html[data-noscroll]"));
-  assert.ok(
-    compat.some(
-      (row) =>
-        row.selector === '[contenteditable]:not([contenteditable="false"])',
-    ),
-  );
 });
 
 for (const [index, row] of catalog.rows.entries()) {

@@ -6,20 +6,16 @@ use pm_design::Tokens;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub const WHEEL_REST_TOKEN: &str = "motion.wheel_rest";
 pub const TREE_INDENT_TOKEN: &str = "metrics.tree_indent";
 
 /// An immutable pm-design serialization. The host can pass the newer token table
 /// independently of this crate's compiled pm-design version. Never populate this
 /// from extension metadata: it is a host-owned design input.
 #[derive(Clone, Debug)]
-pub struct DesignTokenTable(Value);
+pub struct DesignTokenTable(pub(crate) Value);
 impl DesignTokenTable {
     pub fn from_design(tokens: &Tokens) -> Self {
         Self(serde_json::to_value(tokens).expect("finite pm-design tokens"))
-    }
-    pub fn from_host(table: Value) -> Self {
-        Self(table)
     }
     pub fn metric(&self, name: &str) -> Option<f64> {
         let value = name
@@ -515,80 +511,5 @@ pub(crate) fn customize(recipe: &mut Recipe, node: &Node, t: &Tokens, table: &De
     }
 }
 
-/// Native-only secure editor boundary: host keeps its text buffer and Keychain
-/// write entirely outside the inspectable tree/JS. Methods enqueue, never wait.
-pub trait SecureFieldHost {
-    fn focus(&mut self, id: crate::Id, binding: &str) -> Result<(), String>;
-    fn commit(&mut self, id: crate::Id) -> Result<(), String>;
-    fn cancel(&mut self, id: crate::Id) -> Result<(), String>;
-}
-/// macOS adapter owns the native picker and NSColorSampler. Authored colour
-/// strings remain in the binding; it must not quantize them on open/dismiss.
-pub trait ColourPopoverHost {
-    fn open(&mut self, anchor: crate::Id, binding: &str, fill: bool) -> Result<(), String>;
-    fn sample_screen(&mut self, anchor: crate::Id) -> Result<(), String>;
-    fn close(&mut self, anchor: crate::Id, cancel: bool) -> Result<(), String>;
-}
-
 /// Inspectable decoration publication, keyed by accepted stable surface IDs.
 pub type Decorations = BTreeMap<crate::Id, Decoration>;
-
-/// Headless Linux test doubles expose only IDs, bindings and native commands.
-#[derive(Clone, Debug, PartialEq)]
-pub enum SecureFieldCommand {
-    Focus { id: crate::Id, binding: String },
-    Commit(crate::Id),
-    Cancel(crate::Id),
-}
-#[derive(Default)]
-pub struct InspectSecureFieldHost(pub Vec<SecureFieldCommand>);
-impl SecureFieldHost for InspectSecureFieldHost {
-    fn focus(&mut self, id: crate::Id, binding: &str) -> Result<(), String> {
-        self.0.push(SecureFieldCommand::Focus {
-            id,
-            binding: binding.into(),
-        });
-        Ok(())
-    }
-    fn commit(&mut self, id: crate::Id) -> Result<(), String> {
-        self.0.push(SecureFieldCommand::Commit(id));
-        Ok(())
-    }
-    fn cancel(&mut self, id: crate::Id) -> Result<(), String> {
-        self.0.push(SecureFieldCommand::Cancel(id));
-        Ok(())
-    }
-}
-#[derive(Clone, Debug, PartialEq)]
-pub enum ColourPopoverCommand {
-    Open {
-        anchor: crate::Id,
-        binding: String,
-        fill: bool,
-    },
-    SampleScreen(crate::Id),
-    Close {
-        anchor: crate::Id,
-        cancel: bool,
-    },
-}
-#[derive(Default)]
-pub struct InspectColourPopoverHost(pub Vec<ColourPopoverCommand>);
-impl ColourPopoverHost for InspectColourPopoverHost {
-    fn open(&mut self, anchor: crate::Id, binding: &str, fill: bool) -> Result<(), String> {
-        self.0.push(ColourPopoverCommand::Open {
-            anchor,
-            binding: binding.into(),
-            fill,
-        });
-        Ok(())
-    }
-    fn sample_screen(&mut self, anchor: crate::Id) -> Result<(), String> {
-        self.0.push(ColourPopoverCommand::SampleScreen(anchor));
-        Ok(())
-    }
-    fn close(&mut self, anchor: crate::Id, cancel: bool) -> Result<(), String> {
-        self.0.push(ColourPopoverCommand::Close { anchor, cancel });
-        Ok(())
-    }
-}

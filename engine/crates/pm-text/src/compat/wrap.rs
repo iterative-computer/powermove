@@ -289,25 +289,6 @@ pub fn glyph_layout(d: &TextContent, m: &mut dyn Measure) -> GlyphLayout {
     out
 }
 
-/// Caret boundaries of `textCaretLayout`: per line, `[sourceIndex, x]` with x
-/// relative to the line's alignment start (`width(prefix)`).
-pub fn caret_boundaries(d: &TextContent, m: &mut dyn Measure) -> Vec<Vec<(usize, f64)>> {
-    let lh = d.line_height();
-    text_source_lines(d, m, lh)
-        .into_iter()
-        .map(|line| {
-            let mut out = vec![(line.start, 0.0)];
-            let mut prefix_len = 0;
-            for r in graphemes(&line.text) {
-                prefix_len = r.end;
-                out.push((line.start + prefix_len, m.width(&line.text[..prefix_len])));
-            }
-            let _ = prefix_len;
-            out
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

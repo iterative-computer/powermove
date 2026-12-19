@@ -527,94 +527,7 @@ impl MaterialPlan {
 /// Today's `PC_MAX_DEPTH`.
 pub const PRECOMP_MAX_DEPTH: u32 = 6;
 
-/// Builds the plan of `composition` at `time` (seconds) into a target of
-/// `width` × `height` at `scale` output pixels per composition pixel.
-#[allow(clippy::too_many_arguments)]
-pub fn build<'r>(
-    ev: &mut Evaluator,
-    root_comp: &Comp<'_>,
-    project: &Comp<'_>,
-    time: f64,
-    width: u32,
-    height: u32,
-    scale: (f64, f64),
-    assets: &'r dyn AssetResolver,
-) -> (CompPlan, Build<'r>) {
-    build_with(
-        ev,
-        root_comp,
-        project,
-        time,
-        width,
-        height,
-        scale,
-        assets,
-        None,
-        crate::scene3d::Options3d::default(),
-        None,
-        BuildOptions::default(),
-        None,
-    )
-}
-
-/// [`build`] with an effect host for layers with effects and adjustment
-/// layers.
-#[allow(clippy::too_many_arguments)]
-pub fn build_with_effects<'r>(
-    ev: &mut Evaluator,
-    root_comp: &Comp<'_>,
-    project: &Comp<'_>,
-    time: f64,
-    width: u32,
-    height: u32,
-    scale: (f64, f64),
-    assets: &'r dyn AssetResolver,
-    effects: Option<&'r dyn EffectHost>,
-) -> (CompPlan, Build<'r>) {
-    build_with(
-        ev,
-        root_comp,
-        project,
-        time,
-        width,
-        height,
-        scale,
-        assets,
-        effects,
-        crate::scene3d::Options3d::default(),
-        None,
-        BuildOptions::default(),
-        None,
-    )
-}
-
-/// [`build_with_effects`] with the 3D pass's options (view override, mesh
-/// layer definitions), text layout, motion blur, and the level 2
-/// resampler: text and captions layers draw through `text` (its fonts and
-/// glyph caches; `None`: they are unsupported).
-#[allow(clippy::too_many_arguments)]
-pub fn build_with<'r>(
-    ev: &mut Evaluator,
-    root_comp: &Comp<'_>,
-    project: &Comp<'_>,
-    time: f64,
-    width: u32,
-    height: u32,
-    scale: (f64, f64),
-    assets: &'r dyn AssetResolver,
-    effects: Option<&'r dyn EffectHost>,
-    options3d: crate::scene3d::Options3d,
-    text: Option<&'r mut crate::text::TextContext>,
-    options: BuildOptions,
-    compat: Option<&'r dyn crate::compat::CompatRasters>,
-) -> (CompPlan, Build<'r>) {
-    build_reusing(
-        ev, root_comp, project, time, width, height, scale, assets, effects, options3d, text,
-        options, compat, None,
-    )
-}
-
-/// [`build_with`] with the renderer's draw reuse.
+/// Builds the plan of `composition` at `time` (seconds) with the renderer's draw reuse.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_reusing<'r>(
     ev: &mut Evaluator,
@@ -1566,7 +1479,7 @@ fn draw_layer<'d>(
             None
         };
         if camera_dof.is_some() || layer_dof.is_some() {
-            let h = scope.plane_matrix(layer, time, false)?;
+            let h = scope.depth_plane(layer, time)?;
             let (sx, sy) = scale;
             let h_out = plane_at_origin(
                 [
@@ -1585,7 +1498,7 @@ fn draw_layer<'d>(
             pm_eval::space3d::inverse_plane(&h_out).map(|inv| {
                 let scale_px = sx.max(sy).max(0.01);
                 let (focus_w, blur_px) = if let Some((focus_dist, blur_pct)) = camera_dof {
-                    // With a 3D camera, `plane_matrix`'s `w` IS the exact depth
+                    // With a 3D camera, `depth_plane`'s `w` IS the exact depth
                     // from the camera in scene units.
                     (focus_dist.max(0.05), blur_pct * 0.85 * scale_px)
                 } else {
@@ -3011,6 +2924,21 @@ fn native_content_quad<'d>(
                     }
                 };
             }
+            let sequence = crate::footage::is_sequence(record);
+            let mut interpret = crate::footage::interpretation(record);
+            let mut path = path;
+            // Drawn from a proxy or optimized copy: the interpretation as
+            // the copy carries it, or the original when it can't.
+            if let Some(original) = b.assets.original(&asset_id).filter(|o| *o != path) {
+                let i = interpret.take().unwrap_or_default();
+                interpret = match crate::footage::for_copy(i, &path, &original, sequence) {
+                    crate::footage::CopyReading::Copy(i) => i,
+                    crate::footage::CopyReading::Original(i) => {
+                        path = original;
+                        Some(i)
+                    }
+                };
+            }
             if ty == "video"
                 && let Some(manifest) = crate::media::native_sequence(&path)
             {
@@ -3028,7 +2956,6 @@ fn native_content_quad<'d>(
                     &manifest,
                 );
             }
-            let sequence = crate::footage::is_sequence(record);
             if sequence {
                 match crate::media::sequence_rendition(&path) {
                     Ok(true) => {}
@@ -3056,20 +2983,6 @@ fn native_content_quad<'d>(
             let bh = js::or_number(js::get(&d, "h"), hf);
             let fit = js::string(js::get(&d, "fit"));
             let uv = fit_uv(&fit, sw, sh, bw, bh);
-            let mut interpret = crate::footage::interpretation(record);
-            let mut path = path;
-            // Drawn from a proxy or optimized copy: the interpretation as
-            // the copy carries it, or the original when it can't.
-            if let Some(original) = b.assets.original(&asset_id).filter(|o| *o != path) {
-                let i = interpret.take().unwrap_or_default();
-                interpret = match crate::footage::for_copy(i, &original, sequence) {
-                    crate::footage::CopyReading::Copy(i) => i,
-                    crate::footage::CopyReading::Original(i) => {
-                        path = original;
-                        Some(i)
-                    }
-                };
-            }
             let source = if ty == "video" {
                 // Inside motion-blur samples video keeps the center time's
                 // frame (`crate::motion`).
@@ -5356,7 +5269,7 @@ mod tests {
             let comp = Comp::resolve(doc, "c").unwrap();
             let mut ev = Evaluator::new();
             let assets = crate::MapResolver::default();
-            let (plan, b) = build_with(
+            let (plan, b) = build_reusing(
                 &mut ev,
                 &comp,
                 &comp,
@@ -5369,6 +5282,7 @@ mod tests {
                 crate::scene3d::Options3d::default(),
                 None,
                 options,
+                None,
                 None,
             );
             assert!(b.failures.is_empty(), "{:?}", b.failures);

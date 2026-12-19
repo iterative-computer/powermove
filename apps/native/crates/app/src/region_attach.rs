@@ -329,12 +329,52 @@ mod tests {
     fn viewer_capture_at_289_percent_schedules_work_before_the_watchdog(cx: &mut TestAppContext) {
         use base64::Engine;
         use pm_agents::persistence::Store;
-        use pm_kernel::{KernelActor, KernelConfig, persistence::DiskFormat, session::ShellCall};
-        use pm_panel_agentpanel::{model::Panel, store::KernelStore};
+        use pm_kernel::{
+            KernelActor, KernelConfig, KernelHandle, persistence::DiskFormat,
+            profile::{ProfileCall, ProfileReply},
+            session::ShellCall,
+        };
+        use pm_panel_agentpanel::model::Panel;
         use std::{
             fs,
             time::{Duration, Instant},
         };
+        struct TestKernelStore(KernelHandle);
+        impl Store for TestKernelStore {
+            fn lazy_history_attachments(&self) -> bool {
+                true
+            }
+            fn get(&mut self, key: &str) -> std::io::Result<Option<serde_json::Value>> {
+                match self
+                    .0
+                    .profile(ProfileCall::AgentGet {
+                        application: false,
+                        key: key.into(),
+                    })
+                    .wait()
+                {
+                    Some(Ok(ProfileReply::AgentValue(value))) => Ok(value),
+                    Some(Err(error)) => Err(std::io::Error::other(error)),
+                    _ => Err(std::io::Error::other("Agent storage is unavailable")),
+                }
+            }
+            fn set(&mut self, key: &str, value: &serde_json::Value) -> std::io::Result<()> {
+                match self
+                    .0
+                    .profile(ProfileCall::AgentSet {
+                        application: false,
+                        key: key.into(),
+                        expected: None,
+                        value: value.clone(),
+                    })
+                    .wait()
+                {
+                    Some(Ok(ProfileReply::Changed)) => Ok(()),
+                    Some(Err(error)) => Err(std::io::Error::other(error)),
+                    _ => Err(std::io::Error::other("Agent storage is unavailable")),
+                }
+            }
+        }
 
         let profile = tempfile::tempdir().unwrap();
         let root = profile.path().canonicalize().unwrap();
@@ -369,7 +409,7 @@ mod tests {
                 .wait()
                 .unwrap()
                 .unwrap();
-            let mut store = KernelStore::bind(kernel.clone()).unwrap();
+            let mut store = TestKernelStore(kernel.clone());
             let panel = Panel::load(&mut store, "pick", "fallback", 0).unwrap();
             assert!(!root.join("kernel-state.json").exists());
             let settings_path = root.join("store/theme.json");

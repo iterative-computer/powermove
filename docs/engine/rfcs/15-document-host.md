@@ -1,5 +1,7 @@
 # RFC 15: The headless document host interface
 
+> Historical design. The native engine runs in process. The message protocol described here was retired.
+
 Status: the TypeScript worker interface is frozen at version 1
 (`apps/desktop/src/engine/document-host/protocol.ts`, docs/engine/document-host.md,
 2026-10-18); the Rust types below are its wire description. Open question 1 is

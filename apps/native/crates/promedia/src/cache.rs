@@ -40,12 +40,6 @@ pub enum BarState {
     Rendered,
     Kept,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RenderBar {
-    pub first_tick: i64,
-    pub end_tick: i64,
-    pub state: BarState,
-}
 pub struct RenderCache {
     root: PathBuf,
     quota: u64,
@@ -323,70 +317,4 @@ impl RenderCache {
         File::open(&self.root)?.sync_all()?;
         Ok(removed)
     }
-}
-/// Collapse adjacent equal states; ranges are exact half-open engine ticks.
-pub fn render_bar(segments: &[(i64, i64, BarState)]) -> io::Result<Vec<RenderBar>> {
-    let mut out: Vec<RenderBar> = Vec::new();
-    for &(first_tick, end_tick, state) in segments {
-        if first_tick < 0
-            || end_tick <= first_tick
-            || out.last().is_some_and(|s| s.end_tick > first_tick)
-        {
-            return Err(invalid("invalid or overlapping render range"));
-        }
-        if let Some(last) = out.last_mut()
-            && last.end_tick == first_tick
-            && last.state == state
-        {
-            last.end_tick = end_tick;
-            continue;
-        }
-        out.push(RenderBar {
-            first_tick,
-            end_tick,
-            state,
-        });
-    }
-    Ok(out)
-}
-
-/// Map half-open engine-tick segments to composition frames in one place.
-/// A frame belongs to the segment containing its exact `Rate::frame_start`;
-/// subframe intervals with no frame start disappear. End frames are exclusive.
-/// This preserves adjacent boundaries at fractional rates without float rounding
-/// or assigning two states to one frame. Views must use this helper, not convert
-/// ticks ad hoc. The input must be ordered and nonoverlapping, as in `render_bar`.
-pub fn render_bar_frames(
-    segments: &[RenderBar],
-    rate: pm_time::Rate,
-) -> io::Result<Vec<(i64, i64, BarState)>> {
-    let ticks: Vec<_> = segments
-        .iter()
-        .map(|s| (s.first_tick, s.end_tick, s.state))
-        .collect();
-    let segments = render_bar(&ticks)?;
-    let boundary = |tick| -> io::Result<i64> {
-        let frame = rate.frame_of(tick);
-        let start = rate
-            .frame_start(frame)
-            .map_err(|_| invalid("frame boundary overflow"))?;
-        Ok(frame + i64::from(start < tick))
-    };
-    let mut out: Vec<(i64, i64, BarState)> = Vec::new();
-    for segment in segments {
-        let first = boundary(segment.first_tick)?;
-        let end = boundary(segment.end_tick)?;
-        if first == end {
-            continue;
-        }
-        if let Some(last) = out.last_mut()
-            && last.1 == first
-            && last.2 == segment.state
-        {
-            last.1 = end;
-        } else {
-            out.push((first, end, segment.state));
-        }
-    }
-    Ok(out)
 }

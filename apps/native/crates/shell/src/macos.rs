@@ -3,17 +3,10 @@ use crate::{integration, native, session, theme, view};
 use gpui::{prelude::*, *};
 use pm_design::{Scheme, Tokens};
 use std::{path::PathBuf, rc::Rc};
-pub fn run() -> anyhow::Result<()> {
-    let device = metal::Device::system_default()
-        .ok_or_else(|| anyhow::anyhow!("Metal device unavailable"))?;
-    run_with_device(device)
-}
 struct SharedMetalDevice(metal::Device);
 impl Global for SharedMetalDevice {}
-pub fn run_with_device(device: metal::Device) -> anyhow::Result<()> {
-    launch(device, false, None, None, None, None)
-}
 /// Initializes native chrome with activation prohibited and every window hidden.
+#[cfg(debug_assertions)]
 pub fn smoke() -> anyhow::Result<()> {
     launch(
         metal::Device::system_default().ok_or_else(|| anyhow::anyhow!("Metal unavailable"))?,
@@ -344,6 +337,7 @@ fn open_editor_window(
             window.set_window_title("Untitled");
             let device = cx.global::<SharedMetalDevice>().0.clone();
             let (host, rx) = native::Host::install(window, &device, t.clone());
+            #[cfg(debug_assertions)]
             if !visible {
                 host.borrow().smoke_validate();
                 host.borrow_mut().smoke_title_chrome();
@@ -604,133 +598,6 @@ fn review_open(editor: WeakEntity<view::Editor>, handle: AnyWindowHandle, cx: &m
         .detach();
     });
 }
-struct Settings {
-    motion: crate::motion::Motion<u64>,
-    tokens: Tokens,
-    selected: usize,
-    focus: FocusHandle,
-}
-const SECTIONS: [&str; 5] = [
-    "Project",
-    "General",
-    "Accounts",
-    "Transcription",
-    "Extensions",
-];
-impl Settings {
-    fn motion(&mut self) -> &mut crate::motion::Motion<u64> {
-        &mut self.motion
-    }
-}
-impl Render for Settings {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.motion.frame(window);
-        let t = self.tokens.clone();
-        let kit = crate::kit::Kit::new(&t, &self.motion, Self::motion, window, cx);
-        let mut sidebar = kit.utility_sidebar();
-        for (i, section) in SECTIONS.iter().enumerate() {
-            let symbol = [
-                "folder",
-                "gearshape",
-                "person.crop.circle",
-                "waveform",
-                "puzzlepiece.extension",
-            ][i];
-            sidebar = sidebar.child(
-                kit.nav_row(
-                    format!("settings-{i}"),
-                    symbol,
-                    (*section).into(),
-                    None,
-                    i == self.selected,
-                )
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    v.selected = i;
-                    cx.notify();
-                })),
-            );
-        }
-        // This fallback is reachable when the shell has no Controller integration.
-        // The app Controller continues to open its full Settings page.
-        let body = div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(kit.empty_state(
-                "gearshape",
-                SECTIONS[self.selected],
-                "Open a project to change its settings.",
-            ));
-        kit.utility_window(
-            "Settings",
-            Some(sidebar.into_any_element()),
-            vec![],
-            body.into_any_element(),
-            vec![],
-        )
-        .track_focus(&self.focus)
-        .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
-            match e.keystroke.key.as_str() {
-                "up" => v.selected = v.selected.saturating_sub(1),
-                "down" => v.selected = (v.selected + 1).min(SECTIONS.len() - 1),
-                "home" => v.selected = 0,
-                "end" => v.selected = SECTIONS.len() - 1,
-                "escape" => w.remove_window(),
-                _ => {}
-            }
-            cx.notify();
-        }))
-    }
-}
-pub(crate) fn open_settings(cx: &mut App) {
-    let existing = cx
-        .windows()
-        .into_iter()
-        .find(|w| w.downcast::<Settings>().is_some());
-    if let Some(w) = existing {
-        let _ = w.update(cx, |_, w, _| w.activate());
-        return;
-    }
-    let t = tokens();
-    let m = t.metrics;
-    let _ = cx.open_window(
-        WindowOptions::new()
-            .titlebar(Some(TitlebarOptions {
-                title: Some("Settings".into()),
-                ..Default::default()
-            }))
-            .window_bounds(Some(WindowBounds::Windowed(Bounds::new(
-                point(px(m.toolbar), px(m.toolbar)),
-                size(px(m.settings_width), px(m.settings_height)),
-            )))),
-        |w, cx| {
-            let entity = cx.new(|cx| Settings {
-                motion: crate::motion::Motion::default(),
-                tokens: t,
-                selected: 0,
-                focus: cx.focus_handle(),
-            });
-            let f = entity.read(cx).focus.clone();
-            w.focus(&f, cx);
-            entity
-        },
-    );
-}
-
-#[::core::prelude::v1::test]
-#[ignore = "writes synthetic review captures"]
-fn capture_utility_settings() {
-    crate::utility_capture_tests::capture("settings-stub", |_, cx| {
-        cx.new(|cx| Settings {
-            motion: crate::motion::Motion::default(),
-            tokens: tokens(),
-            selected: 0,
-            focus: cx.focus_handle(),
-        })
-    });
-}
-
 #[cfg(test)]
 #[::core::prelude::v1::test]
 fn startup_restore_does_not_reselect_a_window_after_a_timer() {

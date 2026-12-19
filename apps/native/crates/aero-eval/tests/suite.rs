@@ -1,4 +1,5 @@
 //! The committed suite, its fixtures and the statistics.
+mod support;
 use pm_aero_eval::record::{RunRecord, Usage};
 use pm_aero_eval::runner::harness::HarnessId;
 use pm_aero_eval::stats::{self, Z90};
@@ -29,7 +30,7 @@ fn the_committed_suite_passes_every_check() {
 fn a_changed_fixture_or_a_hinting_prompt_is_caught() {
     let t = tempfile::tempdir().unwrap();
     let data = pm_aero_eval::data_root();
-    copy(&data, t.path());
+    support::copy_dir(&data, t.path());
     // Edit a fixture without regenerating the pins.
     let p = t.path().join("fixtures/extensions/mono/index.ts");
     let mut s = std::fs::read_to_string(&p).unwrap();
@@ -55,18 +56,6 @@ fn a_changed_fixture_or_a_hinting_prompt_is_caught() {
     assert!(problems.contains("\"register\""), "{problems}");
     assert!(problems.contains("\"manifest\""), "{problems}");
     assert!(problems.contains("kind restyle has 1 tasks"), "{problems}");
-}
-
-fn copy(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        if e.path().is_dir() {
-            copy(&e.path(), &to.join(e.file_name()));
-        } else {
-            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
-        }
-    }
 }
 
 #[test]

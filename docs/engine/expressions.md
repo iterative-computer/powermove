@@ -63,8 +63,8 @@ general binding ever folds them. A sampled object value (a path) is
 `undefined` through the adapters, which hand over primitives only. Unlike
 `anim.ts`, the timing table is not cached across evaluations.
 
-`pm-eval/tests/expression_helpers.rs` replays 3,480 cases written by
-`tests/vectors/generate-expression-helper-vectors.ts` under Electron's V8
+`pm-eval/tests/expression_helpers.rs` replays 3,480 cases recorded
+from v1's TypeScript under Electron's V8
 (JavaScriptCore's `Math.hypot` differs in the last bit): every result
 bit-identical, every expression error message equal.
 

@@ -551,15 +551,3 @@ function foundationValues(scheme, root, environment) {
   }
   return foundationCache.get(scheme);
 }
-
-export function compatSelectors(catalog) {
-  return catalog.rows
-    .filter((row) => row.class === "C")
-    .map((row) => ({
-      source: row.source,
-      line: row.line,
-      selector: row.selector,
-      conditions: row.conditions,
-      surface: row.surface,
-    }));
-}

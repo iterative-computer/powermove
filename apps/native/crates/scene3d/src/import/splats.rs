@@ -346,21 +346,4 @@ impl Data {
         }
         Ok(Bounds { min: lo, max: hi })
     }
-    /// Stable, exact far-to-near ordering; no 16-bit depth quantization quirk.
-    pub fn order(&self, view: [f64; 16]) -> Result<Vec<u32>> {
-        if !view.iter().all(|x| x.is_finite()) {
-            return fail("Invalid splat view matrix");
-        }
-        let depth = |s: &Splat| {
-            view[2] * s.center[0] as f64
-                + view[6] * s.center[1] as f64
-                + view[10] * s.center[2] as f64
-                + view[14]
-        };
-        let mut order = (0..self.splats.len() as u32).collect::<Vec<_>>();
-        order.sort_by(|a, b| {
-            depth(&self.splats[*a as usize]).total_cmp(&depth(&self.splats[*b as usize]))
-        });
-        Ok(order)
-    }
 }

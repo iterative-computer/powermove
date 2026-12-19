@@ -9,9 +9,6 @@ pub enum AudioError {
     /// The legacy evaluator would have thrown (a malformed document).
     #[error("evaluation: {0}")]
     Eval(String),
-    /// A layer names an asset the host cannot resolve to a file.
-    #[error("the media for \u{201c}{layer}\u{201d} is missing (asset {asset})")]
-    MissingMedia { layer: String, asset: String },
     #[error("audio device: {0}")]
     Device(String),
     #[error("invalid: {0}")]

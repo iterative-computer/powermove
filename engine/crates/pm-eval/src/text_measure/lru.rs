@@ -6,14 +6,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 
 pub(super) struct Lru<K, V> {
-    map: HashMap<K, Slot<V>>,
+    pub(super) map: HashMap<K, Slot<V>>,
     order: BTreeMap<u64, K>,
     tick: u64,
     bytes: usize,
 }
 
-struct Slot<V> {
-    value: V,
+pub(super) struct Slot<V> {
+    pub(super) value: V,
     tick: u64,
     bytes: usize,
 }
@@ -53,15 +53,6 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
     #[cfg(test)]
     pub(super) fn peek(&self, key: &K) -> Option<&V> {
         self.map.get(key).map(|slot| &slot.value)
-    }
-
-    #[cfg(test)]
-    pub(super) fn keys(&self) -> impl Iterator<Item = &K> {
-        self.map.keys()
-    }
-
-    pub(super) fn values(&self) -> impl Iterator<Item = &V> {
-        self.map.values().map(|slot| &slot.value)
     }
 
     /// Inserts (or replaces) the most recently used entry.

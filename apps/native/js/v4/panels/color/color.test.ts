@@ -3,60 +3,38 @@ import { readFileSync } from "node:fs";
 import { ACTIONS, coverage, grade } from "./contract";
 import type { Projection } from "./model";
 
+const published = (path: string) =>
+  readFileSync(
+    new URL(`../../../../crates/mcp/${path}`, import.meta.url),
+    "utf8",
+  );
 const catalog = JSON.parse(
-  readFileSync(
-    new URL(
-      "../../../../crates/mcp/fixtures/catalog-main-c7f46a056.json",
-      import.meta.url,
-    ),
-    "utf8",
-  ),
-) as { tools: { name: string }[] };
-const operations = [
-  ...readFileSync(
-    new URL("../../../../crates/mcp/src/commands.rs", import.meta.url),
-    "utf8",
-  )
-    .split("pub const OPERATIONS: &[&str] = &[")[1]
-    .split("];")[0]
-    .matchAll(/"([a-z_]+)"/g),
-].map((m) => m[1]);
-
-// The native tools served beside main's catalog, and the agent's commands.
-const native = JSON.parse(
-  readFileSync(
-    new URL(
-      "../../../../crates/mcp/fixtures/native-tools.json",
-      import.meta.url,
-    ),
-    "utf8",
-  ),
-) as { name: string }[];
-const agentCommands = [
-  ...readFileSync(
-    new URL("../../../../crates/app/src/agent_commands.rs", import.meta.url),
-    "utf8",
-  )
-    .split("pub const AGENT")[1]
-    .split("];")[0]
-    .matchAll(/\(\s*"([A-Za-z.]+)"/g),
+  published("fixtures/catalog-main-c7f46a056.json"),
+) as { tools: { name: string }[]; commandFields: Record<string, unknown> };
+/** The native tools served beside main's catalog. */
+const native = JSON.parse(published("fixtures/native-tools.json")) as {
+  name: string;
+}[];
+/** What `run_command` takes, from the API agents are given. */
+const commands = [
+  ...published("src/script/api.d.ts")
+    .match(/type ScriptCommandId = (.*);/)![1]
+    .matchAll(/"([^"]+)"/g),
 ].map((m) => m[1]);
 
 test("every panel action names agent tools and operations that exist", () => {
-  const tools = new Set([
+  const known = [
     ...catalog.tools.map((t) => t.name),
+    ...Object.keys(catalog.commandFields),
     ...native.map((t) => t.name),
-    ...agentCommands,
-  ]);
-  expect(agentCommands).toContain("color.importCdlFile");
-  expect(operations).toContain("add_effect");
+    ...commands,
+  ];
   for (const { action, agent } of ACTIONS) {
-    expect(agent.length).toBeGreaterThan(0);
-    for (const name of agent)
-      expect(
-        tools.has(name) || operations.includes(name),
-        `${action}: ${name}`,
-      ).toBe(true);
+    expect(agent, action).not.toBeEmpty();
+    expect(
+      agent.filter((name) => !known.includes(name)),
+      action,
+    ).toEqual([]);
   }
 });
 

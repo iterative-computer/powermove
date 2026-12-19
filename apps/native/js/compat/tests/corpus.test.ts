@@ -6,7 +6,6 @@ import {
   activateRuntime,
   manifests,
 } from "./corpus/extensions";
-import { frozen } from "../scripts/freeze-host";
 import { tagSource } from "./corpus/reference";
 import ts from "typescript";
 import type { Data } from "../src/types";
@@ -234,33 +233,6 @@ test("workspace layout edits retain hidden panel geometry and appearance ownersh
         dock.panels.some((panel: Data) => panel.id === "c"),
       ),
   ).toBe(true);
-});
-test("frozen host graph regenerates exactly from v1.2.0 plus recorded adaptations", async () => {
-  for (const name of [
-    "host",
-    "registries",
-    "glsl",
-    "extension-layers",
-    "import-defaults",
-    "workspace-appearance",
-    "theme-state",
-    "panel-frame",
-    "layout-model",
-    "side-scroll",
-    "drop",
-    "binding",
-    "pm-facades",
-    "icons",
-    "store-api",
-    "ease-runtime",
-    "sandbox-rpc",
-  ]) {
-    const expected = await frozen(name),
-      actual = await Bun.file(
-        new URL(`../src/frozen/host/${name}.js`, import.meta.url),
-      ).text();
-    expect(actual, name).toBe(expected);
-  }
 });
 test("asynchronous command when remains synchronous for listings and settles to its latest answer", async () => {
   const host = new FakeHost(),

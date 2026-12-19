@@ -42,7 +42,7 @@
 //! its target starts earlier again rather than from the start of the stream.
 
 use crate::error::{MediaError, Result};
-use crate::ff::{Input, check, cstr, err_str};
+use crate::ff::{Input, check, cstr};
 use crate::probe::timing;
 use crate::sys::ffmpeg as ff;
 use serde::Serialize;
@@ -1619,16 +1619,11 @@ impl AudioDecoder {
         }
         Ok(done)
     }
-
-    /// The FFmpeg error text for a code (for diagnostics).
-    pub fn error_text(code: i32) -> String {
-        err_str(code)
-    }
 }
 
 /// `FloatSampleTypeTraits<float>::FromFloat`: NaN is silence, everything
 /// else is clamped to the unit range.
-fn chromium_clip(v: f32) -> f32 {
+pub fn chromium_clip(v: f32) -> f32 {
     if v.is_nan() { 0.0 } else { v.clamp(-1.0, 1.0) }
 }
 
@@ -1637,6 +1632,10 @@ fn chromium_clip(v: f32) -> f32 {
 /// one step below 1.0, so the waveform's shape is kept exactly.
 const U8_SCALE: f32 = 1.0 / 128.0;
 const S16_SCALE: f32 = 1.0 / 32768.0;
+
+pub fn s16(v: i16) -> f32 {
+    f32::from(v) * S16_SCALE
+}
 
 /// Converts `n` samples of one channel from FFmpeg memory to f32, skipping
 /// the first `skip`.
@@ -1654,9 +1653,9 @@ unsafe fn convert(
             ff::AV_SAMPLE_FMT_U8 | ff::AV_SAMPLE_FMT_U8P => {
                 out.extend((skip..n).map(|i| (*at(i) as f32 - 128.0) * U8_SCALE))
             }
-            ff::AV_SAMPLE_FMT_S16 | ff::AV_SAMPLE_FMT_S16P => out.extend(
-                (skip..n).map(|i| f32::from((at(i) as *const i16).read_unaligned()) * S16_SCALE),
-            ),
+            ff::AV_SAMPLE_FMT_S16 | ff::AV_SAMPLE_FMT_S16P => {
+                out.extend((skip..n).map(|i| s16((at(i) as *const i16).read_unaligned())))
+            }
             ff::AV_SAMPLE_FMT_S32 | ff::AV_SAMPLE_FMT_S32P => out
                 .extend((skip..n).map(|i| {
                     ((at(i) as *const i32).read_unaligned() as f64 / 2147483648.0) as f32

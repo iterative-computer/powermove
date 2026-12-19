@@ -30,4 +30,3 @@ yardstick = ["dep:serde_json"]
 serde_json = "1"
 pm-gpu = { path = "../../../../engine/crates/pm-gpu" }
 pm-model = { path = "../../../../engine/crates/pm-model" }
-pollster = "0.4"

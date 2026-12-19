@@ -1,8 +1,7 @@
 //! pm-time timecode against the editor's own helpers
 //! (`legacy/core/timecode.ts`: `formatDropFrameTimecode`,
-//! `parseDropFrameTimecode`, `timecodeBase`), through
-//! tests/vectors/timecode-vectors.json written by
-//! tests/vectors/generate-timecode-vectors.ts.
+//! `parseDropFrameTimecode`, `timecodeBase`), recorded in
+//! tests/vectors/timecode-vectors.json.
 
 use pm_time::{Rate, TimecodeFormat};
 use serde_json::Value;

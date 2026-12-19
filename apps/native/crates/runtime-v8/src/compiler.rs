@@ -121,20 +121,6 @@ impl SvelteTicket {
             cache_hit: hit,
         })
     }
-    pub fn try_take(&mut self) -> Option<Result<SvelteOutput>> {
-        if let Some(hit) = self.hit.take() {
-            return Some(hit.and_then(|v| self.output(v, true)));
-        }
-        let result = self.pending.as_ref()?.try_take()?;
-        self.pending = None;
-        Some(
-            result
-                .and_then(|v| {
-                    serde_json::from_str(&v.value).map_err(|e| Error::Host(e.to_string()))
-                })
-                .and_then(|v| self.output(v, false)),
-        )
-    }
 }
 impl Future for SvelteTicket {
     type Output = Result<SvelteOutput>;

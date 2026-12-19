@@ -52,24 +52,6 @@ enum Unit {
     Char(char),
     File(Attachment),
 }
-impl Unit {
-    fn width(&self) -> usize {
-        match self {
-            Self::Char(c) => c.len_utf16(),
-            Self::File(_) => 1,
-        }
-    }
-}
-#[derive(Clone, Debug, PartialEq)]
-pub enum Part {
-    Text(String),
-    File(String),
-}
-#[derive(Clone, Debug, PartialEq)]
-pub struct Clipboard {
-    pub parts: Vec<Part>,
-    pub plain: String,
-}
 #[derive(Clone, Debug, PartialEq)]
 struct State {
     units: Vec<Unit>,
@@ -271,10 +253,6 @@ impl Draft {
     pub fn attachment(&self, id: &str) -> Option<&Attachment> {
         self.attachments().find(|f| f.id() == id)
     }
-    pub fn selection(&self) -> Range<usize> {
-        let pos = |n: usize| self.state.units[..n].iter().map(Unit::width).sum();
-        pos(self.state.selection.start)..pos(self.state.selection.end)
-    }
     /// The selection in `text()` coordinates, where attachments take no room
     /// (the native composer shows text only; attachments sit above it).
     pub fn text_selection(&self) -> Range<usize> {
@@ -315,31 +293,6 @@ impl Draft {
             }
         };
         self.state.selection = unit(range.start)?..unit(range.end)?;
-        self.disarm();
-        Ok(())
-    }
-    fn index(&self, offset: usize) -> Result<usize> {
-        let mut at = 0;
-        for (i, u) in self.state.units.iter().enumerate() {
-            if at == offset {
-                return Ok(i);
-            }
-            at += u.width();
-            if at > offset {
-                return Err(Error::Invalid("split surrogate"));
-            }
-        }
-        if at == offset {
-            Ok(self.state.units.len())
-        } else {
-            Err(Error::Invalid("caret offset"))
-        }
-    }
-    pub fn select(&mut self, range: Range<usize>) -> Result<()> {
-        if range.start > range.end {
-            return Err(Error::Invalid("selection order"));
-        }
-        self.state.selection = self.index(range.start)?..self.index(range.end)?;
         self.disarm();
         Ok(())
     }
@@ -434,21 +387,6 @@ impl Draft {
         self.commit(now, false);
         Ok(())
     }
-    pub fn move_file(&mut self, id: &str, offset: usize, now: u64) -> Result<()> {
-        let target = self.index(offset)?;
-        let from = self
-            .state
-            .units
-            .iter()
-            .position(|u| matches!(u, Unit::File(f) if f.id() == id))
-            .ok_or_else(|| Error::UnknownId(id.into()))?;
-        let unit = self.state.units.remove(from);
-        let target = target - usize::from(from < target);
-        self.state.units.insert(target, unit);
-        self.state.selection = target + 1..target + 1;
-        self.commit(now, false);
-        Ok(())
-    }
     /// Keyboard interception concerns tokens only. Ordinary character, word and
     /// line deletion remains native and supplies its exact UTF-16 edit range.
     pub fn delete_token(&mut self, backward: bool, repeat: bool, now: u64) -> bool {
@@ -505,23 +443,6 @@ impl Draft {
         self.commit(now, false);
         true
     }
-    /// Native word/line deletion supplies its exact UTF-16 range; no placeholder
-    /// newline or zero-width DOM sentinel is synthesized (N3 quirk policy).
-    pub fn delete_range(&mut self, range: Range<usize>, now: u64) -> Result<()> {
-        let start = self.index(range.start)?;
-        let end = self.index(range.end)?;
-        if start > end
-            || self.state.units[start..end]
-                .iter()
-                .any(|u| matches!(u, Unit::File(_)))
-        {
-            return Err(Error::Invalid("deletion intersects attachment"));
-        }
-        self.state.units.drain(start..end);
-        self.state.selection = start..start;
-        self.commit(now, false);
-        Ok(())
-    }
     pub fn undo(&mut self, redo: bool) -> bool {
         let next = if redo {
             self.cursor.checked_add(1)
@@ -537,63 +458,6 @@ impl Draft {
         self.disarm();
         self.last_typing = None;
         true
-    }
-    pub fn clipboard(&mut self, cut: bool, now: u64) -> Clipboard {
-        let mut parts = vec![];
-        let mut plain = String::new();
-        for unit in &self.state.units[self.state.selection.clone()] {
-            match unit {
-                Unit::Char(c) => {
-                    plain.push(*c);
-                    if let Some(Part::Text(text)) = parts.last_mut() {
-                        text.push(*c);
-                    } else {
-                        parts.push(Part::Text(c.to_string()));
-                    }
-                }
-                Unit::File(f) => {
-                    plain.push_str(f.name());
-                    parts.push(Part::File(f.id().into()));
-                }
-            }
-        }
-        if cut && !self.state.selection.is_empty() {
-            let start = self.state.selection.start;
-            self.state.units.drain(self.state.selection.clone());
-            self.state.selection = start..start;
-            self.commit(now, false);
-        }
-        Clipboard { parts, plain }
-    }
-    pub fn paste_parts(&mut self, parts: &[Part], now: u64) -> Result<()> {
-        if parts.len() > 1000 {
-            return Err(Error::Invalid("clipboard parts limit"));
-        }
-        for part in parts {
-            if let Part::File(id) = part
-                && !self.catalog.contains_key(id)
-            {
-                return Err(Error::UnknownId(id.clone()));
-            }
-        }
-        self.preserve_selected_files();
-        // Remove the selected text, then move known tokens through add_files.
-        let mut staged = self.clone();
-        staged.insert(vec![]);
-        let mut seen = std::collections::HashSet::new();
-        for part in parts {
-            match part {
-                Part::Text(text) => staged.insert(text.chars().map(Unit::Char).collect()),
-                Part::File(id) if seen.insert(id) => {
-                    let file = staged.catalog[id].clone();
-                    staged.add_files(vec![file], now)?;
-                }
-                Part::File(_) => {}
-            }
-        }
-        self.state = staged.state;
-        self.commit(now, false);
-        Ok(())
     }
     /// Programmatic suggestion/slash drafts retain attachments and local Undo.
     pub fn set_text(&mut self, text: &str, now: u64) -> Result<()> {

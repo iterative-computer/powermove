@@ -481,7 +481,7 @@ impl Curve {
 /// layer first drawn at a frame reads a few keys of tracks thousands of
 /// keys long, and every answer stays exact: the search compares the same
 /// times, and each curve is the one adopting the whole track made.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TemporalTrack {
     keys: Arc<Vec<Node>>,
     /// The first and last keys' times and values (the answers outside the keys).
@@ -490,24 +490,6 @@ pub struct TemporalTrack {
     /// read their times without a member search.
     time_at: (usize, Option<usize>),
     curves: Box<[OnceLock<Curve>]>,
-    numeric: OnceLock<bool>,
-    /// Last matched segment index for O(1) monotonic sequential playback.
-    last_seg: std::sync::atomic::AtomicUsize,
-}
-
-impl Clone for TemporalTrack {
-    fn clone(&self) -> Self {
-        Self {
-            keys: self.keys.clone(),
-            ends: self.ends,
-            time_at: self.time_at,
-            curves: self.curves.clone(),
-            numeric: self.numeric.clone(),
-            last_seg: std::sync::atomic::AtomicUsize::new(
-                self.last_seg.load(std::sync::atomic::Ordering::Relaxed),
-            ),
-        }
-    }
 }
 
 impl TemporalTrack {
@@ -530,8 +512,6 @@ impl TemporalTrack {
             ends,
             time_at,
             curves,
-            numeric: OnceLock::new(),
-            last_seg: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -545,26 +525,6 @@ impl TemporalTrack {
         })
     }
 
-    pub fn len(&self) -> usize {
-        self.keys.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
-    }
-
-    /// Whether every answer is a number ([`TemporalTrack::value_number`]):
-    /// every segment's base (its first key's value) is one. Reads every key
-    /// the first time.
-    pub fn is_numeric(&self) -> bool {
-        *self.numeric.get_or_init(|| {
-            let bases = &self.keys[..self.keys.len() - 1];
-            bases
-                .iter()
-                .all(|key| matches!(key_value(key), JsValue::Number(_)))
-        })
-    }
-
     #[inline]
     fn segment(&self, time: f64) -> Result<usize, f64> {
         let n = self.keys.len();
@@ -574,24 +534,6 @@ impl TemporalTrack {
         }
         if time >= last_time {
             return Err(last);
-        }
-        // O(1) hint for monotonic playback & linear scrubbing (current or next segment).
-        if n > 2 {
-            let hint = self.last_seg.load(std::sync::atomic::Ordering::Relaxed);
-            if hint + 1 < n {
-                let t0 = key_time(&self.keys[hint], self.time_at);
-                if t0 <= time {
-                    let t1 = key_time(&self.keys[hint + 1], self.time_at);
-                    if time < t1 {
-                        return Ok(hint);
-                    }
-                    if hint + 2 < n && time < key_time(&self.keys[hint + 2], self.time_at) {
-                        self.last_seg
-                            .store(hint + 1, std::sync::atomic::Ordering::Relaxed);
-                        return Ok(hint + 1);
-                    }
-                }
-            }
         }
         let mut lo = 0usize;
         let mut hi = n - 1;
@@ -603,8 +545,6 @@ impl TemporalTrack {
                 hi = m;
             }
         }
-        self.last_seg
-            .store(lo, std::sync::atomic::Ordering::Relaxed);
         Ok(lo)
     }
 
@@ -613,22 +553,6 @@ impl TemporalTrack {
         match self.segment(time) {
             Err(v) => JsValue::Number(v),
             Ok(lo) => self.curve(lo).value(time),
-        }
-    }
-
-    /// [`TemporalTrack::value`] for a numeric track (see
-    /// [`TemporalTrack::is_numeric`]); NaN otherwise.
-    #[inline]
-    pub fn value_number(&self, time: f64) -> f64 {
-        match self.segment(time) {
-            Err(v) => v,
-            Ok(lo) => {
-                let curve = self.curve(lo);
-                match curve.base {
-                    Base::Number(b) => curve.value_number(time, b),
-                    Base::Raw(_) => f64::NAN,
-                }
-            }
         }
     }
 }
@@ -672,14 +596,6 @@ impl PreparedTrack {
         match adoption_error(keys) {
             None => PreparedTrack::Temporal(Arc::new(TemporalTrack::new(keys.clone()))),
             Some(e) => PreparedTrack::Throws(e),
-        }
-    }
-
-    /// The temporal track, when this is one that does not throw.
-    pub fn temporal(&self) -> Option<&TemporalTrack> {
-        match self {
-            PreparedTrack::Temporal(t) => Some(t),
-            _ => None,
         }
     }
 
@@ -981,7 +897,9 @@ mod tests {
             .collect();
         for order in [false, true] {
             let prepared = PreparedTrack::prepare(Some(&track));
-            let temporal = prepared.temporal().expect("a temporal track");
+            let PreparedTrack::Temporal(temporal) = &prepared else {
+                panic!("a temporal track");
+            };
             let indices: Vec<usize> = if order {
                 (0..times.len()).rev().collect()
             } else {

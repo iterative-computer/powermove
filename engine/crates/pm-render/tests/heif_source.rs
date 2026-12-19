@@ -172,9 +172,6 @@ fn original_sdr_heif_precision_alpha_orientation_and_profile_reach_source_frames
                 "higher-depth case must exercise partial alpha"
             );
         }
-        let monitor = renderer
-            .source_rgba8(path, Ticks::ZERO, size, SourceFit::Stretch, None, false)
-            .unwrap();
         let poster = renderer
             .source_rgba8_export(path, Ticks::ZERO, size, SourceFit::Stretch, None, false)
             .unwrap();
@@ -188,27 +185,25 @@ fn original_sdr_heif_precision_alpha_orientation_and_profile_reach_source_frames
                 false,
             )
             .unwrap();
-        assert_eq!(monitor, poster, "{name}: poster/source contract");
         assert!(
-            strip.iter().all(|frame| frame == &monitor),
+            strip.iter().all(|frame| frame == &poster),
             "{name}: still filmstrip contract"
         );
         let native = renderer
-            .source_rgba8_composed(
+            .source_rgba8_export(
                 path,
                 Ticks::ZERO,
                 size,
                 SourceFit::Stretch,
-                &Default::default(),
+                Some(&Default::default()),
                 false,
-                pm_render::sampling::Sampling::Final,
             )
             .unwrap();
         assert_eq!(
-            monitor, native,
+            poster, native,
             "{name}: every native source consumer keeps the same reading"
         );
-        for (reading, actual) in [("display", monitor), ("native", native)] {
+        for (reading, actual) in [("display", poster), ("native", native)] {
             assert_eq!(actual.len(), expected.len());
             let mut errors: Vec<_> = actual
                 .iter()

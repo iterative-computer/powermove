@@ -354,7 +354,7 @@ pub(crate) fn flush_control_events() {
         }
     });
 }
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("PM_AUDIO_PROFILE").is_some())
 }

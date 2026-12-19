@@ -286,18 +286,20 @@ impl McpServices for EngineJobs {
         op: &str,
         args: &serde_json::Value,
     ) -> Option<Result<serde_json::Value>> {
-        crate::panel_bridge::live_bridge().and_then(|bridge| bridge.control_call(project, op, args))
+        LiveBridgeServices.control_call(project, op, args)
     }
 
     fn capture_ui_snapshot(&self, project: Option<&str>) -> Option<Result<serde_json::Value>> {
-        crate::panel_bridge::live_bridge().and_then(|bridge| bridge.capture_ui_snapshot(project))
+        LiveBridgeServices.capture_ui_snapshot(project)
     }
 
-    fn record_ui_history(&self, project: Option<&str>, before: &serde_json::Value, after: &serde_json::Value) -> Option<Result<()>> {
-        crate::panel_bridge::live_bridge().and_then(|bridge| {
-            bridge.control_call(project, "ui.history.record", &serde_json::json!({"before":before,"after":after}))
-                .map(|result|result.map(|_| ()))
-        })
+    fn record_ui_history(
+        &self,
+        project: Option<&str>,
+        before: &serde_json::Value,
+        after: &serde_json::Value,
+    ) -> Option<Result<()>> {
+        LiveBridgeServices.record_ui_history(project, before, after)
     }
 
     fn restore_ui_snapshot(
@@ -305,8 +307,7 @@ impl McpServices for EngineJobs {
         project: Option<&str>,
         snapshot: &serde_json::Value,
     ) -> Option<Result<()>> {
-        crate::panel_bridge::live_bridge()
-            .and_then(|bridge| bridge.restore_ui_snapshot(project, snapshot))
+        LiveBridgeServices.restore_ui_snapshot(project, snapshot)
     }
 
     fn extension_ready_health(
@@ -1198,9 +1199,6 @@ fn failed(error: impl std::fmt::Display) -> Error {
         message: error.to_string(),
         backing: Some("pm-engine-service".into()),
     }
-}
-fn finish(handle: ExportHandle) -> Result<PathBuf> {
-    finished(handle).map(|(path, _)| path)
 }
 /// A finished export's file and what the person is told with it.
 fn finished(handle: ExportHandle) -> Result<(PathBuf, Vec<String>)> {
@@ -2464,6 +2462,10 @@ impl MediaImporter for EngineJobs {
         // presentation; a replaced asset keeps the reading it was edited with.
         if request.replace.is_none() && matches!(kind, "video" | "audio") {
             metadata["timing"] = json!(pm_media::clip::ClipTiming::imported());
+            pm_builtins::media_import::mark_new_video(
+                &mut metadata,
+                video.and_then(|v| pm_media::interpret::camera_log_record(&v.color)),
+            );
         }
         let (layer, place, report) = placement(&id)?
             .map_or((None, vec![], None), |(layer, command, report)| {
@@ -4072,32 +4074,11 @@ fn span_sound(jobs: &EngineJobs, r: &pm_mcp::media_tools::SoundRequest) -> Resul
     };
     // Exactly the span: the resampler's tail flush adds a few samples.
     mono.resize(((end - start) * f64::from(rate)).round() as usize, 0.);
-    let seconds = |samples: usize| samples as f64 / f64::from(rate);
     if r.stop.now() {
         return Err(stopped());
     }
-    let (speech, music) = speech_and_music(&mono, rate);
-    // Where nothing sounds: 10 ms steps under −50 dBFS for half a second.
-    let quiet = 10f32.powf(-50. / 20.);
-    let step = rate as usize / 100;
-    let mut silence: Vec<[f64; 2]> = vec![];
-    let mut from: Option<usize> = None;
-    let steps = mono.len().div_ceil(step.max(1));
-    for k in 0..=steps {
-        let loud = mono
-            .get(k * step..((k + 1) * step).min(mono.len()))
-            .is_some_and(|s| s.iter().any(|v| v.abs() >= quiet));
-        match (from, k == steps || loud) {
-            (None, false) => from = Some(k),
-            (Some(a), true) => {
-                if (k - a) * step >= rate as usize / 2 {
-                    silence.push([seconds(a * step), seconds((k * step).min(mono.len()))]);
-                }
-                from = None;
-            }
-            _ => {}
-        }
-    }
+    let (speech, music) = pm_transcribe::music::speech_and_music(&mono, rate);
+    let silence = pm_transcribe::music::silence_runs(&mono, rate);
     let shift = |spans: Vec<[f64; 2]>| spans.into_iter().map(|[a, b]| [start + a, start + b]).collect::<Vec<_>>();
     let measured = blocks.loudness(0, blocks.energy.len());
     Ok(pm_mcp::media_tools::Sound {
@@ -4111,146 +4092,6 @@ fn span_sound(jobs: &EngineJobs, r: &pm_mcp::media_tools::SoundRequest) -> Resul
         notes,
         voices,
     })
-}
-
-/// A stretch the voice check calls speech-like is notes when the loudest
-/// half of its steps has a median spectral flatness under this: a plucked
-/// guitar's notes read 0.004 or less, a voice's vowels between its
-/// consonants and breaths 0.02 or more (ENT's footage).
-const NOTES_FLATNESS: f64 = 0.005;
-/// …and a knock or a breath when less than this (seconds) of it stands
-/// 6 dB over the floor.
-const VOICE_SECONDS: f64 = 0.25;
-/// Music this close (seconds) is one stretch.
-const MUSIC_JOIN: f64 = 0.5;
-
-/// Where a watched span (16 kHz mono) holds speech and music. The voice
-/// check leans towards speech, so what it calls speech-like (its 1.6 s
-/// windows 0.8 s apart and 0.8 s windows 0.4 s apart, which catch a short
-/// line, each with one ending at the span's end when they leave a tail)
-/// counts as speech only when the music detector's steps don't explain it:
-/// deeply tonal steps are notes, and a stretch with too little sound over
-/// the floor is a knock or a breath. Music is the detector's runs outside
-/// speech and notes, with the notes, joined across short gaps, and never
-/// over speech.
-fn speech_and_music(mono: &[f32], rate: u32) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
-    let hz = f64::from(rate);
-    let length = mono.len() as f64 / hz;
-    let speechlike = |pcm: &[f32]| pm_transcribe::vad::windows(pcm).first().is_some_and(|w| w.speechlike());
-    let mut candidates: Vec<[f64; 2]> = vec![];
-    let windows = pm_transcribe::vad::windows(mono);
-    for (i, w) in windows.iter().enumerate() {
-        if w.speechlike() {
-            candidates.push([i as f64 * 0.8, (i as f64 * 0.8 + 1.6).min(length)]);
-        }
-    }
-    let window = (1.6 * hz) as usize;
-    if !windows.is_empty()
-        && (windows.len() - 1) as f64 * 0.8 + 1.6 < length - 0.02
-        && mono.len() > window
-        && speechlike(&mono[mono.len() - window..])
-    {
-        candidates.push([(length - 1.6).max(0.), length]);
-    }
-    let (short, hop) = ((0.8 * hz) as usize, (0.4 * hz) as usize);
-    let mut at = 0;
-    while short > 0 && at + short <= mono.len() {
-        if speechlike(&mono[at..at + short]) {
-            candidates.push([at as f64 / hz, (at + short) as f64 / hz]);
-        }
-        at += hop.max(1);
-    }
-    if at > 0 && at - hop.max(1) + short + ((0.02 * hz) as usize) < mono.len() && speechlike(&mono[mono.len() - short..]) {
-        candidates.push([(mono.len() - short) as f64 / hz, length]);
-    }
-    let (floor, steps) = pm_transcribe::music::steps(mono, hz);
-    let step = (hz * 0.032).round().max(1.) / hz;
-    let (mut speech, mut notes) = (vec![], vec![]);
-    for [a, b] in candidates {
-        let at = |t: f64| ((t / step) as usize).min(steps.len());
-        let mut heard = steps[at(a)..at(b)].to_vec();
-        if heard.is_empty() {
-            continue;
-        }
-        let sounding = heard.iter().filter(|(db, _)| *db >= floor + 6.).count() as f64 * step;
-        heard.sort_by(|p, q| q.0.total_cmp(&p.0));
-        let mut loudest: Vec<f64> = heard[..heard.len().div_ceil(2)].iter().map(|(_, flatness)| *flatness).collect();
-        loudest.sort_by(f64::total_cmp);
-        if loudest[(loudest.len() - 1) / 2] < NOTES_FLATNESS {
-            notes.push([a, b]);
-        } else if sounding >= VOICE_SECONDS {
-            speech.push([a, b]);
-        }
-    }
-    let speech = joined(speech, 0.);
-    let notes = joined(notes, 0.);
-    let words: Vec<(f64, f64)> = speech.iter().chain(&notes).map(|[a, b]| (*a, *b)).collect();
-    let runs = pm_transcribe::music::runs(mono, hz, &words);
-    let music = joined(runs.iter().map(|run| [run.start, run.end]).chain(notes).collect(), MUSIC_JOIN);
-    let music = without(reach(music, floor, &steps, step, length), &speech, 0.8);
-    (speech, music)
-}
-
-/// Music reaches as far as the detector's steps (`step` seconds each over
-/// `floor`) are music: a bed's opening before the voice check's first
-/// window of its notes is too short to be read on its own, and is no pause
-/// between words (a guitar bed was read from 0.8 s).
-fn reach(music: Vec<[f64; 2]>, floor: f64, steps: &[(f64, f64)], step: f64, length: f64) -> Vec<[f64; 2]> {
-    let musical = |k: usize| {
-        steps.get(k).is_some_and(|(db, flatness)| {
-            *db >= floor + pm_transcribe::music::OVER_NOISE_DB && *flatness < pm_transcribe::music::TONAL
-        })
-    };
-    joined(
-        music
-            .into_iter()
-            .map(|[a, b]| {
-                let (mut from, mut to) = ((a / step) as usize, (b / step).ceil() as usize);
-                while from > 0 && musical(from - 1) {
-                    from -= 1;
-                }
-                while musical(to) {
-                    to += 1;
-                }
-                [(from as f64 * step).min(a), (to as f64 * step).min(length).max(b)]
-            })
-            .collect(),
-        0.,
-    )
-}
-
-/// `spans` in order, joined where they overlap or lie under `gap` apart.
-fn joined(mut spans: Vec<[f64; 2]>, gap: f64) -> Vec<[f64; 2]> {
-    spans.sort_by(|p, q| p[0].total_cmp(&q[0]));
-    let mut out: Vec<[f64; 2]> = vec![];
-    for [a, b] in spans {
-        match out.last_mut() {
-            Some(last) if a <= last[1] + gap => last[1] = last[1].max(b),
-            _ => out.push([a, b]),
-        }
-    }
-    out
-}
-
-/// `spans` with the (ordered) `cut` taken out, keeping pieces that last
-/// `min` seconds or more.
-fn without(spans: Vec<[f64; 2]>, cut: &[[f64; 2]], min: f64) -> Vec<[f64; 2]> {
-    let mut out = vec![];
-    for [mut a, b] in spans {
-        for [c, d] in cut {
-            if *d <= a || *c >= b {
-                continue;
-            }
-            if c - a >= min {
-                out.push([a, *c]);
-            }
-            a = a.max(*d);
-        }
-        if b - a >= min {
-            out.push([a, b]);
-        }
-    }
-    out
 }
 
 /// The clips a mix plays in `start`–`end`, as it plays them: for each
@@ -5170,188 +5011,6 @@ mod tests {
         set_resources(open, None);
         actor.shutdown();
     }
-    /// The watch's sound facts on stand-ins for ENT's footage: a
-    /// fingerpicked guitar and a knock on the phone pass the voice check,
-    /// and a short exclamation slips between its 1.6 s windows.
-    mod sound_facts {
-        use super::super::{reach, speech_and_music};
-        use std::f64::consts::PI;
-        const RATE: f64 = 16_000.;
-
-        fn noise(seed: &mut u64) -> f64 {
-            *seed ^= *seed << 13;
-            *seed ^= *seed >> 7;
-            *seed ^= *seed << 17;
-            (*seed >> 11) as f64 / (1u64 << 53) as f64 * 2. - 1.
-        }
-        /// Outdoor ambience: a brown rumble with a little hiss.
-        fn room(seconds: f64, level: f64, seed: u64) -> Vec<f64> {
-            let mut seed = seed | 1;
-            let mut brown = 0.;
-            (0..(seconds * RATE) as usize)
-                .map(|_| {
-                    brown = (brown + 0.02 * noise(&mut seed)) * 0.995;
-                    level * (brown * 4. + 0.15 * noise(&mut seed))
-                })
-                .collect()
-        }
-        /// Fingerpicked: a string plucked every 0.2 s through Am, F, C and
-        /// G, each a harmonic series to 4 kHz whose upper partials die
-        /// first, ringing on under the next pluck.
-        fn guitar(seconds: f64, level: f64) -> Vec<f64> {
-            let chords = [
-                [220., 261.63, 329.63, 440.],
-                [174.61, 220., 261.63, 349.23],
-                [261.63, 329.63, 392., 523.25],
-                [196., 246.94, 293.66, 392.],
-            ];
-            let n = (seconds * RATE) as usize;
-            let mut out = vec![0.; n];
-            let mut k = 0;
-            while k as f64 * 0.2 < seconds {
-                let at = k as f64 * 0.2;
-                let f = chords[(at / 1.6) as usize % 4][k % 4];
-                for (i, v) in out.iter_mut().enumerate().skip((at * RATE) as usize) {
-                    let t = i as f64 / RATE - at;
-                    let mut h = 1;
-                    while f * (h as f64) < 4000. {
-                        *v += (2. * PI * f * h as f64 * t).sin() / h as f64 * (-t * (2.5 + 1.5 * h as f64)).exp();
-                        h += 1;
-                    }
-                }
-                k += 1;
-            }
-            let peak = out.iter().fold(0f64, |m, v| m.max(v.abs()));
-            out.iter().map(|v| level * v / peak).collect()
-        }
-        /// A hand on the phone: 40 ms of broadband noise, falling fast.
-        fn knock(seconds: f64, at: f64, level: f64, seed: u64) -> Vec<f64> {
-            let mut seed = seed | 1;
-            let mut out = vec![0.; (seconds * RATE) as usize];
-            let from = (at * RATE) as usize;
-            for i in 0..(0.04 * RATE) as usize {
-                out[from + i] = level * noise(&mut seed) * (-(i as f64) / RATE * 90.).exp();
-            }
-            out
-        }
-        /// "Oh my god": three voiced syllables 40 ms apart on a falling,
-        /// jittering pitch, a glottal pulse through three formants with
-        /// breath in the voice, and a /g/ burst before the last.
-        fn exclaim(seconds: f64, at: f64, level: f64, seed: u64) -> Vec<f64> {
-            let mut seed = seed | 1;
-            let mut out = vec![0.; (seconds * RATE) as usize];
-            let syllables = [
-                (0., 0.22, 210., [700., 1200., 2600.]),
-                (0.26, 0.18, 190., [650., 1700., 2500.]),
-                (0.48, 0.26, 160., [550., 900., 2500.]),
-            ];
-            for (start, length, pitch, formants) in syllables {
-                let from = ((at + start) * RATE) as usize;
-                let m = (length * RATE) as usize;
-                let mut voice = vec![0.; m];
-                let mut left = 0.;
-                for (i, v) in voice.iter_mut().enumerate() {
-                    let t = i as f64 / RATE;
-                    let f = pitch * (1. - 0.25 * t / length) * (1. + 0.03 * noise(&mut seed));
-                    left -= 1.;
-                    if left <= 0. {
-                        *v = 1.;
-                        left = RATE / f;
-                    }
-                }
-                for (formant, width) in formants.into_iter().zip([130., 200., 300.]) {
-                    let r = (-PI * width / RATE).exp();
-                    let (a1, a2) = (-2. * r * (2. * PI * formant / RATE).cos(), r * r);
-                    let (mut z1, mut z2) = (0., 0.);
-                    for v in voice.iter_mut() {
-                        let o = *v - a1 * z1 - a2 * z2;
-                        (z2, z1) = (z1, o);
-                        *v = o;
-                    }
-                }
-                let peak = voice.iter().fold(0f64, |p, v| p.max(v.abs())) + 1e-9;
-                for v in voice.iter_mut() {
-                    *v = *v / peak + 0.1 * noise(&mut seed);
-                }
-                for (i, v) in voice.iter().enumerate() {
-                    out[from + i] += v * (PI * i as f64 / m as f64).sin().powf(0.6);
-                }
-            }
-            let burst = ((at + 0.44) * RATE) as usize;
-            for i in 0..(0.02 * RATE) as usize {
-                out[burst + i] += 0.5 * noise(&mut seed) * (-(i as f64) / RATE * 150.).exp();
-            }
-            out.iter().map(|v| level * v).collect()
-        }
-        fn pcm(parts: &[Vec<f64>]) -> Vec<f32> {
-            (0..parts[0].len()).map(|i| parts.iter().map(|p| p[i]).sum::<f64>() as f32).collect()
-        }
-        /// What the voice check alone (the facts before) called speech.
-        fn speechlike(pcm: &[f32]) -> bool {
-            pm_transcribe::vad::windows(pcm).iter().any(|w| w.speechlike())
-        }
-        fn seconds(spans: &[[f64; 2]]) -> f64 {
-            spans.iter().map(|[a, b]| b - a).sum()
-        }
-
-        /// A span 2.39 s long whose only speech is in its last 0.8 s, past
-        /// the voice check's one full window (0–1.6 s) and its last short
-        /// one (1.2–2 s), is still heard: the tail they leave is checked.
-        #[test]
-        fn speech_in_a_short_spans_tail_is_speech() {
-            let mut pcm = pcm(&[room(3., 0.004, 13), exclaim(3., 1.65, 0.08, 17)]);
-            pcm.truncate((2.39 * RATE) as usize);
-            let (speech, _) = speech_and_music(&pcm, 16_000);
-            assert!(speech.iter().any(|[a, b]| *a <= 1.7 && *b >= 2.3), "{speech:?}");
-        }
-
-        #[test]
-        fn a_fingerpicked_guitar_is_music_not_speech() {
-            let pcm = pcm(&[room(10., 0.004, 3), guitar(10., 0.25)]);
-            assert!(speechlike(&pcm), "the voice check alone hears the plucks as syllables");
-            let (speech, music) = speech_and_music(&pcm, 16_000);
-            assert!(speech.is_empty(), "{speech:?}");
-            assert!(seconds(&music) >= 6., "{music:?}");
-        }
-
-        /// A bed is music from its first note: the stretch before the
-        /// voice check's first window of its notes is no pause between
-        /// words. These are the detector's steps over the opening of the
-        /// guitar bed that was read as music from 0.8 s: 0.16 s of silence,
-        /// then notes.
-        #[test]
-        fn a_bed_is_music_from_its_first_note() {
-            let floor = -59.4;
-            let opening = [
-                (-40., 0.12), (-24., 0.01), (-27., 0.03), (-25., 0.12), (-8., 0.08), (12., 0.02), (17., 0.), (21., 0.),
-                (17., 0.), (15., 0.), (13., 0.), (11., 0.), (11., 0.), (10., 0.), (9., 0.01), (13., 0.01), (14., 0.),
-                (14., 0.), (13., 0.), (13., 0.), (13., 0.), (13., 0.), (12., 0.), (14., 0.01), (23., 0.), (22., 0.),
-            ];
-            let steps: Vec<(f64, f64)> =
-                opening.iter().chain(std::iter::repeat_n(&(13., 0.), 600)).map(|(db, flatness)| (floor + db, *flatness)).collect();
-            let length = steps.len() as f64 * 0.032;
-            let music = reach(vec![[0.8, 20.]], floor, &steps, 0.032, length);
-            assert_eq!(music.len(), 1, "{music:?}");
-            assert!((music[0][0] - 0.16).abs() < 1e-9 && music[0][1] == length, "{music:?}");
-        }
-
-        #[test]
-        fn a_knock_on_the_phone_is_not_speech() {
-            let pcm = pcm(&[room(10., 0.012, 5), knock(10., 0.05, 0.25, 9)]);
-            assert!(speechlike(&pcm), "the voice check alone hears the knock as a word");
-            assert_eq!(speech_and_music(&pcm, 16_000), (vec![], vec![]));
-        }
-
-        #[test]
-        fn a_short_exclamation_is_speech() {
-            let pcm = pcm(&[room(10., 0.004, 7), exclaim(10., 7., 0.08, 11)]);
-            assert!(!speechlike(&pcm), "the voice check's 1.6 s windows miss it");
-            let (speech, music) = speech_and_music(&pcm, 16_000);
-            assert!(speech.iter().any(|[a, b]| *a <= 7. && *b >= 7.7), "{speech:?}");
-            assert!(seconds(&speech) <= 1.6, "{speech:?}");
-            assert!(music.is_empty(), "{music:?}");
-        }
-    }
 }
 
 #[cfg(test)]
@@ -5896,8 +5555,8 @@ mod relink_tests {
         assert_eq!(root_of(&kernel).0.revision(), revision);
     }
 
-    /// An agent's relink keeps which audio streams are heard, exactly as a
-    /// person's does (`pm_builtins` tests the full table).
+    /// Agent imports and relinks follow the same asset reading rules as a
+    /// person's (`pm_builtins` tests the full audio routing table).
     #[test]
     fn an_agent_relink_keeps_which_audio_streams_are_heard() {
         let dir = tempfile::tempdir().unwrap();
@@ -5945,28 +5604,40 @@ mod relink_tests {
         let ffmpeg = ffmpeg_path();
         let recorder = clip(&root, "recorder.mov", &CLICKS[..2]);
         let mono = clip(&root, "mono.mov", &CLICKS[2..]);
-        let relink = |asset: &str, path: &Path| {
+        let import = |replace: Option<&str>, path: &Path| {
             let (published, project) = root_of(&kernel);
-            let replaced = jobs
-                .import(&MediaImport {
-                    frozen: FrozenProject {
-                        project_id: "p".into(),
-                        document_id: published.snapshot.doc_id,
-                        revision: published.revision(),
-                        project: Arc::new(project),
-                    },
-                    path: path.to_owned(),
-                    folder: None,
-                    replace: Some(asset.into()),
-                    expected_fingerprint: None,
-                    writer: 1,
-                    sequence: None,
-                    svg: None,
-                })
-                .unwrap();
-            assert_eq!(replaced.status, "replaced");
+            jobs.import(&MediaImport {
+                frozen: FrozenProject {
+                    project_id: "p".into(),
+                    document_id: published.snapshot.doc_id,
+                    revision: published.revision(),
+                    project: Arc::new(project),
+                },
+                path: path.to_owned(),
+                folder: None,
+                replace: replace.map(str::to_owned),
+                expected_fingerprint: None,
+                writer: 1,
+                sequence: None,
+                svg: None,
+            })
+            .unwrap()
         };
+        let relink = |asset: &str, path: &Path| {
+            assert_eq!(import(Some(asset), path).status, "replaced");
+        };
+        let fresh = import(None, &recorder);
+        assert_eq!(fresh.status, "imported");
+        assert_eq!(
+            root_of(&kernel).1["assets"][&fresh.asset]["videoColor"],
+            pm_media::interpret::CAMERA_LOG_VIDEO_COLOR
+        );
         relink("older", &recorder);
+        assert!(
+            root_of(&kernel).1["assets"]["older"]
+                .get("videoColor")
+                .is_none()
+        );
         assert_eq!(heard(&kernel, "older"), [0]);
         relink("muted", &recorder);
         assert_eq!(heard(&kernel, "muted"), [0]);

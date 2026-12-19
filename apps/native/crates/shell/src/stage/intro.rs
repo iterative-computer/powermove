@@ -45,9 +45,8 @@ const LAUNCH_TOP: f64 = 0.62;
 /// While white-hot the outline is softened in mark units so the bloom leads
 /// the silhouette before resolving cleanly to the playhead head.
 const HOT_SOFTNESS: f64 = 4.0;
-/// Top and bottom of the playhead head in mark units from its origin.
+/// Top of the playhead head in mark units from its origin.
 const TOP: f64 = -56.0;
-const BOTTOM: f64 = 56.0;
 /// Pointed cursor apex in mark units (from SVG upper-left corner `(302, 166)`
 /// centred on `(495, 334)` — becomes the 11 o'clock pointer tip at +36°).
 const TIP_LX: f64 = (302.0 - 495.0) * (112.0 / 368.0);
@@ -92,15 +91,6 @@ pub struct MarkAt {
     pub angle: f64,
 }
 impl MarkAt {
-    pub fn top(&self) -> f64 {
-        self.y + TOP * self.unit
-    }
-    pub fn bottom(&self) -> f64 {
-        self.y + BOTTOM * self.unit
-    }
-    pub fn height(&self) -> f64 {
-        112. * self.unit
-    }
     /// Position of the pointed tip in stage points for a stage of `area`.
     pub fn tip_pt(&self, area: Size<Pixels>) -> (f32, f32) {
         let w = f64::from(f32::from(area.width));
@@ -138,10 +128,6 @@ pub fn rest_for_aspect(aspect: f64) -> MarkAt {
         unit: REST_HEIGHT / 112.,
         angle: 0.,
     }
-}
-
-pub fn rest() -> MarkAt {
-    rest_for_aspect(16. / 10.)
 }
 
 /// Stage X fraction for a given viewBox X inside `wordmark.svg`.
@@ -280,10 +266,6 @@ pub fn mark_at_aspect(t: f64, _s: &CueSheet, motion: bool, aspect: f64) -> MarkA
         unit: rest.unit * size,
         angle,
     }
-}
-
-pub fn mark_at(t: f64, s: &CueSheet, motion: bool) -> MarkAt {
-    mark_at_aspect(t, s, motion, 16. / 10.)
 }
 
 /// Alpha of the crisp `#F0580A` vector playhead head (`wordmark_head`).

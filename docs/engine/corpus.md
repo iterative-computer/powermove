@@ -110,12 +110,6 @@ captures and ten opaque PNGs; three PNGs are shared by the SVG and text gates.
 Every original was reproduced exactly before recapture, and the independent
 artifact audit rechecked 11,462,400 binary32 patterns and 7,488,000 byte codes.
 
-`src/blend-main-recapture.ts` consumes an external comparison plan and uses the
-ordinary corpus page capture, media import and output helpers. It restores the
-current shader and independently repeats the current capture before publishing
-an explained comparison. An unexplained comparison retains its original
-reference and continues to fail. The tool changes no numerical bound.
-
 Original files remain intact. The selected sample's `png` or `float` record
 points to the newly captured file under `references/BLEND-1/`, and
 `sample.blendMainRecapture` records the original and corrected files, historical
@@ -128,20 +122,8 @@ Captured pixels and operational evidence remain outside Git.
 ### Explicit COMPCLOSE-1 reference correction
 
 The owner decision of 2026-10-19 keeps correct center-time video frames rather
-than reproducing the legacy stale-upload bug. Produce corrected references
-with today's built app under the Electron lock:
-
-```sh
-~/Library/Caches/powermove-engine/bin/pm-electron-lock \
-  bun engine/corpus/src/compclose1.ts "<motion capture directory>"
-```
-
-This command is restricted to `motion/blur-video` at t=0.5 and t=1.2, 480×270.
-It prepares the center frame, drops cached source textures through the legacy
-compositor's own invalidation API, primes source uploads with a sharp center
-render, then captures its unchanged 16-sample blur.
-The recorded upload timestamps must match the correct fixture frame, and
-each corrected capture must repeat exactly. No native renderer output is used.
+than reproducing the legacy stale-upload bug. Corrected references exist for
+`motion/blur-video` at t=0.5 and t=1.2, 480×270.
 
 The original `sample.png` record and file stay intact. Both the project record
 and manifest receive `sample.referenceSubstitution` with `id: "COMPCLOSE-1"`,

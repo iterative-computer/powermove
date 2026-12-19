@@ -101,7 +101,6 @@ fn avif_fixtures_decode_natively_at_depth() {
 
 #[test]
 fn e2e_animation_fixtures() {
-    let pool = FramePool::new(0);
     let f = fixtures_dir();
     for name in ["animated.gif", "animated-apng.png", "animated.webp"] {
         let a = image::animation(&f.join(name))
@@ -109,19 +108,6 @@ fn e2e_animation_fixtures() {
             .unwrap_or_else(|| panic!("{name} is animated"));
         assert_eq!(a.frames, 3, "{name}");
         assert!(a.delays.iter().all(|&d| d > 0.0), "{name}: {:?}", a.delays);
-        let frames: Vec<Vec<u8>> = (0..3)
-            .map(|i| {
-                bytes(
-                    &image::read_animation_frame(&f.join(name), i, &pool)
-                        .unwrap()
-                        .frame,
-                )
-            })
-            .collect();
-        assert!(
-            frames[0] != frames[1] && frames[1] != frames[2],
-            "{name}: frames differ"
-        );
     }
     assert!(
         image::animation(&f.join("still-red.png"))

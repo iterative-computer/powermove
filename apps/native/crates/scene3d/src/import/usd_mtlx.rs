@@ -407,9 +407,7 @@ fn trace_input(layer: &LayerData, prop_path: &str, visited: &mut HashSet<String>
     }
 }
 
-// ---------------------------------------------------------------------------
 // Minimal OpenUSD Crate (PXR-USDC v0.4 .. v0.10) reader
-// ---------------------------------------------------------------------------
 
 fn parse_usdc(data: &[u8], out: &mut LayerData) -> Result<(), ()> {
     if data.len() < 88 || &data[0..8] != b"PXR-USDC" {
@@ -845,9 +843,7 @@ fn lz4_decompress_block(src: &[u8], max_out: usize) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
 // Minimal USDA text fallback parser (for text-authored .usda/.usdz assets)
-// ---------------------------------------------------------------------------
 
 fn parse_usda(text: &str, out: &mut LayerData) {
     let mut stack: Vec<String> = Vec::new();

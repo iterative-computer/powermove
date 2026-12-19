@@ -8,7 +8,6 @@
 use pm_ext_history::{Author, History};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::PathBuf,
     sync::Mutex,
     time::{Duration, Instant},
@@ -106,6 +105,7 @@ fn keep(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn saved_edits_become_the_persons_versions_and_new_folders_start_history() {

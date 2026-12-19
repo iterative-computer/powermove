@@ -1,24 +1,5 @@
 {
   "baseline": "07ed5fa17ee640659cb075f9cad1af2095011d60",
-  "sources": [
-    {
-      "file": "apps/desktop/src/main/agent-orchestrator.ts",
-      "sha256": "42e06abb24d70c271d84758d99e95cac2b4fda80c1f6a8a6a65c99631335ecca"
-    },
-    {
-      "file": "apps/desktop/src/shared/agent-orchestration.ts",
-      "sha256": "bf6443643e7232369a89387dfcddf348d11cc9563a017526de5fca75872e4dc6"
-    },
-    {
-      "file": "apps/desktop/src/main/agent-tools/orchestration-inputs.ts",
-      "sha256": "e488feb54941d869afbbc72ee4930c33df8a771886c2b65e11f19a3bb7ad723c"
-    },
-    {
-      "file": "apps/desktop/src/main/agent-thread-monitor.ts",
-      "sha256": "a3388120e33d4c51a95b6ad3edb78e83603136bfbe6cbdf80955bfff7e7f20ef"
-    }
-  ],
-  "captureSha256": "5046016cee4a9c4fd49857dfb4e8b7739c385a39499a22071f6f2f63d1c8d4da",
   "root": {
     "id": "root",
     "threadId": "root-thread",
