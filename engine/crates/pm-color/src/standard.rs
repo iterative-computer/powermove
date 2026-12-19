@@ -18,15 +18,6 @@ pub struct HexColor {
     pub alpha: f64,
 }
 
-impl HexColor {
-    /// Premultiplied working RGBA with the layer opacity applied, as the
-    /// legacy solid draw uniform (`u_color = rgb · a, a = opacity · α`).
-    pub fn premultiplied(&self, opacity: f64) -> [f64; 4] {
-        let a = opacity * self.alpha;
-        [self.rgb[0] * a, self.rgb[1] * a, self.rgb[2] * a, a]
-    }
-}
-
 /// The digits `hexDigits` leaves (the first `#` dropped, 3- and 4-digit
 /// forms expanded): the first eight UTF-16 units, which are all the channels
 /// read, and how many there are. Parsed on the stack: every solid and fill
@@ -330,14 +321,6 @@ mod tests {
         assert_eq!(parse_hex("ff0000").rgb, [1.0, 0.0, 0.0]);
         // parseInt accepts a sign.
         assert_eq!(parse_hex("#-1ff00").rgb[0], -1.0 / 255.0);
-    }
-
-    #[test]
-    fn premultiplied_solid_matches_the_legacy_uniform() {
-        let c = parse_hex("#FF000080");
-        let p = c.premultiplied(0.5);
-        let a = 0.5 * 128.0 / 255.0;
-        assert_eq!(p, [a, 0.0, 0.0, a]);
     }
 
     #[test]
