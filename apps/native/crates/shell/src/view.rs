@@ -925,19 +925,6 @@ impl Editor {
             cx.notify();
         }
     }
-    /// Title, `Edited`/`Saving…` subtitle (`document_subtitle`) and proxy icon.
-    pub fn set_document_metadata(
-        &mut self,
-        title: &str,
-        subtitle: &str,
-        edited: bool,
-        path: Option<&std::path::Path>,
-    ) {
-        if let Some(host) = &self.host {
-            host.borrow()
-                .set_document_metadata(title, subtitle, edited, path);
-        }
-    }
     /// Shows `look` in this window (the app resolved its selection), in
     /// both appearances. The same look again rebuilds nothing.
     pub fn apply_look(&mut self, look: crate::theme::Look, cx: &mut Context<Self>) {

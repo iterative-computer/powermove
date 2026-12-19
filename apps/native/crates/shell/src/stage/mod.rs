@@ -211,12 +211,6 @@ impl Stage {
     pub fn now(&self) -> f64 {
         self.raw() + self.offset
     }
-    pub fn card(&self) -> Option<&Entity<WelcomeView>> {
-        self.card.as_ref()
-    }
-    pub fn focus_handle(&self) -> &FocusHandle {
-        &self.focus
-    }
     /// The Welcome window's content; once the window is live, a new step
     /// cross-fades in over the one before (interruptible: a step arriving
     /// mid-change takes over from wherever the last one was).
@@ -287,10 +281,6 @@ impl Stage {
         if self.curtain.take_dark(&self.sheet, motion, t, force) {
             cx.emit(StageEvent::Dark);
         }
-    }
-    /// The real window holding the Welcome, if one does.
-    pub fn native_window(&self) -> Option<AnyWindowHandle> {
-        self.native
     }
     /// The Welcome window's rectangle on a stage of `area`.
     pub fn welcome_rect(&self, area: Size<Pixels>) -> Bounds<Pixels> {
