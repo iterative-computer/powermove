@@ -626,116 +626,6 @@ fn event_id(event: &Value) -> Result<&str> {
         .ok_or(Error::Invalid("trace item id"))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GroupKind {
-    Text,
-    Thought,
-    Question,
-    Tools,
-    Unknown,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorkStatus {
-    Running,
-    Error,
-    Partial,
-    Done,
-}
-#[derive(Clone, Debug)]
-pub struct Group {
-    pub id: String,
-    pub kind: GroupKind,
-    pub rows: Range<usize>,
-    pub tool_count: usize,
-    pub task_count: usize,
-    pub failed_count: usize,
-    pub success_count: usize,
-    pub status: WorkStatus,
-}
-/// A semantic snapshot index, built once on a worker, then paged without
-/// materializing its rows. Source: activity-rows.ts:204–335. No labels/glyphs.
-#[derive(Clone, Debug, Default)]
-pub struct GroupIndex {
-    groups: Vec<Group>,
-    pub newest_active: Option<String>,
-}
-impl GroupIndex {
-    pub fn build(rows: &Rows) -> Self {
-        let mut out = Self::default();
-        for (index, row) in rows.order.iter().enumerate() {
-            let kind = match row.value["kind"].as_str() {
-                Some("text") => GroupKind::Text,
-                Some("thought") => GroupKind::Thought,
-                Some("question") => GroupKind::Question,
-                Some("tool") => GroupKind::Tools,
-                _ => GroupKind::Unknown,
-            };
-            if matches!(kind, GroupKind::Text | GroupKind::Thought)
-                && row.value[if kind == GroupKind::Text {
-                    "text"
-                } else {
-                    "label"
-                }]
-                .as_str()
-                .is_none_or(|s| s.trim().is_empty())
-            {
-                continue;
-            }
-            let merge = kind == GroupKind::Tools
-                && out
-                    .groups
-                    .last()
-                    .is_some_and(|g| g.kind == GroupKind::Tools);
-            if !merge {
-                out.groups.push(Group {
-                    id: row.id.clone(),
-                    kind,
-                    rows: index..index,
-                    tool_count: 0,
-                    task_count: 0,
-                    failed_count: 0,
-                    success_count: 0,
-                    status: WorkStatus::Done,
-                });
-            }
-            let group = out.groups.last_mut().expect("pushed");
-            group.rows.end = index + 1;
-            if kind == GroupKind::Tools {
-                group.tool_count += 1;
-                group.task_count += usize::from(row.value["task"].is_object());
-                group.failed_count += usize::from(row.value["status"] == "error");
-                group.success_count += usize::from(row.value["status"] == "done");
-                if row.value["status"] == "running" || group.status == WorkStatus::Running {
-                    group.status = WorkStatus::Running;
-                } else if group.failed_count == group.tool_count {
-                    group.status = WorkStatus::Error;
-                } else if group.failed_count > 0 {
-                    group.status = WorkStatus::Partial;
-                }
-            } else if kind == GroupKind::Thought && row.value["live"] == true {
-                group.status = WorkStatus::Running;
-            }
-        }
-        out.newest_active = out
-            .groups
-            .iter()
-            .rev()
-            .find(|g| g.status == WorkStatus::Running)
-            .map(|g| g.id.clone());
-        out
-    }
-    pub fn len(&self) -> usize {
-        self.groups.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.groups.is_empty()
-    }
-    pub fn page(&self, range: Range<usize>) -> &[Group] {
-        let start = range.start.min(self.len());
-        &self.groups[start..range.end.max(start).min(self.len())]
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranscriptRef {
     /// Scoped identity remains unique even for duplicate ids in legacy traces.
@@ -788,9 +678,6 @@ impl TranscriptIndex {
     }
     pub fn len(&self) -> usize {
         self.rows.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
     }
     pub fn get(&self, id: &str) -> Option<&TranscriptRef> {
         self.ids.get(id).map(|i| &self.rows[*i])

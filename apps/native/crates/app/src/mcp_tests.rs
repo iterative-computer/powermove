@@ -213,11 +213,18 @@ fn thread_tools_page_the_durable_archive() {
         "updatedAt":5,"provider":"claude","access":"project","lastRunStatus":"completed",
         "lastRunId":"r1","conversation":[{"role":"user","text":long},
         {"role":"assistant","text":"Done."}]}]});
-    use pm_agents::persistence::Store;
-    let mut store = pm_panel_agentpanel::store::KernelStore::bind(fixture.host.kernel.clone())
+    fixture
+        .host
+        .kernel
+        .profile(pm_kernel::profile::ProfileCall::AgentSet {
+            application: false,
+            key: "agentThreads.test".into(),
+            expected: Some(None),
+            value: archive,
+        })
+        .wait()
+        .unwrap()
         .unwrap();
-    assert!(store.get("agentThreads.test").unwrap().is_none());
-    store.set("agentThreads.test", &archive).unwrap();
     let mut c = fixture.connection();
     c.dispatch("start_session", &json!({"prompt":"read"}))
         .unwrap();

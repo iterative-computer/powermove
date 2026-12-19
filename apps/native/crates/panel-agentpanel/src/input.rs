@@ -236,9 +236,6 @@ impl Catalog {
             .to_owned()
     }
 }
-pub fn slash_choices(draft: &str, catalog: &Catalog, working: bool, blocked: bool) -> Vec<Choice> {
-    slash_choices_for(draft, catalog, "", working, blocked)
-}
 /// The shortcut menu's rows for a thread on `model`: `/effort` lists the
 /// efforts that model takes.
 pub fn slash_choices_for(

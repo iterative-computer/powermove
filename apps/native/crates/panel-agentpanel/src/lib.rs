@@ -8,12 +8,10 @@ pub mod changes;
 pub mod composer;
 pub mod input;
 pub mod interaction;
-pub mod kernel;
 pub mod model;
 pub mod placement;
 pub mod questions;
 pub mod runtime;
-pub mod store;
 pub mod v4;
 pub mod view;
 
@@ -40,5 +38,3 @@ impl std::fmt::Display for Error {
         }
     }
 }
-
-pub mod work_groups;
