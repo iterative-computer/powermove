@@ -2005,7 +2005,8 @@ impl Clip<'_> {
 }
 /// The gate on one cut edge (composition seconds): `out` for an edge where
 /// a kept piece ends (a range's start), else where one begins.
-pub fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
+#[cfg(test)]
+pub(crate) fn place_edge(clip: &Clip, at: f64, out: bool) -> Placed {
     place_edge_within(clip, at, out, None, None)
 }
 /// How far past the words a cut names its edge may move (word times are

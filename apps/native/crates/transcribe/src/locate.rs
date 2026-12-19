@@ -581,7 +581,8 @@ pub const SPECTRAL_MIN_DB: f64 = 3.;
 /// shape of the 30 ms before each point against the 30 ms after it, the
 /// level left out (the room's noise moves it). None when no point changes
 /// by [`SPECTRAL_MIN_DB`]. `pcm` starts at second 0.
-pub fn spectral_boundary(pcm: &[f32], rate: f64, lo: f64, hi: f64) -> Option<Boundary> {
+#[cfg(test)]
+fn spectral_boundary(pcm: &[f32], rate: f64, lo: f64, hi: f64) -> Option<Boundary> {
     spectral_turns(pcm, rate, lo, hi, 1).into_iter().next()
 }
 /// The places between `lo` and `hi` s where the spectrum's shape turns, as
