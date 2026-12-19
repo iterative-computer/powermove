@@ -230,7 +230,7 @@ struct Rt {
     module: wgpu::ShaderModule,
     pl: wgpu::PipelineLayout,
     trace: Option<wgpu::ComputePipeline>,
-    trace_specialized: std::collections::HashMap<(u32, u32, u32, bool), wgpu::ComputePipeline>,
+    trace_specialized: std::collections::HashMap<(u32, u32, u32), wgpu::ComputePipeline>,
     aniso_split: Option<AnisoSplit>,
     opaque_native: Option<wgpu::ComputePipeline>,
     #[cfg(all(feature = "oidn", target_os = "macos"))]
@@ -246,6 +246,33 @@ struct Rt {
     // The instance retains its transform, mask and custom index, but wgpu
     // keeps the referenced BLAS private. Retain just that missing index.
     instance_geometry: Vec<u32>,
+}
+
+/// How one request is traced: the pipeline and the constants that select it.
+struct TraceKernel {
+    mode_opt: u32,
+    use_rt: bool,
+    opaque_native: bool,
+    native_guides: bool,
+    mask: Option<u32>,
+    /// Brushed metal runs in a compacted pass of its own.
+    aniso_split: Option<u32>,
+    caps2: u32,
+    di: bool,
+    gi: bool,
+    glow_add: Option<wgpu::ComputePipeline>,
+}
+
+impl TraceKernel {
+    fn uses_reservoirs(&self) -> bool {
+        self.di || self.gi
+    }
+
+    /// Discard unused DI/GI code, including its private state, at compile time.
+    fn reservoir_key(&self) -> (bool, u32, u32, u32, u32) {
+        let flags = u32::from(self.di) | (u32::from(self.gi) << 1);
+        (self.opaque_native, self.mask.unwrap_or(u32::MAX), self.caps2, self.mode_opt, flags)
+    }
 }
 
 /// Lazily compiled post-processing pipelines (skipped when zero-copy OIDN/MetalFX runs).
@@ -3146,7 +3173,7 @@ impl Renderer {
                 let mask = self.trace_mask(self.uses_photons(mode_opt == 1), mode_opt)?;
                 let caps2 = self.effective_scene_caps2(mode_opt);
                 let rt = self.rt.as_ref()?;
-                if will_have_rt && !rt.trace_specialized.contains_key(&(mask, caps2, mode_opt, false)) {
+                if will_have_rt && !rt.trace_specialized.contains_key(&(mask, caps2, mode_opt)) {
                     Some((mask, caps2, mode_opt))
                 } else {
                     None
@@ -3183,29 +3210,7 @@ impl Renderer {
                 let pipe_handle = prewarm_spec.map(|(mask, caps2, mode_opt)| {
                     let rt = rt_ref.unwrap();
                     scope.spawn(move || {
-                        let t_pipe = Instant::now();
-                        let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                            label: Some("main specialized"),
-                            layout: Some(&rt.pl),
-                            module: &rt.module,
-                            entry_point: Some("main"),
-                            compilation_options: wgpu::PipelineCompilationOptions {
-                                constants: &[
-                                    ("cap_mask", f64::from(mask)),
-                                    ("cap_mask2", f64::from(caps2)),
-                                    ("trace_mode", f64::from(mode_opt)),
-                                ],
-                                ..Default::default()
-                            },
-                            cache: None,
-                        });
-                        if std::env::var_os("STUDIO_TIMINGS").is_some() {
-                            eprintln!(
-                                "STUDIO_RT_PIPE_COMPILE cap_mask=0x{mask:06x} cap_mask2=0x{caps2:x} mode={mode_opt} ms={:.2}",
-                                t_pipe.elapsed().as_secs_f64() * 1000.0,
-                            );
-                        }
-                        ((mask, caps2, mode_opt, false), pipe)
+                        ((mask, caps2, mode_opt), Self::compile_specialized(device, &rt.pl, &rt.module, mask, caps2, mode_opt))
                     })
                 });
                 let aniso_handle = prewarm_aniso.map(|(mask, caps2, mode_opt)| {
@@ -4498,27 +4503,25 @@ impl Renderer {
         }
     }
 
-    fn ensure_rt_trace_specialized(&mut self, caps_mask: u32, caps2: u32, mode_opt: u32, opaque_native: bool) {
-        let Some(rt) = self.rt.as_mut() else { return };
-        let key = (caps_mask, caps2, mode_opt, opaque_native);
-        if rt.trace_specialized.contains_key(&key) {
-            return;
-        }
-        if rt.trace_specialized.len() >= 24 {
-            rt.trace_specialized.clear();
-        }
-        let t_pipe = Instant::now();
-        let pipe = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+    fn compile_specialized(
+        device: &wgpu::Device,
+        pl: &wgpu::PipelineLayout,
+        module: &wgpu::ShaderModule,
+        mask: u32,
+        caps2: u32,
+        mode_opt: u32,
+    ) -> wgpu::ComputePipeline {
+        let start = Instant::now();
+        let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("main specialized"),
-            layout: Some(&rt.pl),
-            module: &rt.module,
+            layout: Some(pl),
+            module,
             entry_point: Some("main"),
             compilation_options: wgpu::PipelineCompilationOptions {
                 constants: &[
-                    ("cap_mask", f64::from(caps_mask)),
+                    ("cap_mask", f64::from(mask)),
                     ("cap_mask2", f64::from(caps2)),
                     ("trace_mode", f64::from(mode_opt)),
-                    ("opaque_native", f64::from(u8::from(opaque_native))),
                 ],
                 ..Default::default()
             },
@@ -4526,10 +4529,23 @@ impl Renderer {
         });
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
             eprintln!(
-                "STUDIO_RT_PIPE_COMPILE cap_mask=0x{caps_mask:06x} cap_mask2=0x{caps2:x} mode={mode_opt} opaque={opaque_native} ms={:.2}",
-                t_pipe.elapsed().as_secs_f64() * 1000.0,
+                "STUDIO_RT_PIPE_COMPILE cap_mask=0x{mask:06x} cap_mask2=0x{caps2:x} mode={mode_opt} ms={:.2}",
+                start.elapsed().as_secs_f64() * 1000.0,
             );
         }
+        pipe
+    }
+
+    fn ensure_rt_trace_specialized(&mut self, mask: u32, caps2: u32, mode_opt: u32) {
+        let Some(rt) = self.rt.as_mut() else { return };
+        let key = (mask, caps2, mode_opt);
+        if rt.trace_specialized.contains_key(&key) {
+            return;
+        }
+        if rt.trace_specialized.len() >= 24 {
+            rt.trace_specialized.clear();
+        }
+        let pipe = Self::compile_specialized(&self.device, &rt.pl, &rt.module, mask, caps2, mode_opt);
         rt.trace_specialized.insert(key, pipe);
     }
 
@@ -4819,92 +4835,29 @@ impl Renderer {
         let photons = self.uses_photons(self.live);
         // Only emission needs its own submission. A stationary photon grid
         // may be read by the same encoder that produces the motion guides.
-        let receiver = (self.base.ground[3], self.has_shadow_catcher());
-        let changed = self.photon_bounces != bounces || self.photon_receiver != Some(receiver);
+        let stale = self.photon_map_is_stale(bounces);
         // A muted map keeps its pipelines and only skips photons and lookups.
         let mapped = photons && !self.caustic_watch.muted();
-        if mapped && (changed || !self.precompute_caustics || self.photons_emitted == 0.) {
+        if mapped && (stale || !self.precompute_caustics || self.photons_emitted == 0.) {
             return None;
         }
         let use_rt = self.uses_hardware_rt();
         if !use_rt {
             return None;
         }
-        let film_reset = std::mem::take(&mut self.film_reset);
-        let _ = film_reset;
-        self.timings = Default::default();
-        let (w, h) = (self.width, self.height);
-        let start = Instant::now();
-        if changed {
-            self.photons_emitted = 0.;
-            self.photon_bounces = bounces;
-            self.photon_receiver = Some(receiver);
-        }
-        let mode_opt: u32 = if self.live { 1 } else if self.instant_cycles { 3 } else if self.instant_neural { 2 } else { 0 };
+        let mode_opt = self.trace_mode();
         if mode_opt == 0 {
             return None;
         }
-        if mode_opt == 2 {
-            self.prepare_glow();
-        } else if self.samples_glow_inline(mode_opt) {
-            self.prepare_glow_tree();
-        }
-        if mode_opt == 3 {
-            self.ensure_full_ebuf();
-        }
-        let opaque_native = self.instant_cycles && !self.live && self.can_trace_opaque_native();
-        let native_guides = mode_opt == 3 && self.use_native_guides();
-        let want_di = ((self.live && self.light_count > 1)
-            || (self.instant_neural && self.light_count > RIG_LIGHTS)
-            || (self.instant_cycles && self.light_count > 8))
-            && self.resampled_lighting;
-        let want_gi = self.resampled_gi
-            && self.has_gi_surfaces
-            && (self.effective_scene_caps() & CAP_VOLUMES) == 0
-            && bounces >= 1;
-        let (use_di_reservoirs, use_gi_reservoirs) = if (want_di || want_gi) && self.can_allocate_reservoirs(want_di, want_gi) {
-            (want_di, want_gi)
-        } else if want_di && self.can_allocate_reservoirs(true, false) {
-            (true, false)
-        } else {
-            (false, false)
-        };
-        let use_reservoirs = use_di_reservoirs || use_gi_reservoirs;
-        let specialize_mask = self.trace_mask(photons, mode_opt);
-        let aniso_split_mask = (!use_reservoirs && !opaque_native)
-            .then(|| self.use_aniso_split(specialize_mask))
-            .flatten();
-        let flags = u32::from(use_di_reservoirs) | (u32::from(use_gi_reservoirs) << 1);
-        let caps2 = self.effective_scene_caps2(mode_opt);
-        let reservoir_key = (opaque_native, specialize_mask.unwrap_or(u32::MAX), caps2, mode_opt, flags);
-        if use_reservoirs {
-            self.ensure_rt_resampled(reservoir_key);
-        } else if opaque_native {
-            self.ensure_opaque_native();
-        } else if let Some(mask) = aniso_split_mask {
-            self.ensure_aniso_split_pipelines(mask, caps2, mode_opt);
-        } else if let Some(mask) = specialize_mask {
-            self.ensure_rt_trace_specialized(mask, caps2, mode_opt, false);
-        } else {
-            self.ensure_rt_trace();
-        }
-        let glow_add = self.ensure_glow_add(specialize_mask);
+        self.film_reset = false;
+        self.timings = Default::default();
+        let (w, h) = (self.width, self.height);
+        let start = Instant::now();
+        self.drop_stale_photon_map(bounces);
+        let kernel = self.prepare_trace(mode_opt, photons, bounces);
         self.frame = self.frame.wrapping_add(1);
-        let mut p = self.base;
-        p.dims = [w, h, self.frame, spp];
-        p.ambient[3] = 0.;
-        if mapped {
-            p.caustic = [self.bounds[3] / 160., self.photons_emitted, 2., self.caustic_watch.probe_flag()];
-        }
-        p.counts = [self.light_count, bounces, 1, clamp];
-        p.opts = [mode_opt, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
-        if native_guides {
-            p.opts[1] |= NATIVE_GUIDES;
-        }
-        if self.lean_paths {
-            p.opts[1] |= LEAN_PATHS;
-        }
-        let project_emitters = self.prepare_motion_emitters(mode_opt, use_reservoirs);
+        let mut p = self.trace_params(&kernel, spp, bounces, clamp, true, mapped);
+        let project_emitters = self.prepare_motion_emitters(mode_opt, kernel.uses_reservoirs());
         if project_emitters {
             p.opts[1] |= EMITTER_BOUNDS;
         }
@@ -4913,40 +4866,157 @@ impl Renderer {
         if project_emitters {
             self.emitters.encode(enc, &group, &self.accum);
         }
-        let reservoirs = use_reservoirs.then(|| {
+        let reservoirs = kernel.uses_reservoirs().then(|| {
             self.reservoir_group(
-                mode_opt, use_di_reservoirs, use_gi_reservoirs,
+                mode_opt, kernel.di, kernel.gi,
                 resampling::IndirectTransport { bounces, clamp, photons: mapped },
             )
         });
-        if let Some(mask) = aniso_split_mask {
-            let rt = self.rt.as_ref().unwrap();
-            Self::encode_aniso_split_passes(enc, rt, &group, w, h, mask, caps2, mode_opt);
-        } else {
-            let mut pass = enc.begin_compute_pass(&named_pass("studio trace"));
-            let rt = self.rt.as_ref().unwrap();
-            if let Some(res_group) = &reservoirs {
-                pass.set_pipeline(&rt.resampled[&reservoir_key]);
-                pass.set_bind_group(2, res_group, &[]);
-            } else if opaque_native {
-                pass.set_pipeline(rt.opaque_native.as_ref().unwrap());
-            } else if let Some(mask) = specialize_mask {
-                pass.set_pipeline(rt.trace_specialized.get(&(mask, caps2, mode_opt, false)).unwrap());
-            } else {
-                pass.set_pipeline(rt.trace.as_ref().unwrap());
-            }
-            pass.set_bind_group(1, rt.group.as_ref(), &[]);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
-        }
-        if let Some(pipeline) = &glow_add {
+        self.encode_trace(enc, &kernel, &group, reservoirs.as_ref());
+        if let Some(pipeline) = &kernel.glow_add {
             self.encode_glow_add(enc, pipeline, &group);
         }
         self.last_trace_mode = mode_opt;
         self.samples = spp;
         self.timings.trace_ms = start.elapsed().as_secs_f64() * 1000.;
         self.timings.trace_deferred = true;
-        Some((mode_opt, use_di_reservoirs, use_gi_reservoirs))
+        Some((mode_opt, kernel.di, kernel.gi))
+    }
+
+    /// The photon map was traced for other bounces or another floor.
+    fn photon_map_is_stale(&self, bounces: u32) -> bool {
+        // Compare the final authored floor, after camera and view overrides.
+        // Camera-only movement must retain a stationary photon map.
+        self.photon_bounces != bounces
+            || self.photon_receiver != Some((self.base.ground[3], self.has_shadow_catcher()))
+    }
+
+    fn drop_stale_photon_map(&mut self, bounces: u32) {
+        if self.photon_map_is_stale(bounces) {
+            self.photons_emitted = 0.;
+            self.photon_bounces = bounces;
+            self.photon_receiver = Some((self.base.ground[3], self.has_shadow_catcher()));
+        }
+    }
+
+    /// `opts.x` in trace.wgsl.
+    fn trace_mode(&self) -> u32 {
+        if self.live { 1 } else if self.instant_cycles { 3 } else if self.instant_neural { 2 } else { 0 }
+    }
+
+    /// Choose how to trace the current scene and compile what that needs.
+    fn prepare_trace(&mut self, mode_opt: u32, photons: bool, bounces: u32) -> TraceKernel {
+        let use_rt = self.uses_hardware_rt();
+        if mode_opt == 2 && use_rt {
+            self.prepare_glow();
+        } else if use_rt && self.samples_glow_inline(mode_opt) {
+            self.prepare_glow_tree();
+        }
+        if mode_opt == 0 || mode_opt == 3 {
+            self.ensure_full_ebuf();
+        }
+        // Small light rigs (<= 8 lights) stratify every emitter directly in trace.wgsl
+        // and neural frames weigh every lamp of a rig up to RIG_LIGHTS (sample_rig);
+        // for noise-free shadows and speculars; skip DI reservoir traffic for zero or one Live emitter.
+        // ReSTIR GI applies to eligible native interactive/motion modes when bounces >= 1.
+        let want_di = match mode_opt {
+            1 => self.light_count > 1,
+            2 => self.light_count > RIG_LIGHTS,
+            3 => self.light_count > 8,
+            _ => false,
+        } && self.resampled_lighting
+            && use_rt;
+        let want_gi = mode_opt != 0
+            && self.resampled_gi
+            && self.has_gi_surfaces
+            && (self.effective_scene_caps() & CAP_VOLUMES) == 0
+            && use_rt
+            && bounces >= 1;
+        let (di, gi) = if (want_di || want_gi) && self.can_allocate_reservoirs(want_di, want_gi) {
+            (want_di, want_gi)
+        } else if want_di && self.can_allocate_reservoirs(true, false) {
+            (true, false)
+        } else {
+            (false, false)
+        };
+        let opaque_native = mode_opt == 3 && self.can_trace_opaque_native();
+        let mask = self.trace_mask(photons, mode_opt);
+        let mut kernel = TraceKernel {
+            mode_opt,
+            use_rt,
+            opaque_native,
+            native_guides: mode_opt == 3 && self.use_native_guides(),
+            mask,
+            aniso_split: (!di && !gi && !opaque_native && use_rt)
+                .then(|| self.use_aniso_split(mask))
+                .flatten(),
+            caps2: self.effective_scene_caps2(mode_opt),
+            di,
+            gi,
+            glow_add: None,
+        };
+        if kernel.uses_reservoirs() {
+            self.ensure_rt_resampled(kernel.reservoir_key());
+        } else if opaque_native {
+            self.ensure_opaque_native();
+        } else if use_rt {
+            if let Some(mask) = kernel.aniso_split {
+                self.ensure_aniso_split_pipelines(mask, kernel.caps2, mode_opt);
+            } else if let Some(mask) = mask {
+                self.ensure_rt_trace_specialized(mask, kernel.caps2, mode_opt);
+            } else {
+                self.ensure_rt_trace();
+            }
+        }
+        kernel.glow_add = self.ensure_glow_add(mask.filter(|_| use_rt));
+        kernel
+    }
+
+    fn trace_params(&self, kernel: &TraceKernel, samples: u32, bounces: u32, clamp: u32, reset: bool, mapped: bool) -> Params {
+        let mut p = self.base;
+        p.dims = [self.width, self.height, self.frame, samples];
+        p.ambient[3] = 0.;
+        p.counts = [self.light_count, bounces, u32::from(reset), clamp];
+        p.opts = [kernel.mode_opt, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
+        if kernel.native_guides {
+            p.opts[1] |= NATIVE_GUIDES;
+        }
+        if self.lean_paths {
+            p.opts[1] |= LEAN_PATHS;
+        }
+        if mapped {
+            p.caustic = [self.bounds[3] / 160., self.photons_emitted, if self.precompute_caustics { 2. } else { 1. }, self.caustic_watch.probe_flag()];
+        }
+        p
+    }
+
+    /// One full-frame dispatch of a prepared kernel.
+    fn encode_trace(&self, enc: &mut wgpu::CommandEncoder, kernel: &TraceKernel, group: &wgpu::BindGroup, reservoirs: Option<&wgpu::BindGroup>) {
+        let (w, h) = (self.width, self.height);
+        if let Some(mask) = kernel.aniso_split {
+            let rt = self.rt.as_ref().unwrap();
+            Self::encode_aniso_split_passes(enc, rt, group, w, h, mask, kernel.caps2, kernel.mode_opt);
+            return;
+        }
+        let mut pass = enc.begin_compute_pass(&named_pass("studio trace"));
+        if kernel.use_rt {
+            let rt = self.rt.as_ref().unwrap();
+            if let Some(reservoirs) = reservoirs {
+                pass.set_pipeline(&rt.resampled[&kernel.reservoir_key()]);
+                pass.set_bind_group(2, reservoirs, &[]);
+            } else if kernel.opaque_native {
+                pass.set_pipeline(rt.opaque_native.as_ref().unwrap());
+            } else if let Some(mask) = kernel.mask {
+                pass.set_pipeline(&rt.trace_specialized[&(mask, kernel.caps2, kernel.mode_opt)]);
+            } else {
+                pass.set_pipeline(rt.trace.as_ref().unwrap());
+            }
+            pass.set_bind_group(1, rt.group.as_ref(), &[]);
+        } else {
+            pass.set_pipeline(&self.sw.as_ref().unwrap().trace);
+        }
+        pass.set_bind_group(0, group, &[]);
+        pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
     }
 
     fn trace_impl(&mut self, spp:u32, bounces:u32, reset:bool, clamp:u32, min_samples:u32, budget_ms:u64, cancelled:&dyn Fn()->bool, wait:bool, progress:Option<&dyn Fn(u32,u32)->bool>)->f64 {
@@ -4963,19 +5033,12 @@ impl Renderer {
             if !self.live && !self.instant_neural { self.frame = self.seed_salt.wrapping_mul(4099); }
             if !self.precompute_caustics { self.photons_emitted = 0.0; }
         }
-        // Compare the final authored floor, after camera and view overrides.
-        // Camera-only movement must retain a stationary photon map.
-        let receiver = (self.base.ground[3], self.has_shadow_catcher());
-        if self.photon_bounces != bounces || self.photon_receiver != Some(receiver) {
-            self.photons_emitted = 0.;
-            self.photon_bounces = bounces;
-            self.photon_receiver = Some(receiver);
-        }
+        self.drop_stale_photon_map(bounces);
         let photons = self.uses_photons(self.live);
         let mapped = photons && !self.caustic_watch.muted();
         let use_rt = self.uses_hardware_rt();
         if !use_rt { self.ensure_sw(); }
-        let mode_opt: u32 = if self.live { 1 } else if self.instant_cycles { 3 } else if self.instant_neural { 2 } else { 0 };
+        let mode_opt = self.trace_mode();
         let path_guiding = mode_opt == 0 && !mapped && spp >= 32 && bounces >= 2
             && std::env::var_os("STUDIO_NO_PATH_GUIDING").is_none();
         if photons {
@@ -4988,65 +5051,12 @@ impl Renderer {
             enc.clear_buffer(&self.grid, 0, Some(GUIDE_GRID_BYTES));
             self.queue.submit([enc.finish()]);
         }
-        if mode_opt == 2 && use_rt {
-            self.prepare_glow();
-        } else if use_rt && self.samples_glow_inline(mode_opt) {
-            self.prepare_glow_tree();
-        }
-        if mode_opt == 0 || mode_opt == 3 {
-            self.ensure_full_ebuf();
-        }
-        let opaque_native = self.instant_cycles && !self.live && self.can_trace_opaque_native();
-        let native_guides = mode_opt == 3 && self.use_native_guides();
-        // Small light rigs (<= 8 lights) stratify every emitter directly in trace.wgsl
-        // and neural frames weigh every lamp of a rig up to RIG_LIGHTS (sample_rig);
-        // for noise-free shadows and speculars; skip DI reservoir traffic for zero or one Live emitter.
-        // ReSTIR GI applies to eligible native interactive/motion modes when bounces >= 1.
-        let want_di = ((self.live && self.light_count > 1)
-            || (self.instant_neural && self.light_count > RIG_LIGHTS)
-            || (self.instant_cycles && self.light_count > 8))
-            && self.resampled_lighting
-            && use_rt;
-        let want_gi = mode_opt != 0
-            && self.resampled_gi
-            && self.has_gi_surfaces
-            && (self.effective_scene_caps() & CAP_VOLUMES) == 0
-            && use_rt
-            && bounces >= 1;
-        let (use_di_reservoirs, use_gi_reservoirs) = if (want_di || want_gi) && self.can_allocate_reservoirs(want_di, want_gi) {
-            (want_di, want_gi)
-        } else if want_di && self.can_allocate_reservoirs(true, false) {
-            (true, false)
-        } else {
-            (false, false)
-        };
-        let use_reservoirs = use_di_reservoirs || use_gi_reservoirs;
-        let specialize_mask = self.trace_mask(photons, mode_opt);
-        let photon_mask = if mode_opt == 2 { specialize_mask } else { None };
+        let kernel = self.prepare_trace(mode_opt, photons, bounces);
+        let use_reservoirs = kernel.uses_reservoirs();
+        let photon_mask = if mode_opt == 2 { kernel.mask } else { None };
         if use_rt && photons {
             self.ensure_rt_photons(photon_mask);
         }
-        let aniso_split_mask = (!use_reservoirs && !opaque_native && use_rt)
-            .then(|| self.use_aniso_split(specialize_mask))
-            .flatten();
-        // Discard unused DI/GI code, including its private state, at compile time.
-        let flags = u32::from(use_di_reservoirs) | (u32::from(use_gi_reservoirs) << 1);
-        let caps2 = self.effective_scene_caps2(mode_opt);
-        let reservoir_key = (opaque_native, specialize_mask.unwrap_or(u32::MAX), caps2, mode_opt, flags);
-        if use_reservoirs {
-            self.ensure_rt_resampled(reservoir_key);
-        } else if opaque_native {
-            self.ensure_opaque_native();
-        } else if use_rt {
-            if let Some(mask) = aniso_split_mask {
-                self.ensure_aniso_split_pipelines(mask, caps2, mode_opt);
-            } else if let Some(mask) = specialize_mask {
-                self.ensure_rt_trace_specialized(mask, caps2, mode_opt, false);
-            } else {
-                self.ensure_rt_trace();
-            }
-        }
-        let glow_add = self.ensure_glow_add(specialize_mask.filter(|_| use_rt));
         let batch_chunk: usize = if progress.is_some() || budget_ms > 0 || step_timings || self.live || self.instant_neural || self.instant_cycles || (photons && !self.precompute_caustics) {
             1
         } else {
@@ -5057,7 +5067,7 @@ impl Renderer {
         // dispatch. Never touch progressive accumulation or a separate guide pass.
         let project_emitters = reset && (1..=4).contains(&spp) && budget_ms == 0
             && (self.prepare_motion_emitters(mode_opt, use_reservoirs)
-                || (opaque_native && !native_guides && !use_reservoirs
+                || (kernel.opaque_native && !kernel.native_guides && !use_reservoirs
                     && self.base.cam_pos[3] == 0. && self.base.opts[3] == 0
                     && self.prepare_emitters()));
         let mut left = spp;
@@ -5173,14 +5183,13 @@ impl Renderer {
             } else {
                 batch_chunk
             };
-            let mut steps: Vec<(u32, bool, bool)> = Vec::with_capacity(max_steps);
+            let mut steps: Vec<bool> = Vec::with_capacity(max_steps);
             let mut chunk_samples = 0u32;
             for slot in 0..max_steps {
                 if left == 0 { break; }
                 let n = left.min(if budget_ms > 0 { self.budget_batch_samples.clamp(1, 4) } else { 4 });
                 self.frame = self.frame.wrapping_add(1);
-                let mut p = self.base;
-                p.dims = [w, h, self.frame, n];
+                let mut p = self.trace_params(&kernel, n, bounces, clamp, reset && first && slot == 0, mapped);
                 p.ambient[3] = match mode_opt {
                     0 => self.sampling_policy.packed() as f32,
                     // In neural exposures this lane carries the prior jitter weight.
@@ -5193,29 +5202,17 @@ impl Renderer {
                     }
                     _ => 0.,
                 };
-                p.counts = [self.light_count, bounces, if reset && first && slot == 0 { 1 } else { 0 }, clamp];
-                p.opts = [mode_opt, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
                 if project_emitters {
                     p.opts[1] |= EMITTER_BOUNDS;
                 }
-                if native_guides {
-                    p.opts[1] |= NATIVE_GUIDES;
-                }
-                if self.lean_paths {
-                    p.opts[1] |= LEAN_PATHS;
-                }
                 if path_guiding {
                     p.opts[1] |= PATH_GUIDING;
-                }
-                if mapped {
-                    p.caustic = [self.bounds[3] / 160., self.photons_emitted, if self.precompute_caustics { 2. } else { 1. }, self.caustic_watch.probe_flag()];
                 }
                 let off = slot * PARAMS_STRIDE as usize;
                 staged[off..off + params_size as usize].copy_from_slice(bytemuck::bytes_of(&p));
                 let cur_samples = if reset && first && slot == 0 { 0 } else { self.samples + chunk_samples };
                 let use_compact = mode_opt == 0 && self.adaptive_enabled && !(reset && first && slot == 0) && cur_samples >= min_samples.max(4);
-                let run_compact = use_compact;
-                steps.push((n, use_compact, run_compact));
+                steps.push(use_compact);
                 chunk_samples += n;
                 left -= n;
                 // Stop chunk at multiples of 32 for optional early-exit check.
@@ -5233,12 +5230,12 @@ impl Renderer {
             let group = self.trace_group().clone();
             let reservoirs = use_reservoirs.then(|| {
                 self.reservoir_group(
-                    mode_opt, use_di_reservoirs, use_gi_reservoirs,
+                    mode_opt, kernel.di, kernel.gi,
                     resampling::IndirectTransport { bounces, clamp, photons: mapped },
                 )
             });
             let mut enc = self.device.create_command_encoder(&Default::default());
-            for (slot, &(_n, use_compact, run_compact)) in steps.iter().enumerate() {
+            for (slot, &use_compact) in steps.iter().enumerate() {
                 if steps.len() > 1 {
                     enc.copy_buffer_to_buffer(&self.params_staging, slot as u64 * PARAMS_STRIDE, &self.params, 0, params_size);
                 }
@@ -5246,32 +5243,11 @@ impl Renderer {
                     self.emitters.encode(&mut enc, &group, &self.accum);
                 }
                 if use_compact {
-                    self.encode_compact_step(&mut enc, &group, run_compact, specialize_mask, caps2, false);
-                } else if let Some(mask) = aniso_split_mask {
-                    let rt = self.rt.as_ref().unwrap();
-                    Self::encode_aniso_split_passes(&mut enc, rt, &group, w, h, mask, caps2, mode_opt);
+                    self.encode_compact_step(&mut enc, &group, true, kernel.mask, kernel.caps2, false);
                 } else {
-                    let mut pass = enc.begin_compute_pass(&named_pass("studio trace"));
-                    if use_rt {
-                        let rt = self.rt.as_ref().unwrap();
-                        if let Some(res_group) = &reservoirs {
-                            pass.set_pipeline(&rt.resampled[&reservoir_key]);
-                            pass.set_bind_group(2, res_group, &[]);
-                        } else if opaque_native {
-                            pass.set_pipeline(rt.opaque_native.as_ref().unwrap());
-                        } else if let Some(mask) = specialize_mask {
-                            pass.set_pipeline(rt.trace_specialized.get(&(mask, caps2, mode_opt, false)).unwrap());
-                        } else {
-                            pass.set_pipeline(rt.trace.as_ref().unwrap());
-                        }
-                        pass.set_bind_group(1, rt.group.as_ref(), &[]);
-                    } else {
-                        pass.set_pipeline(&self.sw.as_ref().unwrap().trace);
-                    }
-                    pass.set_bind_group(0, &group, &[]);
-                    pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                    self.encode_trace(&mut enc, &kernel, &group, reservoirs.as_ref());
                 }
-                if let Some(pipeline) = &glow_add {
+                if let Some(pipeline) = &kernel.glow_add {
                     self.encode_glow_add(&mut enc, pipeline, &group);
                 }
             }
@@ -5283,7 +5259,7 @@ impl Renderer {
             if let Some(start)=step_start {
                 eprintln!("STUDIO_TRACE_STEP {}",serde_json::json!({"first_sample":spp-left-chunk_samples,"end_sample":spp-left,"target":spp,"ms":start.elapsed().as_secs_f64()*1000.}));
             }
-            if use_reservoirs { self.finish_reservoir_step(mode_opt, use_di_reservoirs, use_gi_reservoirs); }
+            if use_reservoirs { self.finish_reservoir_step(mode_opt, kernel.di, kernel.gi); }
             if reset && first {
                 self.samples = 0;
             }
@@ -5369,12 +5345,7 @@ impl Renderer {
         if !self.precompute_caustics {
             self.photons_emitted = 0.0;
         }
-        let receiver = (self.base.ground[3], self.has_shadow_catcher());
-        if self.photon_bounces != bounces || self.photon_receiver != Some(receiver) {
-            self.photons_emitted = 0.0;
-            self.photon_bounces = bounces;
-            self.photon_receiver = Some(receiver);
-        }
+        self.drop_stale_photon_map(bounces);
 
         // Satin/brushed metals (roughness >= 0.12) cannot focus sharp caustics
         // and are sampled directly by BSDF paths; skip the 27-cell photon gather
@@ -5393,7 +5364,7 @@ impl Renderer {
         }
         self.ensure_full_ebuf();
 
-        let opaque_native = self.can_trace_opaque_native() && !self.samples_glow_inline(0);
+        let opaque_native = self.can_trace_opaque_native();
         let specialize_mask = self.trace_mask(photons, 0);
         if cancelled() {
             return Err("Studio refinement superseded".into());
