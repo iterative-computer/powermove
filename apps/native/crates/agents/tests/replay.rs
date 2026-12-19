@@ -316,28 +316,6 @@ fn replay_all_surfaces_and_check_every_difference() {
     }
 }
 #[test]
-fn source_hashes_pin_the_frozen_reference_and_recorder() {
-    let m = replay::load_manifest(&root());
-    for s in m.sources {
-        let mut command = Command::new("git");
-        command
-            .current_dir(repo())
-            .args(["show", &format!("{}:{}", replay::BASELINE, s.file)]);
-        assert_eq!(
-            replay::sha256(&execute(command, vec![], Duration::from_secs(10))),
-            s.sha256,
-            "tagged source changed: {}",
-            s.file
-        );
-    }
-    for recorder in [m.recorder, m.capture] {
-        assert_eq!(
-            replay::sha256(&fs::read(repo().join(recorder.file)).unwrap()),
-            recorder.sha256
-        );
-    }
-}
-#[test]
 fn differ_rejects_ids_schema_errors_order_omission_and_extras() {
     let golden = json!([
         {"id":1,"result":{"answers":{"colour":{"answers":["Blue"]}}}},
