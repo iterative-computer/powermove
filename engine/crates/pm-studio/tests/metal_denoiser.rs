@@ -395,6 +395,55 @@ fn native_glass_reflects_dome_light_from_the_floor() {
 }
 
 #[cfg(target_os = "macos")]
+/// In an evenly grey world clear glass is invisible, whether or not it parts
+/// colours, also where one ball mirrors the other.
+#[test]
+fn colour_splitting_glass_reflected_in_glass_keeps_its_brightness() {
+    use pm_studio::{
+        environment::EnvironmentMap,
+        gpu::Renderer,
+        math::{Vec3, v3},
+        mesh,
+        scene::{self, Camera, Material, Object},
+    };
+    if metal().is_none() {
+        return;
+    }
+    let (w, h) = (192u32, 96u32);
+    let mut r = Renderer::new(w, h).unwrap();
+    let mut scene = scene::preset("hero", "blue", 0.).unwrap();
+    scene.camera = Camera::lens(v3(0., 0., 6.), Vec3::ZERO, 60., 0.);
+    scene.lights.clear();
+    scene.shadow_catcher = false;
+    scene.world.hdri = Some(EnvironmentMap {
+        width: 8,
+        height: 4,
+        pixels: vec![Vec3::splat(0.25); 32],
+        ..Default::default()
+    });
+    scene.materials = vec![Material::glass(Vec3::splat(1.), 0.)];
+    scene.objects = [-0.52, 0.52]
+        .map(|x| Object { mesh: mesh::sphere(v3(x, 0., 0.), 0.5, 64, 128), material: 0 })
+        .into();
+    let mut view = |dispersion: f32| {
+        scene.materials[0].dispersion = dispersion;
+        r.set_scene(&scene, &scene.prepare());
+        r.set_void(None);
+        r.render_instant_cycles(4, 8, Quality::High).unwrap().0
+    };
+    let (plain, parted) = (view(0.), view(1.));
+    let difference = |channel: usize| {
+        let pixels = plain.chunks_exact(4).zip(parted.chunks_exact(4));
+        let glass = pixels.filter(|(p, _)| p[3] == 255).collect::<Vec<_>>();
+        assert!(glass.len() > 2000);
+        glass.iter().map(|(a, b)| f64::from(b[channel]) - f64::from(a[channel])).sum::<f64>() / glass.len() as f64
+    };
+    for channel in 0..3 {
+        let d = difference(channel);
+        assert!(d.abs() < 1., "channel {channel} changed by {d}");
+    }
+}
+
 #[test]
 fn defocused_native_edge_matches_display_compositing() {
     use pm_studio::{

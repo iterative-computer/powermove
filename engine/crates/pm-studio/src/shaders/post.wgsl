@@ -52,12 +52,18 @@ fn oct_decode(e: vec2f) -> vec3f {
 @group(0) @binding(9) var<storage, read_write> hist_out: array<Hist>;
 @group(0) @binding(10) var<storage, read> quality_guides: array<vec4f>;
 
+// Samples that missed everything: light and count (w). The native film keeps
+// its void in the coverage, and uses this plane for the denoiser's guides.
+fn void_light(i: u32) -> vec4f {
+  return select(bgsum[i], vec4f(0.), (u32(Q.k.w) & 32u) != 0u);
+}
+
 @compute @workgroup_size(8, 8)
 fn resolve(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let i = g.y * Q.dims.x + g.x;
   let a = accum[i];
-  let b = bgsum[i];
+  let b = void_light(i);
   let scene_n = max(a.w - b.w, 0.0);
   var rgb = vec3f(0.0);
   if (scene_n > 0.0) { rgb = a.xyz / scene_n; }
@@ -91,7 +97,7 @@ fn compose(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let i = g.y * Q.dims.x + g.x;
   let a = accum[i];
-  let b = bgsum[i];
+  let b = void_light(i);
   let d = src[i];
   let n = max(a.w, 1.0);
   let scene_n = max(a.w - b.w, 0.0);

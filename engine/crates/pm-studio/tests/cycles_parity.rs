@@ -138,6 +138,44 @@ fn heterogeneous_volume_modulates_density_and_emits() {
     assert!(sd > 0.02, "heterogeneous 3D fBm volume should exhibit spatial variation, stddev={sd}");
 }
 
+/// An opaque glowing ball is a lamp of known brightness. Its light on a matte
+/// wall has an exact value, and a few paths a pixel must already find it.
+#[test]
+fn fire_lights_its_surroundings_without_luck() {
+    const N: usize = 48;
+    let mut r = Renderer::new(N as u32, N as u32).expect("GPU required");
+    let mut s = base_scene();
+    s.camera = Camera::lens(v3(0., 0., 2.0), Vec3::ZERO, 200., 0.);
+    let mut wall = Material::dielectric(Vec3::splat(0.5), 1.0);
+    wall.specular = 0.;
+    s.materials.push(wall);
+    s.objects.push(Object { mesh: mesh::sphere(v3(0., 0., -200.), 200., 512, 1024), material: 0 });
+    let (radius, distance) = (0.25f32, 5.0f32);
+    s.world.volumes.push(Volume {
+        shape: VolumeShape::Sphere,
+        center: v3(0., 0., distance),
+        size: Vec3::splat(radius),
+        density: 400.,
+        color: Vec3::splat(0.02),
+        anisotropy: 0.,
+    });
+    s.world.volume_noise.push(VolumeNoise {
+        noise_scale: 0.,
+        noise_amp: 0.,
+        edge_softness: 0.,
+        emission: 5000.,
+    });
+    r.set_scene(&s, &s.prepare());
+    r.trace(8, 2, true, 1_000_000);
+    let px = r.radiance();
+    let mean = patch_mean_rgb(&px, N, 8, 40, 8, 40)[1];
+    let noise = patch_luma_stddev(&px, N, 8, 40, 8, 40);
+    // Emitted 100, plus 2% scattered again inside the ball.
+    let expected = 0.5 * 100. * (radius / distance).powi(2);
+    assert!((mean / expected - 1.).abs() < 0.05, "wall {mean}, expected {expected}");
+    assert!(noise < 0.15 * mean, "wall noise {noise} of {mean}");
+}
+
 #[test]
 fn principled_hair_bsdf_conserves_energy_and_scatters() {
     let mut r = Renderer::new(32, 32).expect("GPU required");

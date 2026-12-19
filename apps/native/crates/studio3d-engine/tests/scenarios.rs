@@ -371,6 +371,92 @@ fn fire() -> Scene {
     s
 }
 
+/// The same flame with a glass ball before it and thin smoke around it: fire
+/// seen through refraction, in a mirror and through haze at once.
+fn campfire() -> Scene {
+    let mut s = fire();
+    let mut glass = Material::glass(Vec3::splat(1.), 0.0);
+    glass.dispersion = 1.;
+    add(&mut s, mesh::sphere(v3(-0.75, 0.4, 0.9), 0.4, 48, 96), glass);
+    s.world.volumes.push(pm_studio::environment::Volume {
+        shape: pm_studio::environment::VolumeShape::Sphere,
+        center: v3(0., 1., 0.),
+        size: Vec3::splat(1.8),
+        density: 0.15,
+        color: Vec3::splat(0.9),
+        anisotropy: 0.4,
+    });
+    s.world.volume_noise.push(pm_studio::environment::VolumeNoise { noise_scale: 2., noise_amp: 0.7, edge_softness: 0.8, emission: 0. });
+    s
+}
+
+/// A glass tank of tinted water with things standing in it, lit from above:
+/// light reaches them only through two refracting layers.
+fn tank() -> Scene {
+    let mut s = empty(Camera::lens(v3(0.4, 1.3, 4.), v3(0., 0.6, 0.), 45., 0.));
+    floor_and_wall(&mut s, Material::dielectric(v3(0.5, 0.4, 0.3), 0.4), Material::dielectric(Vec3::splat(0.6), 0.9));
+    add(&mut s, boxed(v3(0., 0.6, 0.), v3(1., 0.6, 0.45)), Material::glass(Vec3::splat(1.), 0.0));
+    let mut water = Material::glass(v3(0.75, 0.93, 0.97), 0.0);
+    water.ior = 1.33;
+    add(&mut s, boxed(v3(0., 0.5, 0.), v3(0.96, 0.46, 0.41)), water);
+    add(&mut s, mesh::sphere(v3(-0.5, 0.3, 0.), 0.22, 32, 64), Material::dielectric(v3(0.9, 0.45, 0.1), 0.4));
+    add(&mut s, boxed(v3(0.35, 0.3, -0.1), v3(0.12, 0.25, 0.12)), Material::metal(v3(0.9, 0.7, 0.3), 0.2));
+    s.lights.push(Softbox::aimed(v3(0., 0.6, 0.), 20., 70., 3.5, 0.8, 0.8, Vec3::splat(40.)));
+    s.environment = (Vec3::splat(0.05), Vec3::splat(0.03));
+    s
+}
+
+/// A video wall of hundreds of small bright tiles as the only light, over a
+/// glossy stage.
+fn led_wall() -> Scene {
+    let mut s = empty(Camera::lens(v3(0., 1.2, 4.4), v3(0., 0.9, 0.), 35., 2.8));
+    s.camera.focus = Some(v3(0., 0.6, 0.3));
+    floor_and_wall(&mut s, Material::dielectric(Vec3::splat(0.08), 0.25), Material::dielectric(Vec3::splat(0.05), 0.8));
+    for i in 0..320 {
+        let (x, y) = ((i % 20) as f32, (i / 20) as f32);
+        let wave = (x * 0.5 + y * 0.7).sin() * 0.5 + 0.5;
+        let mut tile = Material::dielectric(Vec3::ZERO, 0.5);
+        tile.emission = v3(1. + 14. * wave, 2. + 5. * (1. - wave), 3. + 12. * (1. - wave));
+        add(&mut s, quad(v3(-1.9 + 0.2 * x, 0.25 + 0.13 * y, -2.9), v3(0.04, 0., 0.), v3(0., 0.025, 0.)), tile);
+    }
+    add(&mut s, mesh::sphere(v3(-0.5, 0.5, 0.3), 0.5, 48, 96), Material::metal(Vec3::splat(0.95), 0.05));
+    add(&mut s, boxed(v3(0.7, 0.4, 0.2), v3(0.3, 0.4, 0.3)), Material::dielectric(Vec3::splat(0.75), 0.6));
+    s
+}
+
+/// Cut gems that split light into colours, turning under small hard lamps.
+fn gems() -> Scene {
+    let mut s = empty(Camera::lens(v3(0., 1., 3.4), v3(0., 0.4, 0.), 55., 0.));
+    floor_and_wall(&mut s, Material::dielectric(Vec3::splat(0.12), 0.3), Material::dielectric(Vec3::splat(0.3), 0.9));
+    for i in 0..5 {
+        let mut gem = Material::glass(Vec3::splat(1.), 0.0);
+        gem.dispersion = 1.;
+        gem.ior = 2.1;
+        // Few segments and flat faces: a brilliant, not a ball.
+        let round = mesh::sphere(v3(-1.2 + 0.6 * i as f32, 0.35, 0.25 * (i % 2) as f32), 0.27, 5, 8);
+        let mut cut = Mesh::default();
+        for t in &round.indices {
+            let [a, b, c] = t.map(|k| round.positions[k as usize]);
+            let n = (b - a).cross(c - a);
+            if n.length() < 1e-7 {
+                continue;
+            }
+            let at = cut.positions.len() as u32;
+            cut.positions.extend([a, b, c]);
+            cut.normals.extend([n.normalize(); 3]);
+            cut.uvs.extend([[0.; 2]; 3]);
+            cut.indices.push([at, at + 1, at + 2]);
+        }
+        add(&mut s, cut, gem);
+    }
+    for (x, z) in [(-1.5, 1.5), (0.3, 2.), (1.8, 0.8)] {
+        s.extra_lights.push(GpuLight::sphere(v3(x, 2.6, z), 0.05, Vec3::splat(1200.)));
+    }
+    s.lights.push(Softbox::aimed(v3(0., 0.5, 0.), -50., 25., 4., 1., 1.5, Vec3::splat(10.)));
+    s.environment = (Vec3::splat(0.06), Vec3::splat(0.03));
+    s
+}
+
 /// Backlit wax and marble: light that enters in one place and leaves in
 /// another.
 fn wax() -> Scene {
@@ -645,6 +731,10 @@ fn hard_scenarios() {
         ("brushed", brushed(), 0.5),
         ("corridor", corridor(), 0.2),
         ("snow", snow(), 0.4),
+        ("campfire", campfire(), 0.5),
+        ("tank", tank(), 0.5),
+        ("led-wall", led_wall(), 0.5),
+        ("spin-gems", gems(), 0.3),
     ]);
     for name in ["glass", "interior", "interior-night", "interior-white", "skin", "fiber", "smoke", "env-room", "env-street"] {
         let s = preset(name, "space-gray", 0.).unwrap();
@@ -660,6 +750,7 @@ fn hard_scenarios() {
         ("fast-room", night_room(), 4.),
         ("fast-bokeh", bokeh(), 3.),
         ("fast-lamps", many_lamps(), 3.),
+        ("fast-fire", campfire(), 3.),
         ("fast-interior", preset("interior", "space-gray", 0.).unwrap(), 4.),
     ]);
     for (name, scene, orbit) in list {

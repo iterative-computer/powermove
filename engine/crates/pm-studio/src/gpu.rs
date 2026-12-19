@@ -112,8 +112,8 @@ fn intersect_from(ro: vec3f, rd: vec3f, minimum: f32, tmax: f32, any: bool) -> H
 fn solid_between(ro: vec3f, rd: vec3f, tmax: f32) -> bool {
   return intersect_masked(ro, rd, ray_epsilon(), tmax, true, SOLID).tri >= 0;
 }
-fn intersect_clear(ro: vec3f, rd: vec3f, tmax: f32, any: bool) -> Hit {
-  return intersect_masked(ro, rd, ray_epsilon(), tmax, any, CLEAR);
+fn intersect_clear(ro: vec3f, rd: vec3f, tmax: f32) -> Hit {
+  return intersect_masked(ro, rd, ray_epsilon(), tmax, false, CLEAR);
 }
 fn intersect_masked(ro: vec3f, rd: vec3f, minimum: f32, tmax: f32, any: bool, mask: u32) -> Hit {
   var h = Hit(tmax, -1, vec2f(0.0), 0u);
@@ -1873,6 +1873,9 @@ pub struct Renderer {
     /// Instant Cycles mode (opts.x == 3): native-res adaptive R2 QMC trace +
     /// inline multi-sample AA guides fed into zero-copy Metal GPU OIDN.
     pub instant_cycles: bool,
+    /// The last trace left finished means in the film, not sums: `bgsum.w`
+    /// then holds a distance for the export stabiliser, not void samples.
+    native_film: bool,
     readback: wgpu::Buffer,
     f32_readback: std::cell::RefCell<Option<(u64, wgpu::Buffer)>>,
     scene_caps: u32,
@@ -2227,6 +2230,7 @@ impl Renderer {
             previous_instance_worlds: Vec::new(),
             instant_neural: false,
             instant_cycles: false,
+            native_film: false,
             readback: buf("readback", 64, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             f32_readback: std::cell::RefCell::new(None),
             scene_caps: 0,
@@ -4914,6 +4918,7 @@ impl Renderer {
             self.photon_receiver = Some(receiver);
         }
         let mode_opt: u32 = if self.live { 1 } else if self.instant_cycles { 3 } else if self.instant_neural { 2 } else { 0 };
+        self.native_film = mode_opt == 3;
         if mode_opt == 0 {
             return None;
         }
@@ -5050,6 +5055,7 @@ impl Renderer {
         let use_rt = self.uses_hardware_rt();
         if !use_rt { self.ensure_sw(); }
         let mode_opt: u32 = if self.live { 1 } else if self.instant_cycles { 3 } else if self.instant_neural { 2 } else { 0 };
+        self.native_film = mode_opt == 3;
         let path_guiding = mode_opt == 0 && !mapped && spp >= 32 && bounces >= 2
             && std::env::var_os("STUDIO_NO_PATH_GUIDING").is_none();
         if photons {
@@ -5906,7 +5912,7 @@ impl Renderer {
         self.ensure_post();
         self.ensure_post_buffers();
         let (w, h) = (self.width, self.height);
-        let params = PostParams { dims: [w, h, 1, 0], k: [self.exposure, 1.6, self.output_layer.map_or(0.,|l|(l+1) as f32), (u32::from(self.output_include_void) | (u32::from(self.straight_output) << 1) | ((self.base.opts[3]&1)<<2) | (u32::from(self.quality_temporal)<<3) | (u32::from(self.base.backdrop[3]>0.)<<4)) as f32], backdrop: self.backdrop, cameras: [[0.0; 4]; 8], dof: [0.0; 4], iris: self.base.iris };
+        let params = PostParams { dims: [w, h, 1, 0], k: [self.exposure, 1.6, self.output_layer.map_or(0.,|l|(l+1) as f32), (u32::from(self.output_include_void) | (u32::from(self.straight_output) << 1) | ((self.base.opts[3]&1)<<2) | (u32::from(self.quality_temporal)<<3) | (u32::from(self.base.backdrop[3]>0.)<<4) | (u32::from(self.native_film)<<5)) as f32], backdrop: self.backdrop, cameras: [[0.0; 4]; 8], dof: [0.0; 4], iris: self.base.iris };
         self.queue.write_buffer(&self.post_params[0], 0, bytemuck::bytes_of(&params));
         let group = self.post_group(0, 1, 0);
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -6022,7 +6028,7 @@ impl Renderer {
             [0.0; 4]
         };
         let run = |enc: &mut wgpu::CommandEncoder, pipe: &wgpu::ComputePipeline, src: usize, dst: usize, step: u32, slot: &mut usize| {
-            let params = PostParams { dims: [w, h, step, u32::from(self.history_valid)], k: [self.exposure, 1.6, self.output_layer.map_or(0.,|l|(l+1) as f32), (u32::from(self.output_include_void) | (u32::from(self.straight_output) << 1) | ((self.base.opts[3]&1)<<2) | (u32::from(self.quality_temporal)<<3) | (u32::from(self.base.backdrop[3]>0.)<<4)) as f32], backdrop: self.backdrop, cameras: [[self.base.cam_pos[0],self.base.cam_pos[1],self.base.cam_pos[2],self.base.ground[3]],self.base.cam_fwd,self.base.cam_right,self.base.cam_up,self.previous_camera[0],self.previous_camera[1],self.previous_camera[2],self.previous_camera[3]], dof: dof_vec, iris: self.base.iris };
+            let params = PostParams { dims: [w, h, step, u32::from(self.history_valid)], k: [self.exposure, 1.6, self.output_layer.map_or(0.,|l|(l+1) as f32), (u32::from(self.output_include_void) | (u32::from(self.straight_output) << 1) | ((self.base.opts[3]&1)<<2) | (u32::from(self.quality_temporal)<<3) | (u32::from(self.base.backdrop[3]>0.)<<4) | (u32::from(self.native_film)<<5)) as f32], backdrop: self.backdrop, cameras: [[self.base.cam_pos[0],self.base.cam_pos[1],self.base.cam_pos[2],self.base.ground[3]],self.base.cam_fwd,self.base.cam_right,self.base.cam_up,self.previous_camera[0],self.previous_camera[1],self.previous_camera[2],self.previous_camera[3]], dof: dof_vec, iris: self.base.iris };
             self.queue.write_buffer(&self.post_params[*slot], 0, bytemuck::bytes_of(&params));
             let group = self.post_group(*slot, src, dst);
             *slot += 1;
@@ -6172,7 +6178,7 @@ impl Renderer {
         self.ensure_post();
         self.ensure_post_buffers();
         self.ensure_readback_buffer();
-        let params=PostParams { dims:[w,h,1,0], k:[self.exposure,1.6,self.output_layer.map_or(0.,|l|(l+1) as f32),(u32::from(self.output_include_void)|(u32::from(self.straight_output)<<1)) as f32],backdrop:self.backdrop,cameras:[[0.;4];8],dof:[0.;4],iris:self.base.iris };
+        let params=PostParams { dims:[w,h,1,0], k:[self.exposure,1.6,self.output_layer.map_or(0.,|l|(l+1) as f32),(u32::from(self.output_include_void)|(u32::from(self.straight_output)<<1)|(u32::from(self.native_film)<<5)) as f32],backdrop:self.backdrop,cameras:[[0.;4];8],dof:[0.;4],iris:self.base.iris };
         self.queue.write_buffer(&self.post_params[0],0,bytemuck::bytes_of(&params));
         let group=self.post_group(0,self.last_display,1-self.last_display);
         let mut enc=self.device.create_command_encoder(&Default::default());
