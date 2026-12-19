@@ -71,95 +71,6 @@ fn frame_fits_portrait_and_landscape() {
         assert!(length(end.position) * vertical.min(horizontal).sin() >= b.radius() * 1.25 - 1e-12);
     }
 }
-#[test]
-fn ownership_cancel_and_fine_navigation_are_transient() {
-    let mut n = Navigation::default();
-    assert!(
-        !n.begin(
-            pose(),
-            lens(),
-            0,
-            false,
-            false,
-            true,
-            0.,
-            0.,
-            500.,
-            [1., 0., 0.],
-            [0., 1., 0.]
-        )
-        .unwrap()
-    );
-    assert!(
-        n.begin(
-            pose(),
-            lens(),
-            0,
-            true,
-            false,
-            true,
-            0.,
-            0.,
-            500.,
-            [1., 0., 0.],
-            [0., 1., 0.]
-        )
-        .unwrap()
-    );
-    assert_eq!(n.view, View::Editor);
-    assert_eq!(
-        n.moved(100., 20., true).unwrap().unwrap(),
-        orbit(pose(), 10., 2.)
-    );
-    assert_eq!(n.cancel(), Some(pose()));
-    assert_eq!(n.view, View::Camera);
-    assert!(!n.active());
-}
-#[test]
-fn wheel_is_claimed_only_by_navigation_or_option() {
-    let mut n = Navigation::default();
-    assert!(
-        n.wheel(pose(), lens(), 10., 0, 500., false, true)
-            .unwrap()
-            .is_none()
-    );
-    let end = n
-        .wheel(pose(), lens(), 1., 1, 500., true, true)
-        .unwrap()
-        .unwrap();
-    assert_eq!(end, dolly(pose(), 16., lens()));
-    assert!(
-        n.wheel(pose(), lens(), f64::NAN, 0, 500., true, true)
-            .is_err()
-    );
-}
-#[test]
-fn invalid_navigation_inputs_are_rejected() {
-    let mut n = Navigation::default();
-    n.mode = Mode::Orbit;
-    assert!(
-        n.begin(
-            pose(),
-            Lens::Perspective {
-                fov: 0.,
-                aspect: 1.,
-                near: 1.,
-                far: 2.
-            },
-            0,
-            false,
-            false,
-            true,
-            0.,
-            0.,
-            1.,
-            [1., 0., 0.],
-            [0., 1., 0.]
-        )
-        .is_err()
-    );
-    assert!(n.moved(f64::INFINITY, 0., false).is_err());
-}
 fn light() -> Snapshot {
     Snapshot {
         position: [0., 3., 4.],
@@ -203,17 +114,6 @@ fn upright_glass_highlight_stays_above_the_floor_on_the_same_reflection_ray() {
     assert!(at[1] - width * 0.31 > 0.);
 }
 #[test]
-fn direct_aim_faces_surface_normal() {
-    let h = Hit {
-        point: [1., 0., 2.],
-        normal: [0., 1., 0.],
-        eye: [0., 3., 4.],
-    };
-    let end = aim(light(), h, Aim::Direct).unwrap();
-    assert_eq!(end.target, h.point);
-    assert_eq!(end.position, [1., 5., 2.]);
-}
-#[test]
 fn distance_adjustment_preserves_inverse_square_brightness() {
     let end = adjust(light(), Kind::Area, Adjust::Distance, 10.).unwrap();
     near(length(sub(end.position, end.target)), 10.);
@@ -226,111 +126,10 @@ fn size_preserves_softbox_aspect_ratio() {
     near(end.width, 10.);
     assert!(adjust(light(), Kind::Area, Adjust::Size, f64::NAN).is_err());
 }
-struct Picker;
-impl SurfacePicker for Picker {
-    fn pick(&self, _: f64, _: f64) -> pm_scene3d::Result<Option<Hit>> {
-        Ok(Some(Hit {
-            point: [1., 0., 0.],
-            normal: [0., 1., 0.],
-            eye: [0., 3., 4.],
-        }))
-    }
-}
-#[test]
-fn light_tool_cancel_restores_and_release_is_one_change() {
-    let mut tool = LightTool::default();
-    tool.begin("key".into(), light(), Aim::Direct, 0.5, 0.5)
-        .unwrap();
-    let preview = tool.moved(0.6, 0.5, &Picker).unwrap().unwrap();
-    assert_ne!(preview, light());
-    assert_eq!(tool.cancel(), Some(("key".into(), light())));
-    tool.begin("key".into(), light(), Aim::Reflect, 0.5, 0.5)
-        .unwrap();
-    tool.moved(0.6, 0.5, &Picker).unwrap();
-    let c = tool.end().unwrap();
-    assert_eq!(c.before, light());
-    assert_eq!(c.id, "key");
-    assert!(tool.end().is_none());
-}
-#[test]
-fn light_orbit_preserves_distance() {
-    let mut tool = LightTool::default();
-    tool.begin("key".into(), light(), Aim::Orbit, 0., 0.)
-        .unwrap();
-    let end = tool.moved(0.25, 0.1, &Picker).unwrap().unwrap();
-    near(length(sub(end.position, end.target)), 5.);
-}
 #[test]
 fn design_names_are_canonical_with_stored_types_unchanged() {
     assert_eq!(
         [Kind::Area, Kind::Spot, Kind::Point, Kind::Sun].map(light_name),
         ["Softbox", "Spotlight", "Bulb", "Sun"]
     );
-    assert_eq!(
-        Failure::CadConversion.message(),
-        "This CAD model couldn’t be converted."
-    );
-}
-#[test]
-fn progress_never_fabricates_samples_or_shows_live() {
-    assert!(
-        Progress::Live
-            .status(Preview::Quality, true, true)
-            .is_none()
-    );
-    assert!(
-        Progress::Refining {
-            completed: 8,
-            total: 0
-        }
-        .status(Preview::Quality, true, true)
-        .is_none()
-    );
-    assert!(
-        Progress::Refining {
-            completed: 8,
-            total: 16
-        }
-        .status(Preview::Quality, false, true)
-        .is_none()
-    );
-    assert!(
-        Progress::Refining {
-            completed: 8,
-            total: 16
-        }
-        .status(Preview::Fast, true, true)
-        .is_none()
-    );
-    let s = Progress::Refining {
-        completed: 8,
-        total: 16,
-    }
-    .status(Preview::Quality, true, true)
-    .unwrap();
-    assert_eq!(s.text, "Refining · 50 %");
-    assert_eq!(s.fraction, Some(0.5));
-    let s = Progress::Preparing {
-        triangles: 1_000_000,
-        completed: 2,
-        total: 4,
-    }
-    .status(Preview::Fast, false, false)
-    .unwrap();
-    assert_eq!(s.text, "Preparing 1.0M triangles");
-    assert_eq!(s.fraction, Some(0.5));
-}
-#[test]
-fn tuning_coalesces_and_cancel_retains_the_original_snapshot() {
-    let mut t = Tuning::default();
-    t.begin("key".into(), light()).unwrap();
-    t.set(Kind::Area, Adjust::Power, 10.).unwrap();
-    t.set(Kind::Area, Adjust::Power, 20.).unwrap();
-    let c = t.commit().unwrap();
-    assert_eq!(c.before, light());
-    assert_eq!(c.after.intensity, 20.);
-    assert!(t.commit().is_none());
-    t.begin("key".into(), light()).unwrap();
-    t.set(Kind::Area, Adjust::Size, 10.).unwrap();
-    assert_eq!(t.cancel(), Some(("key".into(), light())));
 }

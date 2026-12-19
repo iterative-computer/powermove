@@ -347,28 +347,6 @@ fn material_label(index: usize, material: &serde_json::Value) -> String {
         .map_or_else(|| format!("Material {}", index + 1), str::to_owned)
 }
 
-/// Slots of an asset imported before `native3dMaterials` was recorded, read
-/// from its file: a GLB's or glTF's JSON material names (cheap: no geometry),
-/// else a full load (FBX).
-#[cfg(test)]
-fn material_slots_from_file(name: &str, bytes: &[u8]) -> Vec<(usize, String)> {
-    if let Some(text) = material_json(name, bytes) {
-        let Ok(doc) = serde_json::from_slice::<serde_json::Value>(text) else {
-            return vec![];
-        };
-        return doc["materials"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .map(|(i, m)| (i, material_label(i, m)))
-            .collect();
-    }
-    load(name, bytes)
-        .map(|m| material_slots(&m))
-        .unwrap_or_default()
-}
-
 /// A GLB's or glTF's material slots with the values Properties shows before a
 /// part is edited (sRGB hex colours; iridescence as film thickness in nm):
 /// `[{index, name, values:{color, metallic, roughness, clearcoat,
@@ -449,7 +427,15 @@ mod slot_tests {
         glb.extend((padded.len() as u32).to_le_bytes());
         glb.extend(b"JSON");
         glb.extend(&padded);
-        let slots = super::material_slots_from_file("Product.glb", &glb);
+        let slots: Vec<(usize, String)> = super::material_slot_values_from_file("Product.glb", &glb)
+            .into_iter()
+            .map(|v| {
+                (
+                    v["index"].as_u64().unwrap() as usize,
+                    v["name"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
         assert_eq!(
             slots,
             vec![
@@ -458,6 +444,6 @@ mod slot_tests {
                 (2, "Glass".to_owned())
             ]
         );
-        assert!(super::material_slots_from_file("mesh.obj", b"v 0 0 0").is_empty());
+        assert!(super::material_slot_values_from_file("mesh.obj", b"v 0 0 0").is_empty());
     }
 }
