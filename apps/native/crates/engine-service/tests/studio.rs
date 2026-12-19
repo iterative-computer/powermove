@@ -2295,7 +2295,7 @@ fn indexed_image_replacements_preserve_imported_sampling_and_physical_maps() {
     std::fs::write(&model, physical_map_glb()).unwrap();
     std::fs::write(
         &image,
-        include_bytes!("../../../../../engine/fixtures/still-red.png"),
+        include_bytes!("../../../../../engine/fixtures/still-alpha.png"),
     )
     .unwrap();
     let mut media = pm_export::render::MediaPaths::default();

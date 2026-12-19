@@ -6101,7 +6101,7 @@ mod worker_tests {
         v.scrub_at(Ticks::from_whole_seconds(1), input).unwrap();
         signal.recv_timeout(Duration::from_secs(10)).unwrap();
         // Like a UI publication arriving while its first frame encodes.
-        v.studio_preview(studio::Preview::Refine).unwrap();
+        v.studio_preview(studio::Preview::Fast).unwrap();
         release.send(()).unwrap();
         let status = drawn(&v);
         assert!(status.stale_rejections > 0);
