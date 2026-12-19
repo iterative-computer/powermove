@@ -791,3 +791,50 @@ fn native_continuation_reset_false_accumulates_equivalently() {
         "Native split (16+16 with reset=false) must match single 32-spp trace within 3% (single={m_single:?}, split={m_split:?}, rel={rel:.4})"
     );
 }
+
+/// Two soft boxes and a dim room in an HDR photograph, on a matte ball.
+#[test]
+fn native_hdri_light_is_even_and_unbiased() {
+    const N: usize = 64;
+    let mut r = Renderer::new(N as u32, N as u32).expect("GPU required");
+    let mut s = base_scene();
+    s.camera = Camera::lens(v3(0., 0., 4.), Vec3::ZERO, 60., 0.);
+    s.materials.push(Material::dielectric(Vec3::splat(0.6), 0.5));
+    s.objects.push(Object { mesh: mesh::sphere(Vec3::ZERO, 1.0, 96, 192), material: 0 });
+    let (width, height) = (256usize, 128usize);
+    let mut pixels = vec![Vec3::splat(0.1); width * height];
+    for (x0, y0, w, h, light) in [(20, 20, 24, 16, 20.), (150, 40, 10, 30, 40.)] {
+        for y in y0..y0 + h {
+            for x in x0..x0 + w { pixels[y * width + x] = Vec3::splat(light); }
+        }
+    }
+    s.world.hdri = Some(EnvironmentMap { width: width as u32, height: height as u32, pixels, ..Default::default() });
+    r.set_scene(&s, &s.prepare());
+    r.trace(2048, 2, true, 0);
+    if !r.uses_hardware_rt() { return; }
+    let reference = r.linear_beauty();
+    r.instant_cycles = true;
+    let mut frames = Vec::new();
+    for seed in 0..16 {
+        r.set_time_seed(seed);
+        r.set_scene(&s, &s.prepare());
+        r.trace(8, 2, true, 0);
+        frames.push(r.linear_beauty());
+    }
+    r.instant_cycles = false;
+    let expected = patch_mean_rgb(&reference, N, 24, 40, 24, 40)[1];
+    let mean = frames.iter().map(|f| patch_mean_rgb(f, N, 24, 40, 24, 40)[1]).sum::<f32>() / 16.;
+    let mut spread = 0.;
+    for y in 24..40 {
+        for x in 24..40 {
+            let v = |f: &Vec<f32>| f[(y * N + x) * 4 + 1];
+            let m = frames.iter().map(v).sum::<f32>() / 16.;
+            spread += frames.iter().map(|f| (v(f) - m).powi(2)).sum::<f32>() / 15.;
+        }
+    }
+    let noise = (spread / 256.).sqrt() / mean;
+    eprintln!("native {mean} reference {expected} noise {noise}");
+    assert!((mean / expected - 1.).abs() < 0.03, "native {mean}, reference {expected}");
+    // Independent picks of the same eight directions scatter by 0.37.
+    assert!(noise < 0.3, "noise {noise} of the mean");
+}

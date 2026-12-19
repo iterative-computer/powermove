@@ -31,11 +31,20 @@ fn encode(c: vec3f) -> vec3f {
   return select(1.055 * pow(max(c, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
 }
 
+// The filter sees nothing past the frame and tints its outermost pixels.
+// The light just inside is the better guess there.
+fn filtered(xy: vec2i, idx: u32) -> vec3f {
+  let inside = min(clamp(xy, vec2i(1), max(vec2i(Q.dims.xy) - 2, vec2i(1))), vec2i(Q.dims.xy) - 1);
+  let k = u32(inside.y) * Q.dims.x + u32(inside.x);
+  let same = emission_cov[k].w == emission_cov[idx].w;
+  return max(denoised[select(idx, k, same)].xyz, vec3f(0.));
+}
+
 // Complete the film footprint in linear light. The native subpixel rays
 // already integrate the centre pixel. Only exchange energy between opaque
 // neighbours, keeping coverage and premultiplied silhouettes intact.
 fn film_color(xy: vec2i, idx: u32) -> vec3f {
-  let center = max(denoised[idx].xyz, vec3f(0.0)) + emission_cov[idx].xyz;
+  let center = filtered(xy, idx) + emission_cov[idx].xyz;
   // Limit residual lens noise to the out-of-focus part of a surface.
   // A symmetric exchange preserves linear energy and cannot carry light
   // across a focused boundary, even on a tiny printed legend.
@@ -50,7 +59,7 @@ fn film_color(xy: vec2i, idx: u32) -> vec3f {
     let k = u32(p.y) * Q.dims.x + u32(p.x);
     let neighbour = emission_cov[k];
     if (neighbour.w == 1.0) {
-      let value = max(denoised[k].xyz, vec3f(0.0)) + neighbour.xyz;
+      let value = filtered(p, k) + neighbour.xyz;
       var amount = weight;
       if (Q.film_mode == 2u) {
         amount = min(weight, 0.075 * emission_cov[plane + k].z);

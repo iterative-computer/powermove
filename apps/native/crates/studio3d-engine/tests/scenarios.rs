@@ -254,6 +254,29 @@ fn lacquer() -> Scene {
     s
 }
 
+/// Products lit only by a photograph of a studio: three bright panels and a
+/// dim room, as most HDRI scenes are. No lamp to aim at, just the picture.
+fn hdri_table() -> Scene {
+    let mut s = empty(Camera::lens(v3(0.8, 1.1, 3.8), v3(0., 0.35, 0.), 50., 2.8));
+    s.camera.focus = Some(v3(0., 0.35, 0.3));
+    s.lights.clear();
+    floor_and_wall(&mut s, Material::dielectric(Vec3::splat(0.7), 0.6), Material::dielectric(Vec3::splat(0.6), 0.9));
+    add(&mut s, boxed(v3(-0.7, 0.35, 0.), v3(0.35, 0.35, 0.35)), Material::dielectric(v3(0.7, 0.15, 0.1), 0.35));
+    add(&mut s, mesh::sphere(v3(0.1, 0.35, 0.3), 0.35, 64, 128), Material::metal(v3(0.9, 0.7, 0.4), 0.3));
+    let mut glossy = Material::dielectric(v3(0.05, 0.12, 0.3), 0.5);
+    glossy.coat = 1.;
+    add(&mut s, mesh::sphere(v3(0.95, 0.3, 0.), 0.3, 64, 128), glossy);
+    let (width, height) = (512usize, 256usize);
+    let mut pixels = vec![v3(0.12, 0.12, 0.14); width * height];
+    for (x0, y0, w, h, light) in [(30, 50, 60, 40, v3(9., 8.5, 8.)), (330, 70, 14, 60, v3(24., 24., 26.)), (200, 10, 110, 20, v3(5., 5., 5.))] {
+        for y in y0..y0 + h {
+            for x in x0..x0 + w { pixels[y * width + x] = light; }
+        }
+    }
+    s.world.hdri = Some(pm_studio::environment::EnvironmentMap { width: width as u32, height: height as u32, pixels, ..Default::default() });
+    s
+}
+
 /// Low sun through blinds into a hazy dark room: light shafts, striped
 /// shadows and light that reaches the rest only by bouncing.
 fn blinds() -> Scene {
@@ -735,6 +758,7 @@ fn hard_scenarios() {
         ("tank", tank(), 0.5),
         ("led-wall", led_wall(), 0.5),
         ("spin-gems", gems(), 0.3),
+        ("hdri", hdri_table(), 0.5),
     ]);
     for name in ["glass", "interior", "interior-night", "interior-white", "skin", "fiber", "smoke", "env-room", "env-street"] {
         let s = preset(name, "space-gray", 0.).unwrap();

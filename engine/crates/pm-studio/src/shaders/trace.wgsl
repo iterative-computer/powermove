@@ -1082,10 +1082,11 @@ fn lamp_visibility(light: Light, p: vec3f, dir: vec3f, dist: f32) -> vec3f {
   return transmittance(p, dir, dist);
 }
 fn phase_hg(mu:f32,g:f32)->f32 {let q=max(1.+g*g-2.*g*mu,1e-8);return (1.-g*g)/(4.*PI*q*sqrt(q));}
-fn sample_hg(axis:vec3f,g:f32)->vec3f {
-  let u=rnd();var mu=1.-2.*u;
-  if(abs(g)>0.001){let q=(1.-g*g)/(1.-g+2.*g*u);mu=clamp((1.+g*g-q*q)/(2.*g),-1.,1.);}
-  let phi=2.*PI*rnd();let st=sqrt(max(0.,1.-mu*mu));return basis(axis)*vec3f(st*cos(phi),st*sin(phi),mu);
+fn sample_hg(axis:vec3f,g:f32)->vec3f { return sample_hg_at(axis,g,rnd2()); }
+fn sample_hg_at(axis:vec3f,g:f32,u:vec2f)->vec3f {
+  var mu=1.-2.*u.x;
+  if(abs(g)>0.001){let q=(1.-g*g)/(1.-g+2.*g*u.x);mu=clamp((1.+g*g-q*q)/(2.*g),-1.,1.);}
+  let phi=2.*PI*u.y;let st=sqrt(max(0.,1.-mu*mu));return basis(axis)*vec3f(st*cos(phi),st*sin(phi),mu);
 }
 fn medium_direct(p:vec3f,rd:vec3f,g:f32,first:bool)->vec3f {
   var e=vec3f(0.);
@@ -1103,7 +1104,7 @@ fn medium_direct(p:vec3f,rd:vec3f,g:f32,first:bool)->vec3f {
       e+=l.radiance*lamp_visibility(lamp,p,l.dir,l.dist)*pp*mis/pl;
     }
   }
-  if(has_env){let d=sample_environment_direction();let pdf=environment_pdf(d);
+  if(has_env){let d=sample_environment_direction(first);let pdf=environment_pdf(d);
     if(pdf>0.){
       let pp=phase_hg(dot(rd,d),g);
       let mis=pdf*pdf/max(pdf*pdf+pp*pp,1e-20);
@@ -1275,6 +1276,41 @@ fn halo_distance(h: Halo, u: f32) -> f32 { return h.middle + h.reach * tan(h.sta
 fn halo_pdf(h: Halo, t: f32) -> f32 {
   let x = t - h.middle;
   return h.reach / (h.angle * (h.reach * h.reach + x * x));
+}
+
+// Uneven haze between the camera and a surface: how much light gets through,
+// and one place in the haze, picked by its share of what does not.
+struct Haze { clear: f32, distance: f32 }
+fn haze_march(ro: vec3f, rd: vec3f, dist: f32) -> Haze {
+  let span = tracking_segment(ro, rd, dist);
+  let length = span.y - span.x;
+  if (span.z <= 0. || length <= 0.) { return Haze(1., 0.); }
+  let steps = clamp(u32(2. * span.z * length) + 8u, 8u, 32u);
+  let dt = length / f32(steps);
+  let u = camera_direction(0x1b56c4e9u);
+  let jitter = u.y;
+  var pick = u.x;
+  var haze = Haze(1., 0.);
+  var cell = vec2f(0.);
+  var total = 0.;
+  for (var i = 0u; i < steps && haze.clear > 1e-4; i++) {
+    let start = span.x + f32(i) * dt;
+    let sigma = medium_at(ro + rd * (start + jitter * dt)).sigma;
+    if (sigma <= 0.) { continue; }
+    let through = exp(-sigma * dt);
+    let lost = haze.clear * (1. - through);
+    haze.clear *= through;
+    total += lost;
+    let chance = lost / max(total, 1e-20);
+    if (pick < chance) { pick /= chance; cell = vec2f(start, sigma); }
+    else { pick = (pick - chance) / (1. - chance); }
+  }
+  if (cell.y > 0.) {
+    haze.distance = cell.x - log(1. - rnd() * (1. - exp(-cell.y * dt))) / cell.y;
+    // A gap in the smoke, beside the spot that was measured.
+    if (medium_at(ro + rd * haze.distance).sigma <= 0.) { haze.distance = cell.x + jitter * dt; }
+  }
+  return haze;
 }
 
 // Delta-tracked real event. Negative means no event before the surface.
@@ -1685,7 +1721,30 @@ fn sample_environment_with_pdf()->EnvSample {
   let st=sqrt(max(0.,1.-mu*mu));
   return EnvSample(vec3f(st*sin(phi),mu,st*cos(phi)), pdf);
 }
-fn sample_environment_direction()->vec3f {
+// The same choice from a given point, which keeps neighbouring points in
+// neighbouring directions. The camera's own paths spread theirs evenly, so a
+// few samples already hold the right share of sun and sky.
+fn sample_environment_at(u: vec2f) -> EnvSample {
+  let wh = vec2u(world_row(0u).zw);
+  let base = u32(world_row(1u).w) + wh.x * wh.y;
+  var low = 0u;
+  var high = wh.y - 1u;
+  while (low < high) {
+    let middle = (low + high) / 2u;
+    if (world_row(base + (middle + 1u) * wh.x - 1u).x < u.y) { low = middle + 1u; } else { high = middle; }
+  }
+  let y = low;
+  let row = base + y * wh.x;
+  var before = 0.;
+  if (y > 0u) { before = world_row(row - 1u).x; }
+  let x = cdf_search(row, wh.x, mix(before, world_row(row + wh.x - 1u).x, u.x));
+  let mu = mix(cos(PI * f32(y) / f32(wh.y)), cos(PI * f32(y + 1u) / f32(wh.y)), rnd());
+  let phi = 2. * PI * (f32(x) + rnd()) / f32(wh.x) + world_row(1u).x;
+  let st = sqrt(max(0., 1. - mu * mu));
+  return EnvSample(vec3f(st * sin(phi), mu, st * cos(phi)), world_row(row + x).y);
+}
+fn sample_environment_direction(first: bool) -> vec3f {
+  if (first && mode() != 1u) { return sample_environment_at(camera_direction(0x5b1d3c27u)).d; }
   return sample_environment_with_pdf().d;
 }
 
@@ -3519,7 +3578,9 @@ fn sample_one_light_pmf(li:u32,sel_pmf:f32,p: vec3f, n: vec3f, v: vec3f, m: Mate
 
 fn sample_environment(p:vec3f,n:vec3f,v:vec3f,m:Material,w:Lobes)->vec3f {
   if(map_count()==0u){return vec3f(0.);}
-  let es=sample_environment_with_pdf();
+  var es: EnvSample;
+  if (path_depth == 0u && mode() != 1u) { es = sample_environment_at(camera_direction(0x2e9f6a41u)); }
+  else { es = sample_environment_with_pdf(); }
   let d=es.d;
   let exit_trans = glass_exit_nee && dot(n, d) < 0.0;
   let origin = select(p, glass_exit_p, exit_trans);
@@ -4669,7 +4730,9 @@ fn path_core(px: vec2f)->Sample {
       if (mode() == 3u) { plain_sight = leg == 1u; clear_bounces = 0u; }
       if (leg == 2u) {
         // Leaving the fog, not a mirror: the light there is already counted.
-        last_pdf = fog_pdf;
+        last_pdf = select(0., fog_pdf, map_count() > 0u);
+        fire_shared = fire_on();
+        haze_pdf = fog_pdf;
         indirect = true;
         chain = select(3, 0, map_count() > 0u);
       }
@@ -4720,19 +4783,27 @@ fn path_core(px: vec2f)->Sample {
         haze_pdf = 0.;
         s.radiance += limit_indirect(tp * share * fire_radiance(ro, rd, segment, select(8u, 24u, primary)), indirect);
       }
-      if (mode() == 3u && b == 0u && !split_leg && !has_heterogeneous_volumes()) {
+      if (mode() == 3u && b == 0u && !split_leg) {
         // A few samples cannot average a coin toss between the haze and the
         // surface behind it. Take both, each with its exact share.
-        let clear = exp(-live_optical_depth(ro, rd, segment));
+        let uneven = has_heterogeneous_volumes();
+        var haze: Haze;
+        if (uneven) { haze = haze_march(ro, rd, segment); }
+        else { haze.clear = exp(-live_optical_depth(ro, rd, segment)); }
+        let clear = haze.clear;
         let hazy = 1. - clear;
         if (hazy > 1e-5) {
           // Haze glows brightest right beside a lamp, where its density alone
           // seldom puts a point. Half the time, pick by the angle the lamp
           // sees the ray pass at instead (Kulla and Fajardo 2012).
-          let halo = fog_halo(ro, rd, segment);
-          var distance = 0.;
-          if (halo.reach > 0. && rnd() < 0.5) { distance = halo_distance(halo, rnd()); }
-          else { distance = fog_event(ro, rd, segment, -log(1. - rnd() * hazy)); }
+          var halo: Halo;
+          var distance = haze.distance;
+          if (!uneven) {
+            halo = fog_halo(ro, rd, segment);
+            let u = camera_direction(0x1b56c4e9u);
+            if (halo.reach > 0. && u.y < 0.5) { distance = halo_distance(halo, u.x); }
+            else { distance = fog_event(ro, rd, segment, -log(1. - u.x * hazy)); }
+          }
           let point = ro + rd * distance;
           let med = sample_medium(point);
           var share = hazy;
@@ -4745,13 +4816,21 @@ fn path_core(px: vec2f)->Sample {
           let seen = tp * share;
           let scattered = seen * med.albedo;
           s.radiance += scattered * medium_direct(point, rd, med.g, true);
+          if (fire) {
+            let aim = fire_sample(point);
+            if (aim.pdf > 0.) {
+              let toward = phase_hg(dot(rd, aim.d), med.g);
+              s.radiance += scattered * fire_arriving(point, aim.d) *
+                  (toward * aim.pdf / (aim.pdf * aim.pdf + toward * toward));
+            }
+          }
           // Follow the haze further in proportion to how much of it there is.
           let follow = clamp(2. * hazy, 0.2, 1.);
           if (rnd() < follow) {
             fog_tp = scattered / follow;
             fog_ro = point;
-            fog_rd = sample_hg(rd, med.g);
-            fog_pdf = select(0., phase_hg(dot(rd, fog_rd), med.g), map_count() > 0u);
+            fog_rd = sample_hg_at(rd, med.g, camera_direction(0x6c8e9cf5u));
+            fog_pdf = phase_hg(dot(rd, fog_rd), med.g);
           }
           tp *= clear;
         }
