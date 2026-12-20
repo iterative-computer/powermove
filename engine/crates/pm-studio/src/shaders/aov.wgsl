@@ -80,7 +80,21 @@ fn aovs(@builtin(global_invocation_id) gid:vec3u){
   cur_pixel_idx=idx;
   seed=pcg(idx^0x5bd1e995u);
   var albedo=vec3f(0.);var normal=vec3f(0.);var hits=0.;var dist=0.;var specular=0.;
-  let count=u32(select(64.,clamp(-P.caustic.w,1.,64.),P.caustic.w<0.));
+  var count=u32(select(64.,clamp(-P.caustic.w,1.,64.),P.caustic.w<0.));
+  // Restricted explicitly to product stills (P.ambient.w > 0.5) whose full film
+  // and edge classification are already populated. Ordinary Final guides always
+  // pass P.ambient.w == 0 and run full guide_samples unconditionally.
+  if (P.ambient.w > 0.5 && P.counts.z == 1u && P.cam_pos.w == 0. && film_data() && accum[idx].w >= 4.) {
+    let flags = u32(ebuf[w * h + idx].w);
+    let is_edge = (flags & 1u) != 0u;
+    let bg_n = bgsum[idx].w;
+    let n_traced = accum[idx].w;
+    if (!is_edge && gbuf[idx].z == 0. && bg_n == n_traced) {
+      count = 1u;
+    } else if (!is_edge && bg_n == 0. && (flags >> 1u) < 32u) {
+      count = min(count, 8u);
+    }
+  }
   var columns=u32(ceil(sqrt(f32(count))));
   loop {if(count%columns==0u){break;}columns-=1u;}
   let rows=count/columns;

@@ -4,10 +4,11 @@
 //! region. A later pose can first change a path only inside such a region.
 //! The renderer always restores the stationary grid before replay, so no old
 //! contribution from a moving object can survive.
-use super::{GRID_CELLS, Params, Renderer, RtPlacement};
+use super::{PHOTON_GRID_BYTES as GRID_BYTES, Params, Renderer, RtPlacement};
+#[cfg(test)]
+use super::CELL_BYTES;
 
 pub type Bounds = [[f32; 3]; 2];
-const GRID_BYTES: u64 = GRID_CELLS * 32;
 const GROUPS: usize = 256;
 // 2n - 1 stackless nodes, 8 words each. Keep the counter 16-byte aligned.
 // These offsets must match the photon entry point in trace.wgsl.
@@ -883,7 +884,7 @@ fn test_guard() {
         }
         type Flux = std::collections::BTreeMap<u32, Cell>;
         let energy = |r: &Renderer, grid: &wgpu::Buffer| {
-            let data = r.read_f32(grid, GRID_BYTES);
+            let data = r.read_f32(grid, CELL_BYTES);
             let mut result = Flux::default();
             for c in data.chunks_exact(8).filter(|c| c[4].to_bits() > 0) {
                 let cell = result.entry(c[3].to_bits()).or_default();
@@ -1108,10 +1109,13 @@ fn test_guard() {
                 r.trace_instant_neural(1, 6, 64, true);
                 if x < 1. {
                     assert_eq!(r.photon_replay.as_ref().unwrap().saved.is_some(), replay);
-                    r.trace_adaptive_variable(4, 4, 8, 64, 0., 0., 0, false, &|| false).unwrap();
+                    r.trace_adaptive_variable(crate::gpu::AdaptiveConfig {
+                        min_samples: 4, max_samples: 4, relative_error: 0., absolute_error: 0.,
+                        budget_ms: 0, fast_adaptive: false,
+                    }, 8, 64, false, &|| false).unwrap();
                 }
             }
-            r.read_f32(&r.grid, GRID_BYTES)
+            r.read_f32(&r.grid, CELL_BYTES)
                 .chunks_exact(8)
                 .filter(|c| c[4].to_bits() > 0)
                 .flat_map(|c| c[..3].to_vec())
@@ -1197,7 +1201,7 @@ fn test_guard() {
                     assert_eq!(state.movers, [false, true]);
                     assert!(state.saved.is_some());
                 }
-                let data = r.read_f32(&r.grid, GRID_BYTES);
+                let data = r.read_f32(&r.grid, CELL_BYTES);
                 let mut rgb = [0f64; 3];
                 for c in data.chunks_exact(8).filter(|c| c[4].to_bits() > 0) {
                     for (sum, v) in rgb.iter_mut().zip(c) {

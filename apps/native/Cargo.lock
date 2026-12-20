@@ -6259,11 +6259,15 @@ dependencies = [
 name = "pm-modeling"
 version = "0.1.0"
 dependencies = [
- "glam",
- "png",
+ "pm-modeling-core",
+ "pm-studio",
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "pm-modeling-core"
+version = "0.1.0"
 
 [[package]]
 name = "pm-native-app"

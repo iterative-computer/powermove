@@ -31,8 +31,8 @@ pub const STUDIO_SAMPLES: u32 = 64;
 /// scene it holds (geometry is uploaded again only when it changes).
 pub struct StudioPass {
     renderer: Option<Renderer>,
-    scene_key: u64,
-    view_key: u64,
+    traced: Option<(u64, u64)>,
+    composed_void: Option<[f32; 3]>,
     pub samples: u32,
 }
 
@@ -40,8 +40,8 @@ impl Default for StudioPass {
     fn default() -> Self {
         StudioPass {
             renderer: None,
-            scene_key: 0,
-            view_key: 0,
+            traced: None,
+            composed_void: None,
             samples: STUDIO_SAMPLES,
         }
     }
@@ -272,17 +272,25 @@ impl StudioPass {
         depth_set: &[usize],
         background: bool,
     ) -> Option<Target> {
-        let studio = studio_scene(scene, depth_set)?;
+        if !matches!(scene.camera.projection, Projection::Perspective { .. }) {
+            return None;
+        }
         let (w, h) = (scene.width.max(1), scene.height.max(1));
         if self.renderer.as_ref().is_none_or(|r| r.size() != (w, h)) {
+            let rt_ok = device
+                .features()
+                .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+                && std::env::var_os("STUDIO_NO_RT").is_none();
             self.renderer =
-                Renderer::with_device(device.clone(), queue.clone(), "native".into(), false, w, h)
+                Renderer::with_device(device.clone(), queue.clone(), "native".into(), rt_ok, w, h)
                     .ok();
-            self.scene_key = 0;
+            self.traced = None;
         }
         let r = self.renderer.as_mut()?;
         // Geometry, materials and lights (by content); the camera and void separately.
         let mut hs = DefaultHasher::new();
+        // The depth set also assigns the layer IDs in the visibility buffer.
+        depth_set.hash(&mut hs);
         for &i in depth_set {
             if let Some(o) = scene.objects.get(i) {
                 format!(
@@ -297,42 +305,49 @@ impl StudioPass {
                         .collect::<Vec<_>>()
                 )
                 .hash(&mut hs);
-                o.visible.hash(&mut hs);
+                (o.visible, o.missing).hash(&mut hs);
             }
         }
         format!("{:?}{:?}", scene.lights, scene.hemisphere).hash(&mut hs);
         let scene_key = hs.finish();
         let mut hv = DefaultHasher::new();
         (
-            scene_key,
             scene.camera.world.map(f64::to_bits),
             format!("{:?}", scene.camera.projection),
             scene.exposure.to_bits(),
-            background,
-            format!("{:?}", scene.background),
             self.samples,
         )
             .hash(&mut hv);
         let view_key = hv.finish();
-        if scene_key != self.scene_key {
-            r.set_scene(&studio, &studio.prepare());
-            self.scene_key = scene_key;
-            self.view_key = 0;
-        }
-        if view_key != self.view_key {
+        let key = (scene_key, view_key);
+        let retrace = self.traced != Some(key);
+        if retrace {
+            let upload = self.traced.is_none_or(|(old, _)| old != scene_key);
+            // A camera move only needs the scene's view and environment. Keep
+            // the uploaded geometry and avoid rebuilding world-space triangles.
+            let studio = studio_scene(scene, if upload { depth_set } else { &[] })?;
+            if upload {
+                let prepared = if r.has_hardware_rt() {
+                    studio.prepare_for_rt()
+                } else {
+                    studio.prepare()
+                };
+                r.set_scene(&studio, &prepared);
+            }
             r.set_camera(&studio);
-            let void = match (background, scene.background) {
-                (true, Some(c)) => Some([
-                    math::linear_to_srgb(c[0]) as f32,
-                    math::linear_to_srgb(c[1]) as f32,
-                    math::linear_to_srgb(c[2]) as f32,
-                ]),
-                _ => None,
-            };
-            r.set_void(void);
             r.trace(self.samples, 8, true, 64);
-            self.view_key = view_key;
+            self.traced = Some(key);
         }
+        // set_void changes display composition only. Transparent edges must be
+        // recomposed when the backdrop changes, even on an unchanged trace.
+        let void = match (background, scene.background) {
+            (true, Some(c)) => Some([
+                math::linear_to_srgb(c[0]) as f32,
+                math::linear_to_srgb(c[1]) as f32,
+                math::linear_to_srgb(c[2]) as f32,
+            ]),
+            _ => None,
+        };
         let target = pool.take(
             device,
             w,
@@ -342,16 +357,20 @@ impl StudioPass {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
         );
-        r.present_to(
-            0,
-            PresentTarget {
-                view: &target.view,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                layer: Some(object as u32),
-                include_void: background,
-                flip_y: true,
-            },
-        );
+        let presentation = PresentTarget {
+            view: &target.view,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            layer: Some(object as u32),
+            include_void: background,
+            flip_y: true,
+        };
+        if retrace || self.composed_void != void {
+            r.set_void(void);
+            r.present_to(0, presentation);
+            self.composed_void = void;
+        } else {
+            r.present_frame(presentation);
+        }
         Some(target)
     }
 }

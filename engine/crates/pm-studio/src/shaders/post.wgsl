@@ -16,9 +16,10 @@
 //          the history there saw the same surface (distance and normal agree)
 //          the new sample blends into it, up to 16 frames deep.
 
-// dims: width, height, step, history valid (1); k: exposure, color sigma;
+// dims: width, height, step (compose: filtered catcher), history valid (1);
+// k: exposure, color sigma;
 // backdrop: display rgb, w: its opacity (1: the void shows the backdrop; 0:
-// the void is transparent). Cameras: position (w: unused), forward, right
+// the void is transparent). Cameras: position (current w: floor height), forward, right
 // (w: tan(fov/2)·aspect), up (w: tan(fov/2)) — now and one frame ago.
 // dof: lens_radius, focus_dist, max_coc_px, enabled (>0.5);
 // iris: blades (0 or >=3), rotation (rad), roundness (0..1), aspect (anamorphic).
@@ -96,6 +97,46 @@ fn unshadowed(xy: vec2u) -> bool {
   return true;
 }
 
+// Near silhouettes the foreground guides preserve noise in the shadow
+// matte as if it were object detail. Use a normalized tent over samples
+// that saw only the floor. Never borrow colour or coverage from the object,
+// and never use empty sky as evidence for a fully illuminated receiver.
+fn contact_shade(xy: vec2u, i: u32, shade: f32, samples: f32) -> f32 {
+  let center = quality_guides[2u*i+1u];
+  let mixed = bgsum[i].w < samples;
+  if (!mixed && (center.w != 0. || center.y < .9)) { return shade; }
+  if (mixed) {
+    // The object can own the guide even if its uncovered samples see sky.
+    let ndc = (vec2f(xy) + .5) / vec2f(Q.dims.xy) * 2. - 1.;
+    let offset = Q.cur_right.y * ndc.x * Q.cur_right.w - Q.cur_up.y * ndc.y * Q.cur_up.w;
+    let ortho = (u32(Q.k.w) & 4u) != 0u;
+    let height = Q.cur_pos.y + select(0., offset, ortho) - Q.cur_pos.w;
+    let direction = Q.cur_fwd.y + select(offset, 0., ortho);
+    if (height <= 0. || direction >= -1e-6) { return shade; }
+  }
+  var sum = vec2f(0.);
+  var edge = mixed;
+  for (var y = -3; y <= 3; y++) {
+    for (var x = -3; x <= 3; x++) {
+      let p = vec2i(xy) + vec2i(x, y);
+      if (any(p < vec2i(0)) || any(p >= vec2i(Q.dims.xy))) { continue; }
+      let j = u32(p.y) * Q.dims.x + u32(p.x);
+      let guide = quality_guides[2u*j+1u];
+      if (guide.w != 0. || bgsum[j].w < accum[j].w) { edge = true; continue; }
+      if (guide.y < .9) { continue; }
+      let weight = f32((4 - abs(x)) * (4 - abs(y)));
+      sum += weight * vec2f(src[j].w, 1.);
+    }
+  }
+  if (!edge || sum.y == 0.) { return shade; }
+  let estimate = sum.x / sum.y;
+  // Protect sharp contact lines and caustics. A partly covered pixel may
+  // have just one floor ray, so its own contrast is a poor guide.
+  let detail = smoothstep(.12, .28, abs(shade - estimate));
+  let strength = select(1. - detail, 1., mixed) * (1. - smoothstep(128., 512., samples));
+  return mix(shade, estimate, strength);
+}
+
 @compute @workgroup_size(8, 8)
 fn compose(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
@@ -109,7 +150,11 @@ fn compose(@builtin(global_invocation_id) g: vec3u) {
   let void_a = (b.w / n) * Q.backdrop.w;
   // The display catcher is a shadow matte. Apply its opacity limit only
   // after accumulation and filtering. Scene lighting retains HDR energy.
-  var shade = clamp(d.w, 0., 1.);
+  var shade = d.w;
+  if (Q.dims.z != 0u && void_a > 0. && n < 512.) {
+    shade = contact_shade(g.xy, i, shade, n);
+  }
+  shade = clamp(shade, 0., 1.);
   if (shade < 1. && void_a > 0. && gbuf[i].w == -2. && unshadowed(g.xy)) { shade = 1.; }
   var c = Q.backdrop.xyz * shade * void_a;
   if (scene_n > 0.0) {

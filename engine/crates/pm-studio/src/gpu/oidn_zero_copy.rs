@@ -34,6 +34,7 @@ unsafe extern "C" {
     );
     fn oidnSetFilterBool(filter: Filter, name: *const c_char, value: bool);
     fn oidnSetFilterInt(filter: Filter, name: *const c_char, value: i32);
+    fn oidnSetFilterFloat(filter: Filter, name: *const c_char, value: f32);
     fn oidnCommitFilter(filter: Filter);
     fn oidnExecuteFilterAsync(filter: Filter);
     fn oidnSyncDevice(device: Device);
@@ -330,6 +331,286 @@ fn cname(s: &str) -> CString {
     CString::new(s).unwrap()
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct LayeredParams {
+    dims: [u32; 4],
+    params: [f32; 4],
+}
+
+const LAYERED_OIDN_WGSL: &str = r#"
+struct LayeredParams {
+  dims: vec4u,
+  params: vec4f,
+}
+@group(0) @binding(0) var<uniform> L: LayeredParams;
+@group(0) @binding(1) var<storage, read_write> display0: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> display1: array<vec4f>;
+@group(0) @binding(3) var<storage, read> aov: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> oidn_color: array<vec4f>;
+@group(0) @binding(5) var<storage, read_write> oidn_albedo: array<vec4f>;
+@group(0) @binding(6) var<storage, read_write> oidn_normal: array<vec4f>;
+@group(0) @binding(7) var<storage, read_write> oidn_output: array<vec4f>;
+@group(0) @binding(8) var<storage, read_write> flags: array<atomic<u32>, 16>;
+
+fn check_rgb(rgb: vec3f) {
+  if (any((bitcast<vec3u>(rgb) & vec3u(0x7f800000u)) == vec3u(0x7f800000u))) {
+    atomicStore(&flags[2], 1u);
+  }
+}
+
+fn guide_albedo(ga: vec4f, gn: vec4f) -> vec3f {
+  var alb = ga.xyz * ga.w;
+  if (ga.w == 0.0 && gn.y > 0.9) {
+    alb = vec3f(L.params.x);
+  }
+  return alb;
+}
+
+@compute @workgroup_size(8, 8)
+fn layered_prepare(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= L.dims.x || g.y >= L.dims.y) { return; }
+  let i = g.y * L.dims.x + g.x;
+  let ga = aov[2u * i];
+  let gn = aov[2u * i + 1u];
+  let alb = guide_albedo(ga, gn);
+  let first_alb = guide_albedo(aov[0], aov[1]);
+  let first_gn = aov[1];
+  let color = display0[i];
+  check_rgb(color.xyz);
+  check_rgb(vec3f(color.w));
+  let first = display0[0];
+  if (any(color.xyz != first.xyz) && atomicLoad(&flags[0]) == 0u) { atomicStore(&flags[0], 1u); }
+  if (color.w != first.w && atomicLoad(&flags[1]) == 0u) { atomicStore(&flags[1], 1u); }
+  if (any(color.xyz != first.xyz)) {
+    atomicMin(&flags[3], g.x);
+    atomicMin(&flags[4], g.y);
+    atomicMax(&flags[5], g.x);
+    atomicMax(&flags[6], g.y);
+  }
+  if (color.w != first.w) {
+    atomicMin(&flags[7], g.x);
+    atomicMin(&flags[8], g.y);
+    atomicMax(&flags[9], g.x);
+    atomicMax(&flags[10], g.y);
+  }
+  if (any(alb != first_alb) || any(gn.xyz != first_gn.xyz)) {
+    if (atomicLoad(&flags[11]) == 0u) { atomicStore(&flags[11], 1u); }
+    atomicMin(&flags[12], g.x);
+    atomicMin(&flags[13], g.y);
+    atomicMax(&flags[14], g.x);
+    atomicMax(&flags[15], g.y);
+  }
+  oidn_color[i] = color;
+  oidn_albedo[i] = vec4f(alb, 0.0);
+  oidn_normal[i] = gn;
+}
+
+@compute @workgroup_size(8, 8)
+fn layered_stage_shade(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= L.dims.x || g.y >= L.dims.y) { return; }
+  let i = g.y * L.dims.x + g.x;
+  let shade = display0[i].w;
+  var beauty = display0[i].xyz;
+  let in_roi = g.x >= L.dims.z && g.x < (L.dims.z + u32(L.params.y))
+            && g.y >= L.dims.w && g.y < (L.dims.w + u32(L.params.z));
+  if (atomicLoad(&flags[0]) != 0u && in_roi) {
+    beauty = oidn_output[i].xyz;
+    check_rgb(beauty);
+  }
+  display1[i] = vec4f(beauty, shade);
+  oidn_color[i] = vec4f(shade, shade, shade, 0.0);
+}
+
+@compute @workgroup_size(8, 8)
+fn layered_merge(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= L.dims.x || g.y >= L.dims.y) { return; }
+  let i = g.y * L.dims.x + g.x;
+  let beauty = display1[i];
+  var shade = beauty.w;
+  let in_roi = g.x >= L.dims.z && g.x < (L.dims.z + u32(L.params.y))
+            && g.y >= L.dims.w && g.y < (L.dims.w + u32(L.params.z));
+  if (atomicLoad(&flags[1]) != 0u && in_roi) {
+    let filtered = oidn_output[i].xyz;
+    check_rgb(filtered);
+    if (aov[2u * i].w > 0.0 || aov[2u * i + 1u].y > 0.0) {
+      shade = filtered.x;
+    }
+  }
+  display0[i] = vec4f(beauty.xyz, shade);
+}
+
+@compute @workgroup_size(8, 8)
+fn layered_aux_down(@builtin(global_invocation_id) g: vec3u) {
+  let w = L.dims.x;
+  let bx = L.dims.z;
+  let by = L.dims.w;
+  let bw = u32(L.params.y);
+  let bh = u32(L.params.z);
+  let mode = u32(L.params.w);
+  if (g.x >= bw || g.y >= bh) { return; }
+  let src = (by + g.y) * w + (bx + g.x);
+  let dst = g.y * bw + g.x;
+  if (mode == 0u) {
+    oidn_output[dst] = oidn_albedo[src];
+    oidn_output[bw * bh + dst] = oidn_normal[src];
+  } else if (mode == 1u) {
+    oidn_output[dst] = oidn_albedo[src];
+  } else {
+    oidn_output[dst] = oidn_normal[src];
+  }
+}
+
+@compute @workgroup_size(8, 8)
+fn layered_aux_up(@builtin(global_invocation_id) g: vec3u) {
+  let w = L.dims.x;
+  let bx = L.dims.z;
+  let by = L.dims.w;
+  let bw = u32(L.params.y);
+  let bh = u32(L.params.z);
+  let mode = u32(L.params.w);
+  if (g.x >= bw || g.y >= bh) { return; }
+  let dst = (by + g.y) * w + (bx + g.x);
+  let src = g.y * bw + g.x;
+  if (mode == 0u) {
+    oidn_albedo[dst] = oidn_output[src];
+    oidn_normal[dst] = vec4f(oidn_output[bw * bh + src].xyz, oidn_normal[dst].w);
+  } else if (mode == 1u) {
+    oidn_albedo[dst] = oidn_output[src];
+  } else {
+    oidn_normal[dst] = vec4f(oidn_output[src].xyz, oidn_normal[dst].w);
+  }
+}
+@compute @workgroup_size(8, 8)
+fn layered_shade_down(@builtin(global_invocation_id) g: vec3u) {
+  let w = L.dims.x;
+  let h = L.dims.y;
+  let hw = (w + 1u) / 2u;
+  let hh = (h + 1u) / 2u;
+  if (g.x >= hw || g.y >= hh) { return; }
+  let x0 = min(g.x * 2u, w - 1u);
+  let x1 = min(x0 + 1u, w - 1u);
+  let y0 = min(g.y * 2u, h - 1u);
+  let y1 = min(y0 + 1u, h - 1u);
+  let i00 = y0 * w + x0;
+  let i10 = y0 * w + x1;
+  let i01 = y1 * w + x0;
+  let i11 = y1 * w + x1;
+  let s = 0.25 * (display0[i00].w + display0[i10].w + display0[i01].w + display0[i11].w);
+  let alb = 0.25 * (oidn_albedo[i00].xyz + oidn_albedo[i10].xyz + oidn_albedo[i01].xyz + oidn_albedo[i11].xyz);
+  let nsum = oidn_normal[i00].xyz + oidn_normal[i10].xyz + oidn_normal[i01].xyz + oidn_normal[i11].xyz;
+  let nlen = length(nsum);
+  let nrm = select(vec3f(0.0), nsum / nlen, nlen > 1e-6);
+  let hi = g.y * hw + g.x;
+  let n_half = hw * hh;
+  oidn_color[hi] = vec4f(s, s, s, 0.0);
+  oidn_color[n_half + hi] = vec4f(alb, 0.0);
+  oidn_color[2u * n_half + hi] = vec4f(nrm, 0.0);
+}
+
+@compute @workgroup_size(8, 8)
+fn layered_shade_up(@builtin(global_invocation_id) g: vec3u) {
+  let w = L.dims.x;
+  let h = L.dims.y;
+  if (g.x >= w || g.y >= h) { return; }
+  let hw = (w + 1u) / 2u;
+  let hh = (h + 1u) / 2u;
+  let i = g.y * w + g.x;
+  let beauty = display1[i];
+  var shade = beauty.w;
+  if (atomicLoad(&flags[1]) != 0u) {
+    let fx = clamp((f32(g.x) + 0.5) * 0.5 - 0.5, 0.0, f32(hw - 1u));
+    let fy = clamp((f32(g.y) + 0.5) * 0.5 - 0.5, 0.0, f32(hh - 1u));
+    let x0 = u32(floor(fx));
+    let y0 = u32(floor(fy));
+    let x1 = min(x0 + 1u, hw - 1u);
+    let y1 = min(y0 + 1u, hh - 1u);
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let s00 = oidn_output[y0 * hw + x0].x;
+    let s10 = oidn_output[y0 * hw + x1].x;
+    let s01 = oidn_output[y1 * hw + x0].x;
+    let s11 = oidn_output[y1 * hw + x1].x;
+    let s = mix(mix(s00, s10, tx), mix(s01, s11, tx), ty);
+    check_rgb(vec3f(s));
+    if (aov[2u * i].w > 0.0 || aov[2u * i + 1u].y > 0.0) {
+      shade = s;
+    }
+  }
+  display0[i] = vec4f(beauty.xyz, shade);
+}
+"#;
+
+struct LayeredOidn {
+    albedo: Filter,
+    normal: Filter,
+    beauty: Filter,
+    shade: Filter,
+    wgpu_buffers: [Option<wgpu::Buffer>; 4],
+    mtl_buffers: [Option<SharedMetalBuffer>; 4],
+    oidn_buffers: [Buffer; 4],
+    size: (u32, u32),
+    beauty_cfg: std::cell::Cell<Option<((u32, u32, u32, u32), i32, bool)>>,
+    shade_cfg: std::cell::Cell<Option<((u32, u32, u32, u32), i32, bool)>>,
+    aux_cfg: std::cell::Cell<Option<((u32, u32, u32, u32), i32)>>,
+    pipelines: [wgpu::ComputePipeline; 7],
+    layout: wgpu::BindGroupLayout,
+    params: wgpu::Buffer,
+    status: wgpu::Buffer,
+}
+
+impl LayeredOidn {
+    fn release_buffers(&mut self, device: Device) {
+        let has_any = self.oidn_buffers.iter().any(|b| !b.is_null())
+            || self.mtl_buffers.iter().any(Option::is_some);
+        if has_any && !device.is_null() {
+            unsafe {
+                oidnSyncDevice(device);
+                for f in [self.beauty, self.shade] {
+                    if !f.is_null() {
+                        for name in [c"color", c"albedo", c"normal", c"output"] {
+                            oidnUnsetFilterImage(f, name.as_ptr());
+                        }
+                    }
+                }
+                if !self.albedo.is_null() {
+                    for name in [c"albedo", c"output"] {
+                        oidnUnsetFilterImage(self.albedo, name.as_ptr());
+                    }
+                }
+                if !self.normal.is_null() {
+                    for name in [c"normal", c"output"] {
+                        oidnUnsetFilterImage(self.normal, name.as_ptr());
+                    }
+                }
+            }
+        }
+        for b in &mut self.oidn_buffers {
+            if !b.is_null() {
+                unsafe { oidnReleaseBuffer(*b) };
+                *b = std::ptr::null_mut();
+            }
+        }
+        self.wgpu_buffers = std::array::from_fn(|_| None);
+        self.mtl_buffers = std::array::from_fn(|_| None);
+        self.size = (0, 0);
+        self.beauty_cfg.set(None);
+        self.shade_cfg.set(None);
+        self.aux_cfg.set(None);
+    }
+
+    fn release_all(mut self, device: Device) {
+        self.release_buffers(device);
+        unsafe {
+            for f in [self.beauty, self.shade, self.albedo, self.normal] {
+                if !f.is_null() {
+                    oidnReleaseFilter(f);
+                }
+            }
+        }
+    }
+}
+
 const OIDN_FRAME_RING: usize = 3;
 
 pub(super) struct ZeroCopyOidn {
@@ -366,6 +647,7 @@ pub(super) struct ZeroCopyOidn {
     split: Option<wgpu::RenderPipeline>,
     /// The last frame's shadow blur reused the albedo guide's storage.
     guide_spent: bool,
+    layered: Option<LayeredOidn>,
 }
 
 // SAFETY: Exclusive access through &mut Renderer.
@@ -376,6 +658,9 @@ impl Drop for ZeroCopyOidn {
         unsafe {
             if !self.device.is_null() {
                 oidnSyncDevice(self.device);
+            }
+            if let Some(layered) = self.layered.take() {
+                layered.release_all(self.device);
             }
             if !self.filter.is_null() {
                 oidnReleaseFilter(self.filter);
@@ -696,6 +981,7 @@ impl ZeroCopyOidn {
             temporal,
             split: None,
             guide_spent: false,
+            layered: None,
         })
     }
 
@@ -899,7 +1185,138 @@ impl ZeroCopyOidn {
         Ok(())
     }
 
+    fn ensure_layered(
+        &mut self,
+        w: u32,
+        h: u32,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<(), String> {
+        if self.layered.is_none() {
+            let albedo = unsafe { oidnNewFilter(self.device, cname("RT").as_ptr()) };
+            let normal = unsafe { oidnNewFilter(self.device, cname("RT").as_ptr()) };
+            let beauty = unsafe { oidnNewFilter(self.device, cname("RT").as_ptr()) };
+            let shade = unsafe { oidnNewFilter(self.device, cname("RT").as_ptr()) };
+            let dev_err = Self::check_device(self.device).err();
+            if albedo.is_null() || normal.is_null() || beauty.is_null() || shade.is_null() || dev_err.is_some() {
+                unsafe {
+                    for f in [beauty, shade, albedo, normal] {
+                        if !f.is_null() {
+                            oidnReleaseFilter(f);
+                        }
+                    }
+                }
+                return Err(dev_err.unwrap_or_else(|| "OIDN layered Metal filters unavailable".into()));
+            }
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("oidn layered layout"),
+                entries: &[
+                    uniform(0),
+                    storage(1, false),
+                    storage(2, false),
+                    storage(3, true),
+                    storage(4, false),
+                    storage(5, false),
+                    storage(6, false),
+                    storage(7, false),
+                    storage(8, false),
+                ],
+            });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("oidn-layered"),
+                source: wgpu::ShaderSource::Wgsl(LAYERED_OIDN_WGSL.into()),
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("oidn layered layout"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let pipelines = ["layered_prepare", "layered_stage_shade", "layered_merge", "layered_aux_down", "layered_aux_up", "layered_shade_down", "layered_shade_up"].map(|entry| {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&pl),
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            });
+            let params = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("oidn layered params"),
+                size: std::mem::size_of::<LayeredParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let status = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("OIDN variation, bounds and validity flags"),
+                size: 64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.layered = Some(LayeredOidn {
+                status,
+                albedo,
+                normal,
+                beauty,
+                shade,
+                wgpu_buffers: std::array::from_fn(|_| None),
+                mtl_buffers: std::array::from_fn(|_| None),
+                oidn_buffers: [std::ptr::null_mut(); 4],
+                size: (0, 0),
+                beauty_cfg: std::cell::Cell::new(None),
+                shade_cfg: std::cell::Cell::new(None),
+                aux_cfg: std::cell::Cell::new(None),
+                pipelines,
+                layout,
+                params,
+            });
+        }
+        let layered = self.layered.as_mut().unwrap();
+        if layered.size == (w, h) && layered.oidn_buffers.iter().all(|b| !b.is_null()) {
+            return Ok(());
+        }
+        layered.release_buffers(self.device);
+        let bytes = u64::from(w) * u64::from(h) * 16;
+        let labels = [
+            "oidn layered color",
+            "oidn layered albedo",
+            "oidn layered normal",
+            "oidn layered output",
+        ];
+        for (i, label) in labels.into_iter().enumerate() {
+            let (buf, mtl) = create_shared_buffer(
+                device,
+                queue,
+                label,
+                bytes.max(16),
+                wgpu::BufferUsages::STORAGE,
+            );
+            let Some(mtl) = mtl else {
+                layered.release_buffers(self.device);
+                return Err("Missing shared Metal layered OIDN buffer".into());
+            };
+            let obuf = unsafe { oidnNewSharedBufferFromMetal(self.device, mtl.as_raw()) };
+            if obuf.is_null() {
+                layered.release_buffers(self.device);
+                Self::check_device(self.device)?;
+                return Err("oidnNewSharedBufferFromMetal returned null".into());
+            }
+            layered.wgpu_buffers[i] = Some(buf);
+            layered.mtl_buffers[i] = Some(mtl);
+            layered.oidn_buffers[i] = obuf;
+        }
+        if let Err(error) = Self::check_device(self.device) {
+            layered.release_buffers(self.device);
+            return Err(error);
+        }
+        layered.size = (w, h);
+        Ok(())
+    }
+
     pub(super) fn release_transient(&mut self) {
+        if let Some(layered) = self.layered.take() {
+            layered.release_all(self.device);
+        }
         if self.frame_images.iter().all(Option::is_none)
             && self.pack_groups.iter().all(Option::is_none)
         {
@@ -1016,16 +1433,399 @@ impl Renderer {
         Ok(())
     }
 
-    /// Native-resolution Cycles-quality render using adaptive R2 QMC path tracing
-    /// + inline multi-sample AA guides + zero-copy Metal GPU OIDN.
+    /// Native-resolution still. High-quality product shots use compact
+    /// sampling and separate beauty and shadow denoising. Other requests
+    /// retain inline adaptive sampling and zero-copy Metal GPU OIDN.
     pub fn render_instant_cycles(
         &mut self,
         sample_scale: u32,
         bounces: u32,
         quality: crate::oidn::Quality,
     ) -> Result<(Vec<u8>, f64), String> {
+        if self.product_still(quality) && !self.adaptive_enabled
+            && (1..=self.detail_samples.min(128)).contains(&sample_scale)
+        {
+            let start = Instant::now();
+            let previous = (self.live, self.instant_neural, self.instant_cycles);
+            (self.live, self.instant_neural, self.instant_cycles) = (false, false, false);
+            self.trace_batches(
+                self.detail_samples.min(128), bounces, true, 64, sample_scale, 0,
+                &|| false, false, None, true,
+            );
+            self.ensure_post();
+            self.ensure_aovs(true);
+            let prepared = self.prepare_product_filter();
+            self.wait();
+            self.timings.trace_deferred = false;
+            self.timings.trace_ms = start.elapsed().as_secs_f64() * 1000.;
+            let resolved = prepared.and_then(|host| self.finish_product(host, true, &|| false));
+            (self.live, self.instant_neural, self.instant_cycles) = previous;
+            let pixels = resolved?;
+            if std::env::var_os("STUDIO_IC_TIMINGS").is_some() {
+                eprintln!("[IC_PRODUCT] {}", serde_json::json!(self.timings));
+            }
+            return Ok((pixels, start.elapsed().as_secs_f64() * 1000.));
+        }
         let (bytes, _, ms) = self.render_instant_cycles_impl(sample_scale, bounces, quality, false, false, None, None)?;
         Ok((bytes, ms))
+    }
+
+    fn product_still(&self, quality: crate::oidn::Quality) -> bool {
+        matches!(quality, crate::oidn::Quality::High)
+            && self.refine && self.uses_hardware_rt() && self.precompute_caustics
+            && self.has_shadow_catcher() && self.backdrop[3] > 0.5
+            && self.output_layer.is_none() && self.output_include_void
+            && self.base.cam_pos[3] == 0. && !self.export_temporal && !self.quality_temporal
+            && self.detail_samples >= 64
+    }
+
+    // The device and full-resolution High filters can be committed while
+    // the last trace submission is running. Retain CPU selection and fallback.
+    fn prepare_product_filter(&mut self) -> Result<Option<crate::oidn::Denoiser>, String> {
+        if std::env::var("PM_STUDIO_OIDN_DEVICE").as_deref() != Ok("cpu")
+            && self.ensure_zero_copy_oidn().is_ok()
+        {
+            let zc = self.oidn_zc.as_mut().unwrap();
+            match zc.ensure_layered(self.width, self.height, &self.device, &self.queue) {
+                Ok(()) => return Ok(None),
+                Err(e) => {
+                    zc.release_transient();
+                    eprintln!("Studio shared product filter unavailable: {e}");
+                }
+            }
+        }
+        let d = crate::oidn::Denoiser::new()?;
+        d.prepare_final(self.width, self.height);
+        Ok(Some(d))
+    }
+
+    fn finish_product(
+        &mut self, host: Option<crate::oidn::Denoiser>, readback: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>, String> {
+        if cancelled() { return Err(crate::SUPERSEDED.into()); }
+        if let Some(d) = host {
+            return self.resolve_product(&d, cancelled, readback);
+        }
+        self.last_zc_oidn_timings = None;
+        let layers = std::cell::Cell::new(0);
+        let filter = |r: &Self, enc: &mut wgpu::CommandEncoder, times: &mut super::PipelineTimings| {
+            layers.set(r.filter_product(enc, times, cancelled)?);
+            Ok(())
+        };
+        match self.post_with_filter(0, readback, None, None, Some(&filter)) {
+            Ok((pixels, _)) => {
+                if cancelled() { return Err(crate::SUPERSEDED.into()); }
+                self.last_zc_oidn_timings = Some(crate::oidn::FilterTimings {
+                    backend: crate::oidn::Backend::Metal,
+                    guide_scale: 1,
+                    total_ms: self.timings.denoise_ms,
+                    beauty_pixels: u64::from(self.width) * u64::from(self.height) * layers.get(),
+                    ..Default::default()
+                });
+                Ok(pixels)
+            },
+            Err(e) if e == crate::SUPERSEDED => Err(e),
+            Err(e) => {
+                eprintln!("Studio shared product filter failed, retrying with host buffers: {e}");
+                self.oidn_zc.as_mut().unwrap().release_transient();
+                self.resolve_product(&crate::oidn::Denoiser::new()?, cancelled, readback)
+            }
+        }
+    }
+
+    fn filter_product(
+        &self, enc: &mut wgpu::CommandEncoder, timings: &mut super::PipelineTimings,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64, String> {
+        let guide_start = Instant::now();
+        let (w, h) = (self.width, self.height);
+        let zc = self.oidn_zc.as_ref().unwrap();
+        let layered = zc.layered.as_ref().unwrap();
+        let layered_params = LayeredParams {
+            dims: [w, h, 0, 0],
+            params: [self.base.env_horizon[3], 0., 0., 0.],
+        };
+        let layered_group = {
+            self.queue.write_buffer(&layered.params, 0, bytemuck::bytes_of(&layered_params));
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("oidn layered group"),
+                layout: &layered.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: layered.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: self.display[0].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: self.display[1].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.aov.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: layered.wgpu_buffers[0].as_ref().unwrap().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: layered.wgpu_buffers[1].as_ref().unwrap().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: layered.wgpu_buffers[2].as_ref().unwrap().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: layered.wgpu_buffers[3].as_ref().unwrap().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry { binding: 8, resource: layered.status.as_entire_binding() },
+                ],
+            })
+        };
+
+        let submit = |enc: &mut wgpu::CommandEncoder, index: usize, roi: (u32, u32, u32, u32), mode: u32| {
+            let lp = LayeredParams {
+                dims: [w, h, roi.0, roi.1],
+                params: [self.base.env_horizon[3], roi.2 as f32, roi.3 as f32, mode as f32],
+            };
+            self.queue.write_buffer(&layered.params, 0, bytemuck::bytes_of(&lp));
+            {
+                let mut pass = enc.begin_compute_pass(&super::named_pass("Studio layered OIDN"));
+                pass.set_pipeline(&layered.pipelines[index]);
+                pass.set_bind_group(0, &layered_group, &[]);
+                let (dw, dh) = if index == 3 || index == 4 {
+                    (roi.2, roi.3)
+                } else if index == 5 {
+                    (w.div_ceil(2), h.div_ceil(2))
+                } else {
+                    (w, h)
+                };
+                pass.dispatch_workgroups(dw.div_ceil(8), dh.div_ceil(8), 1);
+            }
+            let next = self.device.create_command_encoder(&Default::default());
+            self.queue.submit([std::mem::replace(enc, next).finish()]);
+        };
+        if !self.shutter_guides { self.encode_guides(enc, None, true); }
+        let init_status: [u32; 16] = [0, 0, 0, w, h, 0, 0, w, h, 0, 0, 0, w, h, 0, 0];
+        self.queue.write_buffer(&layered.status, 0, bytemuck::cast_slice(&init_status));
+        submit(enc, 0, (0, 0, w, h), 0);
+        // The host path leaves constant layers untouched. Only transfer
+        // variation flags, tight ROIs and an error bit, never full images.
+        let status = || self.with_readback(&layered.status, 64, |s: &[u32]| {
+            let mut out = [0u32; 16];
+            out.copy_from_slice(&s[..16]);
+            out
+        });
+        let st = status();
+        let [beauty, shade, invalid] = [st[0], st[1], st[2]];
+        let aux_varies = st[11] != 0;
+        if invalid != 0 { return Err("Non-finite layered OIDN input".into()); }
+        timings.guides_ms = guide_start.elapsed().as_secs_f64() * 1000.;
+        if cancelled() { return Err(crate::SUPERSEDED.into()); }
+        if beauty == 0 && shade == 0 { return Ok(0); }
+
+        let pad_roi = |min_x: u32, min_y: u32, max_x: u32, max_y: u32| -> (u32, u32, u32, u32) {
+            if min_x > max_x || min_y > max_y {
+                return (0, 0, w, h);
+            }
+            let pad = 32u32;
+            let x0 = min_x.saturating_sub(pad) & !15u32;
+            let y0 = min_y.saturating_sub(pad) & !15u32;
+            let x1 = (max_x + 1 + pad).min(w);
+            let y1 = (max_y + 1 + pad).min(h);
+            let rw = x1 - x0;
+            let rh = y1 - y0;
+            // If ROI covers >88% of frame, run full frame to reuse committed graph.
+            if u64::from(rw) * u64::from(rh) * 100 > u64::from(w) * u64::from(h) * 88 {
+                (0, 0, w, h)
+            } else {
+                (x0, y0, rw, rh)
+            }
+        };
+        let b_roi = if beauty != 0 { pad_roi(st[3], st[4], st[5], st[6]) } else { (0, 0, 0, 0) };
+        let s_roi = if shade != 0 { pad_roi(st[7], st[8], st[9], st[10]) } else { (0, 0, 0, 0) };
+        let a_roi = if aux_varies { pad_roi(st[12], st[13], st[14], st[15]) } else { (0, 0, 0, 0) };
+
+        let commit_roi = |filter: Filter, cache: &std::cell::Cell<Option<((u32, u32, u32, u32), i32, bool)>>, roi: (u32, u32, u32, u32), quality: i32, clean_aux: bool| {
+            if cache.get() == Some((roi, quality, clean_aux)) {
+                return;
+            }
+            let stride = 16usize;
+            let row = (w as usize) * stride;
+            let byte_off = ((roi.1 as usize) * (w as usize) + (roi.0 as usize)) * stride;
+            unsafe {
+                for (param, buf) in [
+                    ("color", layered.oidn_buffers[0]),
+                    ("albedo", layered.oidn_buffers[1]),
+                    ("normal", layered.oidn_buffers[2]),
+                    ("output", layered.oidn_buffers[3]),
+                ] {
+                    oidnSetFilterImage(
+                        filter,
+                        cname(param).as_ptr(),
+                        buf,
+                        FORMAT_FLOAT3,
+                        roi.2 as usize,
+                        roi.3 as usize,
+                        byte_off,
+                        stride,
+                        row,
+                    );
+                }
+                oidnSetFilterBool(filter, cname("hdr").as_ptr(), true);
+                oidnSetFilterBool(filter, cname("cleanAux").as_ptr(), clean_aux);
+                oidnSetFilterInt(filter, cname("quality").as_ptr(), quality);
+                oidnSetFilterFloat(filter, cname("inputScale").as_ptr(), f32::NAN);
+                oidnCommitFilter(filter);
+            }
+            cache.set(Some((roi, quality, clean_aux)));
+        };
+
+        let start = Instant::now();
+        // Outside `a_roi`, albedo and normal are proven identical to pixel (0, 0)
+        // (constant flat floor/void). Pack and prefilter albedo/normal contiguously
+        // on `a_roi` at FAST quality (4) whenever guides vary — covering both
+        // beauty and shade layers even if beauty itself is constant.
+        let aux_q = 4i32;
+        if aux_varies {
+            let aw = a_roi.2;
+            let ah = a_roi.3;
+            let roi_area = u64::from(aw) * u64::from(ah);
+            let full_area = u64::from(w) * u64::from(h);
+            let dual_packed = roi_area * 2 <= full_area && aw >= 64 && ah >= 64;
+            let single_packed = !dual_packed && roi_area * 100 <= full_area * 80 && aw >= 64 && ah >= 64;
+            if dual_packed {
+                let key = (0, 0, aw, ah);
+                if layered.aux_cfg.get() != Some((key, aux_q)) {
+                    let stride = 16usize;
+                    let row = (aw as usize) * stride;
+                    let nrm_off = (aw as usize) * (ah as usize) * stride;
+                    unsafe {
+                        oidnSetFilterImage(layered.albedo, cname("albedo").as_ptr(), layered.oidn_buffers[3], FORMAT_FLOAT3, aw as usize, ah as usize, 0, stride, row);
+                        oidnSetFilterImage(layered.albedo, cname("output").as_ptr(), layered.oidn_buffers[3], FORMAT_FLOAT3, aw as usize, ah as usize, 0, stride, row);
+                        oidnSetFilterInt(layered.albedo, cname("quality").as_ptr(), aux_q);
+                        oidnCommitFilter(layered.albedo);
+                        oidnSetFilterImage(layered.normal, cname("normal").as_ptr(), layered.oidn_buffers[3], FORMAT_FLOAT3, aw as usize, ah as usize, nrm_off, stride, row);
+                        oidnSetFilterImage(layered.normal, cname("output").as_ptr(), layered.oidn_buffers[3], FORMAT_FLOAT3, aw as usize, ah as usize, nrm_off, stride, row);
+                        oidnSetFilterInt(layered.normal, cname("quality").as_ptr(), aux_q);
+                        oidnCommitFilter(layered.normal);
+                    }
+                    layered.aux_cfg.set(Some((key, aux_q)));
+                }
+                submit(enc, 3, a_roi, 0);
+                unsafe {
+                    oidnExecuteFilterAsync(layered.albedo);
+                    oidnExecuteFilterAsync(layered.normal);
+                }
+                submit(enc, 4, a_roi, 0);
+            } else if single_packed {
+                let key = (1, 0, aw, ah);
+                if layered.aux_cfg.get() != Some((key, aux_q)) {
+                    let stride = 16usize;
+                    let row = (aw as usize) * stride;
+                    unsafe {
+                        for (filter, param) in [(layered.albedo, "albedo"), (layered.normal, "normal")] {
+                            oidnSetFilterImage(filter, cname(param).as_ptr(), layered.oidn_buffers[3], FORMAT_FLOAT3, aw as usize, ah as usize, 0, stride, row);
+                            oidnSetFilterImage(filter, cname("output").as_ptr(), layered.oidn_buffers[3], FORMAT_FLOAT3, aw as usize, ah as usize, 0, stride, row);
+                            oidnSetFilterInt(filter, cname("quality").as_ptr(), aux_q);
+                            oidnCommitFilter(filter);
+                        }
+                    }
+                    layered.aux_cfg.set(Some((key, aux_q)));
+                }
+                submit(enc, 3, a_roi, 1);
+                unsafe { oidnExecuteFilterAsync(layered.albedo); }
+                submit(enc, 4, a_roi, 1);
+                submit(enc, 3, a_roi, 2);
+                unsafe { oidnExecuteFilterAsync(layered.normal); }
+                submit(enc, 4, a_roi, 2);
+            } else {
+                let full = (2, 0, w, h);
+                if layered.aux_cfg.get() != Some((full, aux_q)) {
+                    let stride = 16usize;
+                    let row = (w as usize) * stride;
+                    unsafe {
+                        for (filter, param, buf) in [
+                            (layered.albedo, "albedo", layered.oidn_buffers[1]),
+                            (layered.normal, "normal", layered.oidn_buffers[2]),
+                        ] {
+                            oidnSetFilterImage(filter, cname(param).as_ptr(), buf, FORMAT_FLOAT3, w as usize, h as usize, 0, stride, row);
+                            oidnSetFilterImage(filter, cname("output").as_ptr(), buf, FORMAT_FLOAT3, w as usize, h as usize, 0, stride, row);
+                            oidnSetFilterInt(filter, cname("quality").as_ptr(), aux_q);
+                            oidnCommitFilter(filter);
+                        }
+                    }
+                    layered.aux_cfg.set(Some((full, aux_q)));
+                }
+                unsafe {
+                    oidnExecuteFilterAsync(layered.albedo);
+                    oidnExecuteFilterAsync(layered.normal);
+                }
+            }
+        }
+        if beauty != 0 {
+            commit_roi(layered.beauty, &layered.beauty_cfg, b_roi, 6, true);
+            unsafe { oidnExecuteFilterAsync(layered.beauty); }
+        }
+        submit(enc, 1, b_roi, 0);
+        // For large frames (>1.2 MP), filter the low-frequency monochrome floor
+        // shadow at half resolution (4x fewer pixels, zero extra memory: all 3
+        // half-res planes fit inside oidn_color[0..3*hw*hh] <= 0.75*w*h).
+        // Close-ups (<=1.2 MP) stay full-res HIGH.
+        let hw = w.div_ceil(2);
+        let hh = h.div_ceil(2);
+        let half_shade = shade != 0
+            && u64::from(w) * u64::from(h) > 1_200_000
+            && 3 * u64::from(hw) * u64::from(hh) <= u64::from(w) * u64::from(h);
+        if shade != 0 {
+            if half_shade {
+                let key = ((u32::MAX, 0, hw, hh), 6, true);
+                if layered.shade_cfg.get() != Some(key) {
+                    let stride = 16usize;
+                    let row = (hw as usize) * stride;
+                    let plane = (hw as usize) * (hh as usize) * stride;
+                    unsafe {
+                        oidnSetFilterImage(layered.shade, cname("color").as_ptr(), layered.oidn_buffers[0], FORMAT_FLOAT3, hw as usize, hh as usize, 0, stride, row);
+                        oidnSetFilterImage(layered.shade, cname("albedo").as_ptr(), layered.oidn_buffers[0], FORMAT_FLOAT3, hw as usize, hh as usize, plane, stride, row);
+                        oidnSetFilterImage(layered.shade, cname("normal").as_ptr(), layered.oidn_buffers[0], FORMAT_FLOAT3, hw as usize, hh as usize, 2 * plane, stride, row);
+                        oidnSetFilterImage(layered.shade, cname("output").as_ptr(), layered.oidn_buffers[3], FORMAT_FLOAT3, hw as usize, hh as usize, 0, stride, row);
+                        oidnSetFilterBool(layered.shade, cname("hdr").as_ptr(), true);
+                        oidnSetFilterBool(layered.shade, cname("cleanAux").as_ptr(), true);
+                        oidnSetFilterInt(layered.shade, cname("quality").as_ptr(), 6);
+                        oidnSetFilterFloat(layered.shade, cname("inputScale").as_ptr(), f32::NAN);
+                        oidnCommitFilter(layered.shade);
+                    }
+                    layered.shade_cfg.set(Some(key));
+                }
+                submit(enc, 5, (0, 0, hw, hh), 0);
+                unsafe { oidnExecuteFilterAsync(layered.shade); }
+            } else {
+                commit_roi(layered.shade, &layered.shade_cfg, s_roi, 6, true);
+                unsafe { oidnExecuteFilterAsync(layered.shade); }
+            }
+        }
+        unsafe { oidnSyncDevice(zc.device); }
+        ZeroCopyOidn::check_device(zc.device)?;
+        if cancelled() { return Err(crate::SUPERSEDED.into()); }
+        if half_shade {
+            submit(enc, 6, (0, 0, w, h), 0);
+        } else {
+            submit(enc, 2, s_roi, 0);
+        }
+        if status()[2] != 0 { return Err("Non-finite Metal OIDN output".into()); }
+        timings.denoise_ms = start.elapsed().as_secs_f64() * 1000.;
+        Ok(u64::from(beauty + shade))
+    }
+
+    // Baking the floor into noisy HDR radiance before denoising creates
+    // halos at chrome/ground boundaries. Filter each plane independently,
+    // then compose by coverage using the same guides and film as Final.
+    fn resolve_product(
+        &mut self, denoiser: &crate::oidn::Denoiser, cancelled: &dyn Fn() -> bool, readback: bool,
+    ) -> Result<Vec<u8>, String> {
+        self.last_zc_oidn_timings = None;
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (pixels, _) = self.prepare_output(0, Some(&|color, shade, albedo, normal| {
+            if cancelled() { return Err(crate::SUPERSEDED.into()); }
+            denoiser.run_layers_interruptible(&mut [color, shade], albedo, normal, 4, w, h, None)
+        }), readback)?;
+        if cancelled() { return Err(crate::SUPERSEDED.into()); }
+        self.last_zc_oidn_timings = Some(denoiser.timings());
+        Ok(pixels)
     }
 
     /// Zero-copy GPU texture variant of `render_instant_cycles` for native compositor & export.
@@ -1217,7 +2017,7 @@ impl Renderer {
 
         let cycles = std::mem::replace(&mut self.instant_cycles, true);
         let live = std::mem::replace(&mut self.live, false);
-        let kernel = self.prepare_trace(3, self.uses_photons(false), bounces);
+        let kernel = self.prepare_trace(3, self.uses_photons(false), bounces, false);
         self.frame = self.frame.wrapping_add(1);
         let mut p = self.trace_params(&kernel, 1, bounces, clamp, false, mapped);
         p.ambient[3] = -2.;
@@ -1438,21 +2238,41 @@ impl Renderer {
                 .unwrap_or(cfg.budget_ms);
             let min_spp = cfg.min_samples.max(1);
             let max_spp = cfg.max_samples.max(min_spp);
+            // Only deterministic preset stills. Budgeted viewer frames, custom
+            // sampling, zero thresholds and video retain the zero-copy path.
+            let product = cfg.fast_adaptive && cfg.budget_ms == 0 && budget_ms == 0
+                && cfg.relative_error > 0. && max_spp >= 64 && self.product_still(quality);
             let res = self.trace_adaptive_variable(
-                min_spp,
-                max_spp,
-                bounces,
-                64,
-                cfg.relative_error,
-                cfg.absolute_error,
-                budget_ms,
-                cfg.fast_adaptive,
-                &stop,
+                AdaptiveConfig { budget_ms, ..cfg }, bounces, 64, product, &stop,
             );
+            let res = res.and_then(|stats| {
+                if product {
+                    if stop() { return Err(crate::SUPERSEDED.into()); }
+                    let host = self.prepare_product_filter()?;
+                    self.finish_product(host, false, &stop)?;
+                }
+                Ok(stats)
+            });
             self.live = prev_live;
             self.instant_neural = prev_instant;
             self.instant_cycles = prev_cycles;
             let (ms, max_spp, mean_spp, final_active) = res?;
+            if product {
+                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Studio product still"),
+                    size: wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
+                    mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                    view_formats: &[],
+                });
+                self.present_frame(super::PresentTarget {
+                    view: &texture.create_view(&Default::default()), format: texture.format(),
+                    layer: None, include_void: true, flip_y,
+                });
+                return Ok((Vec::new(), Some(texture), start.elapsed().as_secs_f64() * 1000.));
+            }
             adaptive_stats = Some((max_spp, mean_spp, final_active));
             ms
         } else {
@@ -2037,7 +2857,10 @@ fn adaptive_still_honors_custom_sample_bounds_and_reports_metal_timings() {
     // Zero noise threshold must disable adaptive early stopping so every pixel
     // runs the exact authored max_samples (verify both raw sample counts and full OIDN path).
     let (_, max_spp, mean_spp, final_active) = r
-        .trace_adaptive_variable(4, 16, 4, 64, 0.0, 0.0, 0, false, &|| false)
+        .trace_adaptive_variable(AdaptiveConfig {
+            min_samples: 4, max_samples: 16, relative_error: 0., absolute_error: 0.,
+            budget_ms: 0, fast_adaptive: false,
+        }, 4, 64, false, &|| false)
         .expect("zero-threshold trace");
     assert_eq!(max_spp, 16);
     assert!((mean_spp - 16.0).abs() < 1e-3, "expected mean_spp=16.0, got {mean_spp}");
@@ -2059,4 +2882,255 @@ fn adaptive_still_honors_custom_sample_bounds_and_reports_metal_timings() {
     r.render_instant_cycles_adaptive_texture_interruptible(1, 4, Quality::High, false, zero_cfg, None)
         .expect("zero-threshold adaptive render");
     assert_eq!(r.samples, 16, "zero noise_threshold must trace full max_samples");
+}
+
+#[cfg(test)]
+#[test]
+fn instant_product_preserves_detail_and_keeps_video_and_custom_sampling_separate() {
+    use crate::{oidn::Quality, scene};
+    let (w, h) = (128, 96);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_hardware_rt() || !r.has_zero_copy_oidn() {
+        return;
+    }
+    let mut scene = scene::preset("hero", "blue", 0.).unwrap();
+    scene.shadow_catcher = true;
+    scene.camera.f_stop = 0.;
+    r.set_scene(&scene, &scene.prepare());
+    r.set_void(Some([0.8; 3]));
+    r.set_precomputed_caustics(true);
+    r.caustics_enabled = false;
+    r.instant_cycles = true;
+    r.refine = true;
+    r.detail_samples = 96;
+    let (rgba, _) = r.render_instant_cycles(1, 4, Quality::High).unwrap();
+    assert_eq!(rgba.len(), (w * h * 4) as usize);
+    assert!(r.instant_cycles);
+    assert_eq!(r.last_trace_mode, 0);
+    if std::env::var("PM_STUDIO_OIDN_DEVICE").as_deref() != Ok("cpu") {
+        assert!(r.oidn_zc.as_ref().unwrap().layered.is_some());
+        let d = crate::oidn::Denoiser::new().unwrap();
+        let host = r.resolve_product(&d, &|| false, true).unwrap();
+        assert_eq!(rgba.len(), host.len());
+        // GPU layered product filter uses FAST (4) auxiliary prefiltering while
+        // the host fallback uses HIGH (6); verify tight RGB parity and exact alpha.
+        let mut rgb_sum = 0u64;
+        let mut rgb_max = 0u8;
+        for (g, h) in rgba.chunks_exact(4).zip(host.chunks_exact(4)) {
+            assert_eq!(g[3], h[3], "alpha must match host fallback exactly");
+            for c in 0..3 {
+                let diff = g[c].abs_diff(h[c]);
+                rgb_sum += u64::from(diff);
+                rgb_max = rgb_max.max(diff);
+            }
+        }
+        let rgb_mean = rgb_sum as f64 / (w * h * 3) as f64;
+        assert!(rgb_mean <= 0.5, "GPU vs host layered MAE drifted: {rgb_mean:.3}");
+        assert!(rgb_max <= 12, "GPU vs host layered peak diff drifted: {rgb_max}");
+    }
+    let counts = r.sample_counts();
+    assert!(counts.contains(&8.) || counts.contains(&16.), "expected quiet backdrop floor");
+    assert!(counts.contains(&96.), "expected detail edge ceiling");
+    assert!(counts.iter().all(|&s| (8.0..=96.0).contains(&s)));
+    let (default_still, _) = r.render_instant_cycles(48, 4, Quality::High).unwrap();
+    assert_eq!(r.last_trace_mode, 0);
+    assert!(r.sample_counts().iter().all(|&s| s >= 48.));
+    assert_eq!(rgba.len(), default_still.len());
+
+    let cfg = AdaptiveConfig { fast_adaptive: true, max_samples: 96, ..Default::default() };
+    let render = |r: &mut Renderer, config, cancel| {
+        r.render_instant_cycles_adaptive_texture_interruptible(
+            1, 4, Quality::High, true, config, cancel,
+        )
+    };
+    let (texture, _) = render(&mut r, cfg, None).unwrap();
+    assert_eq!((texture.width(), texture.height()), (w, h));
+    // Native texture output must match the prepared film, including
+    // orientation and alpha, within one RGBA8 rounding step.
+    let (expected, _) = r.frame_pixels();
+    let mut enc = r.device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &r.readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h),
+            },
+        },
+        texture.size(),
+    );
+    r.queue.submit([enc.finish()]);
+    let slice = r.readback.slice(..u64::from(w * h * 4));
+    slice.map_async(wgpu::MapMode::Read, |result| result.unwrap());
+    r.wait();
+    let stride = (w * 4) as usize;
+    for (row, reference) in slice.get_mapped_range().unwrap().chunks_exact(stride)
+        .zip(expected.chunks_exact(stride).rev())
+    {
+        assert!(row.iter().zip(reference).all(|(x, y)| x.abs_diff(*y) <= 1));
+    }
+    r.readback.unmap();
+    assert!(r.sample_counts().iter().all(|&s| (8.0..=96.0).contains(&s)));
+    assert!(r.instant_cycles);
+    assert!(render(&mut r, cfg, Some(&|| true)).is_err());
+    let custom = AdaptiveConfig {
+        fast_adaptive: false, min_samples: 4, max_samples: 12,
+        relative_error: 0., absolute_error: 0., ..cfg
+    };
+    render(&mut r, custom, None).unwrap();
+    // Zero-copy preparation replaces accum.w with coverage. Use the
+    // pre-denoise statistics for the strict custom sampling contract.
+    assert_eq!(r.samples, 12);
+    assert_eq!(r.timings.sample_mean, Some(12.));
+    // Adaptive product renders must restore the scene's original world adaptive
+    // row when no explicit override was active, so a subsequent fixed-floor
+    // product still honors its full 48-sample minimum without early exit.
+    assert!(r.last_adaptive.is_none());
+    r.render_instant_cycles(48, 4, Quality::High).unwrap();
+    assert_eq!(r.last_trace_mode, 0);
+    assert!(
+        r.sample_counts().iter().all(|&s| s >= 48.),
+        "adaptive world settings leaked into subsequent fixed product still"
+    );
+    r.render_instant_cycles(1, 4, Quality::Balanced).unwrap();
+    assert_eq!(r.last_trace_mode, 3);
+    r.set_void(None);
+    r.render_instant_cycles(1, 4, Quality::High).unwrap();
+    assert_eq!(r.last_trace_mode, 3);
+}
+
+
+#[test]
+fn product_filter_preserves_constant_planes_and_releases_buffers_on_resize() {
+    let (w, h) = (65, 49);
+    let mut r = Renderer::new(w, h).unwrap();
+    if !r.has_zero_copy_oidn() || std::env::var("PM_STUDIO_OIDN_DEVICE").as_deref() == Ok("cpu") {
+        return;
+    }
+    assert!(r.prepare_product_filter().unwrap().is_none());
+    r.ensure_post_buffers();
+    r.ensure_aov_buffer();
+    r.shutter_guides = true;
+    let n = (w * h) as usize;
+    let guides = [[1f32; 4], [0., 1., 0., 0.]].repeat(n);
+    r.queue.write_buffer(&r.aov, 0, bytemuck::cast_slice(&guides));
+    for (beauty, shade) in [(true, false), (false, true), (false, false)] {
+        let mut src = vec![[0.3f32, 0.5, 0.1, 0.625]; n];
+        if beauty { src[n - 1][2] = 2.; }
+        if shade { src[n - 1][3] = 0.; }
+        r.queue.write_buffer(&r.display[0], 0, bytemuck::cast_slice(&src));
+        let mut enc = r.device.create_command_encoder(&Default::default());
+        let layers = r.filter_product(&mut enc, &mut Default::default(), &|| false).unwrap();
+        assert_eq!(layers, u64::from(beauty) + u64::from(shade));
+        let dst = r.read_f32(&r.display[0], n as u64 * 16);
+        for (input, output) in src.iter().zip(dst.chunks_exact(4)) {
+            if !beauty { assert_eq!(input[..3], output[..3]); }
+            if !shade { assert_eq!(input[3], output[3]); }
+        }
+    }
+    // Varying auxiliary guides with a constant beauty plane must still prefilter
+    // aux guides before filtering the shade plane so cleanAux stays valid.
+    let mut varying_guides = guides;
+    varying_guides[2 * (n - 1)] = [0.2, 0.4, 0.8, 1.0];
+    varying_guides[2 * (n - 1) + 1] = [0.0, 0.0, 1.0, 1.0];
+    r.queue.write_buffer(&r.aov, 0, bytemuck::cast_slice(&varying_guides));
+    let mut shade_only = vec![[0.3f32, 0.5, 0.1, 0.625]; n];
+    shade_only[n - 1][3] = 0.;
+    r.queue.write_buffer(&r.display[0], 0, bytemuck::cast_slice(&shade_only));
+    let mut enc = r.device.create_command_encoder(&Default::default());
+    let layers = r.filter_product(&mut enc, &mut Default::default(), &|| false).unwrap();
+    assert_eq!(layers, 1);
+    assert!(r.oidn_zc.as_ref().unwrap().layered.as_ref().unwrap().aux_cfg.get().is_some());
+    let dst = r.read_f32(&r.display[0], n as u64 * 16);
+    for (input, output) in shade_only.iter().zip(dst.chunks_exact(4)) {
+        assert_eq!(input[..3], output[..3]);
+    }
+    r.resize(w + 1, h + 1).unwrap();
+    assert!(r.oidn_zc.as_ref().unwrap().layered.is_none());
+}
+
+#[test]
+fn product_filter_exercises_packed_aux_and_half_res_shade_on_large_odd_frames() {
+    // Odd dimensions above 1.2 MP so half-res HIGH shade (641x481) and both
+    // dual-packed (<=50% area) and single-packed (<=80% area) aux ROI branches run.
+    let (w, h) = (1281, 961);
+    let mut r = Renderer::new(w, h).unwrap();
+    if !r.has_zero_copy_oidn() || std::env::var("PM_STUDIO_OIDN_DEVICE").as_deref() == Ok("cpu") {
+        return;
+    }
+    assert!(r.prepare_product_filter().unwrap().is_none());
+    r.ensure_post_buffers();
+    r.ensure_aov_buffer();
+    r.shutter_guides = true;
+    let n = (w * h) as usize;
+    let base_guides = [[1f32; 4], [0., 1., 0., 0.]].repeat(n);
+    let mut shade_only = vec![[0.3f32, 0.5, 0.1, 0.85]; n];
+    for y in 400..560 {
+        for x in 500..780 {
+            let idx = (y * w + x) as usize;
+            shade_only[idx][3] = if (x + y) % 2 == 0 { 0.4 } else { 0.55 };
+        }
+    }
+    r.queue.write_buffer(&r.display[0], 0, bytemuck::cast_slice(&shade_only));
+
+    // 1. Small varying guide region (~15% area -> dual-packed aux mode 0) +
+    //    constant beauty + varying shade -> half-res HIGH shade (641x481).
+    let mut dual_guides = base_guides.clone();
+    for y in 420..540 {
+        for x in 520..760 {
+            let idx = (y * w + x) as usize;
+            dual_guides[2 * idx] = [0.2, 0.4, 0.8, 1.0];
+            dual_guides[2 * idx + 1] = [0.0, 0.0, 1.0, 1.0];
+        }
+    }
+    r.queue.write_buffer(&r.aov, 0, bytemuck::cast_slice(&dual_guides));
+    let mut enc = r.device.create_command_encoder(&Default::default());
+    let layers = r.filter_product(&mut enc, &mut Default::default(), &|| false).unwrap();
+    assert_eq!(layers, 1);
+    {
+        let layered = r.oidn_zc.as_ref().unwrap().layered.as_ref().unwrap();
+        let aux_cfg = layered.aux_cfg.get().expect("dual-packed aux should commit");
+        assert_eq!(aux_cfg.0 .0, 0, "expected dual-packed aux key mode 0");
+        assert_eq!(aux_cfg.1, 4, "expected FAST(4) aux quality");
+        assert_eq!(
+            layered.shade_cfg.get(),
+            Some(((u32::MAX, 0, w.div_ceil(2), h.div_ceil(2)), 6, true)),
+            "expected half-res HIGH shade cache key"
+        );
+    }
+    let dst = r.read_f32(&r.display[0], n as u64 * 16);
+    for (input, output) in shade_only.iter().zip(dst.chunks_exact(4)) {
+        assert_eq!(input[..3], output[..3], "constant beauty must remain exact");
+        assert!(output[3].is_finite(), "half-res shade output must be finite");
+    }
+
+    // 2. Larger varying guide region (~62% area -> single-packed aux mode 1)
+    //    with a changing ROI re-binding on the same layered filters.
+    r.queue.write_buffer(&r.display[0], 0, bytemuck::cast_slice(&shade_only));
+    let mut single_guides = base_guides;
+    for y in 120..820 {
+        for x in 140..1140 {
+            let idx = (y * w + x) as usize;
+            single_guides[2 * idx] = [0.6, 0.3, 0.2, 1.0];
+            single_guides[2 * idx + 1] = [0.0, 1.0, 0.0, 1.0];
+        }
+    }
+    r.queue.write_buffer(&r.aov, 0, bytemuck::cast_slice(&single_guides));
+    let mut enc = r.device.create_command_encoder(&Default::default());
+    let layers = r.filter_product(&mut enc, &mut Default::default(), &|| false).unwrap();
+    assert_eq!(layers, 1);
+    {
+        let layered = r.oidn_zc.as_ref().unwrap().layered.as_ref().unwrap();
+        let aux_cfg = layered.aux_cfg.get().expect("single-packed aux should commit");
+        assert_eq!(aux_cfg.0 .0, 1, "expected single-packed aux key mode 1");
+    }
+    let dst = r.read_f32(&r.display[0], n as u64 * 16);
+    for (input, output) in shade_only.iter().zip(dst.chunks_exact(4)) {
+        assert_eq!(input[..3], output[..3], "constant beauty must remain exact");
+        assert!(output[3].is_finite(), "half-res shade output must be finite");
+    }
+
+    // 3. Resize invalidation releases large transient layered buffers.
+    r.resize(640, 480).unwrap();
+    assert!(r.oidn_zc.as_ref().unwrap().layered.is_none());
 }

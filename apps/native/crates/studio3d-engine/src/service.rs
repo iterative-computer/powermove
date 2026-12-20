@@ -40,6 +40,23 @@ fn next_video_frame(prev: &SceneRequest, next: &SceneRequest) -> bool {
             .contains(&next.ticks.saturating_sub(prev.ticks))
 }
 
+fn final_trace_size(
+    request: &SceneRequest,
+    native: bool,
+    prefer_native_video: bool,
+    heavy_temporal: bool,
+    half_size: bool,
+) -> (u32, u32) {
+    let (w, h) = (request.width, request.height);
+    if w <= 960 || (native && (prefer_native_video || !heavy_temporal)) {
+        (w, h)
+    } else if half_size {
+        (w.div_ceil(2), h.div_ceil(2))
+    } else {
+        ((w * 2).div_ceil(3), (h * 2).div_ceil(3))
+    }
+}
+
 #[derive(Clone)]
 struct GeometryIdentity {
     extracted: std::sync::Arc<Extracted>,
@@ -292,6 +309,8 @@ struct PreparedScene {
     preview_camera: ShotCamera,
     quality: Option<crate::extract::FinalQuality>,
     strict_sampling: bool,
+    sequence_export: bool,
+    prefer_native_video: bool,
     live_quality: Option<crate::extract::FinalQuality>,
     denoise: Denoise,
     live_guided: bool,
@@ -848,6 +867,21 @@ impl StudioService {
         } else {
             0.
         };
+        // Detect multi-frame video exports explicitly from Frame 0 (via
+        // source.is_video_sequence()) so Frame 0 uses the exact same pipeline as
+        // Frames 1+, or via consecutive advancing ticks on non-preview sweeps.
+        // Paused Full Quality viewer frames (cancellable_preview) and explicit
+        // custom high-sample stills never enter video-sequence mode.
+        let sequence_export = matches!(tier, Tier::Final { .. })
+            && !source.is_cancellable_preview()
+            && !strict_sampling
+            && (source.is_video_sequence()
+                || (self.previous_tier == Some(tier)
+                    && self.previous.as_ref().is_some_and(|(prev, _)| next_video_frame(prev, &request))));
+        // Native video uses the requested size even when a heavy scene
+        // could use MetalFX. A temporary downscale here would discard
+        // the denoiser bindings and history just before the native pass.
+        let prefer_native_video = sequence_export && std::env::var_os("STUDIO_VIDEO_METALFX").is_none();
         let heavy_temporal_candidate = instant_export
             && heavy
             && focus_blur_px <= SHALLOW_BLUR_PX
@@ -862,42 +896,37 @@ impl StudioService {
                 let reconstruct = !live_guided && cfg!(all(feature = "metalfx", target_os = "macos"));
                 interactive_size(request.width, request.height, dense, reconstruct)
             }
-            Tier::Final { .. }
-                if instant_export
-                    && (!instant_cycles || heavy_temporal_candidate)
-                    && request.width > 960 =>
-            {
-                if quality.is_some_and(|q| q.fast_denoise)
-                    || (interactive_preview && extracted.triangle_count >= DENSE_TRIANGLES)
-                {
-                    (request.width.div_ceil(2), request.height.div_ceil(2))
-                } else {
-                    ((request.width * 2).div_ceil(3), (request.height * 2).div_ceil(3))
-                }
-            }
+            Tier::Final { .. } if instant_export => final_trace_size(
+                &request,
+                instant_cycles,
+                prefer_native_video,
+                heavy_temporal_candidate,
+                quality.is_some_and(|q| q.fast_denoise)
+                    || (interactive_preview && extracted.triangle_count >= DENSE_TRIANGLES),
+            ),
             _ => (request.width, request.height),
         };
         let renderer = self.ensure_renderer(width, height)?;
         if matches!(tier, Tier::QualityLive | Tier::QualityPlayback) && !live_guided && !renderer.metalfx_enabled {
             (width, height) = interactive_size(request.width, request.height, false, false);
         }
-        renderer.resize(width, height)?;
+        // Resolve device fallbacks before resizing. Even a temporary size
+        // change drops the buffers that carry history between video frames.
         #[cfg(all(feature = "oidn", target_os = "macos"))]
-        if instant_cycles && !self.renderer.as_mut().unwrap().has_zero_copy_oidn() {
+        if instant_cycles && !renderer.has_zero_copy_oidn() {
             instant_cycles = false;
             if instant_export && request.width > 960 {
                 width = (request.width * 2).div_ceil(3);
                 height = (request.height * 2).div_ceil(3);
-                self.renderer.as_mut().unwrap().resize(width, height)?;
             }
         }
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
-        if instant_export && !instant_cycles && !self.renderer.as_ref().unwrap().metalfx_enabled {
+        if instant_export && !instant_cycles && !renderer.metalfx_enabled {
             instant_export = false;
             width = request.width;
             height = request.height;
-            self.renderer.as_mut().unwrap().resize(width, height)?;
         }
+        renderer.resize(width, height)?;
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
             eprintln!(
                 "STUDIO_ROUTE path={path:?} instant_cycles={instant_cycles} instant_export={instant_export} \
@@ -1167,6 +1196,8 @@ impl StudioService {
             preview_camera: camera,
             quality,
             strict_sampling,
+            sequence_export,
+            prefer_native_video,
             live_quality,
             denoise,
             live_guided,
@@ -1271,6 +1302,8 @@ impl StudioService {
             preview_camera,
             quality,
             strict_sampling,
+            sequence_export,
+            prefer_native_video,
             live_quality,
             denoise,
             live_guided,
@@ -1361,17 +1394,6 @@ impl StudioService {
             }
         }
         drop(prior_export);
-        // Detect multi-frame video exports explicitly from Frame 0 (via
-        // source.is_video_sequence()) so Frame 0 uses the exact same pipeline as
-        // Frames 1+, or via consecutive advancing ticks on non-preview sweeps.
-        // Paused Full Quality viewer frames (cancellable_preview) and explicit
-        // custom high-sample stills never enter video-sequence mode.
-        let sequence_export = matches!(tier, Tier::Final { .. })
-            && !cancellable_preview
-            && !strict_sampling
-            && (source.is_video_sequence()
-                || (self.previous_tier == Some(tier)
-                    && self.previous.as_ref().is_some_and(|(prev, _)| next_video_frame(prev, &request))));
         // Lamps or objects that move retrace the caustic map on every frame of an
         // export. History averages an eighth of the photons to the same picture.
         // A map that can be kept is refined to the full count once.
@@ -1401,9 +1423,7 @@ impl StudioService {
         // (oidn-temporal.wgsl): sharper than a 2/3-resolution reconstruction
         // and far less noisy. MetalFX remains for previews and scenes
         // without the native denoiser.
-        let native_video = sequence_export
-            && instant_cycles
-            && std::env::var_os("STUDIO_VIDEO_METALFX").is_none();
+        let native_video = prefer_native_video && instant_cycles;
         let temporal_motion = (moving || heavy_temporal)
             && !native_video
             && instant_export
@@ -1971,6 +1991,12 @@ impl StudioService {
             if !keep { cancelled.set(true); }
             keep
         };
+        // Final exports can bind the full OIDN graphs while tracing.
+        // Keep the existing submission boundaries for cancellable previews.
+        #[cfg(feature = "oidn")]
+        let trace_with_oidn = !refining && !cancel_non_live && !r.live && denoise == Denoise::Oidn;
+        #[cfg(not(feature = "oidn"))]
+        let trace_with_oidn = false;
         if refining { r.trace_with_progress(samples, bounces, reset, 0, &progress); }
         else if cancel_non_live {
             let stop = || source.preview_cancelled(&request);
@@ -1978,7 +2004,7 @@ impl StudioService {
             if stop() { cancelled.set(true); }
         }
         else if r.live && metalfx { r.queue_live_trace(bounces,6)?; }
-        else { r.trace(samples, bounces, reset, if r.live { 6 } else { 0 }); }
+        else if !trace_with_oidn { r.trace(samples, bounces, reset, if r.live { 6 } else { 0 }); }
         if cancelled.get() || (cancel_non_live && source.preview_cancelled(&request)) {
             return Err(pm_studio::SUPERSEDED.into());
         }
@@ -1995,7 +2021,8 @@ impl StudioService {
         if denoise == Denoise::Oidn || matches!(tier, Tier::QualityRefine { .. }) {
             let half_guides = quality.is_some_and(|q| q.half_resolution_guides)
                 || matches!(tier, Tier::QualityRefine { .. });
-            prepare_oidn(r, width, height, half_guides, &mut timings)?;
+            let pending = trace_with_oidn.then_some((samples, bounces, reset));
+            prepare_oidn(r, width, height, half_guides, pending, &mut timings)?;
             if cancel_non_live && source.preview_cancelled(&request) {
                 return Err(pm_studio::SUPERSEDED.into());
             }
@@ -2469,6 +2496,22 @@ mod tests {
         math::{Vec3, v3},
         scene::Material,
     };
+    #[test]
+    fn heavy_native_sequence_keeps_the_same_full_size_after_frame_zero() {
+        let request = SceneRequest {
+            composition: "street".into(), revision: 3, ticks: 0, width: 1921, height: 1081,
+        };
+        for half in [false, true] {
+            for heavy in [false, true] {
+                assert_eq!(final_trace_size(&request, true, true, heavy, half), (1921, 1081));
+            }
+        }
+        // An explicit temporal export and a device without native OIDN
+        // still use the requested reconstruction scale.
+        assert_eq!(final_trace_size(&request, true, false, true, false), (1281, 721));
+        assert_eq!(final_trace_size(&request, false, true, true, true), (961, 541));
+    }
+
     #[test]
     fn photon_forecast_is_only_seeded_at_playback_start() {
         let prev = SceneRequest {
@@ -3013,6 +3056,7 @@ fn prepare_oidn(
     width: u32,
     height: u32,
     half_guides: bool,
+    pending: Option<(u32, u32, bool)>,
     timings: &mut FrameTimings,
 ) -> Result<(), String> {
     // Handles and RefCells stay on their worker. One cache follows that
@@ -3034,6 +3078,9 @@ fn prepare_oidn(
         } else {
             crate::oidn::Quality::High
         });
+        if let Some((samples, bounces, reset)) = pending {
+            renderer.trace_for_denoising(samples, bounces, reset, 0, denoiser);
+        }
         let catcher=renderer.has_shadow_catcher();
         renderer.prepare_frame(
             0,

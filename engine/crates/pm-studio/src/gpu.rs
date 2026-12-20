@@ -61,10 +61,18 @@ struct Params {
     bounds: [f32; 4],
     iris: [f32; 4],
     ambient:[f32;4],
+    // World-space half-extents around bounds.xyz. Zero w disables culling.
+    extent: [f32; 4],
 }
 
 /// Hashed photon grid slots (8 words each); must match trace.wgsl.
 const GRID_CELLS: u64 = 1 << 19;
+const CELL_BYTES: u64 = GRID_CELLS * 32;
+// Keep the membership filter with the cells during clears and replay.
+const FILTER_WORDS: u64 = GRID_CELLS * 2;
+// See floor_index in trace.wgsl. One RGBA32F texel per floor grid cell.
+const FLOOR_CACHE_BYTES: u64 = (1024 * 1024 + 512 * 512 + 256 * 256) * 16;
+const PHOTON_GRID_BYTES: u64 = CELL_BYTES + FILTER_WORDS * 4;
 /// Scene uploads larger than this stream through staging buffers of this size.
 const UPLOAD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// Photons traced per sample batch when caustics are on.
@@ -253,6 +261,7 @@ struct AnisoSplit {
 /// Secondary pipelines (photons, aovs, resampled) and the full trace kernel
 /// compile lazily on first use so cold startup only compiles what is dispatched.
 struct Rt {
+    floor_cache: Option<wgpu::ComputePipeline>,
     layout: wgpu::BindGroupLayout,
     module: wgpu::ShaderModule,
     pl: wgpu::PipelineLayout,
@@ -372,11 +381,41 @@ const SPEC2_GLOW_CROWD: u32 = 1 << 5;
 const SPEC2_GLOW_HAZE: u32 = 1 << 6;
 /// Flat mirrors and lamps to see in them (`mirrored_lamps`, gpu/mirrors.rs).
 const SPEC2_MIRRORS: u32 = 1 << 7;
+// Guiding depends on this dispatch's actual sample budget and photon map,
+// not just scene contents. Include it in the pipeline cache key.
+const SPEC2_PATH_GUIDING: u32 = 1 << 8;
+// A disabled bit proves that every caster blocks a direct ray when
+// caustics are active. Unclassified pipelines default to all bits on.
+const SPEC2_FILTERED_SHADOWS: u32 = 1 << 9;
+// Disabled when the scene has no instanced transforms (every vertex and normal
+// is already in world space with unit scale).
+const SPEC2_TRANSFORMED_INSTANCES: u32 = 1 << 10;
+
+fn final_shadow_mask(mask: u32, caps2: u32, mode: u32, mapped: bool) -> u32 {
+    if mode == 0 && mapped && mask & CAP_TEXTURE_COLOR_ALPHA == 0
+        && caps2 & (SPEC2_HAIR | SPEC2_FILTERED_SHADOWS) == 0
+    {
+        mask & !CAP_COMPLEX_SHADOWS
+    } else {
+        mask
+    }
+}
 
 fn compute_scene_caps2(scene: &Scene, prepared: &Prepared) -> u32 {
     let mut caps2 = 0u32;
     for m in &prepared.materials {
         let proc = m.policy[3] as u32;
+        // Only plain, unmapped glass safely above the shader's 0.5
+        // threshold qualifies. Keep the fallback near the f32 boundary.
+        let flags = m.policy[1] as u32;
+        let hard_glass = m.spec[3] * (1. - m.base[3]) > 0.50001
+            && proc == 0 && m.imported[5][3] <= 0.5
+            && m.maps[2] < 0. && m.maps2[1] < 0.;
+        if flags & 1 == 0 || flags & 16 != 0 || m.extra[2] < 1. || m.policy[2] > 0.
+            || proc == 7 || (m.spec[3] > 0. && !hard_glass)
+        {
+            caps2 |= SPEC2_FILTERED_SHADOWS;
+        }
         if proc == 7 {
             caps2 |= SPEC2_HAIR;
         } else if proc == 8 {
@@ -392,6 +431,9 @@ fn compute_scene_caps2(scene: &Scene, prepared: &Prepared) -> u32 {
         && scene.world.light_link_masks.iter().any(|&m| (m & 0x00ff_ffff) != 0)
     {
         caps2 |= SPEC2_LIGHT_LINKS;
+    }
+    if prepared.instancing.is_some() {
+        caps2 |= SPEC2_TRANSFORMED_INSTANCES;
     }
     caps2
 }
@@ -442,6 +484,7 @@ const GUIDE_GRID_BYTES: u64 = 16384 * 16 * 4;
 const RIG_LIGHTS: u32 = 32;
 const PARAMS_RING_SLOTS: usize = 32;
 const PARAMS_STRIDE: u64 = 256;
+const _: () = assert!(std::mem::size_of::<Params>() as u64 <= PARAMS_STRIDE);
 
 /// `tiles`: what refine.wgsl wrote, its count before the indirect arguments.
 fn dispatch_tiles(pass: &mut wgpu::ComputePass<'_>, w: u32, h: u32, tiles: Option<&wgpu::Buffer>) {
@@ -864,7 +907,9 @@ fn compute_scene_caps_cached(
 
 // An instanced upload stores prototype-local vertices. Only the root of
 // the top-level BVH describes the current world-space photon target.
-fn photon_bounds(scene: &Prepared, instanced: bool) -> [f32; 4] {
+// Derive the photon target and the conservative shadow box in one scan.
+// Instanced scenes require a world-space root, never prototype bounds.
+fn scene_bounds(scene: &Prepared, instanced: bool) -> ([f32; 4], [f32; 4]) {
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     if let Some(root) = scene.nodes.first().filter(|_| instanced) {
         for (a, b, count) in [
@@ -886,12 +931,19 @@ fn photon_bounds(scene: &Prepared, instanced: bool) -> [f32; 4] {
         }
     }
     if lo[0] > hi[0] || (!instanced && scene.positions.is_empty()) {
-        return [0., 0., 0., 3f32.sqrt()];
+        return ([0., 0., 0., 3f32.sqrt()], [0.; 4]);
     }
     let centre = |k: usize| (lo[k] + hi[k]) * 0.5;
     let diagonal = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2)
         + (hi[2] - lo[2]).powi(2)).sqrt();
-    [centre(0), centre(1), centre(2), diagonal.max(1e-3) * 0.5]
+    let target = [centre(0), centre(1), centre(2), diagonal.max(1e-3) * 0.5];
+    let half = |i: usize| (hi[i] - target[i]).max(target[i] - lo[i]);
+    let extent = if (instanced && scene.nodes.is_empty()) || !target.iter().all(|v| v.is_finite()) {
+        [0.; 4]
+    } else {
+        [half(0), half(1), half(2), 1.]
+    };
+    (target, extent)
 }
 
 #[cfg(test)]
@@ -1150,6 +1202,52 @@ mod native_shadow_tests {
     }
 
     #[test]
+    fn final_shadow_specialization_requires_an_active_map_and_solid_coverage() {
+        let glass = CAP_COMPLEX_SHADOWS | SPEC_TRANSMISSION | SPEC_CAUSTICS;
+        assert_eq!(final_shadow_mask(glass, 0, 0, true), glass & !CAP_COMPLEX_SHADOWS);
+        assert_eq!(final_shadow_mask(glass, 0, 0, false), glass);
+        for mode in 1..=3 {
+            assert_eq!(final_shadow_mask(glass, 0, mode, true), glass);
+        }
+        for caps in [SPEC2_HAIR, SPEC2_FILTERED_SHADOWS] {
+            assert_eq!(final_shadow_mask(glass, caps, 0, true), glass);
+        }
+        let textured = glass | CAP_TEXTURE_COLOR_ALPHA;
+        assert_eq!(final_shadow_mask(textured, 0, 0, true), textured);
+    }
+
+    #[test]
+    fn only_plain_strong_glass_allows_binary_caustic_shadows() {
+        let scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        let mut p = scene.prepare();
+        p.materials.truncate(1);
+        let filtered = |p: &Prepared| compute_scene_caps2(&scene, p) & SPEC2_FILTERED_SHADOWS != 0;
+        let m = &mut p.materials[0];
+        m.base[3] = 0.;
+        m.spec[3] = 1.;
+        m.extra[2] = 1.;
+        m.policy[1..].copy_from_slice(&[7., 0., 0.]);
+        m.imported[5][3] = 0.;
+        m.maps[2] = -1.;
+        m.maps2[1] = -1.;
+        assert!(!filtered(&p));
+        p.materials[0].spec[3] = 0.5;
+        assert!(filtered(&p));
+        p.materials[0].spec[3] = 1.;
+        p.materials[0].maps[2] = 0.;
+        assert!(filtered(&p));
+        p.materials[0].maps[2] = -1.;
+        p.materials[0].imported[5][3] = 1.;
+        assert!(filtered(&p));
+        p.materials[0].imported[5][3] = 0.;
+        p.materials[0].extra[2] = 0.8;
+        assert!(filtered(&p));
+        p.materials[0].extra[2] = 1.;
+        p.materials[0].policy[1] = 6.;
+        assert!(filtered(&p));
+    }
+
+    #[test]
     fn mapped_metallic_factors_keep_transmission_specialized() {
         let mut scene = crate::scene::preset("hero", "blue", 0.).unwrap().prepare();
         scene.materials.truncate(1);
@@ -1262,9 +1360,49 @@ mod native_shadow_tests {
     }
 
     #[test]
+    fn film_sobol_matches_every_direction_number() {
+        let Ok(r) = Renderer::new(8, 4) else { return };
+        // Both transforms are XOR-linear. Comparing their 32 basis vectors
+        // covers every u32, including scrambled high indices for the lamps.
+        let source = r#"
+@compute @workgroup_size(32)
+fn directions(@builtin(local_invocation_index) i: u32) {
+  let value = sobol_y(1u << i);
+  accum[i] = vec4f(f32(value >> 16u), f32(value & 65535u), 0., 0.);
+}
+"#;
+        let module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Sobol directions"),
+            source: wgpu::ShaderSource::Wgsl(format!("{TRACE_WGSL}\n{source}").into()),
+        });
+        let pipeline = r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None, layout: None, module: &module, entry_point: Some("directions"),
+            compilation_options: Default::default(), cache: None,
+        });
+        let group = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None, layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry { binding: 7, resource: r.accum.as_entire_binding() }],
+        });
+        let mut encoder = r.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        r.queue.submit([encoder.finish()]);
+        let mut direction = 0x8000_0000u32;
+        for pair in r.read_f32(&r.accum, 32 * 16).chunks_exact(4) {
+            assert_eq!(((pair[0] as u32) << 16) | pair[1] as u32, direction);
+            direction ^= direction >> 1;
+        }
+    }
+
+    #[test]
     fn photon_read_view_preserves_colliding_cells_and_dense_floor_deposits() {
         let Ok(mut r) = Renderer::new(4, 4) else { return };
         r.ensure_photon_grid();
+        r.ensure_film_storage(FLOOR_CACHE_BYTES);
         // Force a collision chain without relying on the hash of any one
         // scene. The two passes use the same layouts as emission and tracing.
         let source = r#"
@@ -1323,6 +1461,45 @@ fn read_grid() {
   accum[2] = vec4f(vec4u(load_photon_cell(s.x).power_key.x, load_photon_cell(s.y).power_key.x,
                          load_photon_cell(s.z).power_key.x, load_photon_cell(s.w).power_key.x));
 }
+// Exercise both mesh levels across column boundaries and the origin.
+// The stencil must retain every tap of the original sloped-plane search.
+@compute @workgroup_size(8, 8)
+fn seed_mesh(@builtin(global_invocation_id) gid: vec3u) {
+  for (var z = -8; z < 8; z++) {
+    let cell = vec3i(vec2i(gid.xy) - vec2i(8), z);
+    brick_mark(cell, 0, 0u);
+    brick_mark(cell, 1, 0u);
+  }
+  // Sparse deposits exercise both guards of a 16-cell column on each
+  // axis, including the 1023 to 0 wrap in the packed photon key.
+  let i = gid.y * 16u + gid.x;
+  let axis = i % 3u;
+  let d = i32(i / 2u) * 16 - 1024;
+  let cell = vec3i(vec2i(gid.xy) + vec2i(100), d - i32(i & 1u));
+  let world = select(select(cell, cell.xzy, axis == 1u), cell.zyx, axis == 0u);
+  brick_mark(world, i32((i >> 1u) & 1u), 0u);
+}
+@compute @workgroup_size(8, 8)
+fn verify_mesh(@builtin(global_invocation_id) gid: vec3u) {
+  let u = gid.y * 16u + gid.x;
+  let point = vec3f(vec2f(gid.xy % 8u) - 3.75, f32(u % 5u) - 1.5);
+  let slope = vec2f(gid.xy) * (2. / 15.) - 1.;
+  let group = u + 1u;
+  let g = pcg(group) & 0x3fffffffu;
+  let linked_cell = vec3i(vec3u(g, g >> 10u, g >> 20u) & vec3u(1023u));
+  let d = i32(u / 2u) * 16 - 1024;
+  let neighbour = vec3i(vec2i(gid.xy) + vec2i(100), d - 1 + i32(u & 1u));
+  let mask = column_mask(bitcast<vec3u>(neighbour), u % 3u, i32((u >> 1u) & 1u));
+  if (mesh_candidates(point, slope, u % 3u, i32(u % 2u)) != 0x7ffffffu ||
+      (mask & select(4u, 1u, (u & 1u) != 0u)) == 0u ||
+      any(mesh_coords(linked_cell, group) != mesh_coords(vec3i(0), 0u))) {
+    atomicAdd(&grid[0], 1u);
+  }
+}
+@compute @workgroup_size(1)
+fn mesh_errors() {
+  accum[3].x = f32(atomicLoad(&grid[0]));
+}
 // Fill half the table from concurrent workgroups. Give every deposit a
 // unique ID so that a dropped cell cannot be hidden by a duplicate.
 @compute @workgroup_size(8, 8)
@@ -1331,6 +1508,19 @@ fn seed_floor(@builtin(global_invocation_id) g: vec3u) {
   let i = claim_cell(cell, 2, 0u);
   if (i >= 0) { atomicStore(&grid[u32(i) + 4u], g.y * 512u + g.x + 1u); }
 }
+// Checking the deposited words alone wouldn't catch false negatives in
+// the membership filter. Read every ID through the camera lookup too.
+@compute @workgroup_size(8, 8)
+fn verify_floor(@builtin(global_invocation_id) g: vec3u) {
+  let cell = vec3i(i32(g.x) - 256, 0, i32(g.y) - 256);
+  let slot = find_cell(cell, 2, 0u);
+  let id = g.y * 512u + g.x + 1u;
+  if (slot < 0 || atomicLoad(&grid[u32(slot) * 8u + 4u]) != id ||
+      ebuf[floor_index(cell.xz, 0)].w != f32(id)) {
+    // The seed pass leaves the flux words unused.
+    atomicAdd(&grid[0], 1u);
+  }
+}
 "#;
         let module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("photon grid round trip"),
@@ -1338,7 +1528,7 @@ fn seed_floor(@builtin(global_invocation_id) g: vec3u) {
         });
         let mut encoder = r.device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&r.grid, 0, None);
-        for entry in ["seed_grid", "read_grid", "seed_floor"] {
+        for entry in ["seed_grid", "read_grid", "seed_mesh", "verify_mesh", "mesh_errors", "seed_floor", "cache_floor", "verify_floor"] {
             let pipeline = r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: None,
@@ -1351,7 +1541,10 @@ fn seed_floor(@builtin(global_invocation_id) g: vec3u) {
                 binding: 12,
                 resource: r.grid.as_entire_binding(),
             }];
-            if entry == "read_grid" {
+            if matches!(entry, "cache_floor" | "verify_floor") {
+                entries.push(wgpu::BindGroupEntry { binding: 10, resource: r.ebuf.as_entire_binding() });
+            }
+            if matches!(entry, "read_grid" | "mesh_errors") {
                 entries.push(wgpu::BindGroupEntry {
                     binding: 7,
                     resource: r.accum.as_entire_binding(),
@@ -1362,22 +1555,26 @@ fn seed_floor(@builtin(global_invocation_id) g: vec3u) {
                 layout: &pipeline.get_bind_group_layout(0),
                 entries: &entries,
             });
-            let groups = if entry == "seed_floor" {
+            if matches!(entry, "seed_floor" | "seed_mesh") {
                 encoder.clear_buffer(&r.grid, 0, None);
-                64
-            } else {
-                1
-            };
+            }
+            let groups = if entry.ends_with("_floor") { 64 } else if entry.ends_with("_mesh") { 2 } else { 1 };
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(groups, groups, 1);
+            if entry == "cache_floor" {
+                pass.dispatch_workgroups(128, 128, 3);
+            } else {
+                pass.dispatch_workgroups(groups, groups, 1);
+            }
         }
         r.queue.submit([encoder.finish()]);
-        let values = r.read_f32(&r.accum, 48);
+        let values = r.read_f32(&r.accum, 64);
+        assert_eq!(values[12], 0., "photon filter lost a mesh tap");
         assert_eq!(values[..8], [1., 2., 3., -1., 5., 6., 7., 8.]);
-        assert_eq!(values[8..], [11., 12., 13., 14.], "distinct photon cells shared a slot");
-        let floor = r.read_f32(&r.grid, GRID_CELLS * 32);
+        assert_eq!(values[8..12], [11., 12., 13., 14.], "distinct photon cells shared a slot");
+        let floor = r.read_f32(&r.grid, CELL_BYTES);
+        assert_eq!(floor[0].to_bits(), 0, "photon filter hid deposited cells");
         let mut seen = vec![false; 512 * 512];
         for id in floor.chunks_exact(8).map(|c| c[4].to_bits()).filter(|&id| id != 0) {
             let present = &mut seen[(id - 1) as usize];
@@ -1385,6 +1582,22 @@ fn seed_floor(@builtin(global_invocation_id) g: vec3u) {
             *present = true;
         }
         assert_eq!(seen.iter().filter(|&&v| !v).count(), 0, "missing floor deposits");
+    }
+
+    #[test]
+    fn guiding_is_specialized_per_trace_without_changing_mirror_or_glow_flags() {
+        let Ok(mut r) = Renderer::new(48, 32) else { return };
+        let scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        r.set_scene(&scene, &scene.prepare());
+        if !r.uses_hardware_rt() { return; }
+        let plain = r.prepare_trace(0, false, 4, false);
+        let guided = r.prepare_trace(0, false, 4, true);
+        let again = r.prepare_trace(0, false, 4, false);
+        assert_eq!(plain.caps2, again.caps2);
+        assert_eq!(plain.caps2 ^ guided.caps2, SPEC2_PATH_GUIDING);
+        assert_eq!(SPEC2_PATH_GUIDING & (SPEC2_MIRRORS | SPEC2_GLOW_HAZE | SPEC2_GLOW_CROWD), 0);
+        assert_eq!(r.trace_params(&plain, 4, 4, 64, true, false).opts[1] & PATH_GUIDING, 0);
+        assert_ne!(r.trace_params(&guided, 4, 4, 64, true, false).opts[1] & PATH_GUIDING, 0);
     }
 
     #[test]
@@ -1401,7 +1614,7 @@ fn seed_floor(@builtin(global_invocation_id) g: vec3u) {
         let energy = |r: &mut Renderer| {
             r.frame = 0;
             r.trace_instant_neural(1, 4, 64, true);
-            let cells = r.read_f32(&r.grid, r.grid.size());
+            let cells = r.read_f32(&r.grid, CELL_BYTES);
             let mut sum = [0f64; 3];
             for cell in cells.chunks_exact(8) {
                 for i in 0..3 {
@@ -1504,15 +1717,47 @@ fn seed_floor(@builtin(global_invocation_id) g: vec3u) {
     #[test]
     fn photon_target_tracks_world_bounds_without_moving_prototypes() {
         let mut scene = crate::scene::preset("hero", "blue", 0.).unwrap().prepare();
-        let local = photon_bounds(&scene, false);
+        let local = scene_bounds(&scene, false);
         for x in [-500., 900.] {
             let root = &mut scene.nodes[0];
             root.lmin = [x - 3., -4., 0.];
             root.lmax = [x + 3., 4., 0.];
             root.lcount = 1;
             root.rcount = u32::MAX;
-            assert_eq!(photon_bounds(&scene, true), [x, 0., 0., 5.]);
-            assert_eq!(photon_bounds(&scene, false), local);
+            assert_eq!(scene_bounds(&scene, true), ([x, 0., 0., 5.], [3., 4., 0., 1.]));
+            assert_eq!(scene_bounds(&scene, false), local);
+        }
+    }
+
+    #[test]
+    fn catcher_shadow_culling_matches_full_traversal_and_drops_untrusted_bounds() {
+        let mut r = Renderer::new(96, 80).unwrap();
+        r.caustics_enabled = false;
+        let mut s = crate::scene::preset("hero", "blue", 0.).unwrap();
+        s.shadow_catcher = true;
+        let p = s.prepare();
+        for hardware in [false, true] {
+            r.hardware_rt = hardware;
+            r.set_scene(&s, &p);
+            let extent = r.base.extent;
+            assert_eq!(extent[3], 1.);
+            for dx in [0., 3.] {
+                s.camera.position.x += dx;
+                r.set_camera(&s);
+                assert_eq!(r.base.extent, extent);
+                r.trace(16, 6, true, 64);
+                let culled = r.finish(0).0;
+                r.base.extent = [0.; 4];
+                r.trace(16, 6, true, 64);
+                let reference = r.finish(0).0;
+                assert_eq!(culled, reference);
+                r.base.extent = extent;
+            }
+            r.set_placement_bounds(&p, 0);
+            assert_eq!(r.base.extent[3], 0.);
+            r.set_scene(&s, &p);
+            r.set_scene_bounds([5., 3., 9., 0.25]);
+            assert_eq!(r.base.extent[3], 0.);
         }
     }
 
@@ -1729,7 +1974,10 @@ fn seed_floor(@builtin(global_invocation_id) g: vec3u) {
         }));
         #[cfg(feature = "oidn")]
         paths.push(("adaptive", |r| {
-            r.trace_adaptive_variable(4, 4, 1, 64, 0., 0., 60_000, false, &|| false).unwrap();
+            r.trace_adaptive_variable(AdaptiveConfig {
+                min_samples: 4, max_samples: 4, relative_error: 0., absolute_error: 0.,
+                budget_ms: 60_000, fast_adaptive: false,
+            }, 1, 64, false, &|| false).unwrap();
         }));
         for (name, path) in paths {
             r.set_maps_layers(&[&[255u8; 4]], 1, 1);
@@ -2069,6 +2317,7 @@ pub struct Renderer {
     pub guide_samples: u32,
     adaptive_enabled: bool,
     adaptive_floor: u32,
+    scene_adaptive: crate::environment::AdaptiveSampling,
     last_adaptive: Option<(crate::environment::AdaptiveSampling, bool)>,
     pub budget_batch_samples: u32,
     shutter_guides: bool,
@@ -2257,9 +2506,15 @@ impl Renderer {
                     count: None,
                 }, storage(1, true), storage(2, false)],
             });
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("trace rt"), source: wgpu::ShaderSource::Wgsl(rt_source().into()) });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("trace rt"),
+                source: wgpu::ShaderSource::Wgsl(
+                    format!("{}\n{}", rt_source(), compact::RT_ENTRY_SOURCE).into(),
+                ),
+            });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("trace rt"), bind_group_layouts: &[Some(&trace_layout), Some(&layout)], immediate_size: 0 });
             Rt {
+                floor_cache: None,
                 layout, module, pl, trace: None, trace_specialized: std::collections::HashMap::new(), aniso_split: None, opaque_native: [None, None],
                 #[cfg(all(feature = "oidn", target_os = "macos"))]
                 guides_native: None,
@@ -2416,6 +2671,7 @@ impl Renderer {
             guide_samples: 64,
             adaptive_enabled: false,
             adaptive_floor: 0,
+            scene_adaptive: Default::default(),
             last_adaptive: None,
             budget_batch_samples: 4,
             shutter_guides: false,
@@ -2493,9 +2749,17 @@ impl Renderer {
     }
 
     pub(super) fn ensure_full_ebuf(&mut self) {
+        self.ensure_film_storage(0);
+    }
+
+    fn full_film_bytes(&self) -> u64 {
         // The tiles of a second look follow the film table. See refine.wgsl.
         let tile_list = u64::from(self.width.div_ceil(8) * self.height.div_ceil(8) + 1) * 16;
-        let needed = u64::from(self.width) * u64::from(self.height) * 32 + 4096 + tile_list;
+        u64::from(self.width) * u64::from(self.height) * 32 + 4096 + tile_list
+    }
+
+    fn ensure_film_storage(&mut self, extra: u64) {
+        let needed = self.full_film_bytes() + extra;
         if self.ebuf_full && self.ebuf.size() >= needed {
             return;
         }
@@ -2572,7 +2836,7 @@ impl Renderer {
     }
 
     fn ensure_photon_grid(&mut self) {
-        let needed = if self.photon_replay.is_some() { photon_replay::BYTES } else { GRID_CELLS * 32 };
+        let needed = if self.photon_replay.is_some() { photon_replay::BYTES } else { PHOTON_GRID_BYTES };
         if self.grid.size() < needed {
             let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
             self.grid = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -2583,6 +2847,33 @@ impl Renderer {
             });
             self.trace_group = None;
         }
+    }
+
+    // Run after the last photon write. Rebuilding from this trace's map
+    // also covers moving lights, photon replay, and a newly allocated film.
+    fn cache_floor(&mut self) {
+        let rt = self.rt.as_mut().unwrap();
+        let pipe = rt.floor_cache.get_or_insert_with(|| {
+            self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("floor lookup"), layout: None, module: &rt.module,
+                entry_point: Some("cache_floor"), compilation_options: Default::default(), cache: None,
+            })
+        });
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("floor lookup"), layout: &pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 10, resource: self.ebuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12, resource: self.grid.as_entire_binding() },
+            ],
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&named_pass("floor lookup"));
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(128, 128, 3);
+        }
+        self.queue.submit([enc.finish()]);
     }
 
     fn ensure_guide_grid(&mut self) {
@@ -2976,7 +3267,7 @@ impl Renderer {
         self.total_tris = prepared.tris.len();
         self.light_count = prepared.lights.len() as u32;
         self.update_env_texture(prepared);
-        self.bounds = photon_bounds(prepared, prepared.instancing.is_some());
+        (self.bounds, self.base.extent) = scene_bounds(prepared, prepared.instancing.is_some());
         self.adaptive_floor = 0;
         self.set_camera(scene);
     }
@@ -3174,7 +3465,7 @@ impl Renderer {
             }
             let t_after_env = Instant::now();
             self.uploaded_world_generation = Some(world_generation);
-            self.bounds = photon_bounds(prepared, top_nodes > 0);
+            self.set_placement_bounds(prepared, top_nodes);
             self.adaptive_floor = 0;
             self.set_camera(scene);
             self.mirrors.update(&prepared.materials, geometries, placements);
@@ -3401,7 +3692,7 @@ impl Renderer {
                 self.queue.write_buffer(&self.scene_buffers[3], 0, bytemuck::cast_slice(dynamic_prefix));
                 self.light_count = prepared.lights.len() as u32;
             }
-            self.bounds = photon_bounds(prepared, top_nodes > 0);
+            self.set_placement_bounds(prepared, top_nodes);
             self.adaptive_floor = 0;
             self.set_camera(scene);
             if let Some(m) = light_motion {
@@ -3448,7 +3739,7 @@ impl Renderer {
         let need_upload = geometry_changed || self.scene_buffers.is_empty();
         if need_upload {
             self.upload_scene_buffers(scene, prepared);
-            self.bounds = photon_bounds(prepared, top_nodes > 0);
+            self.set_placement_bounds(prepared, top_nodes);
             self.base.bounds = self.bounds;
         } else {
             self.invalidate_resampling();
@@ -3462,7 +3753,7 @@ impl Renderer {
             self.queue.write_buffer(&self.scene_buffers[3], 0, bytemuck::cast_slice(&prepared.sdata));
             self.light_count = prepared.lights.len() as u32;
             self.update_env_texture(prepared);
-            self.bounds = photon_bounds(prepared, top_nodes > 0);
+            self.set_placement_bounds(prepared, top_nodes);
             self.adaptive_floor = 0;
             self.set_camera(scene);
         }
@@ -3513,7 +3804,7 @@ impl Renderer {
             self.queue.write_buffer(&self.scene_buffers[3], (start * 16) as u64,
                 bytemuck::cast_slice(&prepared.sdata[start..end]));
         }
-        self.bounds = photon_bounds(prepared, instances.top_nodes > 0);
+        self.set_placement_bounds(prepared, instances.top_nodes);
         self.set_camera(scene);
         self.observe_placements(&instances.placements, boxes, &prepared.sdata[start..end], moving, &[]);
         self.apply_placements(scene, prepared, &instances.geometries, &instances.placements, false);
@@ -3533,6 +3824,7 @@ impl Renderer {
             &mut self.coverage_layers,
         );
         self.scene_caps2 = compute_scene_caps2(scene, prepared);
+        self.scene_adaptive = scene.world.adaptive;
         self.aniso_tri_fraction = compute_aniso_tri_fraction(&prepared.materials, counts, self.total_tris);
         // Caustics only where something can focus light: glass or polished metal.
         self.caustics = prepared.materials.iter().any(crate::scene::GpuMaterial::can_cast_caustics);
@@ -3782,6 +4074,7 @@ impl Renderer {
             bounds: self.bounds,
             iris: [0.,0.,0.,1.],
             ambient:[0.;4],
+            extent: self.base.extent,
         };
         self.exposure = scene.exposure;
         // Product scenes show their backdrop; the app's layers leave the void transparent.
@@ -4165,7 +4458,15 @@ impl Renderer {
     /// The path tracer's mask. It also notes what later passes of the same
     /// frame need. See glow.rs.
     fn trace_mask(&self, photons: bool, mode_opt: u32) -> Option<u32> {
-        let mask = self.specialized_cap_mask(photons)?;
+        // Both fixed and adaptive Final passes use solid_coverage for direct
+        // shadows when the photon map supplies transmitted light. Compile out
+        // the multi-hit walk only while their params actually enable the map.
+        let mask = final_shadow_mask(
+            self.specialized_cap_mask(photons)?,
+            self.scene_caps2,
+            mode_opt,
+            photons && !self.caustic_watch.muted(),
+        );
         #[cfg(all(target_os = "macos", feature = "metalfx"))]
         return Some(self.guide_cap_mask(mask, mode_opt));
         #[cfg(not(all(target_os = "macos", feature = "metalfx")))]
@@ -4278,7 +4579,7 @@ impl Renderer {
     fn can_trace_opaque_native(&self) -> bool {
         self.uses_hardware_rt()
             && self.effective_scene_caps() == CAP_VALID
-            && self.scene_caps2 == 0
+            && (self.scene_caps2 & !SPEC2_TRANSFORMED_INSTANCES) == 0
             && !self.samples_glow_inline(3)
             && self.light_count <= 8
     }
@@ -4638,7 +4939,7 @@ impl Renderer {
                         ("opaque_native", 1.0),
                         ("trace_mode", 3.0),
                         ("cap_mask", f64::from(mask)),
-                        ("cap_mask2", f64::from(caps2)),
+                        ("cap_mask2", f64::from(caps2 | SPEC2_TRANSFORMED_INSTANCES)),
                     ],
                     ..Default::default()
                 },
@@ -4851,6 +5152,24 @@ impl Renderer {
     pub fn trace(&mut self, spp: u32, bounces: u32, reset: bool, clamp: u32) -> f64 {
         self.trace_interruptible(spp,bounces,reset,clamp,&||false)
     }
+    /// Submit a full-quality still and prepare its resolve and denoiser before
+    /// waiting. The trace, guide samples and filter executions are unchanged.
+    #[cfg(feature = "oidn")]
+    pub fn trace_for_denoising(
+        &mut self, spp: u32, bounces: u32, reset: bool, clamp: u32,
+        denoiser: &crate::oidn::Denoiser,
+    ) -> f64 {
+        let start = Instant::now();
+        self.trace_impl(spp, bounces, reset, clamp, 0, 0, &|| false, false, None);
+        self.ensure_post();
+        self.ensure_aovs(self.uses_hardware_rt());
+        denoiser.prepare_final(self.width, self.height);
+        self.wait();
+        self.timings.trace_deferred = false;
+        self.timings.trace_ms = start.elapsed().as_secs_f64() * 1000.;
+        self.timings.trace_ms
+    }
+
     /// Refine may yield to new input between the existing four-sample GPU
     /// submissions. Uninterrupted sampling order and Final output are identical.
     pub fn trace_interruptible(&mut self,spp:u32,bounces:u32,reset:bool,clamp:u32,cancelled:&dyn Fn()->bool)->f64 {
@@ -4924,7 +5243,7 @@ impl Renderer {
         self.refresh_shadow_masks();
         let start = Instant::now();
         self.drop_stale_photon_map(bounces);
-        let kernel = self.prepare_trace(mode_opt, photons, bounces);
+        let kernel = self.prepare_trace(mode_opt, photons, bounces, false);
         self.frame = self.frame.wrapping_add(1);
         let mut p = self.trace_params(&kernel, spp, bounces, clamp, true, mapped);
         let project_emitters = self.prepare_motion_emitters(mode_opt, kernel.uses_reservoirs());
@@ -4982,7 +5301,7 @@ impl Renderer {
     }
 
     /// Choose how to trace the current scene and compile what that needs.
-    fn prepare_trace(&mut self, mode_opt: u32, photons: bool, bounces: u32) -> TraceKernel {
+    fn prepare_trace(&mut self, mode_opt: u32, photons: bool, bounces: u32, path_guiding: bool) -> TraceKernel {
         let use_rt = self.uses_hardware_rt();
         if mode_opt == 2 && use_rt {
             self.prepare_glow();
@@ -5027,7 +5346,7 @@ impl Renderer {
             aniso_split: (!di && !gi && !opaque_native && use_rt)
                 .then(|| self.use_aniso_split(mask))
                 .flatten(),
-            caps2: self.effective_scene_caps2(mode_opt),
+            caps2: self.effective_scene_caps2(mode_opt) | if path_guiding { SPEC2_PATH_GUIDING } else { 0 },
             di,
             gi,
             glow_add: None,
@@ -5055,6 +5374,9 @@ impl Renderer {
         p.ambient[3] = 0.;
         p.counts = [self.light_count, bounces, u32::from(reset), clamp];
         p.opts = [kernel.mode_opt, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
+        if kernel.caps2 & SPEC2_PATH_GUIDING != 0 {
+            p.opts[1] |= PATH_GUIDING;
+        }
         if kernel.native_guides {
             p.opts[1] |= NATIVE_GUIDES;
         }
@@ -5155,9 +5477,21 @@ impl Renderer {
     }
 
     fn trace_impl(&mut self, spp:u32, bounces:u32, reset:bool, clamp:u32, min_samples:u32, budget_ms:u64, cancelled:&dyn Fn()->bool, wait:bool, progress:Option<&dyn Fn(u32,u32)->bool>)->f64 {
+        self.trace_batches(spp, bounces, reset, clamp, min_samples, budget_ms, cancelled, wait, progress, false)
+    }
+
+    // Instant product stills use the same four-sample sequence as Final.
+    // Only the active pixel list changes. Keep this policy local to the
+    // call so the next frame retains its authored adaptive configuration.
+    fn trace_batches(
+        &mut self, spp: u32, bounces: u32, reset: bool, clamp: u32, min_samples: u32,
+        budget_ms: u64, cancelled: &dyn Fn() -> bool, wait: bool,
+        progress: Option<&dyn Fn(u32, u32) -> bool>, instant_detail: bool,
+    ) -> f64 {
         // Before the configured floor every pixel is active. Skip building
         // a full-screen index list and probing the GPU for convergence.
-        let min_samples = min_samples.max(self.adaptive_floor);
+        let adaptive = self.adaptive_enabled || instant_detail;
+        let min_samples = if instant_detail { min_samples.max(8) } else { min_samples.max(self.adaptive_floor) };
         let film_reset = std::mem::take(&mut self.film_reset);
         let reset = reset || film_reset;
         self.refine_noted = None;
@@ -5189,7 +5523,17 @@ impl Renderer {
             enc.clear_buffer(&self.grid, 0, Some(GUIDE_GRID_BYTES));
             self.queue.submit([enc.finish()]);
         }
-        let kernel = self.prepare_trace(mode_opt, photons, bounces);
+        // Spatially reorder the final floor data once per trace. Keep the
+        // film, filter and adaptive tiles intact ahead of the scratch range.
+        let cache_floor = use_rt && mapped && mode_opt == 0 && self.precompute_caustics
+            && reset && spp >= 16 && self.has_shadow_catcher()
+            && u64::from(w) * u64::from(h) >= 256 * 256
+            && self.full_film_bytes() + FLOOR_CACHE_BYTES
+                <= u64::from(self.device.limits().max_storage_buffer_binding_size);
+        if cache_floor {
+            self.ensure_film_storage(FLOOR_CACHE_BYTES);
+        }
+        let kernel = self.prepare_trace(mode_opt, photons, bounces, path_guiding);
         let use_reservoirs = kernel.uses_reservoirs();
         let clear_air = self.effective_scene_caps() & CAP_VOLUMES == 0;
         let photon_mask = if mode_opt == 2 { kernel.mask } else { None };
@@ -5261,23 +5605,29 @@ impl Renderer {
                 self.photons_emitted += photon_count as f32;
             }
 
+            if cache_floor && first {
+                self.cache_floor();
+            }
             // Build 1..=batch_chunk steps in this submission.
             // Stop the chunk right after the very first step when adaptive edge
             // classification is needed, so edges are classified before compacting.
-            let max_steps = if first && mode_opt == 0 && self.adaptive_enabled && reset {
+            let max_steps = if first && mode_opt == 0 && adaptive && reset {
                 1
             } else {
                 batch_chunk
             };
-            let mut steps: Vec<bool> = Vec::with_capacity(max_steps);
+            let mut steps: Vec<(bool, bool)> = Vec::with_capacity(max_steps);
             let mut chunk_samples = 0u32;
             for slot in 0..max_steps {
                 if left == 0 { break; }
                 let n = left.min(if budget_ms > 0 { self.budget_batch_samples.clamp(1, 4) } else { 4 });
                 self.frame = self.frame.wrapping_add(1);
                 let mut p = self.trace_params(&kernel, n, bounces, clamp, reset && first && slot == 0, mapped);
+                if cache_floor { p.caustic[3] = -128.; }
                 p.ambient[3] = match mode_opt {
-                    0 => self.sampling_policy.packed() as f32,
+                    // SamplingPolicy occupies bits 0..22. Bit 23 still fits
+                    // exactly in f32 and only the compact pass reads it.
+                    0 => (self.sampling_policy.packed() | (u32::from(instant_detail) << 23)) as f32,
                     // In neural exposures this lane carries the prior jitter weight.
                     2 if reset => (spp - left) as f32,
                     // In multi-step & continuation Native traces, carry completed step count for running-mean accumulation.
@@ -5298,19 +5648,17 @@ impl Renderer {
                 if project_emitters {
                     p.opts[1] |= EMITTER_BOUNDS;
                 }
-                if path_guiding {
-                    p.opts[1] |= PATH_GUIDING;
-                }
                 let off = slot * PARAMS_STRIDE as usize;
                 staged[off..off + params_size as usize].copy_from_slice(bytemuck::bytes_of(&p));
                 let cur_samples = if reset && first && slot == 0 { 0 } else { self.samples + chunk_samples };
-                let use_compact = mode_opt == 0 && self.adaptive_enabled && !(reset && first && slot == 0) && cur_samples >= min_samples.max(4);
-                steps.push(use_compact);
+                let use_compact = mode_opt == 0 && adaptive && !(reset && first && slot == 0) && cur_samples >= min_samples.max(4);
+                let rebuild = !instant_detail || compact::refresh_product_list(cur_samples, min_samples);
+                steps.push((use_compact, rebuild));
                 chunk_samples += n;
                 left -= n;
                 // Stop chunk at multiples of 32 for optional early-exit check.
                 let after = cur_samples + n;
-                if self.adaptive_enabled && after >= min_samples && after % 32 == 0 {
+                if adaptive && after >= min_samples && after % 32 == 0 {
                     break;
                 }
             }
@@ -5328,7 +5676,7 @@ impl Renderer {
                 )
             });
             let mut enc = self.device.create_command_encoder(&Default::default());
-            for (slot, &use_compact) in steps.iter().enumerate() {
+            for (slot, &(use_compact, rebuild)) in steps.iter().enumerate() {
                 if steps.len() > 1 {
                     enc.copy_buffer_to_buffer(&self.params_staging, slot as u64 * PARAMS_STRIDE, &self.params, 0, params_size);
                 }
@@ -5336,7 +5684,7 @@ impl Renderer {
                     self.emitters.encode(&mut enc, &group, &self.accum);
                 }
                 if use_compact {
-                    self.encode_compact_step(&mut enc, &group, true, kernel.mask, kernel.caps2, false);
+                    self.encode_compact_step(&mut enc, &group, rebuild, kernel.mask, kernel.caps2, false);
                 } else {
                     self.encode_trace(&mut enc, &kernel, &group, reservoirs.as_ref(), None);
                 }
@@ -5358,11 +5706,11 @@ impl Renderer {
             }
             self.last_trace_mode = mode_opt;
             self.samples += chunk_samples;
-            if mode_opt == 0 && self.adaptive_enabled && reset && first {
+            if mode_opt == 0 && adaptive && reset && first {
                 self.classify_edges();
             }
             first = false;
-            if mode_opt == 0 && self.adaptive_enabled && self.samples >= min_samples && self.samples % 32 == 0 && left > 0 {
+            if !instant_detail && mode_opt == 0 && adaptive && self.samples >= min_samples && self.samples % 32 == 0 && left > 0 {
                 let probe=Instant::now();let maximum=self.max_sample_count();
                 self.timings.convergence_check_ms+=probe.elapsed().as_secs_f64()*1000.;
                 if maximum <= self.samples-4 {break;}
@@ -5403,7 +5751,7 @@ impl Renderer {
         self.guide_samples = samples.clamp(1, 64);
         self.ensure_aovs(self.uses_hardware_rt());
         self.ensure_aov_buffer();
-        self.encode_guides(enc, None);
+        self.encode_guides(enc, None, false);
         self.guide_samples = prev;
     }
 
@@ -5413,19 +5761,18 @@ impl Renderer {
     /// close-up detail (knurling, metallic bevels, grilles, sharp shadows) climbs
     /// to `max_samples` at 100% SIMD occupancy within `trace_budget_ms`.
     #[cfg(all(feature = "oidn", target_os = "macos"))]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn trace_adaptive_variable(
         &mut self,
-        min_samples: u32,
-        max_samples: u32,
+        config: AdaptiveConfig,
         bounces: u32,
         clamp: u32,
-        relative_error: f32,
-        absolute_error: f32,
-        trace_budget_ms: u64,
-        fast_adaptive: bool,
+        instant_detail: bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(f64, u32, f64, u32), String> {
+        let AdaptiveConfig {
+            min_samples, max_samples, relative_error, absolute_error,
+            budget_ms: trace_budget_ms, fast_adaptive,
+        } = config;
         let start = Instant::now();
         let (w, h) = (self.width, self.height);
         let total_pixels = (u64::from(w) * u64::from(h)).max(1);
@@ -5458,7 +5805,7 @@ impl Renderer {
         }
         self.ensure_full_ebuf();
 
-        let opaque_native = self.can_trace_opaque_native();
+        let opaque_native = !instant_detail && self.can_trace_opaque_native();
         let specialize_mask = self.trace_mask(photons, 0);
         if cancelled() {
             return Err(crate::SUPERSEDED.into());
@@ -5493,6 +5840,8 @@ impl Renderer {
             if let Some((settings, explicit_floor)) = prev_adaptive {
                 this.set_adaptive_sampling_with_floor(settings, explicit_floor);
             } else {
+                this.set_adaptive_sampling_with_floor(this.scene_adaptive, false);
+                this.last_adaptive = None;
                 this.adaptive_enabled = prev_enabled;
                 this.adaptive_floor = prev_floor;
             }
@@ -5535,7 +5884,7 @@ impl Renderer {
         let make_params = |this: &Self, frame: u32, n: u32, reset_flag: u32| {
             let mut p = this.base;
             p.dims = [w, h, frame, n];
-            p.ambient[3] = this.sampling_policy.packed() as f32;
+            p.ambient[3] = (this.sampling_policy.packed() | (u32::from(instant_detail) << 23)) as f32;
             p.counts = [this.light_count, bounces, reset_flag, clamp];
             p.opts = [
                 0,
@@ -5605,18 +5954,26 @@ impl Renderer {
             if trace_budget_ms > 0 && elapsed_ms >= trace_budget_ms as f64 {
                 break;
             }
-            // Compact unconverged pixels and read back the 4-byte active count.
-            let p_compact = make_params(self, self.frame, 4, 0);
-            self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p_compact));
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            self.encode_compact_prepare(&mut enc, true);
-            self.queue.submit([enc.finish()]);
-            let active = match self.read_compact_active_count() {
-                Ok(n) => n,
-                Err(e) => {
-                    restore(self);
-                    return Err(e);
+            // Without an error threshold the base pass list remains valid
+            // for every batch. Reuse it without a GPU-to-CPU synchronization.
+            // The product policy cannot drop any pixel before 16 samples.
+            // Keep the same batch sizes and check cancellation each time.
+            let can_stop = !instant_detail || samples_done >= 16;
+            let active = if adaptive_stop_enabled && can_stop {
+                let p_compact = make_params(self, self.frame, 4, 0);
+                self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p_compact));
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                self.encode_compact_prepare(&mut enc, true);
+                self.queue.submit([enc.finish()]);
+                match self.read_compact_active_count() {
+                    Ok(n) => n,
+                    Err(e) => {
+                        restore(self);
+                        return Err(e);
+                    }
                 }
+            } else {
+                total_pixels as u32
             };
             last_active = active;
             if active == 0 {
@@ -5727,15 +6084,24 @@ impl Renderer {
     pub fn prepare_frame(&mut self, passes: u32,
         denoise: Option<&dyn Fn(&mut [f32], &mut [f32], &[f32], &[f32]) -> Result<(), String>>,
     ) -> Result<f64, String> {
+        self.prepare_output(passes, denoise, false).map(|(_, ms)| ms)
+    }
+
+    // Image callers can read the packed result in the same submission as
+    // composition. Keep error propagation identical to texture output.
+    fn prepare_output(&mut self, passes: u32,
+        denoise: Option<&dyn Fn(&mut [f32], &mut [f32], &[f32], &[f32]) -> Result<(), String>>,
+        readback: bool,
+    ) -> Result<(Vec<u8>, f64), String> {
         let failure = std::cell::RefCell::new(None);
         let filter = |color: &mut [f32], shade: &mut [f32], albedo: &[f32], normal: &[f32]| {
             let result = denoise.unwrap()(color, shade, albedo, normal);
             if let Err(error) = &result { *failure.borrow_mut() = Some(error.clone()); }
             result
         };
-        let ms = self.post(passes, false, denoise.map(|_| &filter as &dyn Fn(&mut [f32], &mut [f32], &[f32], &[f32]) -> Result<(), String>), None).1;
+        let output = self.post(passes, readback, denoise.map(|_| &filter as &dyn Fn(&mut [f32], &mut [f32], &[f32], &[f32]) -> Result<(), String>), None);
         if let Some(error) = failure.into_inner() { return Err(error); }
-        Ok(ms)
+        Ok(output)
     }
 
     /// Present a previously prepared image into the host's shared-device target.
@@ -5870,6 +6236,10 @@ impl Renderer {
     }
 
     fn read_f32(&self, buffer: &wgpu::Buffer, bytes: u64) -> Vec<f32> {
+        self.with_readback(buffer, bytes, |data: &[f32]| data.to_vec())
+    }
+
+    fn with_readback<V: bytemuck::Pod, T>(&self, buffer: &wgpu::Buffer, bytes: u64, read: impl FnOnce(&[V]) -> T) -> T {
         let mut slot = self.f32_readback.borrow_mut();
         let need_new = slot.as_ref().is_none_or(|(cap, _)| *cap < bytes);
         if need_new {
@@ -5888,7 +6258,7 @@ impl Renderer {
         let slice = rb.slice(..bytes);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         self.wait();
-        let out = bytemuck::cast_slice(&slice.get_mapped_range().expect("mapped readback")).to_vec();
+        let out = read(bytemuck::cast_slice(&slice.get_mapped_range().expect("mapped readback")));
         rb.unmap();
         out
     }
@@ -5899,7 +6269,7 @@ impl Renderer {
         self.post(passes, false, None, None).1
     }
 
-    fn encode_guides(&self, enc:&mut wgpu::CommandEncoder, shutter:Option<u32>) {
+    fn encode_guides(&self, enc:&mut wgpu::CommandEncoder, shutter:Option<u32>, adaptive_guides:bool) {
         let use_rt = self.uses_hardware_rt();
         let (w,h)=(self.width,self.height);let groups=(w.div_ceil(8),h.div_ceil(8));
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -5910,6 +6280,7 @@ impl Renderer {
         let mut p = self.base;
         p.dims = [w, h, 0, 1];
         p.caustic[3] = -(self.guide_samples.clamp(1, 64) as f32);
+        p.ambient[3] = if adaptive_guides { 1. } else { 0. };
         p.opts = [0, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
         p.counts = [self.light_count, 6, if shutter.is_some() {2} else {1}, 64];
         p.dims[2]=shutter.unwrap_or(0);
@@ -5940,18 +6311,32 @@ impl Renderer {
         self.ensure_aovs(self.uses_hardware_rt());
         self.ensure_aov_buffer();
         let mut enc=self.device.create_command_encoder(&Default::default());
-        self.encode_guides(&mut enc,Some(index));self.queue.submit([enc.finish()]);self.wait();self.shutter_guides=true;
+        self.encode_guides(&mut enc,Some(index),false);self.queue.submit([enc.finish()]);self.wait();self.shutter_guides=true;
     }
 
     #[allow(clippy::type_complexity)]
     fn post(&mut self, passes: u32, readback: bool, denoise: Option<&dyn Fn(&mut [f32], &mut [f32], &[f32], &[f32]) -> Result<(), String>>, present: Option<PresentTarget<'_>>) -> (Vec<u8>, f64) {
+        self.post_with_filter(passes, readback, denoise, present, None)
+            .expect("only GPU filters can fail here")
+    }
+
+    // Both paths use the same film, guide generation, composition and output.
+    // A failing GPU filter stops before publication so the caller can retry
+    // from the untouched accumulation with the host-backed denoiser.
+    #[allow(clippy::type_complexity)]
+    fn post_with_filter(
+        &mut self, passes: u32, readback: bool,
+        denoise: Option<&dyn Fn(&mut [f32], &mut [f32], &[f32], &[f32]) -> Result<(), String>>,
+        present: Option<PresentTarget<'_>>,
+        gpu_filter: Option<&dyn Fn(&Self, &mut wgpu::CommandEncoder, &mut PipelineTimings) -> Result<(), String>>,
+    ) -> Result<(Vec<u8>, f64), String> {
         let start = Instant::now();
         self.ensure_post();
         self.ensure_post_buffers();
         if readback {
             self.ensure_readback_buffer();
         }
-        if denoise.is_some() && !self.shutter_guides {
+        if (denoise.is_some() || gpu_filter.is_some()) && !self.shutter_guides {
             self.ensure_aovs(self.uses_hardware_rt());
             self.ensure_aov_buffer();
         }
@@ -5980,46 +6365,57 @@ impl Renderer {
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(groups.0, groups.1, 1);
         };
+        let mut filtered_catcher = false;
         // resolve → display[0]; à-trous ping-pongs; compose; pack.
         run(&mut enc, &self.post.as_ref().unwrap().resolve, 1, 0, 1, &mut slot);
-        if let Some(denoise) = denoise {
+        if let Some(filter) = gpu_filter {
+            filter(self, &mut enc, &mut timings)?;
+            filtered_catcher = self.has_shadow_catcher();
+        } else if let Some(denoise) = denoise {
             let guide_start=Instant::now();
             // Guides, then read back, denoise on the CPU and upload the result.
-            if !self.shutter_guides {self.encode_guides(&mut enc,None);}
+            if !self.shutter_guides {self.encode_guides(&mut enc,None,false);}
             self.queue.submit([std::mem::replace(&mut enc, self.device.create_command_encoder(&Default::default())).finish()]);
             if std::env::var_os("STUDIO_TIMINGS").is_some() {self.wait();}
             timings.guides_ms=guide_start.elapsed().as_secs_f64()*1000.;
             let read_start=Instant::now();
             let pixels = (w * h) as usize;
-            let mut color = self.read_f32(&self.display[0], pixels as u64 * 16);
-            let aov = self.read_f32(&self.aov, pixels as u64 * 32);
-            let (mut albedo, mut normal) = (vec![0f32; pixels * 4], vec![0f32; pixels * 4]);
-            let mut shade = vec![0f32; pixels * 4];
-            let row_width=w as usize;
-            let catcher_albedo=self.base.env_horizon[3];
-            let opaque_backdrop=self.base.backdrop[3]>0.;
-            crate::parallel::rows(&mut albedo,row_width*4,|y,row| {
-                for (x,pixel) in row.chunks_exact_mut(4).enumerate() {
-                    let i=y*row_width+x;
-                    for c in 0..3 { pixel[c]=aov[i*8+c]*aov[i*8+3]; }
-                    // The catcher is a diffuse receiver, rather than black
-                    // artwork: keep its albedo guide through caustic denoising.
-                    if opaque_backdrop && aov[i*8+3]==0. && aov[i*8+5]>0.9 {pixel[..3].fill(catcher_albedo);}
-                }
-            });
-            crate::parallel::rows(&mut normal,row_width*4,|y,row| {
-                for (x,pixel) in row.chunks_exact_mut(4).enumerate() {
-                    let i=y*row_width+x;pixel.copy_from_slice(&aov[i*8+4..i*8+8]);
-                }
-            });
-            crate::parallel::rows(&mut shade,row_width*4,|y,row| {
-                for (x,pixel) in row.chunks_exact_mut(4).enumerate() {pixel[..3].fill(color[(y*row_width+x)*4+3]);}
-            });
+            let row_width = w as usize;
+            let catcher_albedo = self.base.env_horizon[3];
             let has_catcher = self.has_shadow_catcher();
-            let aov_mask = has_catcher.then(|| {
-                aov.chunks_exact(8).map(|p| p[3] > 0. || p[5] > 0.).collect::<Vec<bool>>()
+            // Map the larger image first so the subsequent color read reuses
+            // the allocation. Split both guides directly from the mapping,
+            // avoiding an intermediate 32 bytes per pixel on the host.
+            let (albedo, normal, aov_mask) = self.with_readback(&self.aov, pixels as u64 * 32, |aov: &[f32]| {
+                let mut albedo = vec![0f32; pixels * 4];
+                let mut normal = vec![0f32; pixels * 4];
+                crate::parallel::rows(&mut albedo, row_width * 4, |y, row| {
+                    for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                        let i = (y * row_width + x) * 8;
+                        for c in 0..3 { pixel[c] = aov[i+c] * aov[i+3]; }
+                        if has_catcher && aov[i+3] == 0. && aov[i+5] > 0.9 {
+                            pixel[..3].fill(catcher_albedo);
+                        }
+                    }
+                });
+                crate::parallel::rows(&mut normal, row_width * 4, |y, row| {
+                    for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                        let i = (y * row_width + x) * 8;
+                        pixel.copy_from_slice(&aov[i+4..i+8]);
+                    }
+                });
+                let mask = has_catcher.then(|| {
+                    aov.chunks_exact(8).map(|p| p[3] > 0. || p[5] > 0.).collect::<Vec<bool>>()
+                });
+                (albedo, normal, mask)
             });
-            drop(aov);
+            let mut color = self.read_f32(&self.display[0], pixels as u64 * 16);
+            let mut shade = vec![0f32; pixels * 4];
+            crate::parallel::rows(&mut shade, row_width * 4, |y, row| {
+                for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                    pixel[..3].fill(color[(y * row_width + x) * 4 + 3]);
+                }
+            });
             timings.guide_readback_ms=read_start.elapsed().as_secs_f64()*1000.;
             let denoise_start=Instant::now();
             if let Err(e) = denoise(&mut color, &mut shade, &albedo, &normal) {
@@ -6028,6 +6424,7 @@ impl Renderer {
                 // Empty sky has exact unit catcher shading. Only a receiver's
                 // alpha is replaced by the filtered shade; RGB stays untouched.
                 if let Some(mask) = &aov_mask {
+                    filtered_catcher = true;
                     crate::parallel::rows(&mut color,row_width*4,|y,row| {
                         for (x,pixel) in row.chunks_exact_mut(4).enumerate() {
                             let i=y*row_width+x;
@@ -6048,7 +6445,7 @@ impl Renderer {
             run(&mut enc, &self.post.as_ref().unwrap().atrous, cur, 1 - cur, 1 << i, &mut slot);
             cur = 1 - cur;
         }
-        run(&mut enc, &self.post.as_ref().unwrap().compose, cur, 1 - cur, 1, &mut slot);
+        run(&mut enc, &self.post.as_ref().unwrap().compose, cur, 1 - cur, u32::from(filtered_catcher), &mut slot);
         cur = 1 - cur;
         if live_dof {
             run(&mut enc, &self.post.as_ref().unwrap().dof, cur, 1 - cur, 1, &mut slot);
@@ -6087,7 +6484,7 @@ impl Renderer {
             self.advance_history();
             timings.post_ms=start.elapsed().as_secs_f64()*1000.;
             self.timings=timings;
-            return (Vec::new(), timings.post_ms);
+            return Ok((Vec::new(), timings.post_ms));
         }
         run(&mut enc, &self.post.as_ref().unwrap().pack, cur, 1 - cur, 1, &mut slot);
         if !readback {
@@ -6097,7 +6494,7 @@ impl Renderer {
             self.advance_history();
             timings.post_ms=start.elapsed().as_secs_f64()*1000.;
             self.timings=timings;
-            return (Vec::new(), timings.post_ms);
+            return Ok((Vec::new(), timings.post_ms));
         }
         let readback_bytes = (w * h * 4) as u64;
         enc.copy_buffer_to_buffer(&self.packed, 0, &self.readback, 0, readback_bytes);
@@ -6112,7 +6509,7 @@ impl Renderer {
         self.advance_history();
         timings.post_ms=gpu_ms;
         self.timings=timings;
-        (pixels, gpu_ms)
+        Ok((pixels, gpu_ms))
     }
 
     /// Repack a different layer from the same finished trace (no tracing/denoising).
@@ -6142,7 +6539,21 @@ impl Renderer {
             self.photons_emitted = 0.;
         }
     }
-    pub fn set_scene_bounds(&mut self,bounds:[f32;4]){if self.bounds!=bounds {self.photons_emitted=0.;}self.bounds=bounds;self.base.bounds=bounds;}
+    pub fn set_scene_bounds(&mut self, bounds: [f32; 4]) {
+        if self.bounds != bounds {
+            self.photons_emitted = 0.;
+            // A host override is a photon target, not a geometry guarantee.
+            self.base.extent = [0.; 4];
+        }
+        self.bounds = bounds;
+        self.base.bounds = bounds;
+    }
+
+    fn set_placement_bounds(&mut self, prepared: &Prepared, top_nodes: usize) {
+        let (bounds, extent) = scene_bounds(prepared, top_nodes > 0);
+        self.bounds = bounds;
+        self.base.extent = if top_nodes > 0 { extent } else { [0.; 4] };
+    }
     pub fn set_precomputed_caustics(&mut self, enabled:bool) {if self.precompute_caustics!=enabled {self.discard_replay();self.photons_emitted=0.;}self.precompute_caustics=enabled;}
     pub fn set_projection(&mut self, orthographic: bool) {
         // The low bit shares this word with the encoded near plane.
@@ -6461,6 +6872,7 @@ fn probe_main() {{
 pub fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()> {
     let file = std::io::BufWriter::new(std::fs::File::create(path)?);
     let mut enc = png::Encoder::new(file, w, h);
+    enc.set_compression(png::Compression::Fast);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);

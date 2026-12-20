@@ -452,3 +452,83 @@ fn visible_environment_has_a_denoising_guide_but_the_void_does_not() {
         });
     }
 }
+
+#[test]
+fn denoised_catcher_rejects_silhouette_speckle_without_softening_the_object() {
+    let mut scene = glass_detail();
+    scene.objects.truncate(1);
+    scene.objects[0].mesh = mesh::sphere(v3(0., 0.75, 0.), 0.75, 24, 48);
+    scene.objects[0].material = 1;
+    scene.world = World::default();
+    scene.environment = (Vec3::splat(0.5), Vec3::splat(0.5));
+    scene.shadow_catcher = true;
+    scene.backdrop = Vec3::splat(0.8);
+    scene.camera = Camera::lens(v3(0., 3., 5.), v3(0., 0.75, 0.), 50., 0.);
+    let (w, h) = (128usize, 96usize);
+    let mut r = Renderer::new(w as u32, h as u32).expect("GPU");
+    r.set_scene(&scene, &scene.prepare());
+    r.trace(16, 4, true, 64);
+
+    // Feed a known residual to the real compositor. This isolates the matte
+    // reconstruction from changes to the OIDN model and GPU noise sequence.
+    let beauty = r.linear_beauty();
+    let coverage = |i: usize| beauty[4 * i + 3];
+    let mut edge = Vec::new();
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let i = y * w + x;
+            if coverage(i) == 0.
+                && [i - 1, i + 1, i - w, i + w]
+                    .into_iter()
+                    .any(|j| coverage(j) > 0.)
+            {
+                edge.push(i);
+            }
+        }
+    }
+    assert!(edge.len() > 80);
+    let mut render = |amplitude: f32| {
+        r.finish_with_layers(&|_, shade, _, _| {
+            shade.fill(0.65);
+            for &i in &edge {
+                let sign = if (i % w + i / w) % 2 == 0 { 1. } else { -1. };
+                shade[4 * i..4 * i + 3].fill(0.65 + sign * amplitude);
+            }
+            Ok(())
+        })
+        .0
+    };
+    let clean = render(0.);
+    let noisy = render(0.09);
+    let sharp = render(0.35);
+    let error = |frame: &[u8]| {
+        edge.iter()
+            .map(|&i| clean[4 * i].abs_diff(frame[4 * i]) as usize)
+            .sum::<usize>()
+    };
+    assert!(
+        error(&noisy) < edge.len() * 6,
+        "contact band absolute error {} on {} pixels",
+        error(&noisy),
+        edge.len()
+    );
+    assert!(error(&sharp) > edge.len() * 50, "strong contrast was lost");
+    // The denoising guide can hit a surface at a partly covered pixel.
+    // Only actual sample coverage identifies fully opaque pixels.
+    assert!(beauty.chunks_exact(4).filter(|p| p[3] == 1.).count() > 100);
+    for (i, (a, b)) in clean.chunks_exact(4).zip(noisy.chunks_exact(4)).enumerate() {
+        assert_eq!(a[3], b[3]);
+        if coverage(i) == 1. {
+            assert_eq!(a, b);
+        }
+    }
+    r.set_void(None);
+    let transparent = |r: &mut Renderer, value: f32| {
+        r.finish_with_layers(&|_, shade, _, _| {
+            shade.fill(value);
+            Ok(())
+        })
+        .0
+    };
+    assert_eq!(transparent(&mut r, 0.), transparent(&mut r, 1.));
+}

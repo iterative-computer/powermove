@@ -73,17 +73,22 @@ fn film_offset(u: f32) -> f32 {
   return mix(ebuf[base + lo / 4u][lo % 4u], ebuf[base + hi / 4u][hi % 4u], fract(at));
 }
 
+fn sobol_y(index: u32) -> u32 {
+  // Direction i is Pascal row i modulo two, with its bits reversed.
+  // XOR each input bit into its submasks in five parallel stages. This
+  // also handles the high indices used to scramble each panel light.
+  var bits = index;
+  bits ^= (bits >> 1u) & 0x55555555u;
+  bits ^= (bits >> 2u) & 0x33333333u;
+  bits ^= (bits >> 4u) & 0x0f0f0f0fu;
+  bits ^= (bits >> 8u) & 0x00ff00ffu;
+  bits ^= bits >> 16u;
+  return reverseBits(bits);
+}
+
 // Digitally shifted Sobol points stratify the film across dispatches.
 fn film_sample(pixel: u32, index: u32) -> vec2f {
-  var direction = 0x80000000u;
-  var bits = index;
-  var y = 0u;
-  for (var bit = 0u; bit < 32u; bit++) {
-    if ((bits & 1u) != 0u) { y ^= direction; }
-    bits >>= 1u;
-    if (bits == 0u) { break; }
-    direction ^= direction >> 1u;
-  }
+  let y = sobol_y(index);
   let salt = P.dims.z / 4099u;
   return vec2f(
     f32((reverseBits(index) ^ pcg(pixel ^ pcg(salt + 0x51633e2du))) >> 8u),

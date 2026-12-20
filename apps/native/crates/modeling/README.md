@@ -1,0 +1,19 @@
+# Rendering a model in Studio
+
+Build from the native workspace with `cargo build --release --locked -p pm-modeling --features oidn`. Use the Studio OIDN runtime for denoised PNGs.
+
+```sh
+target/release/pm-studio-render product.pmm -o still.png --size 1920x1600 --spp 96
+target/release/pm-studio-render product.pmm -o instant.png --instant --spp 1 --lighting catalog
+target/release/pm-studio-render product.pmm -o detail.png --detail .55,.72,4 --size 1080x900 --spp 96
+target/release/pm-studio-render product.pmm -o orbit.png --preview --warm --orbit-frames 30
+```
+
+- Stills default to 48 samples and the complete photon budget. With `--instant`, a single in-focus product shot with an opaque shadow catcher, precomputed caustics, hardware ray tracing and Metal OIDN uses the Final film and filters shadows separately. For this path, `--spp` from 1 through 128 sets a minimum. At `--spp 1`, quiet background pixels converge from 8–16 samples, matte interiors from 16–64, polished metal from 48–64, and edges/glass from 64–128. The JSON `spp` field records the request. More samples and separate filters can increase render time.
+- Use `--preview` for camera feedback on Metal with OIDN. It defaults to two samples, balanced denoising and a smaller photon budget, and skips refinement. Render the final frame without this flag.
+- The orbit benchmark reports per-frame averages and writes the last frame. With `--warm`, `traceMs` excludes the warm-up. Instant rendering includes denoising in this measurement. `totalMs` includes setup, warm-up, every frame and PNG output.
+- `--detail x,y,zoom` aims the camera at a point measured from the upper left of the original frame in fractions of its width and height. Use the same aspect ratio to retain the framing. This traces new rays for details that a magnified PNG cannot resolve.
+- Default studio lighting puts the bright rim to the side of the camera. Try `--lighting catalog` for highly reflective products. `--lighting hero` restores the original wide rear strip.
+- The modeling presets for steel, ceramic, porcelain and crema affect both Studio and GLB output. Specify material parameters in the model for exact repeatability. Circular holes default to 32 sides for small patterns. Dense patterns reduce that count to control mesh size. Set the segment count explicitly to preserve existing topology, for example `HG(13,7,10,10,2,12)`.
+
+The standalone `pm-forge --preview` option produces a mesh inspection image. Use `pm-studio-render` to judge lighting, materials and contact shadows.

@@ -1482,7 +1482,7 @@ impl Renderer {
         let mut last = Ok((Vec::new(), 0.0));
         for pass in 0..passes {
             let is_last = pass + 1 == passes;
-            last = self.instant_metalfx_pass(spp, bounces, &|| false, |r, pending| {
+            last = self.instant_metalfx_pass((ow, oh), spp, bounces, &|| false, |r, pending| {
                 r.finish_metalfx_impl(ow, oh, false, None, !is_last, false, !is_last, pending, !is_last)
             });
             if last.is_err() { break; }
@@ -1569,7 +1569,7 @@ impl Renderer {
                 // frames never pile up past macOS's Metal GPU watchdog timeout and
                 // interruptible previews can cancel promptly.
                 let is_last = pass + 1 == passes;
-                self.instant_metalfx_pass(spp, bounces, &stop, |r, pending| {
+                self.instant_metalfx_pass((ow, oh), spp, bounces, &stop, |r, pending| {
                     r.finish_metalfx_impl(ow, oh, false, None, true, flip_y, is_last && !sync, pending, !is_last)
                 })
                 .map(drop)
@@ -1591,22 +1591,54 @@ impl Renderer {
     /// Trace one exposure and resolve it, in one submission where possible.
     fn instant_metalfx_pass(
         &mut self,
+        output: (u32, u32),
         spp: u32,
         bounces: u32,
         stop: &dyn Fn() -> bool,
         finish: impl FnOnce(&mut Self, Option<wgpu::CommandEncoder>) -> Result<(Vec<u8>, f64), String>,
     ) -> Result<(Vec<u8>, f64), String> {
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        let merged = self.encode_single_trace_pass(&mut enc, spp.max(1), bounces, 64);
-        let pending = if merged.is_some() {
-            Some(enc)
-        } else {
-            self.trace_impl(spp.max(1), bounces, true, 64, 0, 0, stop, false, None);
-            None
+        let trace = |r: &mut Self| {
+            let mut enc = r.device.create_command_encoder(&Default::default());
+            let merged = r.encode_single_trace_pass(&mut enc, spp.max(1), bounces, 64);
+            let pending = if merged.is_some() {
+                Some(enc)
+            } else {
+                r.trace_impl(spp.max(1), bounces, true, 64, 0, 0, stop, false, None);
+                None
+            };
+            (merged, pending)
         };
-        if stop() {
-            return Err(crate::SUPERSEDED.into());
-        }
+        // On the first exposure the scaler and its guides can compile while
+        // the renderer prepares the trace. A parked scaler or a streamed
+        // scene may have already done this work. The worker never submits.
+        let (merged, pending) = if self.metalfx_enabled && self.metalfx.is_none()
+            && self.parked_fx.is_none() && self.uses_hardware_rt()
+        {
+            let device = self.device.clone();
+            let queue = self.queue.clone();
+            let layout = self.trace_layout.clone();
+            let rays = self.rt.as_ref().unwrap().layout.clone();
+            let (w, h) = (self.width, self.height);
+            let mode = self.trace_mode();
+            let guides = self.specialized_cap_mask(false)
+                .map(|mask| (self.guide_cap_mask(mask, mode), mode));
+            let synchronous = self.synchronous_metalfx_init;
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| MetalFX::build_standalone(
+                    &device, &queue, &layout, Some(&rays), w, h,
+                    output.0, output.1, guides, synchronous,
+                ));
+                let traced = trace(self);
+                let built = worker.join().map_err(|_| "MetalFX initialization panicked".to_owned())?;
+                if stop() { return Err(crate::SUPERSEDED.to_owned()); }
+                self.metalfx = Some(built?);
+                Ok::<_, String>(traced)
+            })?
+        } else {
+            let traced = trace(self);
+            if stop() { return Err(crate::SUPERSEDED.into()); }
+            traced
+        };
         let result = finish(self, pending);
         if let Some((mode_opt, di_on, gi_on)) = merged
             && (di_on || gi_on)

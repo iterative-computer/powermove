@@ -28,6 +28,7 @@ struct Params {
   bounds: vec4f,       // scene centre (xyz) and radius, for sun photons
   iris: vec4f,        // blades (0: circle), rotation radians, roundness, aspect
   ambient: vec4f,     // xyz: ambient light, w: offline policy or prior neural jitter weight
+  extent: vec4f,      // world half-extents about bounds.xyz, w: valid
 }
 
 // Per-triangle shading data in BVH order (positions live in `pos`).
@@ -77,7 +78,7 @@ struct Light { pos: vec4f, u: vec4f, v: vec4f, radiance: vec4f }
 // rows of the normal matrix (n0.w: the instance's BVH root node), rows of the
 // object→world linear part (for tangents).
 @group(0) @binding(4) var<storage, read> sdata: array<vec4f>;
-// In the panel-only neural pipeline the light kind is always zero. Reuse
+// In panel-only pipelines the light kind is always zero. Reuse
 // pos.w for the distance floor and extra.w for luminance times area. The
 // other pipelines keep the original light kind and unscaled luminance.
 struct CachedLight {
@@ -128,6 +129,7 @@ fn to_object(i: u32, p: vec3f, w: f32) -> vec3f {
   return vec3f(dot(sdata[o].xyz, p), dot(sdata[o + 1u].xyz, p), dot(sdata[o + 2u].xyz, p)) + w * vec3f(sdata[o].w, sdata[o + 1u].w, sdata[o + 2u].w);
 }
 fn normal_to_world(i: u32, n: vec3f) -> vec3f {
+  if (!spec2_on(1024u)) { return safe_normalize(n); }
   let o = inst_base(i) + 3u;
   return safe_normalize(vec3f(dot(sdata[o].xyz, n), dot(sdata[o + 1u].xyz, n), dot(sdata[o + 2u].xyz, n)));
 }
@@ -482,7 +484,7 @@ fn tri_material(tri: i32) -> Material { return materials[u32(tris[u32(tri)].uv2m
 
 fn shadowless(l: Light) -> bool { return spec_on(1073741824u) && l.u.w < 0.; }
 fn path_guiding_on() -> bool {
-  return mode() == 0u && !opaque_native && (P.opts.y & 65536u) != 0u;
+  return spec2_on(256u) && mode() == 0u && !opaque_native && (P.opts.y & 65536u) != 0u;
 }
 const GUIDE_CELLS: u32 = 16384u;
 const GUIDE_TRAIN_SPP: u32 = 16u;
@@ -538,53 +540,63 @@ fn guide_bin_dir(bin: u32) -> vec3f {
   return equal_area_square_to_sphere(uv);
 }
 
+// A trained cell is read many times at one hit (direct lighting, MIS,
+// and continuation). Reuse its normalization only for the same cell and
+// shading normal. Training and sampling are separate passes.
+struct GuideDistribution {
+  base: u32,
+  normal: vec3f,
+  total: f32,
+  alpha: f32,
+}
+var<private> guide_dist: GuideDistribution;
+
+fn guide_weight(base: u32, n: vec3f, k: u32) -> f32 {
+  if (dot(guide_bin_dir(k), n) <= 0.15) { return 0.; }
+  return f32(atomicLoad(&grid[base + k]));
+}
+
+fn guide_distribution(p: vec3f, n: vec3f) -> GuideDistribution {
+  let base = guide_cell_base(p);
+  if (guide_dist.base == base && all(guide_dist.normal == n)) { return guide_dist; }
+  var total = 0.;
+  var peak = 0.;
+  var valid_count = 0.;
+  for (var k = 0u; k < 16u; k++) {
+    if (dot(guide_bin_dir(k), n) > 0.15) {
+      let wk = f32(atomicLoad(&grid[base + k]));
+      total += wk;
+      peak = max(peak, wk);
+      valid_count += 1.;
+    }
+  }
+  var alpha = 0.;
+  if (total >= 64. && valid_count >= 2.) {
+    alpha = clamp((peak * valid_count / total - 2.) * 0.2, 0., 0.5);
+  }
+  guide_dist = GuideDistribution(base, n, total, alpha);
+  return guide_dist;
+}
+
 fn guide_diffuse_pdf(p: vec3f, n: vec3f, l: vec3f, nl: f32) -> f32 {
   let cos_pdf = nl / PI;
-  if (!guide_read_active) { return cos_pdf; }
-  let base = guide_cell_base(p);
-  var total = 0.0;
-  var peak = 0.0;
-  var valid_count = 0.0;
-  var weights: array<f32, 16>;
-  for (var k = 0u; k < 16u; k++) {
-    let valid = dot(guide_bin_dir(k), n) > 0.15;
-    let wk = select(0.0, f32(atomicLoad(&grid[base + k])), valid);
-    weights[k] = wk;
-    total += wk;
-    peak = max(peak, wk);
-    valid_count += select(0.0, 1.0, valid);
-  }
-  if (total < 64.0 || valid_count < 2.0) { return cos_pdf; }
-  let contrast = peak * valid_count / total;
-  let alpha = clamp((contrast - 2.0) * 0.2, 0.0, 0.5);
-  if (alpha <= 0.0) { return cos_pdf; }
+  if (!spec2_on(256u) || !guide_read_active) { return cos_pdf; }
+  let d = guide_distribution(p, n);
+  if (d.alpha <= 0.) { return cos_pdf; }
   let uv = equal_area_sphere_to_square(l);
   let bx = min(u32(uv.x * 4.0), 3u);
   let by = min(u32(uv.y * 4.0), 3u);
   let bin = (by << 2u) | bx;
-  let g_pdf = (weights[bin] / total) * (4.0 / PI);
-  return (1.0 - alpha) * cos_pdf + alpha * g_pdf;
+  let g_pdf = (guide_weight(d.base, n, bin) / d.total) * (4.0 / PI);
+  return (1.0 - d.alpha) * cos_pdf + d.alpha * g_pdf;
 }
 
 fn sample_guided_diffuse(p: vec3f, n: vec3f, u_in: vec2f) -> vec3f {
-  if (!guide_read_active) { return cosine_dir(n, u_in); }
-  let base = guide_cell_base(p);
-  var total = 0.0;
-  var peak = 0.0;
-  var valid_count = 0.0;
-  var weights: array<f32, 16>;
-  for (var k = 0u; k < 16u; k++) {
-    let valid = dot(guide_bin_dir(k), n) > 0.15;
-    let wk = select(0.0, f32(atomicLoad(&grid[base + k])), valid);
-    weights[k] = wk;
-    total += wk;
-    peak = max(peak, wk);
-    valid_count += select(0.0, 1.0, valid);
-  }
-  if (total < 64.0 || valid_count < 2.0) { return cosine_dir(n, u_in); }
-  let contrast = peak * valid_count / total;
-  let alpha = clamp((contrast - 2.0) * 0.2, 0.0, 0.5);
+  if (!spec2_on(256u) || !guide_read_active) { return cosine_dir(n, u_in); }
+  let d = guide_distribution(p, n);
+  let alpha = d.alpha;
   if (alpha <= 0.0) { return cosine_dir(n, u_in); }
+  let total = d.total;
   let cos_p = 1.0 - alpha;
   if (u_in.x < cos_p) {
     return cosine_dir(n, vec2f(u_in.x / cos_p, u_in.y));
@@ -593,8 +605,9 @@ fn sample_guided_diffuse(p: vec3f, n: vec3f, u_in: vec2f) -> vec3f {
   var acc = 0.0;
   var chosen = 15u;
   for (var k = 0u; k < 16u; k++) {
-    acc += weights[k];
-    if (acc >= pick_w && weights[k] > 0.0) {
+    let weight = guide_weight(d.base, n, k);
+    acc += weight;
+    if (acc >= pick_w && weight > 0.0) {
       chosen = k;
       break;
     }
@@ -850,8 +863,15 @@ fn shadow_filter(ro: vec3f, rd: vec3f, h: Hit) -> Filter {
 fn solid_between(ro: vec3f, rd: vec3f, tmax: f32) -> bool { return false; }
 fn intersect_clear(ro: vec3f, rd: vec3f, tmax: f32) -> Hit { return intersect(ro, rd, tmax, false); }
 // END SHADOW HOOKS
+// Only hard coverage can use a single binary visibility ray. Strong
+// glass occludes the dome and, while photons supply its transmitted light,
+// also the direct shadow. A muted map must fall back to tinted shadows.
+fn solid_coverage() -> bool {
+  return opaque_native || (!cap_on(512u) && !spec2_on(1u) &&
+         (!cap_on(128u) || !spec2_on(512u)));
+}
 fn surface_transmittance(ro: vec3f, rd: vec3f, dist: f32) -> vec3f {
-  if (opaque_native || (!cap_on(128u) && !cap_on(512u) && !cap_on(32u))) {
+  if (solid_coverage() && (!cap_on(128u) || (mode() != 1u && P.caustic.z > 0.5))) {
     let h = intersect(ro, rd, dist - 2.0 * ray_epsilon(), true);
     return vec3f(select(0.0, 1.0, h.tri < 0));
   }
@@ -1443,7 +1463,7 @@ fn fire_arriving(p: vec3f, d: vec3f) -> vec3f {
 // follows transmission. Glass still occludes the dome: focused transmitted
 // light is supplied by photons, rather than an unbent ambient shortcut.
 fn ambient_visibility(ro:vec3f,rd:vec3f,dist:f32) -> f32 {
-  if (opaque_native || (!cap_on(128u) && !cap_on(512u) && !cap_on(32u))) {
+  if (solid_coverage()) {
     return select(0.0, 1.0, intersect(ro, rd, dist, true).tri < 0);
   }
   let first = intersect(ro, rd, dist, true);
@@ -1699,7 +1719,7 @@ fn pick_light(p: vec3f, camera: bool) -> LightPick {
 
   var node = 0u;
   var pmf = 1.;
-  loop {
+  for (var step = 0u; step < 64u; step++) {
     let base = u32(c.w) + 3u * node;
     let a = world_row(base);
     let b = world_row(base + 1u);
@@ -1768,9 +1788,9 @@ fn sample_environment_direction(first: bool) -> vec3f {
 }
 
 // ── Lights ──────────────────────────────────────────────
-// Only specialize the neural motion pipeline. The generic mask keeps all
-// emitters, including solar discs seen through a visible environment.
-fn has_non_panel_light() -> bool { return trace_mode != 2u || spec_on(268435456u); }
+// Only omit non-panel lights when the uploaded light rows prove every
+// light is a panel. Dynamic pipelines keep the full mask, including suns.
+fn has_non_panel_light() -> bool { return spec_on(268435456u); }
 fn light_kind(l: Light) -> u32 { return select(0u, u32(l.pos.w), has_non_panel_light()); }
 // u.w stores the signed area of the complete panel, four times the
 // parallelogram spanned by its half-extent vectors.
@@ -2063,7 +2083,7 @@ fn light_pdf(l: Light, ro: vec3f, rd: vec3f, t: f32) -> f32 {
   if (kind == 0u) {
     let cl = max(dot(-rd, rect_normal(l)), 1e-4);
     var density = 1.;
-    if (glint.width > 0.) {
+    if (mode() != 0u && glint.width > 0.) {
       // Invert the panel basis, including shear, at the actual ray hit.
       let d = (ro - l.pos.xyz) + rd * t;
       let normal = rect_normal(l);
@@ -2247,7 +2267,11 @@ fn dielectric_spec_eta(m: Material) -> f32 {
 // Base-layer Fresnel: metal tints it (Schlick from the base color); a
 // dielectric's specular weight adjusts its effective IOR (Cycles Principled).
 fn fresnel_base(m: Material, c: f32) -> vec3f {
-  return mix(min(m.maps.xyz * fresnel_dielectric(c, dielectric_spec_eta(m)), vec3f(1.)), schlick(m.base.xyz, c), opaque_metallic(m));
+  let metal = opaque_metallic(m);
+  if (metal == 1.) { return schlick(m.base.xyz, c); }
+  let dielectric = min(m.maps.xyz * fresnel_dielectric(c, dielectric_spec_eta(m)), vec3f(1.));
+  if (metal == 0.) { return dielectric; }
+  return mix(dielectric, schlick(m.base.xyz, c), metal);
 }
 fn fresnel_dielectric_base(m: Material, c: f32) -> f32 { return min(1., max(m.maps.x, max(m.maps.y, m.maps.z)) * fresnel_dielectric(c, dielectric_spec_eta(m))); }
 
@@ -2596,6 +2620,10 @@ fn coat_layer_albedo(roughness: f32, cosine: f32) -> f32 {
   let f0 = 0.04;
   let slope = (fresnel_dielectric(1. / 3., 1.5) - f0) * 7.59375;
   return dielectric_layer_albedo_slope(roughness, f0, slope, cosine);
+}
+fn under_coat_weight(m: Material, cosine: f32) -> f32 {
+  if (m.spec.y == 0.) { return 1.; }
+  return 1. - m.spec.y * coat_layer_albedo(m.spec.z, cosine);
 }
 fn isotropic_diffuse_weight(m:Material,nv:f32,nl:f32)->f32 {
   let f0=fresnel_dielectric_f0(m);
@@ -3222,7 +3250,7 @@ fn eval_reflect_pdf(m: Material, w: Lobes, n: vec3f, v: vec3f, l: vec3f) -> Refl
       let cnl = max(dot(shading.coat_normal, l), 0.0);
       let csl = sqrt(cnl * cnl * (1.0 - ca2) + ca2);
       coat = fc * cd * (0.5 * cnl) / (cnl * csv + cnv * csl);
-      atten = 1.0 - m.spec.y * coat_layer_albedo(m.spec.z, cnv);
+      atten = under_coat_weight(m, cnv);
     }
     if (w.coat > 0.0) {
       coat_pdf = w.coat * (0.5 * cd) / (cnv + csv);
@@ -3691,7 +3719,7 @@ fn sample_one_light_pmf(li:u32,sel_pmf:f32,p: vec3f, n: vec3f, v: vec3f, m: Mate
     f = tp_tr.total;
     pb = tp_tr.pdf;
     shadow_origin = glass_exit_p;
-  } else if (glint.width > 0.) {
+  } else if (mode() != 0u && glint.width > 0.) {
     let value = polished_response(m, n, v, s.dir);
     f = value.xyz;
     pb = value.w;
@@ -3863,6 +3891,22 @@ fn catcher_light(p: vec3f, light: Light, index: u32) -> vec2f {
   return sum / f32(count);
 }
 
+// Separating axes for a ray and the world box. A floor sample can lie
+// far outside the scene. Reject only definite misses, with padding for
+// grazing rays and large offsets. Media can attenuate even a clear ray.
+fn catcher_miss(p: vec3f, dir: vec3f) -> bool {
+  // Native opaque kernels always trace mode 3, including dynamic variants.
+  if (opaque_native || mode() != 0u || cap_on(8u) || P.extent.w == 0.) { return false; }
+  let to = P.bounds.xyz - p;
+  let m = abs(to);
+  let pad = 1e-4 * max(max(m.x, m.y), max(m.z, P.bounds.w)) + 1e-4;
+  let e = P.extent.xyz + vec3f(pad);
+  if (any((m > e) & (to * dir < vec3f(0.)))) { return true; }
+  let a = abs(dir);
+  let projected = e.yzx * a.zxy + e.zxy * a.yzx;
+  return any(abs(cross(to, dir)) > projected);
+}
+
 // Shadow catcher: how much of the floor's light at `p` the objects leave.
 fn catcher_ratio(p: vec3f) -> f32 {
   var free = 0.0;
@@ -3890,7 +3934,10 @@ fn catcher_ratio(p: vec3f) -> f32 {
     if (s.pdf <= 0.0) { continue; }
     let e = max(dot(n, s.dir), 0.0) * dot(s.radiance, vec3f(0.2126, 0.7152, 0.0722)) / s.pdf;
     free += e;
-    if (e > 0.0) { lit += e * select(1.0, dot(transmittance(p, s.dir, s.dist), vec3f(0.2126, 0.7152, 0.0722)), shadows_on() && !shadowless(light)); }
+    if (e > 0.0) {
+      if (catcher_miss(p, s.dir)) { lit += e; continue; }
+      lit += e * select(1.0, dot(transmittance(p, s.dir, s.dist), vec3f(0.2126, 0.7152, 0.0722)), shadows_on() && !shadowless(light));
+    }
   }
   if (live) { free *= f32(P.counts.x); lit *= f32(P.counts.x); }
   // Cosine-weighted dome samples: soft contact occlusion.
@@ -3914,7 +3961,10 @@ fn catcher_ratio(p: vec3f) -> f32 {
     // Use the authored sky for analytic gradients as well as HDR maps.
     let e = PI * dot(environment(dir), vec3f(0.2126, 0.7152, 0.0722)) / f32(dome);
     free += e;
-    let visible = select(1.0, ambient_visibility(p, dir, 4000.0), shadows_on());
+    var visible = 1.;
+    if (!catcher_miss(p, dir)) {
+      visible = select(1.0, ambient_visibility(p, dir, 4000.0), shadows_on());
+    }
     lit += e * visible;
     // Follow a blocked cosine sample through the same path integrator.
     // Rotate the chosen stratum so its marginal covers the hemisphere.
@@ -3930,7 +3980,7 @@ fn catcher_ratio(p: vec3f) -> f32 {
   if (free <= 0.0) { return 1.0; }
   // Retain full energy until the final display matte is resolved. A
   // physical receiver or reflected floor uses the unclamped irradiance.
-  if (P.caustic.z > 0.5 && mode() != 1u) { lit += dot(floor_caustic(p), vec3f(0.2126, 0.7152, 0.0722)); }
+  if (spec_on(8192u) && P.caustic.z > 0.5 && mode() != 1u) { lit += dot(floor_caustic(p), vec3f(0.2126, 0.7152, 0.0722)); }
   if (bounce_receiver() || (mode() == 0u && P.caustic.z > 1.5)) {
     receiver_energy = vec2f(lit, free);
   }
@@ -4036,23 +4086,33 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
   let e2 = pos[3u * i + 2u].xyz - p0;
   // Include triangle extent in world space so huge planes near the origin keep
   // enough offset above Metal RT BLAS quantization precision.
-  let ow = inst_base(h.inst) + 6u;
-  let world_scale = max(length(sdata[ow].xyz), max(length(sdata[ow + 1u].xyz), length(sdata[ow + 2u].xyz)));
+  var world_scale = 1.0;
+  if (spec2_on(1024u)) {
+    let ow = inst_base(h.inst) + 6u;
+    world_scale = max(length(sdata[ow].xyz), max(length(sdata[ow + 1u].xyz), length(sdata[ow + 2u].xyz)));
+  }
   let local_span = max(max(abs(e1.x), max(abs(e1.y), abs(e1.z))), max(abs(e2.x), max(abs(e2.y), abs(e2.z))));
   note_epsilon(p, h.t, local_span * world_scale);
-  // Geometry is stored in its model's space; normals go to world space.
-  let no = inst_base(h.inst) + 3u;
-  let nm0 = sdata[no].xyz;
-  let nm1 = sdata[no + 1u].xyz;
-  let nm2 = sdata[no + 2u].xyz;
   let ng_l = cross(e1, e2);
-  let ng = safe_normalize(vec3f(dot(nm0, ng_l), dot(nm1, ng_l), dot(nm2, ng_l)));
   let tn0 = tris[i].n0;
   let tn1 = tris[i].n1;
   let tn2 = tris[i].n2;
   let uv2m = tris[i].uv2m;
   let n_l = tn0.xyz * w + tn1.xyz * h.b.x + tn2.xyz * h.b.y;
-  var n = safe_normalize(vec3f(dot(nm0, n_l), dot(nm1, n_l), dot(nm2, n_l)));
+  var ng: vec3f;
+  var n: vec3f;
+  if (spec2_on(1024u)) {
+    // Geometry is stored in its model's space; normals go to world space.
+    let no = inst_base(h.inst) + 3u;
+    let nm0 = sdata[no].xyz;
+    let nm1 = sdata[no + 1u].xyz;
+    let nm2 = sdata[no + 2u].xyz;
+    ng = safe_normalize(vec3f(dot(nm0, ng_l), dot(nm1, ng_l), dot(nm2, ng_l)));
+    n = safe_normalize(vec3f(dot(nm0, n_l), dot(nm1, n_l), dot(nm2, n_l)));
+  } else {
+    ng = safe_normalize(ng_l);
+    n = safe_normalize(n_l);
+  }
   if (dot(n,n) < 0.5) { n=ng; }
   if (dot(n, ng) < 0.0) { n = -n; } // normals and winding may disagree
   let mi = u32(uv2m.z);
@@ -4347,7 +4407,7 @@ fn surface(ro: vec3f, rd: vec3f, h: Hit) -> Surface {
   }
   if (spec_on(262144u) || spec2_on(1u)) { shading.sampled_tangent = tangent; }
   if (spec_on(134217728u)) { shading.sampled_coat_normal = coat_normal; }
-  shading.sampled_light_group = material_light_group(mi);
+  if (spec2_on(8u)) { shading.sampled_light_group = material_light_group(mi); }
   return Surface(p,n,ng,uv,m,hit_object(h));
 }
 
@@ -4372,7 +4432,7 @@ fn mirror_floor(q: vec3f) -> vec3f {
     }
     irradiance += value;
   }
-  if (P.caustic.z > 0.5 && mode() != 1u) { irradiance += floor_caustic(q); }
+  if (spec_on(8192u) && P.caustic.z > 0.5 && mode() != 1u) { irradiance += floor_caustic(q); }
   let sky_dir = cosine_dir(n, rnd2());
   let sky = environment(sky_dir);
   if (any(sky > vec3f(0.))) {
@@ -4471,7 +4531,7 @@ fn mirror_radiance(p: vec3f, d: vec3f) -> vec3f {
       let tb = basis(n);
       let u = light_uv_stratum(0x591558edu ^ P.dims.z);
       r2 = reflect(d, tb * sample_vndf(transpose(tb) * -d, m.spec.x * m.spec.x, u));
-      if (glint.width > 0.) {
+      if (mode() != 0u && glint.width > 0.) {
         let value = polished_response(m, n, -d, r2);
         pdf = value.w;
         weight = value.xyz;
@@ -4814,12 +4874,14 @@ fn path_core(px: vec2f)->Sample {
   hard_pixel_spp=1u;
   indirect_light_sampling=false;
   rig_lighting=false;
-  caustic_light=vec3f(0.);
+  if (mode() == 2u) { caustic_light=vec3f(0.); }
   plain_sight=true;
   view_blur = 0.;
-  mirrors_met = 0u;
-  mirror_open = false;
-  mirror_back = 0.;
+  if (mirror_aiming()) {
+    mirrors_met = 0u;
+    mirror_open = false;
+    mirror_back = 0.;
+  }
   var gi_open = false;
   sample_albedo=vec3f(0.);
   sample_normal=vec3f(0.);
@@ -4876,8 +4938,10 @@ fn path_core(px: vec2f)->Sample {
   var guide_train_tp: f32 = 1.0;
   let guide_training = path_guiding_on() && path_sample < GUIDE_TRAIN_SPP;
   guide_read_active = path_guiding_on() && path_sample >= GUIDE_TRAIN_SPP;
-  shading.light_group = 0u;
-  shading.prev_light_group = 0xffffffffu;
+  if (spec2_on(8u)) {
+    shading.light_group = 0u;
+    shading.prev_light_group = 0xffffffffu;
+  }
   var split_leg = false;
   // Looking through several panes uses up bounces before the view begins.
   var clear_bounces = 0u;
@@ -5153,7 +5217,7 @@ fn path_core(px: vec2f)->Sample {
       if (photons_on) {
         let focus = limit_indirect(tp * P.env_horizon.w / PI * floor_caustic(p),true);
         s.radiance += focus;
-        caustic_light += focus;
+        if (mode() == 2u) { caustic_light += focus; }
       }
       tp *= P.env_horizon.w;
       ro = origin;
@@ -5229,13 +5293,14 @@ fn path_core(px: vec2f)->Sample {
       glow_see(h);
       if (spec_on(67108864u) && m.extra.z < 0.999) { glow_see_through(m.extra.z < 0.5); }
       s.object=hit_object(h)+1u;s.normal=n;
+      let product_instant = (u32(P.ambient.w) & (1u << 23u)) != 0u;
       // A quiet first batch cannot rule out rare light paths through glass.
       specular_observation=select(0.,16.,m.spec.y>.5 && m.spec.z<.05);
       // Finite matte receivers behind glass need enough independent shadow
       // observations. This does not change analytic catchers or MC policy.
-      if((P.opts.y & 131072u) == 0u && photons_on && (u32(m.policy.y)&8u)==0u && m.base.w<.5 && m.spec.w<.5 && m.spec.y<.5){specular_observation=max(specular_observation,24.);}
+      if(!product_instant && (P.opts.y & 131072u) == 0u && photons_on && (u32(m.policy.y)&8u)==0u && m.base.w<.5 && m.spec.w<.5 && m.spec.y<.5){specular_observation=max(specular_observation,24.);}
       if(m.base.w>.5 && m.spec.x<.1){specular_observation=32.;}
-      if((P.opts.y & 131072u) != 0u && m.base.w>.5 && m.spec.x<.45){specular_observation=max(specular_observation,16.);}
+      if(((P.opts.y & 131072u) != 0u || product_instant) && m.base.w>.5 && m.spec.x<.45){specular_observation=max(specular_observation,select(16.,24.,product_instant));}
       if(m.spec.w*(1.-m.base.w)>.5 && m.spec.x<.2 && !thin_leaf(m)){specular_observation=128.;}
       if (mode() == 2u) {
         hard_pixel_spp = motion_sample_budget(m);
@@ -5505,7 +5570,7 @@ fn path_core(px: vec2f)->Sample {
     if ((plain_sight || mode() != 2u) && photons_on && w.diff > 0.0 && m.emit.w <= 0.0 && !thin_leaf(m) && sampling_lobes.x>0.) {
       let focus = limit_indirect(tp * m.base.xyz * (1.0 - m.base.w) * (1.0 - m.spec.w) / PI * caustic_at(sf.p, n), true);
       s.radiance += focus;
-      caustic_light += focus;
+      if (mode() == 2u) { caustic_light += focus; }
     }
     // Russian roulette after the third bounce, the second in fast opaque
     // native and GI candidate paths, or the first in neural frames.
@@ -5545,7 +5610,7 @@ fn path_core(px: vec2f)->Sample {
     if (!opaque_native && spec_on(131072u) && pick < w.trans) {
       // This lobe is the glass share of the surface (under any coat), chosen with probability w.trans.
       let cnv = max(dot(shading.coat_normal, v), 1e-4);
-      tp *= (1.0 - m.spec.y * coat_layer_albedo(m.spec.z, cnv)) * m.spec.w * (1.0 - m.base.w) / w.trans;
+      tp *= (under_coat_weight(m, cnv)) * m.spec.w * (1.0 - m.base.w) / w.trans;
       // Couple the three wavelength strata after their first dispersive
       // interface. Shared random numbers preserve each marginal path while
       // preventing identical neutral reflections from becoming RGB speckles.
@@ -5690,7 +5755,7 @@ fn path_core(px: vec2f)->Sample {
       used.x++;
       // Subsurface: calibrated random walk inside the object with exit NEE.
       let cnv = max(dot(shading.coat_normal, v), 1e-4);
-      let under_coat = 1.0 - m.spec.y * coat_layer_albedo(m.spec.z, cnv);
+      let under_coat = under_coat_weight(m, cnv);
       let entry_trans = (1.0 - m.base.w) * (1.0 - m.spec.w) * (1.0 - dielectric_layer_albedo(m, nv));
       let sheen_exit = 1.0 - sheen_exit_energy(m, nv);
       // Enter the medium through the same rough dielectric as the
@@ -5733,7 +5798,7 @@ fn path_core(px: vec2f)->Sample {
       let gi_eligible = gi_active() && was_primary && medium_majorant() <= 0.0 && m.base.w < 0.25 && m.spec.w < 0.05 && m.spec.x >= 0.25 && w.diff >= 0.5;
       var gi_coeff = vec3f(0.0);
       if (gi_eligible) {
-        let coat_atten = 1.0 - m.spec.y * coat_layer_albedo(m.spec.z, max(dot(shading.coat_normal, v), 1e-4));
+        let coat_atten = under_coat_weight(m, max(dot(shading.coat_normal, v), 1e-4));
         let blend = brushed_base_blend(m);
         var base_weight = 1.;
         if (blend < 1.) { base_weight = isotropic_diffuse_weight(m, nv, 0.65); }
@@ -5806,7 +5871,7 @@ fn path_core(px: vec2f)->Sample {
       pdf = rp.pdf;
     }
     if (pdf <= 1e-8) { break; }
-    if (mirrors_met == 0u) { gloss.pdf = pdf; }
+    if (mirror_aiming() && mirrors_met == 0u) { gloss.pdf = pdf; }
     tp *= f / pdf;
     if (mode() == 2u && b >= 1u) {
       let reach = max(tp.x, max(tp.y, tp.z));
@@ -5827,11 +5892,7 @@ fn path_core(px: vec2f)->Sample {
   if (mirror_aiming()) {
     for (var i = 1u; i <= mirrors_met; i++) { s.radiance += limit_indirect(mirrored_lamps(i), true); }
   }
-  if (mode() != 2u && mode() != 3u && !(defer_aniso && hit_aniso) && any(split_tp > vec3f(0.0))) {
-    shading.prev_light_group = split_lg;
-    s.radiance += split_tp * mirror_radiance(split_ro, split_rd);
-  }
-  if (guide_train_slot != 0xffffffffu) {
+  if (spec2_on(256u) && guide_train_slot != 0xffffffffu) {
     let gained = max(s.radiance - guide_train_rad, vec3f(0.0));
     let inc_lum = dot(gained, vec3f(0.2126, 0.7152, 0.0722)) / guide_train_tp;
     let quant = u32(clamp(inc_lum * 64.0 + 0.5, 0.0, 65535.0));
@@ -6091,7 +6152,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
       normal_sum += sample_normal;
     }
     specular_pixel=max(specular_pixel,specular_observation);
-    caustic_sum += dot(caustic_light, vec3f(0.2126, 0.7152, 0.0722));
+    if (mode() == 2u) { caustic_sum += dot(caustic_light, vec3f(0.2126, 0.7152, 0.0722)); }
     if (mode() == 2u) {
       let u_exp = primary_unshadowed * P.env_zenith.w;
       let sharp_w = clamp(u_exp / (u_exp + 0.08), 0.0, 1.0);
@@ -6169,7 +6230,7 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     // Low bit: detail edge. Remaining bits: a rare-path safety floor.
     // Keep flags separate so classifying an edge cannot erase a glass floor.
     // Legacy convergence and independent MC references keep their old policy.
-    let observed=select(0u,u32(specular_pixel),(u32(P.ambient.w)&(1u<<22u))!=0u);
+    let observed=select(0u,u32(specular_pixel),(u32(P.ambient.w)&((1u<<22u)|(1u<<23u)))!=0u);
     let old_flags=u32(previous.w);let floor=max(old_flags>>1u,observed);
     let flags=(floor<<1u)|(old_flags&1u)|select(0u,1u,mixed);
     ebuf[w*h+idx]=vec4f(previous.xyz+rgb2,f32(flags));
@@ -6362,22 +6423,111 @@ fn photon_key(c: vec3i, level: i32, group: u32) -> u32 {
   return 0xc0000000u | ((u32(level) - 2u) << 28u)
     | (u.x & 16383u) | ((u.z & 16383u) << 14u);
 }
-fn find_cell(c: vec3i, level: i32, group: u32) -> i32 {
-  let h = cell_hash(c, level, group);
-  let key = photon_key(c, level, group);
+// Floor and mesh occupancy share a Bloom filter. A positive result only
+// schedules a probe of the original photon grid, which checks the full key.
+const FILTER_BASE = GRID_CELLS * 8u;
+const FILTER_WORDS = GRID_CELLS * 2u;
+fn floor_brick(c: vec3i, level: i32) -> vec2u {
+  let u = bitcast<vec3u>(c);
+  let bkey = 0xc0000000u | ((u32(level) - 2u) << 28u)
+    | ((u.x >> 3u) & 2047u) | (((u.z >> 2u) & 4095u) << 11u);
+  let bit = (u.x & 7u) | ((u.z & 3u) << 3u);
+  return vec2u(bkey, 1u << bit);
+}
+fn brick_load(bkey: u32, qmask: u32) -> u32 {
+  let h1 = pcg(bkey);
+  let m1 = atomicLoad(&grid[FILTER_BASE + (h1 & (FILTER_WORDS - 1u))]) & qmask;
+  if (m1 == 0u) { return 0u; }
+  let h2 = pcg(h1);
+  let i2 = h2 & (FILTER_WORDS - 1u);
+  let i3 = ((h1 >> 20u) | ((h2 >> 20u) << 12u)) & (FILTER_WORDS - 1u);
+  return m1 & atomicLoad(&grid[FILTER_BASE + i2]) & atomicLoad(&grid[FILTER_BASE + i3]);
+}
+
+// A receiver tests three adjacent depths in each of nine columns on
+// its tangent plane. Mark all three possible projection axes once on
+// deposit. Each 16-cell block has a guard bit at both ends so even a
+// triple straddling a block boundary needs only two filter reads.
+fn mesh_coords(c: vec3i, group: u32) -> vec3u {
+  // Apply group XOR exactly as photon_key does. Equal keys, including
+  // negative coordinates wrapping at 1024, must mark the same bits.
+  let key = photon_key(c, 0, group);
+  return vec3u(key, key >> 10u, key >> 20u) & vec3u(1023u);
+}
+fn column_hash(c: vec3u, axis: u32, level: i32) -> u32 {
+  let packed = (c.x & 1023u) | ((c.y & 1023u) << 10u) | (((c.z >> 4u) & 63u) << 20u)
+             | (axis << 26u) | (u32(level) << 28u);
+  return pcg(packed);
+}
+fn mark_column(c: vec3u, axis: u32, level: i32, bit: u32) {
+  let h = column_hash(c, axis, level);
+  // Rotate the block to spread the 18 occupied positions over 32 bits.
+  let flag = 1u << ((bit + (h >> 24u)) & 31u);
+  atomicOr(&grid[FILTER_BASE + (h & (FILTER_WORDS - 1u))], flag);
+  atomicOr(&grid[FILTER_BASE + (pcg(h) & (FILTER_WORDS - 1u))], flag);
+}
+fn mark_axis(c: vec3u, axis: u32, level: i32) {
+  let d = c.z & 15u;
+  mark_column(c, axis, level, d + 1u);
+  if (d == 0u) { mark_column(vec3u(c.xy, c.z - 1u), axis, level, 17u); }
+  if (d == 15u) { mark_column(vec3u(c.xy, c.z + 1u), axis, level, 0u); }
+}
+fn column_mask(c: vec3u, axis: u32, level: i32) -> u32 {
+  let h = column_hash(c, axis, level);
+  let a = atomicLoad(&grid[FILTER_BASE + (h & (FILTER_WORDS - 1u))]);
+  let b = atomicLoad(&grid[FILTER_BASE + (pcg(h) & (FILTER_WORDS - 1u))]);
+  let m = a & b;
+  let off = ((c.z & 15u) + (h >> 24u)) & 31u;
+  return ((m >> off) | (m << ((32u - off) & 31u))) & 7u;
+}
+fn brick_mark(c: vec3i, level: i32, group: u32) {
+  if (level < 2) {
+    let v = mesh_coords(c, group);
+    mark_axis(v, 2u, level);
+    mark_axis(v.xzy, 1u, level);
+    mark_axis(v.zyx, 0u, level);
+    return;
+  }
+  let b = floor_brick(c, level);
+  let h1 = pcg(b.x);
+  let h2 = pcg(h1);
+  let i1 = h1 & (FILTER_WORDS - 1u);
+  let i2 = h2 & (FILTER_WORDS - 1u);
+  let i3 = ((h1 >> 20u) | ((h2 >> 20u) << 12u)) & (FILTER_WORDS - 1u);
+  atomicOr(&grid[FILTER_BASE + i1], b.y);
+  atomicOr(&grid[FILTER_BASE + i2], b.y);
+  atomicOr(&grid[FILTER_BASE + i3], b.y);
+}
+fn probe_cell_idx(h: u32, key: u32) -> i32 {
+  let step = ((h / GRID_CELLS) | 1u) << 3u;
+  let mask = (GRID_CELLS - 1u) << 3u;
+  var idx = (h & (GRID_CELLS - 1u)) << 3u;
   for (var k = 0u; k < PHOTON_PROBES; k++) {
-    let slot = photon_slot(h, k);
-    let cur = atomicLoad(&grid[slot * 8u + 3u]);
-    if (cur == key) { return i32(slot); }
+    let cur = atomicLoad(&grid[idx + 3u]);
+    if (cur == key) { return i32(idx); }
     if (cur == 0u) { return -1; }
+    idx = (idx + step) & mask;
   }
   return -1;
+}
+fn find_cell(c: vec3i, level: i32, group: u32) -> i32 {
+  if (level < 2) {
+    if ((column_mask(mesh_coords(c, group), 2u, level) & 2u) == 0u) { return -1; }
+  } else {
+    let b = floor_brick(c, level);
+    if (brick_load(b.x, b.y) == 0u) { return -1; }
+  }
+  let idx = probe_cell_idx(cell_hash(c, level, group), photon_key(c, level, group));
+  if (idx < 0) { return -1; }
+  return i32(u32(idx) >> 3u);
 }
 fn claim_cell(c: vec3i, level: i32, group: u32) -> i32 {
   let h = cell_hash(c, level, group);
   let key = photon_key(c, level, group);
+  let step = ((h / GRID_CELLS) | 1u) << 3u;
+  let mask = (GRID_CELLS - 1u) << 3u;
+  var i = (h & (GRID_CELLS - 1u)) << 3u;
   for (var k = 0u; k < PHOTON_PROBES; k++) {
-    let i = photon_slot(h, k) * 8u;
     let cur = atomicLoad(&grid[i + 3u]);
     if (cur == key) { return i32(i); }
     if (cur == 0u) {
@@ -6385,10 +6535,14 @@ fn claim_cell(c: vec3i, level: i32, group: u32) -> i32 {
       // hide later deposits because find_cell stops at the first hole.
       loop {
         let r = atomicCompareExchangeWeak(&grid[i + 3u], 0u, key);
+        if (r.exchanged) {
+          brick_mark(c, level, group);
+        }
         if (r.exchanged || r.old_value == key) { return i32(i); }
         if (r.old_value != 0u) { break; }
       }
     }
+    i = (i + step) & mask;
   }
   return -1;
 }
@@ -6424,12 +6578,14 @@ fn photon_moment(local: vec3f, flux: vec3f, n: vec3f) -> vec3f {
 fn deposit(p: vec3f, flux: vec3f, n: vec3f, group: u32) {
   let g = select(0u, group, spec2_on(8u));
   for (var level = 0; level < 2; level++) {
-    let s = claim_cell(cell_of(p, level), level, g);
+    let scaled = p / cell_size(level);
+    let c = vec3i(floor(scaled));
+    let s = claim_cell(c, level, g);
     if (s < 0) { continue; }
     let i = u32(s);
     add_f32(i, flux.x); add_f32(i + 1u, flux.y); add_f32(i + 2u, flux.z);
     atomicAdd(&grid[i + 4u], 1u);
-    let local = p / cell_size(level) - (vec3f(cell_of(p,level)) + 0.5);
+    let local = scaled - (vec3f(c) + 0.5);
     var moment = local;
     if (P.caustic.z > 1.5 && level == 0) {
       moment = photon_moment(local, flux, n);
@@ -6437,9 +6593,31 @@ fn deposit(p: vec3f, flux: vec3f, n: vec3f, group: u32) {
     add_f32(i + 5u, moment.x); add_f32(i + 6u, moment.y); add_f32(i + 7u, moment.z);
   }
 }
+fn spline1(f: f32) -> vec3f {
+  return vec3f(0.5 * (1. - f) * (1. - f), 0.75 - (f - 0.5) * (f - 0.5), 0.5 * f * f);
+}
 fn spline_weights(f: vec2f) -> array<vec2f, 3> {
   return array<vec2f, 3>(0.5 * (1. - f) * (1. - f),
                          0.75 - (f - 0.5) * (f - 0.5), 0.5 * f * f);
+}
+
+fn projected_column(point: vec3f, slope: vec2f, axis: u32, level: i32, x: f32, y: f32) -> u32 {
+  let col = floor(point.xy) + vec2f(x, y);
+  let depth = i32(floor(point.z + dot(slope, col + 0.5 - point.xy)));
+  return column_mask(bitcast<vec3u>(vec3i(vec2i(col), depth)), axis, level);
+}
+// Issue independent reads together. The bit order is the original (y,x,z)
+// summation order, even on steep slopes with a distinct depth per column.
+fn mesh_candidates(point: vec3f, slope: vec2f, axis: u32, level: i32) -> u32 {
+  return (projected_column(point, slope, axis, level, -1., -1.) << 0u)
+       | (projected_column(point, slope, axis, level, 0., -1.) << 3u)
+       | (projected_column(point, slope, axis, level, 1., -1.) << 6u)
+       | (projected_column(point, slope, axis, level, -1., 0.) << 9u)
+       | (projected_column(point, slope, axis, level, 0., 0.) << 12u)
+       | (projected_column(point, slope, axis, level, 1., 0.) << 15u)
+       | (projected_column(point, slope, axis, level, -1., 1.) << 18u)
+       | (projected_column(point, slope, axis, level, 0., 1.) << 21u)
+       | (projected_column(point, slope, axis, level, 1., 1.) << 24u);
 }
 
 // The two minor axes span the projected filter. Centre the depth search
@@ -6447,61 +6625,106 @@ fn spline_weights(f: vec2f) -> array<vec2f, 3> {
 // one per axis, so three cells per column cover even a diagonal plane.
 fn gather(p: vec3f, n: vec3f, level: i32) -> vec4f {
   let size = cell_size(level);
+  let group = select(0u, shading.light_group, spec2_on(8u));
   let locate = P.caustic.z > 1.5 && level == 0;
   let axis = projection_axis(n);
   let major = abs(n[axis]);
   if (major < 1e-6) { return vec4f(0.); }
-  let point = select(select(p, p.xzy, axis == 1u), p.zyx, axis == 0u) / size;
+  let p_scaled = p / size;
+  let point = select(select(p_scaled, p_scaled.xzy, axis == 1u), p_scaled.zyx, axis == 0u);
   let normal = select(select(n, n.xzy, axis == 1u), n.zyx, axis == 0u);
   let slope = -normal.xy / normal.z;
-  let weights = spline_weights(fract(point.xy));
+  let c0_f = floor(point.xy);
+  let level_bits = (u32(level) + 1u) << 30u;
+  let g_key = select(0u, pcg(group) & 0x3fffffffu, group != 0u);
+  // Group XOR can permute the taps. Use the individual key test in
+  // that case and at coordinates too large for a unit-spaced stencil.
+  let individual = group != 0u || any(abs(point) > vec3f(1048576.));
+  var hits = 0x7ffffffu;
+  if (!individual) { hits = mesh_candidates(point, slope, axis, level); }
+  if (hits == 0u) { return vec4f(0.); }
+  let f_xy = fract(point.xy);
+  let wx = spline1(f_xy.x);
+  let wy = spline1(f_xy.y);
+  let g_hash = select(0u, group * 2654435761u, group != 0u);
+  let half_size = 0.5 * size;
   var sum = vec3f(0.0);
   var count = 0.0;
-  for (var y = 0; y < 3; y++) { for (var x = 0; x < 3; x++) {
-    let col = floor(point.xy) + vec2f(f32(x - 1), f32(y - 1));
-    let depth = floor(point.z + dot(slope, col + 0.5 - point.xy));
-    let w = weights[x].x * weights[y].y;
+  while (hits != 0u) {
+    let first = countTrailingZeros(hits);
+    let col_idx = first / 3u;
+    let shift = col_idx * 3u;
+    var col_bits = (hits >> shift) & 7u;
+    hits &= ~(7u << shift);
+    let iy = i32(col_idx / 3u);
+    let ix = i32(col_idx) - iy * 3;
+    let col = c0_f + vec2f(f32(ix - 1), f32(iy - 1));
+    let depth = i32(floor(point.z + dot(slope, col + 0.5 - point.xy)));
+    let w = select(select(wx.x, wx.y, ix == 1), wx.z, ix == 2) *
+            select(select(wy.x, wy.y, iy == 1), wy.z, iy == 2);
     // A sloping surface can span three depth cells. Combine them before
     // locating the light so the voxel boundaries cannot imprint stripes.
     var column = vec4f(0.);
     var moment = vec3f(0.);
-    for (var z = -1; z <= 1; z++) {
-      let cell = vec3i(vec2i(col), i32(depth) + z);
+    while (col_bits != 0u) {
+      let zi = countTrailingZeros(col_bits);
+      col_bits &= col_bits - 1u;
+      let cell = vec3i(vec2i(col), depth + i32(zi) - 1);
       let cc = select(select(cell, cell.xzy, axis == 1u), cell.zyx, axis == 0u);
+      if (individual) {
+        if ((column_mask(mesh_coords(cc, group), 2u, level) & 2u) == 0u) { continue; }
+      }
+      let u = bitcast<vec3u>(cc);
+      let key = (level_bits | (u.x & 1023u) | ((u.y & 1023u) << 10u) | ((u.z & 1023u) << 20u)) ^ g_key;
+      let h = pcg((u.x * 73856093u) ^ pcg((u.y * 19349663u) ^ pcg(u.z * 83492791u + u32(level)) ^ g_hash));
+      let idx = probe_cell_idx(h, key);
+      if (idx < 0) { continue; }
+      let base = u32(idx);
+      let cnt = atomicLoad(&grid[base + 4u]);
+      if (cnt == 0u) { continue; }
+      let photons = f32(cnt);
+      let local = vec3f(
+        bitcast<f32>(atomicLoad(&grid[base + 5u])),
+        bitcast<f32>(atomicLoad(&grid[base + 6u])),
+        bitcast<f32>(atomicLoad(&grid[base + 7u])),
+      );
       let centre = vec3f(cc) + 0.5;
-      let slot = find_cell(cc, level, select(0u, shading.light_group, spec2_on(8u)));
-      if (slot < 0) { continue; }
-      let i = u32(slot);
-      let pc = load_photon_cell(i);
-      let data = pc.count_moment;
-      let photons = f32(data.x);
-      if (photons <= 0.) { continue; }
-      let local = bitcast<vec3f>(data.yzw);
-      let flux = bitcast<vec3f>(pc.power_key.xyz);
-      let mass = select(photons, dot(flux, vec3f(1.)), locate);
-      if (mass <= 0. || abs(dot((centre + local / mass) * size - p, n)) > 0.5 * size) { continue; }
       if (!locate) {
+        if (abs(dot((centre + local / photons) * size - p, n)) > half_size) { continue; }
+        let flux = vec3f(
+          bitcast<f32>(atomicLoad(&grid[base])),
+          bitcast<f32>(atomicLoad(&grid[base + 1u])),
+          bitcast<f32>(atomicLoad(&grid[base + 2u])),
+        );
         sum += w * flux;
         count += w * photons;
       } else {
+        let flux = vec3f(
+          bitcast<f32>(atomicLoad(&grid[base])),
+          bitcast<f32>(atomicLoad(&grid[base + 1u])),
+          bitcast<f32>(atomicLoad(&grid[base + 2u])),
+        );
+        let mass = dot(flux, vec3f(1.));
+        if (mass <= 0. || abs(dot((centre + local / mass) * size - p, n)) > half_size) { continue; }
         column += vec4f(flux, photons);
         moment += local;
       }
     }
-    if (column.w == 0.) { continue; }
-    // A unit-area tent shifted by at most half a cell fits the original
-    // three taps. Blend by the column's own population, so every point
-    // uses the same mixture for that column, even at zero displacement.
-    var kernel = w;
-    if (column.w > 32.) {
-      let xy = select(select(moment.xy, moment.xz, axis == 1u), moment.zy, axis == 0u);
-      let delta = clamp(xy / dot(column.xyz, vec3f(1.)), vec2f(-0.5), vec2f(0.5));
-      let tent = max(1. - abs(point.xy - (col + 0.5 + delta)), vec2f(0.));
-      kernel = mix(w, tent.x * tent.y, smoothstep(32., 160., column.w));
+    if (locate && column.w > 0.) {
+      // A unit-area tent shifted by at most half a cell fits the original
+      // three taps. Blend by the column's own population, so every point
+      // uses the same mixture for that column, even at zero displacement.
+      var kernel = w;
+      if (column.w > 32.) {
+        let xy = select(select(moment.xy, moment.xz, axis == 1u), moment.zy, axis == 0u);
+        let delta = clamp(xy / dot(column.xyz, vec3f(1.)), vec2f(-0.5), vec2f(0.5));
+        let tent = max(1. - abs(point.xy - (col + 0.5 + delta)), vec2f(0.));
+        kernel = mix(w, tent.x * tent.y, smoothstep(32., 160., column.w));
+      }
+      sum += kernel * column.xyz;
+      count += w * column.w;
     }
-    sum += kernel * column.xyz;
-    count += w * column.w;
-  } }
+  }
   return vec4f(sum * major / (P.caustic.y * size * size), count);
 }
 // Caustic irradiance at `p`: the fine level where photons are dense enough
@@ -6549,24 +6772,122 @@ fn deposit_floor(p: vec3f, flux: vec3f) {
     atomicAdd(&grid[i + 4u], 1u);
   }
 }
+fn floor_gather_brick(at: vec2f, cell: vec2i, level: i32) -> vec4f {
+  let x0 = cell.x - 1;
+  let z0 = cell.y - 1;
+  let ux0 = bitcast<u32>(x0);
+  let uz0 = bitcast<u32>(z0);
+  let bx0 = (ux0 >> 3u) & 2047u;
+  let bz0 = (uz0 >> 2u) & 4095u;
+  let lx0 = ux0 & 7u;
+  let lz0 = uz0 & 3u;
+  let mx_all = 7u << lx0;
+  let mx0 = mx_all & 255u;
+  let mx1 = mx_all >> 8u;
+  let mz0 = 0x00010101u << (lz0 * 8u);
+  let mz1 = select(0u, 0x00000101u >> ((3u - lz0) * 8u), lz0 >= 2u);
+  let prefix = 0xc0000000u | (u32(level) << 28u);
+  let bz0_bits = bz0 << 11u;
+  var pack0 = brick_load(prefix | bx0 | bz0_bits, mx0 * mz0) >> lx0;
+  if (mx1 != 0u) {
+    let bx1 = (bx0 + 1u) & 2047u;
+    pack0 |= brick_load(prefix | bx1 | bz0_bits, mx1 * mz0) << (8u - lx0);
+  }
+  var rows = pack0 >> (lz0 * 8u);
+  if (mz1 != 0u) {
+    let bz1_bits = ((bz0 + 1u) & 4095u) << 11u;
+    var pack1 = brick_load(prefix | bx0 | bz1_bits, mx0 * mz1) >> lx0;
+    if (mx1 != 0u) {
+      let bx1 = (bx0 + 1u) & 2047u;
+      pack1 |= brick_load(prefix | bx1 | bz1_bits, mx1 * mz1) << (8u - lx0);
+    }
+    rows |= pack1 << ((4u - lz0) * 8u);
+  }
+  if (rows == 0u) { return vec4f(0.); }
+  // Quadratic B-spline weights sum to one on each axis. The footprint
+  // widens only for sparse deposits, leaving dense focal spots sharp.
+  let f = fract(at);
+  let wx = spline1(f.x);
+  let wy = spline1(f.y);
+  let level_arg = u32(level + 2);
+  var sum = vec4f(0.);
+  while (rows != 0u) {
+    let bit = countTrailingZeros(rows);
+    rows &= rows - 1u;
+    let xi = bit & 7u;
+    let yi = bit >> 3u;
+    let ux = bitcast<u32>(x0 + i32(xi));
+    let uz = bitcast<u32>(z0 + i32(yi));
+    let key = prefix | (ux & 16383u) | ((uz & 16383u) << 14u);
+    let h = pcg((ux * 73856093u) ^ pcg(pcg(uz * 83492791u + level_arg)));
+    let idx = probe_cell_idx(h, key);
+    if (idx < 0) { continue; }
+    let base = u32(idx);
+    let energy = vec3f(
+      bitcast<f32>(atomicLoad(&grid[base])),
+      bitcast<f32>(atomicLoad(&grid[base + 1u])),
+      bitcast<f32>(atomicLoad(&grid[base + 2u])),
+    );
+    let cnt = f32(atomicLoad(&grid[base + 4u]));
+    let w = select(select(wx.x, wx.y, xi == 1u), wx.z, xi == 2u) *
+            select(select(wy.x, wy.y, yi == 1u), wy.z, yi == 2u);
+    sum += w * vec4f(energy, cnt);
+  }
+  return sum;
+}
+// The prepass uses the original hash lookup, including all probe and
+// collision rules. Locations beyond its extent still read the grid.
+fn floor_value(pos: vec2i, level: i32) -> vec4f {
+  let slot = find_cell(vec3i(pos.x, 0, pos.y), level + 2, 0u);
+  if (slot < 0) { return vec4f(0.); }
+  let base = u32(slot) * 8u;
+  return vec4f(
+    bitcast<f32>(atomicLoad(&grid[base])),
+    bitcast<f32>(atomicLoad(&grid[base + 1u])),
+    bitcast<f32>(atomicLoad(&grid[base + 2u])),
+    f32(atomicLoad(&grid[base + 4u])),
+  );
+}
+fn floor_index(pos:vec2i, level:i32) -> u32 {
+  let side = 1024 >> u32(level);
+  // Each square follows the larger one in the tail of the film buffer.
+  let wide = 256u * 256u;
+  let medium = 512u * 512u + wide;
+  let fine = 1024u * 1024u + medium;
+  let start = arrayLength(&ebuf) - select(select(fine, medium, level == 1), wide, level == 2);
+  return start + u32((pos.y+side/2)*side + pos.x+side/2);
+}
+@compute @workgroup_size(8,8)
+fn cache_floor(@builtin(global_invocation_id) gid:vec3u) {
+  let side = 1024u >> gid.z;
+  if (any(gid.xy >= vec2u(side))) {return;}
+  let pos = vec2i(gid.xy) - i32(side/2u);
+  ebuf[floor_index(pos,i32(gid.z))] = floor_value(pos,i32(gid.z));
+}
 fn floor_gather(p: vec3f, level: i32) -> vec4f {
   let spacing = floor_spacing(level);
   let at = p.xz / spacing;
   let cell = vec2i(floor(at));
-  let f = fract(at);
-  // Quadratic B-spline weights sum to one on each axis. The footprint
-  // widens only for sparse deposits, leaving dense focal spots sharp.
-  let weights = spline_weights(f);
   var sum = vec4f(0.);
-  for (var y = 0; y < 3; y++) {
-    for (var x = 0; x < 3; x++) {
-      let pos = cell + vec2i(x-1, y-1);
-      let slot = find_cell(vec3i(pos.x, 0, pos.y), level + 2, 0u);
-      if (slot < 0) { continue; }
-      let data = load_photon_cell(u32(slot));
-      let energy = bitcast<vec3f>(data.power_key.xyz);
-      sum += weights[x].x * weights[y].y * vec4f(energy, f32(data.count_moment.x));
-    }
+  let side = 1024 >> u32(level);
+  // -128 marks a populated table in Final only. Keep all nine taps
+  // in their original order, even when the footprint crosses a boundary.
+  if (mode() == 0u && P.caustic.w == -128. && all(cell >= vec2i(1-side/2)) && all(cell < vec2i(side/2-1))) {
+    let f = fract(at);
+    let weights = spline_weights(f);
+    let origin = floor_index(cell - vec2i(1), level);
+    let pitch = u32(side);
+    sum += weights[0].x * weights[0].y * ebuf[origin];
+    sum += weights[1].x * weights[0].y * ebuf[origin + 1u];
+    sum += weights[2].x * weights[0].y * ebuf[origin + 2u];
+    sum += weights[0].x * weights[1].y * ebuf[origin + pitch];
+    sum += weights[1].x * weights[1].y * ebuf[origin + pitch + 1u];
+    sum += weights[2].x * weights[1].y * ebuf[origin + pitch + 2u];
+    sum += weights[0].x * weights[2].y * ebuf[origin + 2u * pitch];
+    sum += weights[1].x * weights[2].y * ebuf[origin + 2u * pitch + 1u];
+    sum += weights[2].x * weights[2].y * ebuf[origin + 2u * pitch + 2u];
+  } else {
+    sum = floor_gather_brick(at, cell, level);
   }
   return vec4f(sum.xyz / (P.caustic.y * spacing * spacing), sum.w);
 }
@@ -6603,7 +6924,7 @@ fn floor_caustic(p: vec3f) -> vec3f {
 // first lane for its weight. Each node holds two corners, a skip offset and
 // a leaf flag. The light table is a bitmask followed by compact indices.
 override photon_replay: bool = false;
-const REPLAY_BASE: u32 = GRID_CELLS * 8u;
+const REPLAY_BASE: u32 = FILTER_BASE + FILTER_WORDS;
 const REPLAY_LIGHTS: u32 = REPLAY_BASE + 4096u;
 const REPLAY_LIST: u32 = REPLAY_LIGHTS + 1088u;
 
@@ -6806,7 +7127,7 @@ fn photons(@builtin(global_invocation_id) gid: vec3u) {
     if (tr > 0.5) {
       // Photons follow the glass lobe deterministically. Apply its
       // throughput at each interface, without a lobe selection PDF.
-      flux *= tr * (1. - m.spec.y * coat_layer_albedo(m.spec.z, max(dot(shading.coat_normal, v), 0.)));
+      flux *= tr * (under_coat_weight(m, max(dot(shading.coat_normal, v), 0.)));
       // Glass: refract or reflect through a sampled microfacet, as camera paths do.
       let a = max(m.spec.x * m.spec.x, 0.0005);
       shading.tangent = shading.sampled_tangent;
@@ -6861,7 +7182,7 @@ fn photons(@builtin(global_invocation_id) gid: vec3u) {
       if (outgoing.z <= 0. || dot(rd, ng) <= 0.) { return; }
       let masking = 1. + aniso_lambda(view, widths);
       let visible = masking / (masking + aniso_lambda(outgoing, widths));
-      let coat_out = 1. - m.spec.y * coat_layer_albedo(m.spec.z, max(dot(shading.coat_normal, rd), 0.));
+      let coat_out = under_coat_weight(m, max(dot(shading.coat_normal, rd), 0.));
       let layers = coat_out * sheen_layer_weight(m, view.z, outgoing.z);
       flux *= thin_film(m, dot(view, micro)) * ((1. - tr) * visible * layers);
       ro = sf.p + ng * ray_epsilon();

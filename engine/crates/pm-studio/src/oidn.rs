@@ -162,6 +162,22 @@ impl Denoiser {
         }
         Ok(d)
     }
+    /// Prepare full-resolution RGBA inputs while the GPU traces the scene.
+    /// Failed preparation must leave the usual CPU fallback available.
+    pub(crate) fn prepare_final(&self, w: u32, h: u32) {
+        if self.quality.get() != QUALITY_HIGH || self.half_guides.get() {
+            return;
+        }
+        let mut metal = self.metal.borrow_mut();
+        if let Some(m) = metal.as_mut()
+            && m.prepare_full(w as usize, h as usize).is_err()
+        {
+            metal.take();
+            self.backend.set(Backend::Cpu);
+            self.cpu_fallback.set(true);
+        }
+    }
+
     pub fn backend(&self) -> Backend {
         self.backend.get()
     }
@@ -764,6 +780,35 @@ mod tests {
     }
 
     #[test]
+    fn high_layers_recompute_hdr_exposure_and_preserve_alpha_when_reusing_a_graph() {
+        let (w, h) = (63, 41);
+        let layer = |scale: f32, alpha: f32| -> Vec<f32> {
+            (0..w * h)
+                .flat_map(|i| {
+                    let x = (1 + i % 23) as f32 * scale;
+                    [x, x * 0.5, x * 0.25, alpha]
+                })
+                .collect()
+        };
+        let albedo = vec![0.5; w * h * 4];
+        let normal = [0., 0., 1., 0.].repeat(w * h);
+        let mut bright = layer(4., 0.75);
+        let mut dark = layer(0.001, 0.25);
+        let mut expected = [bright.clone(), dark.clone()];
+        for pixels in &mut expected {
+            Denoiser::new().unwrap().run(pixels, &albedo, &normal, 4, w, h).unwrap();
+        }
+        let den = Denoiser::new().unwrap();
+        den.prepare_final(w as u32, h as u32);
+        den.run_layers_interruptible(
+            &mut [&mut bright, &mut dark], &albedo, &normal, 4, w, h, None,
+        ).unwrap();
+        for (actual, reference) in [bright, dark].iter().zip(&expected) {
+            assert!(actual.iter().zip(reference).all(|(a, b)| (a - b).abs() <= 1e-6));
+        }
+    }
+
+    #[test]
     fn changing_quality_on_cached_filters_matches_a_fresh_filter() {
         let (w, h) = (32, 24);
         let input: Vec<f32> = (0..w * h)
@@ -833,6 +878,7 @@ mod tests {
             let normal: Vec<f32> = (0..width * height).flat_map(|_| [0., 0., 1., 0.]).collect();
             let mut a = input.clone();
             let mut b = input;
+            reused.prepare_final(width as u32, height as u32);
             reused
                 .run(&mut a, &albedo, &normal, 4, width, height)
                 .unwrap();

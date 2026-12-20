@@ -7,7 +7,16 @@ license.workspace = true
 publish = false
 
 [dependencies]
-glam = "0.30"
-png = "0.18"
+pm-modeling-core = { path = "../modeling-core" }
+pm-studio = { path = "../../../../engine/crates/pm-studio", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[features]
+render = ["dep:pm-studio"]
+oidn = ["render", "pm-studio/oidn"]
+
+[[bin]]
+name = "pm-studio-render"
+path = "src/bin/pm-studio-render.rs"
+required-features = ["render"]

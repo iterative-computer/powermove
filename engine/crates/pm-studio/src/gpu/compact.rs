@@ -1,10 +1,30 @@
 //! GPU active-pixel stream compaction for adaptive path tracing.
-use super::{Renderer, rt_source, storage, trace_source, uniform};
+use super::{Renderer, storage, trace_source, uniform};
 
-const COMPACT_RT_ENTRY: &str = r#"
-@group(2) @binding(0) var<storage, read> compact_pixels: array<u32>;
-@group(2) @binding(1) var<storage, read> compact_indirect: array<u32>;
-"#;
+pub(super) const RT_ENTRY_SOURCE: &str = concat!(
+    "@group(2) @binding(0) var<storage, read> compact_pixels: array<u32>;\n",
+    "@group(2) @binding(1) var<storage, read> compact_indirect: array<u32>;\n",
+    "@compute @workgroup_size(64)\n",
+    "fn main_compact(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) groups: vec3u,\n",
+    "                @builtin(local_invocation_index) lid: u32) {\n",
+    "  // Match the regular tracer. All lanes must reach the light cache barrier.\n",
+    "  load_wg_lights(lid);\n",
+    "  let slot = gid.x + gid.y * groups.x * 64u;\n",
+    "  if (slot >= compact_indirect[3]) { return; }\n",
+    "  let idx = compact_pixels[slot];\n",
+    "  trace_pixel(vec2u(idx % P.dims.x, idx / P.dims.x), true);\n",
+    "}\n",
+);
+
+/// Fixed four-sample product batches only. Construct the first list at
+/// the requested minimum. After that, a pixel can leave the list
+/// only at a coverage floor (16, 64, 128) or a specular floor (16, 24,
+/// 32, 128). Flags and mixed coverage persist. The host caps this mode
+/// at 128. Adaptive noise tests must still rebuild after every batch.
+pub(super) fn refresh_product_list(completed: u32, minimum: u32) -> bool {
+    completed == minimum.next_multiple_of(4)
+        || (completed >= minimum && matches!(completed, 8 | 12 | 16 | 24 | 32 | 40 | 48 | 56 | 64 | 80 | 96))
+}
 
 const COMPACT_SW_ENTRY: &str = r#"
 @group(1) @binding(0) var<storage, read> compact_pixels: array<u32>;
@@ -13,7 +33,10 @@ const COMPACT_SW_ENTRY: &str = r#"
 
 const COMPACT_MAIN: &str = r#"
 @compute @workgroup_size(64)
-fn main_compact(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) groups: vec3u) {
+fn main_compact(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) groups: vec3u,
+                @builtin(local_invocation_index) lid: u32) {
+  // Match the regular tracer. All lanes must reach the light cache barrier.
+  load_wg_lights(lid);
   let slot = gid.x + gid.y * groups.x * 64u;
   if (slot >= compact_indirect[3]) { return; }
   let idx = compact_pixels[slot];
@@ -25,9 +48,10 @@ pub(super) struct Compaction {
     compact_layout: wgpu::BindGroupLayout,
     read_layout: wgpu::BindGroupLayout,
     reset: wgpu::ComputePipeline,
+    count: wgpu::ComputePipeline,
     pixels: wgpu::ComputePipeline,
     finalize: wgpu::ComputePipeline,
-    rt_src: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
+    rt_pl: Option<wgpu::PipelineLayout>,
     rt_trace: std::collections::HashMap<(Option<u32>, u32, bool), wgpu::ComputePipeline>,
     sw_trace: Option<wgpu::ComputePipeline>,
     active_pixels: wgpu::Buffer,
@@ -86,7 +110,7 @@ impl Compaction {
         });
         let indirect = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("compact indirect"),
-            size: 16,
+            size: 48,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::INDIRECT
                 | wgpu::BufferUsages::COPY_SRC,
@@ -116,9 +140,10 @@ impl Compaction {
             compact_layout,
             read_layout,
             reset: make("compact_reset"),
+            count: make("compact_count"),
             pixels: make("compact_pixels"),
             finalize: make("compact_finalize"),
-            rt_src: None,
+            rt_pl: None,
             rt_trace: std::collections::HashMap::new(),
             sw_trace: None,
             active_pixels,
@@ -160,25 +185,19 @@ impl Compaction {
     fn ensure_rt_trace(
         &mut self,
         device: &wgpu::Device,
+        module: &wgpu::ShaderModule,
         trace_layout: &wgpu::BindGroupLayout,
         rt_layout: &wgpu::BindGroupLayout,
         cap_mask: Option<u32>,
         cap_mask2: u32,
         opaque_native: bool,
     ) -> &wgpu::ComputePipeline {
-        let (module, pl) = self.rt_src.get_or_insert_with(|| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("trace rt compact"),
-                source: wgpu::ShaderSource::Wgsl(
-                    format!("{}\n{COMPACT_RT_ENTRY}{COMPACT_MAIN}", rt_source()).into(),
-                ),
-            });
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let pl = self.rt_pl.get_or_insert_with(|| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("trace rt compact"),
                 bind_group_layouts: &[Some(trace_layout), Some(rt_layout), Some(&self.read_layout)],
                 immediate_size: 0,
-            });
-            (module, pl)
+            })
         });
         let key = (cap_mask, cap_mask2, opaque_native);
         if !self.rt_trace.contains_key(&key) {
@@ -261,6 +280,7 @@ impl Renderer {
             let rt = self.rt.as_ref().unwrap();
             let _ = compact.ensure_rt_trace(
                 &self.device,
+                &rt.module,
                 &self.trace_layout,
                 &rt.layout,
                 specialize_mask,
@@ -317,8 +337,8 @@ impl Renderer {
                 },
             ],
         });
-        // Separate compute passes guarantee Metal storage-buffer barriers
-        // between reset -> pixel compaction -> indirect arg finalization.
+        // Separate compute passes guarantee Metal storage-buffer barriers:
+        // reset -> bucket count -> prefix/indirect finalize -> ordered bucket scatter.
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_bind_group(0, &group, &[]);
@@ -328,7 +348,7 @@ impl Renderer {
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_bind_group(0, &group, &[]);
-            pass.set_pipeline(&compact.pixels);
+            pass.set_pipeline(&compact.count);
             pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
         {
@@ -336,6 +356,12 @@ impl Renderer {
             pass.set_bind_group(0, &group, &[]);
             pass.set_pipeline(&compact.finalize);
             pass.dispatch_workgroups(1, 1, 1);
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_bind_group(0, &group, &[]);
+            pass.set_pipeline(&compact.pixels);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
         if copy_count {
             enc.copy_buffer_to_buffer(&compact.indirect, 0, &compact.count_readback, 0, 16);
@@ -392,6 +418,7 @@ impl Renderer {
             let rt = self.rt.as_ref().unwrap();
             let pipe = compact.ensure_rt_trace(
                 &self.device,
+                &rt.module,
                 &self.trace_layout,
                 &rt.layout,
                 specialize_mask,
@@ -417,6 +444,22 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn product_lists_refresh_at_every_possible_stop() {
+        for minimum in 16u32..=128 {
+            for floor in [16, 24, 32, 64, 128] {
+                let mut active = true;
+                for completed in (0..128).step_by(4) {
+                    let needed = completed < minimum.max(floor);
+                    if super::refresh_product_list(completed, minimum) {
+                        active = needed;
+                    }
+                    assert_eq!(active, needed, "minimum={minimum} floor={floor} after={completed}");
+                }
+            }
+        }
+    }
+
     // Even a two-triangle material can cover every pixel. Use an odd extent
     // above 65,535 * 64 so the second dispatch row has inactive lanes.
     #[test]
