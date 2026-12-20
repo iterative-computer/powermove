@@ -1181,12 +1181,9 @@ fn set_layer(cx: &mut Cx<'_>, layer_id: &str, p: &LayerPatch) -> Result<(), Comm
                             let Some(g) = s.layers().get(index) else {
                                 return Ok(None);
                             };
-                            let b = s.group_bounds(
-                                g,
-                                0.0,
-                                &mut *measure,
-                                &mut pm_eval::bounds::NoHost,
-                            )?;
+                            let mut models = pm_wasm::geometry::Models::default();
+                            let mut host = super::groups::GroupHost::new(&mut models);
+                            let b = s.group_bounds(g, 0.0, &mut *measure, &mut host)?;
                             Ok(b.and_then(|b| b.z).map(|(z0, z1)| (z0 + z1) / 2.0))
                         })
                     })?;
