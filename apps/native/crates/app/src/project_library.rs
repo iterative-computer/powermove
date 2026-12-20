@@ -801,14 +801,14 @@ impl ProjectLibrary {
 const PRESET_COUNT: usize = pm_builtins::RESOLUTIONS.len();
 /// Space either side of Home's sheet content: the title, the controls and
 /// the cards share this one inset.
-const INSET: f32 = 24.;
+pub(crate) const INSET: f32 = 24.;
 /// The header row, and the height of what stands in it: the search pill and
 /// the icon actions, with their glyph.
-const HEADER: f32 = 48.;
+pub(crate) const HEADER: f32 = 48.;
 /// The search pill is at most this wide, and leaves this much of the sheet
 /// to the title and the actions.
-const SEARCH_MAX: f32 = 360.;
-const SEARCH_ROOM: f32 = 320.;
+pub(crate) const SEARCH_MAX: f32 = 360.;
+pub(crate) const SEARCH_ROOM: f32 = 320.;
 /// A cell of the grid/list switch.
 const VIEW_CELL: (f32, f32) = (30., 24.);
 /// Cards are this wide when four or more fit, and never narrower than the
@@ -816,7 +816,7 @@ const VIEW_CELL: (f32, f32) = (30., 24.);
 const CARD: f32 = 240.;
 /// A card's round "more" button.
 const MORE: f32 = 24.;
-const CARD_LEAST: f32 = 160.;
+pub(crate) const CARD_LEAST: f32 = 160.;
 /// Each project whose name another shares, numbered among them from 2 in the
 /// order of their ids (which never change, so an edit renumbers nothing);
 /// the first keeps its name as it is.

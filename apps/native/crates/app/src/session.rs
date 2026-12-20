@@ -2570,8 +2570,16 @@ impl Controller {
         self.builtins.natives.published.replace(Some(p.clone()));
         let shape = (self.duration(), self.work_area());
         if let Some(previous) = &self.published {
+            // A project arriving (opening, or another project's publication
+            // before this one) brings its agent-made panels in built: only
+            // an edit to them while it shows plays the dot build (owner,
+            // 2026-12-20: the dither on opening a project is annoying).
+            let arriving = self.opening
+                || self.settling.is_some()
+                || previous.snapshot.doc_id != p.snapshot.doc_id;
+            let before = if arriving { &p.workspace } else { &previous.workspace };
             self.workspace_json
-                .follow(&mut self.panel_builds, &previous.workspace, &p.workspace);
+                .follow(&mut self.panel_builds, before, &p.workspace);
         }
         let selection_changed = previous
             .as_ref()

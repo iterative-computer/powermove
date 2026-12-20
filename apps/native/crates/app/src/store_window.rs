@@ -394,6 +394,9 @@ pub struct StoreWindow {
     pub page: Page,
     pub query: String,
     search: Option<Entity<NativeControl>>,
+    /// The header's Publish button, the system's push button as Home's.
+    publish_button: Option<Entity<NativeControl>>,
+    kind_anchor: Rc<RefCell<Option<Bounds<Pixels>>>>,
     #[cfg(test)]
     capture_account: Option<&'static str>,
     pub focus: FocusHandle,
@@ -501,6 +504,8 @@ impl StoreWindow {
             page: Page::Extensions,
             query: String::new(),
             search: None,
+            publish_button: None,
+            kind_anchor: Default::default(),
             #[cfg(test)]
             capture_account: None,
             focus: cx.focus_handle(),
@@ -1994,8 +1999,11 @@ impl StoreWindow {
 
     fn content_width(&self, window: &Window) -> f32 {
         let t = &self.tokens;
-        (f32::from(window.viewport_size().width) - t.metrics.settings_sidebar - 2. * t.space.xxl)
-            .clamp(0., t.metrics.store_column)
+        (f32::from(window.viewport_size().width)
+            - t.metrics.sidebar
+            - t.metrics.dock_gap
+            - 2. * crate::project_library::INSET)
+            .max(0.)
     }
 
     fn settling(
@@ -2165,60 +2173,7 @@ impl StoreWindow {
         let t = &self.tokens;
         let known = self.known_listings();
         let items = self.display_listings();
-        let counts = kind_counts(&known);
-        let chip = |filter: Option<usize>, label: &str, count| {
-            let id = filter.map_or_else(
-                || "store-filter-all".to_owned(),
-                |i| format!("store-filter-{}", KINDS[i].0),
-            );
-            let selector = id.clone();
-            self.kit()
-                .button(id, format!("{label}  {count}"), Button::Quiet, None, None)
-                .debug_selector(move || selector.clone())
-                .rounded_full()
-                .when(self.kind_filter == filter, |d| {
-                    d.bg(rgb(t.colors.fill_strong))
-                })
-                .on_click(cx.listener(move |v, _, _, cx| v.set_kind_filter(filter, cx)))
-        };
-        let anchor = self.sort_anchor.clone();
-        let sort = self
-            .kit()
-            .button(
-                "store-sort",
-                format!("Sort: {}", self.sort.label()),
-                Button::Quiet,
-                None,
-                Some("chevron.down"),
-            )
-            .child(
-                canvas(
-                    move |bounds, _, _| *anchor.borrow_mut() = Some(bounds),
-                    |_, _, _, _| (),
-                )
-                .absolute()
-                .inset_0()
-                .size_full(),
-            )
-            .on_click(cx.listener(|v, _, window, cx| v.open_sort_menu(window, cx)));
-        let mut body = div().flex().flex_col().gap(px(t.space.md)).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(t.space.xs))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .flex_1()
-                        .gap(px(t.space.xs))
-                        .child(chip(None, "All", known.len()))
-                        .children(counts.into_iter().enumerate().filter_map(|(i, count)| {
-                            (count > 0).then(|| chip(Some(i), KINDS[i].1, count))
-                        })),
-                )
-                .child(sort),
-        );
+        let mut body = div().flex().flex_col().gap(px(t.space.xs));
         body = body.children(
             items
                 .iter()
@@ -2360,7 +2315,7 @@ impl StoreWindow {
     }
 
     fn row_preview_width(&self) -> f32 {
-        self.tokens.metrics.control * 5.
+        self.tokens.metrics.control * 4.
     }
 
     fn catalog_row(
@@ -2504,6 +2459,8 @@ impl StoreWindow {
             .items_center()
             .gap(px(t.space.lg))
             .p(px(t.space.sm))
+            // The tile lines up with the header's text; the wash reaches out.
+            .mx(px(-t.space.sm))
             .corner(t, t.radius.lg)
             .hover_style(|d| d.bg(rgb(c.fill)))
             .child(tile.corner(t, t.radius.nested(t.radius.lg, t.space.sm)))
@@ -2517,7 +2474,7 @@ impl StoreWindow {
                     .child(
                         div()
                             .truncate()
-                            .text_role(t, Text::Heading)
+                            .text_role(t, Text::Title)
                             .child(name.to_owned()),
                     )
                     .when(!tagline.is_empty(), |d| {
@@ -2552,98 +2509,37 @@ impl StoreWindow {
             )
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> Div {
+    /// Home's sidebar: quiet navigation rows on the window's own ground,
+    /// the account at the foot; no group names, no counts but what waits.
+    fn sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = &self.tokens;
-        let c = &t.colors;
-        let installed = match &self.library {
-            Load::Ready(items) => items.as_slice(),
-            _ => &[],
-        };
+        let m = &t.metrics;
         let identity = crate::cloud::store_identity(cx);
         #[cfg(test)]
         let identity = identity.or_else(|| self.capture_account.map(str::to_owned));
         let updates = self.waiting_updates().count();
         let nav = |page, id: &'static str, label: &str, symbol: &str, count: Option<usize>| {
-            let badge = page == Page::Updates;
             self.kit()
-                .nav_row(
-                    id,
-                    symbol,
-                    label.to_owned(),
-                    count.filter(|_| !badge),
-                    self.page == page,
-                )
+                .nav_row(id, symbol, label.to_owned(), count, self.page == page)
                 .debug_selector(move || id.into())
-                .when_some(count.filter(|_| badge), |d, n| {
-                    d.aria_label(format!("{label}, {n}")).child(
-                        div()
-                            .flex_none()
-                            .rounded_full()
-                            .px(px(t.space.xs))
-                            .bg(rgb(c.accent))
-                            .text_color(rgb(c.selected_text))
-                            .text_role(t, Text::Caption)
-                            .font_features(kit::tabular())
-                            .child(n.to_string()),
-                    )
-                })
+                .when_some(count, |d, n| d.aria_label(format!("{label}, {n}")))
                 .on_click(cx.listener(move |v, _, _, cx| v.set_page(page, cx)))
         };
         div()
+            .id("store-sidebar")
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(t.metrics.settings_sidebar))
-            .p(px(Kit::SIDEBAR_INSET))
-            .gap(px(t.space.xs))
-            .when(!self.embedded, |d| d.bg(rgb(c.panel_secondary)))
-            .child(div().mb(px(t.space.md)).children(self.search.clone()).when(
-                self.search.is_none(),
-                |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(t.space.xs))
-                            .h(px(t.metrics.control))
-                            .px(px(t.space.sm))
-                            .corner(t, t.radius.md)
-                            .bg(rgb(c.fill))
-                            .text_role(t, Text::Caption)
-                            .text_color(rgb(c.muted))
-                            .child(self.kit().symbol(
-                                "magnifyingglass",
-                                t.metrics.symbol_inline,
-                                Weight::Regular,
-                                c.muted,
-                            ))
-                            .child(div().flex_1().truncate().child("Search extensions"))
-                            .child(div().text_color(rgb(c.faint)).child("⌘K")),
-                    )
-                },
-            ))
-            .child(nav(
-                Page::Extensions,
-                "store-extensions",
-                "Extensions",
-                "sparkle",
-                None,
-            ))
-            .child(
-                div()
-                    .px(px(t.space.sm))
-                    .mt(px(t.space.md))
-                    .text_role(t, Text::Caption)
-                    .text_color(rgb(c.muted))
-                    .child("YOUR LIBRARY"),
-            )
-            .child(nav(
-                Page::Installed,
-                "store-library",
-                "Installed",
-                "square.grid.2x2",
-                Some(installed.len()),
-            ))
+            .w(px(m.sidebar))
+            .h_full()
+            .px(px(Kit::SIDEBAR_INSET))
+            .pt(px(t.space.sm))
+            .pb(px(m.dock_gap))
+            .role(Role::Group)
+            .aria_label("Store")
+            .child(nav(Page::Extensions, "store-extensions", "Extensions", "sparkle", None))
+            .child(div().h(px(t.space.lg)))
+            .child(nav(Page::Installed, "store-library", "Installed", "square.grid.2x2", None))
             .child(nav(
                 Page::Updates,
                 "store-updates",
@@ -2651,81 +2547,13 @@ impl StoreWindow {
                 "arrow.clockwise",
                 (updates > 0).then_some(updates),
             ))
-            .child(nav(
-                Page::MadeByYou,
-                "store-made-by-you",
-                "Made by you",
-                "pencil",
-                Some(self.yours.len()),
-            ))
+            .child(nav(Page::MadeByYou, "store-made-by-you", "Made by You", "pencil", None))
             .child(div().flex_1())
-            .child(
-                self.button("store-publish-start", "Publish an Extension", true, false)
-                    .on_click(cx.listener(|v, _, _, cx| v.show_made_library(cx))),
-            )
             .children(identity.map(|handle| {
-                let initial = handle
-                    .trim_start_matches('@')
-                    .chars()
-                    .next()
-                    .unwrap_or('?')
-                    .to_uppercase()
-                    .to_string();
-                let publisher = handle.trim_start_matches('@');
-                let published: HashSet<_> = self
-                    .yours
-                    .iter()
-                    .filter_map(|item| item.coordinate.as_deref())
-                    .chain(self.just_published.as_deref())
-                    .filter(|coordinate| {
-                        coordinate
-                            .split_once('/')
-                            .is_some_and(|(name, _)| name == publisher)
-                    })
-                    .collect();
-                let known = self.known_listings();
-                let detail = self.detail.as_ref().and_then(|(_, detail)| match detail {
-                    Load::Ready(detail) => Some(&detail.listing),
-                    _ => None,
-                });
-                let installs: Option<u64> = published.iter().try_fold(0u64, |sum, coordinate| {
-                    let item = detail
-                        .into_iter()
-                        .chain(known.iter())
-                        .find(|item| item.coordinate() == *coordinate)?;
-                    Some(sum.saturating_add(item.install_count))
-                });
-                let mut summary = format!("{} published", published.len());
-                if let Some(installs) = installs.filter(|_| !published.is_empty()) {
-                    summary.push_str(&format!(" · {} installs", short_count(installs)));
-                }
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(t.space.sm))
-                    .p(px(t.space.sm))
-                    .child(
-                        div()
-                            .size(px(t.settings.avatar))
-                            .rounded_full()
-                            .bg(rgb(c.fill_strong))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(initial),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(div().truncate().child(handle))
-                            .children((!published.is_empty()).then(|| {
-                                div()
-                                    .text_role(t, Text::Caption)
-                                    .text_color(rgb(c.muted))
-                                    .child(summary)
-                            })),
-                    )
+                self.kit()
+                    .nav_row("store-account", "person.crop.circle.fill", handle.clone(), None, false)
+                    .debug_selector(|| "store-account".into())
+                    .aria_label(handle)
             }))
     }
     /// Whether the extension runs: on, and not stopped for this run.
@@ -3741,24 +3569,8 @@ impl StoreWindow {
         let t = &self.tokens;
         let (c, m) = (&t.colors, &t.metrics);
         let shown = self.transitions.page().1;
-        let back = div()
-            .flex()
-            .items_center()
-            .gap(px(t.space.xs))
-            .mb(px(t.space.xl))
-            .opacity(shown)
-            .child(
-                self.kit()
-                    .icon_button("store-back", "chevron.left", "Back", false)
-                    .debug_selector(|| "store-back".into())
-                    .on_click(cx.listener(|v, _, _, cx| v.back(cx))),
-            )
-            .child(
-                div()
-                    .text_role(t, Text::Label)
-                    .text_color(rgb(c.muted))
-                    .child(format!("{} / {}", self.page.title(), listing.name)),
-            );
+        // Back is the header's (`render`), beside the page's title.
+        let back = div().pt(px(t.space.md));
         let icon = self.icon_for_url(listing.icon_url.as_deref());
         let hero = self.icon_well(&listing.repo_id, icon.clone(), self.hero_size());
         let seal = listing.verified.then(|| {
@@ -4483,52 +4295,85 @@ impl Render for StoreWindow {
             .relative()
             .left(px(x))
             .when(self.detail.is_none(), |d| d.opacity(opacity));
-        // v1.2.0's Store column: a readable width centred however wide the
-        // window grows. A list page says what happened under its header; a
-        // detail page says it under its action (`detail_view`).
-        let mut column = div()
+        // Home's layout: the sidebar on the window's ground, and one inset
+        // sheet holding Home's header (the title, the search in the middle,
+        // the page's actions; then a quiet count and text actions) over the
+        // page.
+        let (c, m) = (&t.colors, &t.metrics);
+        use crate::project_library::{CARD_LEAST, HEADER, INSET, SEARCH_MAX, SEARCH_ROOM};
+        self.ensure_publish_button(window, cx);
+        let sheet = (f32::from(window.viewport_size().width) - m.sidebar - m.dock_gap).max(0.);
+        let search_width = SEARCH_MAX.min(sheet - SEARCH_ROOM).max(CARD_LEAST);
+        let search = match self.search.clone() {
+            Some(field) => div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .h(px(m.control))
+                .child(field),
+            None => self.kit().search(None, Some("⌘K")),
+        }
+        .w(px(search_width));
+        let side = || div().flex().flex_1().min_w(px(0.)).items_center();
+        let heading = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(t.space.xs))
+            .children(self.detail.is_some().then(|| {
+                self.kit()
+                    .icon_button("store-back", "chevron.left", "Back", false)
+                    .debug_selector(|| "store-back".into())
+                    .on_click(cx.listener(|v, _, _, cx| v.back(cx)))
+            }))
+            .child(
+                div()
+                    .id("store-heading")
+                    .role(Role::Heading)
+                    .text_role(&t, Text::Headline)
+                    .child(self.page.title()),
+            );
+        let actions = if self.page == Page::Updates {
+            Some(self.updates_actions(cx).into_any_element())
+        } else if self.page == Page::MadeByYou {
+            None
+        } else {
+            Some(match &self.publish_button {
+                Some(button) => button.clone().into_any_element(),
+                None => self
+                    .button("store-publish-start", "Publish Extension", true, false)
+                    .on_click(cx.listener(|v, _, _, cx| v.show_made_library(cx)))
+                    .into_any_element(),
+            })
+        };
+        let title_row = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(t.space.xl))
+            .h(px(HEADER))
+            .child(side().child(heading))
+            .child(search)
+            .child(side().justify_end().gap(px(t.space.sm)).children(actions));
+        let controls_row = (self.detail.is_none()).then(|| self.controls_row(cx));
+        let header = div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_w(px(0.))
-            .max_w(px(t.metrics.store_column));
+            .flex_none()
+            .gap(px(t.space.lg))
+            .px(px(INSET))
+            .pb(px(t.space.md))
+            .child(title_row)
+            .children(controls_row);
+        let mut column = div().flex().flex_col().w_full().min_w(px(0.));
         if self.detail.is_none() {
-            column = column
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .mb(px(t.space.xl))
-                        .child(
-                            div()
-                                .id("store-heading")
-                                .role(Role::Heading)
-                                .text_role(&t, Text::Display)
-                                .child(self.page.title()),
-                        )
-                        .children((self.page == Page::Updates).then(|| self.updates_actions(cx))),
-                )
-                .children(self.message_line(cx));
+            column = column.children(self.message_line(cx));
         }
         let [top_slots, bottom_slots] = ["store.top", "store.bottom"]
             .map(|id| crate::builtins::window_slot(self.slot_owner.as_ref(), id, &t, window, cx));
         let slot_row = |slots: Vec<AnyElement>| {
-            (!slots.is_empty()).then(|| {
-                div()
-                    .flex()
-                    .flex_none()
-                    .justify_center()
-                    .px(px(t.space.xxl))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .w_full()
-                            .max_w(px(t.metrics.store_column))
-                            .children(slots),
-                    )
-            })
+            (!slots.is_empty())
+                .then(|| div().flex().flex_none().flex_col().px(px(INSET)).children(slots))
         };
         let top_slots = slot_row(top_slots);
         let bottom_slots = slot_row(bottom_slots);
@@ -4542,42 +4387,215 @@ impl Render for StoreWindow {
             } else {
                 &self.scroll
             })
-            // v1.2.0's page starts 48 pt down.
-            .pt(px(t.space.section + t.space.xl))
+            .pt(px(t.space.sm))
             .pb(px(t.space.section * 2.))
-            .px(px(t.space.xxl))
-            .child(div().flex().justify_center().child(column.child(content)));
-        div()
-            .size_full()
+            .px(px(INSET))
+            .child(column.child(content));
+        let sheet = div()
+            .relative()
+            .flex_1()
+            .min_w(px(0.))
+            .mr(px(m.dock_gap))
+            .mb(px(m.dock_gap))
             .flex()
             .flex_col()
-            .when(!self.embedded, |d| d.bg(rgb(t.colors.window)))
+            .corner(&t, m.panel_radius)
+            .bg(rgb(c.panel))
+            .elevated(&t, pm_design::Elevation::Panel)
+            .overflow_hidden()
+            .child(header)
+            .children(top_slots)
+            .child(body)
+            .children(bottom_slots);
+        div()
+            .id("store")
+            .size_full()
+            .flex()
+            .when(!self.embedded, |d| d.bg(rgb(t.colors.window)).pt(px(t.metrics.toolbar)))
             .text_color(rgb(t.colors.text))
             .text_role(&t, Text::Body)
             .font_family(pm_design::TEXT_FONT)
-            .when(!self.embedded, |d| d.pt(px(t.metrics.toolbar)))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(self.sidebar(cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .bg(rgb(t.colors.window))
-                            .children(top_slots)
-                            .child(body)
-                            .children(bottom_slots),
-                    ),
-            )
+            .child(self.sidebar(cx))
+            .child(sheet)
             .child(self.kit().settle())
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .into_any_element()
+    }
+}
+impl StoreWindow {
+    /// The header's Publish button: the system's push button, as Home's
+    /// New Project (a window that cannot host it keeps the drawn one).
+    fn ensure_publish_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.publish_button.is_some() || !pm_shell::text::available(window) {
+            return;
+        }
+        let tokens = self.tokens.clone();
+        let button = cx.new(|cx| {
+            NativeControl::new(
+                ControlSpec {
+                    kind: Kind::Push,
+                    label: "Publish Extension",
+                    identifier: "store.publish",
+                    value: &Value::Null,
+                    options: vec![],
+                    disabled: false,
+                    default: false,
+                    destructive: false,
+                    inline: false,
+                    quiet: false,
+                    pull: false,
+                    tint: None,
+                    symbol: Some("square.and.arrow.up"),
+                    glass: false,
+                    well: false,
+                },
+                &tokens,
+                window,
+                cx,
+            )
+        });
+        cx.subscribe(&button, |v: &mut Self, _, _: &Value, cx| v.show_made_library(cx))
+            .detach();
+        self.publish_button = Some(button);
+    }
+    /// Home's text action: a symbol and a label in the muted ink, washed
+    /// under the pointer; it opens our menu.
+    fn text_action(
+        &self,
+        id: &'static str,
+        symbol: &str,
+        label: String,
+        anchor: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    ) -> Stateful<Div> {
+        let t = &self.tokens;
+        let (c, m) = (&t.colors, &t.metrics);
+        let kit = self.kit();
+        let action = div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(t.space.sm))
+            .h(px(m.control))
+            .px(px(t.space.md + t.space.hair))
+            .rounded(px(t.radius.md))
+            .role(Role::Button)
+            .tab_index(0)
+            .aria_label(label.clone())
+            .text_role(t, Text::Body)
+            .text_color(rgb(c.muted))
+            .child(kit.symbol(symbol, m.symbol_toolbar, Weight::Regular, c.muted))
+            .child(label)
+            .child(
+                canvas(
+                    move |bounds, _, _| *anchor.borrow_mut() = Some(bounds),
+                    |_, _, _, _| (),
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            );
+        kit.wash(action, kit::key(id), t.radius.md)
+    }
+    /// The header's second row: how many the page lists, then (in the
+    /// catalogue) what kind it shows and its order, as Home's sort.
+    fn controls_row(&self, cx: &mut Context<Self>) -> Div {
+        let t = &self.tokens;
+        let (c, m) = (&t.colors, &t.metrics);
+        let plural = |n: usize, one: &str, many: &str| {
+            format!("{n} {}", if n == 1 { one } else { many })
+        };
+        let count = match self.page {
+            Page::Extensions => plural(self.display_listings().len(), "extension", "extensions"),
+            Page::Installed => match &self.library {
+                Load::Ready(items) => plural(items.len(), "extension", "extensions"),
+                _ => String::new(),
+            },
+            Page::Updates => {
+                let n = self.waiting_updates().count();
+                if n == 0 {
+                    "Up to date".into()
+                } else {
+                    plural(n, "update", "updates")
+                }
+            }
+            Page::MadeByYou => plural(self.yours.len(), "extension", "extensions"),
+        };
+        let mut row = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(t.space.md))
+            .h(px(m.control))
+            .child(
+                div()
+                    .id("store-count")
+                    .flex_none()
+                    .text_role(t, Text::Body)
+                    .font_features(kit::tabular())
+                    .text_color(rgb(c.muted))
+                    .aria_label(count.clone())
+                    .child(count),
+            )
+            .child(div().flex_1());
+        if self.page == Page::Extensions {
+            let kind = self.kind_filter.map_or("All Kinds", |i| KINDS[i].1);
+            row = row
+                .child(
+                    self.text_action(
+                        "store-kind",
+                        "line.3.horizontal.decrease",
+                        kind.to_owned(),
+                        self.kind_anchor.clone(),
+                    )
+                    .on_click(cx.listener(|v, _, window, cx| v.open_kind_menu(window, cx))),
+                )
+                .child(
+                    self.text_action(
+                        "store-sort",
+                        "arrow.up.arrow.down",
+                        self.sort.label().to_owned(),
+                        self.sort_anchor.clone(),
+                    )
+                    .on_click(cx.listener(|v, _, window, cx| v.open_sort_menu(window, cx))),
+                );
+        }
+        row
+    }
+    fn open_kind_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bounds) = *self.kind_anchor.borrow() else {
+            return;
+        };
+        let known = self.known_listings();
+        let counts = kind_counts(&known);
+        let kinds: Vec<Option<usize>> = std::iter::once(None)
+            .chain((0..KINDS.len()).filter(|&i| counts[i] > 0).map(Some))
+            .collect();
+        let options: Vec<Value> = kinds
+            .iter()
+            .map(|kind| {
+                json!({
+                    "label": kind.map_or("All Kinds", |i| KINDS[i].1),
+                    "checked": *kind == self.kind_filter,
+                })
+            })
+            .collect();
+        let this = cx.entity().downgrade();
+        crate::v4_native::menu_at(
+            window,
+            &options,
+            crate::v4_native::Place::Below(bounds),
+            cx,
+            move |index, cx| {
+                let Some(kind) = index.and_then(|i| kinds.get(i).copied()) else {
+                    return;
+                };
+                let _ = this.update(cx, |v, cx| v.set_kind_filter(kind, cx));
+            },
+        );
     }
 }
 /// A listing's artwork when it has none: two hues fixed by its repository
