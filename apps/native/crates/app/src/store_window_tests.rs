@@ -2,6 +2,7 @@
 //! registry's wire contract (packages/registry/src/wire) and signs its
 //! releases with a test key, driven by clicks as a person would.
 use crate::store_window::{Page, Services, StoreWindow};
+use pm_services::surfaces::store::KINDS;
 use ed25519_dalek::{Signer, SigningKey};
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
 use pm_compat_runner::store_install;
@@ -906,11 +907,15 @@ fn kinds_and_search_narrow_the_catalog() {
     let mut cx = TestAppContext::single();
     let (view, cx) = open(&mut cx, services(&f, true));
     settle(&view, cx, "storefront", |v| ready(&v.shelves));
-    click(cx, "store-filter-panels");
+    // The kind is the header's text action, a menu (as Home's sort).
+    assert!(cx.debug_bounds("store-kind").is_some());
+    assert!(cx.debug_bounds("store-sort").is_some());
+    let panels = KINDS.iter().position(|(kind, _)| *kind == "panels");
+    view.update(cx, |v, cx| v.set_kind_filter(panels, cx));
     settle(&view, cx, "panels", |v| {
         v.page == Page::Extensions && cx_rows(v) == ["shot-notes"]
     });
-    click(cx, "store-filter-all");
+    view.update(cx, |v, cx| v.set_kind_filter(None, cx));
     assert_eq!(view.read_with(cx, |v, _| v.page), Page::Extensions);
     view.update(cx, |v, cx| v.set_query("glow", cx));
     settle(&view, cx, "search", |v| cx_rows(v) == ["soft-glow"]);
