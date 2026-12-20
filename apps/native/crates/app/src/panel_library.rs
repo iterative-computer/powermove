@@ -1106,7 +1106,9 @@ impl Render for PanelLibrary {
             .pt(px(m.toolbar))
             .px(px(st.sidebar_inset))
             .pb(px(st.sidebar_inset))
-            .bg(pm_shell::view::tint(ground, ground_alpha))
+            // Translucent: Settings' sidebar material shows through (set up
+            // under the window by `settings_family_chrome`); solid otherwise.
+            .when(!t.translucent(), |d| d.bg(pm_shell::view::tint(ground, ground_alpha)))
             .children(self.search.clone().map(|field| div().mb(px(t.space.md)).child(field)));
         for page in Page::ALL {
             let heading = match page {
@@ -1966,9 +1968,9 @@ fn open_library(editor: Entity<Controller>, cx: &mut App) {
                 size(px(st.window_width), px(st.window_default_height)),
             )))),
         |window, cx| {
-            if tokens.translucent() {
-                pm_shell::window_backdrop(window, &tokens);
-            }
+            // Settings' frame: the traffic lights on the title's line and the
+            // system sidebar material under the source list.
+            pm_shell::settings_family_chrome(window, &tokens, st.sidebar);
             cx.new(|cx| {
                 // Follows the editor: panels, workspaces, what's open
                 // (the layout lives in the shell's editor view).

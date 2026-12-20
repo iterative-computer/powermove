@@ -827,6 +827,65 @@ pub fn window_backdrop(w: &gpui::Window, t: &Tokens) {
     let view = backdrop(mtm, &content);
     ground(&window, &view, t, &ControlStyleRegistry::default());
 }
+/// A window of the Settings family drawn by GPUI (the Panel Library), framed
+/// as Settings is: an empty unified toolbar gives the title bar Settings'
+/// height, so the traffic lights sit on the page title's line; and, on a
+/// translucent window, the system's sidebar material (with Settings' dark
+/// veil) stands under the leading `sidebar` points, over the backdrop, for
+/// GPUI's sidebar to leave unpainted.
+pub fn settings_family_chrome(w: &gpui::Window, t: &Tokens, sidebar: f32) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(gpui) = gpui_view(w) else {
+        return;
+    };
+    let (Some(window), Some(content)) =
+        (gpui.window(), gpui.window().and_then(|w| w.contentView()))
+    else {
+        return;
+    };
+    let toolbar =
+        NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &NSString::from_str("PMSettingsFamily"));
+    toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
+    toolbar.setAllowsUserCustomization(false);
+    window.setToolbar(Some(&toolbar));
+    window.setToolbarStyle(NSWindowToolbarStyle::Unified);
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    if !t.translucent() {
+        return;
+    }
+    let backdrop = backdrop(mtm, &content);
+    ground(&window, &backdrop, t, &ControlStyleRegistry::default());
+    let frame = NSRect::new(
+        NSPoint::new(0., 0.),
+        NSSize::new(f64::from(sidebar), content.bounds().size.height),
+    );
+    let pinned =
+        NSAutoresizingMaskOptions::ViewHeightSizable | NSAutoresizingMaskOptions::ViewMaxXMargin;
+    let dark = t.scheme == Scheme::Dark;
+    let material = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
+    material.setMaterial(NSVisualEffectMaterial::Sidebar);
+    material.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    material.setState(if dark {
+        NSVisualEffectState::Active
+    } else {
+        NSVisualEffectState::FollowsWindowActiveState
+    });
+    material.setAutoresizingMask(pinned);
+    content.addSubview_positioned_relativeTo(&material, NSWindowOrderingMode::Above, Some(&backdrop));
+    if dark {
+        let veil = NSView::initWithFrame(NSView::alloc(mtm), frame);
+        veil.setWantsLayer(true);
+        if let Some(layer) = veil.layer() {
+            layer.setBackgroundColor(Some(
+                &native_color_alpha(t.colors.black, f64::from(t.settings.dark_veil)).CGColor(),
+            ));
+        }
+        veil.setAutoresizingMask(pinned);
+        content.addSubview_positioned_relativeTo(&veil, NSWindowOrderingMode::Above, Some(&material));
+    }
+}
 /// A sidebar's ground, `width` wide and `height` tall at the content view's
 /// leading edge: the chrome's one tone (`Tokens::ground`), the window tint
 /// over the same behind-window blur as the ground around the content sheet,
