@@ -882,3 +882,41 @@ test("opening Shortcuts with 260 commands sends one commit, not five", async () 
   root.dispose();
   model.dispose();
 });
+
+test("General lets the user choose GPT Sol on Aero for imported parts", async () => {
+  const f = fixture({
+    rows: [
+      {
+        id: "modelPartOrganizer",
+        section: "general",
+        group: "3D Models",
+        label: "Organize Parts on Import",
+        binding: "builtin:settings:1:modelPartOrganizer",
+        control: "choice",
+        value: "auto",
+        options: [
+          { v: "auto", label: "Automatic" },
+          { v: "claude", label: "Sonnet · Claude" },
+          { v: "chatgpt", label: "GPT Terra · ChatGPT" },
+          { v: "aero-sol", label: "GPT Sol · Aero" },
+          { v: "aero-sonnet", label: "Sonnet · Aero" },
+          { v: "local", label: "Local only" },
+        ],
+      },
+    ],
+  });
+  f.model.show();
+  const { root, commits } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  const picker = root.inspect().nodes.find(
+    (n) => n.props.binding === "builtin:settings:1:modelPartOrganizer",
+  )!;
+  expect(picker.props.label).toBe("Organize Parts on Import");
+  await event(root, picker.id, "change", { value: "aero-sol" });
+  expect(f.actions).toEqual([
+    { type: "write", id: "modelPartOrganizer", value: "aero-sol" },
+  ]);
+  read(commits);
+  root.dispose();
+  f.model.dispose();
+});

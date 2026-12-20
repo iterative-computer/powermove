@@ -1093,6 +1093,18 @@ impl Backend {
                     .push(("command".into(), json!({ "name": name })));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
+            Some("write") if action["id"] == crate::part_organizer::SETTING => {
+                let choice = action["value"].as_str()
+                    .filter(|value| crate::part_organizer::valid_choice(value))
+                    .ok_or("Choose a model for organizing 3D parts")?;
+                Ok(NativeCommand::State(pm_kernel::state::StateTransaction {
+                    expected_revision: Some(self.kernel.state().revision),
+                    ops: vec![pm_kernel::state::StateOp::Setting {
+                        key: crate::part_organizer::SETTING.into(),
+                        value: Some(pm_model::Value::String(choice.into())),
+                    }],
+                }))
+            }
             Some("write") if action["id"] == "speech.onImport" => {
                 let store = crate::speech::store().ok_or("Transcription isn’t available here")?;
                 let on = action["value"]

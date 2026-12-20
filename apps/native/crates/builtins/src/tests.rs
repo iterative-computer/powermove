@@ -6475,6 +6475,7 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     select_layer(&kernel, "model");
 
     let mut presenter = properties::Properties::default();
+    presenter.part_profile = Some(dir.path().into());
     presenter.originals.insert("a1".into(), file);
     let inspector = || {
         pm_panel_inspector::Inspector::new(
@@ -6521,6 +6522,7 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
         item,
         json!({
             "v":"0","label":name,"parent":null,"depth":0,"children":0,"visible":true,"edited":false,
+            "alias":item["alias"],"raw":item["raw"],"material":item["material"],"swatch":item["swatch"],"group":"",
         })
     );
     send(&mut presenter, select(json!("0")), 0.);
@@ -6528,6 +6530,12 @@ fn properties_select_model_nodes_and_keyframe_their_transform() {
     let p = presenter.snapshot(&mut inspector(), 0., false).unwrap();
     assert_eq!(parts(&p)["parts"]["active"], "0");
     assert_eq!(parts(&p)["parts"]["activeName"], name);
+    assert_eq!(parts(&p)["parts"]["editableLabels"], true);
+    assert!(presenter.intent(&mut inspector(), native,
+        &json!({"type":"set-value","row":"3d.organize.0.label","value":"Display"}), 0.).unwrap().is_none());
+    let renamed = presenter.snapshot(&mut inspector(), 0., false).unwrap();
+    assert_eq!(parts(&renamed)["parts"]["items"][0]["alias"], "Display");
+    assert_eq!(parts(&renamed)["parts"]["items"][0]["label"], name);
     assert_eq!(parts(&p)["parts"]["activeEdited"], false);
     assert_eq!(parts(&p)["rows"].as_array().unwrap().len(), 3);
     let position = row(&p, "3d.part.0.position");
@@ -9210,4 +9218,33 @@ fn panel_header_regions_are_keyed_and_generation_scoped() {
     assert_eq!(panels.panel_header_plans(restored).len(), 2);
     panels.retire("panel-header");
     assert!(panels.panel_header_plans(restored).is_empty());
+}
+
+#[test]
+fn part_organizer_setting_round_trips_without_touching_the_agent_model() {
+    let actor = actor();
+    let kernel = actor.handle();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(kernel.clone(), identity, "settings", false).unwrap();
+    let row = |p: &Value| p["rows"].as_array().unwrap().iter()
+        .find(|r| r["id"] == "modelPartOrganizer").unwrap().clone();
+    let before = backend.settings_snapshot().unwrap();
+    assert_eq!(row(&before)["value"], "auto");
+    assert!(row(&before)["binding"].is_string());
+    let options = row(&before)["options"].clone();
+    assert!(options.as_array().unwrap().iter().any(|v|
+        v["v"] == "aero-sol" && v["label"] == "GPT Sol · Aero"
+    ));
+    let write = |value: &str| json!({"revision":before["revision"],"action":{
+        "type":"write","id":"modelPartOrganizer","value":value
+    }});
+    assert!(backend.settings_action(&write("arbitrary")).is_err());
+    let models::NativeCommand::State(tx) = backend.settings_action(&write("aero-sol")).unwrap()
+        else { panic!("Expected profile setting") };
+    kernel.state_transaction(tx).wait().unwrap().unwrap();
+    assert_eq!(row(&backend.settings_snapshot().unwrap())["value"], "aero-sol");
 }

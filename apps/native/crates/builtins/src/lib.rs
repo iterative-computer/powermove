@@ -8,6 +8,7 @@ mod agent_media;
 mod agent_reader;
 mod presets;
 mod panel_header;
+mod part_organizer;
 pub use panel_header::HeaderPlans;
 pub use agent_host::NoticeSink;
 mod agent_tasks;
@@ -372,6 +373,8 @@ pub struct Builtins {
     forks: Mutex<BTreeMap<String, (String, Value)>>,
     /// The speech store's revision Settings last published (`publish_speech_changes`).
     speech_published: std::sync::atomic::AtomicU64,
+    parts_published: std::sync::atomic::AtomicU64,
+    known_assets: Mutex<std::collections::BTreeSet<String>>,
 }
 type DropLookup = fn(&[std::path::PathBuf]) -> Option<Arc<dyn media_import::ReceivedMedia>>;
 
@@ -1977,13 +1980,16 @@ impl Builtins {
                 false,
             )),
             pool,
-            broker,
             realms: Mutex::default(),
             panel_replacements: Mutex::default(),
             extension_realms: Mutex::default(),
             forks: Mutex::default(),
             // A Settings mounted from here on reads the store as it is.
             speech_published: crate::speech::revision().into(),
+            parts_published: part_organizer::revision().into(),
+            known_assets: Mutex::new(broker.kernel.published(project)
+                .map(|p| p.media.iter().map(|m| m.id.to_string()).collect()).unwrap_or_default()),
+            broker,
         })
     }
     /// Ticket is awaited off the UI handler. First publication is delivered only
@@ -2683,6 +2689,14 @@ impl Builtins {
             .flatten()
             .map(|realm| realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()"))
     }
+    pub fn publish_part_groups(&self) -> Option<Result<Ticket<Evaluation>>> {
+        let revision = part_organizer::revision();
+        let last = self.parts_published.swap(revision, std::sync::atomic::Ordering::AcqRel);
+        (last != revision)
+            .then(|| self.realms.shared().get("inspector").cloned())
+            .flatten()
+            .map(|realm| realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()"))
+    }
     pub fn take_publications(&self) -> Vec<Publication> {
         std::mem::take(&mut *self.broker.publications.shared())
             .into_values()
@@ -2758,6 +2772,16 @@ impl Builtins {
         originals: BTreeMap<String, std::path::PathBuf>,
         observed: pm_panel_media::readiness::ObservedRuntime,
     ) {
+        // A project opened with existing media only reads cached labels. A new
+        // import may use the selected provider once its original is available.
+        {
+            let mut known = self.known_assets.shared();
+            for (id, path) in &originals {
+                if part_organizer::supported(path) && known.insert(id.clone()) {
+                    part_organizer::enqueue(path.clone(), &self.broker.agent, &self.broker.kernel);
+                }
+            }
+        }
         for entry in self.broker.all_entries() {
             let backend = entry.shared().backend.clone();
             let mut backend = backend.shared();
