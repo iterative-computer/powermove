@@ -291,6 +291,7 @@ struct PreparedScene {
     preview_shading_cut: bool,
     preview_camera: ShotCamera,
     quality: Option<crate::extract::FinalQuality>,
+    strict_sampling: bool,
     live_quality: Option<crate::extract::FinalQuality>,
     denoise: Denoise,
     live_guided: bool,
@@ -637,7 +638,7 @@ impl StudioService {
         // downgrade offline stills to fixed-budget MetalFX (`instant_export`)
         // — even for uncombined multi-layer outputs or when zero-copy OIDN init fails.
         // A video export may treat ordinary custom bounds as a budget.
-        let high_sample_custom =
+        let strict_sampling =
             quality.is_some_and(|q| q.strict_custom() || (q.custom && !source.is_video_sequence()));
         // Paused interactive viewport previews stay on the fast, interruptible
         // MetalFX path so releasing orbit/scroll never tears down MetalFX,
@@ -658,7 +659,7 @@ impl StudioService {
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         let mut instant_export = matches!(tier, Tier::Final { .. })
             && quality.is_some_and(|q| q.denoise && q.half_resolution_guides && !q.unhurried())
-            && (!high_sample_custom || interactive_preview)
+            && (!strict_sampling || interactive_preview)
             && input.view.orthographic_span.is_none()
             && request.width >= 128
             && request.height >= 72
@@ -790,7 +791,7 @@ impl StudioService {
                 failures,
             }));
         }
-        // Drop any previously held frame before resizing or overwriting ring textures.
+        // Release the previous frame before allocating the next output.
         self.held_frame = None;
         let reset = self
             .previous
@@ -812,7 +813,7 @@ impl StudioService {
                 && (separate_backdrop || outputs.len() == 2);
         }
         if let Some(q) = &mut quality {
-            if q.denoise && q.half_resolution_guides && !q.fast_denoise {
+            if !strict_sampling && q.denoise && q.half_resolution_guides && !q.fast_denoise {
                 q.min_samples = features.floor(q.min_samples, q.max_samples);
             }
         }
@@ -1165,6 +1166,7 @@ impl StudioService {
             preview_shading_cut: preview_shading_cut || coverage_changed || edited_at_playhead,
             preview_camera: camera,
             quality,
+            strict_sampling,
             live_quality,
             denoise,
             live_guided,
@@ -1268,6 +1270,7 @@ impl StudioService {
             preview_shading_cut,
             preview_camera,
             quality,
+            strict_sampling,
             live_quality,
             denoise,
             live_guided,
@@ -1358,7 +1361,6 @@ impl StudioService {
             }
         }
         drop(prior_export);
-        let high_sample_custom = quality.is_some_and(|q| q.strict_custom());
         // Detect multi-frame video exports explicitly from Frame 0 (via
         // source.is_video_sequence()) so Frame 0 uses the exact same pipeline as
         // Frames 1+, or via consecutive advancing ticks on non-preview sweeps.
@@ -1366,7 +1368,7 @@ impl StudioService {
         // custom high-sample stills never enter video-sequence mode.
         let sequence_export = matches!(tier, Tier::Final { .. })
             && !cancellable_preview
-            && !high_sample_custom
+            && !strict_sampling
             && (source.is_video_sequence()
                 || (self.previous_tier == Some(tier)
                     && self.previous.as_ref().is_some_and(|(prev, _)| next_video_frame(prev, &request))));
@@ -1431,13 +1433,7 @@ impl StudioService {
                 self.renderer.as_mut().unwrap().resize(width, height)?;
             }
             let q = quality.unwrap();
-            let bounces = if preview_final {
-                q.max_bounces.min(if heavy { 5 } else { 6 })
-            } else if (moving || sequence_export) && heavy && !q.unhurried() {
-                q.max_bounces.min(6)
-            } else {
-                q.max_bounces.min(8)
-            };
+            let bounces = native_bounces(q, preview_final, heavy, moving || sequence_export);
             let salt = match tier {
                 Tier::Final { salt, .. } => salt,
                 _ => 0,
@@ -1456,7 +1452,7 @@ impl StudioService {
             // noiseThreshold == 0). Keep multi-frame video exports (starting at
             // Frame 0 via sequence_export) on consistent single-pass native
             // tracing with Quality::Balanced OIDN (~58 ms) + GPU DoF aux smooth.
-            let adaptive_still = !sequence_export && (!moving || high_sample_custom || cancellable_preview);
+            let adaptive_still = !sequence_export && (!moving || strict_sampling || cancellable_preview);
             let oidn_q = if adaptive_still {
                 pm_studio::oidn::Quality::High
             } else {
@@ -1468,7 +1464,9 @@ impl StudioService {
                 features.native_scale(q.max_samples)
             };
             let scale = if sequence_export { scale * q.video_passes() } else { scale };
-            let adaptive_cfg = if cancellable_preview {
+            // Cancellation is independent of convergence. Only presets get a
+            // time budget or relaxed thresholds in the Full Quality viewer.
+            let adaptive_cfg = if cancellable_preview && !strict_sampling {
                 // Interactive Full Quality viewer stays responsive & cancellable
                 // while climbing up to the authored sample ceiling (capped at 1024 spp).
                 let min_spp = q.min_samples.max(8);
@@ -1481,7 +1479,7 @@ impl StudioService {
                     budget_ms: 2600u64 * u64::from(scale.clamp(1, 2)),
                     fast_adaptive: q.noise_threshold > 0.0,
                 }
-            } else if q.strict_custom() {
+            } else if strict_sampling {
                 // Authored custom / zero-threshold stills run deterministically
                 // with no wall-clock cutoff and strict authored thresholds
                 // (fast_adaptive = false: no 0.28 floor, and noiseThreshold == 0
@@ -1562,7 +1560,7 @@ impl StudioService {
                             LayerTexture { layer: background.0.clone(), texture: behind },
                         ]
                     } else {
-                        vec![LayerTexture { layer: layer_name, texture }]
+                        vec![LayerTexture { layer: layer_name, texture: own_copy(r, &texture) }]
                     };
                     timings.pipeline = r.timings;
                     if let Some(zc_oidn) = r.last_zc_oidn_timings.take() {
@@ -1797,7 +1795,7 @@ impl StudioService {
                     Ok((source_tex, _)) => {
                         layers.push(LayerTexture {
                             layer: String::new(),
-                            texture: source_tex,
+                            texture: own_copy(r, &source_tex),
                         });
                     }
                     Err(error) if error == pm_studio::SUPERSEDED => {
@@ -1819,7 +1817,6 @@ impl StudioService {
                 } else {
                     outputs.as_slice()
                 };
-                let direct_ring = outputs.len() <= 2;
                 for (index, (layer, mask, include_void)) in outputs.iter().enumerate() {
                     if separate_backdrop && index == 0 {
                         r.set_temporal_geometry_mask(*include_void);
@@ -1838,11 +1835,7 @@ impl StudioService {
                         cancel_opt,
                     ) {
                         Ok((source_tex, _)) => {
-                            let texture = if direct_ring {
-                                source_tex
-                            } else {
-                                own_copy(r, &source_tex)
-                            };
+                            let texture = own_copy(r, &source_tex);
                             layers.push(LayerTexture {
                                 layer: layer.clone(),
                                 texture,
@@ -2025,7 +2018,7 @@ impl StudioService {
                 Ok((source, _)) => {
                     layers.push(LayerTexture {
                         layer: String::new(),
-                        texture: source,
+                        texture: own_copy(r, &source),
                     });
                     combined_done = true;
                 }
@@ -2082,11 +2075,7 @@ impl StudioService {
                 let out_h = request.height.min(height.saturating_mul(3));
                 match r.finish_metalfx_texture(out_w, out_h, index > 0, flip_y) {
                     Ok((source, _)) => {
-                        let texture = if outputs.len() <= 2 {
-                            source
-                        } else {
-                            own_copy(r, &source)
-                        };
+                        let texture = own_copy(r, &source);
                         layers.push(LayerTexture {
                             layer: layer.clone(),
                             texture,
@@ -2214,12 +2203,26 @@ impl StudioService {
     }
 }
 
-/// The renderer reuses its output textures in turn, so a frame with many
-/// layers copies the ones it keeps.
-#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+fn native_bounces(q: crate::extract::FinalQuality, preview: bool, heavy: bool, moving: bool) -> u32 {
+    if q.custom || q.strict_custom() {
+        q.max_bounces
+    } else if preview {
+        q.max_bounces.min(if heavy { 5 } else { 6 })
+    } else if moving && heavy && !q.unhurried() {
+        q.max_bounces.min(6)
+    } else {
+        q.max_bounces.min(8)
+    }
+}
+
+/// The compositor can defer submitting all shutter samples until the last
+/// render returns. Queue the copy before a later render reuses this ring slot,
+/// even when each sample has only one layer.
+#[cfg(all(any(feature = "metalfx", feature = "oidn"), target_os = "macos"))]
 fn own_copy(r: &Renderer, source: &wgpu::Texture) -> wgpu::Texture {
     let texture = r.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("Studio MetalFX layer"),
+        label: Some("Studio compositor layer"),
         size: source.size(),
         mip_level_count: 1,
         sample_count: 1,
@@ -2531,6 +2534,34 @@ mod tests {
         for discontinuity in [cut, zoom, flip, smooth] {
             assert!(!discontinuity.can_bridge(base, slow, &[1], &[1]));
         }
+    }
+
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    #[test]
+    fn native_custom_depth_survives_preview_and_motion_budgets() {
+        let mut q = crate::extract::FinalQuality {
+            sampling: Default::default(),
+            min_samples: 4,
+            max_samples: 20,
+            noise_threshold: 0.05,
+            max_bounces: 16,
+            caustics: false,
+            denoise: true,
+            fast_denoise: false,
+            half_resolution_guides: true,
+            custom: true,
+        };
+        for depth in [1, 16, 32] {
+            q.max_bounces = depth;
+            assert_eq!(native_bounces(q, false, false, false), depth);
+            assert_eq!(native_bounces(q, true, true, false), depth);
+            assert_eq!(native_bounces(q, false, true, true), depth);
+        }
+        q.custom = false;
+        assert_eq!(native_bounces(q, false, false, false), 8);
+        assert_eq!(native_bounces(q, false, true, true), 6);
+        q.noise_threshold = 0.0;
+        assert_eq!(native_bounces(q, false, false, false), 32);
     }
 
     #[test]

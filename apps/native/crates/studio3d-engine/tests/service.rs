@@ -2609,8 +2609,10 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
         inner: Source,
         quality: FinalQuality,
         dof_catcher: bool,
+        preview: bool,
     }
     impl SceneSource for CustomStill {
+        fn is_cancellable_preview(&self) -> bool { self.preview }
         fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
             let mut input = self.inner.scene(req)?;
             if self.dof_catcher {
@@ -2632,6 +2634,7 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
     //    zero-copy Metal OIDN path instead of falling back to fixed mode-3.
     let low_src = CustomStill {
         inner: Source::new(),
+        preview: false,
         dof_catcher: false,
         quality: FinalQuality {
             sampling: Default::default(),
@@ -2664,6 +2667,7 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
     // 2) noiseThreshold == 0 must disable adaptive termination and run full max_samples.
     let zero_src = CustomStill {
         inner: Source::new(),
+        preview: false,
         dof_catcher: false,
         quality: FinalQuality {
             sampling: Default::default(),
@@ -2689,11 +2693,42 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
     assert_eq!(exact.timings.export_path, Some(Path::Native));
     assert_eq!(exact.samples, 16, "noiseThreshold=0 must run full max_samples");
 
+    // A cancellable Full Quality render must not round a short render up
+    // to the viewer's eight-sample floor, even with a nonzero threshold.
+    for (revision, threshold) in [(5, 0.0), (6, 0.02)] {
+        let full = CustomStill {
+            inner: Source::new(),
+            preview: true,
+            dof_catcher: false,
+            quality: FinalQuality {
+                min_samples: 1,
+                max_samples: 4,
+                noise_threshold: threshold,
+                max_bounces: 16,
+                ..zero_src.quality
+            },
+        };
+        let frame = service
+            .render_bottom_up_combined(
+                &full,
+                SceneRequest { revision, ..req.clone() },
+                Tier::Final { samples: 4, salt: 1, denoise: Denoise::Oidn },
+                &["left", "right"],
+            )
+            .expect("custom Full Quality preview");
+        assert_eq!(frame.timings.export_path, Some(Path::Native));
+        assert!((1..=4).contains(&frame.samples));
+        if threshold == 0.0 {
+            assert_eq!(frame.samples, 4);
+        }
+    }
+
     // 3) Uncombined multi-layer custom still [18, 20] disables zero-copy OIDN
     //    early (service.rs:786) and must route through classic adaptive OIDN
     //    (Path::Adaptive), NEVER downgrading to fixed-budget MetalFX.
     let multi_src = CustomStill {
         inner: Source::new(),
+        preview: false,
         dof_catcher: false,
         quality: FinalQuality {
             sampling: Default::default(),
@@ -2728,6 +2763,7 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
     //    adaptive OIDN (Path::Adaptive) and honor [18, 20] instead of MetalFX.
     let fallback_src = CustomStill {
         inner: Source::new(),
+        preview: false,
         dof_catcher: true,
         quality: FinalQuality {
             sampling: Default::default(),
@@ -2756,4 +2792,57 @@ fn custom_low_sample_and_zero_threshold_stills_honor_authored_bounds_through_ser
         "adaptive fallback custom [18, 20] still violated authored bounds: got {}",
         fallback.samples
     );
+}
+
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+#[test]
+fn deferred_shutter_samples_keep_their_own_pixels() {
+    use pm_studio::strategy::Path;
+    use pm_studio3d_engine::extract::FinalQuality;
+
+    struct Motion { inner: Source, fast: bool }
+    impl SceneSource for Motion {
+        fn is_video_sequence(&self) -> bool { true }
+        fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
+            let mut input = self.inner.scene(req)?;
+            input.instances[0].world.0[13] = req.ticks as f32 / FRAME_30 as f32;
+            Ok(input)
+        }
+        fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
+            Ok(Some(FinalQuality {
+                sampling: Default::default(),
+                min_samples: 4, max_samples: 32, noise_threshold: 0.1, max_bounces: 4,
+                caustics: false, denoise: true, fast_denoise: self.fast, half_resolution_guides: true,
+                custom: false,
+            }))
+        }
+    }
+
+    let check = |fast, path| {
+        let source = Motion { inner: Source::new(), fast };
+        let mut service = StudioService::for_image_comparison();
+        let mut samples = Vec::new();
+        // Five samples wrap both the three- and four-slot output rings.
+        for i in 0..5 {
+            let req = SceneRequest {
+                ticks: i * FRAME_30 / 5,
+                width: 160,
+                height: 90,
+                ..request()
+            };
+            let tier = Tier::Final { samples: 16, salt: i as u32 + 1, denoise: Denoise::Oidn };
+            let frame = service
+                .render_bottom_up_combined(&source, req, tier, &["left", "right"])
+                .unwrap();
+            assert_eq!(frame.timings.export_path, Some(path));
+            samples.push((pixels(&service, &frame), frame));
+        }
+        assert!(samples.windows(2).all(|pair| pair[0].0 != pair[1].0));
+        for (i, (expected, frame)) in samples.iter().enumerate() {
+            assert!(pixels(&service, frame) == *expected, "{path:?} shutter sample {i} was overwritten");
+        }
+    };
+    check(false, Path::Native);
+    #[cfg(feature = "metalfx")]
+    check(true, Path::Temporal);
 }
