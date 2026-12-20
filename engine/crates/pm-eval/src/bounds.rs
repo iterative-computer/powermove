@@ -72,6 +72,17 @@ pub const HOST_ONLY: &str = "HostOnly";
 /// need ([`crate::query3d`]). Without geometry, every 3D question throws a
 /// [`HOST_ONLY`] error, so an unanswered question is never silently wrong.
 pub trait LayerHost {
+    /// Local object bounds for group placement when the host has measurements
+    /// without a loaded scene. Otherwise use the scene's posed geometry.
+    fn group_object_bounds(
+        &self,
+        _source: &Node,
+        _assets: Option<&Node>,
+        _local_time: f64,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        None
+    }
+
     /// The 3D geometry service, or `None` when this host has none.
     fn geometry(&mut self) -> Option<&mut dyn crate::query3d::Geometry3d> {
         None
@@ -892,6 +903,14 @@ impl<'d> Scope<'_, 'd> {
             };
             let mut points: Vec<[f64; 3]> = Vec::new();
             for child in children {
+                // Studio boxes are already in group space. Projecting them
+                // through the camera first would lose depth in mixed groups.
+                if Role3d::of(child) == Some(Role3d::Object)
+                    && let Some(b) = self.group_object_box(child, time, &inv, host)?
+                {
+                    points.extend([b.min, b.max]);
+                    continue;
+                }
                 let bounds = self.bounds_with_measure(child, time, measure, host)?;
                 let world = self.world3d(child, time, false)?;
                 let local = crate::space3d::multiply(&inv, &world);
