@@ -2250,8 +2250,13 @@ pub fn yours(profile: &std::path::Path) -> Vec<Yours> {
             let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
             let size_bytes = directory_size(&found.directory);
             let record = &provenance[&found.id]["published"];
-            let version = text(manifest.and_then(|m| m.get("version"))).unwrap_or_default();
             let published = text(record.get("version"));
+            // A fork's folder keeps the version it was installed as; its
+            // own listing's is the one it published.
+            let version = match (&found.store, &published) {
+                (Some(_), Some(published)) => published.clone(),
+                _ => text(manifest.and_then(|m| m.get("version"))).unwrap_or_default(),
+            };
             let changed = record["publishedTreeSha"].as_str().map_or_else(
                 || published.as_ref().is_some_and(|last| last != &version),
                 |tree| crate::publish::local_tree_changed(profile, &found.id, tree),

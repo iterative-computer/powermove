@@ -363,7 +363,7 @@ fn publish(s: &mut Setup, profile: &std::path::Path, version: &str) -> Result<St
     let frozen = crate::publish::freeze(&prepared, &form, 1_800_000_000)?;
     // The listing's name (the fixture Store names its listing by its slug
     // once published), never `handle/slug`.
-    let name = if version == "0.9.0" { "My Glow" } else { "my-glow" };
+    let name = if prepared.plan.first_publish { "My Glow" } else { "my-glow" };
     assert_eq!(frozen.confirmation().0, format!("Publish {name} {version}?"));
     crate::publish::upload(&mut s.host, profile, &prepared, frozen)
 }
@@ -427,6 +427,35 @@ fn publish_uploads_verified_objects_then_an_update_follows_its_commit() {
         std::fs::read_to_string(profile.join("extensions/my-glow/manifest.json")).unwrap();
     assert!(manifest.contains("\"version\": \"0.9.1\""));
     assert!(manifest.find("\"id\"").unwrap() < manifest.find("\"version\"").unwrap());
+}
+
+/// A withdrawn release still holds its version and stays the listing's
+/// head: the next publish suggests a version above it and descends from it,
+/// read as the owner (only the owner is told the head).
+#[test]
+fn publish_after_a_withdrawn_release_goes_above_it_and_on_its_head() {
+    let (mut s, profile) = maker();
+    let index = profile.join("extensions/my-glow/src/index.ts");
+    publish(&mut s, &profile, "1.0.0").unwrap();
+    std::fs::write(&index, "export default 1;\n").unwrap();
+    publish(&mut s, &profile, "1.0.1").unwrap();
+    s.fixture
+        .lock()
+        .unwrap()
+        .withdrawn
+        .insert("maker/my-glow@1.0.1".into());
+    std::fs::write(&index, "export default 2;\n").unwrap();
+    let plan = crate::publish::prepare(&mut s.host, &profile, "my-glow", &|_, _| Ok(()))
+        .unwrap()
+        .plan;
+    assert_eq!(plan.suggested_version, "1.0.2");
+    assert_eq!(
+        publish(&mut s, &profile, "1.0.2").unwrap(),
+        "Published my-glow 1.0.2."
+    );
+    let fixture = s.fixture.lock().unwrap();
+    let releases = &fixture.releases["maker/my-glow"];
+    assert_eq!(releases[2].3.as_deref(), Some(releases[1].1.as_str()));
 }
 
 /// A publish is a push: the release joins the extension's history as the
@@ -550,11 +579,24 @@ fn an_edited_store_install_publishes_as_a_fork_of_its_release() {
         assert_eq!(release.3.as_deref(), Some(origin_commit.as_str()));
         assert_eq!(fixture.origins["maker/soft-glow"], GLOW_OLD);
     }
-    // Its manifest names the release it started from, as the Store asks of
-    // a fork, and the folder keeps that lineage for its next versions.
+    // The upload named the release it started from, as the Store asks of a
+    // fork, but the folder stays the working copy of that release: no
+    // fork-only fields, and History keeps the listing's own 1.0.0 as the base
+    // its next update merges against. The fork's 1.0.0 is named apart.
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(folder.join("manifest.json")).unwrap()).unwrap();
-    assert_eq!(manifest["forkedFrom"], "fixture/soft-glow@1.0.0", "{manifest}");
+    assert!(manifest.get("forkedFrom").is_none(), "{manifest}");
+    assert_eq!(manifest["version"], "1.0.0");
+    let history = pm_ext_history::History::new(&profile);
+    let key = pm_ext_history::store_key(GLOW_REPO, "soft-glow");
+    let listing = crate::publish::provenance(&profile)["soft-glow"]["published"]["repoId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fork = history.published(&key, &listing, "1.0.0").unwrap().unwrap();
+    assert_ne!(fork.to_string(), origin_commit);
+    assert_ne!(history.tag(&key, "1.0.0").unwrap(), Some(fork));
+    assert_ne!(history.remote_head(&key).unwrap(), Some(fork));
     // Its folder is the person's now: Made by You lists it, and its next
     // version updates their listing, not a second fork.
     let yours = crate::store_window::yours(&profile);

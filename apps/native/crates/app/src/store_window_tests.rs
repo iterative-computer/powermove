@@ -352,6 +352,31 @@ pub struct Account {
     pub no_objects: bool,
     /// The release each new listing named as its origin (`originReleaseId`).
     pub origins: std::collections::BTreeMap<String, String>,
+    /// What a fork's first release named in `forkedFrom`: its lineage,
+    /// which every later release must name too.
+    pub lineage: std::collections::BTreeMap<String, String>,
+    /// Withdrawn releases, as `handle/slug@version`.
+    pub withdrawn: std::collections::BTreeSet<String>,
+}
+/// The manifest of an uploaded commit's tree, as the registry reads it.
+fn uploaded_manifest(a: &Account, commit: &str) -> Option<Value> {
+    let inflated = |sha: &str| -> Option<&[u8]> {
+        let object = a.objects.get(sha)?;
+        Some(&object[object.iter().position(|b| *b == 0)? + 1..])
+    };
+    let body = std::str::from_utf8(inflated(commit)?).ok()?;
+    let tree = body.lines().next()?.strip_prefix("tree ")?;
+    let mut rest = inflated(tree)?;
+    while !rest.is_empty() {
+        let nul = rest.iter().position(|b| *b == 0)?;
+        let name = &rest[rest.iter().position(|b| *b == b' ')? + 1..nul];
+        let sha: String = rest[nul + 1..nul + 21].iter().map(|b| format!("{b:02x}")).collect();
+        if name == b"manifest.json" {
+            return serde_json::from_slice(inflated(&sha)?).ok();
+        }
+        rest = &rest[nul + 21..];
+    }
+    None
 }
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
@@ -426,15 +451,26 @@ fn cloud(
             let releases = a.releases.get(coordinate)?;
             let (handle, slug) = coordinate.split_once('/')?;
             let id = |i: usize| format!("5a1c0000-0000-4000-8000-{:012x}", 0x100 + i);
-            let latest = releases.len() - 1;
-            json(json!({"repoId":"5a1c0000-0000-4000-8000-0000000000dd",
+            let withdrawn = |version: &str| a.withdrawn.contains(&format!("{coordinate}@{version}"));
+            let latest = (0..releases.len()).rev().find(|i| !withdrawn(&releases[*i].0))?;
+            // As the registry: only the owner reads the listing's head.
+            let head = (authed && a.handle.as_deref() == Some(handle))
+                .then(|| releases.last().map(|r| r.1.clone()))
+                .flatten();
+            let lineage = a.lineage.get(coordinate).and_then(|from| {
+                let (origin, version) = from.rsplit_once('@')?;
+                let (handle, slug) = origin.split_once('/')?;
+                Some(json!({"handle":handle,"slug":slug,"version":version}))
+            });
+            json(json!({"repoId":"5a1c0000-0000-4000-8000-0000000000dd","head":head,
                 "owner":{"id":"5a1c0000-0000-4000-8000-0000000000ee","handle":handle,"tombstoned":false,"verified":false},
                 "slug":slug,"name":slug,"tagline":"","category":"effects","iconUrl":null,"visibility":"public",
                 "latest":{"id":id(latest),"version":releases[latest].0,"publishedAt":"2026-11-09T00:00:00Z","apiVersion":3,"yankedAt":null},
-                "permissions":[],"installCount":0,"forkCount":0,"licence":"MIT","forkedFrom":null,
+                "permissions":[],"installCount":0,"forkCount":0,"licence":"MIT","forkedFrom":lineage,
                 "createdAt":"2026-11-09T00:00:00Z","updatedAt":"2026-11-09T00:00:00Z","about":null,"moderation":"none",
                 "releases":releases.iter().enumerate().rev().map(|(i, r)| json!({"id":id(i),"version":r.0,"commitSha":r.1,
-                    "publishedAt":"2026-11-09T00:00:00Z","yankedAt":null,"notes":null,"apiVersion":3,"manifest":{}})).collect::<Vec<_>>()}))
+                    "publishedAt":"2026-11-09T00:00:00Z","yankedAt":withdrawn(&r.0).then_some("2026-11-10T00:00:00Z"),
+                    "notes":null,"apiVersion":3,"manifest":{}})).collect::<Vec<_>>()}))
         }
         // The registry's Google page, played by the review: it answers with
         // the return link a browser would follow.
@@ -606,8 +642,25 @@ fn cloud(
                         return fail(422, "object_missing");
                     }
                     let version = request["version"].as_str()?.to_owned();
+                    // As the registry: a release goes on the listing's head,
+                    // and a fork's always names its lineage.
+                    let forked = uploaded_manifest(&a, &commit)
+                        .and_then(|m| m["forkedFrom"].as_str().map(str::to_owned));
+                    let head = a.releases.get(rest).and_then(|r| r.last()).map(|r| r.1.clone());
+                    if a.releases.contains_key(rest) && parent != head {
+                        return fail(409, "head_moved");
+                    }
+                    match a.lineage.get(rest) {
+                        Some(lineage) if forked.as_ref() != Some(lineage) => {
+                            return fail(422, "manifest_invalid");
+                        }
+                        _ => {}
+                    }
                     if let Some(origin) = request["originReleaseId"].as_str() {
                         a.origins.insert(rest.to_owned(), origin.to_owned());
+                        if let Some(from) = forked {
+                            a.lineage.insert(rest.to_owned(), from);
+                        }
                     }
                     let releases = a.releases.entry(rest.to_owned()).or_default();
                     if releases.iter().any(|r| r.0 == version) {

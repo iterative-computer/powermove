@@ -329,12 +329,13 @@ pub fn key(folder: &Path, id: &str) -> String {
 /// The key a Store install of `id` from listing `repo` is kept under, before
 /// its folder (and marker) exist.
 pub fn store_key(repo: &str, id: &str) -> String {
-    let safe: String = repo
-        .chars()
+    format!("store-{}~{id}", safe_repo(repo))
+}
+fn safe_repo(repo: &str) -> String {
+    repo.chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .take(80)
-        .collect();
-    format!("store-{safe}~{id}")
+        .collect()
 }
 
 /// One recorded version.
@@ -748,6 +749,20 @@ impl History {
     /// The release named `version`.
     pub fn tag(&self, key: &str, version: &str) -> Result<Option<ObjectId>> {
         self.named(key, &format!("refs/tags/{version}"))
+    }
+    /// Names `commit` as release `version` of listing `repo`, and that
+    /// listing's newest, for a folder published as a fork of the listing it
+    /// was installed from: kept apart from that listing's releases (its
+    /// tags and the Store's newest), which an update merges against.
+    pub fn set_published(&self, key: &str, repo: &str, version: &str, commit: ObjectId) -> Result<()> {
+        let repo = safe_repo(repo);
+        self.name_commit(key, &format!("refs/published/{repo}/tags/{version}"), commit)?;
+        self.name_commit(key, &format!("refs/published/{repo}/main"), commit)
+    }
+    /// Release `version` of listing `repo` as [`History::set_published`]
+    /// named it.
+    pub fn published(&self, key: &str, repo: &str, version: &str) -> Result<Option<ObjectId>> {
+        self.named(key, &format!("refs/published/{}/tags/{version}", safe_repo(repo)))
     }
     /// Names `commit` as release `version` as installed from its files (an
     /// archive or a signed release), apart from the Store's own commits:
