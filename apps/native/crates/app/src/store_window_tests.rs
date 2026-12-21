@@ -1125,9 +1125,20 @@ fn browse_open_an_extension_and_install_it_with_a_click() {
         v.action(detail)
     });
     assert_eq!(action.label(), "Install");
+    // Final review 2: it asks for network, and with no alert to ask in,
+    // nothing installs.
+    crate::store_window::consent_answer::set(None);
+    click(cx, "store-action");
+    settle(&view, cx, "unasked", |v| v.message.is_some());
+    assert!(
+        view.read_with(cx, |v, _| v.message.clone())
+            .is_some_and(|m| m.contains("couldn’t ask you"))
+    );
+    assert!(!f.profile.path().join("extensions/soft-glow").exists());
+    crate::store_window::consent_answer::set(Some(true));
     click(cx, "store-action");
     settle(&view, cx, "install", |v| {
-        v.busy.is_none() && v.message.is_some()
+        v.busy.is_none() && v.message.as_deref().is_some_and(|m| m.contains("installed"))
     });
     assert_eq!(
         view.read_with(cx, |v, _| v.message.clone()).as_deref(),
@@ -1170,6 +1181,7 @@ fn a_v4_extension_installs_from_the_store_and_runs_confined() {
     settle(&view, cx, "detail", |v| {
         v.detail.as_ref().is_some_and(|(_, load)| ready(load))
     });
+    crate::store_window::consent_answer::set(Some(true));
     click(cx, "store-action");
     settle(&view, cx, "install", |v| {
         v.busy.is_none() && v.message.is_some()
@@ -1403,7 +1415,8 @@ fn library_shows_an_update_notice_and_updates_then_uninstall_archives() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -1465,7 +1478,8 @@ fn update_with_an_edit(edit: (&str, &str), said: &str, then: impl FnOnce(&std::p
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -1556,7 +1570,8 @@ fn a_store_without_release_objects_still_installs_from_its_archive() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.1.0",
-            permissions: Some(&["network".to_owned()]),
+            declared: Some(&["network".to_owned()]),
+            approved: &["network".to_owned()],
         },
     )
     .unwrap();
@@ -1598,7 +1613,8 @@ fn a_library_card_turns_its_extension_off_and_on_and_has_a_menu() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.1.0",
-            permissions: Some(&["network".to_owned()]),
+            declared: Some(&["network".to_owned()]),
+            approved: &["network".to_owned()],
         },
     )
     .unwrap();
@@ -1665,7 +1681,8 @@ fn a_broken_install_says_it_couldnt_start_and_made_by_you_reloads() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -1795,7 +1812,8 @@ fn turning_an_extension_off_never_waits_on_the_kernel_where_it_is_asked() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.1.0",
-            permissions: Some(&["network".to_owned()]),
+            declared: Some(&["network".to_owned()]),
+            approved: &["network".to_owned()],
         },
     )
     .unwrap();
@@ -1841,7 +1859,8 @@ fn an_update_answered_with_an_older_signed_release_is_refused_and_keeps_the_inst
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -1927,7 +1946,8 @@ fn capture_utility_store() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -2121,7 +2141,8 @@ fn the_library_lists_installs_before_the_store_answers() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -2279,6 +2300,7 @@ fn words_publish_with_no_account_service_has_no_dead_sign_in_button() {
 #[::core::prelude::v1::test]
 fn store_window_populates_listing_detail_and_library_sizes() {
     let f = fixture();
+    crate::store_window::consent_answer::set(Some(true));
     let folder = f.profile.path().join("extensions/made-here");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(
@@ -2405,7 +2427,8 @@ fn an_extension_made_here_with_the_same_id_is_not_the_listing_and_blocks_install
                 extension: "soft-glow".into(),
                 version: "1.1.0".into(),
                 name: "Soft Glow".into(),
-                permissions: Some(vec![]),
+                declared: Some(vec![]),
+                approved: vec![],
                 handle: None,
                 replace: false,
             },
@@ -2437,7 +2460,8 @@ fn already_installed_store_extension_blocks_reinstall() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.1.0",
-            permissions: Some(&["network".to_owned()]),
+            declared: Some(&["network".to_owned()]),
+            approved: &["network".to_owned()],
         },
     )
     .unwrap();
@@ -2476,7 +2500,8 @@ fn already_installed_store_extension_blocks_reinstall() {
                 extension: "soft-glow".into(),
                 version: "1.1.0".into(),
                 name: "Soft Glow".into(),
-                permissions: Some(vec![]),
+                declared: Some(vec![]),
+                approved: vec![],
                 handle: None,
                 replace: false,
             },
@@ -2556,7 +2581,8 @@ fn capture_store_redesign() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -2840,7 +2866,8 @@ fn a_fork_is_not_installed_because_its_original_is_and_replacing_it_asks_first()
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();
@@ -2871,7 +2898,8 @@ fn a_fork_is_not_installed_because_its_original_is_and_replacing_it_asks_first()
         extension: "soft-glow".into(),
         version: "1.1.0".into(),
         name: "Soft Glow".into(),
-        permissions: Some(vec!["network".into()]),
+        declared: Some(vec!["network".into()]),
+        approved: vec!["network".into()],
         handle: Some("forker".into()),
         replace,
     };
@@ -2949,7 +2977,8 @@ fn updates_offline_with_installs_shows_the_offline_state() {
             repo: GLOW_REPO,
             extension: "soft-glow",
             version: "1.0.0",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         },
     )
     .unwrap();

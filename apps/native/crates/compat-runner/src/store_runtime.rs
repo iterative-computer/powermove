@@ -652,6 +652,7 @@ mod tests {
                 PermissionDecision {
                     publisher: "synthetic-publisher".into(),
                     decision: Decision::Allow,
+                    release: None,
                 },
             )]),
         };

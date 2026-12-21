@@ -106,6 +106,7 @@ pub(crate) fn adopt_folder(
                 PermissionDecision {
                     publisher: LEGACY_PUBLISHER.into(),
                     decision: Decision::Allow,
+                    release: None,
                 },
             )
         })

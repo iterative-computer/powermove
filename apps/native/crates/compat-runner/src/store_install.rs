@@ -15,6 +15,7 @@ use crate::{
 use pm_ext_history::{Author, History, ObjectId};
 use pm_runtime_v8::{Error, Result};
 use pm_store_host::{
+    identity::ExtensionId,
     artifact::{ArtifactStore, FileArtifacts, SignedRelease, TrustStore, VerifiedRelease},
     install::{ExtensionState, InstallOutcome},
     permission::Permission,
@@ -194,9 +195,13 @@ pub struct Request<'a> {
     pub extension: &'a str,
     pub version: &'a str,
     /// The access the page listed for this release (manifest permission
-    /// names), which the person accepted with Get or Allow and Update.
-    /// `None`: the page had none to show (its details didn't load).
-    pub permissions: Option<&'a [String]>,
+    /// names): the downloaded release must declare exactly this. `None`:
+    /// the page had none to show (its details didn't load).
+    pub declared: Option<&'a [String]>,
+    /// What the person allowed when they were asked (permission names),
+    /// apart from what the release declares: only these are granted, and
+    /// nothing installs while the release asks for anything else.
+    pub approved: &'a [String],
 }
 /// What an install did with edits made on this Mac to the folder it replaced.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -247,8 +252,8 @@ struct Place {
     folder_present: bool,
     current: Option<ExtensionState>,
     switching_publisher: bool,
-    /// The access the page showed, which covers all the install grants.
-    shown: BTreeSet<Permission>,
+    /// What installing it grants: what it asks for, all of it approved.
+    grants: BTreeSet<Permission>,
 }
 /// Refuses a release for another extension, release or version than the
 /// request, one over a local extension, one not newer than the release
@@ -311,46 +316,58 @@ fn place(
             request.version
         )));
     }
-    let shown = shown(&current, verified, request)?;
+    let grants = approvals(&current, verified, request)?;
     Ok(Place {
         id: id.to_owned(),
         root,
         folder_present,
         current,
         switching_publisher,
-        shown,
+        grants,
     })
 }
-/// The access the page showed, when it covers everything installing this
-/// release would allow; otherwise nothing is installed and the person is
-/// sent back to the page. Nothing is granted that wasn't shown.
-fn shown(
+/// Permission names as the manifest writes them (`None`: one isn't one).
+fn permissions(names: &[String]) -> Option<BTreeSet<Permission>> {
+    names
+        .iter()
+        .map(|p| serde_json::from_value(serde_json::Value::String(p.clone())).ok())
+        .collect()
+}
+/// What installing this release grants, when the person approved all it
+/// asks for (by this Mac's own record of their decisions, never the
+/// folder's) and the page showed what it declares; otherwise nothing is
+/// installed and the person is sent back to the page.
+fn approvals(
     current: &Option<ExtensionState>,
     verified: &VerifiedRelease,
     request: &Request,
 ) -> Result<BTreeSet<Permission>> {
-    let asked = pm_store_host::permission::undecided(
+    let manifest = verified.manifest();
+    if let Some(declared) = request.declared
+        && permissions(declared).as_ref() != Some(&manifest.permissions)
+    {
+        return Err(Error::Host(
+            "This version asks for other access than its Store page showed. Nothing was installed. Open its page again to review it.".into(),
+        ));
+    }
+    let statement = verified.statement();
+    let asked = pm_store_host::permission::asks(
         current.as_ref(),
-        &verified.statement().publisher,
-        verified.manifest(),
+        &statement.publisher,
+        &statement.release_id,
+        manifest,
     );
-    let shown: BTreeSet<Permission> = request
-        .permissions
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|p| serde_json::from_value(serde_json::Value::String(p.clone())).ok())
-        .collect();
-    let unshown: Vec<&str> = asked
-        .iter()
-        .filter(|p| request.permissions.is_none() || !shown.contains(p))
+    let approved = permissions(request.approved).unwrap_or_default();
+    let unasked: Vec<&str> = asked
+        .difference(&approved)
         .map(|p| access(*p))
         .collect();
-    if unshown.is_empty() {
-        return Ok(shown);
+    if unasked.is_empty() {
+        return Ok(asked);
     }
     Err(Error::Host(format!(
-        "This version asks to {}, which its Store page didn't show. Nothing was installed. Open its page to review the access it asks for.",
-        unshown.join(" and ")
+        "This version asks to {}, which you weren't asked about. Nothing was installed. Open its page to review the access it asks for.",
+        unasked.join(" and ")
     )))
 }
 /// What a permission lets an extension do, in the page's words.
@@ -410,7 +427,11 @@ fn admit(
     place: &Place,
     artifacts: &mut impl ArtifactStore,
 ) -> Result<Option<u64>> {
-    let mut adapter = KernelStoreAdapter::new(kernel);
+    let mut adapter = Granting {
+        kernel: KernelStoreAdapter::new(kernel),
+        release: &verified.statement().release_id,
+        grants: &place.grants,
+    };
     let expected = place.current.as_ref().map(|state| state.revision);
     let outcome = if place.switching_publisher {
         pm_store_host::install::replace_publisher(
@@ -429,23 +450,134 @@ fn admit(
         InstallOutcome::ConflictPreserved { .. } => None,
     })
 }
-/// The person allowed what the page they installed or updated from showed
-/// them, and only that. When this can't be saved, the extension asks when
-/// it runs instead.
-fn consent(
-    kernel: &dyn StoreAuthority,
-    verified: &VerifiedRelease,
-    revision: Option<u64>,
-    shown: &BTreeSet<Permission>,
-) {
-    if let Some(revision) = revision {
-        let _ = pm_store_host::permission::consent(
-            &mut KernelStoreAdapter::new(kernel),
-            &verified.manifest().id,
-            revision,
-            shown,
-        );
+/// The kernel's Store record, with the person's approvals for `release`
+/// written into the same write that activates it: activation and consent
+/// count together or not at all, so no crash leaves one without the other.
+struct Granting<'a> {
+    kernel: KernelStoreAdapter<'a>,
+    release: &'a str,
+    grants: &'a BTreeSet<Permission>,
+}
+impl pm_store_host::install::StoreKernel for Granting<'_> {
+    fn load(&self, id: &ExtensionId) -> pm_store_host::Result<Option<ExtensionState>> {
+        self.kernel.load(id)
     }
+    fn compare_exchange(
+        &mut self,
+        id: &ExtensionId,
+        expected: Option<u64>,
+        next: &ExtensionState,
+    ) -> pm_store_host::Result<()> {
+        let mut next = next.clone();
+        if next
+            .active
+            .as_ref()
+            .is_some_and(|active| active.release_id == self.release)
+        {
+            pm_store_host::permission::grant(&mut next, self.grants);
+        }
+        self.kernel.compare_exchange(id, expected, &next)
+    }
+}
+/// Whether this folder's Store release runs with full access: the folder
+/// is the release this Mac admitted (its marker names it and its
+/// publisher), both its manifest and the admitted one ask for full access,
+/// and the person allowed it for exactly that release.
+pub fn full_access(kernel: &dyn StoreAuthority, found: &crate::discovery::Discovered) -> bool {
+    use pm_store_host::install::StoreKernel;
+    let (Some(marker), Ok(manifest)) = (&found.store, &found.manifest) else {
+        return false;
+    };
+    let Ok(id) = ExtensionId::new(found.id.clone()) else {
+        return false;
+    };
+    let declares = manifest["permissions"]
+        .as_array()
+        .is_some_and(|p| p.iter().any(|p| p == "full-access"));
+    let Ok(Some(state)) = KernelStoreAdapter::new(kernel).load(&id) else {
+        return false;
+    };
+    let Some(active) = &state.active else {
+        return false;
+    };
+    declares
+        && crate::discovery::project_origin(&found.directory).is_none()
+        && marker["releaseId"] == active.release_id.as_str()
+        && marker["publisher"]
+            .as_str()
+            .is_none_or(|publisher| publisher == active.publisher)
+        && pm_store_host::permission::full_access(&state)
+}
+/// The access the person already decided on (allowed or denied) for the
+/// Store release this folder is, by the kernel's record of it: what an
+/// update by the same publisher won't ask about again. Full access is never
+/// among them (each release that wants it asks). `None`: the kernel has no
+/// record of this folder's release.
+pub fn decided(kernel: &dyn StoreAuthority, found: &crate::discovery::Discovered) -> Option<Vec<String>> {
+    use pm_store_host::install::StoreKernel;
+    let marker = found.store.as_ref()?;
+    let id = ExtensionId::new(found.id.clone()).ok()?;
+    let state = KernelStoreAdapter::new(kernel).load(&id).ok()??;
+    let active = state.active.as_ref()?;
+    (marker["releaseId"] == active.release_id.as_str()).then(|| {
+        state
+            .permissions
+            .iter()
+            .filter(|(p, d)| **p != Permission::FullAccess && d.publisher == active.publisher)
+            .filter_map(|(p, _)| serde_json::to_value(p).ok()?.as_str().map(str::to_owned))
+            .collect()
+    })
+}
+/// The person gives full access to the Store release `release` installed
+/// as `id`, the one the Installed row showed them. Refused when the folder
+/// or the admitted release is another by now, or it doesn't ask for it.
+pub fn allow_full_access(
+    kernel: &dyn StoreAuthority,
+    profile: &Path,
+    namespace: &str,
+    id: &str,
+    release: &str,
+) -> Result<()> {
+    use pm_store_host::install::StoreKernel;
+    if !crate::manifest::extension_id(id) {
+        return Err(Error::Invalid("extension id"));
+    }
+    let history = History::new(profile);
+    let _held = locked(&history, kernel, id)?;
+    let changed =
+        || Error::Host("This extension changed since you looked at it. Try again.".into());
+    let folder = profile.join("extensions").join(id);
+    let found = crate::discovery::scan(&[profile.join("extensions")])
+        .into_iter()
+        .find(|found| found.id == id && found.directory == folder)
+        .ok_or_else(changed)?;
+    let marker = found.store.clone().ok_or_else(changed)?;
+    let extension = ExtensionId::new(id).map_err(|_| Error::Invalid("extension id"))?;
+    let mut adapter = KernelStoreAdapter::new(kernel);
+    // An install the shipped app made has no Store record until it first
+    // starts: it gets the one starting it would give it.
+    if !matches!(adapter.load(&extension), Ok(Some(ref state)) if state.active.is_some()) {
+        crate::store_host::adopt_folder(kernel, namespace, &found, "", &marker)?;
+    }
+    let mut state = adapter.load(&extension).map_err(refusal)?.ok_or_else(changed)?;
+    let active = state.active.as_ref().ok_or_else(changed)?;
+    let asks = active
+        .manifest
+        .permissions
+        .contains(&Permission::FullAccess);
+    if marker["releaseId"] != release || active.release_id != release || !asks {
+        return Err(changed());
+    }
+    let expected = state.revision;
+    pm_store_host::permission::grant(&mut state, &BTreeSet::from([Permission::FullAccess]));
+    state.revision = expected + 1;
+    adapter
+        .compare_exchange(&extension, Some(expected), &state)
+        .map_err(refusal)?;
+    if !full_access(kernel, &found) {
+        return Err(changed());
+    }
+    Ok(())
 }
 /// A release that arrived as git objects is kept as them, in its extension's
 /// history: they are stored there before the kernel is asked.
@@ -764,13 +896,10 @@ fn install_commit(
         Some(after),
     )
     .map_err(host)?;
-    let mut revision = None;
     write.complete(held, |_| {
-        revision = admit(kernel, namespace, verified, &place, artifacts)?;
+        admit(kernel, namespace, verified, &place, artifacts)?;
         Ok(())
     })?;
-    consent(kernel, verified, revision, &place.shown);
-    crate::provenance::follow_listing(profile, &id, request.repo, publisher);
     Ok(Installed {
         id,
         edits: match plan {
@@ -840,9 +969,7 @@ fn uninstall_held(
             Ok(())
         }
         None => Ok(()),
-    })?;
-    crate::provenance::forget_trust(profile, id)
-        .map_err(|_| Error::Host("Powermove couldn’t forget its full access.".into()))
+    })
 }
 /// The history a deletion ends with: the extension is gone.
 fn deleted(folder: &Path, id: &str) -> After {
@@ -1279,7 +1406,8 @@ mod tests {
             repo: "repo",
             extension: "synthetic-store",
             version,
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         }
     }
     use ed25519_dalek::{Signer, SigningKey};
@@ -1783,7 +1911,8 @@ mod tests {
                 repo: git::REPO,
                 extension: "synthetic-store",
                 version,
-                permissions,
+                declared: permissions,
+                approved: permissions.unwrap_or_default(),
             },
         )
     }
@@ -2216,14 +2345,16 @@ mod tests {
             repo: "fork-repo",
             extension: "synthetic-store",
             version: "2.0.8",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         };
         let origin_req = Request {
             release: "origin-release",
             repo: "origin-repo",
             extension: "synthetic-store",
             version: "2.0.1",
-            permissions: Some(&[]),
+            declared: Some(&[]),
+            approved: &[],
         };
         install_verified(
             &kernel,
@@ -2666,11 +2797,15 @@ mod tests {
                 )
                 .unwrap_err()
                 .to_string();
-                assert!(error.contains("use the clipboard"), "{error}");
+                let said = if page.is_none() { "use the clipboard" } else { "other access" };
+                assert!(error.contains(said), "{error}");
                 assert_eq!(fingerprint(&folder(&profile)), before);
                 assert_eq!(kernel_version(&kernel), "1.0.0");
             }
-            let page = shown(&["clipboard", "network"]);
+            // More shown than the release declares isn't what it asks either.
+            let more = shown(&["clipboard", "network"]);
+            assert!(install_showing(&store, &kernel, &profile, git::TWO, "1.1.0", Some(&more)).is_err());
+            let page = shown(&["clipboard"]);
             install_showing(&store, &kernel, &profile, git::TWO, "1.1.0", Some(&page)).unwrap();
             let state = KernelStoreAdapter::new(&kernel)
                 .load(&pm_store_host::identity::ExtensionId::new(ID).unwrap())
@@ -2869,7 +3004,7 @@ mod tests {
             }
             let trust_of = || {
                 let found = crate::discovery::scan(&[profile.join("extensions")]).remove(0);
-                crate::discovery::record(&found, true, Ok(json!({})))["trust"].clone()
+                full_access(&kernel, &found)
             };
             let (a, bytes_a) = signed_by(
                 "publisher-a",
@@ -2889,9 +3024,9 @@ mod tests {
                 &trust,
             )
             .unwrap();
-            let marker = crate::store_host::marker(&folder(&profile)).unwrap();
-            crate::provenance::trust(&profile, ID, &marker).unwrap();
-            assert_eq!(trust_of(), "store-trusted");
+            // A release that doesn't ask for full access can't be given it.
+            assert!(allow_full_access(&kernel, &profile, "synthetic", ID, "release-a").is_err());
+            assert!(!trust_of());
             // Data publisher A's code saved.
             let mut entry = kernel.state().extensions[ID].clone();
             if let Some(source) = entry.source.as_object_mut() {
@@ -2925,7 +3060,7 @@ mod tests {
                 &trust,
             )
             .unwrap();
-            assert_eq!(trust_of(), "store");
+            assert!(!trust_of());
             let storage = |kernel: &Mutex<Kernel>| {
                 kernel.state().extensions[ID]
                     .source
@@ -2952,14 +3087,14 @@ mod tests {
                 &trust,
             )
             .unwrap();
-            assert_eq!(trust_of(), "store");
-            assert_eq!(crate::provenance::read(&profile)[ID].get("trustedPublisher"), None);
+            assert!(!trust_of());
             assert_eq!(storage(&kernel).as_deref(), Some(r#"{"k":"a"}"#));
         }
-        /// Item 1: full access saved before it was tied to a publisher is
-        /// tied to the one installed now, or dropped.
+        /// Final review 1: full access saved before it was bound to a
+        /// release is never passed to what is installed now: dropped, so it
+        /// asks again. Settings saved before they were tied still are.
         #[test]
-        fn old_full_access_is_tied_to_the_publisher_installed_now() {
+        fn old_unbound_full_access_is_dropped_not_inherited() {
             let root = tempfile::tempdir().unwrap();
             let profile = root.path();
             fs::create_dir_all(folder(profile)).unwrap();
@@ -2970,18 +3105,138 @@ mod tests {
             .unwrap();
             fs::write(
                 profile.join("extensions-provenance.json"),
-                json!({ID:{"trusted":true},"gone-one":{"trusted":true,"envKey":"local:1"}})
+                json!({ID:{"trusted":true},"gone-one":{"trustedPublisher":"p","envKey":"local:1"}})
                     .to_string(),
             )
             .unwrap();
             crate::provenance::migrate(profile);
             let record = crate::provenance::read(profile);
-            // Its saved settings are tied to that publisher too (item 1).
-            assert_eq!(
-                record[ID],
-                json!({"trustedPublisher":"publisher-a","valuesPublisher":"publisher-a"})
-            );
+            assert_eq!(record[ID], json!({"valuesPublisher":"publisher-a"}));
             assert_eq!(record["gone-one"], json!({"envKey":"local:1"}));
+        }
+        fn decision(kernel: &dyn StoreAuthority, permission: Permission) -> Option<pm_store_host::permission::PermissionDecision> {
+            use pm_store_host::install::StoreKernel;
+            KernelStoreAdapter::new(kernel)
+                .load(&ExtensionId::new(ID).unwrap())
+                .unwrap()
+                .and_then(|state| state.permissions.get(&permission).cloned())
+        }
+        fn trusted(kernel: &dyn StoreAuthority, profile: &Path) -> bool {
+            let found = crate::discovery::scan(&[profile.join("extensions")]).remove(0);
+            full_access(kernel, &found)
+        }
+        /// Final review 1: full access is allowed for one release, in the
+        /// write that activates it. An update that doesn't ask for it ends
+        /// it, and the next release that asks for it asks again (Update All
+        /// can't take it); after an uninstall, reinstalling asks again.
+        #[test]
+        fn full_access_holds_for_the_release_it_was_allowed_for_only() {
+            let store = git::Store::new();
+            store.publish_asking(git::ONE, "1.0.0", &V1, &["full-access"]);
+            store.publish(git::TWO, "1.1.0", &V1);
+            store.publish_asking(git::THREE, "1.2.0", &V1, &["full-access"]);
+            let profile = store.dir.path().join("profile");
+            let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+            let asked = shown(&["full-access"]);
+            // Shown on the page but not allowed: nothing installs.
+            let refused = install_from(&store.source(), &kernel, &profile, "synthetic", &Request {
+                release: git::ONE, repo: git::REPO, extension: ID, version: "1.0.0",
+                declared: Some(&asked), approved: &[],
+            });
+            assert!(refused.unwrap_err().to_string().contains("full access"));
+            assert!(!folder(&profile).exists());
+            install_showing(&store, &kernel, &profile, git::ONE, "1.0.0", Some(&asked)).unwrap();
+            assert!(trusted(&kernel, &profile));
+            let allowed = decision(&kernel, Permission::FullAccess).unwrap();
+            assert_eq!(allowed.release.as_deref(), Some(git::ONE));
+            // 1.1.0 doesn't ask for it: its approval ends with that update.
+            install_git(&store, &kernel, &profile, git::TWO, "1.1.0").unwrap();
+            assert!(!trusted(&kernel, &profile));
+            assert_eq!(decision(&kernel, Permission::FullAccess), None);
+            // 1.2.0 asks again: an update with no approval is refused.
+            let again = install_git(&store, &kernel, &profile, git::THREE, "1.2.0");
+            assert!(again.is_err());
+            assert_eq!(marker_release(&profile), git::TWO);
+            install_showing(&store, &kernel, &profile, git::THREE, "1.2.0", Some(&asked)).unwrap();
+            assert!(trusted(&kernel, &profile));
+            // Uninstalling ends it in the same write; reinstalling asks.
+            uninstall(&kernel, &profile, ID).unwrap();
+            assert_eq!(decision(&kernel, Permission::FullAccess), None);
+            assert!(install_git(&store, &kernel, &profile, git::THREE, "1.2.0").is_err());
+        }
+        /// Final review 2: what an update asks is this Mac's record of the
+        /// person's decisions, never the folder's manifest; a Deny stays.
+        #[test]
+        fn an_update_asks_by_recorded_decisions_and_keeps_denials() {
+            let store = git::Store::new();
+            store.publish(git::ONE, "1.0.0", &V1);
+            store.publish_asking(git::TWO, "1.1.0", &V1, &["clipboard", "network"]);
+            let profile = store.dir.path().join("profile");
+            let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+            install_git(&store, &kernel, &profile, git::ONE, "1.0.0").unwrap();
+            // An edit here lists clipboard: nothing was decided about it.
+            let manifest = folder(&profile).join("manifest.json");
+            let mut edited: serde_json::Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            edited["permissions"] = json!(["clipboard"]);
+            fs::write(&manifest, edited.to_string()).unwrap();
+            let found = crate::discovery::scan(&[profile.join("extensions")]).remove(0);
+            assert_eq!(decided(&kernel, &found), Some(vec![]));
+            // Declared on the page, but only network approved: refused.
+            let both = shown(&["clipboard", "network"]);
+            let refused = install_from(&store.source(), &kernel, &profile, "synthetic", &Request {
+                release: git::TWO, repo: git::REPO, extension: ID, version: "1.1.0",
+                declared: Some(&both), approved: &shown(&["network"]),
+            });
+            assert!(refused.unwrap_err().to_string().contains("clipboard"));
+            // Clipboard denied before: it isn't asked, and stays denied.
+            {
+                use pm_store_host::{install::StoreKernel, permission::{Decision, PermissionDecision}};
+                let mut adapter = KernelStoreAdapter::new(&kernel);
+                let id = ExtensionId::new(ID).unwrap();
+                let mut state = adapter.load(&id).unwrap().unwrap();
+                let publisher = state.active.as_ref().unwrap().publisher.clone();
+                state.permissions.insert(Permission::Clipboard, PermissionDecision {
+                    publisher, decision: Decision::Deny, release: None,
+                });
+                let expected = state.revision;
+                state.revision += 1;
+                adapter.compare_exchange(&id, Some(expected), &state).unwrap();
+            }
+            install_from(&store.source(), &kernel, &profile, "synthetic", &Request {
+                release: git::TWO, repo: git::REPO, extension: ID, version: "1.1.0",
+                declared: Some(&both), approved: &shown(&["network"]),
+            }).unwrap();
+            use pm_store_host::permission::Decision;
+            assert_eq!(decision(&kernel, Permission::Clipboard).unwrap().decision, Decision::Deny);
+            assert_eq!(decision(&kernel, Permission::Network).unwrap().decision, Decision::Allow);
+            let found = crate::discovery::scan(&[profile.join("extensions")]).remove(0);
+            assert_eq!(decided(&kernel, &found), Some(shown(&["network", "clipboard"])));
+        }
+        /// Final review 10: consent counts with the activation and removal
+        /// with the uninstall: killed right after the kernel took either,
+        /// the next launch has the approval, or none to reuse.
+        #[test]
+        fn a_crash_after_the_kernel_write_never_splits_consent_from_it() {
+            let store = git::Store::new();
+            store.publish_asking(git::ONE, "1.0.0", &V1, &["network", "full-access"]);
+            let profile = store.dir.path().join("profile");
+            let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+            let asked = shown(&["network", "full-access"]);
+            crash::at(Some("committed"));
+            let killed = install_showing(&store, &kernel, &profile, git::ONE, "1.0.0", Some(&asked));
+            crash::at(None);
+            assert!(killed.is_err());
+            launch(&profile, &kernel);
+            assert_eq!(marker_release(&profile), git::ONE);
+            assert!(trusted(&kernel, &profile));
+            assert!(decision(&kernel, Permission::Network).is_some());
+            crash::at(Some("committed"));
+            assert!(uninstall(&kernel, &profile, ID).is_err());
+            crash::at(None);
+            launch(&profile, &kernel);
+            assert!(!folder(&profile).exists());
+            assert_eq!(decision(&kernel, Permission::FullAccess), None);
+            assert!(install_git(&store, &kernel, &profile, git::ONE, "1.0.0").is_err());
         }
     }
 }

@@ -224,7 +224,11 @@ pub fn uninstall<K: StoreKernel>(kernel: &mut K, id: &ExtensionId, expected: u64
     advance(&mut state)?;
     archive_active(&mut state, ArchiveReason::Uninstalled);
     state.data_status = DataStoreStatus::Archived;
-    // Identity, decisions, user overlays and all kernel ext.<id> data survive.
+    // Full access ends with the install, in this same write: installing it
+    // again asks again.
+    state.permissions.remove(&Permission::FullAccess);
+    // Identity, other decisions (a Deny too), user overlays and all kernel
+    // ext.<id> data survive.
     kernel.compare_exchange(id, Some(expected), &state)?;
     Ok(state.revision)
 }

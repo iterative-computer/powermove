@@ -323,26 +323,6 @@ pub(crate) fn provenance(profile: &Path) -> Value {
 }
 use pm_compat_runner::provenance::change as change_provenance;
 
-pub(crate) fn trust_store_extension(profile: &Path, id: &str) -> Result<(), String> {
-    if !pm_compat_runner::manifest::extension_id(id) {
-        return Err("That extension isn’t on this Mac.".into());
-    }
-    let folder = open_folder(profile, id)?;
-    let marker = open_at(
-        &folder,
-        &name(pm_compat_runner::store_host::STORE_MARKER).map_err(|_| UNREADABLE)?,
-        libc::O_RDONLY | libc::O_NONBLOCK,
-    )
-    .ok()
-    .and_then(|file| serde_json::from_reader::<_, Value>(file).ok())
-    .ok_or("That Store extension isn’t on this Mac.")?;
-    // Full access goes to this publisher's code, never to the id.
-    pm_compat_runner::provenance::trust(profile, id, &marker)
-        .map_err(|_| "Powermove couldn’t save your choice.".to_owned())?;
-    pm_compat_runner::host::reload_all(id);
-    Ok(())
-}
-
 fn bump(version: &str) -> String {
     let mut parts: Vec<u64> = version.split('.').filter_map(|p| p.parse().ok()).collect();
     if parts.len() != 3 {
