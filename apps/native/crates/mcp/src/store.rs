@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 
 pub const JSON_LIMIT: usize = 4 * 1024 * 1024;
 pub const FILE_LIMIT: usize = 2 * 1024 * 1024;
+/// A release's git objects, the one read allowed past [`JSON_LIMIT`].
+pub const OBJECTS_LIMIT: usize = 64 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     /// Origin-relative path, with every caller-supplied segment percent encoded.
@@ -150,21 +152,10 @@ struct Detail {
     releases: Vec<Release>,
 }
 #[derive(Deserialize)]
-struct File {
-    path: String,
-    size: u64,
-}
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Tree {
-    tree_sha: String,
-    files: Vec<File>,
-}
-#[derive(Deserialize)]
 struct SourceRelease {
-    handle: String,
-    slug: String,
-    version: String,
+    #[serde(default)]
+    commit_sha: Option<String>,
 }
 
 pub fn search(host: &dyn StoreRead, args: &Value) -> Result<Value> {
@@ -202,33 +193,46 @@ pub fn detail(host: &dyn StoreRead, args: &Value) -> Result<Value> {
         "publishedAt":r.published_at,"yanked":r.yanked_at.is_some(),"fileCount":r.file_count,"sizeBytes":r.size_bytes,"permissions":r.manifest.permissions})).collect::<Vec<_>>());
     Ok(result)
 }
+/// A release's files, or one of them as text, from its git objects: each
+/// object checked against its hash, the commit the one the Store names, and
+/// the expansion bounded as History bounds it.
 pub fn source(host: &dyn StoreRead, args: &Value) -> Result<Value> {
     let release = coordinate(args["releaseId"].as_str().unwrap())?;
     let base = format!("/v1/store/releases/{release}");
-    let Some(path) = args["path"].as_str().filter(|s| !s.is_empty()) else {
-        let tree: Tree = read(host, format!("{base}/tree"), vec![])?;
-        return Ok(
-            json!({"treeSha":tree.tree_sha,"files":tree.files.into_iter().map(|f|json!({"path":f.path,"size":f.size})).collect::<Vec<_>>()}),
-        );
-    };
-    if path.starts_with('/')
-        || path.contains('\\')
-        || path.contains('\0')
-        || path
-            .split('/')
-            .any(|p| p.is_empty() || [".", ".."].contains(&p))
-    {
+    let path = args["path"].as_str().filter(|s| !s.is_empty());
+    if path.is_some_and(|path| {
+        path.starts_with('/')
+            || path.contains('\\')
+            || path.contains('\0')
+            || path
+                .split('/')
+                .any(|p| p.is_empty() || [".", ".."].contains(&p))
+    }) {
         return Err(Error::invalid("Invalid Store source path"));
     }
-    let release: SourceRelease = read(host, base, vec![])?;
-    let url = format!(
-        "/v1/store/x/{}/{}/r/{}/file/{}",
-        coordinate(&release.handle)?,
-        coordinate(&release.slug)?,
-        coordinate(&release.version)?,
-        path.split('/').map(segment).collect::<Vec<_>>().join("/")
-    );
-    let bytes = get(host, url, vec![], FILE_LIMIT)?;
-    let text = String::from_utf8_lossy(&bytes);
+    let named: SourceRelease = read(host, base.clone(), vec![])?;
+    let frames = get(host, format!("{base}/objects"), vec![], OBJECTS_LIMIT)?;
+    let unreadable = || upstream("The Store sent this release's files damaged");
+    let parsed = pm_ext_history::Release::parse(&frames).map_err(|_| unreadable())?;
+    if named
+        .commit_sha
+        .is_some_and(|commit| parsed.imported.commit.to_string() != commit)
+    {
+        return Err(unreadable());
+    }
+    let files = parsed.files().map_err(|_| unreadable())?;
+    let Some(path) = path else {
+        return Ok(json!({
+            "treeSha": parsed.imported.tree.to_string(),
+            "files": files.iter().map(|(path, f)| json!({"path": path, "size": f.data.len()})).collect::<Vec<_>>(),
+        }));
+    };
+    let file = files
+        .get(path)
+        .ok_or_else(|| Error::invalid("This release has no file at that path"))?;
+    if file.data.len() > FILE_LIMIT {
+        return Err(upstream("Store response exceeds the byte limit"));
+    }
+    let text = String::from_utf8_lossy(&file.data);
     Ok(json!({"path":path,"text":text.strip_prefix('\u{feff}').unwrap_or(&text)}))
 }

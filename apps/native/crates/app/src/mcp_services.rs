@@ -360,7 +360,12 @@ impl pm_mcp::store::StoreRead for StoreHttp {
         if !request.path.starts_with("/v1/store/")
             || request.path.contains(['?', '#'])
             || url.origin() != origin.origin()
-            || request.max_bytes > pm_mcp::store::JSON_LIMIT
+            || request.max_bytes
+                > if request.path.ends_with("/objects") {
+                    pm_mcp::store::OBJECTS_LIMIT
+                } else {
+                    pm_mcp::store::JSON_LIMIT
+                }
         {
             return Err(Error::invalid("Invalid native Store read request"));
         }

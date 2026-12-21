@@ -1835,6 +1835,55 @@ fn source_files(frames: &[u8], commit: Option<&str>) -> Result<SourceFiles, Stri
         .map(|(path, file)| (path, file.data))
         .collect())
 }
+/// The listing's extension as it would be installed here.
+#[derive(Clone)]
+struct Here {
+    id: String,
+    repo: String,
+    version: String,
+}
+/// Release `release`'s files from this Mac's history, when it is the release
+/// installed here: the Store's commit when history holds it (an install
+/// from objects), else the version tagged with its number, else the version
+/// its install recorded (an install from its archive). History checks every
+/// object and bounds the expansion.
+fn installed_source(
+    profile: &std::path::Path,
+    here: &Here,
+    release: &str,
+    commit: Option<&str>,
+) -> Option<SourceFiles> {
+    if !pm_ext_history::extension_id(&here.id) {
+        return None;
+    }
+    let marker = pm_compat_runner::store_host::marker(&profile.join("extensions").join(&here.id))?;
+    if marker["releaseId"] != release || marker["repoId"] != here.repo.as_str() {
+        return None;
+    }
+    let history = pm_ext_history::History::new(profile);
+    let key = pm_ext_history::store_key(&here.repo, &here.id);
+    let held = commit
+        .and_then(|c| pm_ext_history::ObjectId::from_hex(c.as_bytes()).ok())
+        .and_then(|c| history.version(&key, c).ok())
+        .or_else(|| {
+            let tagged = history.tag(&key, &here.version).ok()??;
+            history.version(&key, tagged).ok()
+        })
+        .or_else(|| {
+            history
+                .log(&key, 1000)
+                .ok()?
+                .into_iter()
+                .find(|v| v.trailer("Release") == Some(release))
+        })?;
+    let files = history.files(&key, held.tree).ok()?;
+    Some(
+        files
+            .into_iter()
+            .map(|(path, file)| (path, file.data))
+            .collect(),
+    )
+}
 /// A file as text for its preview: UTF-8, up to 512 KB.
 fn source_text(bytes: &[u8]) -> Option<String> {
     (bytes.len() <= 512 * 1024)
@@ -4026,6 +4075,11 @@ impl StoreWindow {
         }
         if let Some(release) = latest.filter(|r| r.file_count.is_some_and(|n| n > 0)) {
             let (id, commit) = (release.id.clone(), release.commit.clone());
+            let here = Here {
+                id: listing.slug.clone(),
+                repo: listing.repo_id.clone(),
+                version: release.version.clone(),
+            };
             let count = release.file_count.unwrap_or_default();
             let noun = if count == 1 { "File" } else { "Files" };
             facts.push(
@@ -4039,9 +4093,9 @@ impl StoreWindow {
                         "chevron.right",
                         false,
                     )
-                    .on_click(
-                        cx.listener(move |v, _, _, cx| v.open_source(&id, commit.clone(), cx)),
-                    ),
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.open_source(&id, commit.clone(), here.clone(), cx)
+                    })),
                 )
                 .into_any_element(),
             );
@@ -4484,8 +4538,15 @@ impl StoreWindow {
 
     /// Shows the release's files in the listing's table. They come from
     /// its objects, fetched once and checked: each object by its hash, and
-    /// the commit the Store names for the release.
-    fn open_source(&mut self, release: &str, commit: Option<String>, cx: &mut Context<Self>) {
+    /// the commit the Store names for the release. When the Store can't send
+    /// them and the release is installed here, from this Mac's history.
+    fn open_source(
+        &mut self,
+        release: &str,
+        commit: Option<String>,
+        here: Here,
+        cx: &mut Context<Self>,
+    ) {
         self.source_generation += 1;
         let generation = self.source_generation;
         let release = release.to_owned();
@@ -4501,11 +4562,15 @@ impl StoreWindow {
             return;
         }
         self.source_paths = Some(Load::Loading);
+        let profile = self.services.profile.clone();
         self.run(move |client| {
             let files = client
                 .and_then(|mut c| c.objects(&release))
                 .map_err(load_error)
-                .and_then(|frames| source_files(&frames, commit.as_deref()));
+                .and_then(|frames| source_files(&frames, commit.as_deref()))
+                .or_else(|error| {
+                    installed_source(&profile, &here, &release, commit.as_deref()).ok_or(error)
+                });
             Reply::SourceRelease(generation, release, files.map(Arc::new))
         });
         cx.notify();

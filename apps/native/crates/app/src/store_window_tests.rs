@@ -1489,6 +1489,15 @@ fn a_store_without_release_objects_still_installs_from_its_archive() {
     let history = pm_ext_history::History::new(&profile);
     let key = pm_ext_history::store_key(GLOW_REPO, "soft-glow");
     assert_eq!(history.remote_head(&key).unwrap(), None);
+
+    // Its page still shows the release's files: this Mac's history has them.
+    let mut cx = TestAppContext::single();
+    let (_view, cx) = open(&mut cx, services(&f, true));
+    shown(cx, "store-row-soft-glow");
+    click(cx, "store-row-soft-glow");
+    shown(cx, "store-source-toggle");
+    click(cx, "store-source-toggle");
+    shown(cx, "store-folder-shaders");
 }
 
 /// PM-435: a Library card that just runs has its switch in the corner and
