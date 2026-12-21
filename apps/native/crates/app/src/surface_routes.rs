@@ -297,19 +297,45 @@ impl Controller {
         })
         .detach();
     }
-    /// Settings › Extensions › History: reads the extension's versions off
-    /// the main thread, then Settings shows them.
+    /// Extension `id`'s name as people see it, for the alerts that name it:
+    /// as the app knows it, else as its folder's manifest says, never the
+    /// bare id while either has one.
+    fn extension_name(&self, id: &str) -> String {
+        let known = self
+            .kernel
+            .state()
+            .extensions
+            .get(id)
+            .and_then(pm_builtins::extension_name);
+        known
+            .or_else(|| {
+                let folder = crate::extension_history::folder(&self.profile, id)?;
+                let manifest: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(folder.join("manifest.json")).ok()?).ok()?;
+                manifest["name"]
+                    .as_str()
+                    .filter(|name| !name.trim().is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| id.to_owned())
+    }
+    /// Settings › Extensions › History: reads the extension's versions, and
+    /// the access its files wait on the person's OK for, off the main
+    /// thread, then Settings shows them.
     pub(crate) fn load_extension_history(&mut self, id: String, cx: &mut Context<Self>) {
-        let profile = self.profile.clone();
+        let (profile, kernel) = (self.profile.clone(), self.kernel.clone());
         cx.spawn(async move |this, cx| {
             let read = id.clone();
-            let versions = cx
-                .background_spawn(
-                    async move { crate::extension_history::versions(&profile, &read) },
-                )
+            let (versions, waiting) = cx
+                .background_spawn(async move {
+                    (
+                        crate::extension_history::versions(&profile, &read),
+                        crate::extension_history::waiting(&profile, &kernel, &read),
+                    )
+                })
                 .await;
             let _ = this.update(cx, |v, cx| {
-                v.builtins.extension_history = Some((id, versions));
+                v.builtins.extension_history = Some((id, versions, waiting));
                 v.update_builtins(cx);
             });
         })
@@ -321,15 +347,7 @@ impl Controller {
     fn restore_extension(&mut self, id: String, version: String, cx: &mut Context<Self>) {
         use crate::alert::{Alert, Button};
         let window = self.account_window(cx);
-        let name = self
-            .kernel
-            .state()
-            .extensions
-            .get(&id)
-            .and_then(|e| e.source.get("hostRecord"))
-            .and_then(|r| r.get("name"))
-            .and_then(pm_model::Value::as_str)
-            .map_or_else(|| id.clone(), str::to_owned);
+        let name = self.extension_name(&id);
         // Access this version asks for that the person hasn't allowed:
         // restoring it asks again, as an update would.
         let asks =
@@ -397,15 +415,7 @@ impl Controller {
         cx: &mut Context<Self>,
     ) {
         use crate::alert::{Alert, Button};
-        let name = self
-            .kernel
-            .state()
-            .extensions
-            .get(&id)
-            .and_then(|e| e.source.get("hostRecord"))
-            .and_then(|r| r.get("name"))
-            .and_then(pm_model::Value::as_str)
-            .map_or_else(|| id.clone(), str::to_owned);
+        let name = self.extension_name(&id);
         let rx = confirm.then(|| {
             Alert::new(
                 format!("Delete {name}?"),

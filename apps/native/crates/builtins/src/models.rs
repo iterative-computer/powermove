@@ -1085,15 +1085,7 @@ impl Backend {
                 } else {
                     extension_kind(&includes)
                 };
-                // Before any window ran it, its name is the one its Store
-                // release was admitted with: never the bare id when there is one.
-                let name = text("name").or_else(|| {
-                    slot_manifest
-                        .and_then(|manifest| manifest.get("name"))
-                        .and_then(pm_model::Value::as_str)
-                        .filter(|name| !name.is_empty())
-                        .map(str::to_owned)
-                });
+                let name = extension_name(e);
                 let friendly: Vec<String> = includes
                     .iter()
                     .map(|kind| pm_services::surfaces::store::includes_text(std::slice::from_ref(kind)))
@@ -3654,6 +3646,27 @@ pub(crate) fn extension_kind(contributes: &[String]) -> &'static str {
     } else {
         "Other"
     }
+}
+/// An extension's name as people see it: as its host last read it, else,
+/// before any window ran it, the one its Store release was admitted with.
+/// `None`: neither is known (its id is all there is).
+pub fn extension_name(entry: &pm_kernel::state::ExtensionEntry) -> Option<String> {
+    let text = |value: Option<&pm_model::Value>| {
+        value
+            .and_then(pm_model::Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+    };
+    text(entry.source.get("hostRecord").and_then(|h| h.get("name"))).or_else(|| {
+        text(
+            entry
+                .source
+                .get("storeHostV1")
+                .and_then(|slot| slot.get("active"))
+                .and_then(|active| active.get("manifest"))
+                .and_then(|manifest| manifest.get("name")),
+        )
+    })
 }
 /// The health the extension host already publishes. Off is a separate choice.
 pub(crate) fn extension_attention(host: Option<&pm_model::Value>) -> Option<&'static str> {
