@@ -721,7 +721,8 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
                     let (commit, tree, _) = git(r);
                     json(
                         json!({"id":r.0,"repoId":r.1,"version":r.4,"commitSha":commit,"treeSha":tree,
-                        "tarSha256":format!("{:x}", Sha256::digest(signed(r).1)),"manifest":{"id":r.2}}),
+                        "tarSha256":format!("{:x}", Sha256::digest(signed(r).1)),"manifest":{"id":r.2},
+                        "handle":"fixture","slug":r.2}),
                     )
                 }
                 Some((release, "signature")) => {

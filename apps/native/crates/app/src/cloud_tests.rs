@@ -550,6 +550,11 @@ fn an_edited_store_install_publishes_as_a_fork_of_its_release() {
         assert_eq!(release.3.as_deref(), Some(origin_commit.as_str()));
         assert_eq!(fixture.origins["maker/soft-glow"], GLOW_OLD);
     }
+    // Its manifest names the release it started from, as the Store asks of
+    // a fork, and the folder keeps that lineage for its next versions.
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(folder.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["forkedFrom"], "fixture/soft-glow@1.0.0", "{manifest}");
     // Its folder is the person's now: Made by You lists it, and its next
     // version updates their listing, not a second fork.
     let yours = crate::store_window::yours(&profile);

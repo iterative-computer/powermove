@@ -28,10 +28,10 @@ pub struct Prepared {
     inputs: Vec<Input>,
     /// The repository and its latest commit, when updating a listing.
     existing: Option<(String, Option<String>)>,
-    /// The Store release a fork started from (its id and commit), named by
-    /// its manifest's `forkedFrom`, on its first publish: the new listing's
-    /// first commit descends from it.
-    origin: Option<(String, String)>,
+    /// The Store release a fork started from, on its first publish: the
+    /// new listing's first commit descends from it, and its manifest names
+    /// it in `forkedFrom`.
+    origin: Option<Origin>,
     /// Why it didn't start in the sandbox, in plain words.
     pub sandbox_problem: Option<String>,
 }
@@ -74,6 +74,13 @@ fn mount_trial(
     };
     panels.unmount_extension(id);
     result
+}
+/// The Store release a fork started from.
+struct Origin {
+    release: String,
+    commit: String,
+    /// `handle/id@version`, as the published manifest's `forkedFrom`.
+    forked_from: String,
 }
 /// The frozen release a confirmation names.
 pub struct Frozen {
@@ -474,13 +481,9 @@ fn read_marker(root: &File) -> Option<Value> {
     .ok()?;
     serde_json::from_reader::<_, Value>(file.take(64 * 1024)).ok()
 }
-/// The Store release an installed folder came from (its id and commit): a
-/// fork's first commit descends from it. Unedited, there's nothing to share.
-fn installed_origin(
-    http: &mut Http,
-    marker: &Value,
-    tree_sha: &str,
-) -> Result<(String, String), String> {
+/// The Store release an installed folder came from: a fork's first commit
+/// descends from it. Unedited, there's nothing to share.
+fn installed_origin(http: &mut Http, marker: &Value, tree_sha: &str) -> Result<Origin, String> {
     let release = marker["releaseId"]
         .as_str()
         .filter(|release| uuid_like(release))
@@ -501,19 +504,22 @@ fn installed_origin(
             record["version"].as_str().unwrap_or_default()
         ));
     }
-    let commit = record["commitSha"]
-        .as_str()
-        .ok_or("The version this started from can’t be read.")?;
-    Ok((release.to_owned(), commit.to_owned()))
+    let unreadable = "The version this started from can’t be read.";
+    let field = |key: &str| record[key].as_str().ok_or(unreadable);
+    Ok(Origin {
+        release: release.to_owned(),
+        commit: field("commitSha")?.to_owned(),
+        forked_from: format!("{}/{}@{}", field("handle")?, field("slug")?, field("version")?),
+    })
 }
 fn uuid_like(s: &str) -> bool {
     s.len() == 36 && s.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
 }
-/// The Store release a manifest's `forkedFrom` (`handle/id@version`) names:
-/// its id and commit. `None` for an extension that isn't a Store fork.
-fn store_origin(http: &mut Http, manifest: &Value) -> Result<Option<(String, String)>, String> {
-    let Some((origin, version)) = manifest["forkedFrom"]
-        .as_str()
+/// The Store release a manifest's `forkedFrom` (`handle/id@version`) names.
+/// `None` for an extension that isn't a Store fork.
+fn store_origin(http: &mut Http, manifest: &Value) -> Result<Option<Origin>, String> {
+    let forked_from = manifest["forkedFrom"].as_str().unwrap_or_default();
+    let Some((origin, version)) = Some(forked_from)
         .and_then(|from| from.rsplit_once('@'))
         .filter(|(_, version)| pm_compat_runner::store_install::release_version(version).is_some())
     else {
@@ -553,10 +559,11 @@ fn store_origin(http: &mut Http, manifest: &Value) -> Result<Option<(String, Str
         .flatten()
         .find(|release| release["version"] == version)
         .and_then(|release| {
-            Some((
-                release["id"].as_str()?.to_owned(),
-                release["commitSha"].as_str()?.to_owned(),
-            ))
+            Some(Origin {
+                release: release["id"].as_str()?.to_owned(),
+                commit: release["commitSha"].as_str()?.to_owned(),
+                forked_from: forked_from.to_owned(),
+            })
         })
         .map(Some)
         .ok_or_else(missing)
@@ -666,12 +673,23 @@ pub fn freeze(prepared: &Prepared, form: &Value, now: u64) -> Result<Frozen, Str
             bytes: i.bytes.clone(),
         })
         .collect();
+    // A fork's first release names where it started: the folder is the
+    // person's own from then on, and keeps that lineage.
+    let forked_from = prepared
+        .origin
+        .as_ref()
+        .filter(|_| prepared.existing.is_none())
+        .map(|origin| origin.forked_from.as_str());
     let mut local_manifest = None;
     if let Some(input) = inputs.iter_mut().find(|i| i.path == "manifest.json") {
         let mut raw: Value = serde_json::from_slice(&input.bytes)
             .map_err(|_| "manifest.json isn’t valid JSON. Fix it and try again.")?;
-        if raw["version"] != version.as_str() {
+        let names_origin = forked_from.is_none_or(|from| raw["forkedFrom"] == from);
+        if raw["version"] != version.as_str() || !names_origin {
             raw["version"] = json!(version);
+            if let Some(from) = forked_from {
+                raw["forkedFrom"] = json!(from);
+            }
             let text = publish_tree::manifest_text(&raw).into_bytes();
             local_manifest = Some((input.bytes.clone(), text.clone()));
             input.bytes = text;
@@ -689,7 +707,7 @@ pub fn freeze(prepared: &Prepared, form: &Value, now: u64) -> Result<Frozen, Str
     let coordinate = prepared.plan.coordinate.clone();
     let parent = match &prepared.existing {
         Some(existing) => existing.1.as_deref(),
-        None => prepared.origin.as_ref().map(|(_, commit)| commit.as_str()),
+        None => prepared.origin.as_ref().map(|origin| origin.commit.as_str()),
     };
     let commit = publish_tree::encode_commit(
         &snap.tree_sha,
@@ -707,12 +725,12 @@ pub fn freeze(prepared: &Prepared, form: &Value, now: u64) -> Result<Frozen, Str
     });
     let mut body = form.clone();
     body["commitSha"] = json!(commit_sha);
-    if let Some((release, _)) = prepared
+    if let Some(origin) = prepared
         .origin
         .as_ref()
         .filter(|_| prepared.existing.is_none())
     {
-        body["originReleaseId"] = json!(release);
+        body["originReleaseId"] = json!(origin.release);
     }
     if !prepared.plan.first_publish {
         let plan = &prepared.plan.listing;
