@@ -2076,6 +2076,7 @@ impl Owner {
                 ("effects", "effects"),
                 ("transitions", "transitions"),
                 ("layers", "layerTypes"),
+                ("keybindings", "keybindings"),
             ] {
                 let items: Vec<Value> = state
                     .registries
@@ -2846,7 +2847,8 @@ impl Owner {
             return;
         }
         match record["health"]["state"].as_str() {
-            Some("build-error" | "manifest-error") => self.rescan(),
+            // Trust is read when records are made: given now, it is read again.
+            Some("build-error" | "manifest-error" | "needs-trust") => self.rescan(),
             Some("activation-error" | "runtime-error") if record["confined"] == true => {
                 record["health"] = json!({"state":"ok"});
                 self.reload_store(id, None);
@@ -3150,7 +3152,9 @@ impl Owner {
             .iter()
             .filter(|next| {
                 !self.records.iter().any(|old| {
-                    old["id"] == next["id"] && old["graph"]["hash"] == next["graph"]["hash"]
+                    old["id"] == next["id"]
+                        && old["graph"]["hash"] == next["graph"]["hash"]
+                        && old["trust"] == next["trust"]
                 })
             })
             .map(|record| record["id"].clone())
@@ -4844,6 +4848,7 @@ mod tests {
                     "export default function(api: any){
                        api.effects.register({id:'tint',label:'Store tint',group:'Stylize',params:[{k:'amount',label:'Amount',min:0,max:1,def:1}],frag:'o = src(v_uv) * u_amount;'});
                        api.commands.register({id:'mark',label:'Mark',run(){globalThis.ran=(typeof document)+':'+(typeof PM)}});
+                       api.keybindings.bind({key:'alt+shift+m',command:'synthetic-store.mark'});
                        api.events.on('project:changed',()=>{api.storage.set('seen',true)});
                      }",
                 ),
@@ -4877,6 +4882,15 @@ mod tests {
         assert_eq!(definitions[0]["origin"], "store");
         assert_eq!(definitions[0]["id"], "synthetic-store.tint");
         assert!(command(&fixture, "synthetic-store.mark"));
+        // Its key reaches the app as a local binding's would, naming its command.
+        let binding = contributions["keybindings"]
+            .as_array()
+            .and_then(|all| all.iter().find(|b| b["chord"] == "alt+shift+m"))
+            .cloned();
+        assert_eq!(
+            binding.map(|b| b["command"].clone()),
+            Some(json!("synthetic-store.mark"))
+        );
         // A listener in the helper hears a project change and writes through its
         // own storage, proving the delivery end to end.
         fixture
@@ -4967,7 +4981,7 @@ mod tests {
             "{\"repoId\":\"r\",\"releaseId\":\"synthetic\"}",
         )
         .unwrap();
-        // One that wants full access waits for trust and never reaches it.
+        // One that wants full access waits for trust, and runs once given it.
         fs::create_dir_all(extensions.join("synthetic-v4-full")).unwrap();
         fs::write(
             extensions.join("synthetic-v4-full/manifest.json"),
@@ -5037,6 +5051,20 @@ mod tests {
             graph["edges"]["panel.tsx"]["powermove/hooks"],
             "runtime:powermove/hooks"
         );
+        // Allow Full Access: the host reads trust again, without a relaunch.
+        let root = fixture._root.path();
+        let marker: Value = serde_json::from_slice(
+            &fs::read(root.join("extensions/synthetic-v4-full/.powermove-store.json")).unwrap(),
+        )
+        .unwrap();
+        crate::provenance::trust(root, "synthetic-v4-full", &marker).unwrap();
+        reload_all("synthetic-v4-full");
+        fixture.until("full access reaches the host", |host| {
+            host.surfaces()
+                .iter()
+                .any(|s| s["id"] == "synthetic-v4-full" && s["graph"].get("confined").is_none())
+        });
+        assert_eq!(fixture.health("synthetic-v4-full"), "ok");
     }
     #[test]
     fn settings_toggles_and_disk_edits_reach_the_live_realm() {
