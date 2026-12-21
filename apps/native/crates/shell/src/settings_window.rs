@@ -1397,6 +1397,14 @@ fn glyph(id: &str) -> Option<&'static str> {
         // Settings › Agents' apps with no mark of their own.
         "terminal" => drawn!("prompt"),
         "window" => drawn!("window"),
+        // Settings › Mods & Extensions' kinds (panels are "window", media
+        // "media", anything else "extensions").
+        "effects" => drawn!("wand"),
+        "appearance" => drawn!("diamond-half"),
+        "layers" => drawn!("rect-stack"),
+        "tools" => drawn!("pen"),
+        "forks" => drawn!("path"),
+        "mods" => drawn!("sliders"),
         _ => return None,
     })
 }
