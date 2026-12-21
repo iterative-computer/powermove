@@ -131,13 +131,22 @@ pub fn update_state<E: From<String>>(
 pub struct KernelStoreAdapter<'a> {
     kernel: &'a dyn StoreAuthority,
     claim: bool,
+    continues: bool,
 }
 impl<'a> KernelStoreAdapter<'a> {
     pub fn new(kernel: &'a dyn StoreAuthority) -> Self {
         Self {
             kernel,
             claim: false,
+            continues: false,
         }
+    }
+    /// For a release of the listing the shipped app installed under this id
+    /// (its owner's, authenticated by the Store): what that install saved
+    /// carries on with it, in the same write.
+    pub(crate) fn continuing(mut self, continues: bool) -> Self {
+        self.continues = continues;
+        self
     }
     /// For a folder that carries the Store marker only: an installed entry
     /// with no Store record (an install the shipped app made, whose host
@@ -146,6 +155,7 @@ impl<'a> KernelStoreAdapter<'a> {
         Self {
             kernel,
             claim: true,
+            continues: false,
         }
     }
     /// Worker-only release admission. Pins come from the native Store registry;
@@ -237,6 +247,7 @@ impl StoreKernel for KernelStoreAdapter<'_> {
                 current.as_ref().and_then(publisher),
                 Some(next).and_then(publisher),
             ) && before != after
+                && !(self.continues && before == crate::store_host::LEGACY_PUBLISHER)
             {
                 keep_storage_apart(&mut source, before, after);
             }

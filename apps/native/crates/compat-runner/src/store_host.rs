@@ -25,7 +25,7 @@ use std::{
 };
 
 pub const STORE_MARKER: &str = ".powermove-store.json";
-const LEGACY_PUBLISHER: &str = "powermove-store-v1";
+pub(crate) const LEGACY_PUBLISHER: &str = "powermove-store-v1";
 /// The one panel of a Store extension's dedicated WebKit document.
 pub const VIEW_PANEL: u64 = 1;
 pub const VIEW_GENERATION: u32 = 1;

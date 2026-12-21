@@ -8,7 +8,7 @@ use std::{
 };
 
 /// The publisher the shipped app recorded for every Store install.
-const LEGACY_PUBLISHER: &str = "powermove-store-v1";
+use crate::store_host::LEGACY_PUBLISHER;
 
 fn path(profile: &Path) -> PathBuf {
     profile.join("extensions-provenance.json")
@@ -78,10 +78,14 @@ pub fn publisher(marker: &Value) -> Option<String> {
         .as_str()
         .filter(|p| !p.is_empty())
         .map(str::to_owned)
-        .or_else(|| {
-            let repo = marker["repoId"].as_str().filter(|r| !r.is_empty())?;
-            Some(format!("{LEGACY_PUBLISHER}:{repo}"))
-        })
+        .or_else(|| listing(marker))
+}
+/// The identity an install the shipped app made of a Store folder's
+/// listing was given (`publisher` of its marker before it named one): what
+/// it saved belongs to that listing, so to its owner's releases of it.
+pub fn listing(marker: &Value) -> Option<String> {
+    let repo = marker["repoId"].as_str().filter(|r| !r.is_empty())?;
+    Some(format!("{LEGACY_PUBLISHER}:{repo}"))
 }
 /// Whether settings saved for `id` before they were tied to a publisher
 /// belong to `publisher`: the one installed when they were tied, once.

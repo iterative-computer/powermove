@@ -316,6 +316,9 @@ struct Place {
     switching_publisher: bool,
     /// What installing it grants: what it asks for, all of it approved.
     grants: BTreeSet<Permission>,
+    /// It replaces the install the shipped app made of this listing: what
+    /// that saved carries on.
+    continues: bool,
 }
 /// Refuses a release for another extension, release or version than the
 /// request, one over a local extension, one not newer than the release
@@ -379,6 +382,11 @@ fn place(
         )));
     }
     let grants = approvals(&current, verified, request)?;
+    let continues = pinned_publisher == Some(crate::store_host::LEGACY_PUBLISHER)
+        && folder_present
+        && crate::store_host::marker(&target).is_some_and(|marker| {
+            marker.get("publisher").is_none() && marker["repoId"] == request.repo
+        });
     Ok(Place {
         id: id.to_owned(),
         root,
@@ -386,6 +394,7 @@ fn place(
         current,
         switching_publisher,
         grants,
+        continues,
     })
 }
 /// Permission names as the manifest writes them (`None`: one isn't one).
@@ -489,7 +498,7 @@ fn admit(
     artifacts: &mut impl ArtifactStore,
 ) -> Result<()> {
     let mut adapter = Granting {
-        kernel: KernelStoreAdapter::new(kernel),
+        kernel: KernelStoreAdapter::new(kernel).continuing(place.continues),
         release: &verified.statement().release_id,
         grants: &place.grants,
     };
@@ -3213,8 +3222,11 @@ mod tests {
                             installed: true,
                             enabled: false,
                             version: "1.0.0".into(),
-                            source: pm_model::json::parse(r#"{"hostRecord":{"trust":"store"}}"#)
-                                .unwrap(),
+                            // What the shipped app's install saved.
+                            source: pm_model::json::parse(
+                                r#"{"hostRecord":{"trust":"store"},"storeRuntimeStorageV1":{"seen":true}}"#,
+                            )
+                            .unwrap(),
                         },
                     )],
                     ..Default::default()
@@ -3230,6 +3242,13 @@ mod tests {
             install_git(&store, &kernel, &profile, git::TWO, "1.1.0").unwrap();
             assert_eq!(kernel_version(&kernel), "1.1.0");
             assert_eq!(marker_release(&profile), git::TWO);
+            // Final review 14: its owner's release of the same listing
+            // carries on with what it saved.
+            let source = &kernel.state().extensions[ID].source;
+            assert_eq!(
+                source.get("storeRuntimeStorageV1").and_then(|s| s.get("seen")),
+                Some(&pm_model::Value::Bool(true))
+            );
         }
         /// Item 15: versions compare by number, as the registry allows them.
         #[test]
