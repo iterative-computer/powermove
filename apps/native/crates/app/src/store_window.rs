@@ -4881,7 +4881,7 @@ impl StoreWindow {
             .filter(|(said, _)| said == message)
         {
             let history = self
-                .button("store-show-history", "Show History", false, true)
+                .button("store-show-history", "Show History", true, false)
                 .debug_selector(|| "store-show-history".into())
                 .on_click(cx.listener(move |_, _, _, cx| {
                     crate::settings_window::show_page(format!("extension:{id}"), cx)
