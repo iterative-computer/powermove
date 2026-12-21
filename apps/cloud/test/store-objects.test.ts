@@ -1,0 +1,99 @@
+import { expect, test } from 'bun:test';
+import { eq } from 'drizzle-orm';
+import { bytesToHex, decodeLoose, hashObject } from '@powermove/registry/git';
+import { createApp } from '../src/app';
+import { releaseObjects, releases, repos } from '../src/db/schema';
+import { withData } from './db';
+import { makeEnv } from './env';
+import { files, publisher, publishRequest, uploadTree } from './publish-fixture';
+const json = async (response: Response) => response.json() as Promise<any>;
+/** Splits the body into frames and checks every object re-hashes to its sha. */
+async function decodeFrames(response: Response) {
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const frames: { sha: string; type: string; stored: Uint8Array }[] = [];
+  let offset = 0;
+  while (offset < bytes.length) {
+    const sha = bytesToHex(bytes.subarray(offset, offset + 20)), length = view.getUint32(offset + 20);
+    const stored = bytes.slice(offset + 24, offset + 24 + length);
+    expect(stored.length).toBe(length);
+    const decoded = await decodeLoose(stored, 4 * 1024 * 1024);
+    expect(await hashObject(decoded.type, decoded.body)).toBe(sha);
+    frames.push({ sha, type: decoded.type, stored });
+    offset += 24 + length;
+  }
+  return frames;
+}
+async function published(data: Parameters<Parameters<typeof withData>[0]>[0]) {
+  const env = makeEnv(data), alice = await publisher(data, env, 'alice'), bob = await publisher(data, env, 'bob');
+  const built = await uploadTree(data, env, alice, files('demo'));
+  const release = (await json(await publishRequest(data, env, alice, 'demo', built.commitSha))).release;
+  return { env, alice, bob, built, release, app: createApp({ data: () => data }) };
+}
+test('objects route streams every release object as verified frames', () =>
+  withData(async (data) => {
+    const { env, built, release, app } = await published(data);
+    const response = await app.request(`/v1/store/releases/${release.id}/objects`, {}, env);
+    expect(response.status).toBe(200);
+    expect(response.headers.get('Content-Type')).toBe('application/x-powermove-objects');
+    expect(response.headers.get('X-Commit-Sha')).toBe(built.commitSha);
+    expect(response.headers.get('X-Tree-Sha')).toBe(built.snap.treeSha);
+    expect(response.headers.get('Cache-Control')).toBe('public, max-age=300');
+    expect(response.headers.get('ETag')).toBe(`"${built.commitSha}"`);
+    const frames = await decodeFrames(response);
+    const rows = await data.db.select().from(releaseObjects).where(eq(releaseObjects.releaseId, release.id));
+    expect(frames.map((f) => f.sha).sort()).toEqual(rows.map((r) => r.sha).sort());
+    expect(new Set(frames.map((f) => f.sha)).size).toBe(frames.length);
+    // Commit first, then trees (root and nested/), then blobs.
+    expect(frames.map((f) => f.type)).toEqual(['commit', 'tree', 'tree', 'blob', 'blob', 'blob']);
+    expect(frames[0]!.sha).toBe(built.commitSha);
+    // The stored loose bytes go out untouched.
+    const uploaded = new Map(built.parts.map((p) => [p.sha, p.bytes]));
+    for (const frame of frames) {
+      expect(frame.stored).toEqual(uploaded.get(frame.sha)!);
+    }
+  }));
+test('objects route walks the commit when a release has no release_objects rows', () =>
+  withData(async (data) => {
+    const { env, built, release, app } = await published(data);
+    const listed = await decodeFrames(await app.request(`/v1/store/releases/${release.id}/objects`, {}, env));
+    await data.db.delete(releaseObjects).where(eq(releaseObjects.releaseId, release.id));
+    const walked = await decodeFrames(await app.request(`/v1/store/releases/${release.id}/objects`, {}, env));
+    expect(walked.map((f) => f.sha).sort()).toEqual(listed.map((f) => f.sha).sort());
+    expect(walked[0]!.sha).toBe(built.commitSha);
+    expect(walked.map((f) => f.type)).toEqual(['commit', 'tree', 'tree', 'blob', 'blob', 'blob']);
+  }));
+test('objects route has the same read authorization as tar', () =>
+  withData(async (data) => {
+    const { env, alice, bob, release, app } = await published(data);
+    const paths = [`/v1/store/releases/${release.id}/objects`, `/v1/store/releases/${release.id}/tar`];
+    const statuses = async (headers: Record<string, string> = {}) =>
+      Promise.all(paths.map(async (path) => (await app.request(path, { headers }, env)).status));
+    expect(await statuses()).toEqual([200, 200]);
+    await data.db.update(repos).set({ moderation: 'hidden' }).where(eq(repos.id, release.repoId));
+    expect(await statuses(bob.headers)).toEqual([404, 404]);
+    expect(await statuses()).toEqual([404, 404]);
+    const owner = await app.request(paths[0]!, { headers: alice.headers }, env);
+    expect(owner.status).toBe(200);
+    expect(owner.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(owner.headers.get('ETag')).toBeNull();
+    await data.db.update(repos).set({ moderation: 'removed' }).where(eq(repos.id, release.repoId));
+    expect(await statuses(alice.headers)).toEqual([410, 410]);
+    expect(await json(await app.request(paths[0]!, {}, env))).toEqual({ error: 'gone', reason: 'removed' });
+    await data.db.update(repos).set({ moderation: 'none' }).where(eq(repos.id, release.repoId));
+    await data.db.update(releases).set({ yankedAt: new Date() }).where(eq(releases.id, release.id));
+    expect(await statuses()).toEqual([410, 410]);
+    const unknown = await app.request(`/v1/store/releases/${crypto.randomUUID()}/objects`, {}, env);
+    expect(unknown.status).toBe(404);
+    expect(await json(unknown)).toEqual({ error: 'not_found' });
+    expect((await app.request('/v1/store/releases/not-a-uuid/objects', {}, env)).status).toBe(400);
+  }));
+test('objects route fails before streaming when an object is missing from R2', () =>
+  withData(async (data) => {
+    const { env, built, release, app } = await published(data);
+    const blob = built.snap.files[0]!.sha;
+    await env.OBJECTS.delete(`objects/${blob}`);
+    const response = await app.request(`/v1/store/releases/${release.id}/objects`, {}, env);
+    expect(response.status).toBe(500);
+    expect(await json(response)).toEqual({ error: 'internal' });
+  }));
