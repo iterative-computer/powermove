@@ -1185,15 +1185,20 @@ fn link_held(
     history
         .import_release(held, &key, &objects)
         .map_err(failed)?;
+    // Edits in the folder are the person's: recorded as theirs before the
+    // link, which then adds only the Store's release. With no history yet,
+    // the only version the link makes is the folder's difference from the
+    // release, which is those edits.
+    let (author, message) = if head.is_some() {
+        history
+            .record(&key, &folder, &Author::person(None), "Edited on this Mac")
+            .map_err(failed)?;
+        (Author::app(), "Linked to the Store")
+    } else {
+        (Author::person(None), "Edited on this Mac")
+    };
     history
-        .link(
-            held,
-            &key,
-            &folder,
-            commit,
-            &Author::app(),
-            "Linked to the Store",
-        )
+        .link(held, &key, &folder, commit, &author, message)
         .map_err(failed)?;
     history.set_tag(&key, &version, commit).map_err(failed)?;
     history.set_remote_head(&key, commit).map_err(failed)?;
@@ -1952,6 +1957,9 @@ mod tests {
         let head = history.head(&key).unwrap().unwrap().id;
         assert!(link_release(store.origin, &profile, "synthetic-store", None).is_err());
         assert_eq!(history.head(&key).unwrap().unwrap().id, head);
+        // Edited meanwhile: the edits stay the person's, and the link adds
+        // only the Store's release.
+        fs::write(folder.join("notes.txt"), "mine").unwrap();
         store.objects.store(true, Ordering::SeqCst);
         assert!(link_release(store.origin, &profile, "synthetic-store", None).unwrap());
         assert_eq!(history.remote_head(&key).unwrap(), Some(commit));
@@ -1960,6 +1968,20 @@ mod tests {
         assert_eq!(
             history.merge_base(&key, head.id, commit).unwrap(),
             Some(commit)
+        );
+        assert_eq!(
+            (head.author.as_str(), head.message.as_str()),
+            ("Powermove", "Linked to the Store")
+        );
+        let edited = history.version(&key, head.parent.unwrap()).unwrap();
+        assert_eq!(
+            (edited.author.as_str(), edited.message.as_str()),
+            ("You", "Edited on this Mac")
+        );
+        assert_eq!(edited.tree, head.tree);
+        assert_eq!(
+            history.files(&key, edited.tree).unwrap()["notes.txt"].data,
+            b"mine"
         );
         assert!(!link_release(store.origin, &profile, "synthetic-store", None).unwrap());
     }
@@ -1999,8 +2021,10 @@ mod tests {
         assert_eq!(fingerprint(&folder), before);
         let history = pm_ext_history::History::new(&profile);
         let key = pm_ext_history::key(&folder, "synthetic-store");
+        // The folder's difference from the release is the person's edits.
         let head = history.head(&key).unwrap().unwrap();
-        assert_eq!(head.message, "Linked to the Store");
+        assert_eq!(head.message, "Edited on this Mac");
+        assert_eq!(head.author, "You");
         assert_eq!(head.parent, Some(commit));
         assert_eq!(
             history.files(&key, head.tree).unwrap()["notes.txt"].data,
