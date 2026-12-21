@@ -2,6 +2,17 @@ use super::*;
 use pm_services::surfaces::store::Release;
 
 impl StoreWindow {
+    /// The publisher's own page stands in for a listing they made here or
+    /// just published.
+    pub(super) fn is_owner_page(&self, detail: &Detail) -> bool {
+        let coordinate = detail.listing.coordinate();
+        self.just_published.as_deref() == Some(coordinate.as_str())
+            || self
+                .yours
+                .iter()
+                .any(|item| item.coordinate.as_deref() == Some(coordinate.as_str()))
+    }
+
     pub(super) fn owner_view(&self, detail: &Detail, cx: &mut Context<Self>) -> Option<Div> {
         let listing = &detail.listing;
         let coordinate = listing.coordinate();
@@ -10,7 +21,7 @@ impl StoreWindow {
             .yours
             .iter()
             .find(|item| item.coordinate.as_deref() == Some(coordinate.as_str()));
-        if !live_banner && local.is_none() {
+        if !self.is_owner_page(detail) {
             return None;
         }
         let t = &self.tokens;
@@ -247,16 +258,20 @@ impl StoreWindow {
                                 self.status("No files changed.")
                             }
                             Load::Ready(files) => {
-                                div().flex().flex_col().children(files.iter().map(|file| {
-                                    self.detail_fact(
-                                        &file.path,
-                                        div().child(match file.status.as_str() {
-                                            "added" => "Added",
-                                            "removed" => "Removed",
-                                            _ => "Changed",
-                                        }),
-                                    )
-                                }))
+                                self.kit().card().children(files.iter().enumerate().map(
+                                    |(i, file)| {
+                                        div()
+                                            .when(i > 0, |d| d.child(self.card_separator()))
+                                            .child(self.info_row(
+                                                &file.path,
+                                                div().child(match file.status.as_str() {
+                                                    "added" => "Added",
+                                                    "removed" => "Removed",
+                                                    _ => "Changed",
+                                                }),
+                                            ))
+                                    },
+                                ))
                             }
                         }),
                 ),
