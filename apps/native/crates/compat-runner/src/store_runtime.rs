@@ -51,6 +51,8 @@ pub trait StoreViews: Send + Sync {
     fn broker(&self, _request: Value) -> Option<u64> {
         None
     }
+    /// Its registrations changed.
+    fn registered(&self) {}
 }
 /// What the shipped app's broker answered with its trusted host API acting
 /// as the calling extension: edits, playback, toasts and questions. The
@@ -73,12 +75,28 @@ fn brokered(method: &str, args: &[Value]) -> bool {
                 "apply" | "select" | "setTime" | "play" | "pause" | "undo" | "redo" | "snapshot"
             ) | ("transport", "step")
                 | ("ui", "toast" | "confirm" | "icon")
-                | ("panels", "isOpen" | "refresh")
                 | ("palette", "open")
                 | ("events", "emit")
                 | ("extensions", "setUp")
                 | ("media", "getImportDefaults")
         )
+}
+/// The grant a Store RPC is checked against: `invoke`'s namespace and
+/// member, or the method itself.
+fn policy_method(method: &str, args: &[Value]) -> Result<String> {
+    if method != "invoke" {
+        return Ok(method.to_owned());
+    }
+    let part = |index: usize, what| {
+        args.get(index)
+            .and_then(Value::as_str)
+            .ok_or(Error::Invalid(what))
+    };
+    Ok(format!(
+        "{}.{}",
+        part(0, "Store namespace")?,
+        part(1, "Store member")?
+    ))
 }
 pub struct StoreRuntimeHost {
     kernel: Arc<dyn StoreAuthority>,
@@ -110,6 +128,17 @@ impl StoreRuntimeHost {
     pub fn with_views(mut self, views: Arc<dyn StoreViews>) -> Self {
         self.views = Some(views);
         self
+    }
+    /// A brokered call, checked again when the window runs it: the grant
+    /// or the install may have changed since the helper asked.
+    pub fn admits(&self, request: &Value) -> Result<()> {
+        let method = request["method"]
+            .as_str()
+            .ok_or(Error::Invalid("Store RPC method"))?;
+        let args = request["args"]
+            .as_array()
+            .ok_or(Error::Invalid("Store RPC arguments"))?;
+        self.admit(&*self.kernel, &policy_method(method, args)?)
     }
     fn admit(&self, kernel: &dyn StoreAuthority, method: &str) -> Result<()> {
         let id = self.session.data_store.extension.as_str();
@@ -342,19 +371,7 @@ impl EngineProxy for StoreRuntimeHost {
         let args = input["args"]
             .as_array()
             .ok_or(Error::Invalid("Store RPC arguments"))?;
-        let policy_method = if method == "invoke" {
-            format!(
-                "{}.{}",
-                args.first()
-                    .and_then(Value::as_str)
-                    .ok_or(Error::Invalid("Store namespace"))?,
-                args.get(1)
-                    .and_then(Value::as_str)
-                    .ok_or(Error::Invalid("Store member"))?
-            )
-        } else {
-            method.to_owned()
-        };
+        let policy_method = policy_method(method, args)?;
         let kernel = &*self.kernel;
         self.admit(kernel, &policy_method)?;
         if brokered(method, args) {
@@ -378,6 +395,13 @@ impl EngineProxy for StoreRuntimeHost {
                 }
             },
         };
+        // What it contributes changed: the window shows it, even when it
+        // registers after it started (an activation that waited on the window).
+        if ["register", "dispose-registration"].contains(&method)
+            && let Some(views) = &self.views
+        {
+            views.registered();
+        }
         budget.check()?;
         if serde_json::to_vec(&reply)
             .map_err(|_| Error::Invalid("Store RPC reply"))?

@@ -318,6 +318,7 @@ pub(crate) fn refusal(kernel: &dyn StoreAuthority, id: &str, why: Refused) -> Er
 pub struct StoreExtension {
     pub id: String,
     pub session: StoreSession,
+    host: Arc<StoreRuntimeHost>,
     runner: StoreCompatRunner,
     router: RemoteDomPanel,
 }
@@ -384,7 +385,7 @@ impl StoreExtension {
                 helper.display()
             )));
         }
-        let runner = StoreCompatRunner::new(&helper, host, crate::STORE_BUNDLE, &init)?;
+        let runner = StoreCompatRunner::new(&helper, host.clone(), crate::STORE_BUNDLE, &init)?;
         let reply = runner.json(&format!(
             "__storeCheck.activateGraph({})",
             json!(graph.to_json().to_string())
@@ -398,9 +399,15 @@ impl StoreExtension {
         Ok(Self {
             id: found.id.clone(),
             session,
+            host,
             runner,
             router,
         })
+    }
+    /// Whether its grants still allow brokered call `request` (`store.rpc`'s
+    /// input) now that the window runs it.
+    pub fn admits(&self, request: &Value) -> Result<()> {
+        self.host.admits(request)
     }
     /// Engine snapshots of what this extension registered; `origin: store`.
     pub fn definitions(&self, registered: &Value) -> Vec<Value> {
