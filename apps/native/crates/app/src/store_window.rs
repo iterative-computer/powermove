@@ -1990,6 +1990,13 @@ fn installed_text(name: &str, updating: bool, installed: &store_install::Install
             files_text(files)
         ),
     };
+    let mut said = said;
+    if !installed.set_aside.is_empty() {
+        said.push_str(&format!(
+            " This version has its own {}, so yours stayed with the earlier files in the archive in your Powermove profile.",
+            files_text(&installed.set_aside)
+        ));
+    }
     if installed.history_pending && !matches!(installed.edits, Edits::Clashed(_)) {
         return format!("{said} History couldn’t be updated yet; Powermove tries again when it next opens.");
     }

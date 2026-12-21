@@ -262,8 +262,10 @@ pub fn stamp(folder: &Path) -> u64 {
 /// developer's `.git`, installed packages, files over the size limit,
 /// links, special names), each at the same place and unchanged, so writing
 /// a version in place of a folder never drops them. The Store marker is the
-/// caller's. A path the staged version already has is left as staged.
-pub fn carry_untracked(live: &Path, staging: &Path) -> Result<()> {
+/// caller's. A path the staged version already has is left as staged: those
+/// paths (relative to the folder) are returned, as files the staged version
+/// replaced.
+pub fn carry_untracked(live: &Path, staging: &Path) -> Result<Vec<String>> {
     fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
         let meta = fs::symlink_metadata(from)?;
         if let Some(parent) = to.parent() {
@@ -286,7 +288,7 @@ pub fn carry_untracked(live: &Path, staging: &Path) -> Result<()> {
             Ok(())
         }
     }
-    fn walk(live: &Path, staging: &Path, top: bool) -> Result<()> {
+    fn walk(live: &Path, staging: &Path, top: bool, at: &str, kept: &mut Vec<String>) -> Result<()> {
         let entries = match fs::read_dir(live) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -304,17 +306,22 @@ pub fn carry_untracked(live: &Path, staging: &Path) -> Result<()> {
                 || meta.file_type().is_symlink()
                 || (meta.is_file() && meta.len() > MAX_FILE)
                 || !(meta.is_file() || meta.is_dir());
+            let path = format!("{at}{}", name.to_string_lossy());
             if left_out {
                 if fs::symlink_metadata(&to).is_err() {
                     copy(&from, &to)?;
+                } else {
+                    kept.push(path);
                 }
             } else if meta.is_dir() {
-                walk(&from, &to, false)?;
+                walk(&from, &to, false, &format!("{path}/"), kept)?;
             }
         }
         Ok(())
     }
-    walk(live, staging, true)
+    let mut kept = Vec::new();
+    walk(live, staging, true, "", &mut kept)?;
+    Ok(kept)
 }
 
 /// The owner + id an extension folder's history is kept under: a Store install

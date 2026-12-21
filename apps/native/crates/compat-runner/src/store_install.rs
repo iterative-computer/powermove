@@ -222,6 +222,9 @@ pub struct Installed {
     /// Installed, but its History couldn't be written yet: the next launch
     /// finishes it, and until then History may not show this version.
     pub history_pending: bool,
+    /// Files History leaves out (too large, links) whose paths this version
+    /// ships: they stay with the folder it replaced, in the archive.
+    pub set_aside: Vec<String>,
 }
 /// Verifies the release against the pins and the request, then installs
 /// exactly its sealed files and commits it through the kernel, so discovery
@@ -750,11 +753,10 @@ fn record_edits(history: &History, key: &str, folder: &Path) -> Result<()> {
     history
         .record(key, folder, &Author::person(None), "Edited on this Mac")
         .map(drop)
-        .map_err(|error| {
-            Error::Host(format!(
-                "Your edits couldn't be saved to History before updating, so nothing was changed. {}",
-                error.0
-            ))
+        .map_err(|_| {
+            Error::Host(
+                "Your edits couldn't be saved to History first, so nothing was changed. Try again.".into(),
+            )
         })
 }
 /// Installs a verified release from its files (a signed release, or the
@@ -941,9 +943,65 @@ fn install_commit(
         // first, so the merge starts from it.
         let _ = pm_ext_history::quietly(|| link_held(origin, profile, &id, None, held));
     }
-    if place.folder_present {
-        record_edits(history, &pm_ext_history::key(&target, &id), &target)?;
+    // A save that lands between recording the edits and the swap is kept:
+    // the folder goes back, and the update starts over with it recorded.
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match install_once(
+            kernel, namespace, request, verified, history, held, &place, new, new_tree, stores,
+            installed, updating, artifacts,
+        ) {
+            Err(Error::Host(message)) if message == SAVED_MEANWHILE && tries < 3 => continue,
+            Err(Error::Host(message)) if message == SAVED_MEANWHILE => {
+                return Err(Error::Host(
+                    "The extension kept changing while it was being updated. Try again.".into(),
+                ));
+            }
+            done => return done,
+        }
     }
+}
+/// What a test does between staging an install and swapping it in (once).
+#[cfg(test)]
+pub(crate) mod between {
+    type Step = Box<dyn FnOnce()>;
+    thread_local!(static STEP: std::cell::RefCell<Option<Step>> = const { std::cell::RefCell::new(None) });
+    pub fn set(step: impl FnOnce() + 'static) {
+        STEP.with(|s| *s.borrow_mut() = Some(Box::new(step)));
+    }
+    pub(super) fn run() {
+        if let Some(step) = STEP.with(|s| s.borrow_mut().take()) {
+            step();
+        }
+    }
+}
+/// The folder was saved while it was being replaced.
+const SAVED_MEANWHILE: &str = "The extension was saved while it was being updated.";
+#[allow(clippy::too_many_arguments)]
+fn install_once(
+    kernel: &dyn StoreAuthority,
+    namespace: &str,
+    request: &Request,
+    verified: &VerifiedRelease,
+    history: &History,
+    held: &pm_ext_history::Lock,
+    place: &Place,
+    new: ObjectId,
+    new_tree: ObjectId,
+    stores: bool,
+    installed: Option<&str>,
+    updating: bool,
+    artifacts: &mut impl ArtifactStore,
+) -> Result<Installed> {
+    let id = place.id.clone();
+    let target = place.root.join(&id);
+    let key = pm_ext_history::store_key(request.repo, &id);
+    let edited_key = pm_ext_history::key(&target, &id);
+    if place.folder_present {
+        record_edits(history, &edited_key, &target)?;
+    }
+    let recorded = history.head(&edited_key).ok().flatten().map(|v| v.tree);
     let main = history.head(&key).map_err(failed)?.map(|v| (v.id, v.tree));
     let plan = match main {
         Some((main, tree)) if updating && tree != new_tree => {
@@ -973,12 +1031,13 @@ fn install_commit(
         _ => new_tree,
     };
     let publisher = &verified.statement().publisher;
+    let set_aside = std::cell::RefCell::new(Vec::new());
     let fill = |staging: &Path| -> std::io::Result<()> {
         history
             .write_tree(&key, tree, staging)
             .map_err(|e| std::io::Error::other(e.0))?;
         if place.folder_present {
-            pm_ext_history::carry_untracked(&target, staging)
+            *set_aside.borrow_mut() = pm_ext_history::carry_untracked(&target, staging)
                 .map_err(|e| std::io::Error::other(e.0))?;
         }
         write_marker(staging, request.repo, request.release, publisher)
@@ -1019,12 +1078,22 @@ fn install_commit(
         Some(after),
     )
     .map_err(host)?;
-    let finished = write.complete(held, |_| {
-        admit(kernel, namespace, verified, &place, artifacts)
+    #[cfg(test)]
+    between::run();
+    let finished = write.complete(held, |replaced| {
+        // The folder replaced must be the one just recorded.
+        let now = replaced
+            .and_then(|folder| pm_ext_history::read_folder(folder).ok())
+            .and_then(|files| history.store(&edited_key, &target, &files).ok());
+        if place.folder_present && now != recorded {
+            return Err(Error::Host(SAVED_MEANWHILE.into()));
+        }
+        admit(kernel, namespace, verified, place, artifacts)
     })?;
     Ok(Installed {
         id,
         history_pending: finished == ext_write::Finished::HistoryPending,
+        set_aside: set_aside.into_inner(),
         edits: match plan {
             Plan::Release => Edits::None,
             Plan::Kept(_) => Edits::Kept,
@@ -1061,6 +1130,8 @@ fn uninstall_held(
     }
     let extension = pm_store_host::identity::ExtensionId::new(id)
         .map_err(|_| Error::Invalid("extension id"))?;
+    // The last saves are a version before it goes.
+    record_edits(history, &pm_ext_history::key(&folder, id), &folder)?;
     use pm_store_host::install::StoreKernel;
     let active = KernelStoreAdapter::new(kernel)
         .load(&extension)
@@ -1125,6 +1196,7 @@ pub fn archive(kernel: &dyn StoreAuthority, profile: &Path, id: &str) -> Result<
     if fs::symlink_metadata(&folder).is_err() {
         return Err(Error::Host("That extension isn’t on this Mac.".into()));
     }
+    record_edits(&history, &pm_ext_history::key(&folder, id), &folder)?;
     ext_write::stage(
         &history,
         &held,
@@ -2129,6 +2201,41 @@ mod tests {
         assert_eq!(history.remote_head(&key).unwrap(), Some(two));
     }
     #[test]
+    /// Final review 12: a save that lands while an update is staged is
+    /// in the folder or History after it, never only in the archive; the
+    /// last save before a delete is a version; a file History leaves out
+    /// that the release replaces is reported.
+    fn saves_during_an_update_or_before_a_delete_stay_reachable() {
+        let store = git::Store::new();
+        store.publish(git::ONE, "1.0.0", &V1);
+        store.publish(git::TWO, "1.1.0", &[("index.ts", "export default 2\n"), V1[1]]);
+        let profile = store.dir.path().join("profile");
+        let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+        store.publish(git::THREE, "1.2.0", &[("index.ts", "export default 3\n"), V1[1]]);
+        install_git(&store, &kernel, &profile, git::ONE, "1.0.0").unwrap();
+        let folder = profile.join("extensions/synthetic-store");
+        let saved = folder.join("notes.txt");
+        let late = saved.clone();
+        between::set(move || fs::write(late, "saved while updating").unwrap());
+        let installed = install_git(&store, &kernel, &profile, git::TWO, "1.1.0").unwrap();
+        assert_eq!(installed.edits, Edits::Kept);
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "saved while updating");
+        // A link History leaves out, at a path the next release ships.
+        fs::remove_file(folder.join("index.ts")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", folder.join("index.ts")).unwrap();
+        let installed = install_git(&store, &kernel, &profile, git::THREE, "1.2.0").unwrap();
+        assert_eq!(installed.set_aside, vec!["index.ts".to_owned()]);
+        // Saved, then deleted at once: the save is the version before.
+        fs::write(&saved, "last words").unwrap();
+        uninstall(&kernel, &profile, "synthetic-store").unwrap();
+        let history = pm_ext_history::History::new(&profile);
+        let key = pm_ext_history::store_key(git::REPO, "synthetic-store");
+        let log = history.log(&key, 2).unwrap();
+        assert_eq!(log[0].message, "Deleted");
+        let before = history.files(&key, log[1].tree).unwrap();
+        assert_eq!(before["notes.txt"].data, b"last words");
+    }
+    #[test]
     fn an_update_keeps_edits_that_dont_clash_with_the_release() {
         let store = git::Store::new();
         store.publish(git::ONE, "1.0.0", &V1);
@@ -2816,7 +2923,7 @@ mod tests {
                     assert_eq!(marker_release(&profile), git::TWO);
                 }
                 let history = History::new(&profile);
-                let key = pm_ext_history::store_key(git::REPO, ID);
+                let key = pm_ext_history::store_key(git::REPO, "synthetic-store");
                 assert_eq!(
                     history.tag(&key, "1.1.0").unwrap(),
                     history.remote_head(&key).unwrap()
@@ -2861,7 +2968,7 @@ mod tests {
                 Edits::Kept
             );
             assert_eq!(kernel_version(&kernel), "1.1.0");
-            uninstall(&kernel, &profile, ID).unwrap();
+            uninstall(&kernel, &profile, "synthetic-store").unwrap();
             assert!(!folder(&profile).exists());
             assert!(!kernel.state().extensions[ID].installed);
         }
@@ -3100,7 +3207,7 @@ mod tests {
                 "three\n"
             );
             let history = History::new(&profile);
-            let key = pm_ext_history::store_key(git::REPO, ID);
+            let key = pm_ext_history::store_key(git::REPO, "synthetic-store");
             let three = history.tag(&key, "1.2.0").unwrap().unwrap();
             assert_eq!(history.remote_head(&key).unwrap(), Some(three));
             assert!(history.tag(&key, "1.1.0").unwrap().is_some());
@@ -3166,7 +3273,7 @@ mod tests {
                     ..Default::default()
                 })
                 .unwrap();
-            uninstall(&kernel, &profile, ID).unwrap();
+            uninstall(&kernel, &profile, "synthetic-store").unwrap();
             let (b, bytes_b) = signed_by(
                 "publisher-b",
                 "key-b",
@@ -3193,7 +3300,7 @@ mod tests {
                     .map(pm_model::json::to_canonical_string)
             };
             assert_eq!(storage(&kernel), None);
-            uninstall(&kernel, &profile, ID).unwrap();
+            uninstall(&kernel, &profile, "synthetic-store").unwrap();
             let (a2, bytes_a2) = signed_by(
                 "publisher-a",
                 "key-a",
@@ -3290,7 +3397,7 @@ mod tests {
             assert_eq!(marker_release(&profile), git::TWO);
             assert_eq!(kernel_version(&kernel), "1.1.0");
             assert_eq!(journals(&profile), 1);
-            let key = pm_ext_history::store_key(git::REPO, ID);
+            let key = pm_ext_history::store_key(git::REPO, "synthetic-store");
             let history = History::new(&profile);
             assert_eq!(history.tag(&key, "1.1.0").unwrap(), None);
             launch(&profile, &kernel);
@@ -3372,7 +3479,7 @@ mod tests {
             install_showing(&store, &kernel, &profile, git::THREE, "1.2.0", Some(&asked)).unwrap();
             assert!(trusted(&kernel, &profile));
             // Uninstalling ends it in the same write; reinstalling asks.
-            uninstall(&kernel, &profile, ID).unwrap();
+            uninstall(&kernel, &profile, "synthetic-store").unwrap();
             assert_eq!(decision(&kernel, Permission::FullAccess), None);
             assert!(install_git(&store, &kernel, &profile, git::THREE, "1.2.0").is_err());
         }
