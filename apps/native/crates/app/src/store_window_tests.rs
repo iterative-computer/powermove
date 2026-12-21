@@ -1370,6 +1370,17 @@ fn a_counted_install_shows_at_once() {
     view.update(cx, |v, _| v.counted_install(&repo));
     let after = view.read_with(cx, |v, _| counts(v, &repo));
     assert_eq!(after, before.iter().map(|n| n + 1).collect::<Vec<_>>());
+    // Its page, too: the count there is the page's own copy.
+    let glow = pm_services::surfaces::store::Listing::from_value(&listing(GLOW_REPO)).unwrap();
+    view.update(cx, |v, cx| v.open_detail(glow, cx));
+    settle(&view, cx, "detail", |v| v.detail.as_ref().is_some_and(|d| ready(&d.1)));
+    let page = |v: &StoreWindow| match &v.detail {
+        Some((_, Load::Ready(detail))) => detail.listing.install_count,
+        _ => unreachable!(),
+    };
+    let before = view.read_with(cx, |v, _| page(v));
+    view.update(cx, |v, _| v.counted_install(GLOW_REPO));
+    assert_eq!(view.read_with(cx, |v, _| page(v)), before + 1);
 }
 fn cx_rows(v: &StoreWindow) -> Vec<String> {
     v.rows_for_tests()

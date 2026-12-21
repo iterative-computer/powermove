@@ -1455,7 +1455,13 @@ impl StoreWindow {
         let listings = self
             .all_listings
             .iter_mut()
-            .chain(self.detail.as_mut().map(|(listing, _)| listing))
+            .chain(self.detail.as_mut().into_iter().flat_map(|(listing, load)| {
+                let page = match load {
+                    Load::Ready(detail) => Some(&mut detail.listing),
+                    _ => None,
+                };
+                std::iter::once(listing).chain(page)
+            }))
             .chain(match &mut self.shelves {
                 Load::Ready(shelves) => shelves.iter_mut().flat_map(|s| s.listings.iter_mut()).collect(),
                 _ => vec![],
