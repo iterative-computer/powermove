@@ -2584,16 +2584,15 @@ fn capture_store_redesign() {
         });
     }
 
-    for (name, failed, in_list, progress) in [
-        ("store-redesign-publish-open", false, false, false),
-        ("store-redesign-publish-list-preview", false, true, false),
-        ("store-redesign-publish-check-expanded", true, false, false),
-        ("store-redesign-publishing", false, false, true),
+    for (name, failed, progress) in [
+        ("store-redesign-publish-open", false, false),
+        ("store-redesign-publish-check-expanded", true, false),
+        ("store-redesign-publishing", false, true),
     ] {
         capture(name, |_, cx| {
             cx.new(|cx| {
                 let mut view = StoreWindow::new(services(&f, false), pm_shell::tokens(), cx);
-                view.store_capture_publish(failed, in_list, progress);
+                view.store_capture_publish(failed, progress);
                 view
             })
         });
@@ -2726,7 +2725,7 @@ fn publish_unifies_failed_checks_and_opens_dismissible_agent_sidebar() {
         let mut tokens = pm_shell::tokens();
         tokens.accessibility.reduce_motion = true;
         v.set_tokens(tokens, cx);
-        v.store_capture_publish(true, false, false);
+        v.store_capture_publish(true, false);
         cx.notify();
     });
     cx.run_until_parked();

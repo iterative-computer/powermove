@@ -5711,15 +5711,10 @@ impl StoreWindow {
         self.capture_account = Some("@fixture");
     }
 
-    pub(crate) fn store_capture_publish(&mut self, failed: bool, in_list: bool, progress: bool) {
+    pub(crate) fn store_capture_publish(&mut self, failed: bool, progress: bool) {
         self.page = Page::MadeByYou;
         self.transitions.set_agent_sidebar(false, true);
-        self.publishing = Some(PublishPage::fixture(
-            &self.services.profile,
-            failed,
-            in_list,
-            progress,
-        ));
+        self.publishing = Some(PublishPage::fixture(&self.services.profile, failed, progress));
     }
 
     pub(crate) fn store_capture_publish_agent(
@@ -5727,7 +5722,7 @@ impl StoreWindow {
         view: Entity<crate::v4_view::SurfaceView>,
         cx: &mut Context<Self>,
     ) -> String {
-        self.store_capture_publish(true, false, false);
+        self.store_capture_publish(true, false);
         self.open_publish_agent(cx);
         self.transitions.set_agent_sidebar(true, true);
         let prompt = self
