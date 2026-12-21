@@ -54,7 +54,6 @@ test('publish requires declared capabilities and exposes permissions', () =>
     expect(body.release.manifest.permissions).toEqual(['network']);
     expect(body.release.apiVersion).toBe(3);
     expect((await data.db.select().from(releases))[0]?.permissions).toEqual(['network']);
-    expect((await data.db.select().from(extensions))[0]?.permissions).toEqual(['network']);
   }));
 test('apiVersion 2 code that uses a capability is told to move to apiVersion 3 and declare it', () =>
   withData(async (data) => {
@@ -227,7 +226,6 @@ test('yank, patch, tombstone, moderation and reports', () =>
     let r = await app.request('/v1/repos/alice/demo/releases/1.0.0/yank', json({}), env);
     expect(r.status).toBe(200);
     expect((await r.json() as any).repo.latest).toBeNull();
-    expect((await data.db.select().from(extensions))[0]?.permissions).toEqual([]);
     r = await app.request('/v1/repos/alice/demo', {
       method: 'PATCH',
       headers: { ...a.headers, 'Content-Type': 'application/json' },
@@ -320,7 +318,6 @@ test('yank selects previous non-yanked release', () =>
     const yanked = await yank.json() as any;
     expect(yanked.repo.latest.id).toBe(one.release.id);
     expect(yanked.repo.permissions).toEqual(['clipboard']);
-    expect((await data.db.select().from(extensions))[0]?.permissions).toEqual(['clipboard']);
   }));
 test('missing walked object, file cap and publish counter', () =>
   withData(async (data) => {

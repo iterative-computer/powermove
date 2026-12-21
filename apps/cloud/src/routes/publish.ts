@@ -445,7 +445,6 @@ export function publishRoutes(deps: PublishDeps = {}) {
               licence: listing.licence ?? 'MIT',
               iconKey: iconKey ?? null,
               latestReleaseId: releaseId,
-              permissions: manifest.permissions ?? [],
             }).onConflictDoUpdate({
               target: extensions.repoId,
               set: {
@@ -456,7 +455,6 @@ export function publishRoutes(deps: PublishDeps = {}) {
                 licence: listing.licence ?? 'MIT',
                 ...(iconKey ? { iconKey } : {}),
                 latestReleaseId: releaseId,
-                permissions: manifest.permissions ?? [],
               },
             });
             if (originRepo && !existing) {
