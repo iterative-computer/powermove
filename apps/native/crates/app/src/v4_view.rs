@@ -8084,15 +8084,22 @@ impl Render for SurfaceView {
             .child({
                 let body = self.element(0, window, cx, self.prepared.header);
                 if self.inset_body {
+                    // Taller than the dock gives it, it scrolls rather than
+                    // cutting its last rows off.
                     let inset = px(self.table.tokens.metrics.inset);
                     div()
+                        .id("v4-extension-body")
+                        .debug_selector(|| "v4-extension-body".into())
                         .flex()
                         .flex_col()
                         .w_full()
                         .when(!self.grows, |d| d.flex_1().min_h(px(0.)))
+                        .overflow_y_scroll()
                         .px(inset)
                         .pb(inset)
-                        .child(body)
+                        // Its own height, at least the panel's: never shrunk
+                        // to fit, so what is taller overflows into the scroll.
+                        .child(div().flex().flex_col().flex_none().min_h_full().child(body))
                         .into_any_element()
                 } else {
                     body
