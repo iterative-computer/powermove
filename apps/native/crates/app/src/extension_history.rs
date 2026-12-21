@@ -5,16 +5,21 @@
 //! kept in `agent-change-history` are left as they are (storage maintenance
 //! ages them out). Agents, the Store and Powermove record their own versions
 //! where they write. Nothing here is shown, and no extension file is written.
+//! A second thread links, once, each Store install and published extension
+//! whose history doesn't know its Store release yet (made before installs
+//! and publishes went through Git).
 use pm_ext_history::{Author, History};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
 };
 
 /// How often saved edits are looked for (a metadata walk, no file reads).
 const POLL: Duration = Duration::from_secs(3);
+/// How often extensions not yet linked to their Store release are looked for.
+const LINK_POLL: Duration = Duration::from_secs(30);
 /// How long a folder that couldn't be recorded (too large, unreadable, a
 /// damaged history) waits before it is read again, unless it changes.
 const RETRY: Duration = Duration::from_secs(10 * 60);
@@ -32,6 +37,21 @@ pub(crate) fn start(profile: PathBuf) {
     {
         return;
     }
+    let linking = profile.clone();
+    let _ = std::thread::Builder::new()
+        .name("pm-extension-links".into())
+        .spawn(move || {
+            // SAFETY: sets only this thread's own scheduling class.
+            unsafe {
+                libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+            }
+            let origin = pm_compat_runner::store_install::origin();
+            let mut links = Links::default();
+            loop {
+                pm_ext_history::quietly(|| link(&linking, origin, &mut links));
+                std::thread::sleep(LINK_POLL);
+            }
+        });
     let _ = std::thread::Builder::new()
         .name("pm-extension-history".into())
         .spawn(move || {
@@ -98,6 +118,49 @@ fn keep(
             seen.insert(id, stamp);
         } else {
             failed.insert(id, (stamp, Instant::now()));
+        }
+    }
+}
+
+/// Extensions already linked (or with nothing to link) and those waiting to
+/// try again.
+#[derive(Default)]
+struct Links {
+    done: BTreeSet<String>,
+    waiting: BTreeMap<String, Instant>,
+}
+/// Links each extension whose history doesn't know its Store release yet
+/// (`store_install::link_release`): a Store install by its marker, one this
+/// Mac published by its provenance. Each is looked at once; one that failed
+/// (offline, the Store can't send it yet) waits `RETRY`, not every poll.
+fn link(profile: &Path, origin: &'static str, links: &mut Links) {
+    let provenance = crate::publish::provenance(profile);
+    for id in pm_ext_history::folders(&[profile.join("extensions")]).into_keys() {
+        if links.done.contains(&id)
+            || links
+                .waiting
+                .get(&id)
+                .is_some_and(|at| at.elapsed() < RETRY)
+        {
+            continue;
+        }
+        let published = &provenance[&id]["published"];
+        let published = match (
+            published["repoId"].as_str(),
+            published["releaseId"].as_str(),
+            published["commitSha"].as_str(),
+        ) {
+            (Some(repo), Some(release), Some(commit)) => Some((repo, release, commit)),
+            _ => None,
+        };
+        match pm_compat_runner::store_install::link_release(origin, profile, &id, published) {
+            Ok(_) => {
+                links.waiting.remove(&id);
+                links.done.insert(id);
+            }
+            Err(_) => {
+                links.waiting.insert(id, Instant::now());
+            }
         }
     }
 }

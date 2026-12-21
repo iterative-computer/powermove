@@ -429,6 +429,52 @@ fn publish_uploads_verified_objects_then_an_update_follows_its_commit() {
     assert!(manifest.find("\"id\"").unwrap() < manifest.find("\"version\"").unwrap());
 }
 
+/// A publish is a push: the release joins the extension's history as the
+/// Store's newest release and its version, and the history is linked to it.
+#[test]
+fn publishing_links_the_extensions_history_to_the_release() {
+    let (mut s, profile) = maker();
+    let folder = profile.join("extensions/my-glow");
+    let history = pm_ext_history::History::new(&profile);
+    let key = pm_ext_history::key(&folder, "my-glow");
+    let published = s.fixture.clone();
+    let commit = |n: usize| {
+        let fixture = published.lock().unwrap();
+        pm_ext_history::ObjectId::from_hex(fixture.releases["maker/my-glow"][n].1.as_bytes())
+            .unwrap()
+    };
+    let you = pm_ext_history::Author::person(None);
+    // Edited and recorded here before the first publish.
+    history
+        .record(&key, &folder, &you, "Edited on this Mac")
+        .unwrap();
+    publish(&mut s, &profile, "0.9.0").unwrap();
+    let first = commit(0);
+    assert_eq!(history.remote_head(&key).unwrap(), Some(first));
+    assert_eq!(history.tag(&key, "0.9.0").unwrap(), Some(first));
+    let head = history.head(&key).unwrap().unwrap();
+    assert_eq!(head.message, "Published 0.9.0 to the Store");
+    assert_eq!(
+        history.merge_base(&key, head.id, first).unwrap(),
+        Some(first)
+    );
+    // History's newest version is the folder: nothing new to record.
+    assert_eq!(history.record(&key, &folder, &you, "x").unwrap(), None);
+    std::fs::write(folder.join("src/index.ts"), "export default 2;\n").unwrap();
+    publish(&mut s, &profile, "0.9.1").unwrap();
+    let second = commit(1);
+    assert_eq!(history.remote_head(&key).unwrap(), Some(second));
+    let head = history.head(&key).unwrap().unwrap();
+    assert_eq!(
+        history.merge_base(&key, head.id, second).unwrap(),
+        Some(second)
+    );
+    assert_eq!(
+        history.merge_base(&key, second, first).unwrap(),
+        Some(first)
+    );
+}
+
 /// Publishes `prepared` as `version` the way the sheet and confirmation do.
 fn finish(
     s: &mut Setup,

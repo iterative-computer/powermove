@@ -571,6 +571,8 @@ fn strings(value: Option<&Value>) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Release {
     pub id: String,
+    /// The git commit the release is, which its fetched files must come from.
+    pub commit: Option<String>,
     pub version: String,
     pub published_at: String,
     pub notes: Option<String>,
@@ -655,6 +657,10 @@ impl Detail {
                 .filter_map(|r| {
                     Some(Release {
                         id: r.get("id")?.as_str()?.to_owned(),
+                        commit: r
+                            .get("commitSha")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
                         version: r.get("version")?.as_str()?.to_owned(),
                         published_at: r
                             .get("publishedAt")

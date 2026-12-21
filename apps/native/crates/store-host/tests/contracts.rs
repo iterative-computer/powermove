@@ -1061,4 +1061,37 @@ fn a_registry_release_is_admitted_by_its_hashes_alone() {
         admit_registry(&renamed, &archive, Limits::default()),
         Err(Error::Integrity("manifest id"))
     ));
+    // The same release from its git tree's files: no archive, same proof.
+    let tree = |extra: &[(&str, &[u8])]| -> std::collections::BTreeMap<String, Vec<u8>> {
+        [
+            ("manifest.json", &manifest[..]),
+            ("index.ts", &b"export default function(){}"[..]),
+            ("lib.ts", &b"export const a = 1;"[..]),
+            ("lib/util.ts", &b"export const b = 2;"[..]),
+        ]
+        .iter()
+        .chain(extra)
+        .map(|(p, d)| (p.to_string(), d.to_vec()))
+        .collect()
+    };
+    let record = RegistryRelease {
+        extension: id("synthetic-store"),
+        ..renamed
+    };
+    let admitted = admit_tree(&record, tree(&[]), Limits::default()).unwrap();
+    assert_eq!(admitted.statement().archive_sha256, record.tar_sha256);
+    assert_eq!(admitted.statement().files.len(), 4);
+    assert!(matches!(
+        admit_tree(&record, tree(&[("extra.ts", b"1")]), Limits::default()),
+        Err(Error::Integrity("tree hash"))
+    ));
+    assert!(admit_tree(&record, tree(&[(".hidden", b"1")]), Limits::default()).is_err());
+    assert!(
+        admit_tree(
+            &record,
+            tree(&[("node_modules/a.js", b"1")]),
+            Limits::default()
+        )
+        .is_err()
+    );
 }
