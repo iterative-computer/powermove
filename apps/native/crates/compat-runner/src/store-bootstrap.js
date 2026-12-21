@@ -6,9 +6,25 @@ globalThis.__storeCheck = {
     let sequence = 0,
       closed = false;
     const handles = new Map();
+    // Calls the window's realm answers: each settles when the host says so
+    // (`settle`), so this helper never waits on the window.
+    const deferred = new Map();
+    this.settle = (id, outcome) => {
+      const waiting = deferred.get(id);
+      if (!waiting) return;
+      deferred.delete(id);
+      if (outcome.ok) return waiting.resolve(outcome.value);
+      const error = Error(String(outcome.error?.message ?? "The call failed"));
+      error.name = String(outcome.error?.name ?? "Error");
+      waiting.reject(error);
+    };
     const call = async (method, ...args) => {
       if (closed) throw Error("Store RPC is closed");
       const reply = runtime.engine("store.rpc", { method, args });
+      if (reply.deferred !== undefined)
+        return new Promise((resolve, reject) =>
+          deferred.set(reply.deferred, { resolve, reject }),
+        );
       if (reply.callback) {
         // Pinned runKernelCommand invokes run directly. `when` belongs to
         // eligibility polling; it never gates a programmatic commands.run.
@@ -50,10 +66,18 @@ globalThis.__storeCheck = {
       close() {
         closed = true;
         handles.clear();
+        deferred.clear();
       },
     };
     this.errors = [];
     this.rpc = rpc;
+    // A command the app runs (its palette, its key): a failure is reported
+    // as the callback path reports one, never dropped.
+    this.run = (id, args) =>
+      void rpc.invokeHandle(id, ...args).catch((error) => {
+        if (!closed)
+          rpc.notify("runtime-error", { name: error?.name, message: error?.message });
+      });
     this.views = new Map();
     this.rects = new Map();
     this.extensionName = init.manifest?.name ?? init.id;

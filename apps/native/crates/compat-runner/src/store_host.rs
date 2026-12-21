@@ -443,9 +443,16 @@ impl StoreExtension {
         let _ = self.runner.eval("void __storeCheck.dom.flush()");
     }
     pub fn run(&self, handle: u64, args: &Value) {
-        let _ = self.runner.eval(&format!(
-            "void __storeCheck.rpc.invokeHandle({handle},...{args})"
-        ));
+        let _ = self
+            .runner
+            .eval(&format!("__storeCheck.run({handle},{args})"));
+    }
+    /// The realm answered brokered call `call` (`{ok, value}` or `{ok,
+    /// error}`): its promise in the helper settles.
+    pub fn settle(&self, call: u64, outcome: &Value) {
+        let _ = self
+            .runner
+            .eval(&format!("__storeCheck.settle({call},{outcome})"));
     }
 }
 impl Drop for StoreExtension {

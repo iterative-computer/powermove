@@ -1577,6 +1577,69 @@ globalThis.__compat = {
       );
     });
   },
+  /** A confined Store extension's call (`store_runtime::brokered`), answered
+   * as the shipped app's broker did: the trusted host API acting as that
+   * extension, so its edits, toasts and questions go where a local one's
+   * do. The native host admitted it; the answer goes back to its helper. */
+  storeCall({ id, owner, call, manifest, method, args }) {
+    const settle = (outcome) =>
+      runtime.engine("store.settle", { id, owner, call, ...outcome });
+    const failed = (error) =>
+      settle({
+        ok: false,
+        error: { name: error?.name ?? "Error", message: String(error?.message ?? error) },
+      });
+    this.realm.task(() => {
+      let answer;
+      try {
+        answer = this.storeInvoke(id, manifest ?? {}, method, args);
+      } catch (error) {
+        return failed(error);
+      }
+      Promise.resolve(answer).then(
+        (value) => settle({ ok: true, value: value === undefined ? null : JSON.parse(JSON.stringify(value) ?? "null") }),
+        failed,
+      );
+    });
+  },
+  storeInvoke(id, manifest, method, args) {
+    const brokered = (this.brokered ??= new Map());
+    let handle = brokered.get(id);
+    if (!handle) {
+      const apiVersion = [1, 2, 3].includes(manifest.apiVersion) ? manifest.apiVersion : 3;
+      handle = this.realm.extension(id, apiVersion, { manifest, scope: "store" });
+      brokered.set(id, handle);
+    }
+    const api = handle.api;
+    if (method === "extensions-list")
+      return api.extensions.list().map(({ dir: _dir, ...rest }) => rest);
+    const [namespace, member, params = []] = args;
+    const refuse = (message) =>
+      Object.assign(new Error(message), { name: "PermissionError" });
+    const own = (name) => name === id || name.startsWith(`${id}.`);
+    if (namespace === "events") {
+      if (String(params[0]).includes(":"))
+        throw refuse("Extension event names cannot contain a namespace separator");
+      return api.events.emit(`ext:${id}:${String(params[0])}`, params[1]);
+    }
+    if (namespace === "extensions" && params[0] !== id)
+      throw refuse("extensions.setUp accepts only the calling extension id");
+    if (namespace === "panels") {
+      const panel = String(params[0]);
+      params[0] = own(panel) ? panel : `${id}.${panel}`;
+    }
+    if (namespace === "ui" && member === "toast") {
+      // Its buttons' callbacks live in the helper; the toast says its text.
+      const { action: _action, onDismiss: _dismiss, ...options } = params[1] ?? {};
+      return api.ui.toast(String(params[0]), options);
+    }
+    return api[namespace][member](...params);
+  },
+  /** Its helper stopped: the API that answered for it goes too. */
+  storeStopped(id) {
+    this.brokered?.get(id)?.dispose();
+    this.brokered?.delete(id);
+  },
   /** Whether the person can see this window (a tab behind another cannot):
    * its panels count as not showing while it cannot. */
   windowShown(shown) {

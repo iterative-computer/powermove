@@ -41,6 +41,41 @@ pub trait StoreViews: Send + Sync {
     fn panel(&self, id: &str, open: bool);
     /// Restart only this helper, retiring partial mounts and owned callbacks.
     fn reload(&self);
+    /// A call the trusted host API answers as this extension ([`brokered`]),
+    /// handed to the window's realm. Its number goes back to the helper,
+    /// whose promise settles when the realm answers: the helper never waits
+    /// on the window. `None`: nothing here can answer it.
+    fn broker(&self, _request: Value) -> Option<u64> {
+        None
+    }
+}
+/// What the shipped app's broker answered with its trusted host API acting
+/// as the calling extension: edits, playback, toasts and questions. The
+/// native policy already admitted the call (`project:write` for the edits).
+fn brokered(method: &str, args: &[Value]) -> bool {
+    if method == "extensions-list" {
+        return true;
+    }
+    let (Some(namespace), Some(member)) = (
+        args.first().and_then(Value::as_str),
+        args.get(1).and_then(Value::as_str),
+    ) else {
+        return false;
+    };
+    method == "invoke"
+        && matches!(
+            (namespace, member),
+            (
+                "project",
+                "apply" | "select" | "setTime" | "play" | "pause" | "undo" | "redo" | "snapshot"
+            ) | ("transport", "step")
+                | ("ui", "toast" | "confirm" | "icon")
+                | ("panels", "isOpen" | "refresh")
+                | ("palette", "open")
+                | ("events", "emit")
+                | ("extensions", "setUp")
+                | ("media", "getImportDefaults")
+        )
 }
 pub struct StoreRuntimeHost {
     kernel: Arc<dyn StoreAuthority>,
@@ -306,6 +341,14 @@ impl EngineProxy for StoreRuntimeHost {
         };
         let kernel = &*self.kernel;
         self.admit(kernel, &policy_method)?;
+        if brokered(method, args) {
+            let call = self
+                .views
+                .as_ref()
+                .and_then(|views| views.broker(input.clone()))
+                .ok_or_else(|| Error::Host(format!("{policy_method} is not available here")))?;
+            return Ok(json!({"deferred": call}));
+        }
         let panel = (method == "invoke" && args[0] == "panels")
             .then(|| self.panel_call(args))
             .flatten();
@@ -539,6 +582,14 @@ pub fn store_method_policy() -> pm_store_host::Result<MethodPolicy> {
         "panels.close",
         "panels.refresh",
         "panels.isOpen",
+        "project.snapshot",
+        "ui.toast",
+        "ui.confirm",
+        "ui.icon",
+        "palette.open",
+        "events.emit",
+        "extensions.setUp",
+        "media.getImportDefaults",
     ] {
         policy.register(name.into(), BTreeSet::new())?;
     }
@@ -706,11 +757,21 @@ mod tests {
             host.call(
                 &generation(),
                 "store.rpc",
-                &json!({"method":"invoke","args":["project","apply",[]]}),
+                &json!({"method":"invoke","args":["commands","run",["synthetic-store.go"]]}),
                 budget()
             )
             .is_err()
         );
+        assert_eq!(dispatch.calls.load(Ordering::Relaxed), 1);
+        // An edit goes to the window's realm (`brokered`), never to dispatch;
+        // with no window to answer it, it is refused.
+        let apply = host.call(
+            &generation(),
+            "store.rpc",
+            &json!({"method":"invoke","args":["project","apply",[]]}),
+            budget(),
+        );
+        assert!(apply.is_err_and(|e| e.to_string().contains("project.apply is not available here")));
         assert_eq!(dispatch.calls.load(Ordering::Relaxed), 1);
         {
             let mut store = KernelStoreAdapter::new(&*kernel);
