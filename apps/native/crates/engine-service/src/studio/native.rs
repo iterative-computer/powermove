@@ -520,9 +520,23 @@ impl DocumentSource {
             let pm_model::Value::Object(map) = value else {
                 return Err("Invalid Studio source".into());
             };
-            Ok(convert_mesh(
-                &pm_render::scene3d::model::source_of(&map)?.geometry(),
-            ))
+            let mut mesh = convert_mesh(&pm_render::scene3d::model::source_of(&map)?.geometry());
+            // Linear RGB is part of the immutable source and shares its cache lifetime.
+            if let Some(rgb) = source["mesh"]["colors"].as_array() {
+                if rgb.len() != mesh.positions.len() * 3 {
+                    return Err("Expected one RGB triple per Studio vertex".into());
+                }
+                let component = |v: &Value| {
+                    v.as_f64()
+                        .filter(|c| (0.0..=1.0).contains(c))
+                        .map(|c| c as f32)
+                        .ok_or("Invalid Studio vertex color")
+                };
+                for c in rgb.chunks_exact(3) {
+                    mesh.colors.push(v3(component(&c[0])?, component(&c[1])?, component(&c[2])?));
+                }
+            }
+            Ok(mesh)
         })
     }
     fn imported_mesh(&self, geometry: &Arc<pm_scene3d::render::Geometry>) -> Result<Arc<Mesh>, String> {
