@@ -1875,6 +1875,8 @@ fn apply_flat_layer(view: &NSView, resolved: &ResolvedControlStyle, stock: Optio
 pub struct NativeControl {
     /// A push button's accent, worn only while it is enabled.
     tint: Option<u32>,
+    /// The glass a glass search stands in (`header_search`).
+    capsule: Option<Retained<NSGlassEffectView>>,
     build: Option<BuildSnapshot>,
     build_pixels: Rc<std::cell::RefCell<BuildPixels>>,
     control: Control,
@@ -2483,8 +2485,23 @@ impl NativeControl {
         } else {
             t.metrics.control.max(intrinsic.height as f32)
         };
-        let native =
+        let field =
             unsafe { Retained::retain(control.view() as *const NSView as *mut NSView).unwrap() };
+        // A glass search (a view's one prominent search, `header_search`)
+        // stands in the system's glass, as Settings' search stands in its
+        // sidebar's: the capsule is the glass and the field sits inside it.
+        let capsule = (glass && matches!(kind, Kind::Search)).then(|| {
+            let mtm = MainThreadMarker::new().expect("main thread");
+            let capsule =
+                NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
+            capsule.setStyle(NSGlassEffectViewStyle::Regular);
+            capsule.setContentView(Some(&field));
+            capsule
+        });
+        let native: Retained<NSView> = match &capsule {
+            Some(capsule) => Retained::into_super(capsule.clone()),
+            None => field,
+        };
         let slot = Rc::new(NativeControlSlot::new(&gpui, native));
         cx.spawn(async move |this, cx| {
             while let Ok(value) = rx.recv().await {
@@ -2495,6 +2512,7 @@ impl NativeControl {
         })
         .detach();
         Self {
+            capsule,
             tint,
             build: None,
             build_pixels: Default::default(),
@@ -2619,7 +2637,7 @@ impl NativeControl {
                 pull: false,
                 tint: None,
                 symbol: None,
-                glass: false,
+                glass: true,
                 well: false,
             },
             t,
@@ -2633,6 +2651,15 @@ impl NativeControl {
             control.height = field.fittingSize().height as f32;
             add_search_hint(field, shortcut, t.typography.body, f64::from(t.space.md), mtm);
             search_hint(field, value.is_empty());
+        }
+        // The capsule is the glass: the field draws only its text, icons and
+        // caret on it, as a search in a glass sidebar does.
+        if let (Some(capsule), Control::Search(field)) = (&control.capsule, &control.control) {
+            field.setBezeled(false);
+            field.setBordered(false);
+            field.setDrawsBackground(false);
+            field.setFocusRingType(objc2_app_kit::NSFocusRingType::None);
+            capsule.setCornerRadius(f64::from(control.height) / 2.);
         }
         control
     }
