@@ -601,7 +601,8 @@ pub fn decided(kernel: &dyn StoreAuthority, found: &crate::discovery::Discovered
 /// them: other files ask for it as a release does. Empty for an extension
 /// the Store didn't install.
 pub fn restore_asks(kernel: &dyn StoreAuthority, id: &str, manifest: &[u8]) -> Vec<String> {
-    restored(kernel, id, manifest)
+    parsed(manifest)
+        .and_then(|manifest| asked(kernel, id, &manifest))
         .map(|(_, asks)| asks.iter().filter_map(|p| name(*p)).collect())
         .unwrap_or_default()
 }
@@ -614,8 +615,46 @@ pub fn allow_restored(
     manifest: &[u8],
     approved: &[String],
 ) -> Result<()> {
+    match parsed(manifest) {
+        Some(manifest) => allow(kernel, id, &manifest, approved),
+        None => Ok(()),
+    }
+}
+/// The access the files in Store install `found`'s folder declare that its
+/// publisher has no decision on (permission names): what it waits on the
+/// person's OK for before it starts. Empty when they ask nothing new, or
+/// the Store didn't install it.
+pub fn waiting(kernel: &dyn StoreAuthority, found: &crate::discovery::Discovered) -> Vec<String> {
+    let (Some(_), Ok(manifest)) = (&found.store, &found.manifest) else {
+        return Vec::new();
+    };
+    asked(kernel, &found.id, manifest)
+        .map(|(_, asks)| asks.iter().filter_map(|p| name(*p)).collect())
+        .unwrap_or_default()
+}
+/// The person allowed `approved` (permission names) of what Store install
+/// `id`'s files wait on ([`waiting`]).
+pub fn allow_waiting(
+    kernel: &dyn StoreAuthority,
+    profile: &Path,
+    id: &str,
+    approved: &[String],
+) -> Result<()> {
+    let folder = profile.join("extensions").join(id);
+    let found = crate::discovery::scan(&[profile.join("extensions")])
+        .into_iter()
+        .find(|found| found.id == id && found.directory == folder && found.store.is_some())
+        .ok_or_else(|| Error::Host("This extension changed since you looked at it. Try again.".into()))?;
+    let manifest = found
+        .manifest
+        .map_err(|_| Error::Host("This extension’s manifest can’t be read.".into()))?;
+    allow(kernel, id, &manifest, approved)
+}
+/// What the person allowed of what files declaring `manifest` ask of
+/// Store install `id` is allowed for its publisher.
+fn allow(kernel: &dyn StoreAuthority, id: &str, manifest: &serde_json::Value, approved: &[String]) -> Result<()> {
     use pm_store_host::install::StoreKernel;
-    let Some((mut state, asks)) = restored(kernel, id, manifest) else {
+    let Some((mut state, asks)) = asked(kernel, id, manifest) else {
         return Ok(());
     };
     let approved = permissions(approved).unwrap_or_default();
@@ -637,16 +676,20 @@ pub fn allow_restored(
         .compare_exchange(&extension, Some(expected), &state)
         .map_err(refusal)
 }
-/// Store install `id`'s record and what `manifest` would ask of it.
-fn restored(
+/// A manifest.json's bytes, parsed as discovery parses them.
+fn parsed(manifest: &[u8]) -> Option<serde_json::Value> {
+    crate::manifest::parse(&serde_json::from_slice(manifest).ok()?).ok()
+}
+/// Store install `id`'s record and what files declaring `manifest` (as
+/// [`parsed`]) would ask of it.
+fn asked(
     kernel: &dyn StoreAuthority,
     id: &str,
-    manifest: &[u8],
+    manifest: &serde_json::Value,
 ) -> Option<(ExtensionState, BTreeSet<Permission>)> {
     use pm_store_host::install::StoreKernel;
-    let raw: serde_json::Value = serde_json::from_slice(manifest).ok()?;
     let manifest: pm_store_host::permission::Manifest =
-        serde_json::from_value(crate::manifest::parse(&raw).ok()?).ok()?;
+        serde_json::from_value(manifest.clone()).ok()?;
     let state = KernelStoreAdapter::new(kernel).load(&ExtensionId::new(id).ok()?).ok()??;
     let active = state.active.as_ref()?;
     let asks = pm_store_host::permission::asks(Some(&state), &active.publisher, &active.generation(), &manifest);

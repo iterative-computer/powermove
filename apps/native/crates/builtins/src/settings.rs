@@ -1460,6 +1460,18 @@ impl Backend {
                 ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
+            // Allow… (it waits on the person's OK): the app asks first.
+            Some("extension.allow") => {
+                let id = action["id"].as_str().ok_or("Extension id")?;
+                if !self.kernel.state().extensions.contains_key(id) {
+                    return Err("Unknown extension".into());
+                }
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": format!("extensionAllow.{id}")}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
             Some("extension.restore") => {
                 let id = action["id"].as_str().ok_or("Extension id")?;
                 let version = action["version"]

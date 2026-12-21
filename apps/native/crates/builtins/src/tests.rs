@@ -5760,7 +5760,7 @@ fn mods_show_in_finder_and_delete_reach_the_app_only_for_what_this_mac_installed
                     version: "1.0.0".into(),
                     source: pm_model::json::parse(
                         r#"{"hostRecord":{"health":{"state":"activation-error","error":"JavaScript(\"Host(\\\"Uncaught Error: ctx.fs is not available\\\")\")"}},
-                            "storeHostV1":{"active":{"manifest":{"name":"Store Glow","contributes":["keybindings","palette"]}}}}"#,
+                            "storeHostV1":{"active":{"manifest":{"name":"Store Glow","description":"Glows on cue.","contributes":["keybindings","palette"]}}}}"#,
                     )
                     .unwrap(),
                 }),
@@ -5801,6 +5801,10 @@ fn mods_show_in_finder_and_delete_reach_the_app_only_for_what_this_mac_installed
     assert_eq!(store["name"], "Store Glow");
     assert_eq!(store["includes"], json!(["Shortcuts", "Command palette"]));
     assert_eq!(store["attentionError"], "ctx.fs is not available.");
+    // Its row shows the Store's picture of it and what its release says it does.
+    assert_eq!(store["store"], true);
+    assert_eq!(store["about"], "Glows on cue.");
+    assert_eq!(listed("com.example.glow")["store"], false);
     // Its folder can't be reached (an unmounted volume): listed, and said so.
     assert_eq!(
         listed("com.example.away")["about"],
@@ -9446,7 +9450,9 @@ fn a_confined_store_extension_draws_natively_and_calls_only_what_it_was_granted(
     click(&panels, &counted, "home");
     // The refusal reads as an in-process one does, across the helper.
     let refused = until(&mut panels, "fs.homeDir needs full access");
-    assert!(text(&refused).contains(&r#"Host("fs.homeDir needs full access")"#.to_owned()));
+    // The panel shows the reason, never the host's error chain.
+    assert!(text(&refused).contains(&"fs.homeDir needs full access.".to_owned()));
+    assert!(!text(&refused).iter().any(|t| t.contains("Host(")));
     let asked = asked.lock().unwrap();
     assert!(asked.contains(&"commands.set".to_owned()), "{asked:?}");
     assert!(
@@ -9797,7 +9803,7 @@ fn a_confined_extension_without_grants_reaches_only_allowlisted_routes() {
     let source = format!(
         "import {{ jsx }} from 'powermove/jsx-runtime';
         const reached = [];
-        const refused = e => String(e?.message ?? e).includes('gate refused');
+        const refused = e => String(e?.message ?? e).startsWith('Gate refused');
         for (const operation of {routes}) {{
             try {{ runtime.engine('platform.enqueue', {{ operation, input: {{}} }}); reached.push('platform.enqueue/' + operation); }}
             catch (e) {{ if (!refused(e)) reached.push('platform.enqueue/' + operation); }}
@@ -9938,8 +9944,9 @@ fn web_fetch_works_locally_and_confined_under_network() {
     assert_eq!(note(&mut panels, true), "fetched pong");
     *network.lock().unwrap() = false;
     let refused = note(&mut panels, true);
+    // The page sees the reason as a sentence, not the host's error chain.
     assert!(
-        refused.contains("fetch needs the network permission"),
+        refused.ends_with("Fetch needs the network permission."),
         "{refused}"
     );
     assert_eq!(

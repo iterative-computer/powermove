@@ -1066,7 +1066,15 @@ impl Backend {
                 let about = if missing {
                     "Unavailable: its folder can't be reached.".to_owned()
                 } else {
-                    text("about").unwrap_or_default()
+                    // Before any window ran it, the admitted release says what it does.
+                    text("about")
+                        .or_else(|| {
+                            slot_manifest
+                                .and_then(|manifest| manifest.get("description"))
+                                .and_then(pm_model::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_default()
                 };
                 let replaces = host
                     .and_then(|h| h.get("replaces"))
@@ -1085,15 +1093,7 @@ impl Backend {
                 } else {
                     extension_kind(&includes)
                 };
-                // Before any window ran it, its name is the one its Store
-                // release was admitted with: never the bare id when there is one.
-                let name = text("name").or_else(|| {
-                    slot_manifest
-                        .and_then(|manifest| manifest.get("name"))
-                        .and_then(pm_model::Value::as_str)
-                        .filter(|name| !name.is_empty())
-                        .map(str::to_owned)
-                });
+                let name = extension_name(e);
                 let friendly: Vec<String> = includes
                     .iter()
                     .map(|kind| pm_services::surfaces::store::includes_text(std::slice::from_ref(kind)))
@@ -1102,7 +1102,18 @@ impl Backend {
                     // A D11 Stop turns it off for this run, not in the saved choice.
                     "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":friendly,
                     "isFork":is_fork,"replaces":replaces,
+                    // From the Store: its row shows the Store's picture of it.
+                    "store":slot_manifest.is_some(),
                     "attention":attention,
+                    // Access its files ask for that the person hasn't
+                    // allowed, as the window that tried to start it said.
+                    "waiting":host
+                        .and_then(|h| h.get("health"))
+                        .filter(|h| h.get("state").and_then(pm_model::Value::as_str) == Some("needs-consent"))
+                        .and_then(|h| h.get("asks"))
+                        .and_then(pm_model::Value::as_array)
+                        .map(|asks| pm_services::surfaces::store::waiting_text(
+                            &asks.iter().filter_map(pm_model::Value::as_str).map(str::to_owned).collect::<Vec<_>>())),
                     "attentionError":(attention == Some("error")).then(|| host
                         .and_then(|h| h.get("health"))
                         .and_then(|h| h.get("error"))
@@ -1119,6 +1130,7 @@ impl Backend {
         let history = &self.native.facts["extensionHistory"];
         if let Some(e) = extensions.iter_mut().find(|e| e["id"] == history["id"]) {
             e["history"] = history["versions"].clone();
+            e["waiting"] = history["waiting"].clone();
         }
         for e in &mut extensions {
             let name = format!("extension.{}", e["id"].as_str().unwrap_or(""));
@@ -3654,6 +3666,27 @@ pub(crate) fn extension_kind(contributes: &[String]) -> &'static str {
     } else {
         "Other"
     }
+}
+/// An extension's name as people see it: as its host last read it, else,
+/// before any window ran it, the one its Store release was admitted with.
+/// `None`: neither is known (its id is all there is).
+pub fn extension_name(entry: &pm_kernel::state::ExtensionEntry) -> Option<String> {
+    let text = |value: Option<&pm_model::Value>| {
+        value
+            .and_then(pm_model::Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+    };
+    text(entry.source.get("hostRecord").and_then(|h| h.get("name"))).or_else(|| {
+        text(
+            entry
+                .source
+                .get("storeHostV1")
+                .and_then(|slot| slot.get("active"))
+                .and_then(|active| active.get("manifest"))
+                .and_then(|manifest| manifest.get("name")),
+        )
+    })
 }
 /// The health the extension host already publishes. Off is a separate choice.
 pub(crate) fn extension_attention(host: Option<&pm_model::Value>) -> Option<&'static str> {

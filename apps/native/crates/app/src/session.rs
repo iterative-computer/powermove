@@ -2331,6 +2331,11 @@ impl Controller {
         let _span = crate::diag::span("refresh");
         let Some(session) = &self.session else {
             self.linked_sync = Default::default();
+            // A Settings window this window owns lists what the profile now
+            // says, whichever window (the Store, another project) changed it.
+            if force_panels && self.builtins.settings_chrome.is_some() {
+                self.update_builtins(cx);
+            }
             cx.notify();
             return;
         };

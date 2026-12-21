@@ -6,9 +6,50 @@ globalThis.__storeCheck = {
     let sequence = 0,
       closed = false;
     const handles = new Map();
+    // Calls the window's realm answers: each settles when the host says so
+    // (`settle`), so this helper never waits on the window.
+    const deferred = new Map();
+    this.settle = (id, outcome) => {
+      const waiting = deferred.get(id);
+      if (!waiting) return;
+      deferred.delete(id);
+      if (outcome.ok) return waiting.resolve(outcome.value);
+      const error = Error(String(outcome.error?.message ?? "The call failed"));
+      error.name = String(outcome.error?.name ?? "Error");
+      waiting.reject(error);
+    };
     const call = async (method, ...args) => {
       if (closed) throw Error("Store RPC is closed");
+      const [namespace, member, params = []] = method === "invoke" ? args : [];
+      // Its panels live in this helper: whether one is open, and drawing it
+      // again, are answered here.
+      if (
+        namespace === "panels" &&
+        (member === "isOpen" || member === "refresh")
+      )
+        return this.ownPanel(member, String(params[0] ?? ""));
+      // A file it imports is one the person picked for it: its host token
+      // goes, never its bytes (`assets.pick` below).
+      if (namespace === "assets" && member === "import") {
+        const token = runtime.fileToken(params[0]);
+        args = ["assets", "import", [{ picked: token ?? null }, params[1] ?? {}]];
+      }
       const reply = runtime.engine("store.rpc", { method, args });
+      // The app's toasts take no action or dismiss callback, so the handles
+      // the facade made for them are never called: release them now.
+      if (namespace === "ui" && member === "toast")
+        for (const id of [params[1]?.action?.run, params[1]?.onDismiss])
+          if (typeof id === "number") handles.delete(id);
+      if (reply.deferred !== undefined) {
+        const answer = new Promise((resolve, reject) =>
+          deferred.set(reply.deferred, { resolve, reject }),
+        );
+        this.awaitingWindow?.();
+        // Picked files are the app's: Files here that name them.
+        if (namespace === "assets" && member === "pick")
+          return answer.then((value) => (value?.picked ?? []).map((file) => runtime.hostFile(file)));
+        return answer;
+      }
       if (reply.callback) {
         // Pinned runKernelCommand invokes run directly. `when` belongs to
         // eligibility polling; it never gates a programmatic commands.run.
@@ -50,12 +91,21 @@ globalThis.__storeCheck = {
       close() {
         closed = true;
         handles.clear();
+        deferred.clear();
       },
     };
     this.errors = [];
     this.rpc = rpc;
+    // A command the app runs (its palette, its key): a failure is reported
+    // as the callback path reports one, never dropped.
+    this.run = (id, args) =>
+      void rpc.invokeHandle(id, ...args).catch((error) => {
+        if (!closed)
+          rpc.notify("runtime-error", { name: error?.name, message: error?.message });
+      });
     this.views = new Map();
     this.rects = new Map();
+    this.extensionId = init.id;
     this.extensionName = init.manifest?.name ?? init.id;
     this.dom = new StoreCompat.RemoteDOM({
       session: { panel: "store", generation: 1 },
@@ -87,7 +137,11 @@ globalThis.__storeCheck = {
     if (this.started)
       throw Error("Store helper requires replacement for reload");
     this.started = true;
-    try {
+    // The window answers a brokered call only once this returns, so an
+    // activation waiting on one counts as started and finishes after; a
+    // later failure is reported as the extension's error.
+    const waiting = new Promise((resolve) => (this.awaitingWindow = resolve));
+    const running = (async () => {
       if (typeof module.default !== "function")
         throw Error("Missing activation export");
       const cleanup = await module.default(this.api);
@@ -95,6 +149,16 @@ globalThis.__storeCheck = {
         this.api.onDispose(() => cleanup.dispose());
       await this.control.ready();
       if (this.errors.length) throw Error("Store activation reported errors");
+    })();
+    try {
+      const settled = await Promise.race([running.then(() => true), waiting]);
+      if (!settled)
+        running.catch((error) =>
+          this.rpc.notify("runtime-error", {
+            name: error?.name,
+            message: error?.message,
+          }),
+        );
       return { ok: true };
     } catch (error) {
       this.control.dispose();
@@ -103,7 +167,18 @@ globalThis.__storeCheck = {
         error: { name: error.name, message: error.message },
         reports: this.errors.slice(),
       };
+    } finally {
+      this.awaitingWindow = undefined;
     }
+  },
+  /** `panels.isOpen` and `panels.refresh` for one of its own panels. */
+  ownPanel(member, id) {
+    const full = this.views.has(id) ? id : `${this.extensionId}.${id}`;
+    if (member === "isOpen") return this.views.has(full);
+    if (!this.views.has(full)) return undefined;
+    this.closePanel(full);
+    this.openPanel(full, id);
+    return undefined;
   },
   /** A panel's own document lives here; only its description reaches WebKit. */
   openPanel(id, short) {

@@ -22,6 +22,7 @@ use std::{
     collections::BTreeMap,
     path::Path,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 pub const STORE_MARKER: &str = ".powermove-store.json";
@@ -262,6 +263,7 @@ impl StoreGate {
     /// trusts, outside confinement.
     pub fn admit(&self, op: &str) -> Result<()> {
         let id = self.session.data_store.extension.as_str();
+        let refused = |needs| refusal(&*self.authority, id, needs);
         if !self
             .authority
             .state()
@@ -269,38 +271,62 @@ impl StoreGate {
             .get(id)
             .is_some_and(|entry| entry.installed && entry.enabled)
         {
-            return Err(Error::Host(format!("{id} is not enabled")));
+            return Err(refused(Refused::Off));
         }
-        let name = v4::display(op);
-        let requirement = v4::requirement(op)
-            .ok_or_else(|| Error::Host(format!("{name} is not available to Store extensions")))?;
-        if requirement == Requirement::FullAccess {
-            return Err(Error::Host(format!(
-                "{name} needs full access, which a Store extension runs without"
-            )));
-        }
+        let requirement = match v4::requirement(op) {
+            Some(Requirement::Permission(permission)) => Refused::Needs(permission),
+            Some(Requirement::None) => Refused::Changed,
+            Some(Requirement::FullAccess) | None => return Err(refused(Refused::FullAccess)),
+        };
         self.session
             .authorize(&KernelStoreAdapter::new(&*self.authority), &self.policy, op)
-            .map_err(|_| {
-                Error::Host(match requirement {
-                    Requirement::Permission(permission) => format!(
-                        "{name} needs the {} permission",
-                        serde_json::to_value(permission)
-                            .ok()
-                            .and_then(|name| name.as_str().map(str::to_owned))
-                            .unwrap_or_default()
-                    ),
-                    _ => format!("{name} was refused: {id} changed or is not installed"),
-                })
-            })
+            .map_err(|_| refused(requirement))
     }
+}
+
+/// Why a Store extension's call didn't run.
+#[derive(Clone, Copy)]
+pub(crate) enum Refused {
+    /// Only an extension run with full access may make it.
+    FullAccess,
+    /// It needs a permission the person hasn't allowed.
+    Needs(Permission),
+    Off,
+    /// It was updated or removed since it started.
+    Changed,
+    /// `assets.import` of a file the person didn't pick for it.
+    Unpicked,
+}
+/// The reason an extension's refused call gives it, in one sentence it can
+/// show as it is: its own name, never an engine operation or an error chain.
+pub(crate) fn refusal(kernel: &dyn StoreAuthority, id: &str, why: Refused) -> Error {
+    let name = ExtensionId::new(id.to_owned())
+        .ok()
+        .and_then(|id| KernelStoreAdapter::new(kernel).load(&id).ok().flatten())
+        .and_then(|state| state.active)
+        .map(|active| active.effective().name.clone())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "This extension".to_owned());
+    Error::Host(match why {
+        Refused::FullAccess => format!("{name} needs full access to do this."),
+        Refused::Needs(permission) => format!(
+            "{name} needs permission to {} to do this.",
+            crate::store_install::access(permission)
+        ),
+        Refused::Off => format!("{name} is turned off."),
+        Refused::Changed => format!("{name} was updated or removed, so this didn’t run."),
+        Refused::Unpicked => format!("{name} can import only a file you picked for it."),
+    })
 }
 
 pub struct StoreExtension {
     pub id: String,
     pub session: StoreSession,
+    host: Arc<StoreRuntimeHost>,
     runner: StoreCompatRunner,
     router: RemoteDomPanel,
+    /// When the person last clicked or pressed a key in one of its panels.
+    acted: Option<Instant>,
 }
 impl StoreExtension {
     #[allow(clippy::too_many_arguments)]
@@ -365,7 +391,7 @@ impl StoreExtension {
                 helper.display()
             )));
         }
-        let runner = StoreCompatRunner::new(&helper, host, crate::STORE_BUNDLE, &init)?;
+        let runner = StoreCompatRunner::new(&helper, host.clone(), crate::STORE_BUNDLE, &init)?;
         let reply = runner.json(&format!(
             "__storeCheck.activateGraph({})",
             json!(graph.to_json().to_string())
@@ -379,9 +405,27 @@ impl StoreExtension {
         Ok(Self {
             id: found.id.clone(),
             session,
+            host,
             runner,
             router,
+            acted: None,
         })
+    }
+    /// The person clicked or pressed a key in one of its panels within the
+    /// last 5 s, as WebKit saw it (`isTrusted`): what `ui.copy` needs, as the
+    /// shipped app's transient user activation was. Nothing the extension
+    /// sends can set it.
+    pub(crate) fn note_action(&mut self) {
+        self.acted = Some(Instant::now());
+    }
+    pub fn acted(&self) -> bool {
+        self.acted
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+    }
+    /// Whether its grants still allow brokered call `request` (`store.rpc`'s
+    /// input) now that the window runs it.
+    pub fn admits(&self, request: &Value) -> Result<()> {
+        self.host.admits(request)
     }
     /// Engine snapshots of what this extension registered; `origin: store`.
     pub fn definitions(&self, registered: &Value) -> Vec<Value> {
@@ -433,6 +477,13 @@ impl StoreExtension {
     /// Page feedback into this helper's closures, through the same router checks.
     pub fn page(&mut self, message: Value) {
         for message in self.router.received(message).unwrap_or_default() {
+            if message["kind"] == "event"
+                && message["data"]["isTrusted"] == true
+                && ["click", "keydown", "pointerup", "mouseup"]
+                    .contains(&message["event"].as_str().unwrap_or_default())
+            {
+                self.note_action();
+            }
             let _ = self.runner.eval(&format!(
                 "__storeCheck.dom.receive({message});__storeCheck.dom.flush()"
             ));
@@ -443,9 +494,21 @@ impl StoreExtension {
         let _ = self.runner.eval("void __storeCheck.dom.flush()");
     }
     pub fn run(&self, handle: u64, args: &Value) {
-        let _ = self.runner.eval(&format!(
-            "void __storeCheck.rpc.invokeHandle({handle},...{args})"
-        ));
+        let _ = self
+            .runner
+            .eval(&format!("__storeCheck.run({handle},{args})"));
+    }
+    /// The realm answered brokered call `call` (`{ok, value}` or `{ok,
+    /// error}`): its promise in the helper settles.
+    pub fn settle(&self, call: u64, outcome: &Value) {
+        // Files the person picked for it: only these may it import.
+        if let Some(files) = outcome["value"]["picked"].as_array() {
+            self.host
+                .grant_files(files.iter().filter_map(|f| f["token"].as_str()));
+        }
+        let _ = self
+            .runner
+            .eval(&format!("__storeCheck.settle({call},{outcome})"));
     }
 }
 impl Drop for StoreExtension {

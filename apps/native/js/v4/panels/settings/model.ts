@@ -74,7 +74,12 @@ export interface Extension {
   attention?: "error" | "missing" | null;
   /** Why it couldn't start, as the host reported it. */
   attentionError?: string | null;
+  /** It waits on the person's OK for access its files ask for
+   * ("Waiting for your OK to use the clipboard"): Allow… asks. */
+  waiting?: string | null;
   source: "Built in" | "Installed" | "AI-created" | "Custom" | `From project ${string}`;
+  /** Installed from the Store: its row shows the Store's picture of it. */
+  store?: boolean;
   enabled: boolean;
   about: string;
   includes: string[];
@@ -198,6 +203,7 @@ export type Action =
   | { type: "extension.finder"; id: string }
   | { type: "extension.history"; id: string }
   | { type: "extension.restore"; id: string; version: string }
+  | { type: "extension.allow"; id: string }
   | { type: "store.open" }
   | { type: "mod.toggle"; id: string; enabled: boolean }
   | {
@@ -890,6 +896,7 @@ export class SettingsModel {
       if (
         !extension ||
         (action.type === "extension.archive" && !extension.canArchive) ||
+        (action.type === "extension.allow" && !extension.waiting) ||
         (action.type === "extension.restore" &&
           !extension.history?.some((v) => v.id === action.version && !v.current && !v.deleted))
       )

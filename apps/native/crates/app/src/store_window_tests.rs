@@ -1373,14 +1373,14 @@ fn a_v4_extension_installs_from_the_store_and_runs_confined() {
     assert_eq!(request.input["name"], "newNull");
     // The home folder is outside what a Store extension can reach.
     press(&panels, &counted, "tally:home");
-    let refused = "fs.homeDir needs full access, which a Store extension runs without";
+    // The panel shows one plain sentence, never the host's error chain.
+    let refused = "Tally needs full access to do this.";
     let shown = until(&mut panels, refused);
+    let texts: Vec<_> = shown.surface.nodes().values().map(|n| &n.text).collect();
+    assert!(texts.iter().any(|text| *text == refused), "{texts:?}");
     assert!(
-        shown
-            .surface
-            .nodes()
-            .values()
-            .any(|node| node.text == format!("Host({refused:?})"))
+        !texts.iter().any(|text| text.contains("Host(")),
+        "{texts:?}"
     );
     panels.unmount_extension("tally-panel");
     panels.close();
@@ -1835,6 +1835,54 @@ fn a_broken_install_says_it_couldnt_start_and_made_by_you_reloads() {
     settle(&view, cx, "made by you after back", |v| {
         v.yours.iter().any(|item| item.id == "made-on-back")
     });
+}
+
+/// Hand run D: an install whose files ask for access the person hasn't
+/// allowed (an edit here) says it waits for their OK, with Allow…; allowed,
+/// it is listed as any other.
+#[::core::prelude::v1::test]
+fn an_install_waiting_on_the_persons_ok_says_so_with_allow() {
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    let source = services(&f, true).source.unwrap();
+    store_install::install_from(
+        &source,
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_OLD,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.0.0",
+            declared: Some(&[]),
+            approved: &[],
+        },
+    )
+    .unwrap();
+    let manifest_path = profile.join("extensions/soft-glow/manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["permissions"] = json!(["clipboard"]);
+    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    shown(cx, "store-allow-soft-glow");
+    assert_eq!(
+        pm_services::surfaces::store::waiting_text(&["clipboard".into()]),
+        "Waiting for your OK to use the clipboard"
+    );
+    assert_eq!(
+        crate::store_window::waiting_words("Soft Glow", &["clipboard".into()]).0,
+        "Allow Soft Glow to use the clipboard?"
+    );
+    store_install::allow_waiting(f.kernel.as_ref(), &profile, "soft-glow", &["clipboard".into()]).unwrap();
+    view.update(cx, |v, cx| v.set_page(Page::Installed, cx));
+    settle(&view, cx, "allowed", |v| {
+        matches!(&v.library, crate::store_window::Load::Ready(items)
+            if items.iter().any(|item| item.id == "soft-glow" && item.waiting.is_empty()))
+    });
+    assert!(cx.debug_bounds("store-allow-soft-glow").is_none());
 }
 
 /// The Safety row's permissions open on a press and stay open until
@@ -2928,6 +2976,25 @@ fn publish_unifies_failed_checks_and_opens_dismissible_agent_sidebar() {
     click(cx, "store-agent-sidebar-close");
     assert!(!view.read_with(cx, |v, _| v.store_publish_agent_open()));
     assert!(cx.debug_bounds("store-publish-issues").is_some());
+}
+
+/// Code loaded at run time is named under the checks as a note: the checks
+/// still pass and publishing stays open.
+#[::core::prelude::v1::test]
+fn publish_notes_code_loaded_at_run_time_without_failing_a_check() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, false));
+    settle(&view, cx, "storefront", |v| ready(&v.shelves) && ready(&v.library));
+    view.update(cx, |v, cx| {
+        v.store_capture_publish(false, false);
+        v.store_capture_dynamic_imports(&["index.ts:4", "panel.ts:9"]);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("store-publish-dynamic-imports").is_some());
+    assert!(cx.debug_bounds("store-publish-check-Access").is_some());
+    assert!(cx.debug_bounds("store-publish-issues").is_none());
 }
 
 /// An original and its fork share an extension id: the fork's listing isn't

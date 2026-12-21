@@ -814,6 +814,14 @@ impl EngineProxy for Bridge {
             json!({"generation":wire_generation(g),"operation":op,"input":input}),
         )
     }
+    /// A file the person picked stays the app's: the extension imports it,
+    /// then reads it as the project's media.
+    fn read_bytes(&self, _: &Generation, _: &str, _: &Value, _: HostBudget) -> Result<Vec<u8>> {
+        Err(Error::Host(
+            "A picked file can’t be read here. Import it, then read it with assets.readText."
+                .into(),
+        ))
+    }
 }
 struct StoreWatch;
 impl WatchdogHooks for StoreWatch {
