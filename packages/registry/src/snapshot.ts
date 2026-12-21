@@ -44,6 +44,16 @@ function comparePaths(a: string, b: string): number {
 interface TreeNode { files: Map<string, string>; dirs: Map<string, TreeNode> }
 function node(): TreeNode { return { files: new Map(), dirs: new Map() }; }
 
+/** How a ustar header holds the path, a name of up to 100 bytes after a prefix of up to 155 split at a `/`; null when it can't. Release tars are ustar, so a snapshot takes only paths one can hold. */
+export function ustarParts(path: string): { name: string; prefix: string } | null {
+  if (encoder.encode(path).length <= 100) return { name: path, prefix: '' };
+  for (let at = path.lastIndexOf('/'); at > 0; at = path.lastIndexOf('/', at - 1)) {
+    const prefix = path.slice(0, at), name = path.slice(at + 1);
+    if (encoder.encode(prefix).length <= 155 && encoder.encode(name).length <= 100) return { name, prefix };
+  }
+  return null;
+}
+
 export async function snapshot(inputs: SnapshotInput[], limits: RegistryLimits = REGISTRY_LIMITS): Promise<Snapshot> {
   const selected: SnapshotInput[] = [];
   const exact = new Set<string>();
@@ -51,7 +61,7 @@ export async function snapshot(inputs: SnapshotInput[], limits: RegistryLimits =
   for (const input of inputs) {
     const path = normalizePath(input.path);
     if (isExcludedPath(path)) continue;
-    if (encoder.encode(path).length > limits.pathChars) throw new SnapshotError('path_too_long', path);
+    if (encoder.encode(path).length > limits.pathChars || !ustarParts(path)) throw new SnapshotError('path_too_long', path);
     if (exact.has(path)) throw new SnapshotError('duplicate_path', path);
     const other = folded.get(path.toLowerCase());
     if (other !== undefined) throw new SnapshotError('case_collision', path);

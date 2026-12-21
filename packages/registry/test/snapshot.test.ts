@@ -25,6 +25,10 @@ describe('snapshot', () => {
     expect(normalizePath('cafe\u0301.txt')).toBe('café.txt');
     for (const path of ['', '/abs', 'a//b', 'a/./b', 'a/../b', 'a\\b', 'a\0b']) await code([input(path)], 'bad_path');
     await code([input('é'.repeat(101))], 'path_too_long');
+    // Within the byte limit, but no ustar header holds a 101-byte name; with a folder to split at, a long path fits.
+    await code([input(`${'a'.repeat(98)}.ts`)], 'path_too_long');
+    await code([input(`${'d'.repeat(160)}/${'n'.repeat(30)}`)], 'path_too_long');
+    expect((await snapshot([input(`${'d'.repeat(99)}/${'n'.repeat(99)}`)])).files).toHaveLength(1);
     await code([input('café'), input('cafe\u0301')], 'duplicate_path');
   });
 

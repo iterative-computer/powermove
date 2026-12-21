@@ -5,7 +5,7 @@ export const REGISTRY_LIMITS = {
   treeBytes: 8 * 1024 * 1024,
   /** Maximum uncompressed bytes in one blob; `file_too_large`. */
   fileBytes: 2 * 1024 * 1024,
-  /** Maximum UTF-8 bytes in one relative path; `path_too_long`. */
+  /** Maximum UTF-8 bytes in one relative path; `path_too_long`. A path must also fit a ustar header (snapshot `ustarParts`). */
   pathChars: 200,
   /** Maximum characters in a manifest's forkedFrom value; `manifest_invalid`. */
   forkedFromChars: 160,

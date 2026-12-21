@@ -253,13 +253,13 @@ async function objectStream(c: Context<Env>, release: Release, ownerOnly: boolea
     },
   });
 }
-async function file(c: Context<Env>, release: Release, ownerOnly: boolean) {
+/** `requested` is the route's path parameter, already URL-decoded. */
+async function file(c: Context<Env>, release: Release, requested: string, ownerOnly: boolean) {
   let path: string;
   try {
-    const raw = new URL(c.req.url).pathname.split('/file/').slice(1).join('/file/');
-    path = normalizePath(decodeURIComponent(raw));
+    path = normalizePath(requested);
   } catch (e) {
-    if (e instanceof SnapshotError || e instanceof URIError) {
+    if (e instanceof SnapshotError) {
       throw bad();
     }
     throw e;
@@ -427,11 +427,10 @@ export const storeRoutes = new Hono<Env>()
     const row = await coordinateRelease(c.var.data.db, p.handle, p.slug, p.version, await viewer(c));
     return tar(c, row.release, p.slug, row.repo.moderation === 'hidden');
   })
-  .get('/x/:handle/:slug/r/:version/file/*', async (c) => {
-    const raw = new URL(c.req.url).pathname.split('/file/').slice(1).join('/file/');
-    const p = Store.File.Req.shape.params.parse({ ...c.req.param(), path: raw });
+  .get('/x/:handle/:slug/r/:version/file/:path{.+}', async (c) => {
+    const p = Store.File.Req.shape.params.parse(c.req.param());
     const row = await coordinateRelease(c.var.data.db, p.handle, p.slug, p.version, await viewer(c));
-    return file(c, row.release, row.repo.moderation === 'hidden');
+    return file(c, row.release, p.path, row.repo.moderation === 'hidden');
   })
   .get('/releases/:releaseId', async (c) => {
     const { releaseId } = Store.ReleaseById.Req.shape.params.parse(c.req.param());

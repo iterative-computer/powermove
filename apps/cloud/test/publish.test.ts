@@ -671,3 +671,35 @@ test('publish refuses what native admission or its compiler would, and v4-only c
     expect(await attempt({ apiVersion: 4, entry: 'index.ts', contributes: [['slots']] })).toEqual([400, 'manifest_invalid']);
     expect(await attempt({ icon: 'icon.png', reason: 'x'.repeat(140) }, [{ path: 'icon.png', bytes: txt('png') }])).toEqual([201, undefined]);
   }));
+test('a path no ustar header holds is refused as too long, not a failed publish', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice');
+    // The fixture builds trees through snapshot, which refuses the name; this tree is made by hand.
+    const name = `${'a'.repeat(98)}.ts`, long = txt('x'), base = files('long');
+    const blobs = await Promise.all([...base.filter((f) => !f.path.includes('/')), { path: name, bytes: long }].map(async (f) => ({ ...f, sha: await hashObject('blob', f.bytes) })));
+    const tree = encodeTree(blobs.map((b) => ({ mode: '100644', name: b.path, sha: b.sha })));
+    const treeSha = await hashObject('tree', tree);
+    const built = await uploadTree(data, env, alice, base, { treeOverride: treeSha });
+    const form = new FormData();
+    for (const [sha, bytes] of [[treeSha, await encodeLoose('tree', tree)], [blobs.at(-1)!.sha, await encodeLoose('blob', long)]] as const) {
+      form.append(sha, new Blob([new Uint8Array(bytes)], { type: 'application/x-git-loose-object' }), 'object');
+    }
+    expect((await createApp({ data: () => data }).request('/v1/objects', { method: 'POST', headers: alice.headers, body: form }, env)).status).toBe(200);
+    const response = await publishRequest(data, env, alice, 'long', built.commitSha);
+    expect(response.status).toBe(422);
+    expect(await response.json() as unknown).toEqual({ error: 'limit_exceeded', code: 'path_too_long' });
+  }));
+test('the file route reads its path from the route, in a repo named file too', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), alice = await publisher(data, env, 'alice');
+    const built = await uploadTree(data, env, alice, files('file', '1.0.0', [{ path: 'file/a b%.ts', bytes: txt('spaced') }]));
+    expect((await publishRequest(data, env, alice, 'file', built.commitSha)).status).toBe(201);
+    const app = createApp({ data: () => data });
+    const index = await app.request('/v1/store/x/alice/file/r/1.0.0/file/index.ts', {}, env);
+    expect(index.status).toBe(200);
+    expect(await index.text()).toBe('export default 1\n');
+    const nested = await app.request(`/v1/store/x/alice/file/r/1.0.0/file/${encodeURIComponent('file/a b%.ts')}`, {}, env);
+    expect(await nested.text()).toBe('spaced');
+    expect((await app.request('/v1/store/x/alice/file/r/1.0.0/file/file/a%20b%25.ts', {}, env)).status).toBe(200);
+    expect((await app.request('/v1/store/x/alice/file/r/1.0.0/file/missing.ts', {}, env)).status).toBe(404);
+  }));
