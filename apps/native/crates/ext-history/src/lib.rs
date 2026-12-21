@@ -1,34 +1,50 @@
-//! Local history for every extension folder, recording only. Each extension
-//! (owner + id) has its own repository in
-//! `<profile>/extension-history/<owner>~<id>`, with the extension folder as its
-//! work tree. This crate only reads extension folders and writes only inside
-//! `extension-history/`: it never creates, changes, moves or deletes anything
-//! in an extension folder, so Store uploads, `.pmv` bundles and the hot-reload
-//! watcher never see it. A developer's own `.git` is ignored like
-//! `node_modules`: never read, written or committed to.
+//! Local history for every extension folder. Each extension (owner + id) has
+//! its own repository in `<profile>/extension-history/<owner>~<id>`, with the
+//! extension folder as its work tree. This crate only reads extension folders
+//! and writes only inside `extension-history/` and into an empty staging
+//! folder a caller hands it ([`History::write_tree`]): it never creates,
+//! changes, moves or deletes anything in an extension folder, so Store
+//! uploads, `.pmv` bundles and the hot-reload watcher never see it. A
+//! developer's own `.git` is ignored like `node_modules`: never read, written
+//! or committed to. The Store install marker is install metadata, not source:
+//! it is never kept in a version, and whoever writes a folder adds its own.
 //!
-//! Only objects, trees, commits and one branch are used (no index, no checkout,
-//! no network). People never see these words: the app says "history",
-//! "version" and "undo".
+//! The Store is each Store extension's origin: its releases arrive as objects
+//! ([`History::import`]), its newest release and each version are named
+//! (`refs/remotes/store/main`, `refs/tags/<version>`), and edits made here
+//! merge with a new release ([`History::merge_base`], [`History::merge`]).
+//! A release arrives without its past, so a parent that isn't here ends every
+//! walk through history.
+//!
+//! Only objects, trees, commits and refs are used (no index, no checkout, no
+//! network). People never see these words: the app says "history", "version"
+//! and "undo".
 pub use gix::ObjectId;
 use gix::{
     bstr::{BString, ByteSlice},
+    object::Kind,
     objs::tree::{Entry, EntryKind},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
+    io::Write as _,
     os::fd::AsRawFd,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
+mod merge;
+
 /// The profile folder that holds every extension's history.
 pub const FOLDER: &str = "extension-history";
-/// A Store install's marker, whose `repoId` names the extension's owner.
+/// A Store install's marker, whose `repoId` names the extension's owner. It
+/// sits at the top of the folder and is never part of a version.
 pub const STORE_MARKER: &str = ".powermove-store.json";
 const BRANCH: &str = "refs/heads/main";
+/// The Store's newest release this Mac has seen.
+const REMOTE: &str = "refs/remotes/store/main";
 /// Files larger than this are build or media output, not source.
 const MAX_FILE: u64 = 32 * 1024 * 1024;
 /// An extension bigger than this is not recorded (it is still loaded).
@@ -61,6 +77,12 @@ impl From<std::io::Error> for Error {
 /// History storage errors never reach people or agents in its own words.
 fn fail(_: impl std::fmt::Display) -> Error {
     Error("The extension's history couldn't be read or saved. Nothing was changed.".into())
+}
+fn damaged() -> Error {
+    Error("The Store's download was damaged. Nothing was changed.".into())
+}
+fn too_large() -> Error {
+    Error("This extension is too large to keep a history of.".into())
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -123,8 +145,9 @@ pub fn quietly<T>(step: impl FnOnce() -> T) -> Option<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).ok()
 }
 
-/// The source files of `folder`: ignored names, links, special files and
-/// oversized files are left out. A missing folder has no files.
+/// The source files of `folder`: ignored names, the Store marker, links,
+/// special files and oversized files are left out. A missing folder has no
+/// files.
 pub fn read_folder(folder: &Path) -> Result<Files> {
     fn walk(dir: &Path, prefix: &str, out: &mut Files, total: &mut u64) -> Result<()> {
         let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
@@ -133,19 +156,17 @@ pub fn read_folder(folder: &Path) -> Result<Files> {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            if ignored(&name) {
+            let path = format!("{prefix}{name}");
+            if ignored(&name) || path == STORE_MARKER {
                 continue;
             }
-            let path = format!("{prefix}{name}");
             let meta = fs::symlink_metadata(entry.path())?;
             if meta.is_dir() {
                 walk(&entry.path(), &format!("{path}/"), out, total)?;
             } else if meta.is_file() && meta.len() <= MAX_FILE {
                 *total += meta.len();
                 if *total > MAX_TOTAL || out.len() >= MAX_FILES {
-                    return Err(Error(
-                        "This extension is too large to keep a history of.".into(),
-                    ));
+                    return Err(too_large());
                 }
                 let data = fs::read(entry.path())?;
                 let executable = meta.permissions().mode() & 0o111 != 0;
@@ -220,6 +241,7 @@ pub fn key(folder: &Path, id: &str) -> String {
 pub struct Version {
     pub id: ObjectId,
     pub tree: ObjectId,
+    /// The first parent, when it is here (a release arrives without its past).
     pub parent: Option<ObjectId>,
     pub author: String,
     /// Seconds since 1970.
@@ -293,12 +315,19 @@ impl History {
             .map(Some)
             .map_err(fail)
     }
-    /// Opens the history, making it first if needed. A history made halfway
-    /// (the app quit during it) is made again: it is built in a hidden folder
-    /// and only renamed into place once whole.
-    fn repo(&self, key: &str, folder: &Path) -> Result<gix::Repository> {
+    fn existing(&self, key: &str) -> Result<gix::Repository> {
+        self.open(key)?
+            .ok_or_else(|| Error("This extension has no history.".into()))
+    }
+    /// Opens the history, making it first if needed, naming `folder` as its
+    /// work tree when given. A history made halfway (the app quit during it)
+    /// is made again: it is built in a hidden folder and only renamed into
+    /// place once whole.
+    fn repo(&self, key: &str, folder: Option<&Path>) -> Result<gix::Repository> {
         if let Some(repo) = self.open(key)? {
-            self.point_at(&repo, folder)?;
+            if let Some(folder) = folder {
+                self.point_at(&repo, folder)?;
+            }
             return Ok(repo);
         }
         let dir = self.dir(key);
@@ -333,7 +362,7 @@ impl History {
     /// shipped-app extension is first changed here, or the profile moves).
     fn point_at(&self, repo: &gix::Repository, folder: &Path) -> Result<()> {
         let path = repo.git_dir().join("config");
-        let want = config(folder);
+        let want = config(Some(folder));
         if fs::read_to_string(&path).ok().as_deref() != Some(want.as_str()) {
             let temp = repo.git_dir().join("config.writing");
             fs::write(&temp, want)?;
@@ -371,17 +400,15 @@ impl History {
     }
     /// The files a version's tree holds.
     pub fn files(&self, key: &str, tree: ObjectId) -> Result<Files> {
-        let repo = self
-            .open(key)?
-            .ok_or_else(|| Error("This extension has no history.".into()))?;
+        let repo = self.existing(key)?;
         let mut out = Files::new();
         read_tree(&repo, tree, "", &mut out)?;
         Ok(out)
     }
     /// Stores `files` and returns their tree, without recording a version.
     pub fn store(&self, key: &str, folder: &Path, files: &Files) -> Result<ObjectId> {
-        let repo = self.repo(key, folder)?;
-        write_tree(&repo, files)
+        let repo = self.repo(key, Some(folder))?;
+        put_tree(&repo, files)
     }
     /// Records `tree` as the newest version unless it already is (`always`
     /// records it anyway: a publication or Undo names every extension it
@@ -395,7 +422,7 @@ impl History {
         message: &str,
         always: bool,
     ) -> Result<Option<ObjectId>> {
-        let repo = self.repo(key, folder)?;
+        let repo = self.repo(key, Some(folder))?;
         let parent = head_id(&repo)?;
         if !always
             && let Some(parent) = parent
@@ -403,27 +430,7 @@ impl History {
         {
             return Ok(None);
         }
-        let signature = gix::actor::Signature {
-            name: author.name.as_str().into(),
-            email: author.email.as_str().into(),
-            time: gix::date::Time::now_local_or_utc(),
-        };
-        let app = gix::actor::Signature {
-            time: signature.time,
-            ..signature_of(&Author::app())
-        };
-        let (mut a, mut c) = (Default::default(), Default::default());
-        let id = repo
-            .commit_as(
-                app.to_ref(&mut c),
-                signature.to_ref(&mut a),
-                BRANCH,
-                message,
-                tree,
-                parent,
-            )
-            .map_err(fail)?;
-        Ok(Some(id.detach()))
+        make_commit(&repo, tree, parent.as_slice(), author, message).map(Some)
     }
     /// Records the folder's files as they are now, if they differ from the
     /// newest version. Nothing in the folder is written.
@@ -475,7 +482,367 @@ impl History {
     }
 }
 
-fn config(folder: &Path) -> String {
+/// A Store release [`History::import`] stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Imported {
+    pub commit: ObjectId,
+    pub tree: ObjectId,
+    /// The parents the release names, which may not be here.
+    pub parents: Vec<ObjectId>,
+}
+
+/// What [`History::link`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Linked {
+    /// There was no history and the folder is the release: the release is
+    /// the newest version.
+    Adopted,
+    /// There was no history and the folder differs from the release: this
+    /// version on top of the release holds the folder.
+    Started(ObjectId),
+    /// The release is already part of the history; nothing changed.
+    Already,
+    /// This version joins the history and the release, holding the folder.
+    Merged(ObjectId),
+}
+
+/// The outcome of [`History::merge`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Merge {
+    /// The merged files' tree, stored in the history, when nothing clashed.
+    pub tree: Option<ObjectId>,
+    /// Paths both sides changed in ways that can't be combined.
+    pub conflicts: Vec<String>,
+}
+
+/// The Store as origin: fetched releases, the names they're kept under, and
+/// merging them with edits made here. [`History::import`] and
+/// [`History::link`] take the profile lock themselves; hold
+/// [`History::lock`] around the others, as around [`History::commit`].
+impl History {
+    /// Stores a release's objects as the Store sends them: frames of
+    /// `[20-byte sha1][u32 big-endian length][loose object]`. Each object is
+    /// inflated within the recording limits and hashed again; there must be
+    /// exactly one commit, and its whole tree must be in the frames or
+    /// already here. Nothing is stored unless all of that holds. Takes the
+    /// profile lock itself, so never call it while holding [`History::lock`].
+    pub fn import(&self, key: &str, frames: &[u8]) -> Result<Imported> {
+        let objects = parse_frames(frames)?;
+        let mut commits = objects
+            .iter()
+            .filter(|(_, (kind, _))| *kind == Kind::Commit);
+        let (Some((&commit, (_, body))), None) = (commits.next(), commits.next()) else {
+            return Err(damaged());
+        };
+        let decoded =
+            gix::objs::CommitRef::from_bytes(body, gix::hash::Kind::Sha1).map_err(|_| damaged())?;
+        let (tree, parents) = (decoded.tree(), decoded.parents().collect());
+        let _lock = self.lock()?;
+        let here = self.open(key)?;
+        let mut keep = Vec::new();
+        let mut seen = HashSet::new();
+        needed(
+            here.as_ref(),
+            &objects,
+            tree,
+            Kind::Tree,
+            &mut keep,
+            &mut seen,
+        )?;
+        let repo = match here {
+            Some(repo) => repo,
+            None => self.repo(key, None)?,
+        };
+        use gix::objs::Write as _;
+        // Files and folders before the commit: a commit is never here
+        // without its tree.
+        for id in keep.into_iter().chain([commit]) {
+            let (kind, body) = &objects[&id];
+            if !repo.has_object(id) {
+                repo.objects
+                    .write_buf_with_known_id(*kind, body, id)
+                    .map_err(fail)?;
+            }
+        }
+        Ok(Imported {
+            commit,
+            tree,
+            parents,
+        })
+    }
+    /// Names `commit` the Store's newest release this Mac has seen.
+    pub fn set_remote_head(&self, key: &str, commit: ObjectId) -> Result<()> {
+        self.name_commit(key, REMOTE, commit)
+    }
+    /// The Store's newest release this Mac has seen.
+    pub fn remote_head(&self, key: &str) -> Result<Option<ObjectId>> {
+        self.named(key, REMOTE)
+    }
+    /// Names `commit` as release `version`.
+    pub fn set_tag(&self, key: &str, version: &str, commit: ObjectId) -> Result<()> {
+        self.name_commit(key, &format!("refs/tags/{version}"), commit)
+    }
+    /// The release named `version`.
+    pub fn tag(&self, key: &str, version: &str) -> Result<Option<ObjectId>> {
+        self.named(key, &format!("refs/tags/{version}"))
+    }
+    fn name_commit(&self, key: &str, name: &str, commit: ObjectId) -> Result<()> {
+        let repo = self.existing(key)?;
+        repo.find_commit(commit).map_err(fail)?;
+        set_ref(
+            &repo,
+            name,
+            commit,
+            gix::refs::transaction::PreviousValue::Any,
+        )
+    }
+    fn named(&self, key: &str, name: &str) -> Result<Option<ObjectId>> {
+        match self.open(key)? {
+            Some(repo) => ref_id(&repo, name),
+            None => Ok(None),
+        }
+    }
+    /// Ties the history to `commit`, a release already here. With no history
+    /// yet, the release becomes the newest version, with a version holding
+    /// the folder on top when the folder differs. When the history already
+    /// holds the release, nothing changes. Otherwise a version with parents
+    /// `[newest, release]` holds the folder as it is now. Takes the profile
+    /// lock itself, so never call it while holding [`History::lock`].
+    pub fn link(
+        &self,
+        key: &str,
+        folder: &Path,
+        commit: ObjectId,
+        author: &Author,
+        message: &str,
+    ) -> Result<Linked> {
+        let _lock = self.lock()?;
+        let repo = self.repo(key, Some(folder))?;
+        let release = version(&repo, commit)?.tree;
+        let tree = put_tree(&repo, &read_folder(folder)?)?;
+        Ok(match head_id(&repo)? {
+            None if tree == release => {
+                use gix::refs::transaction::PreviousValue;
+                set_ref(&repo, BRANCH, commit, PreviousValue::MustNotExist)?;
+                Linked::Adopted
+            }
+            None => Linked::Started(make_commit(&repo, tree, &[commit], author, message)?),
+            Some(newest) if ancestors(&repo, [newest])?.contains(&commit) => Linked::Already,
+            Some(newest) => Linked::Merged(make_commit(
+                &repo,
+                tree,
+                &[newest, commit],
+                author,
+                message,
+            )?),
+        })
+    }
+    /// Makes `commit` the newest version when there's no history yet or it
+    /// descends from the newest version (a new release, no edits here).
+    /// False, changing nothing, when the history has versions it lacks.
+    pub fn fast_forward(&self, key: &str, commit: ObjectId) -> Result<bool> {
+        use gix::refs::{Target, transaction::PreviousValue};
+        let repo = self.existing(key)?;
+        let expected = match head_id(&repo)? {
+            Some(newest) if newest == commit => return Ok(true),
+            Some(newest) if ancestors(&repo, [commit])?.contains(&newest) => {
+                PreviousValue::MustExistAndMatch(Target::Object(newest))
+            }
+            Some(_) => return Ok(false),
+            None => {
+                repo.find_commit(commit).map_err(fail)?;
+                PreviousValue::MustNotExist
+            }
+        };
+        set_ref(&repo, BRANCH, commit, expected)?;
+        Ok(true)
+    }
+    /// The newest version both `a` and `b` descend from, if any.
+    pub fn merge_base(&self, key: &str, a: ObjectId, b: ObjectId) -> Result<Option<ObjectId>> {
+        let repo = self.existing(key)?;
+        let of_a = ancestors(&repo, [a])?;
+        let common: BTreeSet<ObjectId> = ancestors(&repo, [b])?
+            .into_iter()
+            .filter(|id| of_a.contains(id))
+            .collect();
+        // Only the common versions no other common version descends from.
+        let mut older = Vec::new();
+        for &id in &common {
+            older.extend(parents(&repo, id)?);
+        }
+        let older = ancestors(&repo, older)?;
+        let mut best = None;
+        for &id in common.iter().filter(|id| !older.contains(*id)) {
+            let time = version(&repo, id)?.time;
+            if best.is_none_or(|(newest, _)| time > newest) {
+                best = Some((time, id));
+            }
+        }
+        Ok(best.map(|(_, id)| id))
+    }
+    /// Merges `ours` and `theirs` (versions or trees) against `base`, the
+    /// version they share (`None`: nothing in common). Text files merge line
+    /// by line. Lines both sides changed differently, a binary file both
+    /// changed, a file one side deleted and the other changed, and a file
+    /// both added differently clash. A clean merge's tree is stored, not yet
+    /// recorded ([`History::commit_with_parents`] records it).
+    pub fn merge(
+        &self,
+        key: &str,
+        base: Option<ObjectId>,
+        ours: ObjectId,
+        theirs: ObjectId,
+    ) -> Result<Merge> {
+        let repo = self.existing(key)?;
+        let files = |id: ObjectId| -> Result<Files> {
+            let mut out = Files::new();
+            read_tree(&repo, tree_of(&repo, id)?, "", &mut out)?;
+            Ok(out)
+        };
+        let base = base.map(files).transpose()?.unwrap_or_default();
+        Ok(match merge::files(&base, &files(ours)?, &files(theirs)?) {
+            Ok(merged) => Merge {
+                tree: Some(put_tree(&repo, &merged)?),
+                conflicts: vec![],
+            },
+            Err(conflicts) => Merge {
+                tree: None,
+                conflicts,
+            },
+        })
+    }
+    /// Records `tree` as the newest version with these `parents`, even if
+    /// the newest version holds the same files. The first parent must be the
+    /// newest version (none: there's no history yet).
+    pub fn commit_with_parents(
+        &self,
+        key: &str,
+        tree: ObjectId,
+        parents: &[ObjectId],
+        author: &Author,
+        message: &str,
+    ) -> Result<ObjectId> {
+        make_commit(&self.existing(key)?, tree, parents, author, message)
+    }
+    /// Writes the files of `tree` (or of a version) into `dest`, an empty
+    /// folder the caller made for staging. Executable files stay executable.
+    /// Ignored names and the Store marker are never written: the caller adds
+    /// its own marker. Nothing outside `dest` is touched.
+    pub fn write_tree(&self, key: &str, tree: ObjectId, dest: &Path) -> Result<()> {
+        let repo = self.existing(key)?;
+        if fs::read_dir(dest)?.next().is_some() {
+            return Err(Error("The folder to write into isn't empty.".into()));
+        }
+        let mut files = Files::new();
+        read_tree(&repo, tree_of(&repo, tree)?, "", &mut files)?;
+        for (path, file) in files.iter().filter(|(p, _)| !p.split('/').any(ignored)) {
+            let target = dest.join(path);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(if file.executable { 0o755 } else { 0o644 })
+                .open(&target)?
+                .write_all(&file.data)?;
+        }
+        Ok(())
+    }
+}
+
+/// Fetched objects by id, each inflated within the recording limits and
+/// hashed again.
+fn parse_frames(mut frames: &[u8]) -> Result<BTreeMap<ObjectId, (Kind, Vec<u8>)>> {
+    let mut out = BTreeMap::new();
+    let mut total = 0;
+    while !frames.is_empty() {
+        if out.len() >= 2 * MAX_FILES {
+            return Err(too_large());
+        }
+        let (Some(head), Some(len)) = (frames.get(..20), frames.get(20..24)) else {
+            return Err(damaged());
+        };
+        let len = u32::from_be_bytes(len.try_into().expect("four bytes")) as usize;
+        let data = frames.get(24..24 + len).ok_or_else(damaged)?;
+        frames = &frames[24 + len..];
+        let id = ObjectId::from_bytes_or_panic(head);
+        let (kind, body) = inflate(data, &mut total)?;
+        let hash = gix::objs::compute_hash(gix::hash::Kind::Sha1, kind, &body).map_err(fail)?;
+        if hash != id || kind == Kind::Tag {
+            return Err(damaged());
+        }
+        out.insert(id, (kind, body));
+    }
+    Ok(out)
+}
+/// One loose object (`zlib("type size\0body")`): its size is checked against
+/// the limits before anything that size is made.
+fn inflate(data: &[u8], total: &mut u64) -> Result<(Kind, Vec<u8>)> {
+    let mut head = [0; 64];
+    let (_, _, n) = gix::zlib::Inflate::default()
+        .once(data, &mut head)
+        .map_err(|_| damaged())?;
+    let (kind, size, at) = gix::objs::decode::loose_header(&head[..n]).map_err(|_| damaged())?;
+    *total += size;
+    if size > MAX_FILE || *total > MAX_TOTAL {
+        return Err(too_large());
+    }
+    let end = at + size as usize;
+    let mut out = vec![0; end + 1];
+    let (status, used, written) = gix::zlib::Inflate::default()
+        .once(data, &mut out)
+        .map_err(|_| damaged())?;
+    if status != gix::zlib::Status::StreamEnd || used != data.len() || written != end {
+        return Err(damaged());
+    }
+    out.truncate(end);
+    out.drain(..at);
+    Ok((kind, out))
+}
+/// Checks that `id` (a `kind`) and, for a tree, everything in it is in the
+/// fetched `objects` or already `here`, collecting fetched ones into `keep`
+/// with each folder's contents before the folder.
+fn needed(
+    here: Option<&gix::Repository>,
+    objects: &BTreeMap<ObjectId, (Kind, Vec<u8>)>,
+    id: ObjectId,
+    kind: Kind,
+    keep: &mut Vec<ObjectId>,
+    seen: &mut HashSet<ObjectId>,
+) -> Result<()> {
+    if !seen.insert(id) {
+        return Ok(());
+    }
+    match objects.get(&id) {
+        Some((found, body)) if *found == kind => {
+            if kind == Kind::Tree {
+                let tree = gix::objs::TreeRef::from_bytes(body, gix::hash::Kind::Sha1)
+                    .map_err(|_| damaged())?;
+                for entry in tree.entries {
+                    let kind = match entry.mode.kind() {
+                        EntryKind::Tree => Kind::Tree,
+                        EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => Kind::Blob,
+                        EntryKind::Commit => continue,
+                    };
+                    needed(here, objects, entry.oid.to_owned(), kind, keep, seen)?;
+                }
+            }
+            keep.push(id);
+            Ok(())
+        }
+        None if here.is_some_and(|repo| repo.has_object(id)) => Ok(()),
+        _ => Err(damaged()),
+    }
+}
+
+/// A history made before its extension has a folder (a release fetched
+/// first) names no work tree until it is first recorded.
+fn config(folder: Option<&Path>) -> String {
+    let Some(folder) = folder else {
+        return "[core]\n\trepositoryformatversion = 0\n\tbare = true\n\tlogallrefupdates = false\n"
+            .into();
+    };
     let worktree = folder
         .to_string_lossy()
         .replace('\\', "\\\\")
@@ -492,10 +859,88 @@ fn signature_of(author: &Author) -> gix::actor::Signature {
     }
 }
 fn head_id(repo: &gix::Repository) -> Result<Option<ObjectId>> {
+    ref_id(repo, BRANCH)
+}
+fn ref_id(repo: &gix::Repository, name: &str) -> Result<Option<ObjectId>> {
     Ok(repo
-        .try_find_reference(BRANCH)
+        .try_find_reference(name)
         .map_err(fail)?
         .and_then(|r| r.target().try_id().map(ToOwned::to_owned)))
+}
+/// Points `name` at `id` if it still holds what was `expected`.
+fn set_ref(
+    repo: &gix::Repository,
+    name: &str,
+    id: ObjectId,
+    expected: gix::refs::transaction::PreviousValue,
+) -> Result<()> {
+    use gix::refs::transaction::RefEdit;
+    let name = gix::refs::FullName::try_from(name)
+        .map_err(|_| Error("That version name can't be kept in the history.".into()))?;
+    let app = signature_of(&Author::app());
+    let mut c = Default::default();
+    repo.edit_references_as(
+        Some(RefEdit::update(name, id, expected, "Powermove")),
+        Some(app.to_ref(&mut c)),
+    )
+    .map_err(fail)?;
+    Ok(())
+}
+/// Writes a commit of `tree` and makes it the newest version. The first of
+/// `parents` must be the newest version (none: there's no history yet).
+fn make_commit(
+    repo: &gix::Repository,
+    tree: ObjectId,
+    parents: &[ObjectId],
+    author: &Author,
+    message: &str,
+) -> Result<ObjectId> {
+    let signature = signature_of(author);
+    let app = gix::actor::Signature {
+        time: signature.time,
+        ..signature_of(&Author::app())
+    };
+    let (mut a, mut c) = (Default::default(), Default::default());
+    let id = repo
+        .commit_as(
+            app.to_ref(&mut c),
+            signature.to_ref(&mut a),
+            BRANCH,
+            message,
+            tree,
+            parents.iter().copied(),
+        )
+        .map_err(fail)?;
+    Ok(id.detach())
+}
+/// The parents of a version that are here: one that isn't (a release
+/// fetched without its past) is where history begins.
+fn parents(repo: &gix::Repository, id: ObjectId) -> Result<Vec<ObjectId>> {
+    let commit = repo.find_commit(id).map_err(fail)?;
+    Ok(commit
+        .parent_ids()
+        .map(|p| p.detach())
+        .filter(|p| repo.has_object(p))
+        .collect())
+}
+/// `starts` and every version here that they descend from.
+fn ancestors(
+    repo: &gix::Repository,
+    starts: impl IntoIterator<Item = ObjectId>,
+) -> Result<HashSet<ObjectId>> {
+    let mut seen = HashSet::new();
+    let mut next: Vec<ObjectId> = starts.into_iter().collect();
+    while let Some(id) = next.pop() {
+        if seen.insert(id) {
+            next.extend(parents(repo, id)?);
+        }
+    }
+    Ok(seen)
+}
+/// The tree of a version, or the tree itself.
+fn tree_of(repo: &gix::Repository, id: ObjectId) -> Result<ObjectId> {
+    let object = repo.find_object(id).map_err(fail)?;
+    Ok(object.peel_to_tree().map_err(fail)?.id)
 }
 fn version(repo: &gix::Repository, id: ObjectId) -> Result<Version> {
     let commit = repo.find_commit(id).map_err(fail)?;
@@ -504,7 +949,7 @@ fn version(repo: &gix::Repository, id: ObjectId) -> Result<Version> {
     Ok(Version {
         id,
         tree: decoded.tree(),
-        parent: decoded.parents().next(),
+        parent: decoded.parents().next().filter(|p| repo.has_object(p)),
         author: author.name.to_string(),
         time: author.seconds(),
         message: decoded.message.to_str_lossy().into_owned(),
@@ -520,7 +965,7 @@ fn put(repo: &gix::Repository, data: &[u8]) -> Result<ObjectId> {
     }
     Ok(id)
 }
-fn write_tree(repo: &gix::Repository, files: &Files) -> Result<ObjectId> {
+fn put_tree(repo: &gix::Repository, files: &Files) -> Result<ObjectId> {
     #[derive(Default)]
     struct Dir<'a> {
         files: BTreeMap<&'a str, &'a File>,
@@ -571,6 +1016,7 @@ fn write_tree(repo: &gix::Repository, files: &Files) -> Result<ObjectId> {
     }
     write(repo, &top)
 }
+/// The files of a tree. The Store marker older versions hold is left out.
 fn read_tree(repo: &gix::Repository, id: ObjectId, prefix: &str, out: &mut Files) -> Result<()> {
     let tree = repo.find_tree(id).map_err(fail)?;
     let decoded = tree.decode().map_err(fail)?.to_owned();
@@ -580,6 +1026,9 @@ fn read_tree(repo: &gix::Repository, id: ObjectId, prefix: &str, out: &mut Files
             return Err(Error("The history holds an invalid file name.".into()));
         }
         let path = format!("{prefix}{name}");
+        if path == STORE_MARKER {
+            continue;
+        }
         match entry.mode.kind() {
             EntryKind::Tree => read_tree(repo, entry.oid, &format!("{path}/"), out)?,
             EntryKind::Blob | EntryKind::BlobExecutable => {
