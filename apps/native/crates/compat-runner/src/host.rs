@@ -5365,7 +5365,8 @@ mod tests {
     }
     /// Item 2, `ui.copy`: with `clipboard` allowed it copies, as the shipped
     /// app did, only right after a click or key press in its panel and at
-    /// most once a second; a command run from the palette has no panel.
+    /// most once a second; a command run from the palette has no panel. It
+    /// resolves to undefined, as the shipped app's did, never null.
     #[test]
     fn a_confined_store_copy_follows_a_click_in_its_panel_once_a_second() {
         let copied = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -5378,7 +5379,8 @@ mod tests {
         let fixture = confined_go(
             id,
             &["clipboard"],
-            "await api.ui.copy('frame 12'); return 'copied';",
+            "const copied = await api.ui.copy('frame 12');
+             return copied === undefined ? 'copied' : `copied, then ${JSON.stringify(copied)}`;",
             None,
             Some(clipboard),
         );

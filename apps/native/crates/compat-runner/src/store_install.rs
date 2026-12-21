@@ -1963,6 +1963,62 @@ mod tests {
         .unwrap();
         assert!(folder.join("index.ts").exists());
     }
+    /// Deleting a Store extension that was off ends that choice: installing
+    /// it again starts on, as a fresh install does. Its history and saved
+    /// values stay.
+    #[test]
+    fn a_delete_starts_clean_so_a_reinstall_comes_back_on() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().canonicalize().unwrap();
+        let kernel = Mutex::new(Kernel::new(KernelConfig::default()));
+        let mut trust = TrustStore::default();
+        let key = SigningKey::from_bytes(&[7; 32]).verifying_key();
+        trust
+            .trust("synthetic-publisher".into(), "synthetic-key".into(), key)
+            .unwrap();
+        let (release, bytes) = signed("1.0.0", "release-one", b"export default 1");
+        let install = || {
+            install_verified(
+                &kernel,
+                &profile,
+                "synthetic",
+                &request("release-one", "1.0.0"),
+                &release,
+                &bytes,
+                &trust,
+            )
+            .unwrap()
+        };
+        install();
+        let id = "synthetic-store";
+        let entry = || kernel.state().extensions[id].clone();
+        // Off, with a value it saved.
+        let mut off = entry().switched(false);
+        let saved = pm_model::json::parse(r#"{"k":1}"#).unwrap();
+        off.source
+            .as_object_mut()
+            .unwrap()
+            .insert("storeRuntimeStorageV1", saved);
+        kernel
+            .transact(pm_kernel::state::StateTransaction {
+                expected_revision: None,
+                ops: vec![pm_kernel::state::StateOp::Extension(off)],
+            })
+            .unwrap();
+        assert!(!entry().enabled);
+        let history = pm_ext_history::History::new(&profile);
+        let key = pm_ext_history::key(&profile.join("extensions").join(id), id);
+        uninstall(&kernel, &profile, id).unwrap();
+        let deleted = entry();
+        assert!(!deleted.installed);
+        assert!(deleted.enabled, "the off choice outlived the delete");
+        assert!(deleted.source.get("storeRuntimeStorageV1").is_some());
+        assert_eq!(history.head(&key).unwrap().unwrap().message, "Deleted");
+        install();
+        let back = entry();
+        assert!(back.installed && back.enabled, "a reinstall came back off");
+        assert!(history.log(&key, 10).unwrap().len() > 2);
+    }
     #[test]
     fn store_releases_and_deletion_are_recorded_after_they_happen() {
         let root = tempfile::tempdir().unwrap();
